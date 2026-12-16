@@ -1,7 +1,7 @@
 //! Throughput benchmarks for `wavey-rt-core`:
 //! - SIMD GF(2^8) `mul_add` (Gbit/s per core)
 //! - Sliding-window RLNC encode + decode (1-loss fast path & 8-packet burst)
-//! - Full `Session` clear & AES-128-GCM data path (ns/packet & Gbit/s per core)
+//! - Full `Session` clear & AES-256-GCM data path (ns/packet & Gbit/s per core)
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -103,7 +103,7 @@ fn bench_gf256_and_fec_and_datapath() {
     let dec_us = dt2.as_nanos() as f64 / enc_iters as f64 / 1000.0;
     println!("RLNC decode 1-loss fast path (W=32):   {dec_us:>6.2} µs/pkt");
 
-    // 3. Full Session TX + RX (clear & AES-128-GCM, zero-copy recv_packet_with).
+    // 3. Full Session TX + RX (clear & AES-256-GCM, zero-copy recv_packet_with).
     for enc in [false, true] {
         let (tx_c, rx_c) = if enc {
             let a = EphemeralKeypair::generate();
@@ -170,7 +170,7 @@ fn bench_gf256_and_fec_and_datapath() {
         assert_eq!(delivered, n_pkts);
         let ns_pkt = dt_dp.as_nanos() as f64 / n_pkts as f64;
         let dp_gbps = (n_pkts as f64 * 1316.0 * 8.0) / dt_dp.as_secs_f64() / 1e9;
-        let tag = if enc { "AES-128-GCM" } else { "clear      " };
+        let tag = if enc { "AES-256-GCM" } else { "clear      " };
         println!(
             "Session end-to-end TX+RX ({tag}): {ns_pkt:>6.1} ns/pkt   {dp_gbps:>6.2} Gbit/s per core"
         );

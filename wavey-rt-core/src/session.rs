@@ -456,6 +456,16 @@ impl Session {
         self.cfg.peer_conn_id = peer_conn_id;
     }
 
+    #[inline]
+    pub fn set_crypto(&mut self, crypto: SessionCrypto) {
+        self.cfg.crypto = Some(crypto);
+    }
+
+    #[inline]
+    pub fn is_encrypted(&self) -> bool {
+        self.cfg.crypto.is_some()
+    }
+
     pub fn paths_mut(&mut self) -> &mut PathManager {
         &mut self.paths
     }

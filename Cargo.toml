@@ -29,3 +29,5 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.x25519-dalek]
 opt-level = 3
+[profile.dev.package.fips203]
+opt-level = 3

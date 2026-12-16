@@ -26,7 +26,10 @@ use wavey_rt_core::wire::{
     CommonHeader, HandshakeKind, HandshakePayload, PacketType, COMMON_HDR_LEN,
     HANDSHAKE_PAYLOAD_LEN,
 };
-use wavey_rt_core::{DeliveredPacket, FecMode, Priority, Session, SessionConfig, SessionStats};
+use wavey_rt_core::{
+    hybrid_encapsulate, DeliveredPacket, FecMode, HybridKeypair, Priority, Session, SessionConfig,
+    SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+};
 
 /// Default UDP socket buffer size (32 MiB to match transport-bench high-rate 4K).
 pub const DEFAULT_UDP_BUF_BYTES: usize = 32 * 1024 * 1024;
@@ -97,6 +100,10 @@ struct SlotEntry {
     is_caller: bool,
     last_hs_us: u64,
     hs_sent_ts32: u32,
+    /// Ephemeral caller hybrid X25519 + ML-KEM-768 keypair (dropped once handshake finishes).
+    hybrid_kp: Option<Box<HybridKeypair>>,
+    /// Cached server `(x25519_pub, mlkem768_ct)` for idempotent ServerHello replies.
+    server_pqc: Option<([u8; 32], Box<[u8; MLKEM768_CT_LEN]>)>,
     session: Option<Session>,
 }
 
@@ -213,6 +220,8 @@ impl Engine {
         entry.is_caller = true;
         entry.last_hs_us = 0;
         entry.hs_sent_ts32 = now_us as u32;
+        entry.hybrid_kp = Some(Box::new(HybridKeypair::generate()));
+        entry.server_pqc = None;
         entry.session = Some(sess);
         self.send_client_hello(slot_idx, now_us);
         conn_id
@@ -248,6 +257,8 @@ impl Engine {
             let e = &mut self.slots[idx as usize];
             e.gen = e.gen.wrapping_add(1) & 0x3FF;
             e.peer = peer;
+            e.hybrid_kp = None;
+            e.server_pqc = None;
             idx as usize
         } else {
             let idx = self.slots.len();
@@ -260,6 +271,8 @@ impl Engine {
                 is_caller: false,
                 last_hs_us: 0,
                 hs_sent_ts32: 0,
+                hybrid_kp: None,
+                server_pqc: None,
                 session: None,
             });
             idx
@@ -289,6 +302,12 @@ impl Engine {
     pub fn is_connected(&self, conn_id: u32) -> bool {
         self.slot_of(conn_id)
             .is_some_and(|idx| self.slots[idx].connected)
+    }
+
+    pub fn is_encrypted(&self, conn_id: u32) -> bool {
+        self.slot_of(conn_id)
+            .and_then(|idx| self.slots[idx].session.as_ref())
+            .is_some_and(Session::is_encrypted)
     }
 
     /// Pops newly accepted listener session IDs.
@@ -392,30 +411,49 @@ impl Engine {
         e.last_hs_us = now_us;
         e.hs_sent_ts32 = now_us as u32;
 
+        let (x25519_pub, mlkem_ek) = match e.hybrid_kp.as_ref() {
+            Some(kp) => (kp.x25519_public_bytes(), Some(kp.mlkem_ek_bytes())),
+            None => ([0u8; 32], None),
+        };
+        let total_payload = HANDSHAKE_PAYLOAD_LEN
+            + if mlkem_ek.is_some() {
+                MLKEM768_EK_LEN
+            } else {
+                0
+            };
+
         let hdr = CommonHeader {
             pkt_type: PacketType::Handshake,
             flags: HandshakeKind::ClientHello as u8,
             path_id: 0,
-            payload_len: HANDSHAKE_PAYLOAD_LEN as u16,
+            payload_len: total_payload as u16,
             conn_id: 0,
             seq: 0,
             timestamp_us: now_us as u32,
         };
         let body = HandshakePayload {
-            pubkey: [0u8; 32],
+            pubkey: x25519_pub,
             cookie: [0u8; 32],
             latency_us,
             max_payload: 1316,
             fec_enabled,
-            encrypted: false,
+            encrypted: mlkem_ek.is_some(),
             peer_conn_id: local_id,
         };
-        let mut buf = [0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN];
+        let mut buf = [0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN + MLKEM768_EK_LEN];
         hdr.encode(&mut buf);
         body.encode(&mut buf[COMMON_HDR_LEN..]);
-        let _ = self.sock.send_to(&buf, peer);
+        let wire_len = if let Some(ek) = mlkem_ek {
+            let off = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
+            buf[off..off + MLKEM768_EK_LEN].copy_from_slice(&ek);
+            off + MLKEM768_EK_LEN
+        } else {
+            COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN
+        };
+        let _ = self.sock.send_to(&buf[..wire_len], peer);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_server_hello(
         &self,
         peer: SocketAddr,
@@ -424,29 +462,38 @@ impl Engine {
         echo_ts32: u32,
         latency_us: u32,
         fec_enabled: bool,
+        pqc: Option<(&[u8; 32], &[u8; MLKEM768_CT_LEN])>,
     ) {
+        let total_payload = HANDSHAKE_PAYLOAD_LEN + if pqc.is_some() { MLKEM768_CT_LEN } else { 0 };
         let hdr = CommonHeader {
             pkt_type: PacketType::Handshake,
             flags: HandshakeKind::ServerHello as u8,
             path_id: 0,
-            payload_len: HANDSHAKE_PAYLOAD_LEN as u16,
+            payload_len: total_payload as u16,
             conn_id: client_id,
             seq: 0,
             timestamp_us: echo_ts32,
         };
         let body = HandshakePayload {
-            pubkey: [0u8; 32],
+            pubkey: pqc.map(|(pk, _)| *pk).unwrap_or([0u8; 32]),
             cookie: [0u8; 32],
             latency_us,
             max_payload: 1316,
             fec_enabled,
-            encrypted: false,
+            encrypted: pqc.is_some(),
             peer_conn_id: server_id,
         };
-        let mut buf = [0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN];
+        let mut buf = [0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN];
         hdr.encode(&mut buf);
         body.encode(&mut buf[COMMON_HDR_LEN..]);
-        let _ = self.sock.send_to(&buf, peer);
+        let wire_len = if let Some((_, ct)) = pqc {
+            let off = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
+            buf[off..off + MLKEM768_CT_LEN].copy_from_slice(ct);
+            off + MLKEM768_CT_LEN
+        } else {
+            COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN
+        };
+        let _ = self.sock.send_to(&buf[..wire_len], peer);
     }
 
     fn handle_incoming_dgram(&mut self, now_us: u64, from: SocketAddr, data: &mut [u8]) {
@@ -472,6 +519,10 @@ impl Engine {
                         let server_id = existing.local_id;
                         let lat = existing.session.as_ref().unwrap().latency_us() as u32;
                         let fec = existing.session.as_ref().unwrap().fec_mode() != FecMode::Off;
+                        let pqc = existing
+                            .server_pqc
+                            .as_ref()
+                            .map(|(pk, ct)| (pk, ct.as_ref()));
                         self.send_server_hello(
                             from,
                             hs.peer_conn_id,
@@ -479,9 +530,21 @@ impl Engine {
                             common.timestamp_us,
                             lat,
                             fec,
+                            pqc,
                         );
                         return;
                     }
+                    let ek_off = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
+                    let pqc_res = if hs.encrypted && data.len() >= ek_off + MLKEM768_EK_LEN {
+                        let ek: &[u8; MLKEM768_EK_LEN] =
+                            data[ek_off..ek_off + MLKEM768_EK_LEN].try_into().unwrap();
+                        let Some(res) = hybrid_encapsulate(&hs.pubkey, ek, None) else {
+                            return;
+                        };
+                        Some(res)
+                    } else {
+                        None
+                    };
                     let (slot_idx, server_id) = self.alloc_slot(from);
                     let mut cfg = tpl;
                     cfg.local_conn_id = server_id;
@@ -491,6 +554,12 @@ impl Engine {
                     }
                     let lat = cfg.latency_us as u32;
                     let fec = cfg.fec_mode != FecMode::Off;
+                    let server_pqc = if let Some((srv_x, ct, crypto)) = pqc_res {
+                        cfg.crypto = Some(crypto);
+                        Some((srv_x, Box::new(ct)))
+                    } else {
+                        None
+                    };
                     // Reply with ServerHello immediately BEFORE allocating session rings so
                     // the caller's 1-RTT handshake measurement reflects pure wire RTT!
                     self.send_server_hello(
@@ -500,6 +569,7 @@ impl Engine {
                         common.timestamp_us,
                         lat,
                         fec,
+                        server_pqc.as_ref().map(|(pk, ct)| (pk, ct.as_ref())),
                     );
                     let mut sess = Session::new(cfg);
                     sess.paths_mut().add_or_update(0, from, now_us);
@@ -509,6 +579,7 @@ impl Engine {
                     e.peer_id = hs.peer_conn_id;
                     e.connected = true;
                     e.is_caller = false;
+                    e.server_pqc = server_pqc;
                     e.session = Some(sess);
                     self.accepted.push(server_id);
                 }
@@ -518,11 +589,30 @@ impl Engine {
                     };
                     let e = &mut self.slots[idx];
                     if !e.connected && e.is_caller {
+                        let ct_off = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
+                        let negotiated_crypto =
+                            if hs.encrypted && data.len() >= ct_off + MLKEM768_CT_LEN {
+                                let ct: &[u8; MLKEM768_CT_LEN] =
+                                    data[ct_off..ct_off + MLKEM768_CT_LEN].try_into().unwrap();
+                                let Some(kp) = e.hybrid_kp.take() else {
+                                    return;
+                                };
+                                let Some(crypto) = kp.decapsulate(&hs.pubkey, ct, None) else {
+                                    return;
+                                };
+                                Some(crypto)
+                            } else {
+                                e.hybrid_kp = None;
+                                None
+                            };
                         e.peer_id = hs.peer_conn_id;
                         e.connected = true;
                         let rtt_sample = (now_us as u32).wrapping_sub(common.timestamp_us) as u64;
                         if let Some(sess) = e.session.as_mut() {
                             sess.set_peer_conn_id(hs.peer_conn_id);
+                            if let Some(crypto) = negotiated_crypto {
+                                sess.set_crypto(crypto);
+                            }
                             if (200..5_000_000).contains(&rtt_sample) {
                                 sess.seed_rtt_us(rtt_sample);
                             }
