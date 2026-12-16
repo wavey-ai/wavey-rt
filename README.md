@@ -19,16 +19,24 @@
 
 ---
 
-## Why One Protocol Beats All Three
+## Protocol Feature & Real-Hardware Matrix
 
 <p align="center">
-  <img src="docs/charts/how-it-works.svg" alt="Legacy 3-protocol stack vs unified wavey-rt pipeline" width="100%" />
+  <img src="docs/charts/feature-matrix.svg" alt="Feature and real-hardware scorecard comparing wavey-rt vs C libsrt, C librist, and RaptorQ" width="100%" />
 </p>
 
-Broadcast pipelines usually stitch three separate protocols together because each legacy transport hits a hard physics or CPU limit:
+---
+
+## Case Study: Unifying Needletail's Transport Stack
+
+<p align="center">
+  <img src="docs/charts/how-it-works.svg" alt="Needletail before (SRT/RIST + RaptorQ) vs unified wavey-rt pipeline" width="100%" />
+</p>
+
+As a concrete example, **Needletail** previously paired **SRT / RIST** at contribution ingest with **RaptorQ block FEC** across its inter-region mesh—because each protocol ran into a distinct physics or CPU trade-off:
 
 1. **SRT & RIST (pure ARQ)** require at least `2–3× RTT` of playout buffer under loss. As soon as latency drops to `1.5× RTT` (`105 ms` across the Atlantic), a single lost retransmission misses its deadline and the stream falls off a cliff.
-2. **RaptorQ block FEC** encodes whole frames into fixed blocks (`K` source symbols). Every relay hop must wait for a full frame, solve a large linear system, and re-encode before forwarding. On clean links it still pays a `2.5–3.1%` repair tax, and on single-packet `1 ms Opus` or `24-bit PCM` audio (`K = 1`) it has to duplicate **every single packet (`+100%` overhead)**—and still loses bursts when both copies drop back-to-back.
+2. **RaptorQ block FEC** encodes whole frames into fixed blocks (`K` source symbols). Every relay hop must wait for a full frame, solve a large linear system, and re-encode before forwarding. On clean 4K links it still pays a `2.5–3.1%` repair tax, and on single-packet `1 ms Opus` or `24-bit PCM` audio (`K = 1`) it has to duplicate **every single packet (`+100%` overhead)**—and still loses bursts when both copies drop back-to-back.
 3. **`wavey-rt`** keeps overhead at **`0.00%` on clean links**, pairs **asymmetric-RTT coded GF(256) ARQ** with **adaptive sliding-window RLNC** (`W = 32` for audio, `W = 64` for 4K video) that repairs drops in flight at `0 RTT`, and forwards fragments cut-through at intermediate relays (`< 0.2 ms` hop latency).
 
 ---
@@ -211,12 +219,13 @@ cargo test --release --workspace
 cargo run --release --example live_ts -- rx --listen 0.0.0.0:9200 --latency-ms 105 --out recovered.ts
 cargo run --release --example live_ts -- tx --dest <RX_IP>:9200 --ts clip.ts --idx clip.ts.idx --latency-ms 105
 
-# Regenerate all 7 SVG graphics and CSVs from real Linode lab artifacts
+# Regenerate all 8 SVG graphics and CSVs from real Linode lab artifacts
 python3 scripts/generate_charts_and_benchmarks.py
 ```
 
 ## Needletail Backbone Integration
 
-Promoted into Needletail on branch `feat/wavey-rt-backbone`:
-- **`wavey-ai/av-mesh`** — `src/wavey_rt_backbone.rs` (`WaveyRtBackboneReceiver`, `WaveyRtBackboneSender`, `WaveyRtBackboneRelay`, `--mesh-transport wavey-rt`)
-- **`wavey-ai/av-contrib`** — `src/wavey_rt_uplink.rs` (`WaveyRtUplink`, unified 4K video + `1 ms Opus` / `24-bit PCM` contributor uplink)
+Merged into `main` across the Needletail constellation:
+- **`wavey-ai/av-mesh`** (`#1`) — `src/wavey_rt_backbone.rs` (`WaveyRtBackboneReceiver`, `WaveyRtBackboneSender`, `WaveyRtBackboneRelay`, `--mesh-transport wavey-rt`)
+- **`wavey-ai/av-contrib`** (`#1`) — `src/wavey_rt_uplink.rs` (`WaveyRtUplink`, unified 4K video + `1 ms Opus` / `24-bit PCM` contributor uplink)
+- **`wavey-ai/needletail`** (`#6`) — `CarrierProfile::WaveyRt` in `src/service_plan.rs`

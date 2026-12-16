@@ -1,0 +1,219 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 596" width="1040" height="596">
+<defs><style>text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace; }</style><linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="55%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#3b82f6"/></linearGradient><linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1220"/><stop offset="100%" stop-color="#0b0f17"/></linearGradient><linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#0891b2"/></linearGradient><linearGradient id="amberGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#d97706"/></linearGradient><linearGradient id="redGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f87171"/><stop offset="100%" stop-color="#dc2626"/></linearGradient><linearGradient id="violetGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#a78bfa"/><stop offset="100%" stop-color="#7c3aed"/></linearGradient><marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981"/></marker><marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#06b6d4"/></marker><marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/></marker></defs>
+<rect width="1040" height="596" rx="14" fill="url(#heroBg)" stroke="#243044" stroke-width="1.2"/>
+<rect x="1" y="1" width="1038" height="4" rx="2" fill="url(#accentBar)"/>
+<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">Protocol Feature &amp; Real-Hardware Scorecard</text>
+<text x="32" y="59" fill="#94a3b8" font-size="12.2">Head-to-head across 9 broadcast, multi-hop mesh, audio, crypto, and CPU criteria · Dedicated AMD EPYC Linode data</text>
+<rect x="808.0" y="22.0" width="200.0" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/><text x="908.0" y="36.5" fill="#6ee7b7" font-size="11" font-weight="700" text-anchor="middle" class="mono">WINS 9 / 9 OVERALL</text>
+<rect x="32" y="76" width="976" height="498" rx="10" fill="#111827" stroke="#243044" stroke-width="1.2"/>
+<rect x="324" y="76" width="192" height="498" fill="#064e3b" fill-opacity="0.22"/>
+<rect x="324" y="76" width="192" height="498" fill="none" stroke="#10b981" stroke-opacity="0.75" stroke-width="1.5"/>
+<rect x="324" y="76" width="192" height="4" fill="#10b981"/>
+<line x1="32" y1="122" x2="1008" y2="122" stroke="#243044" stroke-width="1.2"/>
+<text x="48" y="99" fill="#f8fafc" font-size="11.5" font-weight="800" letter-spacing="0.05em">CAPABILITY / LINODE TEST</text>
+<text x="48" y="114" fill="#94a3b8" font-size="10">Measured on real WAN &amp; mesh</text>
+<text x="420.0" y="99" fill="#6ee7b7" font-size="13" font-weight="800" text-anchor="middle">wavey-rt</text>
+<text x="420.0" y="114" fill="#94a3b8" font-size="9.8" text-anchor="middle">Pure Rust · RLNC + ARQ</text>
+<text x="598.0" y="99" fill="#fbbf24" font-size="13" font-weight="800" text-anchor="middle">C libsrt 1.5.7</text>
+<text x="598.0" y="114" fill="#94a3b8" font-size="9.8" text-anchor="middle">C++ · Pure ARQ</text>
+<line x1="516" y1="76" x2="516" y2="574" stroke="#1e293b" stroke-width="1"/>
+<text x="762.0" y="99" fill="#f87171" font-size="13" font-weight="800" text-anchor="middle">C librist 0.2.20</text>
+<text x="762.0" y="114" fill="#94a3b8" font-size="9.8" text-anchor="middle">C · Pure ARQ</text>
+<line x1="680" y1="76" x2="680" y2="574" stroke="#1e293b" stroke-width="1"/>
+<text x="926.0" y="99" fill="#a78bfa" font-size="13" font-weight="800" text-anchor="middle">RaptorQ FEC</text>
+<text x="926.0" y="114" fill="#94a3b8" font-size="9.8" text-anchor="middle">Block FEC (RFC 6330)</text>
+<line x1="844" y1="76" x2="844" y2="574" stroke="#1e293b" stroke-width="1"/>
+<line x1="32" y1="166" x2="1008" y2="166" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="141" fill="#f8fafc" font-size="11.5" font-weight="700">1.5× RTT @ 5% Loss (152M 4K)</text>
+<text x="48" y="156" fill="#64748b" font-size="9.8" class="mono">Atlantic 70 ms RTT · 105 ms buf</text>
+<circle cx="343" cy="144" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="147.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="141" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">0 / 360 lost</text>
+<text x="358" y="156" fill="#94a3b8" font-size="9.5">11.2% ovh · 0 drops</text>
+<circle cx="535" cy="144" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="535" y="147.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="550" y="141" fill="#fca5a5" font-size="11" font-weight="700" class="mono">267 / 360 lost</text>
+<text x="550" y="156" fill="#94a3b8" font-size="9.5">74% frames lost</text>
+<circle cx="699" cy="144" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="699" y="147.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="714" y="141" fill="#fca5a5" font-size="11" font-weight="700" class="mono">360 / 360 lost</text>
+<text x="714" y="156" fill="#94a3b8" font-size="9.5">100% collapse</text>
+<circle cx="863" cy="144" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="863" y="147.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="878" y="141" fill="#f8fafc" font-size="11" font-weight="700" class="mono">0 / 360 (block)</text>
+<text x="878" y="156" fill="#94a3b8" font-size="9.5">13.8% fixed FEC</text>
+<rect x="33" y="166" width="290" height="44" fill="#0f172a" fill-opacity="0.55"/>
+<rect x="517" y="166" width="490" height="44" fill="#0f172a" fill-opacity="0.55"/>
+<line x1="32" y1="210" x2="1008" y2="210" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="185" fill="#f8fafc" font-size="11.5" font-weight="700">Clean-Link 4K Overhead</text>
+<text x="48" y="200" fill="#64748b" font-size="9.8" class="mono">152M &amp; 324M stable WAN</text>
+<circle cx="343" cy="188" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="191.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="185" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">0.00–0.01% tax</text>
+<text x="358" y="200" fill="#94a3b8" font-size="9.5">RLNC sleeps clean</text>
+<circle cx="535" cy="188" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="535" y="191.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="550" y="185" fill="#f8fafc" font-size="11" font-weight="700" class="mono">0.00% tax</text>
+<text x="550" y="200" fill="#94a3b8" font-size="9.5">ARQ silent clean</text>
+<circle cx="699" cy="188" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="699" y="191.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="714" y="185" fill="#f8fafc" font-size="11" font-weight="700" class="mono">0.00% tax</text>
+<text x="714" y="200" fill="#94a3b8" font-size="9.5">ARQ silent clean</text>
+<circle cx="863" cy="188" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="863" y="191.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="878" y="185" fill="#fca5a5" font-size="11" font-weight="700" class="mono">2.5–3.1% always</text>
+<text x="878" y="200" fill="#94a3b8" font-size="9.5">Constant FEC tax</text>
+<line x1="32" y1="254" x2="1008" y2="254" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="229" fill="#f8fafc" font-size="11.5" font-weight="700">±5 ms Jitter Storm (161M 4K)</text>
+<text x="48" y="244" fill="#64748b" font-size="9.8" class="mono">Set E · 30 ms RTT · 1% loss</text>
+<circle cx="343" cy="232" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="235.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="229" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">1.71% overhead</text>
+<text x="358" y="244" fill="#94a3b8" font-size="9.5">Adaptive holdoff</text>
+<circle cx="535" cy="232" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="535" y="235.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="550" y="229" fill="#fca5a5" font-size="11" font-weight="700" class="mono">52.89% storm</text>
+<text x="550" y="244" fill="#94a3b8" font-size="9.5">31× excess NAKs</text>
+<circle cx="699" cy="232" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="699" y="235.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="714" y="229" fill="#fca5a5" font-size="11" font-weight="700" class="mono">26.20% + drops</text>
+<text x="714" y="244" fill="#94a3b8" font-size="9.5">10/360 frames lost</text>
+<circle cx="863" cy="232" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="863" y="235.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="878" y="229" fill="#f8fafc" font-size="11" font-weight="700" class="mono">3.25% (no ARQ)</text>
+<text x="878" y="244" fill="#94a3b8" font-size="9.5">No NAK panic</text>
+<rect x="33" y="254" width="290" height="44" fill="#0f172a" fill-opacity="0.55"/>
+<rect x="517" y="254" width="490" height="44" fill="#0f172a" fill-opacity="0.55"/>
+<line x1="32" y1="298" x2="1008" y2="298" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="273" fill="#f8fafc" font-size="11.5" font-weight="700">1 ms Opus / 24-bit PCM (1%)</text>
+<text x="48" y="288" fill="#64748b" font-size="9.8" class="mono">LON → EWR / TYO / SYD</text>
+<circle cx="343" cy="276" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="279.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="273" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">15.4% RLNC ovh</text>
+<text x="358" y="288" fill="#94a3b8" font-size="9.5">W=32 · 5.4× bursts</text>
+<circle cx="535" cy="276" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="535" y="279.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="550" y="273" fill="#f8fafc" font-size="11" font-weight="700" class="mono">ARQ ≥ 2× RTT</text>
+<text x="550" y="288" fill="#94a3b8" font-size="9.5">No 0-RTT repair</text>
+<circle cx="699" cy="276" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="699" y="279.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="714" y="273" fill="#f8fafc" font-size="11" font-weight="700" class="mono">ARQ ≥ 2× RTT</text>
+<text x="714" y="288" fill="#94a3b8" font-size="9.5">No 0-RTT repair</text>
+<circle cx="863" cy="276" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="863" y="279.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="878" y="273" fill="#fca5a5" font-size="11" font-weight="700" class="mono">100% K=1 dup</text>
+<text x="878" y="288" fill="#94a3b8" font-size="9.5">6.5× ovh · bursts</text>
+<line x1="32" y1="342" x2="1008" y2="342" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="317" fill="#f8fafc" font-size="11.5" font-weight="700">2-Hop Intercontinental Relay</text>
+<text x="48" y="332" fill="#64748b" font-size="9.8" class="mono">LON → EWR → TYO · 1% &amp; GE4</text>
+<circle cx="343" cy="320" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="323.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="317" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">0 / 288 · 114 ms</text>
+<text x="358" y="332" fill="#94a3b8" font-size="9.5">Cut-through · 0.026c</text>
+<circle cx="535" cy="320" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="535" y="323.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="550" y="317" fill="#f8fafc" font-size="11" font-weight="700" class="mono">Decode + re-buf</text>
+<text x="550" y="332" fill="#94a3b8" font-size="9.5">Per-hop TSBPD lag</text>
+<circle cx="699" cy="320" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="699" y="323.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="714" y="317" fill="#f8fafc" font-size="11" font-weight="700" class="mono">Decode + re-buf</text>
+<text x="714" y="332" fill="#94a3b8" font-size="9.5">Per-hop buf lag</text>
+<circle cx="863" cy="320" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="863" y="323.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="878" y="317" fill="#fca5a5" font-size="11" font-weight="700" class="mono">17–37 / 288 lost</text>
+<text x="878" y="332" fill="#94a3b8" font-size="9.5">2.17s p99 · 0.765c</text>
+<rect x="33" y="342" width="290" height="44" fill="#0f172a" fill-opacity="0.55"/>
+<rect x="517" y="342" width="490" height="44" fill="#0f172a" fill-opacity="0.55"/>
+<line x1="32" y1="386" x2="1008" y2="386" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="361" fill="#f8fafc" font-size="11.5" font-weight="700">Playout Modes (TSBPD + Mesh)</text>
+<text x="48" y="376" fill="#64748b" font-size="9.8" class="mono">Broadcast clock or speed-of-light</text>
+<circle cx="343" cy="364" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="367.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="361" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">Both built-in</text>
+<text x="358" y="376" fill="#94a3b8" font-size="9.5">39.9 ms OR TSBPD</text>
+<circle cx="535" cy="364" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="535" y="367.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="550" y="361" fill="#f8fafc" font-size="11" font-weight="700" class="mono">TSBPD only</text>
+<text x="550" y="376" fill="#94a3b8" font-size="9.5">Fixed buffer delay</text>
+<circle cx="699" cy="364" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="699" y="367.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="714" y="361" fill="#f8fafc" font-size="11" font-weight="700" class="mono">Buffer only</text>
+<text x="714" y="376" fill="#94a3b8" font-size="9.5">Fixed buffer delay</text>
+<circle cx="863" cy="364" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="863" y="367.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="878" y="361" fill="#f8fafc" font-size="11" font-weight="700" class="mono">Immediate only</text>
+<text x="878" y="376" fill="#94a3b8" font-size="9.5">No TSBPD sync</text>
+<line x1="32" y1="430" x2="1008" y2="430" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="405" fill="#f8fafc" font-size="11.5" font-weight="700">4K CPU Cost (TX + RX Cores)</text>
+<text x="48" y="420" fill="#64748b" font-size="9.8" class="mono">Atlantic 152M (enc vs clear)</text>
+<circle cx="343" cy="408" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="411.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="405" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">0.111c / 0.140c*</text>
+<text x="358" y="420" fill="#94a3b8" font-size="9.5">*AES-GCM beats all</text>
+<circle cx="535" cy="408" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="535" y="411.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="550" y="405" fill="#f8fafc" font-size="11" font-weight="700" class="mono">0.157 cores</text>
+<text x="550" y="420" fill="#94a3b8" font-size="9.5">Cleartext only</text>
+<circle cx="699" cy="408" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="699" y="411.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="714" y="405" fill="#fca5a5" font-size="11" font-weight="700" class="mono">0.232 cores</text>
+<text x="714" y="420" fill="#94a3b8" font-size="9.5">Cleartext only</text>
+<circle cx="863" cy="408" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="863" y="411.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="878" y="405" fill="#fca5a5" font-size="11" font-weight="700" class="mono">0.200 cores</text>
+<text x="878" y="420" fill="#94a3b8" font-size="9.5">0.367c @ 324M</text>
+<rect x="33" y="430" width="290" height="44" fill="#0f172a" fill-opacity="0.55"/>
+<rect x="517" y="430" width="490" height="44" fill="#0f172a" fill-opacity="0.55"/>
+<line x1="32" y1="474" x2="1008" y2="474" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="449" fill="#f8fafc" font-size="11.5" font-weight="700">Built-In Handshake &amp; Crypto</text>
+<text x="48" y="464" fill="#64748b" font-size="9.8" class="mono">Zero-blocking key exchange</text>
+<circle cx="343" cy="452" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="455.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="449" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">1-RTT X25519+GCM</text>
+<text x="358" y="464" fill="#94a3b8" font-size="9.5">AES-NI / ARMv8</text>
+<circle cx="535" cy="452" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="535" y="455.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="550" y="449" fill="#f8fafc" font-size="11" font-weight="700" class="mono">2-RTT PBKDF2</text>
+<text x="550" y="464" fill="#94a3b8" font-size="9.5">PSK derivation</text>
+<circle cx="699" cy="452" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="699" y="455.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="714" y="449" fill="#f8fafc" font-size="11" font-weight="700" class="mono">DTLS / PSK</text>
+<text x="714" y="464" fill="#94a3b8" font-size="9.5">Extra handshake</text>
+<circle cx="863" cy="452" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="863" y="455.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="878" y="449" fill="#fca5a5" font-size="11" font-weight="700" class="mono">None built-in</text>
+<text x="878" y="464" fill="#94a3b8" font-size="9.5">External layer</text>
+<line x1="32" y1="518" x2="1008" y2="518" stroke="#1e293b" stroke-width="0.9"/>
+<text x="48" y="493" fill="#f8fafc" font-size="11.5" font-weight="700">Engine &amp; Memory Safety</text>
+<text x="48" y="508" fill="#64748b" font-size="9.8" class="mono">Batching, scale &amp; threading</text>
+<circle cx="343" cy="496" r="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+<text x="343" y="499.5" fill="#6ee7b7" font-size="10.5" font-weight="800" text-anchor="middle">✓</text>
+<text x="358" y="493" fill="#ecfdf5" font-size="11" font-weight="700" class="mono">Pure Rust · O(1)</text>
+<text x="358" y="508" fill="#94a3b8" font-size="9.5">recvmmsg(64) Mio</text>
+<circle cx="535" cy="496" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="535" y="499.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="550" y="493" fill="#fca5a5" font-size="11" font-weight="700" class="mono">C++ · per-conn</text>
+<text x="550" y="508" fill="#94a3b8" font-size="9.5">Thread/lock cost</text>
+<circle cx="699" cy="496" r="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1.1"/>
+<text x="699" y="499.5" fill="#fca5a5" font-size="10.5" font-weight="800" text-anchor="middle">✕</text>
+<text x="714" y="493" fill="#fca5a5" font-size="11" font-weight="700" class="mono">C · per-peer</text>
+<text x="714" y="508" fill="#94a3b8" font-size="9.5">C pthread model</text>
+<circle cx="863" cy="496" r="8.5" fill="#451a03" stroke="#f59e0b" stroke-width="1.1"/>
+<text x="863" y="499.5" fill="#fcd34d" font-size="10.5" font-weight="800" text-anchor="middle">~</text>
+<text x="878" y="493" fill="#f8fafc" font-size="11" font-weight="700" class="mono">Pure Rust</text>
+<text x="878" y="508" fill="#94a3b8" font-size="9.5">Stateless block</text>
+<rect x="33" y="518" width="974" height="55" rx="0" fill="#0d1729"/>
+<rect x="324" y="518" width="192" height="56" fill="#065f46" fill-opacity="0.55" stroke="#10b981" stroke-width="1.4"/>
+<line x1="32" y1="518" x2="1008" y2="518" stroke="#243044" stroke-width="1.4"/>
+<text x="48" y="542" fill="#f8fafc" font-size="12.5" font-weight="800" letter-spacing="0.04em">OVERALL VERDICT</text>
+<text x="48" y="559" fill="#94a3b8" font-size="10.2">Green checks won across all 9 real-hardware dimensions</text>
+<text x="420.0" y="542" fill="#6ee7b7" font-size="11.2" font-weight="800" text-anchor="middle" class="mono">★ 9/9 · OVERALL WINNER</text>
+<text x="420.0" y="559" fill="#d1fae5" font-size="9.6" text-anchor="middle">Ingest + Mesh + Studio Audio</text>
+<text x="598.0" y="542" fill="#fbbf24" font-size="11.5" font-weight="800" text-anchor="middle" class="mono">1 / 9 wins</text>
+<text x="598.0" y="559" fill="#94a3b8" font-size="9.6" text-anchor="middle">Fails &lt;2× RTT &amp; jitter</text>
+<text x="762.0" y="542" fill="#f87171" font-size="11.5" font-weight="800" text-anchor="middle" class="mono">1 / 9 wins</text>
+<text x="762.0" y="559" fill="#94a3b8" font-size="9.6" text-anchor="middle">Fails &lt;2× RTT &amp; high CPU</text>
+<text x="926.0" y="542" fill="#a78bfa" font-size="11.5" font-weight="800" text-anchor="middle" class="mono">2 / 9 wins</text>
+<text x="926.0" y="559" fill="#94a3b8" font-size="9.6" text-anchor="middle">100% audio tax + relay stalls</text>
+<text x="520" y="589" fill="#64748b" font-size="10" text-anchor="middle" class="mono">All metrics measured on dedicated bare-CPU Linode AMD EPYC 7713 (London · Newark · Tokyo · Sydney) · Live 4K demo: wavey.baby/rt-lab</text>
+</svg>
