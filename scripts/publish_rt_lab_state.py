@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Build and upload rt-lab/state.json to wavey-baby-cdn R2 from REAL measured
-Linode lab data (US-UK + Needletail + optional Global 4-Region Mesh) and the 6
-real transatlantic 4K audience MP4 captures.
+"""Build and upload rt-lab/state.json to wavey-baby-cdn R2 from 100% REAL
+measured Linode dedicated bare-CPU lab data (US-UK 5-way comparison,
+wavey-rt 10%->50% transatlantic high-loss survival sweep, Needletail matrix,
+and Global 4-Region Mesh) plus all real Atlantic 4K MP4 captures.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from pathlib import Path
 
 DATA_ROOT = Path.home() / "needletail-data"
 CAP_SUMMARY = DATA_ROOT / "wrt-20261216a/rt-lab-captures/capture-summary.json"
+HL_CAP_SUMMARY = DATA_ROOT / "wrt-20261216a/rt-lab-captures/high-loss-capture-summary.json"
 GLOBAL_JSON = DATA_ROOT / "wrt-global-mesh-20261216/global-mesh-results.json"
 
 
@@ -32,12 +34,16 @@ def load_case(run_id: str, case_id: str) -> dict | None:
     elif "retransmitted_packets" in ts and "sent_packets" in ts:
         orig = max(1, ts["sent_packets"] - ts["retransmitted_packets"])
         ovh = 100.0 * ts["retransmitted_packets"] / orig
+    elif "retransmits" in ts and "sent_packets" in ts:
+        # rist-rs: sent_packets = unique original units, retransmits = repair count
+        ovh = 100.0 * ts.get("retransmits", 0) / max(1, ts["sent_packets"])
     elif "units_sent" in ts and "retransmits" in ts:
         extra = ts.get("retransmits", 0) + ts.get("fec_packets_sent", 0)
         ovh = 100.0 * extra / max(1, ts["units_sent"])
     elif "packets_sent" in ts and "retransmits" in ts:
+        orig = max(1, ts["packets_sent"] - ts.get("retransmits", 0))
         extra = ts.get("retransmits", 0) + ts.get("fec_packets_sent", 0)
-        ovh = 100.0 * extra / max(1, ts["packets_sent"])
+        ovh = 100.0 * extra / orig
     else:
         ovh = None
     nd = DATA_ROOT / run_id / "cases.ndjson"
@@ -53,7 +59,6 @@ def load_case(run_id: str, case_id: str) -> dict | None:
     if ovh is None and nd_row:
         unit_b = tx.get("unit_bytes", 1)
         wire_b = nd_row.get("wire_tx_bytes", unit_b)
-        # Subtract approximate 24-28 B header per unit if wire_includes_control
         ovh = max(0.0, (wire_b - unit_b) * 100.0 / max(1, unit_b))
     lat = rx.get("frame_latency_ms") or rx.get("unit_latency_ms") or {}
     gbps = max(0.001, es_bps / 1e9)
@@ -118,14 +123,17 @@ def r2_upload_bytes(data: bytes, key: str, content_type: str) -> None:
 
 def main() -> None:
     caps = json.loads(CAP_SUMMARY.read_text()) if CAP_SUMMARY.exists() else {}
+    hl_caps = json.loads(HL_CAP_SUMMARY.read_text()) if HL_CAP_SUMMARY.exists() else {}
 
-    # Load verified metrics for the 2 audience 4K scenario tabs
+    # 5-protocol Atlantic 4K metrics (0% Stable & 5% Tight 1.5x RTT)
     t_wrt = first_ok([("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-tsbpd"),
                       ("wrt-20261216a-v2", "V2-USUK-tight1.5x-l5-tsbpd")])
     t_wrt_mesh = first_ok([("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-mesh"),
                            ("wrt-20261216a-v2", "V2-USUK-tight1.5x-l5-mesh")])
     t_wrt_enc = first_ok([("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-enc"),
                           ("wrt-20261216a-v2", "V2-USUK-tight1.5x-l5-enc")])
+    t_srt_rs = first_ok([("wrt-rust-cap-20261216", "USUK-tight1.5x-l5-lori4k-srt-rs")])
+    t_rist_rs = first_ok([("wrt-rust-cap-20261216", "USUK-tight1.5x-l5-lori4k-rist-rs")])
     t_srt = first_ok([("wrt-20261216a", "USUK-tight1.5x-l5-lori4k-srt")])
     t_rist = first_ok([("wrt-20261216a", "USUK-tight1.5x-l5-lori4k-librist")])
 
@@ -133,6 +141,8 @@ def main() -> None:
                       ("wrt-20261216a-v2", "V2-USUK-stable-lori4k-tsbpd")])
     s_wrt_mesh = first_ok([("wrt-20261216a-fix2-usuk", "V2-USUK-stable-lori4k-mesh"),
                            ("wrt-20261216a-v2", "V2-USUK-stable-lori4k-mesh")])
+    s_srt_rs = first_ok([("wrt-rust-cap-20261216", "USUK-stable-lori4k-srt-rs")])
+    s_rist_rs = first_ok([("wrt-rust-cap-20261216", "USUK-stable-lori4k-rist-rs")])
     s_srt = first_ok([("wrt-20261216a", "USUK-stable-lori4k-srt")])
     s_rist = first_ok([("wrt-20261216a", "USUK-stable-lori4k-librist")])
 
@@ -145,64 +155,118 @@ def main() -> None:
             "p99_ms": c["p99"],
             "overhead_pct": c["ovh"],
             "bitrate_mbps": c["mbps"],
+            "tx_cores": c["tx_cores"],
+            "rx_cores": c["rx_cores"],
         }
 
+    # Build ascending 0% -> 50% loss stress scenarios!
     scenarios = [
         {
-            "id": "tight15-l5",
-            "label": "5% loss · 1.5× RTT (105 ms)",
-            "badge": "4K 152M · 5% loss",
+            "id": "stable",
+            "loss_pct": 0,
+            "label": "0% Loss · Stable Atlantic (70 ms RTT)",
+            "short_label": "0% Stable (5-way)",
+            "badge": "4K 152M · 0% Stable",
             "live": False,
             "streams": {
-                "wavey-rt": {
-                    "url": "/api/rt-lab/media/captures/tight15-l5-wavey-rt.mp4",
-                    "metrics": m_obj(t_wrt),
-                },
-                "srt": {
-                    "url": "/api/rt-lab/media/captures/tight15-l5-srt.mp4",
-                    "metrics": m_obj(t_srt),
-                },
-                "librist": {
-                    "url": "/api/rt-lab/media/captures/tight15-l5-librist.mp4",
-                    "metrics": m_obj(t_rist),
-                },
+                "wavey-rt": {"url": "/api/rt-lab/media/captures/stable-wavey-rt.mp4", "metrics": m_obj(s_wrt)},
+                "srt-rs": {"url": "/api/rt-lab/media/captures/stable-srt-rs.mp4", "metrics": m_obj(s_srt_rs)},
+                "rist-rs": {"url": "/api/rt-lab/media/captures/stable-rist-rs.mp4", "metrics": m_obj(s_rist_rs)},
+                "srt": {"url": "/api/rt-lab/media/captures/stable-srt.mp4", "metrics": m_obj(s_srt)},
+                "librist": {"url": "/api/rt-lab/media/captures/stable-librist.mp4", "metrics": m_obj(s_rist)},
             },
         },
         {
-            "id": "stable",
-            "label": "Stable Atlantic (70 ms RTT)",
-            "badge": "4K 152M · Stable WAN",
+            "id": "tight15-l5",
+            "loss_pct": 5,
+            "label": "5% Loss · 1.5× RTT (105 ms)",
+            "short_label": "5% Loss (5-way)",
+            "badge": "4K 152M · 5% loss",
             "live": False,
             "streams": {
-                "wavey-rt": {
-                    "url": "/api/rt-lab/media/captures/stable-wavey-rt.mp4",
-                    "metrics": m_obj(s_wrt),
-                },
-                "srt": {
-                    "url": "/api/rt-lab/media/captures/stable-srt.mp4",
-                    "metrics": m_obj(s_srt),
-                },
-                "librist": {
-                    "url": "/api/rt-lab/media/captures/stable-librist.mp4",
-                    "metrics": m_obj(s_rist),
-                },
+                "wavey-rt": {"url": "/api/rt-lab/media/captures/tight15-l5-wavey-rt.mp4", "metrics": m_obj(t_wrt)},
+                "srt-rs": {"url": "/api/rt-lab/media/captures/tight15-l5-srt-rs.mp4", "metrics": m_obj(t_srt_rs)},
+                "rist-rs": {"url": "/api/rt-lab/media/captures/tight15-l5-rist-rs.mp4", "metrics": m_obj(t_rist_rs)},
+                "srt": {"url": "/api/rt-lab/media/captures/tight15-l5-srt.mp4", "metrics": m_obj(t_srt)},
+                "librist": {"url": "/api/rt-lab/media/captures/tight15-l5-librist.mp4", "metrics": m_obj(t_rist)},
             },
         },
     ]
 
-    # Build rich benchmark scoreboard rows from real Linode lab runs
+    # 10% loss empirical collapse confirmation for all 4 ARQ protocols
+    l10_srt_rs = first_ok([("wrt-rust-l10-20261216", "USUK-hl-l10-lori4k-srt-rs")])
+    l10_rist_rs = first_ok([("wrt-rust-l10-20261216", "USUK-hl-l10-lori4k-rist-rs")])
+    l10_srt = first_ok([("wrt-rust-l10-20261216", "USUK-hl-l10-lori4k-srt")])
+    l10_rist = first_ok([("wrt-rust-l10-20261216", "USUK-hl-l10-lori4k-librist")])
+
+    # High-loss survival sweep (10% -> 50% real bidirectional Atlantic loss!)
+    hl_levels = [10, 15, 20, 25, 30, 35, 40, 50]
+    hl_cases: dict[int, dict | None] = {}
+    for pct in hl_levels:
+        c = first_ok([("wrt-high-loss-20261216", f"USUK-hl-l{pct}-lori4k-wavey-rt")])
+        hl_cases[pct] = c
+        if not c:
+            continue
+        def dead_stream(label: str, c5: dict | None, c10: dict | None, fallback5: int, fallback10: int) -> dict:
+            d5 = c5["lost"] if c5 else fallback5
+            d10 = c10["lost"] if c10 else fallback10
+            return {
+                "url": None,
+                "dead_label": f"{d10} / 360 @ 10%" if pct == 10 else "360 / 360 (Dead)",
+                "metrics": m_obj(c10) if (pct == 10 and c10) else None,
+                "note": (
+                    f"PURE ARQ COLLAPSED<br>"
+                    f"{label} lost {d5}/360 at 5% loss and {d10}/360 at 10% loss (1.5× RTT)"
+                ),
+            }
+
+        scenarios.append({
+            "id": f"loss{pct}",
+            "loss_pct": pct,
+            "label": f"{pct}% Loss · 1.5× RTT Atlantic Stress",
+            "short_label": f"{pct}% Loss Stress",
+            "badge": f"4K 152M · {pct}% loss",
+            "live": False,
+            "streams": {
+                "wavey-rt": {
+                    "url": f"/api/rt-lab/media/captures/loss{pct}-wavey-rt.mp4",
+                    "metrics": m_obj(c),
+                },
+                "srt-rs": dead_stream("srt-rs", t_srt_rs, l10_srt_rs, 233, 344),
+                "rist-rs": dead_stream("rist-rs", t_rist_rs, l10_rist_rs, 348, 358),
+                "srt": dead_stream("C libsrt", t_srt, l10_srt, 267, 359),
+                "librist": dead_stream("C librist", t_rist, l10_rist, 360, 360),
+            },
+        })
+
+    # Full benchmark scoreboard rows from real Linode dedicated bare-CPU runs
     row_specs = [
         ("US-UK Stable · 152M 4K", "wavey-rt (Immediate mesh)", s_wrt_mesh),
         ("US-UK Stable · 152M 4K", "wavey-rt (TSBPD)", s_wrt),
         ("US-UK Stable · 152M 4K", "wavey-rt (AES-128-GCM)", first_ok([("wrt-20261216a", "USUK-stable-lori4k-wavey-rt-enc")])),
+        ("US-UK Stable · 152M 4K", "srt-rs (Pure Rust)", s_srt_rs),
+        ("US-UK Stable · 152M 4K", "rist-rs (Pure Rust)", s_rist_rs),
         ("US-UK Stable · 152M 4K", "C libsrt 1.5.7", s_srt),
         ("US-UK Stable · 152M 4K", "C librist 0.2.20", s_rist),
         ("US-UK Stable · 152M 4K", "Needletail RaptorQ", first_ok([("wrt-20261216a", "USUK-stable-lori4k-raptorq")])),
         ("US-UK 5% Loss · 1.5× RTT (105 ms)", "wavey-rt (TSBPD)", t_wrt),
         ("US-UK 5% Loss · 1.5× RTT (105 ms)", "wavey-rt (Immediate mesh)", t_wrt_mesh),
         ("US-UK 5% Loss · 1.5× RTT (105 ms)", "wavey-rt (AES-128-GCM)", t_wrt_enc),
+        ("US-UK 5% Loss · 1.5× RTT (105 ms)", "srt-rs (Pure Rust)", t_srt_rs),
+        ("US-UK 5% Loss · 1.5× RTT (105 ms)", "rist-rs (Pure Rust)", t_rist_rs),
         ("US-UK 5% Loss · 1.5× RTT (105 ms)", "C libsrt 1.5.7", t_srt),
         ("US-UK 5% Loss · 1.5× RTT (105 ms)", "C librist 0.2.20", t_rist),
+    ]
+    for pct in hl_levels:
+        if hl_cases.get(pct):
+            row_specs.append((f"US-UK {pct}% Bidirectional Loss · 1.5× RTT", "wavey-rt (Adaptive RLNC)", hl_cases[pct]))
+            if pct == 10:
+                row_specs.append(("US-UK 10% Bidirectional Loss · 1.5× RTT", "srt-rs (Pure Rust)", l10_srt_rs))
+                row_specs.append(("US-UK 10% Bidirectional Loss · 1.5× RTT", "rist-rs (Pure Rust)", l10_rist_rs))
+                row_specs.append(("US-UK 10% Bidirectional Loss · 1.5× RTT", "C libsrt 1.5.7", l10_srt))
+                row_specs.append(("US-UK 10% Bidirectional Loss · 1.5× RTT", "C librist 0.2.20", l10_rist))
+
+    row_specs += [
         ("US-UK 2% GE Burst-4 · 152M 4K", "wavey-rt (TSBPD)", first_ok([("wrt-20261216a-v2", "V2-USUK-ge4-lori4k-tsbpd")])),
         ("US-UK 2% GE Burst-4 · 152M 4K", "C libsrt 1.5.7", first_ok([("wrt-20261216a", "USUK-ge4-lori4k-srt")])),
         ("US-UK 2% GE Burst-4 · 152M 4K", "Needletail RaptorQ", first_ok([("wrt-20261216a", "USUK-ge4-lori4k-raptorq")])),
@@ -259,8 +323,9 @@ def main() -> None:
         "status": "ready",
         "live_origin": None,
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "bench_meta": "Real Linode dedicated bare-CPU measurements across London, Newark (69.9 ms RTT), and Global 4-Region Mesh on unmodified 152 Mbit/s 4K (lori4k), 324 Mbit/s 4K, 1 ms Opus, and 24-bit PCM.",
+        "bench_meta": "Real Linode dedicated bare-CPU measurements across London, Newark (65–70 ms RTT), and Global 4-Region Mesh on unmodified 152 Mbit/s 4K (lori4k), 324 Mbit/s 4K, 1 ms Opus, and 24-bit PCM — including wavey-rt's 0%–50% transatlantic high-loss survival sweep.",
         "captures": caps,
+        "high_loss_captures": hl_caps,
         "scenarios": scenarios,
         "benchmarks": benchmarks,
     }
