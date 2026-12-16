@@ -59,7 +59,13 @@ impl RttEstimator {
         } else {
             let err = self.srtt.abs_diff(s);
             self.rttvar = ((self.rttvar as u64 * 3 + err as u64) / 4) as u32;
-            self.srtt = ((self.srtt as u64 * 7 + s as u64) / 8) as u32;
+            // Fast downward convergence if an initial handshake sample was
+            // inflated by startup scheduling jitter, smooth 7/8 otherwise.
+            self.srtt = if s < self.srtt / 2 {
+                ((self.srtt as u64 + s as u64) / 2) as u32
+            } else {
+                ((self.srtt as u64 * 7 + s as u64) / 8) as u32
+            };
             self.min_rtt = self.min_rtt.min(s);
         }
     }

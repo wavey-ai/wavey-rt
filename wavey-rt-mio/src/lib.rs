@@ -491,6 +491,16 @@ impl Engine {
                     }
                     let lat = cfg.latency_us as u32;
                     let fec = cfg.fec_mode != FecMode::Off;
+                    // Reply with ServerHello immediately BEFORE allocating session rings so
+                    // the caller's 1-RTT handshake measurement reflects pure wire RTT!
+                    self.send_server_hello(
+                        from,
+                        hs.peer_conn_id,
+                        server_id,
+                        common.timestamp_us,
+                        lat,
+                        fec,
+                    );
                     let mut sess = Session::new(cfg);
                     sess.paths_mut().add_or_update(0, from, now_us);
                     sess.warm_up();
@@ -501,14 +511,6 @@ impl Engine {
                     e.is_caller = false;
                     e.session = Some(sess);
                     self.accepted.push(server_id);
-                    self.send_server_hello(
-                        from,
-                        hs.peer_conn_id,
-                        server_id,
-                        common.timestamp_us,
-                        lat,
-                        fec,
-                    );
                 }
                 HandshakeKind::ServerHello => {
                     let Some(idx) = self.slot_of(common.conn_id) else {
