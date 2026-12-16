@@ -601,5 +601,14 @@ mod tests {
         assert_eq!(objs[0].payload, big_frame);
         assert_eq!(objs[3].payload, audio_pkt);
         assert!(relay.forwarded_pkts() >= 140);
+        let old_id = objs[0].conn_id;
+        relay.reset_upstream();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !relay.all_downstream_connected() && Instant::now() < deadline {
+            relay.step(Duration::from_millis(1)).unwrap();
+            edge.service(Instant::now()).unwrap();
+        }
+        assert!(relay.all_downstream_connected());
+        assert_ne!(old_id, edge.pop_accepted().unwrap());
     }
 }

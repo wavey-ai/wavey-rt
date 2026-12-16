@@ -3,7 +3,7 @@
 //! - Instant frame-tail loss detection via `frag_count` (eliminates SRT's 41.7 ms tail blind spot)
 //! - Closed-loop Adaptive Sliding-Window Convolutional RLNC FEC + Coded ARQ
 //! - Redundant sub-holdoff NAKs + asymmetric RTT readouts + 1-second min-delay crystal drift
-//! - Single-pass AES-128-GCM AEAD + 1-RTT X25519 handshake
+//! - AES-128-GCM with preconfigured directional keys
 //! - Native Connection-ID multipath bonding & zero-copy `recv_with` delivery
 
 use crate::crypto::{SessionCrypto, AEAD_TAG_LEN};
@@ -185,10 +185,14 @@ pub struct DeliveredPacket {
 /// Session statistics snapshot.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SessionStats {
-    /// Datagrams accepted by the UDP socket (Engine only).
+    /// Session datagrams the socket accepted, including feedback and path
+    /// duplicates. Excludes handshake messages. Engine only.
     pub wire_sent: u64,
+    /// Datagrams lost to socket errors or retry expiry. Engine only.
     pub wire_dropped: u64,
+    /// Frame or unit requests this session refused. Engine only.
     pub enqueue_rejected: u64,
+    /// Arrivals beyond the receive window before a safe restart.
     pub out_of_window: u64,
     pub pkts_sent: u64,
     pub bytes_sent: u64,
@@ -516,7 +520,7 @@ impl Session {
     /// Queues a complete video or audio frame, automatically fragmenting it
     /// into `SourceData` packets carrying `(frame_id, frag_idx, frag_count,
     /// priority)`. Returns the number of fragments queued, or `None` if the
-    /// send buffer lacks space.
+    /// send buffer lacks space or the frame exceeds 65535 fragments.
     pub fn send_frame(
         &mut self,
         now_us: u64,
@@ -2124,6 +2128,12 @@ impl Session {
         let mut t: Option<u64> = None;
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
 
+        if self.cfg.delivery_mode == DeliveryMode::Immediate && self.buffered > 0 {
+            let head = &self.rcv_ring[self.rcv_start as usize & self.rcv_mask];
+            if head.occupied && head.seq == self.rcv_start && !head.dropped {
+                return Some(now_us);
+            }
+        }
         if !self.ctrl_queue.is_empty() || self.fb_pending_immediate {
             return Some(now_us);
         }
@@ -2182,11 +2192,7 @@ impl Session {
             let idx = (self.rcv_start as usize) & self.rcv_mask;
             let s = &self.rcv_ring[idx];
             if s.occupied && !s.dropped && s.seq == self.rcv_start {
-                if self.cfg.delivery_mode == DeliveryMode::Immediate {
-                    min(now_us);
-                } else {
-                    min(self.playout.delivery_time_us(s.meta.timestamp_us).max(0) as u64);
-                }
+                min(self.playout.delivery_time_us(s.meta.timestamp_us).max(0) as u64);
             } else if let Some(h) = self.holes.values().next() {
                 min(h.deadline_us.max(0) as u64);
             }

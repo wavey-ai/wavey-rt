@@ -68,6 +68,13 @@ pub fn poll_deadline(
 pub const DEFAULT_UDP_BUF_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum datagrams read per socket per `service()` pass.
 const MAX_READ_PER_PASS: usize = 2048;
+// Linux issues up to two batch writes per session. Portable sockets need
+// a system call per packet. Hand control back sooner for audio and reads.
+const MAX_SEND_PER_SESSION: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    128
+} else {
+    32
+};
 /// Handshake retry cadence (50 ms).
 const HS_RETRY_US: u64 = 50_000;
 
@@ -731,7 +738,7 @@ impl Engine {
 
         // Retry the retained suffix first. Each session gets at most one
         // turn per pass even if its next deadline is already due.
-        if self.blocked || self.outbox.deadline().is_some() {
+        if self.blocked || !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
         }
         while let Some(&(due, idx)) = self.deadlines.first() {
@@ -759,7 +766,7 @@ impl Engine {
             }
             self.refresh(idx, now_us);
         }
-        if !self.blocked && self.outbox.deadline().is_some() {
+        if !self.blocked && !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
         }
         Ok(())
@@ -852,7 +859,7 @@ impl Engine {
     }
 
     fn stage(&mut self, idx: usize, now: u64) -> io::Result<()> {
-        for _ in 0..128 {
+        for _ in 0..MAX_SEND_PER_SESSION {
             if self.outbox.full() {
                 self.flush_pending(now)?;
                 if self.blocked {

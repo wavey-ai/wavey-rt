@@ -288,6 +288,9 @@ impl Outbox {
     pub fn advance(&mut self) {
         self.end += 1;
     }
+    pub fn is_empty(&self) -> bool {
+        self.head == self.end
+    }
     pub fn full(&self) -> bool {
         self.end == BATCH
     }
@@ -355,6 +358,35 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permanent_error_drops_only_the_failed_packet() {
+        let mut q = Outbox::new();
+        for id in 1..=2 {
+            q.slot().id = id;
+            q.slot().expires = 10;
+            q.advance();
+        }
+        let mut outcomes = Vec::new();
+        let error = q
+            .flush(
+                1,
+                |_| Err(io::ErrorKind::InvalidInput.into()),
+                |p, sent| outcomes.push((p.id, sent)),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!q.is_empty());
+        assert!(q
+            .flush(
+                2,
+                |packets| Ok(packets.len()),
+                |p, sent| outcomes.push((p.id, sent))
+            )
+            .unwrap());
+        assert!(q.is_empty());
+        assert_eq!(outcomes, [(1, false), (2, true)]);
+    }
+
     #[test]
     fn partial_send_retries_suffix_and_expires_individually() {
         let mut q = Outbox::new();
