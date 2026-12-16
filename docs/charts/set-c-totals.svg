@@ -1,36 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 340" width="860" height="340">
-  <rect x="0.5" y="0.5" width="859" height="339" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
-  <text x="28" y="38" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0F172A">Total Set C bad frames (4K 24fps, 80 Mbit/s, 6 tight-latency cells)</text>
-  <text x="28" y="60" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Lower is better. Sum of corrupted or dropped frames across 2,148 total frames (358 per cell).</text>
-  <line x1="190.0" y1="85" x2="190.0" y2="305" stroke="#E2E8F0" stroke-dasharray="3 3"/>
-  <text x="190.0" y="323" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">0</text>
-  <line x1="315.0" y1="85" x2="315.0" y2="305" stroke="#E2E8F0" stroke-dasharray="3 3"/>
-  <text x="315.0" y="323" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">150</text>
-  <line x1="440.0" y1="85" x2="440.0" y2="305" stroke="#E2E8F0" stroke-dasharray="3 3"/>
-  <text x="440.0" y="323" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">300</text>
-  <line x1="565.0" y1="85" x2="565.0" y2="305" stroke="#E2E8F0" stroke-dasharray="3 3"/>
-  <text x="565.0" y="323" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">450</text>
-  <line x1="690.0" y1="85" x2="690.0" y2="305" stroke="#E2E8F0" stroke-dasharray="3 3"/>
-  <text x="690.0" y="323" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">600</text>
-  <text x="175" y="113" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0F172A">libsrt (sim)</text>
-  <rect x="190" y="95" width="485.8" height="26" rx="5" fill="#94A3B8"/>
-  <text x="685.8" y="112" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#0F172A">583</text>
-  <text x="723.8" y="112" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">27.1% bad frames</text>
-  <text x="175" y="157" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0F172A">srt-rs (before)</text>
-  <rect x="190" y="139" width="271.7" height="26" rx="5" fill="#64748B"/>
-  <text x="471.7" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#0F172A">326</text>
-  <text x="509.7" y="156" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">15.2% bad frames</text>
-  <text x="175" y="201" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0F172A">av-rs (lab)</text>
-  <rect x="190" y="183" width="55.0" height="26" rx="5" fill="#3B82F6"/>
-  <text x="255.0" y="200" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#0F172A">66</text>
-  <text x="283.0" y="200" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">3.1% bad frames</text>
-  <text x="175" y="245" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#0F172A">srt-rs (upgraded)</text>
-  <rect x="190" y="227" width="43.3" height="26" rx="5" fill="#6366F1"/>
-  <text x="243.3" y="244" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#0F172A">52</text>
-  <text x="271.3" y="244" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">2.4% bad frames</text>
-  <rect x="18" y="265" width="824" height="38" rx="8" fill="#ECFDF5"/>
-  <text x="175" y="289" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#047857">wavey-rt</text>
-  <rect x="190" y="271" width="6.0" height="26" rx="5" fill="#059669"/>
-  <text x="206.0" y="288" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700" fill="#047857">5</text>
-  <text x="224.0" y="288" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" fill="#047857">0.23% bad frames  (-99.1% vs libsrt)</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 290" width="860" height="290">
+  <rect x="0.5" y="0.5" width="859" height="289" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="28" y="38" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0F172A">Real-UDP Set C bad frames: libsrt 1.5.7 vs wavey-rt (80 Mbit/s 4K 24fps)</text>
+  <text x="28" y="60" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#475569">Lower is better. Live C libsrt 1.5.7 and wavey-rt over real UDP sockets through the same impairment proxy.</text>
+  <line x1="230.0" y1="84" x2="230.0" y2="252" stroke="#E2E8F0" stroke-dasharray="3 3"/>
+  <text x="230.0" y="270" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">0</text>
+  <line x1="327.5" y1="84" x2="327.5" y2="252" stroke="#E2E8F0" stroke-dasharray="3 3"/>
+  <text x="327.5" y="270" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">150</text>
+  <line x1="425.0" y1="84" x2="425.0" y2="252" stroke="#E2E8F0" stroke-dasharray="3 3"/>
+  <text x="425.0" y="270" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">300</text>
+  <line x1="522.5" y1="84" x2="522.5" y2="252" stroke="#E2E8F0" stroke-dasharray="3 3"/>
+  <text x="522.5" y="270" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">450</text>
+  <line x1="620.0" y1="84" x2="620.0" y2="252" stroke="#E2E8F0" stroke-dasharray="3 3"/>
+  <text x="620.0" y="270" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">600</text>
+  <text x="215" y="111" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#0F172A">libsrt 1.5.7 (all 6 cells)</text>
+  <rect x="230" y="94" width="369.9" height="24" rx="5" fill="#64748B"/>
+  <text x="609.9" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#0F172A">569</text>
+  <text x="643.9" y="110" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">26.5% bad frames (569 / 2,148)</text>
+  <rect x="18" y="130" width="824" height="36" rx="8" fill="#ECFDF5"/>
+  <text x="215" y="153" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#047857">wavey-rt (all 6 cells)</text>
+  <rect x="230" y="136" width="46.8" height="24" rx="5" fill="#059669"/>
+  <text x="286.8" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#047857">72</text>
+  <text x="312.8" y="152" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#047857">3.35% bad frames (-87.3% vs libsrt 1.5.7)</text>
+  <text x="215" y="195" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#0F172A">libsrt 1.5.7 (1.5x RTT cells)</text>
+  <rect x="230" y="178" width="291.8" height="24" rx="5" fill="#94A3B8"/>
+  <text x="531.8" y="194" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#0F172A">449</text>
+  <text x="565.8" y="194" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">31.4% bad frames (449 / 1,432)</text>
+  <rect x="18" y="214" width="824" height="36" rx="8" fill="#ECFDF5"/>
+  <text x="215" y="237" text-anchor="end" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#047857">wavey-rt (1.5x RTT cells)</text>
+  <rect x="230" y="220" width="5.0" height="24" rx="5" fill="#047857"/>
+  <text x="245.0" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#047857">3</text>
+  <text x="263.0" y="236" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#047857">0.21% bad frames (-99.3% vs libsrt 1.5.7)</text>
 </svg>

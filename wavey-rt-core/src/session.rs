@@ -624,7 +624,15 @@ impl Session {
         } else {
             rto.max(4_000)
         };
-        let due = self.snd_tail_last_us.saturating_add(wait).min(latest);
+        let min_gap = if self.snd_tail_probes == 0 {
+            (self.rtt.srtt_us() as u64 / 2).max(FEEDBACK_INTERVAL_US + 6_000)
+        } else {
+            (self.rtt.srtt_us() as u64 / 2).max(4_000)
+        };
+        let due = self
+            .snd_tail_last_us
+            .saturating_add(wait)
+            .min(latest.max(self.snd_tail_last_us.saturating_add(min_gap)));
         if due >= deadline {
             return None;
         }

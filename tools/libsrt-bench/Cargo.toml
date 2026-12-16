@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "libsrt-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wavey-rt-core = { path = "../../wavey-rt-core" }
+wavey-rt-mio = { path = "../../wavey-rt-mio" }
+mio = { version = "1", features = ["os-poll", "net"] }
+libc = "0.2"
+socket2 = "0.5"
