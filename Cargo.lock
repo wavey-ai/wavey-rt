@@ -523,7 +523,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wavey-rt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mio",
  "socket2",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "wavey-rt-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "wavey-rt-mio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "mio",

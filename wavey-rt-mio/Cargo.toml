@@ -16,7 +16,7 @@ description = "Non-blocking Mio UDP engine for wavey-rt (batching, multipath, Fe
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
 socket2 = { version = "0.6", features = ["all"] }
-wavey-rt-core = { version = "0.1.0", path = "../wavey-rt-core" }
+wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
