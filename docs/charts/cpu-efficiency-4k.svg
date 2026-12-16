@@ -1,67 +1,79 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430">
-<defs><style>
-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-</style></defs>
-<rect width="920" height="430" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
-<text x="28" y="34" fill="#f0f6fc" font-size="18" font-weight="700">4K Video Total CPU Cost (TX + RX Cores, Lower is Better)</text>
-<text x="28" y="55" fill="#8b949e" font-size="12.5">Real Linode dedicated EPYC · AES-128-GCM encrypted wavey-rt beats unencrypted C libsrt, C librist, and RaptorQ</text>
-<rect x="28" y="65" width="11" height="11" rx="2" fill="#22c55e"/>
-<text x="44" y="74" fill="#f0f6fc" font-size="11.5" font-weight="600">wavey-rt (clear)</text>
-<rect x="173.2" y="65" width="11" height="11" rx="2" fill="#10b981"/>
-<text x="189.2" y="74" fill="#f0f6fc" font-size="11.5" font-weight="600">wavey-rt (AES-GCM)</text>
-<rect x="332.79999999999995" y="65" width="11" height="11" rx="2" fill="#f59e0b"/>
-<text x="348.79999999999995" y="74" fill="#f0f6fc" font-size="11.5" font-weight="600">C libsrt 1.5.7</text>
-<rect x="463.59999999999997" y="65" width="11" height="11" rx="2" fill="#ef4444"/>
-<text x="479.59999999999997" y="74" fill="#f0f6fc" font-size="11.5" font-weight="600">C librist 0.2.20</text>
-<rect x="608.8" y="65" width="11" height="11" rx="2" fill="#8b5cf6"/>
-<text x="624.8" y="74" fill="#f0f6fc" font-size="11.5" font-weight="600">Needletail RaptorQ</text>
-<line x1="78" y1="354.0" x2="890" y2="354.0" stroke="#21262d" stroke-width="1"/>
-<text x="68" y="358.0" fill="#8b949e" font-size="11" text-anchor="end" class="mono">0.00</text>
-<line x1="78" y1="300.8" x2="890" y2="300.8" stroke="#21262d" stroke-width="1"/>
-<text x="68" y="304.8" fill="#8b949e" font-size="11" text-anchor="end" class="mono">0.08</text>
-<line x1="78" y1="247.6" x2="890" y2="247.6" stroke="#21262d" stroke-width="1"/>
-<text x="68" y="251.6" fill="#8b949e" font-size="11" text-anchor="end" class="mono">0.16</text>
-<line x1="78" y1="194.4" x2="890" y2="194.4" stroke="#21262d" stroke-width="1"/>
-<text x="68" y="198.4" fill="#8b949e" font-size="11" text-anchor="end" class="mono">0.24</text>
-<line x1="78" y1="141.2" x2="890" y2="141.2" stroke="#21262d" stroke-width="1"/>
-<text x="68" y="145.2" fill="#8b949e" font-size="11" text-anchor="end" class="mono">0.32</text>
-<line x1="78" y1="88.0" x2="890" y2="88.0" stroke="#21262d" stroke-width="1"/>
-<text x="68" y="92.0" fill="#8b949e" font-size="11" text-anchor="end" class="mono">0.40</text>
-<text x="18" y="221.0" fill="#8b949e" font-size="11.5" text-anchor="middle" transform="rotate(-90 18 221.0)">Combined TX + RX CPU Cores</text>
-<rect x="110.5" y="279.9" width="36.3" height="74.1" rx="3" fill="#22c55e"/>
-<text x="128.7" y="273.9" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.111</text>
-<rect x="152.8" y="261.0" width="36.3" height="93.0" rx="3" fill="#10b981"/>
-<text x="171.0" y="255.0" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.140</text>
-<rect x="195.2" y="249.3" width="36.3" height="104.7" rx="3" fill="#f59e0b"/>
-<text x="213.3" y="243.3" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.157</text>
-<rect x="237.5" y="199.8" width="36.3" height="154.2" rx="3" fill="#ef4444"/>
-<text x="255.7" y="193.8" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.232</text>
-<rect x="279.8" y="220.8" width="36.3" height="133.2" rx="3" fill="#8b5cf6"/>
-<text x="298.0" y="214.8" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.200</text>
-<text x="213.3" y="378.0" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="middle">Atlantic 152M Clean</text>
-<rect x="381.1" y="259.7" width="36.3" height="94.3" rx="3" fill="#22c55e"/>
-<text x="399.3" y="253.7" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.142</text>
-<rect x="423.5" y="241.7" width="36.3" height="112.3" rx="3" fill="#10b981"/>
-<text x="441.7" y="235.7" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.169</text>
-<rect x="465.8" y="215.0" width="36.3" height="139.0" rx="3" fill="#f59e0b"/>
-<text x="484.0" y="209.0" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.209</text>
-<rect x="508.2" y="196.3" width="36.3" height="157.7" rx="3" fill="#ef4444"/>
-<text x="526.3" y="190.3" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.237</text>
-<rect x="550.5" y="181.7" width="36.3" height="172.3" rx="3" fill="#8b5cf6"/>
-<text x="568.7" y="175.7" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.259</text>
-<text x="484.0" y="378.0" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="middle">Atlantic 152M 5% (1.5×)</text>
-<rect x="651.8" y="232.0" width="36.3" height="122.0" rx="3" fill="#22c55e"/>
-<text x="670.0" y="226.0" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.183</text>
-<rect x="694.2" y="213.1" width="36.3" height="140.9" rx="3" fill="#10b981"/>
-<text x="712.3" y="207.1" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.212</text>
-<rect x="736.5" y="195.4" width="36.3" height="158.6" rx="3" fill="#f59e0b"/>
-<text x="754.7" y="189.4" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.238</text>
-<rect x="778.8" y="131.5" width="36.3" height="222.5" rx="3" fill="#ef4444"/>
-<text x="797.0" y="125.5" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.335</text>
-<rect x="821.2" y="109.8" width="36.3" height="244.2" rx="3" fill="#8b5cf6"/>
-<text x="839.3" y="103.8" fill="#f0f6fc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.367</text>
-<text x="754.7" y="378.0" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="middle">Needletail 324M Clean</text>
-<line x1="78" y1="354" x2="890" y2="354" stroke="#30363d" stroke-width="1.5"/>
-<text x="28" y="414" fill="#8b949e" font-size="11">Every bar is a direct real Linode measurement (152M lori4k London-&gt;Newark &amp; 324M 2160p320). wavey-rt AES-128-GCM uses 32–42% less CPU than unencrypted RaptorQ.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 444" width="1040" height="444">
+<defs><style>text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace; }</style><linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="55%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#3b82f6"/></linearGradient><linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1220"/><stop offset="100%" stop-color="#0b0f17"/></linearGradient><linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#0891b2"/></linearGradient><linearGradient id="amberGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#d97706"/></linearGradient><linearGradient id="redGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f87171"/><stop offset="100%" stop-color="#dc2626"/></linearGradient><linearGradient id="violetGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#a78bfa"/><stop offset="100%" stop-color="#7c3aed"/></linearGradient><marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981"/></marker><marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#06b6d4"/></marker><marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/></marker></defs>
+<rect width="1040" height="444" rx="14" fill="#0b0f17" stroke="#243044" stroke-width="1.2"/>
+<rect x="1" y="1" width="1038" height="4" rx="2" fill="url(#accentBar)"/>
+<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">4K Video CPU Cost: Encrypted wavey-rt Beats Unencrypted Rivals</text>
+<text x="32" y="59" fill="#94a3b8" font-size="12.5">Stacked TX (bottom solid) + RX (top lighter) dedicated AMD EPYC cores · Lower is better · 152 Mbit/s Atlantic &amp; 324 Mbit/s Needletail</text>
+<rect x="736.0" y="22.0" width="272.0" height="22" rx="11" fill="#134e4a" stroke="#14b8a6" stroke-width="1"/><text x="872.0" y="36.5" fill="#5eead4" font-size="11" font-weight="700" text-anchor="middle" class="mono">AES-GCM FASTER THAN CLEARTEXT</text>
+<rect x="32" y="75" width="12" height="12" rx="2.5" fill="#10b981"/>
+<text x="49" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">wavey-rt (clear)</text>
+<rect x="175.6" y="75" width="12" height="12" rx="2.5" fill="#14b8a6"/>
+<text x="192.6" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">wavey-rt (AES-128-GCM)</text>
+<rect x="361.79999999999995" y="75" width="12" height="12" rx="2.5" fill="#f59e0b"/>
+<text x="378.79999999999995" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">C libsrt 1.5.7</text>
+<rect x="491.19999999999993" y="75" width="12" height="12" rx="2.5" fill="#ef4444"/>
+<text x="508.19999999999993" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">C librist 0.2.20</text>
+<rect x="634.8" y="75" width="12" height="12" rx="2.5" fill="#8b5cf6"/>
+<text x="651.8" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">Needletail RaptorQ</text>
+<rect x="32" y="98" width="976" height="312" rx="10" fill="#111827" stroke="#243044" stroke-width="1.1"/>
+<line x1="92" y1="358.0" x2="980" y2="358.0" stroke="#1e293b" stroke-width="1"/>
+<text x="82" y="362.0" fill="#64748b" font-size="11" text-anchor="end" class="mono">0.00c</text>
+<line x1="92" y1="301.0" x2="980" y2="301.0" stroke="#1e293b" stroke-width="1"/>
+<text x="82" y="305.0" fill="#64748b" font-size="11" text-anchor="end" class="mono">0.10c</text>
+<line x1="92" y1="244.0" x2="980" y2="244.0" stroke="#1e293b" stroke-width="1"/>
+<text x="82" y="248.0" fill="#64748b" font-size="11" text-anchor="end" class="mono">0.20c</text>
+<line x1="92" y1="187.0" x2="980" y2="187.0" stroke="#1e293b" stroke-width="1"/>
+<text x="82" y="191.0" fill="#64748b" font-size="11" text-anchor="end" class="mono">0.30c</text>
+<line x1="92" y1="130.0" x2="980" y2="130.0" stroke="#1e293b" stroke-width="1"/>
+<text x="82" y="134.0" fill="#64748b" font-size="11" text-anchor="end" class="mono">0.40c</text>
+<rect x="129.0" y="294.5" width="38.0" height="18.5" rx="3.5" fill="#34d399" fill-opacity="0.72"/>
+<rect x="129.0" y="311.0" width="38.0" height="47.0" rx="2" fill="#10b981"/>
+<text x="148.0" y="288.5" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.111</text>
+<rect x="175.0" y="278.3" width="38.0" height="28.7" rx="3.5" fill="#5eead4" fill-opacity="0.72"/>
+<rect x="175.0" y="305.0" width="38.0" height="53.0" rx="2" fill="#14b8a6"/>
+<text x="194.0" y="272.3" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.140</text>
+<rect x="221.0" y="268.3" width="38.0" height="27.3" rx="3.5" fill="#fbbf24" fill-opacity="0.72"/>
+<rect x="221.0" y="293.5" width="38.0" height="64.5" rx="2" fill="#f59e0b"/>
+<text x="240.0" y="262.3" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.157</text>
+<rect x="267.0" y="225.8" width="38.0" height="75.9" rx="3.5" fill="#f87171" fill-opacity="0.72"/>
+<rect x="267.0" y="299.7" width="38.0" height="58.3" rx="2" fill="#ef4444"/>
+<text x="286.0" y="219.8" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.232</text>
+<rect x="313.0" y="243.8" width="38.0" height="33.6" rx="3.5" fill="#a78bfa" fill-opacity="0.72"/>
+<rect x="313.0" y="275.4" width="38.0" height="82.6" rx="2" fill="#8b5cf6"/>
+<text x="332.0" y="237.8" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.200</text>
+<text x="240.0" y="384.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="middle">Atlantic 152M Clean (70 ms RTT)</text>
+<rect x="425.0" y="277.2" width="38.0" height="23.9" rx="3.5" fill="#34d399" fill-opacity="0.72"/>
+<rect x="425.0" y="299.1" width="38.0" height="58.9" rx="2" fill="#10b981"/>
+<text x="444.0" y="271.2" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.142</text>
+<rect x="471.0" y="261.8" width="38.0" height="35.0" rx="3.5" fill="#5eead4" fill-opacity="0.72"/>
+<rect x="471.0" y="294.8" width="38.0" height="63.2" rx="2" fill="#14b8a6"/>
+<text x="490.0" y="255.8" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.169</text>
+<rect x="517.0" y="238.9" width="38.0" height="42.2" rx="3.5" fill="#fbbf24" fill-opacity="0.72"/>
+<rect x="517.0" y="279.1" width="38.0" height="78.9" rx="2" fill="#f59e0b"/>
+<text x="536.0" y="232.9" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.209</text>
+<rect x="563.0" y="222.8" width="38.0" height="75.8" rx="3.5" fill="#f87171" fill-opacity="0.72"/>
+<rect x="563.0" y="296.6" width="38.0" height="61.4" rx="2" fill="#ef4444"/>
+<text x="582.0" y="216.8" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.237</text>
+<rect x="609.0" y="210.3" width="38.0" height="61.1" rx="3.5" fill="#a78bfa" fill-opacity="0.72"/>
+<rect x="609.0" y="269.4" width="38.0" height="88.6" rx="2" fill="#8b5cf6"/>
+<text x="628.0" y="204.3" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.259</text>
+<text x="536.0" y="384.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="middle">Atlantic 152M @ 5% Loss</text>
+<rect x="721.0" y="253.4" width="38.0" height="30.0" rx="3.5" fill="#34d399" fill-opacity="0.72"/>
+<rect x="721.0" y="281.4" width="38.0" height="76.6" rx="2" fill="#10b981"/>
+<text x="740.0" y="247.4" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.183</text>
+<rect x="767.0" y="237.2" width="38.0" height="35.0" rx="3.5" fill="#5eead4" fill-opacity="0.72"/>
+<rect x="767.0" y="270.3" width="38.0" height="87.7" rx="2" fill="#14b8a6"/>
+<text x="786.0" y="231.2" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.212</text>
+<rect x="813.0" y="222.1" width="38.0" height="38.0" rx="3.5" fill="#fbbf24" fill-opacity="0.72"/>
+<rect x="813.0" y="258.0" width="38.0" height="100.0" rx="2" fill="#f59e0b"/>
+<text x="832.0" y="216.1" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.238</text>
+<rect x="859.0" y="167.3" width="38.0" height="99.8" rx="3.5" fill="#f87171" fill-opacity="0.72"/>
+<rect x="859.0" y="265.1" width="38.0" height="92.9" rx="2" fill="#ef4444"/>
+<text x="878.0" y="161.3" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.335</text>
+<rect x="905.0" y="148.7" width="38.0" height="49.5" rx="3.5" fill="#a78bfa" fill-opacity="0.72"/>
+<rect x="905.0" y="196.1" width="38.0" height="161.9" rx="2" fill="#8b5cf6"/>
+<text x="924.0" y="142.7" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">0.367</text>
+<text x="832.0" y="384.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="middle">Needletail 324M 4K Clean</text>
+<line x1="92" y1="358" x2="980" y2="358" stroke="#243044" stroke-width="1.3"/>
+<text x="32" y="430" fill="#94a3b8" font-size="11">Bottom solid bar = Sender TX cores · Top lighter cap = Receiver RX cores. At 324 Mbit/s clean, AES-GCM wavey-rt (0.212c) beats unencrypted libsrt (0.238c), librist (0.335c), and RaptorQ (0.367c).</text>
 </svg>

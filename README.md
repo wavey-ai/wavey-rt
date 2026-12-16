@@ -1,31 +1,60 @@
-# wavey-rt
+<p align="center">
+  <img src="docs/charts/hero-scorecard.svg" alt="wavey-rt Real Linode Global Benchmark Scorecard" width="100%" />
+</p>
 
-A pure-Rust real-time media transport built to replace C SRT, C RIST, and RaptorQ block FEC with a single protocol for broadcast 4K contribution, multi-hop intercontinental 4K mesh relays, and ultra-low-latency audio (`1 ms Opus Custom`, `2.5 ms Opus`, and `48 kHz 24-bit PCM`).
-
-**Live 4K Atlantic Audience Viewer:** [https://wavey.baby/rt-lab/](https://wavey.baby/rt-lab/) — watch the exact same unmodified `152 Mbit/s` 4K master video after crossing the Atlantic from London to Newark over `wavey-rt`, C `libsrt 1.5.7`, and C `librist 0.2.20` side by side.
-
----
-
-## Why one protocol beats all three
-
-Broadcast and live mesh systems normally stitch together three separate stacks — SRT or RIST at contribution ingest, RaptorQ per-object block FEC across the backbone, and a separate low-latency audio path — because each legacy design hits a hard wall:
-
-- **SRT & RIST (pure ARQ)** fall off a cliff whenever latency drops below `2× RTT` under packet loss, because one lost retransmission misses the playout deadline. On real 152 Mbit/s 4K across the Atlantic at `1.5× RTT` (`105 ms`) and `5%` loss, C `libsrt 1.5.7` loses `267 / 360` frames and C `librist 0.2.20` collapses completely (`360 / 360` lost).
-- **RaptorQ block FEC** forces every relay hop to reassemble and re-encode whole frames, pays a `2.5–3.1%` clean-link tax on video, requires `+100%` overhead to protect single-packet `1 ms Opus` / `24-bit PCM` audio (`K = 1`), and burns `0.60–0.77` cores per hop decoding 4K frames under loss.
-
-`wavey-rt` combines a **24-byte wire header**, **zero-allocation Mio + `recvmmsg(64)`/`sendmmsg(64)` engine**, **1-RTT X25519 + AES-128-GCM encryption**, **asymmetric holdoff + coded GF(256) ARQ**, and **adaptive sliding-window RLNC** that stays at **`0.00%` overhead on clean links** and engages in-flight `0-RTT` repair only when loss or tight latency demands it.
+<p align="center">
+  <a href="https://wavey.baby/rt-lab/"><strong>Watch the Live 4K Atlantic Comparison (wavey-rt vs SRT vs RIST)</strong></a> ·
+  <a href="benchmarks/2026-12-16-global-linode/">Raw Linode Benchmark CSVs</a> ·
+  <a href="#quick-start">Quick Start</a>
+</p>
 
 ---
 
-## Measured Linode Lab Results (100% Real Hardware, Zero Simulated Data)
+**`wavey-rt`** is a pure-Rust real-time media transport engineered to replace **C `libsrt`**, **C `librist`**, and **RaptorQ block FEC** with one protocol across:
+- **Broadcast 4K/8K contribution ingest** (fixed TSBPD playout buffer or ultra-low-latency immediate delivery)
+- **Multi-hop intercontinental 4K mesh relays** (zero-copy packet-level cut-through forwarding)
+- **Ultra-low-latency studio & live audio** (`1 ms Opus Custom`, `2.5 ms Opus`, and `48 kHz 24-bit` lossless PCM)
 
-All benchmarks below were executed on dedicated bare-CPU Linode AMD EPYC 7713 nodes (`0.0%` CPU steal, `chrony` synced within `0.33 ms`) across **London (`gb-lon`)**, **Newark (`us-east`)**, **Tokyo (`ap-northeast`)**, and **Sydney (`ap-southeast`)** using unmodified `152.1 Mbit/s` 4K (`lori4k`), `324 Mbit/s` 4K (`2160p320`), `1 ms Opus Custom`, `2.5 ms Opus`, and `48 kHz 24-bit PCM`.
+> **See it with your own eyes:** Open **[https://wavey.baby/rt-lab/](https://wavey.baby/rt-lab/)** to inspect the exact same unmodified **`152.1 Mbit/s` 4K** master video after crossing the Atlantic from London to Newark (`70 ms` RTT, `5%` loss, `105 ms` budget) over `wavey-rt` (`0` dropped packets out of `207,684`), C `libsrt 1.5.7` (heavy corruption), and C `librist 0.2.20` (total stream collapse).
 
-Raw CSVs and methodology: [`benchmarks/2026-12-16-global-linode/`](benchmarks/2026-12-16-global-linode/).
+---
 
-### 1. Tight 1.5× RTT 5% Loss Cliff — 4K Video
+## Why One Protocol Beats All Three
 
-![Tight 1.5x RTT 5% Loss Cliff](docs/charts/usuk-tight-cliff.svg)
+<p align="center">
+  <img src="docs/charts/how-it-works.svg" alt="Legacy 3-protocol stack vs unified wavey-rt pipeline" width="100%" />
+</p>
+
+Broadcast pipelines usually stitch three separate protocols together because each legacy transport hits a hard physics or CPU limit:
+
+1. **SRT & RIST (pure ARQ)** require at least `2–3× RTT` of playout buffer under loss. As soon as latency drops to `1.5× RTT` (`105 ms` across the Atlantic), a single lost retransmission misses its deadline and the stream falls off a cliff.
+2. **RaptorQ block FEC** encodes whole frames into fixed blocks (`K` source symbols). Every relay hop must wait for a full frame, solve a large linear system, and re-encode before forwarding. On clean links it still pays a `2.5–3.1%` repair tax, and on single-packet `1 ms Opus` or `24-bit PCM` audio (`K = 1`) it has to duplicate **every single packet (`+100%` overhead)**—and still loses bursts when both copies drop back-to-back.
+3. **`wavey-rt`** keeps overhead at **`0.00%` on clean links**, pairs **asymmetric-RTT coded GF(256) ARQ** with **adaptive sliding-window RLNC** (`W = 32` for audio, `W = 64` for 4K video) that repairs drops in flight at `0 RTT`, and forwards fragments cut-through at intermediate relays (`< 0.2 ms` hop latency).
+
+---
+
+## The 4-Continent Real Hardware Testbed
+
+Every chart and table in this README comes **100% from dedicated bare-CPU Linode AMD EPYC 7713 instances** (`0.0%` CPU steal, `chrony` NTP offset `< 0.33 ms`, zero simulated numbers) running real unmodified `152.1 Mbit/s` 4K (`lori4k`), `324 Mbit/s` 4K (`2160p320`), `1 ms Opus`, `2.5 ms Opus`, and `48 kHz 24-bit PCM`.
+
+<p align="center">
+  <img src="docs/charts/global-mesh-map.svg" alt="Real 4-continent Linode intercontinental testbed map" width="100%" />
+</p>
+
+---
+
+## 1. Broadcast 4K Ingest: Tight 1.5× RTT Cliff & Jitter Storm
+
+<p align="center">
+  <img src="docs/charts/usuk-tight-cliff.svg" alt="Tight 1.5x RTT 5% packet loss cliff and Set E jitter storm" width="100%" />
+</p>
+
+**What this shows:**
+- **Zero lost frames at the `1.5× RTT` cliff:** Across the real Atlantic (`152 Mbit/s` 4K, `70 ms` RTT, `105 ms` latency, `5%` loss) as well as Needletail Set C (`30 ms` and `250 ms` RTT), `wavey-rt` delivers **`0 / 360` lost frames** (including with **AES-128-GCM encryption** enabled on the Atlantic and `p50 43.0 ms` in Immediate Mesh mode). C `libsrt 1.5.7` loses **`64–81%` of all frames (`231–291 / 360`)** and C `librist 0.2.20` suffers **`100%` collapse (`360 / 360`)**.
+- **Immune to jitter storms (`31×` lower overhead):** Under `±5 ms` normal jitter at `161 Mbit/s` (Set E, `1%` loss), `wavey-rt`'s adaptive reorder detector holds NAKs just long enough for reordered packets to arrive—keeping overhead at **`1.71%`** (`0.088` TX cores) while C `libsrt` panics into **`52.89%`** overhead (`0.236` TX cores) and C `librist` burns **`26.20%`** while still losing `10 / 360` frames.
+
+<details>
+<summary><strong>Full 4K Tight-Cliff & Jitter Measurements (Real Linode Data)</strong></summary>
 
 | Scenario | Protocol | Lost / 360 | p50 (ms) | p99 (ms) | Repair Ovh | TX Cores | RX Cores |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -42,12 +71,26 @@ Raw CSVs and methodology: [`benchmarks/2026-12-16-global-linode/`](benchmarks/20
 | Needletail Set C · 250 ms RTT · 5% · 375 ms | C libsrt 1.5.7 | 231 / 360 | 500.7 | 501.3 | 5.72% | 0.074 | 0.029 |
 | Needletail Set C · 250 ms RTT · 5% · 375 ms | C librist 0.2.20 | 360 / 360 | — | — | 5.02% | 0.053 | 0.063 |
 | Needletail Set C · 250 ms RTT · 5% · 375 ms | Needletail RaptorQ | 0 / 360 | 131.2 | 137.2 | 13.78% | 0.062 | 0.042 |
+| **Needletail Set E · ±5 ms Jitter · 161M · 1%** | **wavey-rt** | 1 / 360 | 121.4 | 123.5 | **1.71%** | **0.088** | 0.110 |
+| Needletail Set E · ±5 ms Jitter · 161M · 1% | C libsrt 1.5.7 | 0 / 360 | 126.2 | 127.0 | 52.89% | 0.236 | 0.077 |
+| Needletail Set E · ±5 ms Jitter · 161M · 1% | C librist 0.2.20 | 10 / 360 | 125.9 | 128.8 | 26.20% | 0.104 | 0.155 |
+
+</details>
 
 ---
 
-### 2. 4K CPU Efficiency, Clean Latency, and Jitter Resilience
+## 2. 4K CPU Efficiency: Encrypted `wavey-rt` Beats Unencrypted Rivals
 
-![4K CPU Efficiency](docs/charts/cpu-efficiency-4k.svg)
+<p align="center">
+  <img src="docs/charts/cpu-efficiency-4k.svg" alt="4K video stacked TX + RX CPU cost comparison" width="100%" />
+</p>
+
+**What this shows:**
+- **Encryption for less than cleartext:** Using Linux `recvmmsg(64)` / `sendmmsg(64)` batching, a flat power-of-2 ring buffer, and hardware AES-NI/ARMv8-AES, **AES-128-GCM encrypted `wavey-rt`** consumes **`0.140` total cores** at `152 Mbit/s` Atlantic and **`0.212` total cores** at `324 Mbit/s`—beating **unencrypted** C `libsrt 1.5.7` (`0.157` / `0.238` cores), C `librist 0.2.20` (`0.232` / `0.335` cores), and Needletail RaptorQ (`0.200` / `0.367` cores).
+- **Speed-of-light clean Atlantic delivery:** In Immediate Mesh mode across London → Newark (`35 ms` one-way fiber propagation), `wavey-rt` delivers `152 Mbit/s` 4K at **`p50 39.9 ms` / `p99 45.6 ms`** with **`0.07%` overhead** (healing real WAN drops) and **`0.029` RX cores**—beating RaptorQ (`42.4 / 52.7 ms`, `3.09%` overhead, `0.055` RX cores) on latency, bandwidth, AND CPU simultaneously.
+
+<details>
+<summary><strong>Full 152M & 324M 4K Throughput & CPU Measurements</strong></summary>
 
 | Scenario | Protocol | Lost / 360 | p50 (ms) | p99 (ms) | Repair Ovh | TX Cores | RX Cores |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -66,19 +109,49 @@ Raw CSVs and methodology: [`benchmarks/2026-12-16-global-linode/`](benchmarks/20
 | Needletail 324M 4K · 30 ms RTT · 1% Loss | C libsrt 1.5.7 | 1 / 360 | 136.1 | 136.8 | 1.01% | 0.160 | 0.072 |
 | Needletail 324M 4K · 30 ms RTT · 1% Loss | C librist 0.2.20 | 6 / 360 | 144.9 | 149.9 | 0.99% | 0.155 | 0.160 |
 | Needletail 324M 4K · 30 ms RTT · 1% Loss | Needletail RaptorQ | 0 / 360 | 34.9 | 41.8 | 3.04% | 0.233 | 0.147 |
-| **Needletail Set E · ±5 ms Jitter · 161M · 1%** | **wavey-rt** | 1 / 360 | 121.4 | 123.5 | **1.71%** | **0.088** | 0.110 |
-| Needletail Set E · ±5 ms Jitter · 161M · 1% | C libsrt 1.5.7 | 0 / 360 | 126.2 | 127.0 | 52.89% | 0.236 | 0.077 |
-| Needletail Set E · ±5 ms Jitter · 161M · 1% | C librist 0.2.20 | 10 / 360 | 125.9 | 128.8 | 26.20% | 0.104 | 0.155 |
 
-*Notice that AES-128-GCM encrypted `wavey-rt` (`0.140` total cores at 152M Atlantic, `0.212` total cores at 324M) uses less CPU than **unencrypted** C `libsrt 1.5.7` (`0.157` / `0.239`), C `librist 0.2.20` (`0.232` / `0.335`), and Needletail RaptorQ (`0.200` / `0.367`).*
+</details>
 
 ---
 
-### 3. Global 4-Region Intercontinental Mesh — 1 ms Opus, 2.5 ms Opus, and 24-bit PCM
+## 3. Two-Hop Intercontinental Cut-Through 4K Relay (`London → Newark → Tokyo`)
 
-Measured across dedicated Linode regions: **London → Newark (`69.7 ms` RTT)**, **London → Tokyo (`213.8 ms` RTT)**, and **London → Sydney (`250.3 ms` RTT)**.
+<p align="center">
+  <img src="docs/charts/two-hop-4k-relay.svg" alt="2-hop intercontinental cut-through 4K relay London to Newark to Tokyo" width="100%" />
+</p>
 
-![Global 4-Region Mesh Audio Overhead](docs/charts/global-mesh-audio.svg)
+**What this shows:**
+- **Zero lost frames across two oceans in all three regimes:** Sending unmodified `152.1 Mbit/s` 4K from **London → Newark (`69.7 ms` RTT) → Tokyo (`144.2 ms` RTT)** (`106.9 ms` combined one-way speed of light), `wavey-rt` `MeshRelay` delivers **`0 / 288` lost frames** on clean WAN, `1%` random loss on both hops, AND `2%` Gilbert-Elliott burst-4 loss on both hops. Canonical RaptorQ drops **`17 / 288`** frames at `1%` loss and **`37 / 288`** under GE burst-4.
+- **`8.6×` lower p99 latency & `29.2×` less Edge RX CPU:** Because `wavey-rt` forwards fragments cut-through without whole-frame decode/re-encode stalls, clean p50 drops from **`122.0 ms` → `112.7 ms`** (just **`5.8 ms` above fiber speed of light!**), `1%`-loss p99 drops **`2,175 ms` → `253 ms`**, Newark relay CPU drops **`9.3×`** (`0.598` → `0.064` cores), and Tokyo edge RX CPU drops **`29.2×`** (`0.765` → `0.026` cores).
+
+<details>
+<summary><strong>Full 2-Hop Intercontinental 4K Relay Table (London → Newark → Tokyo)</strong></summary>
+
+| Condition (Both Hops) | Protocol | Lost / 288 | p50 (ms) | p99 (ms) | TX Cores | Relay Cores | Edge RX Cores |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Clean WAN** | **wavey-rt Cut-Through** | **0 / 288** | **112.7** | **122.3** | **0.092** | **0.053** | **0.022** |
+| Clean WAN | Needletail RaptorQ | 0 / 288 | 122.0 | 138.0 | 0.160 | 0.099 | 0.042 |
+| **1% Random Loss (both hops)** | **wavey-rt Cut-Through** | **0 / 288** | **114.0** | **253.2** | **0.090** | **0.064** | **0.026** |
+| 1% Random Loss (both hops) | Needletail RaptorQ | 17 / 288 | 180.8 | 2,174.8 | 0.165 | 0.598 | 0.765 |
+| **2% GE Burst-4 (both hops)** | **wavey-rt Cut-Through** | **0 / 288** | 189.6 | **343.7** | **0.106** | **0.071** | **0.034** |
+| 2% GE Burst-4 (both hops) | Needletail RaptorQ | 37 / 288 | 182.0 | 1,923.9 | 0.168 | 0.596 | 0.716 |
+
+</details>
+
+---
+
+## 4. Global 4-Region Mesh Audio: `1 ms Opus Custom`, `2.5 ms Opus`, and `24-bit PCM`
+
+<p align="center">
+  <img src="docs/charts/global-mesh-audio.svg" alt="Global 4-region mesh audio overhead, burst loss, and CPU comparison" width="100%" />
+</p>
+
+**What this shows:**
+- **Eliminates RaptorQ's `100%` `K=1` duplication tax (`6.5×` less overhead):** Across London → Newark (`70 ms`), Tokyo (`214 ms`), and Sydney (`250 ms`), `wavey-rt`'s `W = 32` sliding-window RLNC protects `1 ms Opus Custom` (`1,000 pkt/s`), `2.5 ms Opus`, and `48 kHz 24-bit` lossless PCM at **`15.4–16.7%` repair overhead** under `1%` loss (and **`0.00%`** on clean links), versus **`100.0%`** for RaptorQ.
+- **`5.4×` fewer burst drops & `6.6×` less combined CPU:** Under `2%` Gilbert-Elliott burst-4 loss from London to Tokyo (`214 ms` RTT), RaptorQ loses **`179 / 12,000`** frames (`1.49%`) whenever a 4-packet burst erases both a packet and its immediate copy. `wavey-rt` spreads linear combinations across a `32 ms` sliding window, slashing loss to **`33 / 12,000` (`0.28%`)** at **`39.5%` overhead**, **`5.0×` less TX CPU**, and **`12.4×` less RX CPU**.
+
+<details>
+<summary><strong>Full Global 4-Region Audio Measurements (London → Newark / Tokyo / Sydney)</strong></summary>
 
 | Path & Media Profile | Protocol | Lost / Total | p50 (ms) | p99 (ms) | Repair Ovh | TX Cores | RX Cores |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -86,6 +159,8 @@ Measured across dedicated Linode regions: **London → Newark (`69.7 ms` RTT)**,
 | Opus 1 ms · LON → EWR (clean) | RaptorQ | 0 / 12,000 | 35.12 | 35.33 | 0.00% | 0.197 | 0.007 |
 | **Opus 1 ms · LON → SYD (clean)** | **wavey-rt** | **0 / 12,000** | **122.57** | **122.77** | **0.00%** | **0.032** | 0.009 |
 | Opus 1 ms · LON → SYD (clean) | RaptorQ | 0 / 12,000 | 124.26 | 124.72 | 0.00% | 0.205 | 0.008 |
+| **Opus 1 ms · LON → EWR (1% loss)** | **wavey-rt** | 1 / 12,000 | 34.95 | 38.40 | **15.48%** | **0.035** | **0.008** |
+| Opus 1 ms · LON → EWR (1% loss) | RaptorQ | 0 / 12,000 | 33.67 | 33.72 | 100.00% | 0.209 | 0.125 |
 | **Opus 1 ms · LON → TYO (1% loss)** | **wavey-rt** | **3 / 12,000** | **104.87** | 109.42 | **15.69%** | **0.037** | **0.009** |
 | Opus 1 ms · LON → TYO (1% loss) | RaptorQ | 4 / 12,000 | 105.19 | 105.30 | 100.00% | 0.208 | 0.138 |
 | **Opus 1 ms · LON → SYD (1% loss)** | **wavey-rt** | **1 / 12,000** | **124.14** | 128.68 | **15.39%** | **0.034** | **0.010** |
@@ -99,57 +174,49 @@ Measured across dedicated Linode regions: **London → Newark (`69.7 ms` RTT)**,
 | **24-bit PCM · LON → SYD (1% loss)** | **wavey-rt** | 3 / 12,000 | **122.57** | 129.91 | **16.03%** | **0.038** | **0.010** |
 | 24-bit PCM · LON → SYD (1% loss) | RaptorQ | 1 / 12,000 | 123.66 | 123.86 | 100.00% | 0.214 | 0.112 |
 
----
-
-### 4. Two-Hop Intercontinental Cut-Through 4K Relay (`London → Newark → Tokyo`)
-
-Unmodified `152.1 Mbit/s` 4K (`lori4k`) crossing two oceans (`LON → EWR 69.7 ms RTT` + `EWR → TYO 144.2 ms RTT`, combined one-way speed of light `106.9 ms`). `wavey-rt` forwards fragments immediately at Newark (`MeshRelay`) without block reassembly, while canonical RaptorQ decodes and re-encodes each 4K frame at Newark.
-
-![2-Hop Intercontinental Cut-Through 4K Relay](docs/charts/two-hop-4k-relay.svg)
-
-| Condition (Both Hops) | Protocol | Lost / 288 | p50 (ms) | p99 (ms) | TX Cores | Relay Cores | Edge RX Cores |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **Clean WAN** | **wavey-rt Cut-Through** | **0 / 288** | **112.7** | **122.3** | **0.092** | **0.053** | **0.022** |
-| Clean WAN | Needletail RaptorQ | 0 / 288 | 122.0 | 138.0 | 0.160 | 0.099 | 0.042 |
-| **1% Random Loss (both hops)** | **wavey-rt Cut-Through** | **0 / 288** | **114.0** | **253.2** | **0.090** | **0.064** | **0.026** |
-| 1% Random Loss (both hops) | Needletail RaptorQ | 17 / 288 | 180.8 | 2,174.8 | 0.165 | 0.598 | 0.765 |
-| **2% GE Burst-4 (both hops)** | **wavey-rt Cut-Through** | **0 / 288** | 189.6 | **343.7** | **0.106** | **0.071** | **0.034** |
-| 2% GE Burst-4 (both hops) | Needletail RaptorQ | 37 / 288 | 182.0 | 1,923.9 | 0.168 | 0.596 | 0.716 |
+</details>
 
 ---
 
-## Architecture
+## Crate Layout & Presets
 
-| Crate | Purpose |
+| Crate | Role |
 |---|---|
-| `wavey-rt-core` | Sans-I/O protocol core: 24-byte wire headers, GF(256) NEON/AVX2/SSSE3 SIMD arithmetic (`208 Gbit/s/core`), sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + AES-128-GCM session crypto. |
+| `wavey-rt-core` | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD (`208 Gbit/s/core`), sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + AES-128-GCM session crypto. |
 | `wavey-rt-mio` | Non-blocking Mio UDP `Engine` with Feistel-masked O(1) connection slab, 1-RTT `ClientHello`/`ServerHello` handshake, Linux `recvmmsg(64)`/`sendmmsg(64)` batching, and zero-blocking accept path. |
-| `wavey-rt` | High-level multi-shard `Runtime`, broadcast presets (`broadcast_video`), inter-mesh presets (`mesh_video`, `mesh_audio`), bounded `FrameReassembler`, zero-copy cut-through `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
+| `wavey-rt` | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, zero-copy cut-through `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
 
-### Delivery Presets
+```rust
+use wavey_rt::{SessionConfig, mesh::MediaLane};
 
-- `SessionConfig::broadcast_video(latency_us)` — Fixed TSBPD playout clock for broadcast contribution ingest (`0%` clean overhead, adaptive RLNC at `<= 2× RTT`, coded ARQ for bursts).
-- `SessionConfig::mesh_video(max_recovery_us)` — Zero-TSBPD immediate release for inter-mesh 4K/8K backbones (`4 Gbit/s` micro-pacer, `W = 64` adaptive RLNC, `< 6 ms` above speed of light across 2 oceans).
-- `SessionConfig::mesh_audio(max_recovery_us)` — Zero-quantum immediate transmit for `1 ms Opus Custom`, `2.5 ms Opus`, and `48 kHz 24-bit PCM` (`W = 32` sliding-window RLNC, `0%` clean overhead, `6×` less overhead than RaptorQ under loss).
+// 1. Broadcast 4K contribution ingest (replaces C SRT & C RIST)
+let ingest = SessionConfig::broadcast_video(105_000); // 105 ms TSBPD playout
+
+// 2. Inter-mesh 4K cut-through backbone (replaces RaptorQ block FEC)
+let backbone = MediaLane::Video4k.session_config(300); // Immediate release, W=64 RLNC, 4 Gbit/s pacer
+
+// 3. Ultra-low-latency 1 ms Opus Custom / 24-bit PCM audio
+let audio = MediaLane::AudioOpus1ms.session_config(30); // Zero-quantum, W=32 RLNC, 0% clean tax
+```
 
 ---
 
-## Quick Start & Verification
+## Quick Start
 
 ```bash
 # Run all unit, SIMD, netsim, loopback, and global-mesh tests
 cargo test --release --workspace
 
-# Live 4K MPEG-TS transatlantic transport CLI (receiver -> transmitter)
+# Stream live 4K MPEG-TS over wavey-rt (receiver -> transmitter)
 cargo run --release --example live_ts -- rx --listen 0.0.0.0:9200 --latency-ms 105 --out recovered.ts
 cargo run --release --example live_ts -- tx --dest <RX_IP>:9200 --ts clip.ts --idx clip.ts.idx --latency-ms 105
 
-# Regenerate charts and CSVs from real Linode lab artifacts
+# Regenerate all 7 SVG graphics and CSVs from real Linode lab artifacts
 python3 scripts/generate_charts_and_benchmarks.py
 ```
 
-## Needletail Backbone Promotion
+## Needletail Backbone Integration
 
-`wavey-rt` is integrated into Needletail on feature branch `feat/wavey-rt-backbone` in:
-- `wavey-ai/av-mesh` (`src/wavey_rt_backbone.rs`, selectable via `--mesh-transport wavey-rt`)
-- `wavey-ai/av-contrib` (`src/wavey_rt_uplink.rs`, unified 4K video + `1 ms Opus` / `24-bit PCM` contributor uplink)
+Promoted into Needletail on branch `feat/wavey-rt-backbone`:
+- **`wavey-ai/av-mesh`** — `src/wavey_rt_backbone.rs` (`WaveyRtBackboneReceiver`, `WaveyRtBackboneSender`, `WaveyRtBackboneRelay`, `--mesh-transport wavey-rt`)
+- **`wavey-ai/av-contrib`** — `src/wavey_rt_uplink.rs` (`WaveyRtUplink`, unified 4K video + `1 ms Opus` / `24-bit PCM` contributor uplink)

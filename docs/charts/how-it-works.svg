@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 388" width="1040" height="388">
+<defs><style>text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace; }</style><linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="55%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#3b82f6"/></linearGradient><linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1220"/><stop offset="100%" stop-color="#0b0f17"/></linearGradient><linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#0891b2"/></linearGradient><linearGradient id="amberGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#d97706"/></linearGradient><linearGradient id="redGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f87171"/><stop offset="100%" stop-color="#dc2626"/></linearGradient><linearGradient id="violetGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#a78bfa"/><stop offset="100%" stop-color="#7c3aed"/></linearGradient><marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981"/></marker><marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#06b6d4"/></marker><marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/></marker></defs>
+<rect width="1040" height="388" rx="14" fill="#0b0f17" stroke="#243044" stroke-width="1.2"/>
+<rect x="1" y="1" width="1038" height="4" rx="2" fill="url(#accentBar)"/>
+<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">Why One Protocol Beats SRT, RIST, and RaptorQ</text>
+<text x="32" y="59" fill="#94a3b8" font-size="12.2">Legacy stacks stitch three incompatible transports together. wavey-rt unifies contribution, 4K relays, and 1 ms audio in one engine.</text>
+<rect x="32" y="78" width="976" height="122" rx="10" fill="#111827" stroke="#3b1d24" stroke-width="1.2"/>
+<rect x="48.0" y="90.0" width="190.0" height="22" rx="11" fill="#450a0a" stroke="#ef4444" stroke-width="1"/><text x="143.0" y="104.5" fill="#fca5a5" font-size="11" font-weight="700" text-anchor="middle" class="mono">LEGACY 3-PROTOCOL STACK</text>
+<text x="252" y="105" fill="#94a3b8" font-size="11.5">Separate protocols at ingest, backbone, and audio — each hits a physics or CPU wall</text>
+<rect x="48" y="122" width="286" height="64" rx="7" fill="#0b0f17" stroke="#f59e0b" stroke-opacity="0.55" stroke-width="1.1"/>
+<text x="60" y="142" fill="#f59e0b" font-size="12" font-weight="700">1. Contribution (SRT / RIST)</text>
+<text x="60" y="160" fill="#f8fafc" font-size="11">Pure ARQ collapses below 2× RTT</text>
+<text x="60" y="176" fill="#94a3b8" font-size="10.2" class="mono">Atlantic 5% @ 105 ms: 267–360/360 lost</text>
+<rect x="370" y="122" width="302" height="64" rx="7" fill="#0b0f17" stroke="#8b5cf6" stroke-opacity="0.55" stroke-width="1.1"/>
+<text x="382" y="142" fill="#8b5cf6" font-size="12" font-weight="700">2. Backbone Relay (RaptorQ FEC)</text>
+<text x="382" y="160" fill="#f8fafc" font-size="11">Whole-frame decode + re-encode per hop</text>
+<text x="382" y="176" fill="#94a3b8" font-size="10.2" class="mono">2-Hop 4K @ 1%: 2.17 s p99 · 0.77 RX cores</text>
+<rect x="706" y="122" width="286" height="64" rx="7" fill="#0b0f17" stroke="#ef4444" stroke-opacity="0.55" stroke-width="1.1"/>
+<text x="718" y="142" fill="#ef4444" font-size="12" font-weight="700">3. 1 ms Opus / 24-bit PCM</text>
+<text x="718" y="160" fill="#f8fafc" font-size="11">K=1 block FEC forces full duplication</text>
+<text x="718" y="176" fill="#94a3b8" font-size="10.2" class="mono">100% overhead · drops burst runs</text>
+<line x1="334" y1="154" x2="364" y2="154" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrowMuted)"/>
+<line x1="672" y1="154" x2="700" y2="154" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrowMuted)"/>
+<rect x="32" y="216" width="976" height="150" rx="10" fill="#111827" stroke="#065f46" stroke-width="1.4"/>
+<rect x="48.0" y="228.0" width="198.0" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/><text x="147.0" y="242.5" fill="#6ee7b7" font-size="11" font-weight="700" text-anchor="middle" class="mono">UNIFIED wavey-rt PIPELINE</text>
+<text x="260" y="243" fill="#a7f3d0" font-size="11.5" font-weight="600">24 B wire header · recvmmsg/sendmmsg(64) · 1-RTT X25519 + AES-128-GCM · 208 Gbit/s/core SIMD GF(256)</text>
+<rect x="48" y="260" width="214" height="90" rx="8" fill="#0b0f17" stroke="#10b981" stroke-width="1.3"/>
+<rect x="48" y="260" width="214" height="3" rx="1.5" fill="#10b981"/>
+<text x="60" y="282" fill="#10b981" font-size="12.5" font-weight="700">Priority Pacer</text>
+<text x="60" y="302" fill="#f8fafc" font-size="11">Audio &gt; IDR &gt; Ref</text>
+<text x="60" y="320" fill="#94a3b8" font-size="10.5">4 Gbit/s micro-pacer</text>
+<text x="60" y="338" fill="#6ee7b7" font-size="10.2" class="mono">0% clean link tax</text>
+<rect x="288" y="260" width="226" height="90" rx="8" fill="#0b0f17" stroke="#06b6d4" stroke-width="1.3"/>
+<rect x="288" y="260" width="226" height="3" rx="1.5" fill="#06b6d4"/>
+<text x="300" y="282" fill="#06b6d4" font-size="12.5" font-weight="700">Adaptive Sliding RLNC</text>
+<text x="300" y="302" fill="#f8fafc" font-size="11">W=32 audio · W=64 video</text>
+<text x="300" y="320" fill="#94a3b8" font-size="10.5">0-RTT in-flight repair</text>
+<text x="300" y="338" fill="#6ee7b7" font-size="10.2" class="mono">Auto-off when loss = 0</text>
+<rect x="540" y="260" width="218" height="90" rx="8" fill="#0b0f17" stroke="#14b8a6" stroke-width="1.3"/>
+<rect x="540" y="260" width="218" height="3" rx="1.5" fill="#14b8a6"/>
+<text x="552" y="282" fill="#14b8a6" font-size="12.5" font-weight="700">Coded GF(256) ARQ</text>
+<text x="552" y="302" fill="#f8fafc" font-size="11">Asymmetric RTT holdoff</text>
+<text x="552" y="320" fill="#94a3b8" font-size="10.5">Burst-proof repair syms</text>
+<text x="552" y="338" fill="#6ee7b7" font-size="10.2" class="mono">Reorder-immune jitter</text>
+<rect x="784" y="260" width="208" height="90" rx="8" fill="#0b0f17" stroke="#34d399" stroke-width="1.3"/>
+<rect x="784" y="260" width="208" height="3" rx="1.5" fill="#34d399"/>
+<text x="796" y="282" fill="#34d399" font-size="12.5" font-weight="700">Cut-Through Relay</text>
+<text x="796" y="302" fill="#f8fafc" font-size="11">Zero-copy packet fwd</text>
+<text x="796" y="320" fill="#94a3b8" font-size="10.5">&lt;0.2 ms added hop cost</text>
+<text x="796" y="338" fill="#6ee7b7" font-size="10.2" class="mono">Immediate OR TSBPD</text>
+<line x1="262" y1="305" x2="282" y2="305" stroke="#10b981" stroke-width="2" marker-end="url(#arrowGreen)"/>
+<line x1="514" y1="305" x2="534" y2="305" stroke="#06b6d4" stroke-width="2" marker-end="url(#arrowCyan)"/>
+<line x1="758" y1="305" x2="778" y2="305" stroke="#10b981" stroke-width="2" marker-end="url(#arrowGreen)"/>
+</svg>

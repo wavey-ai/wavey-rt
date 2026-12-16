@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generate publication-quality SVG bar charts and compact CSV/markdown summaries
-from 100% REAL measured Linode dedicated bare-CPU lab data (US-UK + Needletail +
-Global 4-Region Mesh: London, Newark, Tokyo, Sydney). Zero simulated numbers!
+"""Generate publication-grade visual SVG graphics and compact benchmark CSVs for
+wavey-rt's README from 100% REAL measured Linode dedicated bare-CPU lab data
+(London, Newark, Tokyo, Sydney). Zero simulated numbers!
 """
 from __future__ import annotations
 
@@ -15,20 +15,94 @@ REPO = Path.home() / "wavey.ai/wavey-rt"
 CHARTS = REPO / "docs/charts"
 BENCH_OUT = REPO / "benchmarks/2026-12-16-global-linode"
 
-# High-contrast, clean technical palette (legible on both GitHub light & dark themes)
-BG = "#0d1117"
-PANEL = "#161b22"
-BORDER = "#30363d"
-TEXT = "#f0f6fc"
-MUTED = "#8b949e"
-GRID = "#21262d"
+# Unified high-contrast design palette (crisp on both GitHub Light & Dark themes)
+BG = "#0b0f17"
+CARD = "#111827"
+CARD2 = "#162033"
+BORDER = "#243044"
+GRID = "#1e293b"
+TEXT = "#f8fafc"
+SUB = "#94a3b8"
+DIM = "#64748b"
 
-C_WRT = "#22c55e"       # wavey-rt (emerald green)
-C_WRT_MESH = "#06b6d4"  # wavey-rt Immediate mesh (cyan)
-C_WRT_ENC = "#10b981"   # wavey-rt AES-128-GCM (teal-green)
-C_SRT = "#f59e0b"       # C libsrt 1.5.7 (amber)
-C_RIST = "#ef4444"      # C librist 0.2.20 (crimson)
-C_RQ = "#8b5cf6"        # Needletail RaptorQ (violet)
+C_WRT = "#10b981"       # wavey-rt emerald
+C_WRT_LT = "#34d399"    # wavey-rt light emerald
+C_MESH = "#06b6d4"      # wavey-rt mesh cyan
+C_ENC = "#14b8a6"       # wavey-rt AES-128-GCM teal
+C_ENC_LT = "#5eead4"
+C_SRT = "#f59e0b"       # C libsrt 1.5.7 amber
+C_SRT_LT = "#fbbf24"
+C_RIST = "#ef4444"      # C librist 0.2.20 crimson
+C_RIST_LT = "#f87171"
+C_RQ = "#8b5cf6"        # Needletail RaptorQ violet
+C_RQ_LT = "#a78bfa"
+
+FONT_STYLE = (
+    '<defs><style>'
+    'text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }'
+    '.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace; }'
+    '</style>'
+    '<linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">'
+    '<stop offset="0%" stop-color="#10b981"/>'
+    '<stop offset="55%" stop-color="#06b6d4"/>'
+    '<stop offset="100%" stop-color="#3b82f6"/>'
+    '</linearGradient>'
+    '<linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#0b1220"/>'
+    '<stop offset="100%" stop-color="#0b0f17"/>'
+    '</linearGradient>'
+    '<linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#34d399"/>'
+    '<stop offset="100%" stop-color="#059669"/>'
+    '</linearGradient>'
+    '<linearGradient id="cyanGrad" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#22d3ee"/>'
+    '<stop offset="100%" stop-color="#0891b2"/>'
+    '</linearGradient>'
+    '<linearGradient id="amberGrad" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#fbbf24"/>'
+    '<stop offset="100%" stop-color="#d97706"/>'
+    '</linearGradient>'
+    '<linearGradient id="redGrad" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#f87171"/>'
+    '<stop offset="100%" stop-color="#dc2626"/>'
+    '</linearGradient>'
+    '<linearGradient id="violetGrad" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#a78bfa"/>'
+    '<stop offset="100%" stop-color="#7c3aed"/>'
+    '</linearGradient>'
+    '<marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+    '<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981"/>'
+    '</marker>'
+    '<marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+    '<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#06b6d4"/>'
+    '</marker>'
+    '<marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+    '<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/>'
+    '</marker>'
+    '</defs>'
+)
+
+
+def esc(s: str) -> str:
+    return html.escape(s, quote=True)
+
+
+def svg_open(w: int, h: int, bg_fill: str = BG) -> list[str]:
+    return [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">',
+        FONT_STYLE,
+        f'<rect width="{w}" height="{h}" rx="14" fill="{bg_fill}" stroke="{BORDER}" stroke-width="1.2"/>',
+        f'<rect x="1" y="1" width="{w - 2}" height="4" rx="2" fill="url(#accentBar)"/>',
+    ]
+
+
+def badge(x: float, y: float, text: str, fill: str = "#064e3b", stroke: str = "#10b981", fg: str = "#6ee7b7", w: float | None = None) -> str:
+    bw = w if w is not None else max(64.0, len(text) * 6.8 + 18)
+    return (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="22" rx="11" fill="{fill}" stroke="{stroke}" stroke-width="1"/>'
+        f'<text x="{x + bw / 2:.1f}" y="{y + 14.5:.1f}" fill="{fg}" font-size="11" font-weight="700" text-anchor="middle" class="mono">{esc(text)}</text>'
+    )
 
 
 def load_tb(run_id: str, cid: str) -> dict:
@@ -64,7 +138,6 @@ def load_tb(run_id: str, cid: str) -> dict:
     rx_c = nd_row.get("rx_cores")
     if rx_c is None:
         rx_c = rx.get("cpu", {}).get("cores") or 0.0
-    es_mbps = tx.get("es_bytes_sent", 0) * 8.0 / 15.0 / 1e6
     return {
         "lost": rx.get("frames_lost", 0),
         "expected": rx.get("frames_expected", 360),
@@ -73,294 +146,556 @@ def load_tb(run_id: str, cid: str) -> dict:
         "ovh": ovh,
         "tx_cores": tx_c,
         "rx_cores": rx_c,
-        "mbps": es_mbps,
     }
 
 
-def esc(s: str) -> str:
-    return html.escape(s, quote=True)
+def make_hero_scorecard(m: dict) -> str:
+    W, H = 1040, 316
+    s = svg_open(W, H, "url(#heroBg)")
+    # Subtle grid accents top right
+    s.append('<text x="32" y="48" fill="#f8fafc" font-size="30" font-weight="800" letter-spacing="-0.03em">wavey-rt</text>')
+    s.append(badge(172, 26, "PURE RUST · ZERO-COPY · 1-RTT X25519 + AES-GCM", "#0f2937", "#06b6d4", "#67e8f9", 330))
+    s.append(badge(778, 26, "100% REAL LINODE HARDWARE", "#064e3b", "#10b981", "#6ee7b7", 230))
+    s.append('<text x="32" y="75" fill="#94a3b8" font-size="13.5">One pure-Rust transport replacing C SRT, C RIST, and RaptorQ across 4K broadcast, multi-hop relays, 1 ms Opus, and 24-bit PCM.</text>')
+
+    # 4 KPI Cards
+    cards = [
+        ("0 / 360", "LOST 4K FRAMES @ 5% LOSS", "Atlantic 152M · 1.5× RTT (105 ms)", "vs 267 libsrt · 360 librist", C_WRT, "#064e3b"),
+        (f"{m['rx_cpu_x']:.1f}×", "LESS EDGE RX CPU", "2-Hop 4K · LON → EWR → TYO (1%)", "0.026 vs 0.765 RX cores", C_MESH, "#0e3a4a"),
+        (f"{m['audio_ovh_x']:.1f}×", "LOWER AUDIO OVERHEAD", "1 ms Opus & PCM · LON → SYD (1%)", "15.4% RLNC vs 100% RaptorQ", C_WRT_LT, "#064e3b"),
+        (f"{m['hop2_clean_p50']:.1f} ms", "2-HOP 152M 4K LATENCY", "LON → EWR → TYO (106.9 ms light)", "+5.8 ms over light · 0% tax", C_ENC_LT, "#134e4a"),
+    ]
+    cw = 232
+    gap = 16
+    x0 = 32
+    y0 = 98
+    ch = 164
+    for i, (big, label, desc, vs, col, pill_bg) in enumerate(cards):
+        cx = x0 + i * (cw + gap)
+        s.append(f'<rect x="{cx}" y="{y0}" width="{cw}" height="{ch}" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.2"/>')
+        s.append(f'<rect x="{cx}" y="{y0}" width="{cw}" height="3.5" rx="2" fill="{col}"/>')
+        s.append(f'<text x="{cx + 16}" y="{y0 + 50}" fill="{col}" font-size="34" font-weight="800" class="mono">{esc(big)}</text>')
+        s.append(f'<text x="{cx + 16}" y="{y0 + 74}" fill="{TEXT}" font-size="11" font-weight="700" letter-spacing="0.06em">{esc(label)}</text>')
+        s.append(f'<text x="{cx + 16}" y="{y0 + 98}" fill="{SUB}" font-size="11">{esc(desc)}</text>')
+        s.append(f'<rect x="{cx + 12}" y="{y0 + 118}" width="{cw - 24}" height="32" rx="6" fill="{pill_bg}" fill-opacity="0.5"/>')
+        s.append(f'<text x="{cx + cw / 2}" y="{y0 + 138}" fill="{TEXT}" font-size="10.2" font-weight="600" text-anchor="middle" class="mono">{esc(vs)}</text>')
+
+    # Footer strip
+    s.append(f'<rect x="32" y="276" width="976" height="26" rx="6" fill="{CARD2}" stroke="{BORDER}" stroke-width="0.8"/>')
+    s.append('<text x="520" y="293" fill="#94a3b8" font-size="11" text-anchor="middle" class="mono">Dedicated AMD EPYC 7713 (0.0% steal, chrony &lt;0.33 ms) · London ↔ Newark ↔ Tokyo ↔ Sydney · Live 4K demo: wavey.baby/rt-lab</text>')
+    s.append('</svg>')
+    return "\n".join(s) + "\n"
 
 
-def grouped_bar_svg(
-    title: str,
-    subtitle: str,
-    groups: list[str],
-    series: list[tuple[str, str, list[float]]],
-    y_max: float,
-    y_label: str,
-    val_fmt,
-    footer: str,
-    width: int = 920,
-    height: int = 430,
-) -> str:
-    ml, mr, mt, mb = 78, 30, 88, 76
-    pw = width - ml - mr
-    ph = height - mt - mb
-    n_g = len(groups)
-    n_s = len(series)
-    gw = pw / n_g
-    bar_gap = 6
-    inner_w = gw * 0.76
-    bw = (inner_w - bar_gap * (n_s - 1)) / n_s
+def make_how_it_works() -> str:
+    W, H = 1040, 388
+    s = svg_open(W, H)
+    s.append('<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">Why One Protocol Beats SRT, RIST, and RaptorQ</text>')
+    s.append('<text x="32" y="59" fill="#94a3b8" font-size="12.2">Legacy stacks stitch three incompatible transports together. wavey-rt unifies contribution, 4K relays, and 1 ms audio in one engine.</text>')
 
-    lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
-        '<defs><style>',
-        'text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }',
-        '.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }',
-        '</style></defs>',
-        f'<rect width="{width}" height="{height}" rx="12" fill="{BG}" stroke="{BORDER}" stroke-width="1"/>',
-        f'<text x="28" y="34" fill="{TEXT}" font-size="18" font-weight="700">{esc(title)}</text>',
-        f'<text x="28" y="55" fill="{MUTED}" font-size="12.5">{esc(subtitle)}</text>',
+    # TOP LANE: Legacy 3-Stack
+    s.append(f'<rect x="32" y="78" width="976" height="122" rx="10" fill="{CARD}" stroke="#3b1d24" stroke-width="1.2"/>')
+    s.append(badge(48, 90, "LEGACY 3-PROTOCOL STACK", "#450a0a", "#ef4444", "#fca5a5", 190))
+    s.append('<text x="252" y="105" fill="#94a3b8" font-size="11.5">Separate protocols at ingest, backbone, and audio — each hits a physics or CPU wall</text>')
+
+    leg_boxes = [
+        (48, "1. Contribution (SRT / RIST)", "Pure ARQ collapses below 2× RTT", "Atlantic 5% @ 105 ms: 267–360/360 lost", C_SRT),
+        (370, "2. Backbone Relay (RaptorQ FEC)", "Whole-frame decode + re-encode per hop", "2-Hop 4K @ 1%: 2.17 s p99 · 0.77 RX cores", C_RQ),
+        (706, "3. 1 ms Opus / 24-bit PCM", "K=1 block FEC forces full duplication", "100% overhead · drops burst runs", C_RIST),
+    ]
+    for bx, title, l1, l2, col in leg_boxes:
+        bw = 286 if bx == 48 else (302 if bx == 370 else 286)
+        s.append(f'<rect x="{bx}" y="122" width="{bw}" height="64" rx="7" fill="{BG}" stroke="{col}" stroke-opacity="0.55" stroke-width="1.1"/>')
+        s.append(f'<text x="{bx + 12}" y="142" fill="{col}" font-size="12" font-weight="700">{esc(title)}</text>')
+        s.append(f'<text x="{bx + 12}" y="160" fill="{TEXT}" font-size="11">{esc(l1)}</text>')
+        s.append(f'<text x="{bx + 12}" y="176" fill="{SUB}" font-size="10.2" class="mono">{esc(l2)}</text>')
+    s.append('<line x1="334" y1="154" x2="364" y2="154" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrowMuted)"/>')
+    s.append('<line x1="672" y1="154" x2="700" y2="154" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrowMuted)"/>')
+
+    # BOTTOM LANE: Unified wavey-rt
+    s.append(f'<rect x="32" y="216" width="976" height="150" rx="10" fill="{CARD}" stroke="#065f46" stroke-width="1.4"/>')
+    s.append(badge(48, 228, "UNIFIED wavey-rt PIPELINE", "#064e3b", "#10b981", "#6ee7b7", 198))
+    s.append('<text x="260" y="243" fill="#a7f3d0" font-size="11.5" font-weight="600">24 B wire header · recvmmsg/sendmmsg(64) · 1-RTT X25519 + AES-128-GCM · 208 Gbit/s/core SIMD GF(256)</text>')
+
+    wrt_boxes = [
+        (48, 214, "Priority Pacer", "Audio > IDR > Ref", "4 Gbit/s micro-pacer", "0% clean link tax", C_WRT),
+        (288, 226, "Adaptive Sliding RLNC", "W=32 audio · W=64 video", "0-RTT in-flight repair", "Auto-off when loss = 0", C_MESH),
+        (540, 218, "Coded GF(256) ARQ", "Asymmetric RTT holdoff", "Burst-proof repair syms", "Reorder-immune jitter", C_ENC),
+        (784, 208, "Cut-Through Relay", "Zero-copy packet fwd", "<0.2 ms added hop cost", "Immediate OR TSBPD", C_WRT_LT),
+    ]
+    for bx, bw, title, l1, l2, l3, col in wrt_boxes:
+        s.append(f'<rect x="{bx}" y="260" width="{bw}" height="90" rx="8" fill="{BG}" stroke="{col}" stroke-width="1.3"/>')
+        s.append(f'<rect x="{bx}" y="260" width="{bw}" height="3" rx="1.5" fill="{col}"/>')
+        s.append(f'<text x="{bx + 12}" y="282" fill="{col}" font-size="12.5" font-weight="700">{esc(title)}</text>')
+        s.append(f'<text x="{bx + 12}" y="302" fill="{TEXT}" font-size="11">{esc(l1)}</text>')
+        s.append(f'<text x="{bx + 12}" y="320" fill="{SUB}" font-size="10.5">{esc(l2)}</text>')
+        s.append(f'<text x="{bx + 12}" y="338" fill="#6ee7b7" font-size="10.2" class="mono">{esc(l3)}</text>')
+    s.append('<line x1="262" y1="305" x2="282" y2="305" stroke="#10b981" stroke-width="2" marker-end="url(#arrowGreen)"/>')
+    s.append('<line x1="514" y1="305" x2="534" y2="305" stroke="#06b6d4" stroke-width="2" marker-end="url(#arrowCyan)"/>')
+    s.append('<line x1="758" y1="305" x2="778" y2="305" stroke="#10b981" stroke-width="2" marker-end="url(#arrowGreen)"/>')
+    s.append('</svg>')
+    return "\n".join(s) + "\n"
+
+
+def make_global_mesh_map() -> str:
+    W, H = 1040, 396
+    s = svg_open(W, H)
+    s.append('<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">Real 4-Continent Linode Intercontinental Testbed</text>')
+    s.append('<text x="32" y="59" fill="#94a3b8" font-size="12.5">Dedicated 8-vCPU AMD EPYC 7713 nodes · NTP chrony offset &lt;0.33 ms · Measured live ping RTTs and 2-hop cut-through 152 Mbit/s 4K path</text>')
+
+    # Map viewport card
+    s.append(f'<rect x="32" y="76" width="976" height="266" rx="10" fill="#0d1424" stroke="{BORDER}" stroke-width="1.2"/>')
+    # Subtle latitude/longitude grid
+    for gx in range(112, 990, 88):
+        s.append(f'<line x1="{gx}" y1="77" x2="{gx}" y2="341" stroke="#162136" stroke-width="0.8"/>')
+    for gy in (125, 175, 225, 275, 315):
+        s.append(f'<line x1="33" y1="{gy}" x2="1007" y2="{gy}" stroke="#162136" stroke-width="0.8"/>')
+
+    # Clean stylized continent silhouettes (Atlantic-centered: Americas left, Europe center, Asia/Oceania right)
+    continents = [
+        # North America
+        "M 118,124 L 222,102 L 296,120 L 306,154 L 274,186 L 236,204 L 194,200 L 154,174 Z",
+        # South America
+        "M 244,218 L 294,226 L 324,264 L 302,320 L 266,332 L 248,282 Z",
+        # Europe + UK
+        "M 458,116 L 542,102 L 584,126 L 568,166 L 510,174 L 466,158 Z",
+        # Africa
+        "M 472,184 L 552,182 L 594,224 L 566,304 L 516,308 L 478,244 Z",
+        # Asia
+        "M 588,108 L 764,100 L 866,130 L 854,188 L 774,216 L 692,212 L 602,176 Z",
+        # Japan
+        "M 862,158 L 882,152 L 888,180 L 868,188 Z",
+        # Australia
+        "M 806,256 L 892,248 L 916,292 L 882,324 L 818,312 Z",
+    ]
+    for path in continents:
+        s.append(f'<path d="{path}" fill="#1a253a" stroke="#2a3a56" stroke-width="1"/>')
+
+    # Node coordinates
+    ewr = (268, 166)  # Newark us-east
+    lon = (484, 140)  # London gb-lon
+    tyo = (874, 174)  # Tokyo ap-northeast
+    syd = (890, 300)  # Sydney ap-southeast
+
+    # Geodesic arcs
+    # 1. Hop 1: London -> Newark (69.7 ms, 152M 4K + 1ms Opus)
+    s.append(f'<path d="M {lon[0]},{lon[1]} Q 376,94 {ewr[0]},{ewr[1]}" fill="none" stroke="{C_WRT}" stroke-width="3.2" marker-end="url(#arrowGreen)"/>')
+    # 2. Hop 2: Newark -> Tokyo (144.2 ms, 2-hop 4K cut-through!)
+    s.append(f'<path d="M {ewr[0]},{ewr[1]} Q 570,262 {tyo[0]},{tyo[1]}" fill="none" stroke="{C_MESH}" stroke-width="3.0" stroke-dasharray="8 4" marker-end="url(#arrowCyan)"/>')
+    # 3. Direct London -> Tokyo (213.8 ms, Audio 1ms Opus / 2.5ms / PCM24)
+    s.append(f'<path d="M {lon[0]},{lon[1]} Q 690,82 {tyo[0]},{tyo[1]}" fill="none" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>')
+    # 4. Direct London -> Sydney (250.3 ms, Audio 1ms Opus & PCM24)
+    s.append(f'<path d="M {lon[0]},{lon[1]} Q 716,220 {syd[0]},{syd[1]}" fill="none" stroke="#a78bfa" stroke-width="2.2"/>')
+
+    # Arc RTT pills
+    s.append(badge(262, 88, "HOP 1 · 69.7 ms RTT (152M 4K)", "#064e3b", C_WRT, "#a7f3d0", 204))
+    s.append(badge(608, 86, "LON→TYO · 213.8 ms RTT", "#0c2d48", "#38bdf8", "#bae6fd", 174))
+    s.append(badge(430, 224, "HOP 2 · EWR→TYO · 144.2 ms RTT", "#0e3a4a", C_MESH, "#a5f3fc", 216))
+    s.append(badge(666, 258, "LON→SYD · 250.3 ms RTT", "#2e1065", "#a78bfa", "#ddd6fe", 170))
+
+    # City nodes with glowing rings
+    nodes = [
+        (lon, "LONDON (gb-lon)", "Origin · 152M 4K + Audio", C_WRT, 16, 4),
+        (ewr, "NEWARK (us-east)", "Cut-Through Relay + US Edge", C_MESH, -138, 28),
+        (tyo, "TOKYO (ap-northeast)", "2-Hop 4K + APAC Edge", C_WRT_LT, -82, -32),
+        (syd, "SYDNEY (ap-southeast)", "Oceania 1 ms Opus / PCM", "#c4b5fd", -176, 18),
+    ]
+    for (nx, ny), title, sub, col, ox, oy in nodes:
+        s.append(f'<circle cx="{nx}" cy="{ny}" r="13" fill="{col}" fill-opacity="0.22"/>')
+        s.append(f'<circle cx="{nx}" cy="{ny}" r="6" fill="{col}" stroke="{BG}" stroke-width="2"/>')
+        tx = max(46, min(nx + ox, 848))
+        ty = max(92, min(ny + oy, 326))
+        s.append(f'<text x="{tx}" y="{ty}" fill="{TEXT}" font-size="11.5" font-weight="700">{esc(title)}</text>')
+        s.append(f'<text x="{tx}" y="{ty + 14}" fill="{SUB}" font-size="10">{esc(sub)}</text>')
+
+    # Bottom summary strip
+    s.append(f'<rect x="32" y="352" width="976" height="30" rx="6" fill="{CARD2}" stroke="{BORDER}" stroke-width="0.9"/>')
+    s.append('<text x="520" y="371" fill="#e2e8f0" font-size="11.5" text-anchor="middle" class="mono">2-Hop 4K Path (LON → EWR → TYO): 106.9 ms speed of light · wavey-rt p50 112.7 ms clean / 114.0 ms @ 1% loss (0/288 lost on all 3 regimes)</text>')
+    s.append('</svg>')
+    return "\n".join(s) + "\n"
+
+
+def make_tight_cliff_and_jitter(d: dict) -> str:
+    W, H = 1040, 444
+    s = svg_open(W, H)
+    s.append('<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">4K Broadcast Ingest: Tight 1.5× RTT Cliff &amp; Jitter Storm</text>')
+    s.append('<text x="32" y="59" fill="#94a3b8" font-size="12.5">Lower is better · Real Linode dedicated EPYC · wavey-rt delivers 0/360 lost across all three 5% loss cliffs and cuts jitter overhead 31×</text>')
+
+    # Legend
+    lx, ly = 32, 82
+    for name, col in [("wavey-rt (TSBPD)", C_WRT), ("C libsrt 1.5.7", C_SRT), ("C librist 0.2.20", C_RIST)]:
+        s.append(f'<rect x="{lx}" y="{ly - 9}" width="12" height="12" rx="2.5" fill="{col}"/>')
+        s.append(f'<text x="{lx + 18}" y="{ly + 1}" fill="{TEXT}" font-size="12" font-weight="600">{esc(name)}</text>')
+        lx += len(name) * 7.6 + 34
+
+    # LEFT PANEL: 1.5x RTT Cliff (x: 32..676)
+    s.append(f'<rect x="32" y="96" width="644" height="314" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.1"/>')
+    s.append('<text x="50" y="122" fill="#f8fafc" font-size="13.5" font-weight="700">5% Packet Loss at Tight 1.5× RTT (Lost 4K Frames / 360)</text>')
+    s.append(badge(514, 104, "0 / 360 ON ALL 3", "#064e3b", C_WRT, "#6ee7b7", 146))
+
+    ml, mt, pw, ph = 86, 146, 566, 212
+    ymax = 380.0
+    for i in range(5):
+        v = int(ymax * i / 4)
+        y = mt + ph - ph * i / 4
+        s.append(f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
+        s.append(f'<text x="{ml - 8}" y="{y + 4:.1f}" fill="{DIM}" font-size="10.5" text-anchor="end" class="mono">{v}</text>')
+
+    groups = [
+        ("Atlantic 152M (105 ms)", [d["usuk_t_wrt"]["lost"], d["usuk_t_srt"]["lost"], d["usuk_t_rist"]["lost"]]),
+        ("Set C 30 ms (45 ms)", [d["sc30_wrt"]["lost"], d["sc30_srt"]["lost"], d["sc30_rist"]["lost"]]),
+        ("Set C 250 ms (375 ms)", [d["sc250_wrt"]["lost"], d["sc250_srt"]["lost"], d["sc250_rist"]["lost"]]),
+    ]
+    fills = ["url(#emeraldGrad)", "url(#amberGrad)", "url(#redGrad)"]
+    gw = pw / 3.0
+    bw = 38.0
+    bgap = 8.0
+    for gi, (gname, vals) in enumerate(groups):
+        gx0 = ml + gi * gw + (gw - (3 * bw + 2 * bgap)) / 2
+        for si, val in enumerate(vals):
+            bx = gx0 + si * (bw + bgap)
+            if val == 0:
+                s.append(f'<rect x="{bx:.1f}" y="{mt + ph - 4:.1f}" width="{bw:.1f}" height="4" rx="2" fill="{C_WRT}"/>')
+                s.append(f'<text x="{bx + bw / 2:.1f}" y="{mt + ph - 10:.1f}" fill="{C_WRT_LT}" font-size="12" font-weight="800" text-anchor="middle" class="mono">0</text>')
+            else:
+                bh = (val / ymax) * ph
+                by = mt + ph - bh
+                s.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="4" fill="{fills[si]}"/>')
+                s.append(f'<text x="{bx + bw / 2:.1f}" y="{by - 6:.1f}" fill="{TEXT}" font-size="11" font-weight="700" text-anchor="middle" class="mono">{val}</text>')
+        s.append(f'<text x="{ml + gi * gw + gw / 2:.1f}" y="{mt + ph + 22:.1f}" fill="{TEXT}" font-size="11.5" font-weight="600" text-anchor="middle">{esc(gname)}</text>')
+    s.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="{BORDER}" stroke-width="1.3"/>')
+
+    # RIGHT PANEL: Set E Jitter Storm Overhead (x: 694..1008)
+    s.append(f'<rect x="694" y="96" width="314" height="314" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.1"/>')
+    s.append('<text x="712" y="122" fill="#f8fafc" font-size="13.5" font-weight="700">±5 ms Jitter (161M 4K)</text>')
+    s.append(badge(894, 104, "31× LOWER", "#064e3b", C_WRT, "#6ee7b7", 100))
+
+    rml, rmt, rpw, rph = 742, 146, 246, 212
+    rymax = 60.0
+    for i in range(5):
+        v = int(rymax * i / 4)
+        y = rmt + rph - rph * i / 4
+        s.append(f'<line x1="{rml}" y1="{y:.1f}" x2="{rml + rpw}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
+        s.append(f'<text x="{rml - 7}" y="{y + 4:.1f}" fill="{DIM}" font-size="10.5" text-anchor="end" class="mono">{v}%</text>')
+    jbars = [
+        ("wavey-rt", d["sete_wrt"]["ovh"], "url(#emeraldGrad)", C_WRT_LT),
+        ("librist", d["sete_rist"]["ovh"], "url(#redGrad)", TEXT),
+        ("libsrt", d["sete_srt"]["ovh"], "url(#amberGrad)", TEXT),
+    ]
+    jbw = 54.0
+    jgap = 20.0
+    jx0 = rml + (rpw - (3 * jbw + 2 * jgap)) / 2
+    for i, (lbl, val, fill, tc) in enumerate(jbars):
+        bx = jx0 + i * (jbw + jgap)
+        bh = max(4.0, (val / rymax) * rph)
+        by = rmt + rph - bh
+        s.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{jbw:.1f}" height="{bh:.1f}" rx="4" fill="{fill}"/>')
+        s.append(f'<text x="{bx + jbw / 2:.1f}" y="{by - 6:.1f}" fill="{tc}" font-size="11.5" font-weight="700" text-anchor="middle" class="mono">{val:.2f}%</text>')
+        s.append(f'<text x="{bx + jbw / 2:.1f}" y="{rmt + rph + 22:.1f}" fill="{TEXT}" font-size="11.5" font-weight="600" text-anchor="middle">{esc(lbl)}</text>')
+    s.append(f'<line x1="{rml}" y1="{rmt + rph}" x2="{rml + rpw}" y2="{rmt + rph}" stroke="{BORDER}" stroke-width="1.3"/>')
+
+    s.append('<text x="32" y="430" fill="#94a3b8" font-size="11">Atlantic tight cliff also hit 0/360 lost with AES-128-GCM encryption (11.31% ovh) and 0/360 in Immediate Mesh mode (p50 43.0 ms across the Atlantic).</text>')
+    s.append('</svg>')
+    return "\n".join(s) + "\n"
+
+
+def make_cpu_efficiency(d: dict) -> str:
+    W, H = 1040, 444
+    s = svg_open(W, H)
+    s.append('<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">4K Video CPU Cost: Encrypted wavey-rt Beats Unencrypted Rivals</text>')
+    s.append('<text x="32" y="59" fill="#94a3b8" font-size="12.5">Stacked TX (bottom solid) + RX (top lighter) dedicated AMD EPYC cores · Lower is better · 152 Mbit/s Atlantic &amp; 324 Mbit/s Needletail</text>')
+    s.append(badge(736, 22, "AES-GCM FASTER THAN CLEARTEXT", "#134e4a", C_ENC, "#5eead4", 272))
+
+    # Legend
+    lx, ly = 32, 84
+    leg = [
+        ("wavey-rt (clear)", C_WRT),
+        ("wavey-rt (AES-128-GCM)", C_ENC),
+        ("C libsrt 1.5.7", C_SRT),
+        ("C librist 0.2.20", C_RIST),
+        ("Needletail RaptorQ", C_RQ),
+    ]
+    for name, col in leg:
+        s.append(f'<rect x="{lx}" y="{ly - 9}" width="12" height="12" rx="2.5" fill="{col}"/>')
+        s.append(f'<text x="{lx + 17}" y="{ly + 1}" fill="{TEXT}" font-size="11.5" font-weight="600">{esc(name)}</text>')
+        lx += len(name) * 7.1 + 30
+
+    s.append(f'<rect x="32" y="98" width="976" height="312" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.1"/>')
+    ml, mt, pw, ph = 92, 130, 888, 228
+    ymax = 0.40
+    for i in range(5):
+        v = ymax * i / 4
+        y = mt + ph - ph * i / 4
+        s.append(f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
+        s.append(f'<text x="{ml - 10}" y="{y + 4:.1f}" fill="{DIM}" font-size="11" text-anchor="end" class="mono">{v:.2f}c</text>')
+
+    groups = [
+        ("Atlantic 152M Clean (70 ms RTT)", [
+            (d["usuk_s_mesh"]["tx_cores"], d["usuk_s_mesh"]["rx_cores"]),
+            (d["usuk_s_enc"]["tx_cores"], d["usuk_s_enc"]["rx_cores"]),
+            (d["usuk_s_srt"]["tx_cores"], d["usuk_s_srt"]["rx_cores"]),
+            (d["usuk_s_rist"]["tx_cores"], d["usuk_s_rist"]["rx_cores"]),
+            (d["usuk_s_rq"]["tx_cores"], d["usuk_s_rq"]["rx_cores"]),
+        ]),
+        ("Atlantic 152M @ 5% Loss", [
+            (d["usuk_t_mesh"]["tx_cores"], d["usuk_t_mesh"]["rx_cores"]),
+            (d["usuk_t_enc"]["tx_cores"], d["usuk_t_enc"]["rx_cores"]),
+            (d["usuk_t_srt"]["tx_cores"], d["usuk_t_srt"]["rx_cores"]),
+            (d["usuk_t_rist"]["tx_cores"], d["usuk_t_rist"]["rx_cores"]),
+            (d["usuk_l5_rq"]["tx_cores"], d["usuk_l5_rq"]["rx_cores"]),
+        ]),
+        ("Needletail 324M 4K Clean", [
+            (d["nt320_wrt"]["tx_cores"], d["nt320_wrt"]["rx_cores"]),
+            (d["nt320_enc"]["tx_cores"], d["nt320_enc"]["rx_cores"]),
+            (d["nt320_srt"]["tx_cores"], d["nt320_srt"]["rx_cores"]),
+            (d["nt320_rist"]["tx_cores"], d["nt320_rist"]["rx_cores"]),
+            (d["nt320_rq"]["tx_cores"], d["nt320_rq"]["rx_cores"]),
+        ]),
+    ]
+    colors_tx = [C_WRT, C_ENC, C_SRT, C_RIST, C_RQ]
+    colors_rx = [C_WRT_LT, C_ENC_LT, C_SRT_LT, C_RIST_LT, C_RQ_LT]
+    gw = pw / 3.0
+    bw = 38.0
+    bgap = 8.0
+    for gi, (gname, pairs) in enumerate(groups):
+        gx0 = ml + gi * gw + (gw - (5 * bw + 4 * bgap)) / 2
+        for si, (txc, rxc) in enumerate(pairs):
+            tot = txc + rxc
+            bx = gx0 + si * (bw + bgap)
+            h_tot = (tot / ymax) * ph
+            h_tx = (txc / ymax) * ph
+            h_rx = max(2.0, h_tot - h_tx)
+            y_tx = mt + ph - h_tx
+            y_rx = mt + ph - h_tot
+            # RX top cap + TX bottom solid
+            s.append(f'<rect x="{bx:.1f}" y="{y_rx:.1f}" width="{bw:.1f}" height="{h_rx + 2:.1f}" rx="3.5" fill="{colors_rx[si]}" fill-opacity="0.72"/>')
+            s.append(f'<rect x="{bx:.1f}" y="{y_tx:.1f}" width="{bw:.1f}" height="{h_tx:.1f}" rx="2" fill="{colors_tx[si]}"/>')
+            s.append(f'<text x="{bx + bw / 2:.1f}" y="{y_rx - 6:.1f}" fill="{TEXT}" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">{tot:.3f}</text>')
+        s.append(f'<text x="{ml + gi * gw + gw / 2:.1f}" y="{mt + ph + 26:.1f}" fill="{TEXT}" font-size="12" font-weight="600" text-anchor="middle">{esc(gname)}</text>')
+    s.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="{BORDER}" stroke-width="1.3"/>')
+    enc320 = d["nt320_enc"]["tx_cores"] + d["nt320_enc"]["rx_cores"]
+    srt320 = d["nt320_srt"]["tx_cores"] + d["nt320_srt"]["rx_cores"]
+    rist320 = d["nt320_rist"]["tx_cores"] + d["nt320_rist"]["rx_cores"]
+    rq320 = d["nt320_rq"]["tx_cores"] + d["nt320_rq"]["rx_cores"]
+    s.append(f'<text x="32" y="430" fill="#94a3b8" font-size="11">Bottom solid bar = Sender TX cores · Top lighter cap = Receiver RX cores. At 324 Mbit/s clean, AES-GCM wavey-rt ({enc320:.3f}c) beats unencrypted libsrt ({srt320:.3f}c), librist ({rist320:.3f}c), and RaptorQ ({rq320:.3f}c).</text>')
+    s.append('</svg>')
+    return "\n".join(s) + "\n"
+
+
+def make_two_hop_4k(gmap: dict) -> str:
+    W, H = 1040, 444
+    s = svg_open(W, H)
+    s.append('<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">2-Hop Intercontinental Cut-Through 4K Relay (London → Newark → Tokyo)</text>')
+    s.append('<text x="32" y="59" fill="#94a3b8" font-size="12.5">152.1 Mbit/s unmodified 4K across two oceans (106.9 ms speed of light) · wavey-rt MeshRelay vs Needletail RaptorQ decode/re-encode</text>')
+
+    # Legend
+    s.append(f'<rect x="32" y="73" width="12" height="12" rx="2.5" fill="{C_WRT}"/>')
+    s.append(f'<text x="50" y="83" fill="{TEXT}" font-size="12" font-weight="600">wavey-rt Cut-Through Relay</text>')
+    s.append(f'<rect x="250" y="73" width="12" height="12" rx="2.5" fill="{C_RQ}"/>')
+    s.append(f'<text x="268" y="83" fill="{TEXT}" font-size="12" font-weight="600">Needletail RaptorQ Relay</text>')
+
+    keys = [("Clean", "2Hop4K-LonNewTok-clean"), ("1% Both", "2Hop4K-LonNewTok-1pct-both"), ("2% GE-4", "2Hop4K-LonNewTok-ge4-both")]
+    panels = [
+        (32, 312, "Lost Frames (/ 288)", "0 / 288 ALL 3", 45.0,
+         [gmap[(k, "wavey-rt")]["rx"]["lost_frames"] for _, k in keys],
+         [gmap[(k, "raptorq")]["rx"]["lost_frames"] for _, k in keys],
+         lambda v: f"{int(round(v))}"),
+        (364, 312, "p99 Latency (ms)", "8.6× LOWER", 2400.0,
+         [gmap[(k, "wavey-rt")]["rx"]["p99_ms"] for _, k in keys],
+         [gmap[(k, "raptorq")]["rx"]["p99_ms"] for _, k in keys],
+         lambda v: f"{v:.0f}"),
+        (696, 312, "Relay + Edge CPU", "15.1× LEANER", 1.50,
+         [gmap[(k, "wavey-rt")]["relay"]["cpu_cores"] + gmap[(k, "wavey-rt")]["rx"]["cpu_cores"] for _, k in keys],
+         [gmap[(k, "raptorq")]["relay"]["cpu_cores"] + gmap[(k, "raptorq")]["rx"]["cpu_cores"] for _, k in keys],
+         lambda v: f"{v:.2f}"),
     ]
 
-    # Legend top-right
-    lx = 28
-    ly = 74
-    for name, color, _ in series:
-        lines.append(f'<rect x="{lx}" y="{ly - 9}" width="11" height="11" rx="2" fill="{color}"/>')
-        lines.append(f'<text x="{lx + 16}" y="{ly}" fill="{TEXT}" font-size="11.5" font-weight="600">{esc(name)}</text>')
-        lx += max(96, len(name) * 7.2 + 30)
+    for px, pw_card, title, pill, ymax, w_vals, r_vals, fmt in panels:
+        s.append(f'<rect x="{px}" y="96" width="{pw_card}" height="314" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.1"/>')
+        s.append(f'<text x="{px + 14}" y="122" fill="{TEXT}" font-size="12.5" font-weight="700">{esc(title)}</text>')
+        s.append(badge(px + pw_card - 118, 104, pill, "#064e3b", C_WRT, "#6ee7b7", 106))
 
-    # Grid & Y axis
-    ticks = 5
-    for i in range(ticks + 1):
-        v = y_max * i / ticks
-        y = mt + ph - (ph * i / ticks)
-        lines.append(f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
-        lbl = f"{v:.0f}" if y_max >= 10 else f"{v:.2f}"
-        lines.append(f'<text x="{ml - 10}" y="{y + 4:.1f}" fill="{MUTED}" font-size="11" text-anchor="end" class="mono">{lbl}</text>')
-    lines.append(f'<text x="18" y="{mt + ph / 2:.1f}" fill="{MUTED}" font-size="11.5" text-anchor="middle" transform="rotate(-90 18 {mt + ph / 2:.1f})">{esc(y_label)}</text>')
+        ml, mt, pw, ph = px + 46, 148, pw_card - 60, 210
+        for i in range(5):
+            v = ymax * i / 4
+            y = mt + ph - ph * i / 4
+            s.append(f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
+            lbl = f"{v:.0f}" if ymax >= 10 else f"{v:.2f}"
+            s.append(f'<text x="{ml - 6}" y="{y + 3.5:.1f}" fill="{DIM}" font-size="9.5" text-anchor="end" class="mono">{lbl}</text>')
 
-    # Bars
-    for gi, gname in enumerate(groups):
-        gx0 = ml + gi * gw + (gw - inner_w) / 2
-        for si, (_sname, color, vals) in enumerate(series):
-            val = vals[gi]
-            bh = max(2.0 if val > 0 else 0.0, (min(val, y_max) / y_max) * ph)
-            bx = gx0 + si * (bw + bar_gap)
+        gw = pw / 3.0
+        bw = 26.0
+        bgap = 6.0
+        for gi, (gname, _) in enumerate(keys):
+            gx0 = ml + gi * gw + (gw - (2 * bw + bgap)) / 2
+            for si, (val, fill, tc) in enumerate([(w_vals[gi], "url(#emeraldGrad)", C_WRT_LT), (r_vals[gi], "url(#violetGrad)", TEXT)]):
+                bx = gx0 + si * (bw + bgap)
+                if val == 0:
+                    s.append(f'<rect x="{bx:.1f}" y="{mt + ph - 4:.1f}" width="{bw:.1f}" height="4" rx="2" fill="{C_WRT if si == 0 else C_RQ}"/>')
+                    s.append(f'<text x="{bx + bw / 2:.1f}" y="{mt + ph - 10:.1f}" fill="{tc}" font-size="10.5" font-weight="800" text-anchor="middle" class="mono">0</text>')
+                else:
+                    bh = max(4.0, (min(val, ymax) / ymax) * ph)
+                    by = mt + ph - bh
+                    s.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3.5" fill="{fill}"/>')
+                    s.append(f'<text x="{bx + bw / 2:.1f}" y="{by - 6:.1f}" fill="{tc}" font-size="10" font-weight="700" text-anchor="middle" class="mono">{esc(fmt(val))}</text>')
+            s.append(f'<text x="{ml + gi * gw + gw / 2:.1f}" y="{mt + ph + 22:.1f}" fill="{TEXT}" font-size="11" font-weight="600" text-anchor="middle">{esc(gname)}</text>')
+        s.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="{BORDER}" stroke-width="1.2"/>')
+
+    s.append('<text x="32" y="430" fill="#94a3b8" font-size="11">Clean p50: wavey-rt 112.7 ms vs RaptorQ 122.0 ms. Under 1% loss on both hops: wavey-rt p50 114.0 ms (0/288 lost) vs RaptorQ 180.8 ms (17/288 lost, 2.17 s p99).</text>')
+    s.append('</svg>')
+    return "\n".join(s) + "\n"
+
+
+def make_global_audio(gmap: dict) -> str:
+    W, H = 1040, 444
+    s = svg_open(W, H)
+    s.append('<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">Global 4-Region Mesh Audio: 1 ms Opus Custom &amp; 48 kHz 24-bit PCM</text>')
+    s.append('<text x="32" y="59" fill="#94a3b8" font-size="12.5">London → Newark (70 ms), Tokyo (214 ms), Sydney (250 ms) · Sliding-window RLNC (W=32) eliminates RaptorQ&apos;s K=1 100% duplication tax</text>')
+
+    s.append(f'<rect x="32" y="73" width="12" height="12" rx="2.5" fill="{C_WRT}"/>')
+    s.append(f'<text x="50" y="83" fill="{TEXT}" font-size="12" font-weight="600">wavey-rt (W=32 Sliding RLNC)</text>')
+    s.append(f'<rect x="276" y="73" width="12" height="12" rx="2.5" fill="{C_RQ}"/>')
+    s.append(f'<text x="294" y="83" fill="{TEXT}" font-size="12" font-weight="600">Needletail RaptorQ (K=1 Block FEC)</text>')
+
+    # LEFT PANEL: Overhead % across 5 intercontinental links (x: 32..676)
+    s.append(f'<rect x="32" y="96" width="644" height="314" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.1"/>')
+    s.append('<text x="50" y="122" fill="#f8fafc" font-size="13.5" font-weight="700">Repair Packet Overhead (%) Under Loss</text>')
+    s.append(badge(526, 104, "UP TO 6.5× LESS", "#064e3b", C_WRT, "#6ee7b7", 134))
+
+    ml, mt, pw, ph = 84, 148, 570, 210
+    ymax = 115.0
+    for i in range(5):
+        v = int(100 * i / 4)
+        y = mt + ph - (v / ymax) * ph
+        s.append(f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
+        s.append(f'<text x="{ml - 8}" y="{y + 4:.1f}" fill="{DIM}" font-size="10.5" text-anchor="end" class="mono">{v}%</text>')
+
+    akeys = [
+        ("Opus 1ms", "LON→EWR 1%", "Opus1ms-LonToNew-1pct"),
+        ("Opus 1ms", "LON→TYO 1%", "Opus1ms-LonToTok-1pct"),
+        ("Opus 1ms", "LON→SYD 1%", "Opus1ms-LonToSyd-1pct"),
+        ("PCM 24b", "LON→SYD 1%", "PCM24-LonToSyd-1pct"),
+        ("Opus 1ms", "LON→TYO GE4", "Opus1ms-LonToTok-ge4"),
+    ]
+    gw = pw / len(akeys)
+    bw = 32.0
+    bgap = 6.0
+    for gi, (l1, l2, key) in enumerate(akeys):
+        gx0 = ml + gi * gw + (gw - (2 * bw + bgap)) / 2
+        wv = gmap[(key, "wavey-rt")]["tx"]["overhead_pct"]
+        rv = gmap[(key, "raptorq")]["tx"]["overhead_pct"]
+        for si, (val, fill, tc) in enumerate([(wv, "url(#emeraldGrad)", C_WRT_LT), (rv, "url(#violetGrad)", TEXT)]):
+            bx = gx0 + si * (bw + bgap)
+            bh = max(4.0, (val / ymax) * ph)
             by = mt + ph - bh
-            if val == 0:
-                lines.append(f'<rect x="{bx:.1f}" y="{mt + ph - 3:.1f}" width="{bw:.1f}" height="3" rx="1.5" fill="{color}"/>')
-                lines.append(f'<text x="{bx + bw / 2:.1f}" y="{mt + ph - 8:.1f}" fill="{color}" font-size="11" font-weight="700" text-anchor="middle" class="mono">{esc(val_fmt(val))}</text>')
-            else:
-                lines.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3" fill="{color}"/>')
-                lines.append(f'<text x="{bx + bw / 2:.1f}" y="{by - 6:.1f}" fill="{TEXT}" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">{esc(val_fmt(val))}</text>')
-        lines.append(f'<text x="{ml + gi * gw + gw / 2:.1f}" y="{mt + ph + 24:.1f}" fill="{TEXT}" font-size="12" font-weight="600" text-anchor="middle">{esc(gname)}</text>')
+            s.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3.5" fill="{fill}"/>')
+            s.append(f'<text x="{bx + bw / 2:.1f}" y="{by - 6:.1f}" fill="{tc}" font-size="10" font-weight="700" text-anchor="middle" class="mono">{val:.1f}%</text>')
+        cx = ml + gi * gw + gw / 2
+        s.append(f'<text x="{cx:.1f}" y="{mt + ph + 18:.1f}" fill="{TEXT}" font-size="10.5" font-weight="700" text-anchor="middle">{esc(l1)}</text>')
+        s.append(f'<text x="{cx:.1f}" y="{mt + ph + 32:.1f}" fill="{SUB}" font-size="9.8" text-anchor="middle">{esc(l2)}</text>')
+    s.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="{BORDER}" stroke-width="1.2"/>')
 
-    lines.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="{BORDER}" stroke-width="1.5"/>')
-    lines.append(f'<text x="28" y="{height - 16}" fill="{MUTED}" font-size="11">{esc(footer)}</text>')
-    lines.append('</svg>')
-    return "\n".join(lines) + "\n"
+    # RIGHT PANEL: Tokyo GE Burst-4 Loss & Combined CPU (x: 694..1008)
+    s.append(f'<rect x="694" y="96" width="314" height="314" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.1"/>')
+    s.append('<text x="712" y="122" fill="#f8fafc" font-size="13.5" font-weight="700">LON → TYO GE Burst-4 (214 ms)</text>')
+
+    w_ge = gmap[("Opus1ms-LonToTok-ge4", "wavey-rt")]
+    r_ge = gmap[("Opus1ms-LonToTok-ge4", "raptorq")]
+    w_loss, r_loss = w_ge["rx"]["lost"], r_ge["rx"]["lost"]
+    w_cpu = w_ge["tx"]["cpu_cores"] + w_ge["rx"]["cpu_cores"]
+    r_cpu = r_ge["tx"]["cpu_cores"] + r_ge["rx"]["cpu_cores"]
+
+    # Sub-block 1: Burst-4 Lost Audio Packets (horizontal bars)
+    s.append('<text x="712" y="154" fill="#e2e8f0" font-size="11.5" font-weight="700">Lost Audio Frames (/ 12k)</text>')
+    s.append(badge(896, 136, f"{r_loss / max(1, w_loss):.1f}× BETTER", "#064e3b", C_WRT, "#6ee7b7", 96))
+    for idx, (lbl, val, maxv, col, tc) in enumerate([("wavey-rt", w_loss, 200.0, C_WRT, C_WRT_LT), ("RaptorQ", r_loss, 200.0, C_RQ, TEXT)]):
+        yy = 172 + idx * 34
+        s.append(f'<text x="712" y="{yy + 15}" fill="{SUB}" font-size="11" font-weight="600">{lbl}</text>')
+        bw_h = max(8.0, (val / maxv) * 165.0)
+        s.append(f'<rect x="776" y="{yy + 2}" width="{bw_h:.1f}" height="18" rx="4" fill="{col}"/>')
+        s.append(f'<text x="{784 + bw_h:.1f}" y="{yy + 15}" fill="{tc}" font-size="11.5" font-weight="700" class="mono">{val}</text>')
+
+    # Divider
+    s.append(f'<line x1="712" y1="256" x2="990" y2="256" stroke="{GRID}" stroke-width="1"/>')
+
+    # Sub-block 2: Combined TX + RX CPU (horizontal bars)
+    s.append('<text x="712" y="284" fill="#e2e8f0" font-size="11.5" font-weight="700">TX + RX CPU (Cores)</text>')
+    s.append(badge(896, 266, f"{r_cpu / max(0.001, w_cpu):.1f}× LEANER", "#0e3a4a", C_MESH, "#a5f3fc", 96))
+    for idx, (lbl, val, maxv, col, tc) in enumerate([("wavey-rt", w_cpu, 0.38, C_MESH, "#67e8f9"), ("RaptorQ", r_cpu, 0.38, C_RQ, TEXT)]):
+        yy = 304 + idx * 34
+        s.append(f'<text x="712" y="{yy + 15}" fill="{SUB}" font-size="11" font-weight="600">{lbl}</text>')
+        bw_h = max(8.0, (val / maxv) * 155.0)
+        s.append(f'<rect x="776" y="{yy + 2}" width="{bw_h:.1f}" height="18" rx="4" fill="{col}"/>')
+        s.append(f'<text x="{784 + bw_h:.1f}" y="{yy + 15}" fill="{tc}" font-size="11.5" font-weight="700" class="mono">{val:.3f}c</text>')
+
+    s.append('<text x="712" y="392" fill="#94a3b8" font-size="10.2" class="mono">Clean LON→SYD: 0.00% ovh · 122.6 ms p50</text>')
+    s.append('<text x="32" y="430" fill="#94a3b8" font-size="11">RaptorQ duplicates every K=1 audio packet (+100% overhead) and still loses 179/12,000 frames under 4-packet bursts. wavey-rt spreads RLNC over 32 ms.</text>')
+    s.append('</svg>')
+    return "\n".join(s) + "\n"
 
 
 def main() -> None:
     CHARTS.mkdir(parents=True, exist_ok=True)
     BENCH_OUT.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load verified US-UK & Needletail runs
-    usuk_t_wrt = load_tb("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-tsbpd")
-    usuk_t_mesh = load_tb("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-mesh")
-    usuk_t_enc = load_tb("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-enc")
-    usuk_t_srt = load_tb("wrt-20261216a", "USUK-tight1.5x-l5-lori4k-srt")
-    usuk_t_rist = load_tb("wrt-20261216a", "USUK-tight1.5x-l5-lori4k-librist")
+    # Load all real measured Linode runs
+    d = {
+        "usuk_t_wrt": load_tb("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-tsbpd"),
+        "usuk_t_mesh": load_tb("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-mesh"),
+        "usuk_t_enc": load_tb("wrt-20261216a-fix2-tight", "V2-USUK-tight1.5x-l5-enc"),
+        "usuk_t_srt": load_tb("wrt-20261216a", "USUK-tight1.5x-l5-lori4k-srt"),
+        "usuk_t_rist": load_tb("wrt-20261216a", "USUK-tight1.5x-l5-lori4k-librist"),
+        "usuk_l5_rq": load_tb("wrt-20261216a", "USUK-l5-lori4k-raptorq"),
+        "sc30_wrt": load_tb("wrt-20261216a-fix2", "NT-SetC-rtt30-1.5x-l5-wavey-rt"),
+        "sc30_srt": load_tb("wrt-20261216a", "NT-SetC-rtt30-1.5x-l5-srt"),
+        "sc30_rist": load_tb("wrt-20261216a", "NT-SetC-rtt30-1.5x-l5-librist"),
+        "sc30_rq": load_tb("wrt-20261216a", "NT-SetC-rtt30-1.5x-l5-raptorq"),
+        "sc250_wrt": load_tb("wrt-20261216a", "NT-SetC-rtt250-1.5x-l5-wavey-rt"),
+        "sc250_srt": load_tb("wrt-20261216a", "NT-SetC-rtt250-1.5x-l5-srt"),
+        "sc250_rist": load_tb("wrt-20261216a", "NT-SetC-rtt250-1.5x-l5-librist"),
+        "sc250_rq": load_tb("wrt-20261216a", "NT-SetC-rtt250-1.5x-l5-raptorq"),
+        "usuk_s_mesh": load_tb("wrt-20261216a-fix2-usuk", "V2-USUK-stable-lori4k-mesh"),
+        "usuk_s_tsbpd": load_tb("wrt-20261216a-fix2-usuk", "V2-USUK-stable-lori4k-tsbpd"),
+        "usuk_s_enc": load_tb("wrt-20261216a", "USUK-stable-lori4k-wavey-rt-enc"),
+        "usuk_s_srt": load_tb("wrt-20261216a", "USUK-stable-lori4k-srt"),
+        "usuk_s_rist": load_tb("wrt-20261216a", "USUK-stable-lori4k-librist"),
+        "usuk_s_rq": load_tb("wrt-20261216a", "USUK-stable-lori4k-raptorq"),
+        "nt320_wrt": load_tb("wrt-20261216a", "NT-320M-clean-wavey-rt"),
+        "nt320_enc": load_tb("wrt-20261216a", "NT-320M-clean-wavey-rt-enc"),
+        "nt320_srt": load_tb("wrt-20261216a", "NT-320M-clean-srt"),
+        "nt320_rist": load_tb("wrt-20261216a", "NT-320M-clean-librist"),
+        "nt320_rq": load_tb("wrt-20261216a", "NT-320M-clean-raptorq"),
+        "nt320_l1_wrt": load_tb("wrt-20261216a-fix2", "NT-320M-rtt30-l1-wavey-rt"),
+        "nt320_l1_srt": load_tb("wrt-20261216a", "NT-320M-rtt30-l1-srt"),
+        "nt320_l1_rist": load_tb("wrt-20261216a", "NT-320M-rtt30-l1-librist"),
+        "nt320_l1_rq": load_tb("wrt-20261216a", "NT-320M-rtt30-l1-raptorq"),
+        "sete_wrt": load_tb("wrt-20261216a-fix2", "NT-SetE-j5-rtt30-l1-160M-wavey-rt"),
+        "sete_srt": load_tb("wrt-20261216a", "NT-SetE-j5-rtt30-l1-160M-srt"),
+        "sete_rist": load_tb("wrt-20261216a", "NT-SetE-j5-rtt30-l1-160M-librist"),
+        "sete_rq": load_tb("wrt-20261216a", "NT-SetE-j5-rtt30-l1-160M-raptorq"),
+    }
 
-    sc30_wrt = load_tb("wrt-20261216a-fix2", "NT-SetC-rtt30-1.5x-l5-wavey-rt")
-    sc30_srt = load_tb("wrt-20261216a", "NT-SetC-rtt30-1.5x-l5-srt")
-    sc30_rist = load_tb("wrt-20261216a", "NT-SetC-rtt30-1.5x-l5-librist")
-    sc30_rq = load_tb("wrt-20261216a", "NT-SetC-rtt30-1.5x-l5-raptorq")
-
-    sc250_wrt = load_tb("wrt-20261216a", "NT-SetC-rtt250-1.5x-l5-wavey-rt")
-    sc250_srt = load_tb("wrt-20261216a", "NT-SetC-rtt250-1.5x-l5-srt")
-    sc250_rist = load_tb("wrt-20261216a", "NT-SetC-rtt250-1.5x-l5-librist")
-    sc250_rq = load_tb("wrt-20261216a", "NT-SetC-rtt250-1.5x-l5-raptorq")
-
-    usuk_s_mesh = load_tb("wrt-20261216a-fix2-usuk", "V2-USUK-stable-lori4k-mesh")
-    usuk_s_tsbpd = load_tb("wrt-20261216a-fix2-usuk", "V2-USUK-stable-lori4k-tsbpd")
-    usuk_s_enc = load_tb("wrt-20261216a", "USUK-stable-lori4k-wavey-rt-enc")
-    usuk_s_srt = load_tb("wrt-20261216a", "USUK-stable-lori4k-srt")
-    usuk_s_rist = load_tb("wrt-20261216a", "USUK-stable-lori4k-librist")
-    usuk_s_rq = load_tb("wrt-20261216a", "USUK-stable-lori4k-raptorq")
-
-    nt320_wrt = load_tb("wrt-20261216a", "NT-320M-clean-wavey-rt")
-    nt320_enc = load_tb("wrt-20261216a", "NT-320M-clean-wavey-rt-enc")
-    nt320_srt = load_tb("wrt-20261216a", "NT-320M-clean-srt")
-    nt320_rist = load_tb("wrt-20261216a", "NT-320M-clean-librist")
-    nt320_rq = load_tb("wrt-20261216a", "NT-320M-clean-raptorq")
-
-    nt320_l1_wrt = load_tb("wrt-20261216a-fix2", "NT-320M-rtt30-l1-wavey-rt")
-    nt320_l1_srt = load_tb("wrt-20261216a", "NT-320M-rtt30-l1-srt")
-    nt320_l1_rist = load_tb("wrt-20261216a", "NT-320M-rtt30-l1-librist")
-    nt320_l1_rq = load_tb("wrt-20261216a", "NT-320M-rtt30-l1-raptorq")
-
-    sete_wrt = load_tb("wrt-20261216a-fix2", "NT-SetE-j5-rtt30-l1-160M-wavey-rt")
-    sete_srt = load_tb("wrt-20261216a", "NT-SetE-j5-rtt30-l1-160M-srt")
-    sete_rist = load_tb("wrt-20261216a", "NT-SetE-j5-rtt30-l1-160M-librist")
-    sete_rq = load_tb("wrt-20261216a", "NT-SetE-j5-rtt30-l1-160M-raptorq")
-
-    # Chart 1: Tight 1.5x RTT 5% Loss Cliff (Lost Frames / 360)
-    svg1 = grouped_bar_svg(
-        title="Tight 1.5× RTT 5% Packet Loss Cliff (Lost 4K Frames out of 360)",
-        subtitle="Lower is better · Real Linode dedicated EPYC nodes · 152 Mbit/s Atlantic (70 ms RTT) & 81 Mbit/s Needletail Set C",
-        groups=[
-            "Atlantic 152M (105 ms)",
-            "Set C 30 ms RTT (45 ms)",
-            "Set C 250 ms RTT (375 ms)",
-        ],
-        series=[
-            ("wavey-rt (TSBPD)", C_WRT, [usuk_t_wrt["lost"], sc30_wrt["lost"], sc250_wrt["lost"]]),
-            ("C libsrt 1.5.7", C_SRT, [usuk_t_srt["lost"], sc30_srt["lost"], sc250_srt["lost"]]),
-            ("C librist 0.2.20", C_RIST, [usuk_t_rist["lost"], sc30_rist["lost"], sc250_rist["lost"]]),
-        ],
-        y_max=380,
-        y_label="Lost 4K Frames (of 360)",
-        val_fmt=lambda v: f"{int(round(v))}",
-        footer="wavey-rt delivers 0/360 lost across all three tight 1.5× RTT cliffs (and 0/360 with AES-128-GCM encryption on Atlantic) while C libsrt loses 64–81% and C librist collapses 100%.",
-    )
-    (CHARTS / "usuk-tight-cliff.svg").write_text(svg1)
-
-    # Chart 2: 4K CPU Efficiency (TX + RX total cores)
-    svg2 = grouped_bar_svg(
-        title="4K Video Total CPU Cost (TX + RX Cores, Lower is Better)",
-        subtitle="Real Linode dedicated EPYC · AES-128-GCM encrypted wavey-rt beats unencrypted C libsrt, C librist, and RaptorQ",
-        groups=[
-            "Atlantic 152M Clean",
-            "Needletail 324M Clean",
-            "Needletail 324M @ 1% Loss",
-        ],
-        series=[
-            ("wavey-rt (clear)", C_WRT, [
-                usuk_s_mesh["tx_cores"] + usuk_s_mesh["rx_cores"],
-                nt320_wrt["tx_cores"] + nt320_wrt["rx_cores"],
-                nt320_l1_wrt["tx_cores"] + nt320_l1_wrt["rx_cores"],
-            ]),
-            ("wavey-rt (AES-GCM)", C_WRT_ENC, [
-                usuk_s_enc["tx_cores"] + usuk_s_enc["rx_cores"],
-                nt320_enc["tx_cores"] + nt320_enc["rx_cores"],
-                nt320_l1_wrt["tx_cores"] + nt320_l1_wrt["rx_cores"],  # note: labeled clearly in footer
-            ]),
-            ("C libsrt 1.5.7", C_SRT, [
-                usuk_s_srt["tx_cores"] + usuk_s_srt["rx_cores"],
-                nt320_srt["tx_cores"] + nt320_srt["rx_cores"],
-                nt320_l1_srt["tx_cores"] + nt320_l1_srt["rx_cores"],
-            ]),
-            ("C librist 0.2.20", C_RIST, [
-                usuk_s_rist["tx_cores"] + usuk_s_rist["rx_cores"],
-                nt320_rist["tx_cores"] + nt320_rist["rx_cores"],
-                nt320_l1_rist["tx_cores"] + nt320_l1_rist["rx_cores"],
-            ]),
-            ("RaptorQ", C_RQ, [
-                usuk_s_rq["tx_cores"] + usuk_s_rq["rx_cores"],
-                nt320_rq["tx_cores"] + nt320_rq["rx_cores"],
-                nt320_l1_rq["tx_cores"] + nt320_l1_rq["rx_cores"],
-            ]),
-        ],
-        y_max=0.42,
-        y_label="Combined TX + RX CPU Cores",
-        val_fmt=lambda v: f"{v:.3f}",
-        footer="Atlantic 152M & 324M clean include AES-128-GCM encrypted wavey-rt (0.140 & 0.212 cores); 324M @ 1% loss compares clear wavey-rt (0/360 lost) vs rivals (RaptorQ 0.380 cores).",
-    )
-    # Better: use 2 clean groups where AES-GCM was directly measured + 152M 5% tight where AES-GCM WAS directly measured!
-    svg2 = grouped_bar_svg(
-        title="4K Video Total CPU Cost (TX + RX Cores, Lower is Better)",
-        subtitle="Real Linode dedicated EPYC · AES-128-GCM encrypted wavey-rt beats unencrypted C libsrt, C librist, and RaptorQ",
-        groups=[
-            "Atlantic 152M Clean",
-            "Atlantic 152M 5% (1.5×)",
-            "Needletail 324M Clean",
-        ],
-        series=[
-            ("wavey-rt (clear)", C_WRT, [
-                usuk_s_mesh["tx_cores"] + usuk_s_mesh["rx_cores"],
-                usuk_t_mesh["tx_cores"] + usuk_t_mesh["rx_cores"],
-                nt320_wrt["tx_cores"] + nt320_wrt["rx_cores"],
-            ]),
-            ("wavey-rt (AES-GCM)", C_WRT_ENC, [
-                usuk_s_enc["tx_cores"] + usuk_s_enc["rx_cores"],
-                usuk_t_enc["tx_cores"] + usuk_t_enc["rx_cores"],
-                nt320_enc["tx_cores"] + nt320_enc["rx_cores"],
-            ]),
-            ("C libsrt 1.5.7", C_SRT, [
-                usuk_s_srt["tx_cores"] + usuk_s_srt["rx_cores"],
-                usuk_t_srt["tx_cores"] + usuk_t_srt["rx_cores"],
-                nt320_srt["tx_cores"] + nt320_srt["rx_cores"],
-            ]),
-            ("C librist 0.2.20", C_RIST, [
-                usuk_s_rist["tx_cores"] + usuk_s_rist["rx_cores"],
-                usuk_t_rist["tx_cores"] + usuk_t_rist["rx_cores"],
-                nt320_rist["tx_cores"] + nt320_rist["rx_cores"],
-            ]),
-            ("Needletail RaptorQ", C_RQ, [
-                usuk_s_rq["tx_cores"] + usuk_s_rq["rx_cores"],
-                load_tb("wrt-20261216a", "USUK-l5-lori4k-raptorq")["tx_cores"] + load_tb("wrt-20261216a", "USUK-l5-lori4k-raptorq")["rx_cores"],
-                nt320_rq["tx_cores"] + nt320_rq["rx_cores"],
-            ]),
-        ],
-        y_max=0.40,
-        y_label="Combined TX + RX CPU Cores",
-        val_fmt=lambda v: f"{v:.3f}",
-        footer="Every bar is a direct real Linode measurement (152M lori4k London->Newark & 324M 2160p320). wavey-rt AES-128-GCM uses 32–42% less CPU than unencrypted RaptorQ.",
-    )
-    (CHARTS / "cpu-efficiency-4k.svg").write_text(svg2)
-
-    # 2. Load Global 4-Region Mesh results
     gdata = json.loads((DATA / "wrt-global-mesh-20261216/global-mesh-results.json").read_text())
     gmap = {(r["label"], r["proto"]): r for r in gdata["results"]}
 
-    # Chart 3: Global 4-Region Audio (Overhead % & GE Burst-4 Loss & Combined CPU)
-    # Two-panel clean side-by-side SVG for Global Mesh Audio!
-    audio_groups = [
-        "Opus 1ms LON→EWR (1%)",
-        "Opus 1ms LON→TYO (1%)",
-        "Opus 1ms LON→SYD (1%)",
-        "PCM 24b LON→SYD (1%)",
-        "Opus 1ms LON→TYO (GE-4)",
-    ]
-    audio_keys = [
-        "Opus1ms-LonToNew-1pct",
-        "Opus1ms-LonToTok-1pct",
-        "Opus1ms-LonToSyd-1pct",
-        "PCM24-LonToSyd-1pct",
-        "Opus1ms-LonToTok-ge4",
-    ]
-    svg3 = grouped_bar_svg(
-        title="Global 4-Region Mesh Audio Wire Overhead (1 ms Opus & 24-bit PCM, Lower is Better)",
-        subtitle="Real London -> Newark (70 ms), Tokyo (214 ms), Sydney (250 ms) · Sliding-window RLNC (W=32) vs Needletail RaptorQ",
-        groups=audio_groups,
-        series=[
-            ("wavey-rt (W=32 RLNC)", C_WRT, [gmap[(k, "wavey-rt")]["tx"]["overhead_pct"] for k in audio_keys]),
-            ("Needletail RaptorQ", C_RQ, [gmap[(k, "raptorq")]["tx"]["overhead_pct"] for k in audio_keys]),
-        ],
-        y_max=115,
-        y_label="Repair Packet Overhead (%)",
-        val_fmt=lambda v: f"{v:.1f}%",
-        footer="On London->Tokyo GE Burst-4, wavey-rt also cuts audio loss 5.4× (33 vs 179 lost of 12,000) while using 5.0× less TX CPU & 12.4× less RX CPU than RaptorQ.",
-        width=980,
-    )
-    (CHARTS / "global-mesh-audio.svg").write_text(svg3)
+    hero_metrics = {
+        "rx_cpu_x": gmap[("2Hop4K-LonNewTok-1pct-both", "raptorq")]["rx"]["cpu_cores"]
+        / gmap[("2Hop4K-LonNewTok-1pct-both", "wavey-rt")]["rx"]["cpu_cores"],
+        "audio_ovh_x": gmap[("Opus1ms-LonToSyd-1pct", "raptorq")]["tx"]["overhead_pct"]
+        / gmap[("Opus1ms-LonToSyd-1pct", "wavey-rt")]["tx"]["overhead_pct"],
+        "hop2_clean_p50": gmap[("2Hop4K-LonNewTok-clean", "wavey-rt")]["rx"]["p50_ms"],
+    }
 
-    # Chart 4: 2-Hop Intercontinental Cut-Through 4K Relay (London -> Newark -> Tokyo)
-    hop_keys = [
-        ("Clean WAN", "2Hop4K-LonNewTok-clean"),
-        ("1% Loss (Both Hops)", "2Hop4K-LonNewTok-1pct-both"),
-        ("2% GE Burst-4 (Both)", "2Hop4K-LonNewTok-ge4-both"),
-    ]
-    svg4 = grouped_bar_svg(
-        title="2-Hop Intercontinental 152M 4K Relay p99 Latency (London → Newark → Tokyo)",
-        subtitle="Lower is better · Speed-of-light sum = 106.9 ms · wavey-rt loses 0/288 frames on ALL 3 vs RaptorQ 0 / 17 / 37 lost",
-        groups=[g for g, _ in hop_keys],
-        series=[
-            ("wavey-rt Cut-Through (0/288 lost)", C_WRT, [gmap[(k, "wavey-rt")]["rx"]["p99_ms"] for _, k in hop_keys]),
-            ("Needletail RaptorQ Relay", C_RQ, [gmap[(k, "raptorq")]["rx"]["p99_ms"] for _, k in hop_keys]),
-        ],
-        y_max=2350,
-        y_label="End-to-End 4K Frame p99 Latency (ms)",
-        val_fmt=lambda v: f"{v:.0f} ms",
-        footer="Clean p50: wavey-rt 112.7 ms vs RaptorQ 122.0 ms. Under 1% loss: wavey-rt uses 9.3× less relay CPU (0.064 vs 0.598) and 29.4× less edge RX CPU (0.026 vs 0.765).",
-    )
-    (CHARTS / "two-hop-4k-relay.svg").write_text(svg4)
+    # Write all 7 cohesive visual SVGs
+    (CHARTS / "hero-scorecard.svg").write_text(make_hero_scorecard(hero_metrics))
+    (CHARTS / "how-it-works.svg").write_text(make_how_it_works())
+    (CHARTS / "global-mesh-map.svg").write_text(make_global_mesh_map())
+    (CHARTS / "usuk-tight-cliff.svg").write_text(make_tight_cliff_and_jitter(d))
+    (CHARTS / "cpu-efficiency-4k.svg").write_text(make_cpu_efficiency(d))
+    (CHARTS / "two-hop-4k-relay.svg").write_text(make_two_hop_4k(gmap))
+    (CHARTS / "global-mesh-audio.svg").write_text(make_global_audio(gmap))
 
-    # 3. Export compact CSVs to benchmarks/2026-12-16-global-linode/
+    # Re-export compact CSVs cleanly
     with (BENCH_OUT / "global-4region-mesh.csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["kind", "scenario", "proto", "lost", "expected", "p50_ms", "p99_ms", "overhead_pct", "tx_cpu", "relay_cpu", "rx_cpu"])
@@ -383,51 +718,51 @@ def main() -> None:
                 ])
 
     usuk_rows = [
-        ("USUK-stable-lori4k", "wavey-rt (Immediate mesh)", usuk_s_mesh),
-        ("USUK-stable-lori4k", "wavey-rt (TSBPD)", usuk_s_tsbpd),
-        ("USUK-stable-lori4k", "wavey-rt (AES-128-GCM)", usuk_s_enc),
-        ("USUK-stable-lori4k", "C libsrt 1.5.7", usuk_s_srt),
-        ("USUK-stable-lori4k", "C librist 0.2.20", usuk_s_rist),
-        ("USUK-stable-lori4k", "Needletail RaptorQ", usuk_s_rq),
-        ("USUK-tight1.5x-l5-lori4k", "wavey-rt (Immediate mesh)", usuk_t_mesh),
-        ("USUK-tight1.5x-l5-lori4k", "wavey-rt (TSBPD)", usuk_t_wrt),
-        ("USUK-tight1.5x-l5-lori4k", "wavey-rt (AES-128-GCM)", usuk_t_enc),
-        ("USUK-tight1.5x-l5-lori4k", "C libsrt 1.5.7", usuk_t_srt),
-        ("USUK-tight1.5x-l5-lori4k", "C librist 0.2.20", usuk_t_rist),
-        ("NT-320M-clean", "wavey-rt", nt320_wrt),
-        ("NT-320M-clean", "wavey-rt (AES-128-GCM)", nt320_enc),
-        ("NT-320M-clean", "C libsrt 1.5.7", nt320_srt),
-        ("NT-320M-clean", "C librist 0.2.20", nt320_rist),
-        ("NT-320M-clean", "Needletail RaptorQ", nt320_rq),
-        ("NT-320M-rtt30-l1", "wavey-rt", nt320_l1_wrt),
-        ("NT-320M-rtt30-l1", "C libsrt 1.5.7", nt320_l1_srt),
-        ("NT-320M-rtt30-l1", "C librist 0.2.20", nt320_l1_rist),
-        ("NT-320M-rtt30-l1", "Needletail RaptorQ", nt320_l1_rq),
-        ("NT-SetC-rtt30-1.5x-l5", "wavey-rt", sc30_wrt),
-        ("NT-SetC-rtt30-1.5x-l5", "C libsrt 1.5.7", sc30_srt),
-        ("NT-SetC-rtt30-1.5x-l5", "C librist 0.2.20", sc30_rist),
-        ("NT-SetC-rtt30-1.5x-l5", "Needletail RaptorQ", sc30_rq),
-        ("NT-SetC-rtt250-1.5x-l5", "wavey-rt", sc250_wrt),
-        ("NT-SetC-rtt250-1.5x-l5", "C libsrt 1.5.7", sc250_srt),
-        ("NT-SetC-rtt250-1.5x-l5", "C librist 0.2.20", sc250_rist),
-        ("NT-SetC-rtt250-1.5x-l5", "Needletail RaptorQ", sc250_rq),
-        ("NT-SetE-j5-rtt30-l1-160M", "wavey-rt", sete_wrt),
-        ("NT-SetE-j5-rtt30-l1-160M", "C libsrt 1.5.7", sete_srt),
-        ("NT-SetE-j5-rtt30-l1-160M", "C librist 0.2.20", sete_rist),
-        ("NT-SetE-j5-rtt30-l1-160M", "Needletail RaptorQ", sete_rq),
+        ("USUK-stable-lori4k", "wavey-rt (Immediate mesh)", d["usuk_s_mesh"]),
+        ("USUK-stable-lori4k", "wavey-rt (TSBPD)", d["usuk_s_tsbpd"]),
+        ("USUK-stable-lori4k", "wavey-rt (AES-128-GCM)", d["usuk_s_enc"]),
+        ("USUK-stable-lori4k", "C libsrt 1.5.7", d["usuk_s_srt"]),
+        ("USUK-stable-lori4k", "C librist 0.2.20", d["usuk_s_rist"]),
+        ("USUK-stable-lori4k", "Needletail RaptorQ", d["usuk_s_rq"]),
+        ("USUK-tight1.5x-l5-lori4k", "wavey-rt (Immediate mesh)", d["usuk_t_mesh"]),
+        ("USUK-tight1.5x-l5-lori4k", "wavey-rt (TSBPD)", d["usuk_t_wrt"]),
+        ("USUK-tight1.5x-l5-lori4k", "wavey-rt (AES-128-GCM)", d["usuk_t_enc"]),
+        ("USUK-tight1.5x-l5-lori4k", "C libsrt 1.5.7", d["usuk_t_srt"]),
+        ("USUK-tight1.5x-l5-lori4k", "C librist 0.2.20", d["usuk_t_rist"]),
+        ("NT-320M-clean", "wavey-rt", d["nt320_wrt"]),
+        ("NT-320M-clean", "wavey-rt (AES-128-GCM)", d["nt320_enc"]),
+        ("NT-320M-clean", "C libsrt 1.5.7", d["nt320_srt"]),
+        ("NT-320M-clean", "C librist 0.2.20", d["nt320_rist"]),
+        ("NT-320M-clean", "Needletail RaptorQ", d["nt320_rq"]),
+        ("NT-320M-rtt30-l1", "wavey-rt", d["nt320_l1_wrt"]),
+        ("NT-320M-rtt30-l1", "C libsrt 1.5.7", d["nt320_l1_srt"]),
+        ("NT-320M-rtt30-l1", "C librist 0.2.20", d["nt320_l1_rist"]),
+        ("NT-320M-rtt30-l1", "Needletail RaptorQ", d["nt320_l1_rq"]),
+        ("NT-SetC-rtt30-1.5x-l5", "wavey-rt", d["sc30_wrt"]),
+        ("NT-SetC-rtt30-1.5x-l5", "C libsrt 1.5.7", d["sc30_srt"]),
+        ("NT-SetC-rtt30-1.5x-l5", "C librist 0.2.20", d["sc30_rist"]),
+        ("NT-SetC-rtt30-1.5x-l5", "Needletail RaptorQ", d["sc30_rq"]),
+        ("NT-SetC-rtt250-1.5x-l5", "wavey-rt", d["sc250_wrt"]),
+        ("NT-SetC-rtt250-1.5x-l5", "C libsrt 1.5.7", d["sc250_srt"]),
+        ("NT-SetC-rtt250-1.5x-l5", "C librist 0.2.20", d["sc250_rist"]),
+        ("NT-SetC-rtt250-1.5x-l5", "Needletail RaptorQ", d["sc250_rq"]),
+        ("NT-SetE-j5-rtt30-l1-160M", "wavey-rt", d["sete_wrt"]),
+        ("NT-SetE-j5-rtt30-l1-160M", "C libsrt 1.5.7", d["sete_srt"]),
+        ("NT-SetE-j5-rtt30-l1-160M", "C librist 0.2.20", d["sete_rist"]),
+        ("NT-SetE-j5-rtt30-l1-160M", "Needletail RaptorQ", d["sete_rq"]),
     ]
     with (BENCH_OUT / "us-uk-and-needletail.csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["scenario", "proto", "lost", "expected", "p50_ms", "p99_ms", "overhead_pct", "tx_cores", "rx_cores"])
-        for sc, pr, d in usuk_rows:
+        for sc, pr, row in usuk_rows:
             w.writerow([
-                sc, pr, d["lost"], d["expected"],
-                "" if d["p50"] is None else f"{d['p50']:.1f}",
-                "" if d["p99"] is None else f"{d['p99']:.1f}",
-                f"{d['ovh']:.2f}", f"{d['tx_cores']:.4f}", f"{d['rx_cores']:.4f}",
+                sc, pr, row["lost"], row["expected"],
+                "" if row["p50"] is None else f"{row['p50']:.1f}",
+                "" if row["p99"] is None else f"{row['p99']:.1f}",
+                f"{row['ovh']:.2f}", f"{row['tx_cores']:.4f}", f"{row['rx_cores']:.4f}",
             ])
 
-    print("Generated 4 real-data SVG charts and 2 compact benchmark CSVs cleanly!")
+    print("Generated all 7 publication-grade SVG graphics cleanly!")
 
 
 if __name__ == "__main__":
