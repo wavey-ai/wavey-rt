@@ -127,27 +127,30 @@ impl SessionConfig {
     }
 
     /// Preset for inter-mesh 4K video backbone (zero-TSBPD immediate release,
-    /// 0% clean overhead, adaptive in-flight sliding-window RLNC + coded ARQ).
+    /// 0% clean overhead, 4 Gbit/s backbone micro-pacing, adaptive W=64
+    /// sliding-window RLNC + coded ARQ).
     pub fn mesh_video(max_recovery_us: u64) -> Self {
         Self {
             latency_us: max_recovery_us,
+            max_bw_bps: 500_000_000, // 4 Gbit/s inter-mesh backbone micro-pacer
+            pacer_quantum_us: 100,
             delivery_mode: DeliveryMode::Immediate,
             fec_mode: FecMode::Adaptive,
-            fec_window: 48,
+            fec_window: 64,
             ..Self::default()
         }
     }
 
     /// Preset for ultra-low-latency audio (1 ms Opus Custom, 2.5 ms Opus, 24-bit PCM):
     /// immediate zero-quantum transmit, zero-TSBPD release, sliding-window RLNC
-    /// (`W = 24`) healing single & burst-4 packet drops in flight without ARQ RTT wait.
+    /// (`W = 32`) healing single & burst-4 packet drops in flight without ARQ RTT wait.
     pub fn mesh_audio(max_recovery_us: u64) -> Self {
         Self {
             latency_us: max_recovery_us,
             pacer_quantum_us: 0,
             delivery_mode: DeliveryMode::Immediate,
             fec_mode: FecMode::Adaptive,
-            fec_window: 24,
+            fec_window: 32,
             ring_slots: 4_096,
             ..Self::default()
         }
@@ -592,20 +595,20 @@ impl Session {
                 let immediate = self.cfg.delivery_mode == DeliveryMode::Immediate;
                 let tight_latency = self.cfg.latency_us <= srtt.saturating_mul(2) + 5_000;
                 if immediate && priority == Priority::Audio {
-                    // Ultra-low-latency audio (1 ms Opus / PCM): sliding window W=24
+                    // Ultra-low-latency audio (1 ms Opus / PCM): sliding window W=32
                     // heals single & burst-4 packet drops in flight at 0 RTT with
-                    // 4x-8x less overhead than per-packet RaptorQ duplication!
+                    // 2x-6x less overhead than per-packet RaptorQ duplication!
                     let burst = (self.peer_burst_fp8 as u32).max(256);
-                    let burst_extra = ((burst - 256) * 85_000) / 256;
+                    let burst_extra = ((burst - 256) * 115_000) / 256;
                     let base = (p * 250) / 100 + 125_000 + burst_extra;
-                    base.clamp(150_000, 450_000)
+                    base.clamp(150_000, 500_000)
                 } else if immediate {
-                    // Immediate Zero-TSBPD Mesh mode: size sliding-window RLNC to
-                    // >= 2 repairs per window so >92% of 4K frames heal at 0 RTT
-                    // (~1-2 ms) without stalling for cross-ocean ARQ!
+                    // Immediate Zero-TSBPD Mesh mode: size sliding-window RLNC (W=64)
+                    // so single drops & burst-4 drops heal in flight at 0 RTT without
+                    // stalling for cross-ocean ARQ!
                     let burst = (self.peer_burst_fp8 as u32).max(256);
-                    let burst_extra = ((burst - 256) * p) / 384;
-                    let base = (p * 200) / 100 + 42_000 + burst_extra;
+                    let burst_extra = ((burst - 256) * p) / 192;
+                    let base = (p * 240) / 100 + 48_000 + burst_extra;
                     base.min(350_000)
                 } else if tight_latency {
                     // Tight latency (<= 2.0x RTT) TSBPD broadcast mode: proactive
