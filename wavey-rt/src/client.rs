@@ -31,7 +31,6 @@
 //! ```
 
 use crate::mesh::{FrameReassembler, MediaLane, ReassembledObject};
-use crossbeam_queue::SegQueue;
 use mio::{Events, Poll, Token, Waker};
 use std::collections::HashMap;
 use std::io;
@@ -154,7 +153,7 @@ pub struct Sender {
     conn_id: u32,
     lane: MediaLane,
     next_frame_id: AtomicU32,
-    queue: Arc<SegQueue<SendMsg>>,
+    tx: mpsc::SyncSender<SendMsg>,
     waker: Arc<Waker>,
     stop: Arc<AtomicBool>,
     stats: Arc<Mutex<Option<SessionStats>>>,
@@ -181,12 +180,11 @@ impl Sender {
         let local_addr = engine.local_addr();
         let conn_id = engine.connect(Instant::now(), peer, cfg.to_session_config());
 
-        let queue = Arc::new(SegQueue::new());
+        let (tx, rx) = mpsc::sync_channel::<SendMsg>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(None));
         let (hs_tx, hs_rx) = mpsc::sync_channel::<io::Result<()>>(1);
 
-        let t_queue = Arc::clone(&queue);
         let t_stop = Arc::clone(&stop);
         let t_stats = Arc::clone(&stats);
         let hs_deadline = Instant::now() + cfg.handshake_timeout;
@@ -198,7 +196,7 @@ impl Sender {
                     poll,
                     engine,
                     conn_id,
-                    t_queue,
+                    rx,
                     t_stop,
                     t_stats,
                     hs_tx,
@@ -213,7 +211,7 @@ impl Sender {
                 conn_id,
                 lane: cfg.lane,
                 next_frame_id: AtomicU32::new(0),
-                queue,
+                tx,
                 waker,
                 stop,
                 stats,
@@ -272,11 +270,20 @@ impl Sender {
                 "wavey-rt sender is closed",
             ));
         }
-        self.queue.push(SendMsg {
-            frame_id,
-            priority,
-            payload,
-        });
+        self.tx
+            .try_send(SendMsg {
+                frame_id,
+                priority,
+                payload,
+            })
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "wavey-rt sender queue full")
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::NotConnected, "wavey-rt sender is closed")
+                }
+            })?;
         let _ = self.waker.wake();
         Ok(())
     }
@@ -327,7 +334,7 @@ fn sender_loop(
     mut poll: Poll,
     mut engine: Engine,
     conn_id: u32,
-    queue: Arc<SegQueue<SendMsg>>,
+    rx: mpsc::Receiver<SendMsg>,
     stop: Arc<AtomicBool>,
     stats: Arc<Mutex<Option<SessionStats>>>,
     hs_tx: mpsc::SyncSender<io::Result<()>>,
@@ -341,7 +348,7 @@ fn sender_loop(
         let now = Instant::now();
 
         if hs_notified {
-            while let Some(msg) = queue.pop() {
+            while let Ok(msg) = rx.try_recv() {
                 let _ = engine.send_frame(now, conn_id, msg.frame_id, msg.priority, &msg.payload);
             }
         }

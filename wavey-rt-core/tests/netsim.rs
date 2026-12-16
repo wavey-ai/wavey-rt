@@ -4,6 +4,7 @@
 //! `wavey-rt` can be compared directly against `libsrt`, `av-rs`, `srt-rs`,
 //! and `rist-rs` on frame loss, repair overhead, and latency.
 
+mod support;
 use std::collections::{BinaryHeap, HashMap};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{EphemeralKeypair, FecMode, Priority, Session, SessionConfig};
@@ -164,7 +165,10 @@ fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
 
     let mut next_frame_id = 0u32;
     let mut next_frame_us = 0u64;
-    let frame_payload = vec![0x47u8; frame_bytes];
+    let mut frame_payload: Vec<_> = (0..frame_bytes)
+        .map(|i| ((i * 37 + i / 7) % 251) as u8)
+        .collect();
+    let mut last_seq = None;
     let mut tx_buf = vec![0u8; MAX_DATAGRAM_LEN];
 
     // Track per-frame expected fragments, send time, received fragments, completion time.
@@ -188,6 +192,7 @@ fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
             } else {
                 Priority::Ref
             };
+            support::stamp(&mut frame_payload, next_frame_id);
             let frags = tx
                 .send_frame(now_us, next_frame_id, prio, &frame_payload)
                 .expect("send ring room");
@@ -211,13 +216,15 @@ fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         rx.on_timer(now_us);
 
         // 4. Drain deliverable packets from receiver (zero-copy!).
-        while let Some((fid, fcount)) =
-            rx.recv_packet_with(now_us, |meta, _pay| (meta.frame_id, meta.frag_count))
-        {
+        while let Some(fid) = rx.recv_packet_with(now_us, |m, data| {
+            support::check_video(m, data, &frame_payload, frame_sent_at[&m.frame_id]);
+            assert!(last_seq.is_none_or(|last| m.seq > last));
+            last_seq = Some(m.seq);
+            m.frame_id
+        }) {
             let e = frame_rx_count.entry(fid).or_insert((0, 0));
             e.0 += 1;
             e.1 = now_us;
-            let _ = fcount;
         }
 
         // 5. Transmit from tx -> rx.
@@ -267,8 +274,8 @@ fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         }
     }
 
-    // Score frames (excluding final 2 tail frames that fall past end_us).
-    let scored = total_frames.saturating_sub(2);
+    // The simulation includes a drain interval after the last frame.
+    let scored = total_frames;
     let mut bad = 0u64;
     let mut lats_us: Vec<u64> = Vec::with_capacity(scored as usize);
     // Late threshold matches transport-bench: owd + L + frame_serial_us + 10 ms.

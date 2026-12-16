@@ -345,7 +345,9 @@ impl HandshakeKind {
     }
 }
 
-/// 1-RTT Handshake payload (ephemeral X25519 pubkey + cookie + negotiated latency/MTU).
+/// Fixed hello layout. The engine stores the delivery mode in pubkey[0]
+/// and the configured key confirmation tag in cookie. Other pubkey bytes
+/// are reserved. See docs/PROTOCOL.md for the compatibility rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandshakePayload {
     pub pubkey: [u8; 32],

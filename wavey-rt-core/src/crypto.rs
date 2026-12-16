@@ -5,8 +5,8 @@
 //! - **Stateless BLAKE3 Retry Cookies** bound to `(peer_addr, client_pubkey,
 //!   minute_bucket)` — zero server memory allocated before address proof.
 //! - **Single-pass AES-256-GCM** AEAD (128-bit post-quantum symmetric security)
-//!   over wire header AAD + payload with cached expanded key schedules and
-//!   1-bit epoch key rotation.
+//!   over wire header AAD + payload with per-path nonce separation, cached
+//!   expanded key schedules, and authenticated preconfigured-key hellos.
 
 use aes_gcm::aead::KeyInit;
 use aes_gcm::{AeadInOut, Aes256Gcm};
@@ -266,6 +266,8 @@ fn derive_hybrid_aes256(
 /// Cached AES-256-GCM cipher schedules for one established session.
 #[derive(Clone)]
 pub struct SessionCrypto {
+    tx_hello: [u8; 32],
+    rx_hello: [u8; 32],
     tx: Aes256Gcm,
     rx: Aes256Gcm,
 }
@@ -278,10 +280,27 @@ impl std::fmt::Debug for SessionCrypto {
 
 impl SessionCrypto {
     pub fn from_keys(tx_key: [u8; 32], rx_key: [u8; 32]) -> Self {
+        // Bind both configured directions to a distinct handshake context.
+        let hello = |a: [u8; 32], b: [u8; 32]| {
+            let mut hash = blake3::Hasher::new_derive_key("wavey-rt v1 hello confirmation");
+            hash.update(&a).update(&b);
+            *hash.finalize().as_bytes()
+        };
         Self {
+            tx_hello: hello(tx_key, rx_key),
+            rx_hello: hello(rx_key, tx_key),
             tx: Aes256Gcm::new(&tx_key.into()),
             rx: Aes256Gcm::new(&rx_key.into()),
         }
+    }
+
+    /// Authenticate the canonical hello bytes (confirmation field zeroed).
+    pub fn sign_hello(&self, message: &[u8]) -> [u8; 32] {
+        *blake3::keyed_hash(&self.tx_hello, message).as_bytes()
+    }
+
+    pub fn verify_hello(&self, message: &[u8], tag: &[u8; 32]) -> bool {
+        constant_time_eq(blake3::keyed_hash(&self.rx_hello, message).as_bytes(), tag)
     }
 
     #[inline]
@@ -307,7 +326,9 @@ impl SessionCrypto {
         aad: &[u8],
         payload: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
-        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
+        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
+        // Each authenticated media path has a separate nonce space.
+        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
         let tag = self
             .tx
             .encrypt_inout_detached(&nonce_bytes.into(), aad, payload.into())
@@ -328,7 +349,9 @@ impl SessionCrypto {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
+        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
+        // Each authenticated media path has a separate nonce space.
+        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
         self.rx
             .decrypt_inout_detached(&nonce_bytes.into(), aad, payload.into(), &(*tag).into())
             .is_ok()

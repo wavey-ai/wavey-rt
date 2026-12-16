@@ -11,7 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 documentation = "https://docs.rs/wavey-rt-mio"
 readme = "../README.md"
-description = "Non-blocking Mio UDP engine for wavey-rt (batching, multipath, Feistel slab, O(1) timers)"
+description = "Non-blocking Mio UDP engine for wavey-rt (batching, multipath, Feistel slab, indexed timers)"
 
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }

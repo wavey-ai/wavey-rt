@@ -14,7 +14,6 @@ readme = "../README.md"
 description = "Real-time broadcast and mesh media transport runtime, broadcaster, and Rust client SDK (MIT)"
 
 [dependencies]
-crossbeam-queue = "0.3"
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
 socket2 = { version = "0.6", features = ["all"] }
 wavey-rt-core = { version = "0.1.0", path = "../wavey-rt-core" }

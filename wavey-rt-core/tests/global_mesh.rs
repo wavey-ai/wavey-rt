@@ -5,6 +5,7 @@
 //! - 4K 160 Mbit/s Inter-Mesh Video (`DeliveryMode::Immediate`)
 //! - 2-Hop Intercontinental Cut-Through Forwarding (`London -> Newark -> Tokyo`)
 
+mod support;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
@@ -124,7 +125,7 @@ fn sim_audio(c: &AudioCase) {
     let mut wire = BinaryHeap::<Pkt>::new();
     let mut fwd = Loss::new(0xA11D_0001 ^ c.rtt_ms, c.loss_pct, c.burst_len);
     let mut rev = Loss::new(0xA11D_0002 ^ c.rtt_ms, c.loss_pct, c.burst_len);
-    let payload = vec![0xABu8; c.payload_bytes];
+    let mut payload = vec![0; c.payload_bytes];
     let total_pkts = c.secs * 1_000_000 / c.interval_us;
     let end_us = c.secs * 1_000_000 + c.max_recovery_ms * 1_000 + c.rtt_ms * 1_000 + 20_000;
 
@@ -138,7 +139,11 @@ fn sim_audio(c: &AudioCase) {
 
     while now_us <= end_us {
         if (next_fid as u64) < total_pkts && now_us >= next_pkt_us {
-            tx.send_unit(now_us, next_fid, 0, 1, Priority::Audio, &payload);
+            for (idx, b) in payload.iter_mut().enumerate() {
+                *b = (idx as u8).wrapping_add(next_fid as u8);
+            }
+            tx.send_unit(now_us, next_fid, 0, 1, Priority::Audio, &payload)
+                .unwrap();
             sent_at.insert(next_fid, now_us);
             next_fid += 1;
             next_pkt_us += c.interval_us;
@@ -158,10 +163,18 @@ fn sim_audio(c: &AudioCase) {
         rx.on_timer(now_us);
 
         while rx
-            .recv_packet_with(now_us, |m, _| {
-                if let Some(&t0) = sent_at.get(&m.frame_id) {
-                    lats_us.push(now_us.saturating_sub(t0));
-                }
+            .recv_packet_with(now_us, |m, data| {
+                let t0 = sent_at.remove(&m.frame_id).expect("unique audio frame");
+                assert_eq!(
+                    (m.seq, m.frag_idx, m.frag_count, m.priority, m.sender_ts_us),
+                    (m.frame_id, 0, 1, Priority::Audio, t0 as u32)
+                );
+                assert_eq!(data.len(), c.payload_bytes);
+                assert!(data
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, &b)| b == (idx as u8).wrapping_add(m.frame_id as u8)));
+                lats_us.push(now_us.saturating_sub(t0));
             })
             .is_some()
         {}
@@ -205,8 +218,6 @@ fn sim_audio(c: &AudioCase) {
         now_us = if next <= now_us { now_us + 1 } else { next };
     }
 
-    // Measure steady-state (after first 500 ms warmup)
-    let steady_total = total_pkts.saturating_sub(500 * 1000 / c.interval_us);
     let lost = total_pkts.saturating_sub(lats_us.len() as u64);
     lats_us.sort_unstable();
     let p50 = lats_us.get(lats_us.len() / 2).copied().unwrap_or(0) as f64 / 1000.0;
@@ -226,7 +237,16 @@ fn sim_audio(c: &AudioCase) {
         p99,
         owd_us as f64 / 1000.0,
     );
-    let _ = steady_total;
+    assert!(
+        lost * 100 <= total_pkts,
+        "{} lost {lost}/{total_pkts}",
+        c.label
+    );
+    assert!(
+        p99 <= owd_us as f64 / 1000.0 + c.max_recovery_ms as f64,
+        "{} p99 {p99}",
+        c.label
+    );
     if c.loss_pct == 0.0 {
         assert_eq!(lost, 0);
         assert_eq!(ovh, 0.0);
@@ -391,7 +411,10 @@ fn global_mesh_4k_immediate_and_two_hop_cut_through() {
     let mut l2r = Loss::new(0x2222, 1.0, 1.0);
 
     let frame_bytes = (160_000_000.0 / 8.0 / 24.0) as usize;
-    let frame = vec![0x5Au8; frame_bytes];
+    let mut frame: Vec<_> = (0..frame_bytes)
+        .map(|i| ((i * 37 + i / 7) % 251) as u8)
+        .collect();
+    let mut relay_sent = HashMap::new();
     let total_frames = 72u32; // 3 seconds of 160 Mbit/s 4K
     let end_us = 3_800_000u64;
     let mut now_us = 0u64;
@@ -404,6 +427,7 @@ fn global_mesh_4k_immediate_and_two_hop_cut_through() {
 
     while now_us <= end_us {
         if next_fid < total_frames && now_us >= next_frame_us {
+            support::stamp(&mut frame, next_fid);
             let n = s1_tx
                 .send_frame(
                     now_us,
@@ -450,21 +474,28 @@ fn global_mesh_4k_immediate_and_two_hop_cut_through() {
         // Cut-through relay at Newark: forward every delivered packet immediately onto Hop 2!
         while s1_rx
             .recv_packet_with(now_us, |m, data| {
-                s2_tx.send_unit(
-                    now_us,
-                    m.frame_id,
-                    m.frag_idx,
-                    m.frag_count,
-                    m.priority,
-                    data,
-                );
+                support::check_video(m, data, &frame, sent_at[&m.frame_id]);
+                let seq = s2_tx
+                    .send_unit(
+                        now_us,
+                        m.frame_id,
+                        m.frag_idx,
+                        m.frag_count,
+                        m.priority,
+                        data,
+                    )
+                    .unwrap();
+                assert_eq!(seq, m.seq);
+                relay_sent.insert(seq, now_us);
             })
             .is_some()
         {}
 
         // Final Edge delivery at Tokyo!
         while s2_rx
-            .recv_packet_with(now_us, |m, _| {
+            .recv_packet_with(now_us, |m, data| {
+                let ts = relay_sent.remove(&m.seq).expect("unique relay packet");
+                support::check_video(m, data, &frame, (ts, sent_at[&m.frame_id].1));
                 let e = rx_done.entry(m.frame_id).or_insert((0, 0));
                 e.0 += 1;
                 e.1 = now_us;
@@ -560,6 +591,8 @@ fn global_mesh_4k_immediate_and_two_hop_cut_through() {
         lost, total_frames, p50, p99, ovh1, ovh2
     );
     assert_eq!(lost, 0);
+    let budget_us = owd1 + owd2 + s1_rx.latency_us() + s2_rx.latency_us();
+    assert!(p99 <= budget_us as f64 / 1000.0, "two-hop p99 {p99} ms");
     assert!(
         p50 < 130.0,
         "expected cut-through p50 near 115ms OWD + serial, got {p50:.2}ms"

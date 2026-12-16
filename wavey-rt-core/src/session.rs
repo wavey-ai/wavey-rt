@@ -3,7 +3,7 @@
 //! - Instant frame-tail loss detection via `frag_count` (eliminates SRT's 41.7 ms tail blind spot)
 //! - Closed-loop Adaptive Sliding-Window Convolutional RLNC FEC + Coded ARQ
 //! - Redundant sub-holdoff NAKs + asymmetric RTT readouts + 1-second min-delay crystal drift
-//! - Single-pass AES-128-GCM AEAD + 1-RTT X25519 handshake
+//! - AES-128-GCM with preconfigured directional keys
 //! - Native Connection-ID multipath bonding & zero-copy `recv_with` delivery
 
 use crate::crypto::{SessionCrypto, AEAD_TAG_LEN};
@@ -59,6 +59,14 @@ pub enum FecMode {
     FixedPpm(u32),
     /// Pure ARQ (no proactive or coded repairs).
     Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    TooLarge,
+    InvalidFragment,
+    Full,
+    UnknownConnection,
 }
 
 /// Configuration for a [`Session`].
@@ -160,6 +168,8 @@ impl SessionConfig {
 /// Metadata delivered alongside a received packet or reassembled frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliveredPacket {
+    /// Local connection that delivered the fragment.
+    pub conn_id: u32,
     pub seq: u32,
     pub frame_id: u32,
     pub frag_idx: u16,
@@ -175,6 +185,15 @@ pub struct DeliveredPacket {
 /// Session statistics snapshot.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SessionStats {
+    /// Session datagrams the socket accepted, including feedback and path
+    /// duplicates. Excludes handshake messages. Engine only.
+    pub wire_sent: u64,
+    /// Datagrams lost to socket errors or retry expiry. Engine only.
+    pub wire_dropped: u64,
+    /// Frame or unit requests this session refused. Engine only.
+    pub enqueue_rejected: u64,
+    /// Arrivals beyond the receive window before a safe restart.
+    pub out_of_window: u64,
     pub pkts_sent: u64,
     pub bytes_sent: u64,
     pub pkts_rexmit: u64,
@@ -259,6 +278,8 @@ struct PendingRepair {
 /// Pending hole record on the receiver.
 #[derive(Clone, Copy, Debug)]
 struct Hole {
+    // Inclusive unwrapped end. A range shares one retry and delivery schedule.
+    end: u64,
     detected_us: u64,
     last_nak_us: u64,
     deadline_us: i64,
@@ -272,6 +293,8 @@ pub struct Session {
     playout: PlayoutClock,
     pacer: Pacer,
     paths: PathManager,
+    // At most one encoded backup waits behind its primary.
+    duplicate: (u8, Vec<u8>),
     stats: SessionStats,
 
     // ----- Sender state -----
@@ -305,6 +328,8 @@ pub struct Session {
     rcv_ring: Vec<RcvSlot>,
     rcv_mask: usize,
     rcv_init: bool,
+    last_insert_us: u64,
+    buffered: usize,
     rcv_start: u32,
     rcv_contig: u32,
     rcv_highest: u32,
@@ -354,7 +379,9 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(cfg: SessionConfig) -> Self {
+    pub fn new(mut cfg: SessionConfig) -> Self {
+        cfg.max_payload = cfg.max_payload.clamp(1, MAX_PAYLOAD_LEN);
+        cfg.fec_window = cfg.fec_window.clamp(1, crate::fec::MAX_WINDOW as u16);
         let slots = cfg.ring_slots.max(64).next_power_of_two();
         let mut snd_ring = Vec::with_capacity(slots);
         let mut rcv_ring = Vec::with_capacity(slots);
@@ -371,6 +398,7 @@ impl Session {
             playout,
             pacer,
             paths,
+            duplicate: (0, Vec::new()),
             stats: SessionStats::default(),
             snd_ring,
             snd_mask: slots - 1,
@@ -391,6 +419,8 @@ impl Session {
             rcv_ring,
             rcv_mask: slots - 1,
             rcv_init: false,
+            last_insert_us: 0,
+            buffered: 0,
             rcv_start: 0,
             rcv_contig: 0,
             rcv_highest: 0,
@@ -466,6 +496,20 @@ impl Session {
         self.cfg.crypto.is_some()
     }
 
+    /// True while at least one received packet still needs a consumer.
+    pub fn has_buffered_media(&self) -> bool {
+        self.buffered != 0
+    }
+
+    pub fn config(&self) -> &SessionConfig {
+        &self.cfg
+    }
+
+    pub fn set_latency_us(&mut self, us: u64) {
+        self.cfg.latency_us = us;
+        self.playout.set_latency_us(us);
+    }
+
     pub fn paths_mut(&mut self) -> &mut PathManager {
         &mut self.paths
     }
@@ -486,7 +530,7 @@ impl Session {
     /// Queues a complete video or audio frame, automatically fragmenting it
     /// into `SourceData` packets carrying `(frame_id, frag_idx, frag_count,
     /// priority)`. Returns the number of fragments queued, or `None` if the
-    /// send buffer lacks space.
+    /// send buffer lacks space or the frame exceeds 65535 fragments.
     pub fn send_frame(
         &mut self,
         now_us: u64,
@@ -494,7 +538,7 @@ impl Session {
         priority: Priority,
         payload: &[u8],
     ) -> Option<usize> {
-        let mtu = self.cfg.max_payload.clamp(64, MAX_PAYLOAD_LEN);
+        let mtu = self.cfg.max_payload;
         let frag_count = payload.len().max(1).div_ceil(mtu);
         if frag_count > u16::MAX as usize {
             return None;
@@ -538,7 +582,8 @@ impl Session {
         Some(frag_count)
     }
 
-    /// Queues a single pre-framed media unit (convenience for TS/NAL feeds).
+    /// Returns None for invalid geometry, oversize payloads or a full send ring.
+    /// Use try_send_unit to distinguish the causes.
     pub fn send_unit(
         &mut self,
         now_us: u64,
@@ -548,11 +593,31 @@ impl Session {
         priority: Priority,
         payload: &[u8],
     ) -> Option<u32> {
+        self.try_send_unit(now_us, frame_id, frag_idx, frag_count, priority, payload)
+            .ok()
+    }
+
+    /// Queue exactly one fragment, preserving every byte or returning an error.
+    pub fn try_send_unit(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        priority: Priority,
+        payload: &[u8],
+    ) -> Result<u32, SendError> {
+        if payload.len() > self.cfg.max_payload {
+            return Err(SendError::TooLarge);
+        }
+        if frag_idx >= frag_count {
+            return Err(SendError::InvalidFragment);
+        }
         let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
         if used + 1 >= self.snd_ring.len() {
             self.reclaim_expired_send(now_us);
             if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.snd_ring.len() {
-                return None;
+                return Err(SendError::Full);
             }
         }
         let seq = self.snd_next_seq;
@@ -564,17 +629,17 @@ impl Session {
         slot.last_tx_us = 0;
         slot.rexmits = 0;
         slot.meta = SourceMeta {
-            payload_len: payload.len().min(MAX_PAYLOAD_LEN) as u16,
+            payload_len: payload.len() as u16,
             frame_id,
             frag_idx,
-            frag_count: frag_count.max(1),
+            frag_count,
             timestamp_us: now_us as u32,
             flags: priority.to_flags(false),
         };
         slot.data.clear();
         slot.data
             .extend_from_slice(&payload[..slot.meta.payload_len as usize]);
-        Some(seq)
+        Ok(seq)
     }
 
     fn reclaim_expired_send(&mut self, now_us: u64) {
@@ -590,14 +655,14 @@ impl Session {
         }
     }
 
-    /// Computes target proactive FEC rate in parts-per-million (`0..=350_000`).
+    /// Computes target proactive FEC rate in parts-per-million (`0..=1_600_000`).
     #[inline]
     fn target_proactive_fec_ppm(&self, priority: Priority) -> u32 {
         match self.cfg.fec_mode {
             FecMode::Off => 0,
             FecMode::FixedPpm(ppm) => ppm.min(400_000),
             FecMode::Adaptive => {
-                let p = self.peer_loss_ppm;
+                let p = self.peer_loss_ppm.min(1_000_000);
                 if p < 1_000 {
                     return 0;
                 }
@@ -609,7 +674,7 @@ impl Session {
                     // heals single & burst-4 packet drops in flight at 0 RTT with
                     // 2x-6x less overhead than per-packet RaptorQ duplication!
                     let burst = (self.peer_burst_fp8 as u32).max(256);
-                    let burst_extra = ((burst - 256) * 115_000) / 256;
+                    let burst_extra = (((burst - 256) as u64 * 115_000) / 256) as u32;
                     let base = (p * 250) / 100 + 125_000 + burst_extra;
                     base.clamp(150_000, 500_000)
                 } else if immediate {
@@ -617,7 +682,7 @@ impl Session {
                     // so single drops & burst-4 drops heal in flight at 0 RTT without
                     // stalling for cross-ocean ARQ!
                     let burst = (self.peer_burst_fp8 as u32).max(256);
-                    let burst_extra = ((burst - 256) * p) / 192;
+                    let burst_extra = (((burst - 256) as u64 * p as u64) / 192) as u32;
                     if p <= 100_000 {
                         let base = (p * 240) / 100 + 48_000 + burst_extra;
                         base.min(350_000)
@@ -625,7 +690,9 @@ impl Session {
                         let p_clamped = p.min(650_000) as u64;
                         let shannon = (p_clamped * 1_000_000) / (1_000_000 - p_clamped);
                         let base = ((shannon * 155) / 100 + 50_000 + burst_extra as u64) as u32;
-                        base.min(1_600_000)
+                        // Keep the low-loss branch's terminal rate as a floor.
+                        base.max((288_000 + burst_extra).min(350_000))
+                            .min(1_600_000)
                     }
                 } else if tight_latency {
                     // Tight latency (<= 2.0x RTT) TSBPD broadcast mode: proactive
@@ -634,7 +701,7 @@ impl Session {
                     // Above 10% loss: track true erasure-channel capacity p / (1 - p)
                     // so extreme-loss paths (15%–45% loss) stay decodable in flight.
                     let burst = (self.peer_burst_fp8 as u32).max(256); // 256 = 1.0
-                    let burst_extra = ((burst - 256) * p) / 512;
+                    let burst_extra = (((burst - 256) as u64 * p as u64) / 512) as u32;
                     if p <= 100_000 {
                         let base = (p * 155) / 100 + 12_000 + burst_extra;
                         base.min(300_000)
@@ -759,8 +826,15 @@ impl Session {
     /// 5. New `SourceData` packets — paced.
     pub fn poll_transmit(&mut self, now_us: u64, out: &mut [u8]) -> Option<(u8, usize)> {
         // 1. Control queue (Feedback / Probes): never delayed by media pacer.
+        if self
+            .ctrl_queue
+            .front()
+            .is_some_and(|(_, v)| v.len() > out.len())
+        {
+            return None;
+        }
         if let Some((path_id, buf)) = self.ctrl_queue.pop_front() {
-            let n = buf.len().min(out.len());
+            let n = buf.len();
             out[..n].copy_from_slice(&buf[..n]);
             if self.ctrl_spare.len() < 32 {
                 self.ctrl_spare.push(buf);
@@ -770,6 +844,16 @@ impl Session {
 
         if !self.pacer.can_send(now_us) {
             return None;
+        }
+
+        if !self.duplicate.1.is_empty() {
+            let (path, bytes) = &mut self.duplicate;
+            let n = bytes.len();
+            out.get_mut(..n)?.copy_from_slice(bytes);
+            bytes.clear();
+            self.paths.sent_duplicate(*path, now_us);
+            self.pacer.on_sent(now_us, n + 28);
+            return Some((*path, n));
         }
 
         // 2. Reactive coded ARQ repairs due now.
@@ -821,11 +905,12 @@ impl Session {
         // 6. Fresh source packet.
         if self.snd_next_new != self.snd_next_seq {
             let seq = self.snd_next_new;
-            self.snd_next_new = seq.wrapping_add(1);
+
             let meta = self.snd_ring[(seq as usize) & self.snd_mask].meta;
             let (prio, _) = Priority::from_flags(meta.flags);
             let res = self.emit_source(now_us, seq, false, prio, out);
             if res.is_some() {
+                self.snd_next_new = seq.wrapping_add(1);
                 self.snd_tail_open = true;
                 self.snd_tail_last_us = now_us;
                 self.snd_tail_probes = 0;
@@ -894,7 +979,7 @@ impl Session {
             self.stats.bytes_sent += plen as u64;
         }
         let meta = slot.meta;
-        let (path_id, _dup_path) = self.paths.select_paths(priority, now_us);
+        let (path_id, dup_path) = self.paths.select_paths(priority, now_us);
 
         let hdr = SourceHeader {
             common: CommonHeader {
@@ -913,23 +998,38 @@ impl Session {
         hdr.encode(out)?;
         out[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen].copy_from_slice(&slot.data);
 
-        if let Some(crypto) = &self.cfg.crypto {
-            // Canonical AAD: strip rexmit bit so retransmissions validate cleanly.
-            let mut aad = [0u8; MEDIA_HDR_LEN];
-            aad.copy_from_slice(&out[..MEDIA_HDR_LEN]);
-            aad[0] &= !1;
-            let tag = crypto.encrypt_in_place(
-                self.cfg.peer_conn_id,
-                seq,
-                PacketType::SourceData as u8,
-                &aad,
-                &mut out[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
-            );
-            out[MEDIA_HDR_LEN + plen..wire_len].copy_from_slice(&tag);
-        }
-
+        self.finish_media(dup_path, &mut out[..wire_len], hdr.common);
         self.pacer.on_sent(now_us, wire_len + 28);
         Some((path_id, wire_len))
+    }
+
+    fn finish_media(&mut self, backup: Option<u8>, out: &mut [u8], common: CommonHeader) {
+        let seal = |packet: &mut [u8]| {
+            if let Some(crypto) = &self.cfg.crypto {
+                let mut aad = [0; MEDIA_HDR_LEN];
+                aad.copy_from_slice(&packet[..MEDIA_HDR_LEN]);
+                if common.pkt_type == PacketType::SourceData {
+                    aad[0] &= !1;
+                }
+                let (body, tag) = packet[MEDIA_HDR_LEN..].split_at_mut(common.payload_len as usize);
+                tag.copy_from_slice(&crypto.encrypt_in_place(
+                    common.conn_id,
+                    common.seq,
+                    common.pkt_type as u8,
+                    &aad,
+                    body,
+                ));
+            }
+        };
+        if let Some(id) = backup {
+            self.duplicate.0 = id;
+            let bytes = &mut self.duplicate.1;
+            bytes.clear();
+            bytes.extend_from_slice(out);
+            bytes[1] = id;
+            seal(bytes);
+        }
+        seal(out);
     }
 
     fn emit_repair(
@@ -950,6 +1050,17 @@ impl Session {
         let snd_mask = self.snd_mask;
         let snd_first = self.snd_first;
         let snd_next_new = self.snd_next_new;
+        // ACKs can reclaim a prefix between scheduling and emission.
+        // Shift both the coefficient origin and the wire header together.
+        let mut r = r;
+        if seq_lt(r.win_base, snd_first) {
+            let trim = snd_first.wrapping_sub(r.win_base);
+            if trim >= u32::from(r.win_len) {
+                return None;
+            }
+            r.win_base = snd_first;
+            r.win_len -= trim as u16;
+        }
         let out_limit = out.len() - tag_len;
         let sym_len = encode_repair(
             r.win_base,
@@ -965,7 +1076,7 @@ impl Session {
             &mut out[MEDIA_HDR_LEN..out_limit],
         )?;
         let wire_len = MEDIA_HDR_LEN + sym_len + tag_len;
-        let (path_id, _) = self.paths.select_paths(r.priority, now_us);
+        let (path_id, dup_path) = self.paths.select_paths(r.priority, now_us);
         let rseq = self.repair_pkt_seq;
         self.repair_pkt_seq = rseq.wrapping_add(1);
 
@@ -984,19 +1095,7 @@ impl Session {
             seed: r.seed,
         };
         hdr.encode(out)?;
-
-        if let Some(crypto) = &self.cfg.crypto {
-            let mut aad = [0u8; MEDIA_HDR_LEN];
-            aad.copy_from_slice(&out[..MEDIA_HDR_LEN]);
-            let tag = crypto.encrypt_in_place(
-                self.cfg.peer_conn_id,
-                rseq,
-                PacketType::CodedRepair as u8,
-                &aad,
-                &mut out[MEDIA_HDR_LEN..MEDIA_HDR_LEN + sym_len],
-            );
-            out[MEDIA_HDR_LEN + sym_len..wire_len].copy_from_slice(&tag);
-        }
+        self.finish_media(dup_path, &mut out[..wire_len], hdr.common);
 
         if r.reactive {
             self.stats.repairs_coded_arq_sent += 1;
@@ -1037,6 +1136,9 @@ impl Session {
         let Some(sh) = SourceHeader::decode_with_common(common, dgram) else {
             return false;
         };
+        if sh.frag_idx >= sh.frag_count || common.payload_len as usize > self.cfg.max_payload {
+            return false;
+        }
         let plen = common.payload_len as usize;
         let tag_len = if self.cfg.crypto.is_some() {
             AEAD_TAG_LEN
@@ -1100,8 +1202,9 @@ impl Session {
             );
             let recovered = std::mem::take(&mut self.fec_recovered_tmp);
             for (rseq, rmeta, rpay) in &recovered {
-                self.stats.pkts_fec_recovered += 1;
-                self.insert_rcv_packet(now_us, *rseq, *rmeta, rpay, true, false);
+                if self.insert_rcv_packet(now_us, *rseq, *rmeta, rpay, true, false) {
+                    self.stats.pkts_fec_recovered += 1;
+                }
             }
             self.fec_recovered_tmp = recovered;
             self.fec_recovered_tmp.clear();
@@ -1145,8 +1248,8 @@ impl Session {
             }
         }
 
-        if !self.rcv_init {
-            return true;
+        if !(1..=crate::fec::MAX_WINDOW as u16).contains(&rh.win_len) {
+            return false;
         }
         if !rh.is_reactive() {
             self.last_proactive_repair_us = now_us;
@@ -1175,12 +1278,48 @@ impl Session {
         );
         let recovered = std::mem::take(&mut self.fec_recovered_tmp);
         for (rseq, rmeta, rpay) in &recovered {
-            self.stats.pkts_fec_recovered += 1;
-            self.insert_rcv_packet(now_us, *rseq, *rmeta, rpay, true, false);
+            if self.insert_rcv_packet(now_us, *rseq, *rmeta, rpay, true, false) {
+                self.stats.pkts_fec_recovered += 1;
+            }
         }
         self.fec_recovered_tmp = recovered;
         self.fec_recovered_tmp.clear();
         true
+    }
+
+    /// Select the agreed start position for a midstream join before receiving.
+    /// New connections start at sequence zero even if packet zero arrives late.
+    pub fn start_receiver_at(&mut self, seq: u32) -> bool {
+        if self.rcv_init {
+            return false;
+        }
+        self.rcv_start = seq;
+        self.rcv_contig = seq;
+        self.rcv_highest = seq.wrapping_sub(1);
+        self.rcv_unwrap_base_seq = seq;
+        self.fec_dec.clear();
+        true
+    }
+
+    fn take_hole(&mut self, key: u64) -> Option<Hole> {
+        let (&start, &hole) = self.holes.range(..=key).next_back()?;
+        if key > hole.end {
+            return None;
+        }
+        self.holes.remove(&start);
+        if start < key {
+            self.holes.insert(
+                start,
+                Hole {
+                    end: key - 1,
+                    ..hole
+                },
+            );
+        }
+        if key < hole.end {
+            self.holes.insert(key + 1, hole);
+        }
+        Some(hole)
     }
 
     fn insert_rcv_packet(
@@ -1192,14 +1331,19 @@ impl Session {
         fec_recovered: bool,
         retransmitted: bool,
     ) -> bool {
+        if meta.frag_idx >= meta.frag_count
+            || payload.len() != meta.payload_len as usize
+            || payload.len() > self.cfg.max_payload
+            || meta.flags & !6 != 0
+        {
+            return false;
+        }
         if !self.rcv_init {
             self.rcv_init = true;
-            self.rcv_start = seq;
-            self.rcv_contig = seq;
-            self.rcv_highest = seq.wrapping_sub(1);
-            self.rcv_unwrap_base_seq = seq;
-            self.rcv_unwrap_base_u64 = 1u64 << 32;
-            self.expected_tail_seq = seq;
+            self.rcv_highest = self.rcv_start.wrapping_sub(1);
+            if fec_recovered || retransmitted {
+                self.playout.observe(now_us, meta.timestamp_us);
+            }
         }
 
         if seq_lt(seq, self.rcv_start) {
@@ -1207,7 +1351,26 @@ impl Session {
             return false;
         }
         let off = seq.wrapping_sub(self.rcv_start) as usize;
-        if off >= self.rcv_ring.len() {
+        // With no playable data left, retire a stale window in constant time.
+        // Leave headroom for new originals while the first gap is pending.
+        if off >= self.rcv_ring.len() / 2
+            && self.buffered == 0
+            && !fec_recovered
+            && now_us.saturating_sub(self.last_insert_us) >= self.cfg.latency_us
+        {
+            self.stats.pkts_dropped += off as u64;
+            self.holes.clear();
+            self.nak_copies.clear();
+            self.fec_dec.clear();
+            self.tail_armed = false;
+            self.rcv_start = seq;
+            self.rcv_contig = seq;
+            self.rcv_highest = seq.wrapping_sub(1);
+            self.rcv_unwrap_base_seq = seq;
+            self.rcv_unwrap_base_u64 = 1u64 << 32;
+            self.fb_pending_immediate = true;
+        } else if off >= self.rcv_ring.len() {
+            self.stats.out_of_window += 1;
             return false;
         }
         let idx = (seq as usize) & self.rcv_mask;
@@ -1217,6 +1380,8 @@ impl Session {
             return false;
         }
         slot.occupied = true;
+        self.buffered += 1;
+        self.last_insert_us = now_us;
         slot.dropped = false;
         slot.seq = seq;
         slot.meta = meta;
@@ -1228,28 +1393,17 @@ impl Session {
         // Update frame-tail expectation from `frag_count` (instant tail-loss detection!).
         // Refresh `tail_deadline_us` as packets of the frame keep arriving so we
         // only trigger after `TAIL_GRACE_US.max(reorder_wait)` of actual silence!
-        if meta.frag_count > 0 && meta.frag_idx < meta.frag_count {
+        if seq_lt(self.rcv_highest, seq) {
             let rem = (meta.frag_count - 1 - meta.frag_idx) as u32;
-            let frame_end = seq.wrapping_add(rem);
-            let tail_grace = TAIL_GRACE_US.max(self.reorder_wait_us());
-            if !self.tail_armed || seq_lt(self.expected_tail_seq, frame_end) {
-                self.expected_tail_seq = frame_end;
-                self.tail_armed = rem > 0;
-                if self.tail_armed {
-                    self.tail_deadline_us = now_us + tail_grace;
-                }
-            } else if seq == self.expected_tail_seq {
-                self.tail_armed = false;
-                self.tail_deadline_us = u64::MAX;
-            } else if self.tail_armed && seq_lt(self.rcv_highest, seq) {
-                self.tail_deadline_us = now_us + tail_grace;
-            }
+            self.expected_tail_seq = seq.wrapping_add(rem);
+            self.tail_armed = rem > 0;
+            self.tail_deadline_us = now_us + TAIL_GRACE_US.max(self.reorder_wait_us());
         }
 
         // Remove from holes if this fills a gap; distinguish confirmed loss
         // (healed by FEC before NAK) from pure reordering (original arrival).
         let key = self.unwrap_rcv_seq(seq);
-        if let Some(h) = self.holes.remove(&key) {
+        if let Some(h) = self.take_hole(key) {
             if fec_recovered {
                 if h.naks_sent == 0 {
                     self.win_lost += 1;
@@ -1332,7 +1486,7 @@ impl Session {
     }
 
     fn record_loss_gap(&mut self, _now_us: u64, first_missing: u32, count: u32, ref_ts32: u32) {
-        let count = count.min(2048);
+        let count = count.min(self.rcv_ring.len() as u32);
         // Only increment expected here; `win_lost` is credited when a hole is
         // actually confirmed lost (first NAK sent, FEC-recovered, or expired),
         // keeping loss rate 0% on jitter/reordering-only links!
@@ -1360,24 +1514,21 @@ impl Session {
         };
         let hold_us = reorder_wait.max(fec_wait);
         let first_nak_at = _now_us + hold_us;
-        let mut added = false;
-        for i in 0..count {
-            let s = first_missing.wrapping_add(i);
-            let idx = (s as usize) & self.rcv_mask;
-            let slot = &self.rcv_ring[idx];
-            if slot.occupied && slot.seq == s {
-                continue;
-            }
-            let k = self.unwrap_rcv_seq(s);
-            self.holes.entry(k).or_insert(Hole {
-                detected_us: _now_us,
-                last_nak_us: first_nak_at,
-                deadline_us: deadline,
-                naks_sent: 0,
-            });
-            added = true;
+        let first_key = self.unwrap_rcv_seq(first_missing);
+        // The sender accepts at most 2048 sequences per NAK range.
+        for i in (0..count).step_by(2048) {
+            self.holes.insert(
+                first_key + u64::from(i),
+                Hole {
+                    end: first_key + u64::from((i + 2048).min(count) - 1),
+                    detected_us: _now_us,
+                    last_nak_us: first_nak_at,
+                    deadline_us: deadline,
+                    naks_sent: 0,
+                },
+            );
         }
-        if added && hold_us == 0 {
+        if hold_us == 0 {
             self.fb_pending_immediate = true;
         }
     }
@@ -1389,12 +1540,14 @@ impl Session {
         // Fast cold-start reaction on the first observed loss so adaptive
         // proactive RLNC engages immediately instead of waiting 256 packets.
         if self.rcv_loss_ppm == 0 && self.win_lost > 0 && self.win_expected >= 32 {
-            let sample = (self.win_lost as u64 * 1_000_000 / self.win_expected as u64) as u32;
+            let sample =
+                (self.win_lost as u64 * 1_000_000 / self.win_expected as u64).min(1_000_000) as u32;
             self.rcv_loss_ppm = sample.max(5_000);
             self.fb_pending_immediate = true;
         }
         if self.win_expected >= 256 {
-            let sample = (self.win_lost as u64 * 1_000_000 / self.win_expected as u64) as u32;
+            let sample =
+                (self.win_lost as u64 * 1_000_000 / self.win_expected as u64).min(1_000_000) as u32;
             // Fast-attack (1/2) when loss rises, gentle-decay (7/8) when it clears.
             self.rcv_loss_ppm = if sample > self.rcv_loss_ppm {
                 ((self.rcv_loss_ppm as u64 + sample as u64) / 2) as u32
@@ -1602,30 +1755,25 @@ impl Session {
                     .expected_tail_seq
                     .wrapping_sub(first_miss)
                     .wrapping_add(1);
-                // Only trigger instant tail-loss NAKs near the end of a frame (<= 16 frags);
-                // larger gaps on cut-through relays mean the upstream hop is still mid-frame.
-                if count <= 16 {
-                    self.stats.tail_naks_triggered += count as u64;
-                    let ref_ts = self.rcv_ring[(self.rcv_highest as usize) & self.rcv_mask]
-                        .meta
-                        .timestamp_us;
+                let ref_ts = self.rcv_ring[(self.rcv_highest as usize) & self.rcv_mask]
+                    .meta
+                    .timestamp_us;
+                let deadline = self.playout.delivery_time_us(ref_ts).max(0) as u64;
+                // Large tails may still be in flight. Defer declaring them until playout.
+                if count > 16 && now_us < deadline {
+                    self.tail_armed = true;
+                    self.tail_deadline_us = deadline;
+                } else if count as usize <= self.rcv_ring.len() {
+                    if count <= 16 {
+                        self.stats.tail_naks_triggered += u64::from(count);
+                    }
                     self.record_loss_gap(now_us, first_miss, count, ref_ts);
+                    self.rcv_highest = self.expected_tail_seq;
                 }
             }
         }
 
-        // 2. Drop expired holes past TSBPD deadline & evict stale FEC pivots.
-        if !self.holes.is_empty() {
-            let srtt = self.rtt.srtt_us() as i64;
-            let expired: Vec<u64> = self
-                .holes
-                .iter()
-                .filter_map(|(&k, h)| (now_us as i64 > h.deadline_us + srtt).then_some(k))
-                .collect();
-            for k in expired {
-                self.holes.remove(&k);
-            }
-        }
+        self.expire_head(now_us);
 
         // 3. Flush due sub-holdoff redundant NAK copies.
         if self
@@ -1637,11 +1785,21 @@ impl Session {
         }
 
         // 4. Periodic feedback & per-hole re-NAK check.
-        let need_periodic_fb = self.rcv_init && now_us >= self.next_fb_us;
+        let need_periodic_fb = self.feedback_due() && now_us >= self.next_fb_us;
         let need_renak = self.has_due_renak(now_us);
         if self.fb_pending_immediate || need_renak || need_periodic_fb {
             self.emit_feedback(now_us, self.fb_pending_immediate || need_renak);
         }
+    }
+
+    // Preserve feedback between video frames and across a lost ACK.
+    // A new source or tail probe restarts feedback after a quiet spell.
+    #[inline]
+    fn feedback_due(&self) -> bool {
+        self.rcv_init
+            && (self.fb_pkts_since != 0
+                || !self.holes.is_empty()
+                || self.next_fb_us.saturating_sub(self.last_insert_us) <= 5 * FEEDBACK_INTERVAL_US)
     }
 
     #[inline]
@@ -1684,18 +1842,24 @@ impl Session {
             }
             self.nak_copies.pop_front();
             let k = self.unwrap_rcv_seq(seq);
-            if !self.holes.contains_key(&k) {
+            if !self
+                .holes
+                .range(..=k)
+                .next_back()
+                .is_some_and(|(_, h)| k <= h.end)
+            {
                 continue; // Already recovered by FEC or first NAK!
             }
             if let Some(last) = ranges.last_mut() {
-                if last.1.wrapping_add(1) == seq {
+                if last.1.wrapping_add(1) == seq && seq.wrapping_sub(last.0) < 2048 {
                     last.1 = seq;
                     continue;
                 }
             }
-            if ranges.len() < MAX_FEEDBACK_NAKS {
-                ranges.push((seq, seq));
+            if ranges.len() == MAX_FEEDBACK_NAKS {
+                self.queue_feedback_packet(now_us, std::mem::take(&mut ranges));
             }
+            ranges.push((seq, seq));
         }
         if !ranges.is_empty() {
             self.queue_feedback_packet(now_us, ranges);
@@ -1737,25 +1901,22 @@ impl Session {
                     let seq = self
                         .rcv_unwrap_base_seq
                         .wrapping_add((k.wrapping_sub(self.rcv_unwrap_base_u64)) as u32);
-                    let merges = naks
-                        .last()
-                        .is_some_and(|last| last.1.wrapping_add(1) == seq);
-                    if !merges && naks.len() >= MAX_FEEDBACK_NAKS {
-                        break; // Full packet: leave remaining due holes untouched for next packet!
+                    let count = (h.end - k + 1) as u32;
+                    if naks.len() == MAX_FEEDBACK_NAKS {
+                        break;
                     }
                     if h.naks_sent == 0 {
-                        self.win_lost += 1;
+                        self.win_lost += count;
                     }
                     h.last_nak_us = now_us;
                     h.naks_sent = h.naks_sent.saturating_add(1);
-                    if tight_copy && self.nak_copies.len() < 256 {
-                        self.nak_copies.push_back((now_us + copy_gap, seq));
+                    if tight_copy {
+                        for i in 0..count.min(256 - self.nak_copies.len() as u32) {
+                            self.nak_copies
+                                .push_back((now_us + copy_gap, seq.wrapping_add(i)));
+                        }
                     }
-                    if merges {
-                        naks.last_mut().unwrap().1 = seq;
-                    } else {
-                        naks.push((seq, seq));
-                    }
+                    naks.push((seq, seq.wrapping_add(count - 1)));
                 }
                 if naks.is_empty() {
                     break;
@@ -1785,7 +1946,10 @@ impl Session {
                 sack |= 1u64 << bit;
             }
         }
-        let used = self.rcv_highest.wrapping_sub(self.rcv_start) as usize;
+        let used = self
+            .rcv_highest
+            .wrapping_add(1)
+            .wrapping_sub(self.rcv_start) as usize;
         let avail = self
             .rcv_ring
             .len()
@@ -1875,6 +2039,47 @@ impl Session {
     // ZERO-COPY RECEIVER DELIVERY
     // =========================================================================
 
+    // A missing final fragment has no successor to drive delivery. Expire
+    // from the same deadline used by next_timeout_us, including terminal gaps.
+    fn expire_head(&mut self, now_us: u64) {
+        if self.holes.is_empty() {
+            return;
+        }
+        let mut advanced = false;
+        while let Some((&first, h)) = self.holes.first_key_value() {
+            if h.deadline_us > now_us as i64 {
+                break;
+            }
+            let seq = self
+                .rcv_unwrap_base_seq
+                .wrapping_add((first.wrapping_sub(self.rcv_unwrap_base_u64)) as u32);
+            if seq != self.rcv_start {
+                break;
+            }
+            let count = (h.end - first + 1) as u32;
+            if h.naks_sent == 0 {
+                self.win_lost += count;
+            }
+            self.stats.pkts_dropped += u64::from(count);
+            self.rcv_start = self.rcv_start.wrapping_add(count);
+            self.holes.pop_first();
+            advanced = true;
+        }
+        if advanced {
+            // Acknowledge expired gaps even if media has stopped arriving.
+            self.fb_pkts_since = self.fb_pkts_since.max(1);
+            self.rcv_contig = self.rcv_start;
+            loop {
+                let s = &self.rcv_ring[self.rcv_contig as usize & self.rcv_mask];
+                if !s.occupied || s.seq != self.rcv_contig {
+                    break;
+                }
+                self.rcv_contig = self.rcv_contig.wrapping_add(1);
+            }
+            self.fec_dec.evict_before(self.rcv_start);
+        }
+    }
+
     /// Borrows the next deliverable media packet directly from the receive
     /// ring without copying (dropping expired holes past TSBPD playout).
     pub fn recv_packet_with<R>(
@@ -1885,94 +2090,47 @@ impl Session {
         if !self.rcv_init {
             return None;
         }
-        loop {
-            let idx = (self.rcv_start as usize) & self.rcv_mask;
-            let head_present = {
-                let s = &self.rcv_ring[idx];
-                s.occupied && s.seq == self.rcv_start && !s.dropped
+        self.expire_head(now_us);
+        let idx = (self.rcv_start as usize) & self.rcv_mask;
+        let head_present = {
+            let s = &self.rcv_ring[idx];
+            s.occupied && s.seq == self.rcv_start && !s.dropped
+        };
+        if head_present {
+            let s = &self.rcv_ring[idx];
+            let due = self.playout.delivery_time_us(s.meta.timestamp_us);
+            if self.cfg.delivery_mode == DeliveryMode::Tsbpd && (now_us as i64) < due {
+                return None;
+            }
+            let (prio, _) = Priority::from_flags(s.meta.flags);
+            let info = DeliveredPacket {
+                conn_id: self.cfg.local_conn_id,
+                seq: s.seq,
+                frame_id: s.meta.frame_id,
+                frag_idx: s.meta.frag_idx,
+                frag_count: s.meta.frag_count,
+                priority: prio,
+                len: s.data.len(),
+                sender_ts_us: s.meta.timestamp_us,
+                delivery_us: due,
+                recovered_by_fec: s.fec_recovered,
+                retransmitted: s.retransmitted,
             };
-            if head_present {
-                let s = &self.rcv_ring[idx];
-                let due = self.playout.delivery_time_us(s.meta.timestamp_us);
-                if self.cfg.delivery_mode == DeliveryMode::Tsbpd && (now_us as i64) < due {
-                    return None;
-                }
-                let (prio, _) = Priority::from_flags(s.meta.flags);
-                let info = DeliveredPacket {
-                    seq: s.seq,
-                    frame_id: s.meta.frame_id,
-                    frag_idx: s.meta.frag_idx,
-                    frag_count: s.meta.frag_count,
-                    priority: prio,
-                    len: s.data.len(),
-                    sender_ts_us: s.meta.timestamp_us,
-                    delivery_us: due,
-                    recovered_by_fec: s.fec_recovered,
-                    retransmitted: s.retransmitted,
-                };
-                let ret = f(info, &s.data);
-                // Keep `s.occupied = true` and `s.seq` intact in the circular ring so
-                // sliding-window RLNC repairs spanning across `rcv_start` can still
-                // subtract already-delivered packets in O(1)! Slots are naturally
-                // overwritten when `seq + rcv_ring.len()` wraps around.
-                self.rcv_start = self.rcv_start.wrapping_add(1);
-                if seq_lt(self.rcv_contig, self.rcv_start) {
-                    self.rcv_contig = self.rcv_start;
-                }
-                self.fec_dec.evict_before(self.rcv_start);
-                return Some(ret);
-            }
-
-            // Head is a hole: find first held packet after `rcv_start` and check
-            // whether its TSBPD playout time has arrived!
-            if !seq_lt(self.rcv_start, self.rcv_highest.wrapping_add(1)) {
-                return None;
-            }
-            let max_scan = self
-                .rcv_highest
-                .wrapping_sub(self.rcv_start)
-                .wrapping_add(1)
-                .min(self.rcv_ring.len() as u32);
-            let mut next_present = None;
-            for off in 1..max_scan {
-                let seq = self.rcv_start.wrapping_add(off);
-                let s = &self.rcv_ring[(seq as usize) & self.rcv_mask];
-                if s.occupied && !s.dropped && s.seq == seq {
-                    next_present = Some((seq, self.playout.delivery_time_us(s.meta.timestamp_us)));
-                    break;
-                }
-            }
-            let (next_seq, next_due) = next_present?;
-            if (now_us as i64) < next_due {
-                return None;
-            }
-            // Drop the expired hole up to `next_seq`.
-            while self.rcv_start != next_seq {
-                let seq = self.rcv_start;
-                let k = self.unwrap_rcv_seq(seq);
-                if let Some(h) = self.holes.remove(&k) {
-                    if h.naks_sent == 0 {
-                        self.win_lost += 1;
-                    }
-                }
-                let s = &mut self.rcv_ring[(seq as usize) & self.rcv_mask];
-                if !s.occupied || s.seq != seq {
-                    self.stats.pkts_dropped += 1;
-                }
-                s.occupied = false;
-                self.rcv_start = seq.wrapping_add(1);
-            }
+            let ret = f(info, &s.data);
+            self.buffered -= 1;
+            // Keep `s.occupied = true` and `s.seq` intact in the circular ring so
+            // sliding-window RLNC repairs spanning across `rcv_start` can still
+            // subtract already-delivered packets in O(1)! Slots are naturally
+            // overwritten when `seq + rcv_ring.len()` wraps around.
+            self.rcv_start = self.rcv_start.wrapping_add(1);
             if seq_lt(self.rcv_contig, self.rcv_start) {
                 self.rcv_contig = self.rcv_start;
-                while {
-                    let s = &self.rcv_ring[(self.rcv_contig as usize) & self.rcv_mask];
-                    s.occupied && s.seq == self.rcv_contig
-                } {
-                    self.rcv_contig = self.rcv_contig.wrapping_add(1);
-                }
             }
             self.fec_dec.evict_before(self.rcv_start);
+            return Some(ret);
         }
+
+        None
     }
 
     /// Next wake-up timestamp (µs) needed by timers, pacer, or TSBPD delivery.
@@ -1980,11 +2138,25 @@ impl Session {
         let mut t: Option<u64> = None;
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
 
-        if !self.ctrl_queue.is_empty() {
+        if self.cfg.delivery_mode == DeliveryMode::Immediate && self.buffered > 0 {
+            let head = &self.rcv_ring[self.rcv_start as usize & self.rcv_mask];
+            if head.occupied && head.seq == self.rcv_start && !head.dropped {
+                return Some(now_us);
+            }
+        }
+        if !self.ctrl_queue.is_empty() || self.fb_pending_immediate {
             return Some(now_us);
         }
+        if !self.duplicate.1.is_empty() {
+            min(self.pacer.earliest_send_us(now_us));
+        }
         // Urgent repairs / rexmits wake at earliest pacer slot (no quantum delay).
-        if let Some(r) = self.snd_repairs.iter().find(|r| r.reactive) {
+        if let Some(r) = self
+            .snd_repairs
+            .iter()
+            .filter(|r| r.reactive)
+            .min_by_key(|r| r.due_us)
+        {
             min(self.pacer.earliest_send_us(now_us).max(r.due_us));
         }
         if let Some(&(due, _, _)) = self.snd_rexmit.front() {
@@ -1993,7 +2165,12 @@ impl Session {
         if let Some(&(due, _, _)) = self.snd_copies.front() {
             min(self.pacer.earliest_send_us(now_us).max(due));
         }
-        if let Some(r) = self.snd_repairs.iter().find(|r| !r.reactive) {
+        if let Some(r) = self
+            .snd_repairs
+            .iter()
+            .filter(|r| !r.reactive)
+            .min_by_key(|r| r.due_us)
+        {
             min(self.pacer.next_send_us(now_us).max(r.due_us));
         }
         if self.snd_next_new != self.snd_next_seq {
@@ -2008,13 +2185,16 @@ impl Session {
             min(due);
         }
         if self.rcv_init {
-            min(self.next_fb_us);
+            if self.feedback_due() {
+                min(self.next_fb_us);
+            }
             if !self.holes.is_empty() {
                 let iv = self.renak_interval_us();
-                let srtt = self.rtt.srtt_us() as i64;
+                let min_rtt = self.rtt.min_rtt_us() as i64;
                 for h in self.holes.values() {
-                    if now_us as i64 + srtt <= h.deadline_us {
-                        min(self.hole_due_us(h, iv));
+                    let due = self.hole_due_us(h, iv);
+                    if now_us.max(due) as i64 + min_rtt <= h.deadline_us {
+                        min(due);
                     }
                 }
             }
@@ -2022,15 +2202,76 @@ impl Session {
             let idx = (self.rcv_start as usize) & self.rcv_mask;
             let s = &self.rcv_ring[idx];
             if s.occupied && !s.dropped && s.seq == self.rcv_start {
-                if self.cfg.delivery_mode == DeliveryMode::Immediate {
-                    min(now_us);
-                } else {
-                    min(self.playout.delivery_time_us(s.meta.timestamp_us).max(0) as u64);
-                }
+                min(self.playout.delivery_time_us(s.meta.timestamp_us).max(0) as u64);
             } else if let Some(h) = self.holes.values().next() {
                 min(h.deadline_us.max(0) as u64);
             }
         }
         t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mesh_repair_rate_never_falls_as_loss_rises() {
+        let mut s = Session::new(SessionConfig {
+            ring_slots: 64,
+            ..SessionConfig::mesh_video(100_000)
+        });
+        for burst in [256, 512, u16::MAX] {
+            s.peer_burst_fp8 = burst;
+            let mut last = 0;
+            for p in [
+                0, 999, 1_000, 99_999, 100_000, 100_001, 110_000, 150_000, 200_000, 450_000,
+                650_000, 1_000_000,
+            ] {
+                s.peer_loss_ppm = p;
+                let next = s.target_proactive_fec_ppm(Priority::Ref);
+                assert!(
+                    (last..=1_600_000).contains(&next),
+                    "burst {burst}, loss {p}, {last} to {next}"
+                );
+                last = next;
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_coded_retry_trims_across_wrap_and_rejects_missing_sources() {
+        let mut s = Session::new(SessionConfig {
+            ring_slots: 64,
+            max_bw_bps: 0,
+            ..SessionConfig::mesh_video(100_000)
+        });
+        let base = u32::MAX - 1;
+        s.snd_first = base;
+        s.snd_next_new = base;
+        s.snd_next_seq = base;
+        let mut buf = [0; MAX_DATAGRAM_LEN];
+        for i in 0..5 {
+            s.send_unit(10, i, 0, 1, Priority::Ref, &vec![i as u8; 50 + i as usize])
+                .unwrap();
+            s.poll_transmit(10, &mut buf).unwrap();
+        }
+        let job = PendingRepair {
+            win_base: base,
+            win_len: 5,
+            seed: 123,
+            reactive: true,
+            priority: Priority::Ref,
+            due_us: 11,
+        };
+        s.snd_first = 0;
+        let (_, n) = s.emit_repair(100, job, &mut buf).unwrap();
+        let h =
+            RepairHeader::decode_with_common(CommonHeader::decode(&buf[..n]).unwrap(), &buf[..n])
+                .unwrap();
+        assert_eq!((h.win_base, h.win_len, h.is_reactive()), (0, 3, true));
+        s.snd_ring[1].occupied = false;
+        assert!(s.emit_repair(101, job, &mut buf).is_none());
+        s.snd_first = 3;
+        assert!(s.emit_repair(102, job, &mut buf).is_none());
     }
 }

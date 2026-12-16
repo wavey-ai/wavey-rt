@@ -15,7 +15,7 @@ mod batch;
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::hash_map::RandomState;
+use std::collections::{hash_map::RandomState, BTreeSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
@@ -27,14 +27,56 @@ use wavey_rt_core::wire::{
     HANDSHAKE_PAYLOAD_LEN,
 };
 use wavey_rt_core::{
-    hybrid_encapsulate, DeliveredPacket, FecMode, HybridKeypair, Priority, Session, SessionConfig,
-    SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+    hybrid_encapsulate, DeliveredPacket, DeliveryMode, FecMode, HybridKeypair, Priority, SendError,
+    Session, SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
+
+/// Wait for readiness or a pacing deadline. Linux Mio rounds positive waits
+/// up to a millisecond. Its epoll descriptor is itself readable when events
+/// are queued, so ppoll can wait on the same sockets and wakers with a timespec.
+pub fn poll_deadline(
+    poll: &mut mio::Poll,
+    events: &mut mio::Events,
+    wait: Duration,
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !wait.subsec_nanos().is_multiple_of(1_000_000) {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd {
+            fd: poll.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = libc::timespec {
+            tv_sec: wait.as_secs().try_into().unwrap_or(libc::time_t::MAX),
+            tv_nsec: wait.subsec_nanos().into(),
+        };
+        // SAFETY: fd and timeout live through ppoll. We pass one descriptor
+        // and leave the calling thread's signal mask unchanged.
+        let n = unsafe { libc::ppoll(&mut fd, 1, &timeout, std::ptr::null()) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            events.clear();
+            return Ok(());
+        }
+        return poll.poll(events, Some(Duration::ZERO));
+    }
+    poll.poll(events, Some(wait))
+}
 
 /// Default UDP socket buffer size (32 MiB to match transport-bench high-rate 4K).
 pub const DEFAULT_UDP_BUF_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum datagrams read per socket per `service()` pass.
 const MAX_READ_PER_PASS: usize = 2048;
+// Linux issues up to two batch writes per session. Portable sockets need
+// a system call per packet. Hand control back sooner for audio and reads.
+const MAX_SEND_PER_SESSION: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    128
+} else {
+    32
+};
 /// Handshake retry cadence (50 ms).
 const HS_RETRY_US: u64 = 50_000;
 
@@ -105,6 +147,11 @@ struct SlotEntry {
     /// Cached server `(x25519_pub, mlkem768_ct)` for idempotent ServerHello replies.
     server_pqc: Option<([u8; 32], Box<[u8; MLKEM768_CT_LEN]>)>,
     session: Option<Session>,
+    due: Option<u64>,
+    queued: bool,
+    sent: u64,
+    dropped: u64,
+    rejected: u64,
 }
 
 /// Non-blocking single-threaded `wavey-rt` Engine managing a UDP socket and
@@ -116,17 +163,84 @@ pub struct Engine {
     token: Token,
     local_addr: SocketAddr,
     listen_cfg: Option<SessionConfig>,
+    single_listener: bool,
     slots: Vec<SlotEntry>,
     free: Vec<u32>,
-    accepted: Vec<u32>,
+    accepted: VecDeque<u32>,
+    ready: VecDeque<usize>,
+    deadlines: BTreeSet<(u64, usize)>,
+    work: VecDeque<usize>,
+    outbox: batch::Outbox,
+    sender: Box<batch::Sender>,
+    registry: Registry,
+    blocked: bool,
+    read_again: bool,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     rx_batch: Option<Box<batch::RecvBatch>>,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    tx_batch: Box<batch::SendBatch>,
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    rx_buf: Box<[u8]>,
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    tx_buf: Box<[u8]>,
+}
+
+const HELLO_LEN: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
+
+fn hello(cfg: &SessionConfig, kind: HandshakeKind, ts: u32) -> [u8; HELLO_LEN] {
+    let mut bytes = [0; HELLO_LEN];
+    let header = CommonHeader {
+        pkt_type: PacketType::Handshake,
+        flags: kind as u8,
+        path_id: 0,
+        payload_len: HANDSHAKE_PAYLOAD_LEN as u16,
+        conn_id: cfg.peer_conn_id,
+        seq: 0,
+        timestamp_us: ts,
+    };
+    header.encode(&mut bytes);
+    let mut body = HandshakePayload {
+        pubkey: [0; 32],
+        cookie: [0; 32],
+        latency_us: cfg.latency_us.min(u32::MAX as u64) as u32,
+        max_payload: cfg
+            .max_payload
+            .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN) as u16,
+        fec_enabled: cfg.fec_mode != FecMode::Off,
+        encrypted: cfg.crypto.is_some(),
+        peer_conn_id: cfg.local_conn_id,
+    };
+    body.pubkey[0] = u8::from(cfg.delivery_mode == DeliveryMode::Immediate);
+    body.encode(&mut bytes[COMMON_HDR_LEN..]);
+    if let Some(keys) = &cfg.crypto {
+        body.cookie = keys.sign_hello(&bytes);
+        body.encode(&mut bytes[COMMON_HDR_LEN..]);
+    }
+    bytes
+}
+
+fn matches_hello(cfg: &SessionConfig, body: &HandshakePayload, bytes: &[u8]) -> bool {
+    if body.max_payload as usize
+        != cfg
+            .max_payload
+            .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN)
+        || body.fec_enabled != (cfg.fec_mode != FecMode::Off)
+        || body.encrypted != cfg.crypto.is_some()
+        || body.pubkey[0] != u8::from(cfg.delivery_mode == DeliveryMode::Immediate)
+    {
+        return false;
+    }
+    if let Some(keys) = &cfg.crypto {
+        let mut canonical = [0; HELLO_LEN];
+        canonical.copy_from_slice(bytes);
+        canonical[COMMON_HDR_LEN + 32..COMMON_HDR_LEN + 64].fill(0);
+        return keys.verify_hello(&canonical, &body.cookie);
+    }
+    true
+}
+
+fn matches_pqc_params(cfg: &SessionConfig, body: &HandshakePayload) -> bool {
+    body.encrypted
+        && body.max_payload as usize
+            == cfg
+                .max_payload
+                .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN)
+        && body.fec_enabled == (cfg.fec_mode != FecMode::Off)
+        && body.cookie[0] == u8::from(cfg.delivery_mode == DeliveryMode::Immediate)
 }
 
 impl Engine {
@@ -166,17 +280,20 @@ impl Engine {
             token,
             local_addr,
             listen_cfg: None,
+            single_listener: false,
             slots: Vec::with_capacity(64),
             free: Vec::new(),
-            accepted: Vec::new(),
+            accepted: VecDeque::new(),
+            ready: VecDeque::new(),
+            deadlines: BTreeSet::new(),
+            work: VecDeque::new(),
+            outbox: batch::Outbox::new(),
+            sender: Box::new(batch::Sender::new()),
+            registry: registry.try_clone()?,
+            blocked: false,
+            read_again: false,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             rx_batch: Some(Box::new(batch::RecvBatch::new())),
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            tx_batch: Box::new(batch::SendBatch::new()),
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            rx_buf: vec![0u8; MAX_DATAGRAM_LEN + 64].into_boxed_slice(),
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            tx_buf: vec![0u8; MAX_DATAGRAM_LEN + 64].into_boxed_slice(),
         })
     }
 
@@ -185,6 +302,14 @@ impl Engine {
     /// `ServerHello`.
     pub fn set_listen_config(&mut self, template: SessionConfig) {
         self.listen_cfg = Some(template);
+        self.single_listener = false;
+    }
+
+    /// Accept one upstream. Repeated hellos from it are idempotent.
+    /// Call remove_session to permit a replacement.
+    pub fn set_single_listener(&mut self, template: SessionConfig) {
+        self.listen_cfg = Some(template);
+        self.single_listener = true;
     }
 
     #[inline]
@@ -213,6 +338,7 @@ impl Engine {
         let mut sess = Session::new(cfg);
         sess.paths_mut().add_or_update(0, peer, now_us);
         sess.warm_up();
+        let use_pqc = sess.config().crypto.is_none();
         let entry = &mut self.slots[slot_idx];
         entry.local_id = conn_id;
         entry.peer_id = 0;
@@ -220,10 +346,15 @@ impl Engine {
         entry.is_caller = true;
         entry.last_hs_us = 0;
         entry.hs_sent_ts32 = now_us as u32;
-        entry.hybrid_kp = Some(Box::new(HybridKeypair::generate()));
+        entry.hybrid_kp = if use_pqc {
+            Some(Box::new(HybridKeypair::generate()))
+        } else {
+            None
+        };
         entry.server_pqc = None;
         entry.session = Some(sess);
         self.send_client_hello(slot_idx, now_us);
+        self.schedule(slot_idx, Some(now_us + HS_RETRY_US));
         conn_id
     }
 
@@ -259,6 +390,9 @@ impl Engine {
             e.peer = peer;
             e.hybrid_kp = None;
             e.server_pqc = None;
+            e.sent = 0;
+            e.dropped = 0;
+            e.rejected = 0;
             idx as usize
         } else {
             let idx = self.slots.len();
@@ -274,6 +408,11 @@ impl Engine {
                 hybrid_kp: None,
                 server_pqc: None,
                 session: None,
+                due: None,
+                queued: false,
+                sent: 0,
+                dropped: 0,
+                rejected: 0,
             });
             idx
         };
@@ -312,16 +451,69 @@ impl Engine {
 
     /// Pops newly accepted listener session IDs.
     pub fn pop_accepted(&mut self) -> Option<u32> {
-        if self.accepted.is_empty() {
-            None
-        } else {
-            Some(self.accepted.remove(0))
+        self.accepted.pop_front()
+    }
+
+    fn schedule(&mut self, idx: usize, due: Option<u64>) {
+        let e = &mut self.slots[idx];
+        if e.due == due {
+            return;
         }
+        if let Some(old) = e.due {
+            self.deadlines.remove(&(old, idx));
+        }
+        e.due = due;
+        if let Some(d) = due {
+            self.deadlines.insert((d, idx));
+        }
+    }
+
+    fn refresh(&mut self, idx: usize, now: u64) {
+        let e = &mut self.slots[idx];
+        let Some(s) = e.session.as_ref() else {
+            return;
+        };
+        let due = if !e.connected {
+            Some(e.last_hs_us.saturating_add(HS_RETRY_US))
+        } else {
+            if s.has_buffered_media() && !e.queued {
+                e.queued = true;
+                self.ready.push_back(idx);
+            }
+            s.next_timeout_us(now).map(|d| if d <= now { 0 } else { d })
+        };
+        self.schedule(idx, due);
+    }
+
+    pub fn latency_us(&self, conn_id: u32) -> Option<u64> {
+        self.slots[self.slot_of(conn_id)?]
+            .session
+            .as_ref()
+            .map(Session::latency_us)
+    }
+
+    pub fn add_path(&mut self, conn_id: u32, path_id: u8, peer: SocketAddr) -> bool {
+        let Some(i) = self.slot_of(conn_id) else {
+            return false;
+        };
+        let now = self.now_us(Instant::now());
+        self.slots[i]
+            .session
+            .as_mut()
+            .unwrap()
+            .paths_mut()
+            .add_or_update(path_id, peer, now)
     }
 
     /// Removes a session and recycles its slab slot.
     pub fn remove_session(&mut self, conn_id: u32) -> bool {
         if let Some(idx) = self.slot_of(conn_id) {
+            self.schedule(idx, None);
+            self.accepted.retain(|&c| c != conn_id);
+            self.ready.retain(|&i| i != idx);
+            self.work.retain(|&i| i != idx);
+            self.outbox.cancel(idx);
+            self.slots[idx].queued = false;
             self.slots[idx].session = None;
             self.free.push(idx as u32);
             return true;
@@ -340,10 +532,16 @@ impl Engine {
     ) -> Option<usize> {
         let now_us = self.now_us(now);
         let idx = self.slot_of(conn_id)?;
-        self.slots[idx]
+        let res = self.slots[idx]
             .session
             .as_mut()?
-            .send_frame(now_us, frame_id, priority, payload)
+            .send_frame(now_us, frame_id, priority, payload);
+        if res.is_none() {
+            self.slots[idx].rejected += 1;
+        } else if self.slots[idx].connected {
+            self.schedule(idx, Some(0));
+        }
+        res
     }
 
     /// Queues one pre-framed media unit on session `conn_id` (1-to-1 with TS/NAL units).
@@ -358,12 +556,36 @@ impl Engine {
         priority: Priority,
         payload: &[u8],
     ) -> Option<u32> {
+        self.try_send_unit(
+            now, conn_id, frame_id, frag_idx, frag_count, priority, payload,
+        )
+        .ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_send_unit(
+        &mut self,
+        now: Instant,
+        conn_id: u32,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        priority: Priority,
+        payload: &[u8],
+    ) -> Result<u32, SendError> {
         let now_us = self.now_us(now);
-        let idx = self.slot_of(conn_id)?;
-        self.slots[idx]
+        let idx = self.slot_of(conn_id).ok_or(SendError::UnknownConnection)?;
+        let res = self.slots[idx]
             .session
-            .as_mut()?
-            .send_unit(now_us, frame_id, frag_idx, frag_count, priority, payload)
+            .as_mut()
+            .unwrap()
+            .try_send_unit(now_us, frame_id, frag_idx, frag_count, priority, payload);
+        if res.is_err() {
+            self.slots[idx].rejected += 1;
+        } else if self.slots[idx].connected {
+            self.schedule(idx, Some(0));
+        }
+        res
     }
 
     /// Zero-copy borrow of the next deliverable media packet from `conn_id`.
@@ -375,10 +597,12 @@ impl Engine {
     ) -> Option<R> {
         let now_us = self.now_us(now);
         let idx = self.slot_of(conn_id)?;
-        self.slots[idx]
+        let result = self.slots[idx]
             .session
             .as_mut()?
-            .recv_packet_with(now_us, f)
+            .recv_packet_with(now_us, f);
+        self.refresh(idx, now_us);
+        result
     }
 
     /// Zero-copy borrow of the next deliverable media packet from *any* active session.
@@ -388,112 +612,105 @@ impl Engine {
         mut f: impl FnMut(u32, DeliveredPacket, &[u8]) -> R,
     ) -> Option<R> {
         let now_us = self.now_us(now);
-        for e in &mut self.slots {
-            if let Some(sess) = e.session.as_mut() {
-                let cid = e.local_id;
-                if let Some(r) = sess.recv_packet_with(now_us, |m, p| f(cid, m, p)) {
-                    return Some(r);
-                }
+        for _ in 0..self.ready.len() {
+            let i = self.ready.pop_front()?;
+            let e = &mut self.slots[i];
+            e.queued = false;
+            let cid = e.local_id;
+            let result = e
+                .session
+                .as_mut()?
+                .recv_packet_with(now_us, |m, p| f(cid, m, p));
+            self.refresh(i, now_us);
+            if result.is_some() {
+                return result;
             }
         }
         None
     }
 
-    fn send_client_hello(&mut self, slot_idx: usize, now_us: u64) {
-        let e = &mut self.slots[slot_idx];
+    fn send_client_hello(&mut self, idx: usize, now: u64) {
+        let e = &mut self.slots[idx];
         let Some(sess) = e.session.as_ref() else {
             return;
         };
-        let latency_us = sess.latency_us().min(u32::MAX as u64) as u32;
-        let fec_enabled = sess.fec_mode() != FecMode::Off;
-        let peer = e.peer;
-        let local_id = e.local_id;
-        e.last_hs_us = now_us;
-        e.hs_sent_ts32 = now_us as u32;
-
-        let (x25519_pub, mlkem_ek) = match e.hybrid_kp.as_ref() {
-            Some(kp) => (kp.x25519_public_bytes(), Some(kp.mlkem_ek_bytes())),
-            None => ([0u8; 32], None),
-        };
-        let total_payload = HANDSHAKE_PAYLOAD_LEN
-            + if mlkem_ek.is_some() {
-                MLKEM768_EK_LEN
-            } else {
-                0
+        e.last_hs_us = now;
+        e.hs_sent_ts32 = now as u32;
+        let cfg = sess.config();
+        if let Some(kp) = e.hybrid_kp.as_ref() {
+            let x25519_pub = kp.x25519_public_bytes();
+            let mlkem_ek = kp.mlkem_ek_bytes();
+            let total_payload = HANDSHAKE_PAYLOAD_LEN + MLKEM768_EK_LEN;
+            let hdr = CommonHeader {
+                pkt_type: PacketType::Handshake,
+                flags: HandshakeKind::ClientHello as u8,
+                path_id: 0,
+                payload_len: total_payload as u16,
+                conn_id: 0,
+                seq: 0,
+                timestamp_us: e.hs_sent_ts32,
             };
-
-        let hdr = CommonHeader {
-            pkt_type: PacketType::Handshake,
-            flags: HandshakeKind::ClientHello as u8,
-            path_id: 0,
-            payload_len: total_payload as u16,
-            conn_id: 0,
-            seq: 0,
-            timestamp_us: now_us as u32,
-        };
-        let body = HandshakePayload {
-            pubkey: x25519_pub,
-            cookie: [0u8; 32],
-            latency_us,
-            max_payload: 1316,
-            fec_enabled,
-            encrypted: mlkem_ek.is_some(),
-            peer_conn_id: local_id,
-        };
-        let mut buf = [0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN + MLKEM768_EK_LEN];
-        hdr.encode(&mut buf);
-        body.encode(&mut buf[COMMON_HDR_LEN..]);
-        let wire_len = if let Some(ek) = mlkem_ek {
-            let off = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
-            buf[off..off + MLKEM768_EK_LEN].copy_from_slice(&ek);
-            off + MLKEM768_EK_LEN
+            let mut cookie = [0u8; 32];
+            cookie[0] = u8::from(cfg.delivery_mode == DeliveryMode::Immediate);
+            let body = HandshakePayload {
+                pubkey: x25519_pub,
+                cookie,
+                latency_us: cfg.latency_us.min(u32::MAX as u64) as u32,
+                max_payload: cfg
+                    .max_payload
+                    .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN)
+                    as u16,
+                fec_enabled: cfg.fec_mode != FecMode::Off,
+                encrypted: true,
+                peer_conn_id: cfg.local_conn_id,
+            };
+            let mut buf = [0u8; HELLO_LEN + MLKEM768_EK_LEN];
+            hdr.encode(&mut buf);
+            body.encode(&mut buf[COMMON_HDR_LEN..]);
+            buf[HELLO_LEN..].copy_from_slice(&mlkem_ek);
+            let _ = self.sock.send_to(&buf, e.peer);
         } else {
-            COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN
-        };
-        let _ = self.sock.send_to(&buf[..wire_len], peer);
+            let bytes = hello(cfg, HandshakeKind::ClientHello, e.hs_sent_ts32);
+            let _ = self.sock.send_to(&bytes, e.peer);
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn send_server_hello(
+    fn send_server_hello_pqc(
         &self,
         peer: SocketAddr,
-        client_id: u32,
-        server_id: u32,
+        cfg: &SessionConfig,
         echo_ts32: u32,
-        latency_us: u32,
-        fec_enabled: bool,
-        pqc: Option<(&[u8; 32], &[u8; MLKEM768_CT_LEN])>,
+        srv_x: &[u8; 32],
+        ct: &[u8; MLKEM768_CT_LEN],
     ) {
-        let total_payload = HANDSHAKE_PAYLOAD_LEN + if pqc.is_some() { MLKEM768_CT_LEN } else { 0 };
+        let total_payload = HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN;
         let hdr = CommonHeader {
             pkt_type: PacketType::Handshake,
             flags: HandshakeKind::ServerHello as u8,
             path_id: 0,
             payload_len: total_payload as u16,
-            conn_id: client_id,
+            conn_id: cfg.peer_conn_id,
             seq: 0,
             timestamp_us: echo_ts32,
         };
+        let mut cookie = [0u8; 32];
+        cookie[0] = u8::from(cfg.delivery_mode == DeliveryMode::Immediate);
         let body = HandshakePayload {
-            pubkey: pqc.map(|(pk, _)| *pk).unwrap_or([0u8; 32]),
-            cookie: [0u8; 32],
-            latency_us,
-            max_payload: 1316,
-            fec_enabled,
-            encrypted: pqc.is_some(),
-            peer_conn_id: server_id,
+            pubkey: *srv_x,
+            cookie,
+            latency_us: cfg.latency_us.min(u32::MAX as u64) as u32,
+            max_payload: cfg
+                .max_payload
+                .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN) as u16,
+            fec_enabled: cfg.fec_mode != FecMode::Off,
+            encrypted: true,
+            peer_conn_id: cfg.local_conn_id,
         };
-        let mut buf = [0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN];
+        let mut buf = [0u8; HELLO_LEN + MLKEM768_CT_LEN];
         hdr.encode(&mut buf);
         body.encode(&mut buf[COMMON_HDR_LEN..]);
-        let wire_len = if let Some((_, ct)) = pqc {
-            let off = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
-            buf[off..off + MLKEM768_CT_LEN].copy_from_slice(ct);
-            off + MLKEM768_CT_LEN
-        } else {
-            COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN
-        };
-        let _ = self.sock.send_to(&buf[..wire_len], peer);
+        buf[HELLO_LEN..].copy_from_slice(ct);
+        let _ = self.sock.send_to(&buf, peer);
     }
 
     fn handle_incoming_dgram(&mut self, now_us: u64, from: SocketAddr, data: &mut [u8]) {
@@ -507,37 +724,72 @@ impl Engine {
             let Some(hs) = HandshakePayload::decode(&data[COMMON_HDR_LEN..]) else {
                 return;
             };
+            if hs.peer_conn_id == 0 {
+                return;
+            }
             match kind {
                 HandshakeKind::ClientHello => {
-                    let Some(tpl) = self.listen_cfg.clone() else {
+                    let Some(mut cfg) = self.listen_cfg.clone() else {
                         return;
                     };
-                    // Idempotent: reuse existing session for `(from, client_id)`.
-                    if let Some(existing) = self.slots.iter().find(|e| {
-                        e.session.is_some() && e.peer == from && e.peer_id == hs.peer_conn_id
-                    }) {
-                        let server_id = existing.local_id;
-                        let lat = existing.session.as_ref().unwrap().latency_us() as u32;
-                        let fec = existing.session.as_ref().unwrap().fec_mode() != FecMode::Off;
-                        let pqc = existing
-                            .server_pqc
-                            .as_ref()
-                            .map(|(pk, ct)| (pk, ct.as_ref()));
-                        self.send_server_hello(
-                            from,
-                            hs.peer_conn_id,
-                            server_id,
-                            common.timestamp_us,
-                            lat,
-                            fec,
-                            pqc,
-                        );
+                    if common.conn_id != 0 {
                         return;
                     }
-                    let ek_off = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
-                    let pqc_res = if hs.encrypted && data.len() >= ek_off + MLKEM768_EK_LEN {
-                        let ek: &[u8; MLKEM768_EK_LEN] =
-                            data[ek_off..ek_off + MLKEM768_EK_LEN].try_into().unwrap();
+                    let is_pqc = cfg.crypto.is_none();
+                    if is_pqc {
+                        if data.len() != HELLO_LEN + MLKEM768_EK_LEN
+                            || common.payload_len as usize
+                                != HANDSHAKE_PAYLOAD_LEN + MLKEM768_EK_LEN
+                            || !matches_pqc_params(&cfg, &hs)
+                        {
+                            return;
+                        }
+                    } else if data.len() != HELLO_LEN
+                        || common.payload_len as usize != HANDSHAKE_PAYLOAD_LEN
+                        || !matches_hello(&cfg, &hs, data)
+                    {
+                        return;
+                    }
+                    if let Some(e) = self.slots.iter().find(|e| {
+                        !e.is_caller
+                            && e.session.is_some()
+                            && e.peer == from
+                            && e.peer_id == hs.peer_conn_id
+                    }) {
+                        let existing_cfg = e.session.as_ref().unwrap().config();
+                        if let Some((srv_x, ct)) = e.server_pqc.as_ref() {
+                            self.send_server_hello_pqc(
+                                from,
+                                existing_cfg,
+                                common.timestamp_us,
+                                srv_x,
+                                ct,
+                            );
+                        } else {
+                            let _ = self.sock.send_to(
+                                &hello(
+                                    existing_cfg,
+                                    HandshakeKind::ServerHello,
+                                    common.timestamp_us,
+                                ),
+                                from,
+                            );
+                        }
+                        return;
+                    }
+                    if self.single_listener
+                        && self
+                            .slots
+                            .iter()
+                            .any(|e| !e.is_caller && e.session.is_some())
+                    {
+                        return;
+                    }
+                    let pqc_res = if is_pqc {
+                        let ek: &[u8; MLKEM768_EK_LEN] = data
+                            [HELLO_LEN..HELLO_LEN + MLKEM768_EK_LEN]
+                            .try_into()
+                            .unwrap();
                         let Some(res) = hybrid_encapsulate(&hs.pubkey, ek, None) else {
                             return;
                         };
@@ -545,79 +797,83 @@ impl Engine {
                     } else {
                         None
                     };
-                    let (slot_idx, server_id) = self.alloc_slot(from);
-                    let mut cfg = tpl;
-                    cfg.local_conn_id = server_id;
+                    let (idx, id) = self.alloc_slot(from);
+                    cfg.local_conn_id = id;
                     cfg.peer_conn_id = hs.peer_conn_id;
-                    if hs.latency_us > 0 {
-                        cfg.latency_us = cfg.latency_us.max(hs.latency_us as u64);
-                    }
-                    let lat = cfg.latency_us as u32;
-                    let fec = cfg.fec_mode != FecMode::Off;
+                    cfg.latency_us = cfg
+                        .latency_us
+                        .max(hs.latency_us as u64)
+                        .min(u32::MAX as u64);
                     let server_pqc = if let Some((srv_x, ct, crypto)) = pqc_res {
                         cfg.crypto = Some(crypto);
+                        self.send_server_hello_pqc(from, &cfg, common.timestamp_us, &srv_x, &ct);
                         Some((srv_x, Box::new(ct)))
                     } else {
+                        let _ = self.sock.send_to(
+                            &hello(&cfg, HandshakeKind::ServerHello, common.timestamp_us),
+                            from,
+                        );
                         None
                     };
-                    // Reply with ServerHello immediately BEFORE allocating session rings so
-                    // the caller's 1-RTT handshake measurement reflects pure wire RTT!
-                    self.send_server_hello(
-                        from,
-                        hs.peer_conn_id,
-                        server_id,
-                        common.timestamp_us,
-                        lat,
-                        fec,
-                        server_pqc.as_ref().map(|(pk, ct)| (pk, ct.as_ref())),
-                    );
                     let mut sess = Session::new(cfg);
                     sess.paths_mut().add_or_update(0, from, now_us);
                     sess.warm_up();
-                    let e = &mut self.slots[slot_idx];
-                    e.local_id = server_id;
+                    let e = &mut self.slots[idx];
+                    e.local_id = id;
                     e.peer_id = hs.peer_conn_id;
                     e.connected = true;
                     e.is_caller = false;
                     e.server_pqc = server_pqc;
                     e.session = Some(sess);
-                    self.accepted.push(server_id);
+                    self.accepted.push_back(id);
                 }
                 HandshakeKind::ServerHello => {
                     let Some(idx) = self.slot_of(common.conn_id) else {
                         return;
                     };
                     let e = &mut self.slots[idx];
-                    if !e.connected && e.is_caller {
-                        let ct_off = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
-                        let negotiated_crypto =
-                            if hs.encrypted && data.len() >= ct_off + MLKEM768_CT_LEN {
-                                let ct: &[u8; MLKEM768_CT_LEN] =
-                                    data[ct_off..ct_off + MLKEM768_CT_LEN].try_into().unwrap();
-                                let Some(kp) = e.hybrid_kp.take() else {
-                                    return;
-                                };
-                                let Some(crypto) = kp.decapsulate(&hs.pubkey, ct, None) else {
-                                    return;
-                                };
-                                Some(crypto)
-                            } else {
-                                e.hybrid_kp = None;
-                                None
-                            };
-                        e.peer_id = hs.peer_conn_id;
-                        e.connected = true;
-                        let rtt_sample = (now_us as u32).wrapping_sub(common.timestamp_us) as u64;
-                        if let Some(sess) = e.session.as_mut() {
-                            sess.set_peer_conn_id(hs.peer_conn_id);
-                            if let Some(crypto) = negotiated_crypto {
-                                sess.set_crypto(crypto);
-                            }
-                            if (200..5_000_000).contains(&rtt_sample) {
-                                sess.seed_rtt_us(rtt_sample);
-                            }
-                        }
+                    let sess = e.session.as_mut().unwrap();
+                    if e.peer != from
+                        || e.connected
+                        || !e.is_caller
+                        || u64::from(hs.latency_us) < sess.latency_us()
+                    {
+                        return;
                     }
+                    if e.hybrid_kp.is_some() {
+                        if data.len() != HELLO_LEN + MLKEM768_CT_LEN
+                            || common.payload_len as usize
+                                != HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN
+                            || !matches_pqc_params(sess.config(), &hs)
+                        {
+                            return;
+                        }
+                        let ct: &[u8; MLKEM768_CT_LEN] = data
+                            [HELLO_LEN..HELLO_LEN + MLKEM768_CT_LEN]
+                            .try_into()
+                            .unwrap();
+                        let Some(kp) = e.hybrid_kp.take() else {
+                            return;
+                        };
+                        let Some(crypto) = kp.decapsulate(&hs.pubkey, ct, None) else {
+                            return;
+                        };
+                        sess.set_crypto(crypto);
+                    } else if data.len() != HELLO_LEN
+                        || common.payload_len as usize != HANDSHAKE_PAYLOAD_LEN
+                        || !matches_hello(sess.config(), &hs, data)
+                    {
+                        return;
+                    }
+                    e.peer_id = hs.peer_conn_id;
+                    e.connected = true;
+                    sess.set_peer_conn_id(hs.peer_conn_id);
+                    sess.set_latency_us(hs.latency_us.into());
+                    let rtt = (now_us as u32).wrapping_sub(common.timestamp_us) as u64;
+                    if (200..5_000_000).contains(&rtt) {
+                        sess.seed_rtt_us(rtt);
+                    }
+                    self.schedule(idx, Some(0));
                 }
                 _ => {}
             }
@@ -625,11 +881,27 @@ impl Engine {
         }
 
         if let Some(idx) = self.slot_of(common.conn_id) {
-            let entry = &mut self.slots[idx];
-            entry.peer = from;
-            if let Some(sess) = entry.session.as_mut() {
-                sess.paths_mut().on_rx(common.path_id, from, now_us);
-                sess.on_datagram(now_us, data);
+            let e = &mut self.slots[idx];
+            if !e.connected {
+                return;
+            }
+            let s = e.session.as_mut().unwrap();
+            let known = s.paths_mut().peer_of(common.path_id) == Some(from);
+            if !known
+                && (s.config().crypto.is_none()
+                    || !matches!(
+                        common.pkt_type,
+                        PacketType::SourceData | PacketType::CodedRepair | PacketType::Feedback
+                    ))
+            {
+                return;
+            }
+            if s.on_datagram(now_us, data) {
+                s.paths_mut().on_rx(common.path_id, from, now_us);
+                if common.path_id == 0 {
+                    e.peer = from;
+                }
+                self.schedule(idx, Some(0));
             }
         }
     }
@@ -642,23 +914,39 @@ impl Engine {
         // 1. Drain readable UDP socket.
         self.drain_rx(now_us)?;
 
-        // 2. Handshake retries + timers + flush outgoing datagrams.
-        for idx in 0..self.slots.len() {
-            if self.slots[idx].session.is_none() {
-                continue;
-            }
-            if self.slots[idx].is_caller && !self.slots[idx].connected {
-                if now_us.saturating_sub(self.slots[idx].last_hs_us) >= HS_RETRY_US {
-                    self.send_client_hello(idx, now_us);
-                }
-                continue;
-            }
-            if let Some(sess) = self.slots[idx].session.as_mut() {
-                sess.on_timer(now_us);
-            }
+        // Retry the retained suffix first. Each session gets at most one
+        // turn per pass even if its next deadline is already due.
+        if self.blocked || !self.outbox.is_empty() {
+            self.flush_pending(now_us)?;
         }
-
-        self.flush_tx(now_us)?;
+        while let Some(&(due, idx)) = self.deadlines.first() {
+            if due > now_us {
+                break;
+            }
+            self.deadlines.pop_first();
+            self.slots[idx].due = None;
+            self.work.push_back(idx);
+        }
+        while let Some(idx) = self.work.pop_front() {
+            if !self.slots[idx].connected {
+                self.send_client_hello(idx, now_us);
+            } else {
+                self.slots[idx].session.as_mut().unwrap().on_timer(now_us);
+                if !self.blocked {
+                    if let Err(e) = self.stage(idx, now_us) {
+                        self.schedule(idx, Some(0));
+                        while let Some(i) = self.work.pop_front() {
+                            self.schedule(i, Some(0));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            self.refresh(idx, now_us);
+        }
+        if !self.blocked && !self.outbox.is_empty() {
+            self.flush_pending(now_us)?;
+        }
         Ok(())
     }
 
@@ -691,106 +979,113 @@ impl Engine {
                 }
             }
         }
+        self.read_again = total >= MAX_READ_PER_PASS;
         self.rx_batch = Some(rx);
         res
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
+        self.read_again = true;
+        let mut buf = [0; MAX_DATAGRAM_LEN + 64];
         for _ in 0..MAX_READ_PER_PASS {
-            match self.sock.recv_from(&mut self.rx_buf) {
+            match self.sock.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    let mut tmp = [0u8; MAX_DATAGRAM_LEN + 64];
-                    let len = n.min(tmp.len());
-                    tmp[..len].copy_from_slice(&self.rx_buf[..len]);
-                    self.handle_incoming_dgram(now_us, from, &mut tmp[..len]);
+                    self.handle_incoming_dgram(now_us, from, &mut buf[..n]);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.read_again = false;
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn flush_tx(&mut self, now_us: u64) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let fd = self.sock.as_raw_fd();
-        for entry in &mut self.slots {
-            if !entry.connected {
-                continue;
-            }
-            let Some(sess) = entry.session.as_mut() else {
-                continue;
-            };
-            for _ in 0..128 {
-                if self.tx_batch.is_full() {
-                    self.tx_batch.flush(fd)?;
+    fn flush_pending(&mut self, now: u64) -> io::Result<()> {
+        let entries = &mut self.slots;
+        let result = self.outbox.flush(
+            now,
+            |packets| self.sender.submit(&self.sock, packets),
+            |p, sent| {
+                let e = &mut entries[p.owner];
+                if e.local_id == p.id {
+                    if sent {
+                        e.sent += 1;
+                    } else {
+                        e.dropped += 1;
+                    }
                 }
-                let Some(slot) = self.tx_batch.next_slot() else {
-                    break;
-                };
-                let Some((path_id, len)) = sess.poll_transmit(now_us, slot) else {
-                    break;
-                };
-                let target = sess.paths_mut().peer_of(path_id).unwrap_or(entry.peer);
-                self.tx_batch.commit(len, target);
-            }
+            },
+        );
+        let flushed = result
+            .as_ref()
+            .copied()
+            .unwrap_or_else(|_| self.outbox.deadline().is_none());
+        if self.blocked == flushed {
+            let interest = if flushed {
+                Interest::READABLE
+            } else {
+                Interest::READABLE | Interest::WRITABLE
+            };
+            self.registry
+                .reregister(&mut self.sock, self.token, interest)?;
+            self.blocked = !flushed;
         }
-        if self.tx_batch.len() > 0 {
-            self.tx_batch.flush(fd)?;
+        result.map(|_| ())
+    }
+
+    fn stage(&mut self, idx: usize, now: u64) -> io::Result<()> {
+        for _ in 0..MAX_SEND_PER_SESSION {
+            if self.outbox.full() {
+                self.flush_pending(now)?;
+                if self.blocked {
+                    break;
+                }
+            }
+            let e = &mut self.slots[idx];
+            let s = e.session.as_mut().unwrap();
+            let p = self.outbox.slot();
+            let Some((path, n)) = s.poll_transmit(now, &mut p.bytes) else {
+                break;
+            };
+            p.len = n;
+            p.dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
+            p.owner = idx;
+            p.id = e.local_id;
+            p.expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+            self.outbox.advance();
         }
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn flush_tx(&mut self, now_us: u64) -> io::Result<()> {
-        for entry in &mut self.slots {
-            if !entry.connected {
-                continue;
-            }
-            let Some(sess) = entry.session.as_mut() else {
-                continue;
-            };
-            for _ in 0..128 {
-                let Some((path_id, len)) = sess.poll_transmit(now_us, &mut self.tx_buf) else {
-                    break;
-                };
-                let target = sess.paths_mut().peer_of(path_id).unwrap_or(entry.peer);
-                match self.sock.send_to(&self.tx_buf[..len], target) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Earliest timeout needed across all sessions in this engine.
+    /// The earliest actionable deadline across the socket.
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
-        let now_us = self.now_us(now);
-        let mut earliest: Option<u64> = None;
-        for entry in &self.slots {
-            if entry.session.is_none() {
-                continue;
-            }
-            if entry.is_caller && !entry.connected {
-                let due = entry.last_hs_us.saturating_add(HS_RETRY_US);
-                earliest = Some(earliest.map_or(due, |e| e.min(due)));
-                continue;
-            }
-            if let Some(sess) = entry.session.as_ref() {
-                if let Some(t) = sess.next_timeout_us(now_us) {
-                    earliest = Some(earliest.map_or(t, |e| e.min(t)));
-                }
-            }
+        if self.read_again {
+            return Some(Duration::ZERO);
         }
-        earliest.map(|t| Duration::from_micros(t.saturating_sub(now_us)))
+        let t = self.now_us(now);
+        let due = self.deadlines.first().map(|&(d, _)| d);
+        // Writable readiness wakes the poller. Bound the fallback retry rate
+        // when an immediately sendable packet is behind a blocked batch.
+        let due = if self.blocked {
+            due.map(|d| if d <= t { t.saturating_add(1_000) } else { d })
+        } else {
+            due
+        };
+        due.into_iter()
+            .chain(self.outbox.deadline())
+            .min()
+            .map(|d| Duration::from_micros(d.saturating_sub(t)))
     }
 
     pub fn stats(&self, conn_id: u32) -> Option<SessionStats> {
-        let idx = self.slot_of(conn_id)?;
-        self.slots[idx].session.as_ref().map(|s| s.stats())
+        let e = &self.slots[self.slot_of(conn_id)?];
+        let mut stats = e.session.as_ref()?.stats();
+        stats.wire_sent = e.sent;
+        stats.wire_dropped = e.dropped;
+        stats.enqueue_rejected = e.rejected;
+        Some(stats)
     }
 }

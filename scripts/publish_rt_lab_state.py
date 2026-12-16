@@ -17,6 +17,31 @@ CAP_SUMMARY = DATA_ROOT / "wrt-20261216a/rt-lab-captures/capture-summary.json"
 HL_CAP_SUMMARY = DATA_ROOT / "wrt-20261216a/rt-lab-captures/high-loss-capture-summary.json"
 GLOBAL_JSON = DATA_ROOT / "wrt-global-mesh-20261216/global-mesh-results.json"
 
+# Single-mode silica fiber (ITU-T G.652, n = 1.468): c / 1.468 = 204.218 km/ms.
+# London (gb-lon) <-> Newark (us-east) great-circle ~5,570 km => 27.3 ms one-way floor.
+USUK_FIBER_C_MS = 27.3
+
+
+def fiber_floor_ms(scenario: str) -> float:
+    s = scenario.lower()
+    if "250 ms" in s:
+        return 125.0
+    if "30 ms" in s or "324m" in s or "set e" in s:
+        return 15.0
+    if "syd" in s and ("lon" in s or "uk" in s):
+        return 83.2
+    if "syd" in s and ("ewr" in s or "us" in s or "nyc" in s):
+        return 78.3
+    if "syd" in s and ("tyo" in s or "nrt" in s or "tok" in s):
+        return 38.3
+    if ("tyo" in s or "nrt" in s or "tok" in s) and ("ewr" in s or "us" in s or "nyc" in s):
+        return 53.1
+    if ("tyo" in s or "nrt" in s or "tok" in s) and ("lon" in s or "uk" in s):
+        return 46.8
+    if "ams" in s and ("lon" in s or "uk" in s):
+        return 1.8
+    return USUK_FIBER_C_MS
+
 
 def load_case(run_id: str, case_id: str) -> dict | None:
     p_tx = DATA_ROOT / run_id / "cases" / case_id / "tx/summary.json"
@@ -94,10 +119,13 @@ def fmt_row(scenario: str, proto: str, c: dict | None) -> dict | None:
     if not c:
         return None
     p99 = f"{c['p99']:.1f} ms" if c["p99"] is not None else "—"
+    floor = fiber_floor_ms(scenario)
+    proto_infra = f"{max(0.0, c['p99'] - floor):.1f} ms" if c["p99"] is not None else "—"
     return {
         "scenario": scenario,
         "proto": proto,
         "bad": f"{c['lost']} / {c['expected']}",
+        "proto_infra": proto_infra,
         "p99": p99,
         "ovh": f"{c['ovh']:.2f}%",
         "tx_cpu": f"{c['tx_per_gbit']:.2f}",
@@ -146,13 +174,15 @@ def main() -> None:
     s_srt = first_ok([("wrt-20261216a", "USUK-stable-lori4k-srt")])
     s_rist = first_ok([("wrt-20261216a", "USUK-stable-lori4k-librist")])
 
-    def m_obj(c: dict | None, fallback_rate: float = 152.1) -> dict:
+    def m_obj(c: dict | None, fallback_rate: float = 152.1, fiber_ms: float = USUK_FIBER_C_MS) -> dict:
         if not c:
             return {"bitrate_mbps": fallback_rate}
+        p99 = c["p99"]
         return {
             "bad_frames": c["lost"],
             "total_frames": c["expected"],
-            "p99_ms": c["p99"],
+            "p99_ms": p99,
+            "proto_infra_ms": max(0.0, p99 - fiber_ms) if p99 is not None else None,
             "overhead_pct": c["ovh"],
             "bitrate_mbps": c["mbps"],
             "tx_cores": c["tx_cores"],

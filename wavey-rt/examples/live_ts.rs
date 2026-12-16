@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{poll_deadline, Engine};
 
 const TS_UNIT: usize = 1316;
 const ENGINE_TOKEN: Token = Token(0);
@@ -164,13 +164,12 @@ fn run_tx(
         for frame_units in &frames {
             if let Some(end) = end_at {
                 if Instant::now() >= end {
-                    // Linger briefly for final repairs
-                    let linger_end = Instant::now() + Duration::from_millis(800);
-                    while Instant::now() < linger_end {
-                        engine.service(Instant::now())?;
-                        let _ = poll.poll(&mut events, Some(Duration::from_millis(2)));
-                    }
-                    return Ok(());
+                    return finish_sender(
+                        &mut engine,
+                        &mut poll,
+                        &mut events,
+                        Duration::from_millis(800),
+                    );
                 }
             }
             let due = t0 + Duration::from_nanos(frame_no as u64 * 1_000_000_000 / fps);
@@ -178,15 +177,17 @@ fn run_tx(
                 let now = Instant::now();
                 engine.service(now)?;
                 let left = due.saturating_duration_since(Instant::now());
-                if left > Duration::from_millis(1) {
-                    let wait = engine
-                        .next_timeout(Instant::now())
-                        .unwrap_or(left)
-                        .min(left.saturating_sub(Duration::from_micros(300)));
-                    let _ = poll.poll(&mut events, Some(wait.max(Duration::from_micros(200))));
+                let wait = engine
+                    .next_timeout(Instant::now())
+                    .unwrap_or(left)
+                    .min(left);
+                if !wait.is_zero() {
+                    poll_deadline(&mut poll, &mut events, wait)?;
                 }
             }
-            let parts = frame_units.len() as u16;
+            let parts = u16::try_from(frame_units.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "too many fragments in frame")
+            })?;
             let prio = if frame_no.is_multiple_of(24) {
                 Priority::Idr
             } else {
@@ -198,7 +199,10 @@ fn run_tx(
                     .is_none()
                 {
                     engine.service(Instant::now())?;
-                    std::thread::sleep(Duration::from_micros(200));
+                    let wait = engine
+                        .next_timeout(Instant::now())
+                        .unwrap_or(Duration::from_millis(1));
+                    poll_deadline(&mut poll, &mut events, wait)?;
                 }
                 if (p + 1) % 32 == 0 || p + 1 == frame_units.len() {
                     engine.service(Instant::now())?;
@@ -243,10 +247,33 @@ fn run_tx(
             break;
         }
     }
-    let linger_end = Instant::now() + Duration::from_millis(1200);
-    while Instant::now() < linger_end {
-        engine.service(Instant::now())?;
-        let _ = poll.poll(&mut events, Some(Duration::from_millis(2)));
+    finish_sender(
+        &mut engine,
+        &mut poll,
+        &mut events,
+        Duration::from_millis(1200),
+    )
+}
+
+// Keep servicing paced originals and final repair requests after EOF.
+// Wait for the next actual deadline or peer traffic between service calls.
+fn finish_sender(
+    engine: &mut Engine,
+    poll: &mut Poll,
+    events: &mut Events,
+    linger: Duration,
+) -> io::Result<()> {
+    let end = Instant::now() + linger;
+    while Instant::now() < end {
+        let now = Instant::now();
+        engine.service(now)?;
+        while engine.recv_any_with(now, |_, _, _| ()).is_some() {}
+        let now = Instant::now();
+        let left = end.saturating_duration_since(now);
+        let wait = engine.next_timeout(now).unwrap_or(left).min(left);
+        if !wait.is_zero() {
+            poll_deadline(poll, events, wait)?;
+        }
     }
     Ok(())
 }
@@ -264,7 +291,6 @@ fn run_tx_stdin(
     let t0 = Instant::now();
     let end_at = duration_s.map(|s| t0 + Duration::from_secs(s));
     let mut frame_no = 0u32;
-    let mut part = 0u16;
     loop {
         if let Some(end) = end_at {
             if Instant::now() >= end {
@@ -280,24 +306,23 @@ fn run_tx_stdin(
                 Instant::now(),
                 cid,
                 frame_no,
-                part,
                 0,
+                1,
                 Priority::Ref,
                 &buf[..n],
             )
             .is_none()
         {
             engine.service(Instant::now())?;
-            let _ = poll.poll(events, Some(Duration::from_micros(500)));
+            let wait = engine
+                .next_timeout(Instant::now())
+                .unwrap_or(Duration::from_millis(1));
+            poll_deadline(poll, events, wait)?;
         }
-        part = part.wrapping_add(1);
-        if part >= 64 {
-            part = 0;
-            frame_no = frame_no.wrapping_add(1);
-        }
+        frame_no = frame_no.wrapping_add(1);
         engine.service(Instant::now())?;
     }
-    Ok(())
+    finish_sender(engine, poll, events, Duration::from_millis(1200))
 }
 
 fn run_rx(
@@ -314,7 +339,7 @@ fn run_rx(
     let mut poll = Poll::new()?;
     let mut events = Events::with_capacity(64);
     let mut engine = Engine::bind(poll.registry(), ENGINE_TOKEN, listen, false)?;
-    engine.set_listen_config(cfg);
+    engine.set_single_listener(cfg);
 
     let mut out_writer: Box<dyn Write> = if let Some(p) = out_path {
         Box::new(io::BufWriter::with_capacity(
@@ -345,17 +370,15 @@ fn run_rx(
             conns.push(cid);
         }
         let mut wrote = false;
-        while engine
-            .recv_any_with(Instant::now(), |_cid, _meta, data| {
-                let _ = out_writer.write_all(data);
-                delivered_pkts += 1;
-                delivered_bytes += data.len() as u64;
-                wrote = true;
-            })
-            .is_some()
-        {}
+        while let Some(result) = engine.recv_any_with(Instant::now(), |_cid, _meta, data| {
+            out_writer.write_all(data).map(|()| data.len())
+        }) {
+            delivered_bytes += result? as u64;
+            delivered_pkts += 1;
+            wrote = true;
+        }
         if wrote {
-            let _ = out_writer.flush();
+            out_writer.flush()?;
         }
 
         if let Some(ref sf) = stats_file {
@@ -403,8 +426,7 @@ fn run_rx(
             .next_timeout(Instant::now())
             .unwrap_or(Duration::from_millis(10))
             .min(Duration::from_millis(10));
-        let _ = poll.poll(&mut events, Some(wait));
+        poll_deadline(&mut poll, &mut events, wait)?;
     }
-    let _ = out_writer.flush();
-    Ok(())
+    out_writer.flush()
 }

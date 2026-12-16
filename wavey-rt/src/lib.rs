@@ -1,10 +1,5 @@
-//! `wavey-rt`: Sharded non-blocking broadcast transport Runtime & Broadcaster.
-//!
-//! Combines:
-//! - Multi-shard `mio::Poll` I/O threads with `SO_REUSEPORT` support
-//! - Lock-free `rtrb` byte rings between application threads and shards
-//! - Fan-out [`Broadcaster`] supporting 1-to-N distribution across shards
-//! - Zero-blocking hot path (no `Mutex` touched on the shard turn)
+//! Sharded, send-only broadcaster. Each shard processes peer feedback and
+//! discards reverse media. Use Engine for applications that need both directions.
 
 pub mod client;
 pub mod mesh;
@@ -12,27 +7,59 @@ pub mod mesh;
 pub use client::{ClientConfig, Listener, Receiver, Sender};
 pub use mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 pub use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, FecMode, Priority, SessionConfig, SessionCrypto, SessionStats,
+    DeliveredPacket, DeliveryMode, FecMode, Priority, SendError, SessionConfig, SessionCrypto,
+    SessionStats,
 };
-pub use wavey_rt_mio::Engine;
+pub use wavey_rt_mio::{poll_deadline, Engine};
 
-use crossbeam_queue::SegQueue;
 use mio::{Events, Poll, Token, Waker};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{
+    mpsc::{sync_channel, Receiver as MpscReceiver, SyncSender},
+    Arc,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
 
+const MAX_COMMANDS: usize = 256;
+const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
+const COMMANDS_PER_TURN: usize = 64;
+
+#[derive(Default)]
+struct Counters {
+    queued_bytes: AtomicUsize,
+    rejected_commands: AtomicU64,
+    rejected_frames: AtomicU64,
+}
+
+impl Counters {
+    fn reserve(&self, bytes: usize) -> bool {
+        let mut used = self.queued_bytes.load(Ordering::Relaxed);
+        while bytes <= MAX_QUEUED_BYTES - used {
+            match self.queued_bytes.compare_exchange_weak(
+                used,
+                used + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => used = current,
+            }
+        }
+        false
+    }
+}
+
 enum ShardCmd {
     AddSession {
         peer: SocketAddr,
         cfg: Box<SessionConfig>,
-        local_id_out: Arc<AtomicU64>,
+        local_id_out: SyncSender<u32>,
     },
     SendFrame {
         conn_id: u32,
@@ -47,12 +74,39 @@ enum ShardCmd {
     },
 }
 
+impl ShardCmd {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::AddSession { .. } => 0,
+            Self::SendFrame { payload, .. } => payload.capacity(),
+            Self::BroadcastFrame { payload, .. } => payload.len(),
+        }
+    }
+}
+
 struct ShardHandle {
-    cmds: Arc<SegQueue<ShardCmd>>,
+    cmds: SyncSender<ShardCmd>,
+    counters: Arc<Counters>,
     waker: Arc<Waker>,
     stop: Arc<AtomicBool>,
     local_addr: SocketAddr,
     thread: Option<JoinHandle<()>>,
+}
+
+impl ShardHandle {
+    fn enqueue(&self, cmd: ShardCmd) -> bool {
+        let n = cmd.bytes();
+        let c = &self.counters;
+        if c.reserve(n) {
+            if self.cmds.try_send(cmd).is_ok() {
+                let _ = self.waker.wake();
+                return true;
+            }
+            c.queued_bytes.fetch_sub(n, Ordering::Relaxed);
+        }
+        c.rejected_commands.fetch_add(1, Ordering::Relaxed);
+        false
+    }
 }
 
 /// Multi-shard non-blocking `wavey-rt` Runtime.
@@ -73,17 +127,19 @@ impl Runtime {
             let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
             let engine = Engine::bind(poll.registry(), SOCK_TOKEN, bind_addr, reuse_port)?;
             let local_addr = engine.local_addr();
-            let cmds = Arc::new(SegQueue::new());
+            let (cmds, rx) = sync_channel(MAX_COMMANDS);
+            let counters = Arc::new(Counters::default());
             let stop = Arc::new(AtomicBool::new(false));
 
-            let t_cmds = Arc::clone(&cmds);
+            let stats = Arc::clone(&counters);
             let t_stop = Arc::clone(&stop);
             let handle = thread::Builder::new()
                 .name(format!("wavey-rt-shard-{i}"))
-                .spawn(move || shard_loop(poll, engine, t_cmds, t_stop))?;
+                .spawn(move || shard_loop(poll, engine, rx, stats, t_stop))?;
 
             shards.push(ShardHandle {
                 cmds,
+                counters,
                 waker,
                 stop,
                 local_addr,
@@ -105,23 +161,19 @@ impl Runtime {
     /// Adds a session to shard `shard_idx` and returns its assigned `conn_id`.
     pub fn add_session(&self, shard_idx: usize, peer: SocketAddr, cfg: SessionConfig) -> u32 {
         let s = &self.shards[shard_idx % self.shards.len()];
-        let out = Arc::new(AtomicU64::new(0));
-        s.cmds.push(ShardCmd::AddSession {
-            peer,
-            cfg: Box::new(cfg),
-            local_id_out: Arc::clone(&out),
-        });
+        let (reply, id) = sync_channel(1);
+        s.cmds
+            .send(ShardCmd::AddSession {
+                peer,
+                cfg: Box::new(cfg),
+                local_id_out: reply,
+            })
+            .expect("shard stopped");
         let _ = s.waker.wake();
-        loop {
-            let v = out.load(Ordering::Acquire);
-            if v != 0 {
-                return (v - 1) as u32;
-            }
-            thread::yield_now();
-        }
+        id.recv().expect("shard stopped")
     }
 
-    /// Sends one frame on a specific session on `shard_idx` without blocking.
+    /// Submit a frame. Use try_send_frame to check for immediate rejection.
     pub fn send_frame(
         &self,
         shard_idx: usize,
@@ -130,40 +182,70 @@ impl Runtime {
         priority: Priority,
         payload: Vec<u8>,
     ) {
-        let s = &self.shards[shard_idx % self.shards.len()];
-        s.cmds.push(ShardCmd::SendFrame {
+        self.try_send_frame(shard_idx, conn_id, frame_id, priority, payload);
+    }
+
+    /// Returns false if the shard queue rejected this request. The session
+    /// can still reject an accepted frame later. See rejected_frames().
+    pub fn try_send_frame(
+        &self,
+        shard_idx: usize,
+        conn_id: u32,
+        frame_id: u32,
+        priority: Priority,
+        payload: Vec<u8>,
+    ) -> bool {
+        self.shards[shard_idx % self.shards.len()].enqueue(ShardCmd::SendFrame {
             conn_id,
             frame_id,
             priority,
             payload,
-        });
-        let _ = s.waker.wake();
+        })
     }
 
-    /// Zero-copy `Arc<[u8]>` broadcast across every shard (single payload
-    /// allocation shared across all shards and all receivers!).
+    /// Broadcast to all shards. Use try_broadcast_frame to check admission.
     pub fn broadcast_frame(&self, frame_id: u32, priority: Priority, payload: Arc<[u8]>) {
-        for s in &self.shards {
-            s.cmds.push(ShardCmd::BroadcastFrame {
-                frame_id,
-                priority,
-                payload: Arc::clone(&payload),
-            });
-            let _ = s.waker.wake();
-        }
+        self.try_broadcast_frame(frame_id, priority, payload);
     }
 
-    /// Gracefully stops all shards and joins their threads.
-    pub fn shutdown(mut self) {
-        for s in &self.shards {
-            s.stop.store(true, Ordering::SeqCst);
-            let _ = s.waker.wake();
-        }
-        for s in &mut self.shards {
-            if let Some(h) = s.thread.take() {
-                let _ = h.join();
-            }
-        }
+    /// Share a payload across shards. Returns the number of accepting shards.
+    pub fn try_broadcast_frame(
+        &self,
+        frame_id: u32,
+        priority: Priority,
+        payload: Arc<[u8]>,
+    ) -> usize {
+        self.shards
+            .iter()
+            .filter(|s| {
+                s.enqueue(ShardCmd::BroadcastFrame {
+                    frame_id,
+                    priority,
+                    payload: Arc::clone(&payload),
+                })
+            })
+            .count()
+    }
+
+    /// Requests refused before fan-out, counted once per affected shard.
+    pub fn rejected_commands(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.counters.rejected_commands.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Frames refused by the transport, counted once per affected session.
+    pub fn rejected_frames(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.counters.rejected_frames.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Stop all shards and join their threads.
+    pub fn shutdown(self) {
+        drop(self);
     }
 }
 
@@ -184,14 +266,21 @@ impl Drop for Runtime {
 fn shard_loop(
     mut poll: Poll,
     mut engine: Engine,
-    cmds: Arc<SegQueue<ShardCmd>>,
+    cmds: MpscReceiver<ShardCmd>,
+    counters: Arc<Counters>,
     stop: Arc<AtomicBool>,
 ) {
     let mut events = Events::with_capacity(256);
     let mut active_ids: Vec<u32> = Vec::new();
     while !stop.load(Ordering::Acquire) {
-        let now = Instant::now();
-        while let Some(cmd) = cmds.pop() {
+        let mut processed = 0;
+        for cmd in cmds.try_iter().take(COMMANDS_PER_TURN) {
+            processed += 1;
+            let bytes = cmd.bytes();
+            if bytes != 0 {
+                counters.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            let now = Instant::now();
             match cmd {
                 ShardCmd::AddSession {
                     peer,
@@ -200,7 +289,7 @@ fn shard_loop(
                 } => {
                     let cid = engine.add_session(peer, *cfg, None);
                     active_ids.push(cid);
-                    local_id_out.store(cid as u64 + 1, Ordering::Release);
+                    let _ = local_id_out.send(cid);
                 }
                 ShardCmd::SendFrame {
                     conn_id,
@@ -208,7 +297,12 @@ fn shard_loop(
                     priority,
                     payload,
                 } => {
-                    let _ = engine.send_frame(now, conn_id, frame_id, priority, &payload);
+                    if engine
+                        .send_frame(now, conn_id, frame_id, priority, &payload)
+                        .is_none()
+                    {
+                        counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 ShardCmd::BroadcastFrame {
                     frame_id,
@@ -216,16 +310,28 @@ fn shard_loop(
                     payload,
                 } => {
                     for &cid in &active_ids {
-                        let _ = engine.send_frame(now, cid, frame_id, priority, &payload);
+                        if engine
+                            .send_frame(now, cid, frame_id, priority, &payload)
+                            .is_none()
+                        {
+                            counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
         }
         let _ = engine.service(Instant::now());
-        let timeout = engine
-            .next_timeout(Instant::now())
-            .map(|d| d.min(Duration::from_millis(5)))
-            .or(Some(Duration::from_millis(5)));
-        let _ = poll.poll(&mut events, timeout);
+        // Reverse traffic still needs ACKs. Retire it before asking for a
+        // deadline so an unread packet cannot keep the shard awake.
+        let now = Instant::now();
+        while engine.recv_any_with(now, |_, _, _| ()).is_some() {}
+        if processed < COMMANDS_PER_TURN {
+            let wait = engine
+                .next_timeout(Instant::now())
+                .unwrap_or(Duration::from_secs(1));
+            if !wait.is_zero() {
+                let _ = poll_deadline(&mut poll, &mut events, wait);
+            }
+        }
     }
 }
