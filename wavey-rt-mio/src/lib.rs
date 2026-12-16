@@ -20,6 +20,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{
     CommonHeader, HandshakeKind, HandshakePayload, PacketType, COMMON_HDR_LEN,

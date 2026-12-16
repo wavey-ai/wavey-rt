@@ -20,6 +20,10 @@ mod linux {
         hdrs: [libc::mmsghdr; BATCH],
     }
 
+    // SAFETY: `RecvBatch` exclusively owns its `slab`, `iovs`, `addrs`, and
+    // `hdrs` and re-pins every internal raw pointer on every `fill()` call.
+    unsafe impl Send for RecvBatch {}
+
     impl RecvBatch {
         pub fn new() -> Self {
             let mut slab = vec![0u8; BATCH * SLOT_BYTES];
@@ -108,6 +112,10 @@ mod linux {
         hdrs: [libc::mmsghdr; BATCH],
         count: usize,
     }
+
+    // SAFETY: `SendBatch` exclusively owns its `slab`, `iovs`, `addrs`, and
+    // `hdrs` and re-pins every internal raw pointer on every `flush()` call.
+    unsafe impl Send for SendBatch {}
 
     impl SendBatch {
         pub fn new() -> Self {
