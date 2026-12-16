@@ -40,7 +40,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use wavey_rt_core::{FecMode, Priority, SessionConfig, SessionStats};
+use wavey_rt_core::{FecMode, OptimizeFor, Priority, SessionConfig, SessionStats};
 use wavey_rt_mio::Engine;
 
 const WAKE_TOKEN: Token = Token(0);
@@ -59,6 +59,8 @@ pub struct ClientConfig {
     pub max_bitrate_bps: Option<u64>,
     /// Optional override for the lane's default [`FecMode`].
     pub fec_mode: Option<FecMode>,
+    /// Optional high-level optimization target (`Latency`, `Stability`, or `Auto`).
+    pub optimize_for: Option<OptimizeFor>,
     /// Maximum time [`Sender::connect`] waits for the 1-RTT handshake.
     pub handshake_timeout: Duration,
     /// Maximum in-flight frames held by each [`Receiver`]'s [`FrameReassembler`].
@@ -82,6 +84,7 @@ impl ClientConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             max_bitrate_bps: None,
             fec_mode: None,
+            optimize_for: None,
             handshake_timeout: Duration::from_secs(5),
             max_reassembly_frames: 128,
             reuse_port: false,
@@ -103,6 +106,12 @@ impl ClientConfig {
     /// Overrides the lane's default [`FecMode`].
     pub fn with_fec_mode(mut self, mode: FecMode) -> Self {
         self.fec_mode = Some(mode);
+        self
+    }
+
+    /// Selects a latency-vs-stability optimization profile (`Latency`, `Stability`, or `Auto`).
+    pub fn with_optimize_for(mut self, target: OptimizeFor) -> Self {
+        self.optimize_for = Some(target);
         self
     }
 
@@ -129,6 +138,9 @@ impl ClientConfig {
         let mut cfg = self.lane.session_config(self.latency_ms);
         if let Some(bps) = self.max_bitrate_bps {
             cfg.max_bw_bps = bps / 8;
+        }
+        if let Some(target) = self.optimize_for {
+            cfg = cfg.with_optimize_for(target);
         }
         if let Some(mode) = self.fec_mode {
             cfg.fec_mode = mode;

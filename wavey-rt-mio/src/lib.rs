@@ -27,8 +27,8 @@ use wavey_rt_core::wire::{
     HANDSHAKE_PAYLOAD_LEN,
 };
 use wavey_rt_core::{
-    hybrid_encapsulate, DeliveredPacket, DeliveryMode, FecMode, HybridKeypair, Priority, SendError,
-    Session, SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+    hybrid_encapsulate, DeliveredPacket, FecMode, HybridKeypair, Priority, SendError, Session,
+    SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
 
 /// Wait for readiness or a pacing deadline. Linux Mio rounds positive waits
@@ -204,7 +204,7 @@ fn hello(cfg: &SessionConfig, kind: HandshakeKind, ts: u32) -> [u8; HELLO_LEN] {
         encrypted: cfg.crypto.is_some(),
         peer_conn_id: cfg.local_conn_id,
     };
-    body.pubkey[0] = u8::from(cfg.delivery_mode == DeliveryMode::Immediate);
+    body.pubkey[0] = cfg.delivery_mode.wire_tag();
     body.encode(&mut bytes[COMMON_HDR_LEN..]);
     if let Some(keys) = &cfg.crypto {
         body.cookie = keys.sign_hello(&bytes);
@@ -220,7 +220,7 @@ fn matches_hello(cfg: &SessionConfig, body: &HandshakePayload, bytes: &[u8]) -> 
             .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN)
         || body.fec_enabled != (cfg.fec_mode != FecMode::Off)
         || body.encrypted != cfg.crypto.is_some()
-        || body.pubkey[0] != u8::from(cfg.delivery_mode == DeliveryMode::Immediate)
+        || body.pubkey[0] != cfg.delivery_mode.wire_tag()
     {
         return false;
     }
@@ -240,7 +240,7 @@ fn matches_pqc_params(cfg: &SessionConfig, body: &HandshakePayload) -> bool {
                 .max_payload
                 .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN)
         && body.fec_enabled == (cfg.fec_mode != FecMode::Off)
-        && body.cookie[0] == u8::from(cfg.delivery_mode == DeliveryMode::Immediate)
+        && body.cookie[0] == cfg.delivery_mode.wire_tag()
 }
 
 impl Engine {
@@ -651,7 +651,7 @@ impl Engine {
                 timestamp_us: e.hs_sent_ts32,
             };
             let mut cookie = [0u8; 32];
-            cookie[0] = u8::from(cfg.delivery_mode == DeliveryMode::Immediate);
+            cookie[0] = cfg.delivery_mode.wire_tag();
             let body = HandshakePayload {
                 pubkey: x25519_pub,
                 cookie,
@@ -694,7 +694,7 @@ impl Engine {
             timestamp_us: echo_ts32,
         };
         let mut cookie = [0u8; 32];
-        cookie[0] = u8::from(cfg.delivery_mode == DeliveryMode::Immediate);
+        cookie[0] = cfg.delivery_mode.wire_tag();
         let body = HandshakePayload {
             pubkey: *srv_x,
             cookie,

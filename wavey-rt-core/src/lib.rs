@@ -25,6 +25,7 @@ pub use crypto::{
 pub use fec::{FecDecoder, SourceMeta};
 pub use path::{PathManager, PathPolicy};
 pub use session::{
-    DeliveredPacket, DeliveryMode, FecMode, SendError, Session, SessionConfig, SessionStats,
+    DeliveredPacket, DeliveryMode, FecMode, OptimizeFor, SendError, Session, SessionConfig,
+    SessionStats,
 };
 pub use wire::{Priority, DEFAULT_MTU_PAYLOAD};

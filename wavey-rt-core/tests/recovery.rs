@@ -232,3 +232,40 @@ fn idle_receiver_sleeps_after_ack_and_replies_to_a_lost_ack_probe() {
     );
     assert_eq!(rx.next_timeout_us(70_000), None);
 }
+
+#[test]
+fn auto_mode_delivers_immediately_when_clean_and_holds_under_loss() {
+    use wavey_rt_core::OptimizeFor;
+    let base = SessionConfig {
+        latency_us: 100_000,
+        pacer_quantum_us: 0,
+        ..SessionConfig::default()
+    }
+    .with_optimize_for(OptimizeFor::Auto);
+    let mut tx = Session::new(base.clone());
+    let mut rx = Session::new(base);
+
+    // Clean link: packet 0 arrives at t=10ms and delivers immediately (well before 100ms TSBPD).
+    tx.send_unit(0, 0, 0, 1, Priority::Idr, b"clean").unwrap();
+    let mut p0 = packet(&mut tx, 0);
+    assert!(rx.on_datagram(10_000, &mut p0));
+    let got = rx.recv_packet_with(10_000, |m, d| (m.seq, d.to_vec()));
+    assert_eq!(got, Some((0, b"clean".to_vec())));
+
+    // Introduce a hole (packet 1 lost, packet 2 arrives): Auto holds packet 2 until packet 1 recovers.
+    tx.send_unit(10_000, 1, 0, 1, Priority::Ref, b"lost")
+        .unwrap();
+    let mut p1 = packet(&mut tx, 10_000);
+    tx.send_unit(12_000, 2, 0, 1, Priority::Ref, b"after")
+        .unwrap();
+    let mut p2 = packet(&mut tx, 12_000);
+    assert!(rx.on_datagram(22_000, &mut p2));
+    assert!(rx.recv_packet_with(22_000, |_, _| ()).is_none());
+
+    // Once packet 1 arrives, both recover in order.
+    assert!(rx.on_datagram(30_000, &mut p1));
+    let r1 = rx.recv_packet_with(135_000, |m, d| (m.seq, d.to_vec()));
+    let r2 = rx.recv_packet_with(135_000, |m, d| (m.seq, d.to_vec()));
+    assert_eq!(r1, Some((1, b"lost".to_vec())));
+    assert_eq!(r2, Some((2, b"after".to_vec())));
+}

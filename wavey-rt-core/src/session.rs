@@ -44,6 +44,35 @@ pub enum DeliveryMode {
     /// uses adaptive sliding-window RLNC to heal losses at 0 RTT, and holds behind
     /// an active hole only up to `latency_us` while FEC or coded ARQ heals it.
     Immediate,
+    /// Self-tuning playout policy: delivers contiguous packets immediately on clean,
+    /// low-jitter links (`loss < 0.1%` and `rttvar < 5 ms`) for minimum glass-to-glass
+    /// latency, and automatically engages TSBPD playout smoothing + adaptive RLNC
+    /// when real loss or jitter appears.
+    Auto,
+}
+
+impl DeliveryMode {
+    /// Compact wire tag for handshake agreement (`0 = Tsbpd`, `1 = Immediate`, `2 = Auto`).
+    #[inline]
+    pub const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Tsbpd => 0,
+            Self::Immediate => 1,
+            Self::Auto => 2,
+        }
+    }
+}
+
+/// High-level optimization target for [`SessionConfig::with_optimize_for`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptimizeFor {
+    /// Minimize glass-to-glass latency (`DeliveryMode::Immediate` + adaptive RLNC).
+    Latency,
+    /// Maximize playout smoothness (`DeliveryMode::Tsbpd` + adaptive RLNC).
+    Stability,
+    /// Self-tune between immediate release on clean links and TSBPD + RLNC under loss.
+    #[default]
+    Auto,
 }
 
 /// FEC control mode.
@@ -123,6 +152,26 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
+    /// Applies a high-level [`OptimizeFor`] profile (`Latency`, `Stability`, or `Auto`).
+    pub fn with_optimize_for(mut self, target: OptimizeFor) -> Self {
+        match target {
+            OptimizeFor::Latency => {
+                self.delivery_mode = DeliveryMode::Immediate;
+                self.fec_mode = FecMode::Adaptive;
+                self.pacer_quantum_us = self.pacer_quantum_us.min(100);
+            }
+            OptimizeFor::Stability => {
+                self.delivery_mode = DeliveryMode::Tsbpd;
+                self.fec_mode = FecMode::Adaptive;
+            }
+            OptimizeFor::Auto => {
+                self.delivery_mode = DeliveryMode::Auto;
+                self.fec_mode = FecMode::Adaptive;
+            }
+        }
+        self
+    }
+
     /// Preset for broadcast 4K video contribution (fixed TSBPD playout clock).
     pub fn broadcast_video(latency_us: u64) -> Self {
         Self {
@@ -2080,6 +2129,20 @@ impl Session {
         }
     }
 
+    #[inline]
+    fn is_immediate_now(&self) -> bool {
+        match self.cfg.delivery_mode {
+            DeliveryMode::Immediate => true,
+            DeliveryMode::Tsbpd => false,
+            DeliveryMode::Auto => {
+                let loss = self.rcv_loss_ppm.max(self.peer_loss_ppm);
+                let jitter_ok = !self.rtt.is_measured()
+                    || self.rtt.rttvar_us() <= (self.rtt.srtt_us() / 4).max(5_000);
+                loss < 1_000 && jitter_ok && self.holes.is_empty()
+            }
+        }
+    }
+
     /// Borrows the next deliverable media packet directly from the receive
     /// ring without copying (dropping expired holes past TSBPD playout).
     pub fn recv_packet_with<R>(
@@ -2097,9 +2160,10 @@ impl Session {
             s.occupied && s.seq == self.rcv_start && !s.dropped
         };
         if head_present {
+            let immediate = self.is_immediate_now();
             let s = &self.rcv_ring[idx];
             let due = self.playout.delivery_time_us(s.meta.timestamp_us);
-            if self.cfg.delivery_mode == DeliveryMode::Tsbpd && (now_us as i64) < due {
+            if !immediate && (now_us as i64) < due {
                 return None;
             }
             let (prio, _) = Priority::from_flags(s.meta.flags);
@@ -2138,7 +2202,7 @@ impl Session {
         let mut t: Option<u64> = None;
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
 
-        if self.cfg.delivery_mode == DeliveryMode::Immediate && self.buffered > 0 {
+        if self.is_immediate_now() && self.buffered > 0 {
             let head = &self.rcv_ring[self.rcv_start as usize & self.rcv_mask];
             if head.occupied && head.seq == self.rcv_start && !head.dropped {
                 return Some(now_us);
