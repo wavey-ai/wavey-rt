@@ -192,7 +192,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 |---|---|
 | `wavey-rt-core` | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD (`208 Gbit/s/core`), sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + AES-128-GCM session crypto. |
 | `wavey-rt-mio` | Non-blocking Mio UDP `Engine` with Feistel-masked O(1) connection slab, 1-RTT `ClientHello`/`ServerHello` handshake, Linux `recvmmsg(64)`/`sendmmsg(64)` batching, and zero-blocking accept path. |
-| `wavey-rt` | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, zero-copy cut-through `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
+| `wavey-rt` | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
 
 ```rust
 use wavey_rt::{SessionConfig, mesh::MediaLane};
@@ -209,7 +209,18 @@ let audio = MediaLane::AudioOpus1ms.session_config(30); // Zero-quantum, W=32 RL
 
 ---
 
-## Quick Start
+## Quick start
+
+See the [transport review and measurements](docs/real-world-tests/evidence/2026-12-16-review.md)
+for the local tests and upgrade notes. The older WAN charts describe earlier builds.
+
+Use separate audio and video sessions when audio must pass queued video.
+Call `poll_deadline` with the earliest engine timeout to preserve short pacing intervals on Linux.
+Use `Engine` for two-way media. The send-only `Runtime` handles feedback and discards incoming media.
+
+Both peers need matching payload limits, delivery modes, FEC support and encryption settings.
+Provision directional keys before calling `connect` or `set_listen_config` for encrypted sessions.
+The [protocol notes](docs/PROTOCOL.md) describe the hello format and key handling.
 
 ```bash
 # Run all unit, SIMD, netsim, loopback, and global-mesh tests

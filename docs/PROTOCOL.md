@@ -1,27 +1,28 @@
-# `wavey-rt` — Broadcast-Grade Real-Time Video Transport Protocol (v1)
+# Wavey-rt transport protocol
 
-`wavey-rt` is a clean-sheet, pure-Rust real-time transport protocol engineered specifically for
-4K/8K contribution and distribution video (5–320+ Mbit/s, 24–60 fps, ×1 to ×100+ fan-out)
-over lossy, jittery, and multi-homed WANs.
+## 1. Sessions and delivery
 
-It synthesizes every lesson learned from implementing and benchmarking `srt-rs`, `av-rs`,
-`libsrt`, `rist-rs`, and RFC 6330 RaptorQ on real transatlantic/transpacific Linode paths.
+Each session has independent sequence numbers, pacing and recovery.
+New sessions expect sequence zero. Set `Session::start_receiver_at` before receiving to join at an agreed sequence.
+If an opening fragment arrives late, the receiver holds its successors until recovery or expiry.
 
----
+The receiver stores consecutive missing sequences as ranges with shared retry deadlines.
+Per-range feedback covers at most 2,048 packets.
+After a quiet period of at least one recovery budget, a source can restart an empty ring.
+The gap must span at least half the ring.
+The receiver counts skipped sequences, advances the acknowledgment and clears pending repairs.
+Arrivals beyond a busy ring increment `out_of_window`.
 
-## 1. Design Goals (Beat SRT, RIST, and RaptorQ Simultaneously)
+Use separate sessions for audio and video to give audio its own place in the engine's rotation.
+Fresh media within a session follows sequence order.
+Keep each frame's fragment indices consecutive. The receiver uses them to infer missing tails.
+The initial tail check waits at least 4 ms. Longer tails above 16 packets can wait until playout.
 
-| Weakness of existing protocols | How `wavey-rt` solves it |
-|---|---|
-| **SRT**: Opaque 1316-byte chunks have no frame boundary → a lost frame tail waits 41.7 ms (full frame interval) before detection. | **Frame-native header** (`frame_id`, `frag_idx`, `frag_count`, `priority`). Receiver knows the exact tail sequence on fragment 0 and detects missing tails in **< 2 ms**. |
-| **SRT & RIST**: Tight latency (`1.5× RTT`, 5% loss) leaves only 1 ARQ round; lost NAKs + lost repairs still drop 14–281/360 frames. | **Closed-loop Adaptive Sliding-Window RLNC FEC + Coded ARQ**. Systematic source packets leave with **0 block delay**; proactive coded symbols eliminate >99% of tight-latency losses in-band (**0–2/360 bad frames**), while clean/normal-latency paths stay at **0% FEC overhead** (pure ARQ-first). |
-| **RaptorQ (RFC 6330)**: Block-based latency, high GF(256) Gaussian CPU at 320 Mbit/s, and static open-loop overhead. | **SIMD GF(256) (`vqtbl1q_u8` NEON / `vpshufb` AVX2)** over a compact sliding window (`W ≤ 64`). On-the-fly elimination runs in **O(1)** on clean/single-loss windows and **O(k²)** only on actual burst holes (`k` missing packets) at **>15 Gbit/s/core**. |
-| **SRT & RIST**: Tied to a single 4-tuple (IP:port); NAT rebinding or WAN blip drops the stream. | **Native Connection ID + Active-Active Multipath Bonding**. Sessions migrate seamlessly across IPs and stripe or duplicate high-priority frames (Audio / IDR) across multiple WAN paths with per-path RTT/loss/jitter scoring. |
-| **SRT**: 2-RTT handshake + PBKDF2-SHA1 (~200 µs CPU/accept). | **1-RTT X25519 + PSK handshake** with BLAKE3 stateless retry cookies (~30 µs) and single-pass **AES-128-GCM** AEAD over header + payload. |
-| **Fan-out ×100**: Per-receiver ARQ multiplies repair traffic when different receivers lose different packets. | **Coded Fan-Out Retransmissions**. One GF(256) coded repair symbol across a window repairs *different* lost packets across multiple receivers simultaneously. |
-| **Blocking / Thread-per-socket engines**: High CPU, lock contention, and ~1 MiB/conn idle RAM. | **Pure sans-I/O core + single-threaded `Engine` + `SO_REUSEPORT` sharded `Runtime`** (`recvmmsg(64)` / `sendmmsg(64)`, zero-copy `recv_with`, Feistel slab, `DeadlineIndex`, lock-free `rtrb`, 0 allocs/packet once warm). |
-
----
+The engine indexes session deadlines and rotates receivers with pending media.
+On Linux it batches up to 64 datagrams per socket call.
+Call `poll_deadline` to wait for readiness or the next service time.
+The Linux implementation waits on the epoll descriptor with `ppoll` for fractional millisecond waits.
+The pacer caps a timed burst at 64 packets. A zero bandwidth limit disables pacing.
 
 ## 2. Wire Format (Big-Endian, Fixed 24-Byte Data/Repair Header)
 
@@ -46,9 +47,9 @@ It synthesizes every lesson learned from implementing and benchmarking `srt-rs`,
   - `0` = `SourceData` (systematic media fragment)
   - `1` = `CodedRepair` (sliding-window GF(256) repair symbol)
   - `2` = `Feedback` (cumulative ACK + 64-bit SACK bitmap + NAK ranges + loss/RTT/path telemetry)
-  - `3` = `Handshake` (`ClientHello` / `RetryCookie` / `ServerHello` / `Finished`)
-  - `4` = `PathProbe` (keepalive / RTT probe / path validation challenge & response)
-  - `5` = `Close` (graceful close + reason code)
+  - `3` = `Handshake` (`ClientHello` and `ServerHello`)
+  - `4` = `PathProbe` (RTT synchronization)
+  - `5` = `Close` (reserved)
 - `Flags` (3 bits):
   - On `SourceData`: bit 0 = `retransmitted`, bits 1..2 = `Priority` (`0=NonRef`, `1=Ref`, `2=Idr`, `3=Audio`).
   - On `CodedRepair`: bit 0 = `reactive` (`0=proactive FEC`, `1=coded ARQ`), bit 1 = `has_extra`.
@@ -85,31 +86,47 @@ It synthesizes every lesson learned from implementing and benchmarking `srt-rs`,
 - `Window Base Sequence` (32 bits): First `SourceData` sequence covered by this linear combination.
 - `Window Length` (16 bits): Number of consecutive source packets `W` (`1..=256`) combined into this symbol.
 - `Coding Seed` (16 bits): Seed for deterministic splitmix/xorshift generation of non-zero GF(256) coefficients `c_0..c_{W-1}` over `GF(2^8)` (primitive polynomial `0x11D`).
-- **Exact Variable-Length Recovery**: Each source packet `i` is conceptually prefixed with `[len_lo, len_hi, frame_id(4), frag_idx(2), frag_count(2), ts_us(4), flags(1)]` (15-byte meta prefix) before its payload when computing the GF(256) linear combination! Thus `CodedRepair` payload is `15 + max_payload_len` bytes — recovering **both the exact payload bytes AND the full `SourceData` metadata (`len`, `frame_id`, `frag_idx`, `frag_count`, `timestamp_us`, `priority`)** even for short tail fragments!
+Each symbol carries a 15-byte coded metadata prefix followed by the coded media bytes.
+The prefix contains the payload length, frame ID, fragment index, count, timestamp and flags in big-endian order.
+At emission the sender removes acknowledged leading packets and regenerates the coefficients for the remaining window.
+The sender skips empty windows and any window with a missing source.
+The decoder checks the recovered length, flags and fragment geometry before delivery.
 
----
+## 3. Recovery and pacing
 
-## 3. Adaptive Hybrid FEC + ARQ Control Law
+The adaptive sender uses the peer's loss and burst estimates.
+For immediate video, a 10% loss estimate with single-packet bursts gives 28.8% proactive repairs.
+Above 10%, the sender takes the higher of that floor with its burst adjustment and the high-loss formula.
+The ceiling is 160 repairs per 100 originals. See `Session::target_proactive_fec_ppm` for each preset.
 
-Let `L` be the configured playout latency, `SRTT` the smoothed RTT, `p` the EWMA packet loss rate, and `b` the measured mean burst length.
+The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
+It keeps sending between video frames for up to 50 ms after the most recent insertion.
+Outstanding gaps or new data can extend that period.
+A retransmission can restart feedback after an idle interval.
 
-1. **Tight-Latency Regime (`L < 2.2 × SRTT`)**:
-   - At `L = 1.5× RTT`, there is at most one ARQ round. Proactive sliding-window FEC is enabled whenever `p > 0.1%`:
-     - Target proactive repair ratio `r_pro = clamp(p * 1.35 + burst_guard(p, b), 0.0, 0.35)`.
-     - Window length `W = clamp(pkts_per_rtt / 4, 8, 64)` (keeps FEC decode latency well below `0.25 × RTT`).
-   - Reactive ARQ still runs in parallel with **sub-holdoff redundant NAKs** (`gap = clamp(SRTT/20, 1ms, 5ms)`) and **coded retransmissions** for any packet still missing after proactive FEC.
-2. **Normal-Latency Regime (`L ≥ 2.2 × SRTT`)**:
-   - Proactive FEC defaults to **0%** (matching pure ARQ bandwidth efficiency ~1.02× loss), activating small proactive bursts only under sustained heavy burst loss (`b ≥ 3` and `p ≥ 2%`) or on `Audio`/`Idr` frames if `protect_keyframes` is enabled.
-   - Recovery uses **selective ARQ + coded retransmission**:
-     - Single isolated missing packet → direct retransmission (0 GF cost).
-     - Multiple missing packets in a burst or multi-receiver fan-out → `CodedRepair` covering the missing span (one repair repairs *any* missing packet in the window).
-3. **Priority-Aware Delivery & Shedding**:
-   - When the pacer or WAN link is saturated, `Audio` > `Idr` > `Ref` > `NonRef` dictates transmission order and repair scheduling, and expired `NonRef` frames are shed before touching `Idr` or `Audio`.
+## 4. Connection setup and encryption
 
----
+`Engine::connect` sends a client hello. The listener replies with a server hello.
+Both ends check the maximum payload, delivery mode, FEC enablement and encryption setting.
+Both use the larger requested latency in microseconds.
+The caller retries every 50 ms. Set an application timeout for peers that fail to reply.
+`Engine::add_session` creates a static session and skips these checks.
 
-## 4. Cryptography (1-RTT, Stateless Cookies, Single-Pass AEAD)
+The 76-byte hello body retains the original field layout.
+Byte 0 selects timed delivery (0) or immediate delivery (1). Bytes 1 through 31 are reserved.
+Bytes 32 through 63 hold a keyed BLAKE3 tag for encrypted sessions.
+The tag covers the common header and hello body with the tag field zeroed.
+The sender derives its confirmation key from both configured directional keys, transmit key first.
+The receiver verifies with the reverse ordering.
+The final fields carry latency, payload limit, capability bits and the sender's connection ID.
 
-- **Key Exchange**: Ephemeral X25519 ECDH + optional Pre-Shared Key (PSK) mixed via **BLAKE3** (`derive_key`), eliminating PBKDF2-SHA1 CPU bottlenecks.
-- **DoS Protection**: Server replies to unverified `ClientHello` with a stateless BLAKE3 keyed-MAC `RetryCookie` bound to `(client_addr, client_pubkey, minute_bucket)` — zero server memory allocated before address ownership is proven.
-- **Data Plane**: Single-pass **AES-128-GCM** (hardware AES-NI / ARMv8 Crypto) with 12-byte nonce `conn_id || seq || (pkt_type << 24 | key_epoch)` and the 16-byte common header (24-byte for `SourceData`/`CodedRepair`) as AAD. Seamless key rotation via 1-bit key epoch.
+Provision matching directional keys through `SessionConfig::crypto` before connecting.
+The engine confirms those keys. The application handles key exchange and rotation.
+X25519 and retry cookies are separate library helpers. The engine performs no address challenge.
+Clear sessions accept packets from configured path addresses.
+Encrypted sessions can update an address after authenticating media, repair or feedback traffic.
+
+AES-128-GCM uses a 12-byte nonce containing destination connection ID, sequence, packet type, zero epoch, path ID and a zero byte.
+The header supplies the associated data. Source retransmissions clear the retry flag for authentication.
+Use fresh keys for each session and rotate before any sequence counter wraps.
+Upgrade both endpoints together for immediate delivery, encrypted hellos and encrypted secondary paths.

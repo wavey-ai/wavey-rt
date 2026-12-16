@@ -1,10 +1,6 @@
-//! Modern 1-RTT cryptography for `wavey-rt`:
-//! - **Ephemeral X25519 ECDH + optional PSK** mixed via **BLAKE3** (~30 µs,
-//!   ~7× faster than SRT's PBKDF2-HMAC-SHA1).
-//! - **Stateless BLAKE3 Retry Cookies** bound to `(peer_addr, client_pubkey,
-//!   minute_bucket)` — zero server memory allocated before address proof.
-//! - **Single-pass AES-128-GCM** AEAD over wire header AAD + payload with
-//!   cached expanded key schedules and 1-bit epoch key rotation.
+//! AES-128-GCM for preconfigured sessions. Applications can use the X25519
+//! and retry cookie helpers separately. The UDP engine confirms configured
+//! keys in its hello messages. Applications handle provisioning and rotation.
 
 use aes_gcm::aead::KeyInit;
 use aes_gcm::{AeadInOut, Aes128Gcm};

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Non-blocking Mio UDP Engine for wavey-rt (batching, multipath, Feistel slab, O(1) timers)"
+description = "Non-blocking Mio UDP Engine for wavey-rt (batching, multipath, Feistel slab, indexed timers)"
 
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
