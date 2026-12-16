@@ -6,6 +6,8 @@
 //! - Fan-out [`Broadcaster`] supporting 1-to-N distribution across shards
 //! - Zero-blocking hot path (no `Mutex` touched on the shard turn)
 
+pub mod mesh;
+
 use crossbeam_queue::SegQueue;
 use mio::{Events, Poll, Token, Waker};
 use std::io;
