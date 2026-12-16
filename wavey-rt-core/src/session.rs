@@ -26,7 +26,7 @@ const FEEDBACK_INTERVAL_US: u64 = 10_000;
 /// Fast feedback every N packets received.
 const FAST_FEEDBACK_PKTS: u32 = 64;
 /// Frame tail grace period before declaring trailing fragments missing (µs).
-const TAIL_GRACE_US: u64 = 2_500;
+const TAIL_GRACE_US: u64 = 4_000;
 /// Minimum re-NAK interval (µs).
 const MIN_RENAK_US: u64 = 4_000;
 /// Maximum pending proactive/reactive repairs queued.
