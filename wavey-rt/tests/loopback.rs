@@ -96,3 +96,85 @@ fn runtime_multi_shard_broadcast_starts_and_shuts_down_cleanly() {
     std::thread::sleep(Duration::from_millis(10));
     rt.shutdown();
 }
+
+#[test]
+fn engine_1rtt_handshake_and_send_unit_loopback() {
+    let mut poll = Poll::new().unwrap();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut rx_eng = Engine::bind(poll.registry(), Token(1), bind, false).unwrap();
+    let mut tx_eng = Engine::bind(poll.registry(), Token(2), bind, false).unwrap();
+    let rx_addr = rx_eng.local_addr();
+
+    rx_eng.set_listen_config(SessionConfig {
+        latency_us: 20_000,
+        fec_mode: FecMode::Adaptive,
+        ..SessionConfig::default()
+    });
+
+    let now = Instant::now();
+    let tx_id = tx_eng.connect(
+        now,
+        rx_addr,
+        SessionConfig {
+            latency_us: 20_000,
+            fec_mode: FecMode::Adaptive,
+            ..SessionConfig::default()
+        },
+    );
+
+    let mut events = Events::with_capacity(64);
+    let mut accepted_id = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (!tx_eng.is_connected(tx_id) || accepted_id.is_none()) && Instant::now() < deadline {
+        let now = Instant::now();
+        rx_eng.service(now).unwrap();
+        tx_eng.service(now).unwrap();
+        if accepted_id.is_none() {
+            accepted_id = rx_eng.pop_accepted();
+        }
+        let _ = poll.poll(&mut events, Some(Duration::from_millis(1)));
+    }
+    assert!(tx_eng.is_connected(tx_id));
+    assert!(accepted_id.is_some());
+
+    // Send 5 frames of 8 TS-sized 1316-byte units each using `send_unit`.
+    let unit = vec![0x47u8; 1316];
+    let total_units = 40usize;
+    for fid in 0..5u32 {
+        for part in 0..8u16 {
+            tx_eng
+                .send_unit(
+                    Instant::now(),
+                    tx_id,
+                    fid,
+                    part,
+                    8,
+                    if fid == 0 {
+                        Priority::Idr
+                    } else {
+                        Priority::Ref
+                    },
+                    &unit,
+                )
+                .unwrap();
+        }
+    }
+
+    let mut got = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while got < total_units && Instant::now() < deadline {
+        let now = Instant::now();
+        tx_eng.service(now).unwrap();
+        rx_eng.service(now).unwrap();
+        while let Some(len) = rx_eng.recv_any_with(now, |_cid, meta, data| {
+            assert_eq!(meta.len, 1316);
+            assert_eq!(data.len(), 1316);
+            data.len()
+        }) {
+            assert_eq!(len, 1316);
+            got += 1;
+        }
+        let _ = poll.poll(&mut events, Some(Duration::from_millis(1)));
+    }
+    assert_eq!(got, total_units);
+}

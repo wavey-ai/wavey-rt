@@ -193,6 +193,14 @@ impl PlayoutClock {
             return;
         }
         let delta = offset - (self.base_offset + self.drift_us);
+        // During initial 64-packet warmup, snap `base_offset` downward if an
+        // earlier-than-initial packet arrives (eliminates initial jitter bias).
+        if self.drift_us == 0 && self.bucket_samples < 64 && delta < 0 && delta > -50_000 {
+            self.base_offset = offset;
+            self.bucket_min_delta = 0;
+            self.bucket_samples += 1;
+            return;
+        }
         // Reject wild outliers (> 500 ms jump).
         if delta.abs() < 500_000 {
             if delta < self.bucket_min_delta {

@@ -24,7 +24,7 @@ pub const MAX_DATAGRAM_LEN: usize = MEDIA_HDR_LEN + MAX_SYMBOL_LEN + AEAD_TAG_LE
 /// Full feedback cadence (µs).
 const FEEDBACK_INTERVAL_US: u64 = 10_000;
 /// Fast feedback every N packets received.
-const FAST_FEEDBACK_PKTS: u32 = 32;
+const FAST_FEEDBACK_PKTS: u32 = 64;
 /// Frame tail grace period before declaring trailing fragments missing (µs).
 const TAIL_GRACE_US: u64 = 2_500;
 /// Minimum re-NAK interval (µs).
@@ -198,6 +198,7 @@ struct PendingRepair {
 /// Pending hole record on the receiver.
 #[derive(Clone, Copy, Debug)]
 struct Hole {
+    detected_us: u64,
     last_nak_us: u64,
     deadline_us: i64,
     naks_sent: u16,
@@ -275,6 +276,11 @@ pub struct Session {
     win_lost: u32,
     rcv_loss_ppm: u32,
     rcv_burst_fp8: u16,
+    /// Decaying observed reorder delay (µs) for non-retransmitted out-of-order
+    /// arrivals (avoids spurious NAKs on jittery paths while staying 0 on clean
+    /// ordered paths).
+    observed_reorder_us: u64,
+    last_reorder_decay_us: u64,
     /// Preallocated queue for control datagrams ready to leave immediately.
     ctrl_queue: VecDeque<(u8, Vec<u8>)>,
     /// Spare control buffers to avoid allocations on feedback packets.
@@ -344,6 +350,8 @@ impl Session {
             win_lost: 0,
             rcv_loss_ppm: 0,
             rcv_burst_fp8: 256,
+            observed_reorder_us: 0,
+            last_reorder_decay_us: 0,
             ctrl_queue: VecDeque::with_capacity(16),
             ctrl_spare: Vec::with_capacity(16),
             fec_recovered_tmp: Vec::with_capacity(16),
@@ -372,6 +380,21 @@ impl Session {
     /// Seeds RTT from the 1-RTT handshake so timers and adaptive FEC start accurate.
     pub fn seed_rtt_us(&mut self, rtt_us: u64) {
         self.rtt.seed(rtt_us);
+    }
+
+    #[inline]
+    pub fn latency_us(&self) -> u64 {
+        self.cfg.latency_us
+    }
+
+    #[inline]
+    pub fn fec_mode(&self) -> FecMode {
+        self.cfg.fec_mode
+    }
+
+    #[inline]
+    pub fn set_peer_conn_id(&mut self, peer_conn_id: u32) {
+        self.cfg.peer_conn_id = peer_conn_id;
     }
 
     pub fn paths_mut(&mut self) -> &mut PathManager {
@@ -1093,9 +1116,35 @@ impl Session {
             }
         }
 
-        // Remove from holes if this fills a gap.
+        // Remove from holes if this fills a gap; distinguish confirmed loss
+        // (healed by FEC before NAK) from pure reordering (original arrival).
         let key = self.unwrap_rcv_seq(seq);
-        self.holes.remove(&key);
+        if let Some(h) = self.holes.remove(&key) {
+            if fec_recovered {
+                if h.naks_sent == 0 {
+                    self.win_lost += 1;
+                }
+            } else if !retransmitted {
+                // Reordered original arrival, NOT a loss!
+                if h.naks_sent > 0 {
+                    self.win_lost = self.win_lost.saturating_sub(1);
+                }
+                let reord = now_us.saturating_sub(h.detected_us);
+                if reord < 25_000 {
+                    self.observed_reorder_us = self.observed_reorder_us.max(reord);
+                }
+            }
+        }
+        // Decay observed_reorder_us with ~5s half-life so clean spells return to 0.
+        if self.observed_reorder_us > 0
+            && now_us.saturating_sub(self.last_reorder_decay_us) >= 1_000_000
+        {
+            self.observed_reorder_us = (self.observed_reorder_us * 3) / 4;
+            if self.observed_reorder_us < 200 {
+                self.observed_reorder_us = 0;
+            }
+            self.last_reorder_decay_us = now_us;
+        }
 
         // Detect newly created gaps when advancing highest seen.
         if seq_lt(self.rcv_highest, seq) {
@@ -1136,23 +1185,37 @@ impl Session {
 
     fn record_loss_gap(&mut self, _now_us: u64, first_missing: u32, count: u32, ref_ts32: u32) {
         let count = count.min(256);
-        self.record_loss_stats(count + 1, count);
-        // EWMA burst length (8.8 fixed point).
-        let burst_sample = count.min(64) * 256;
-        self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 7 + burst_sample) / 8) as u16;
+        // Only increment expected here; `win_lost` is credited when a hole is
+        // actually confirmed lost (first NAK sent, FEC-recovered, or expired),
+        // keeping loss rate 0% on jitter/reordering-only links!
+        self.record_loss_stats(count + 1, 0);
+        if self.observed_reorder_us < 1_000 {
+            // EWMA burst length (8.8 fixed point).
+            let burst_sample = count.min(64) * 256;
+            self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 7 + burst_sample) / 8) as u16;
+        }
 
         let deadline = self.playout.delivery_time_us(ref_ts32);
         // When proactive sliding-window FEC is actively arriving, hold the
-        // initial NAK for a brief grace window (1.5–3 ms) so in-band repair
+        // initial NAK for a brief grace window (1.5–3.5 ms) so in-band repair
         // symbols can heal the hole at 0 RTT without sending a premature NAK!
+        // Likewise, if real packet reordering has been observed (e.g. Set E
+        // jitter paths), hold the first NAK by 1.5x observed reorder delay.
         let proactive_active = self.last_proactive_repair_us > 0
             && _now_us.saturating_sub(self.last_proactive_repair_us) < 100_000;
-        let first_nak_at = if proactive_active {
-            let srtt = self.rtt.srtt_us() as u64;
-            _now_us + (srtt / 12).clamp(1_500, 3_500)
+        let reorder_wait = if self.observed_reorder_us > 0 {
+            ((self.observed_reorder_us * 3) / 2 + 500).min(12_000)
         } else {
-            _now_us
+            0
         };
+        let fec_wait = if proactive_active {
+            let srtt = self.rtt.srtt_us() as u64;
+            (srtt / 12).clamp(1_500, 3_500)
+        } else {
+            0
+        };
+        let hold_us = reorder_wait.max(fec_wait);
+        let first_nak_at = _now_us + hold_us;
         let mut added = false;
         for i in 0..count {
             let s = first_missing.wrapping_add(i);
@@ -1163,13 +1226,14 @@ impl Session {
             }
             let k = self.unwrap_rcv_seq(s);
             self.holes.entry(k).or_insert(Hole {
+                detected_us: _now_us,
                 last_nak_us: first_nak_at,
                 deadline_us: deadline,
                 naks_sent: 0,
             });
             added = true;
         }
-        if added && !proactive_active {
+        if added && hold_us == 0 {
             self.fb_pending_immediate = true;
         }
     }
@@ -1178,7 +1242,7 @@ impl Session {
     fn record_loss_stats(&mut self, expected_inc: u32, lost_inc: u32) {
         self.win_expected += expected_inc;
         self.win_lost += lost_inc;
-        if self.win_expected >= 128 {
+        if self.win_expected >= 256 {
             let sample = (self.win_lost as u64 * 1_000_000 / self.win_expected as u64) as u32;
             self.rcv_loss_ppm = ((self.rcv_loss_ppm as u64 * 3 + sample as u64) / 4) as u32;
             self.win_expected = 0;
@@ -1493,6 +1557,9 @@ impl Session {
                 let seq = self
                     .rcv_unwrap_base_seq
                     .wrapping_add((k.wrapping_sub(self.rcv_unwrap_base_u64)) as u32);
+                if h.naks_sent == 0 {
+                    self.win_lost += 1;
+                }
                 h.last_nak_us = now_us;
                 h.naks_sent = h.naks_sent.saturating_add(1);
                 if tight_copy && self.nak_copies.len() < 256 {
@@ -1664,7 +1731,11 @@ impl Session {
             while self.rcv_start != next_seq {
                 let seq = self.rcv_start;
                 let k = self.unwrap_rcv_seq(seq);
-                self.holes.remove(&k);
+                if let Some(h) = self.holes.remove(&k) {
+                    if h.naks_sent == 0 {
+                        self.win_lost += 1;
+                    }
+                }
                 let s = &mut self.rcv_ring[(seq as usize) & self.rcv_mask];
                 if !s.occupied || s.seq != seq {
                     self.stats.pkts_dropped += 1;
@@ -1728,11 +1799,13 @@ impl Session {
                     }
                 }
             }
-            // Next TSBPD delivery deadline.
+            // Next TSBPD delivery deadline (either present head or earliest hole expiry).
             let idx = (self.rcv_start as usize) & self.rcv_mask;
             let s = &self.rcv_ring[idx];
             if s.occupied && !s.dropped && s.seq == self.rcv_start {
                 min(self.playout.delivery_time_us(s.meta.timestamp_us).max(0) as u64);
+            } else if let Some(h) = self.holes.values().next() {
+                min(h.deadline_us.max(0) as u64);
             }
         }
         t
