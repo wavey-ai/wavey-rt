@@ -7,7 +7,7 @@
 use mio::{Events, Poll, Token};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -429,6 +429,7 @@ struct BenchResult {
     #[allow(dead_code)]
     p50_ms: f64,
     p99_ms: f64,
+    #[allow(dead_code)]
     drop_pct_actual: f64,
 }
 
@@ -684,7 +685,272 @@ fn run_libsrt(
 }
 
 // ---------------------------------------------------------------------------
-// Runner 2: Real wavey-rt (Engine over real UDP Proxy)
+// C librist 0.2.21 FFI
+// ---------------------------------------------------------------------------
+
+#[allow(non_snake_case, non_camel_case_types, dead_code)]
+mod rist_ffi {
+    use std::os::raw::{c_char, c_int, c_void};
+
+    pub const RIST_PROFILE_MAIN: c_int = 1;
+
+    #[repr(C)]
+    pub struct rist_ctx {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct rist_peer {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct rist_peer_config {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct rist_logging_settings {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct rist_ref {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct rist_data_block {
+        pub payload: *const c_void,
+        pub payload_len: usize,
+        pub ts_ntp: u64,
+        pub virt_src_port: u16,
+        pub virt_dst_port: u16,
+        pub peer: *mut rist_peer,
+        pub flow_id: u32,
+        pub seq: u64,
+        pub flags: u32,
+        pub r#ref: *mut rist_ref,
+    }
+
+    extern "C" {
+        pub fn librist_version() -> *const c_char;
+        pub fn rist_sender_create(
+            ctx: *mut *mut rist_ctx,
+            profile: c_int,
+            flow_id: u32,
+            logging_settings: *mut rist_logging_settings,
+        ) -> c_int;
+        pub fn rist_receiver_create(
+            ctx: *mut *mut rist_ctx,
+            profile: c_int,
+            logging_settings: *mut rist_logging_settings,
+        ) -> c_int;
+        pub fn rist_jitter_max_set(ctx: *mut rist_ctx, t: c_int) -> c_int;
+        pub fn rist_receiver_set_output_fifo_size(ctx: *mut rist_ctx, desired_size: u32) -> c_int;
+        pub fn rist_parse_address2(
+            url: *const c_char,
+            peer_config: *mut *mut rist_peer_config,
+        ) -> c_int;
+        pub fn rist_peer_config_free2(peer_config: *mut *mut rist_peer_config) -> c_int;
+        pub fn rist_peer_create(
+            ctx: *mut rist_ctx,
+            peer: *mut *mut rist_peer,
+            config: *const rist_peer_config,
+        ) -> c_int;
+        pub fn rist_start(ctx: *mut rist_ctx) -> c_int;
+        pub fn rist_destroy(ctx: *mut rist_ctx) -> c_int;
+        pub fn rist_sender_data_write(ctx: *mut rist_ctx, data_block: *const rist_data_block)
+            -> c_int;
+        pub fn rist_receiver_data_read2(
+            ctx: *mut rist_ctx,
+            data_block: *mut *mut rist_data_block,
+            timeout: c_int,
+        ) -> c_int;
+        pub fn rist_receiver_data_block_free2(block: *mut *mut rist_data_block);
+    }
+}
+
+unsafe fn rist_add_peer(ctx: *mut rist_ffi::rist_ctx, url: &str) {
+    let c_url = CString::new(url).unwrap();
+    let mut cfg: *mut rist_ffi::rist_peer_config = std::ptr::null_mut();
+    let rc = rist_ffi::rist_parse_address2(c_url.as_ptr(), &mut cfg);
+    assert_eq!(rc, 0, "rist_parse_address2({url}) failed: {rc}");
+    let mut peer: *mut rist_ffi::rist_peer = std::ptr::null_mut();
+    let rc = rist_ffi::rist_peer_create(ctx, &mut peer, cfg);
+    rist_ffi::rist_peer_config_free2(&mut cfg);
+    assert_eq!(rc, 0, "rist_peer_create({url}) failed: {rc}");
+}
+
+// ---------------------------------------------------------------------------
+// Runner 2: Real C librist (Main profile) over UDP Proxy
+// ---------------------------------------------------------------------------
+
+fn run_librist(
+    rtt_ms: u64,
+    latency_ms: u64,
+    loss_pct: f64,
+    burst_len: f64,
+    rate_mbps: f64,
+    secs: u64,
+    seed: u64,
+) -> BenchResult {
+    let (schedule, media_bytes) = build_schedule(rate_mbps, secs);
+
+    let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let rx_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx_port);
+
+    let proxy = UdpProxy::start(SocketAddr::V4(rx_addr), rtt_ms, loss_pct, burst_len, seed);
+    let tx_port = proxy.tx_entry.port();
+
+    let bw_kbps = ((rate_mbps * 1000.0 * 3.0) as u64).max(100_000);
+    let rtt_min = rtt_ms.max(5);
+    let rtt_max = rtt_min.max(500);
+    let params = format!(
+        "buffer-min={latency_ms}&buffer-max={latency_ms}&bandwidth={bw_kbps}&reorder-buffer=15&rtt-min={rtt_min}&rtt-max={rtt_max}"
+    );
+    let rx_url = format!("rist://@127.0.0.1:{rx_port}?{params}");
+    let tx_url = format!("rist://127.0.0.1:{tx_port}?{params}");
+
+    let mut rx_ctx: *mut rist_ffi::rist_ctx = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            rist_ffi::rist_receiver_create(&mut rx_ctx, rist_ffi::RIST_PROFILE_MAIN, std::ptr::null_mut()),
+            0
+        );
+        assert_eq!(rist_ffi::rist_receiver_set_output_fifo_size(rx_ctx, 65536), 0);
+        assert_eq!(rist_ffi::rist_jitter_max_set(rx_ctx, 1), 0);
+        rist_add_peer(rx_ctx, &rx_url);
+        assert_eq!(rist_ffi::rist_start(rx_ctx), 0);
+    }
+
+    let mut tx_ctx: *mut rist_ffi::rist_ctx = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            rist_ffi::rist_sender_create(
+                &mut tx_ctx,
+                rist_ffi::RIST_PROFILE_MAIN,
+                0x1122_3344,
+                std::ptr::null_mut(),
+            ),
+            0
+        );
+        assert_eq!(rist_ffi::rist_jitter_max_set(tx_ctx, 1), 0);
+        rist_add_peer(tx_ctx, &tx_url);
+        assert_eq!(rist_ffi::rist_start(tx_ctx), 0);
+    }
+
+    let done_tx = Arc::new(AtomicBool::new(false));
+    let done_rx = done_tx.clone();
+    let t0 = Instant::now();
+    let rx_ctx_usize = rx_ctx as usize;
+
+    let rx_handle = thread::spawn(move || {
+        let rx_ctx = rx_ctx_usize as *mut rist_ffi::rist_ctx;
+        let mut received: HashMap<u32, HashSet<u16>> = HashMap::new();
+        let mut latencies_us: Vec<u64> = Vec::with_capacity(120_000);
+        let mut drain_deadline: Option<Instant> = None;
+
+        loop {
+            let mut blk: *mut rist_ffi::rist_data_block = std::ptr::null_mut();
+            let rc = unsafe { rist_ffi::rist_receiver_data_read2(rx_ctx, &mut blk, 5) };
+            if rc > 0 && !blk.is_null() {
+                let now_us = t0.elapsed().as_micros() as u64;
+                unsafe {
+                    let slice = std::slice::from_raw_parts(
+                        (*blk).payload as *const u8,
+                        (*blk).payload_len,
+                    );
+                    if let Some((fid, fidx, _fcnt, sent_us)) = parse_unit(slice) {
+                        received.entry(fid).or_default().insert(fidx);
+                        if now_us >= sent_us as u64 {
+                            latencies_us.push(now_us - sent_us as u64);
+                        }
+                    }
+                    rist_ffi::rist_receiver_data_block_free2(&mut blk);
+                }
+            } else if done_rx.load(Ordering::Relaxed) {
+                let dl = *drain_deadline.get_or_insert_with(|| {
+                    Instant::now() + Duration::from_millis(latency_ms + rtt_ms + 400)
+                });
+                if Instant::now() >= dl {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            rist_ffi::rist_destroy(rx_ctx);
+        }
+        (received, latencies_us)
+    });
+
+    // Wait for librist RTCP handshake before turning on impairment.
+    thread::sleep(Duration::from_millis(rtt_ms.max(100) + 400));
+    proxy.enable_impairment();
+
+    let stream_start = Instant::now();
+    let mut unit = [0x47u8; PAYLOAD_BYTES];
+    for frame in &schedule {
+        let frame_due =
+            stream_start + Duration::from_micros(frame.frame_id as u64 * FRAME_INTERVAL_US);
+        while Instant::now() < frame_due {
+            let rem = frame_due.saturating_duration_since(Instant::now());
+            if rem > Duration::from_millis(2) {
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                thread::yield_now();
+            }
+        }
+        let spacing_us = ((FRAME_INTERVAL_US * 7) / 10) / (frame.frag_count as u64).max(1);
+        for fidx in 0..frame.frag_count {
+            let pkt_due = frame_due + Duration::from_micros(fidx as u64 * spacing_us);
+            while Instant::now() < pkt_due {
+                thread::yield_now();
+            }
+            let sent_us = t0.elapsed().as_micros() as u32;
+            stamp_unit(&mut unit, frame.frame_id, fidx, frame.frag_count, sent_us);
+            let blk = rist_ffi::rist_data_block {
+                payload: unit.as_ptr() as *const c_void,
+                payload_len: PAYLOAD_BYTES,
+                ts_ntp: 0,
+                virt_src_port: 0,
+                virt_dst_port: 0,
+                peer: std::ptr::null_mut(),
+                flow_id: 0,
+                seq: 0,
+                flags: 0,
+                r#ref: std::ptr::null_mut(),
+            };
+            for _ in 0..200 {
+                let rc = unsafe { rist_ffi::rist_sender_data_write(tx_ctx, &blk) };
+                if rc >= 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_micros(100));
+            }
+        }
+    }
+
+    thread::sleep(Duration::from_millis(latency_ms + rtt_ms + 400));
+    done_tx.store(true, Ordering::Relaxed);
+    let (wire_bytes, wire_pkts, dropped_pkts) = proxy.stats();
+    let (received, latencies_us) = rx_handle.join().unwrap();
+    unsafe {
+        rist_ffi::rist_destroy(tx_ctx);
+    }
+    proxy.stop();
+
+    evaluate(
+        &schedule,
+        media_bytes,
+        wire_bytes,
+        wire_pkts,
+        dropped_pkts,
+        &received,
+        latencies_us,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Runner 3: Real wavey-rt (Engine over real UDP Proxy)
 // ---------------------------------------------------------------------------
 
 fn run_wavey_rt(
@@ -861,6 +1127,12 @@ fn main() {
     let minor = (ver >> 8) & 0xff;
     let patch = ver & 0xff;
 
+    let rist_ver = unsafe {
+        CStr::from_ptr(rist_ffi::librist_version())
+            .to_str()
+            .unwrap_or("unknown")
+    };
+
     let secs: u64 = std::env::var("BENCH_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -871,13 +1143,22 @@ fn main() {
         .unwrap_or(80.0);
 
     println!(
-        "=== Real-UDP Head-to-Head: libsrt {major}.{minor}.{patch} vs wavey-rt ({rate_mbps:.0} Mbit/s 4K 24fps, {secs}s) ==="
+        "=== Real-UDP 3-Way Head-to-Head: libsrt {major}.{minor}.{patch} vs librist {rist_ver} vs wavey-rt ({rate_mbps:.0} Mbit/s 4K 24fps, {secs}s) ==="
     );
     println!(
-        "{:<26} | {:>10} {:>7} {:>7} | {:>10} {:>7} {:>7}",
-        "Cell", "libsrt bad", "ovh%", "p99ms", "wavey bad", "ovh%", "p99ms"
+        "{:<26} | {:>10} {:>6} {:>6} | {:>10} {:>6} {:>6} | {:>10} {:>6} {:>6}",
+        "Cell",
+        "libsrt bad",
+        "ovh%",
+        "p99ms",
+        "librist bad",
+        "ovh%",
+        "p99ms",
+        "wavey bad",
+        "ovh%",
+        "p99ms"
     );
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(114));
 
     // Set C tight-latency cells
     let cells: [(&str, u64, u64, f64, f64, u64); 6] = [
@@ -890,35 +1171,48 @@ fn main() {
     ];
 
     let mut total_srt_bad = 0u64;
+    let mut total_rist_bad = 0u64;
     let mut total_wavey_bad = 0u64;
     let mut total_eval = 0u64;
 
     for (label, rtt, lat, loss, burst, seed) in cells {
         let srt = run_libsrt(rtt, lat, loss, burst, rate_mbps, secs, seed);
+        let rist = run_librist(rtt, lat, loss, burst, rate_mbps, secs, seed);
         let wavey = run_wavey_rt(rtt, lat, loss, burst, rate_mbps, secs, seed);
         total_srt_bad += srt.frames_bad;
+        total_rist_bad += rist.frames_bad;
         total_wavey_bad += wavey.frames_bad;
         total_eval += srt.frames_evaluated;
         println!(
-            "{:<26} | {:>4}/{:<5} {:>6.2}% {:>6.1} | {:>4}/{:<5} {:>6.2}% {:>6.1}  (drop {:.1}%/{:.1}%)",
+            "{:<26} | {:>4}/{:<5} {:>5.1}% {:>6.1} | {:>4}/{:<5} {:>5.1}% {:>6.1} | {:>4}/{:<5} {:>5.1}% {:>6.1}",
             label,
             srt.frames_bad,
             srt.frames_evaluated,
             srt.overhead_pct,
             srt.p99_ms,
+            rist.frames_bad,
+            rist.frames_evaluated,
+            rist.overhead_pct,
+            rist.p99_ms,
             wavey.frames_bad,
             wavey.frames_evaluated,
             wavey.overhead_pct,
             wavey.p99_ms,
-            srt.drop_pct_actual,
-            wavey.drop_pct_actual,
         );
     }
 
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(114));
     println!(
-        "{:<26} | {:>4}/{:<5} {:>15} | {:>4}/{:<5}",
-        "TOTAL Set C", total_srt_bad, total_eval, "", total_wavey_bad, total_eval
+        "{:<26} | {:>4}/{:<5} {:>13} | {:>4}/{:<5} {:>13} | {:>4}/{:<5}",
+        "TOTAL Set C",
+        total_srt_bad,
+        total_eval,
+        "",
+        total_rist_bad,
+        total_eval,
+        "",
+        total_wavey_bad,
+        total_eval
     );
 
     unsafe {

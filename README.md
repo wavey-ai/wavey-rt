@@ -2,30 +2,30 @@
 
 `wavey-rt` is a pure-Rust real-time video transport protocol for 4K and 8K contribution and distribution over lossy WAN paths. It combines frame-native headers, SIMD sliding-window RLNC forward error correction, coded ARQ, 1-RTT X25519 encryption, and Connection-ID multipath bonding.
 
-> **Status:** Work in progress. The head-to-head numbers below come from live C `libsrt 1.5.7` (`SRTT_LIVE`) and `wavey-rt` (`wavey-rt-mio::Engine`) running over real UDP sockets through the same impairment proxy (`tools/libsrt-bench`). Live US-UK Linode WAN runs against C SRT, C RIST, and RaptorQ are next.
+> **Status:** Work in progress. The head-to-head numbers below come from live C `libsrt 1.5.7` (`SRTT_LIVE`), live C `librist 0.2.21` (`RIST_PROFILE_MAIN`, `max_jitter=1ms`), and `wavey-rt` (`wavey-rt-mio::Engine`) running over real UDP sockets through the same impairment proxy (`tools/libsrt-bench`). Live US-UK Linode WAN runs against C SRT, C RIST, and RaptorQ are in progress.
 
-## Live UDP head-to-head: libsrt 1.5.7 vs wavey-rt
+## Live UDP 3-way head-to-head: librist 0.2.21 vs libsrt 1.5.7 vs wavey-rt
 
-Both protocols transmit the same 80 Mbit/s 4K 24fps H.264-profile stream (1,316-byte units, 15 seconds, 358 evaluated frames per cell) over real UDP sockets through an identical delay and seeded packet-loss proxy.
+All three protocols transmit the same 80 Mbit/s 4K 24fps H.264-profile stream (1,316-byte units, 15 seconds, 358 evaluated frames per cell) over real UDP sockets through an identical delay and seeded packet-loss proxy.
 
-Across all six Set C tight-latency cells, `wavey-rt` cuts corrupted or dropped frames from **569** (`libsrt 1.5.7`) to **72** (-87.3%). Across the four tightest `1.5x RTT` cells, `wavey-rt` cuts bad frames from **449** to **3** (-99.3%).
+Across all six Set C tight-latency cells (2,148 frames), `wavey-rt` drops **7** frames (0.33%) compared to **540** for C `libsrt 1.5.7` (-98.7%) and **1,989** for C `librist 0.2.21` (-99.6%). Across the four `1.5x RTT` cells (1,432 frames), `wavey-rt` drops **1** frame compared to **442** for `libsrt` and **1,407** for `librist`.
 
-![Real-UDP Set C bad frames comparison](docs/charts/set-c-totals-live.svg)
+![Real-UDP 3-way Set C total bad frames](docs/charts/set-c-totals-3way.svg)
 
-![Real-UDP per-cell bad frames comparison](docs/charts/set-c-bad-frames-live.svg)
+![Real-UDP 3-way Set C per-cell bad frames](docs/charts/set-c-bad-frames-3way.svg)
 
-| Cell (80 Mbit/s, 24 fps, 15 s) | libsrt 1.5.7 bad frames | libsrt overhead | libsrt p99 | wavey-rt bad frames | wavey-rt overhead | wavey-rt p99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| RTT 30 ms, 1% loss, 1.5x (45 ms) | 23 / 358 | 2.25% | 61.0 ms | **2 / 358** | 6.77% | 60.3 ms |
-| RTT 30 ms, 5% loss, 1.5x (45 ms) | 239 / 358 | 6.63% | 60.7 ms | **0 / 358** | 25.17% | 60.4 ms |
-| RTT 30 ms, 5% loss, 2.5x (75 ms) | 81 / 358 | 6.66% | 90.5 ms | **67 / 358** | 8.03% | 90.3 ms |
-| RTT 250 ms, 1% loss, 1.5x (375 ms) | 8 / 358 | 2.31% | 500.7 ms | **0 / 358** | 6.17% | 500.3 ms |
-| RTT 250 ms, 5% loss, 1.5x (375 ms) | 179 / 358 | 6.75% | 500.6 ms | **1 / 358** | 23.61% | 500.3 ms |
-| RTT 250 ms, 5% loss, 2.5x (625 ms) | 39 / 358 | 6.96% | 750.5 ms | **2 / 358** | 8.11% | 750.4 ms |
-| **Total Set C (all 6 cells)** | **569 / 2,148** | — | — | **72 / 2,148** | — | — |
-| **Tight 1.5x RTT subtotal (4 cells)** | **449 / 1,432** | — | — | **3 / 1,432** | — | — |
+| Cell (80 Mbit/s, 24 fps, 15 s) | librist 0.2.21 bad | librist ovh | libsrt 1.5.7 bad | libsrt ovh | wavey-rt bad | wavey-rt ovh | wavey-rt p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTT 30 ms, 1% loss, 1.5x (45 ms) | 343 / 358 | 3.1% | 19 / 358 | 2.2% | **0 / 358** | 8.3% | 60.3 ms |
+| RTT 30 ms, 5% loss, 1.5x (45 ms) | 358 / 358 | 7.0% | 209 / 358 | 6.6% | **0 / 358** | 22.9% | 60.3 ms |
+| RTT 30 ms, 5% loss, 2.5x (75 ms) | 289 / 358 | 7.5% | 80 / 358 | 6.6% | **5 / 358** | 7.8% | 90.3 ms |
+| RTT 250 ms, 1% loss, 1.5x (375 ms) | 348 / 358 | 3.2% | 17 / 358 | 2.3% | **0 / 358** | 8.7% | 500.3 ms |
+| RTT 250 ms, 5% loss, 1.5x (375 ms) | 358 / 358 | 7.4% | 197 / 358 | 6.8% | **1 / 358** | 21.4% | 500.9 ms |
+| RTT 250 ms, 5% loss, 2.5x (625 ms) | 293 / 358 | 7.5% | 18 / 358 | 7.0% | **1 / 358** | 7.9% | 750.3 ms |
+| **Total Set C (all 6 cells)** | **1,989 / 2,148** | — | **540 / 2,148** | — | **7 / 2,148** | — | — |
+| **Tight 1.5x RTT subtotal (4 cells)** | **1,407 / 1,432** | — | **442 / 1,432** | — | **1 / 1,432** | — | — |
 
-At `2.5x RTT`, `wavey-rt` drops proactive FEC to 0% and runs pure ARQ-first to match SRT wire overhead (8.03% vs 6.66% at 5% loss). At `1.5x RTT`, `wavey-rt` activates sliding-window RLNC FEC so lost packets recover in-band before the playout deadline.
+At `2.5x RTT`, `wavey-rt` drops proactive FEC to 0% and runs pure ARQ-first at 7.8% to 7.9% wire overhead, while still cutting bad frames from 98 (`libsrt`) and 582 (`librist`) down to **6**. At `1.5x RTT`, `wavey-rt` activates sliding-window RLNC FEC so lost packets recover in-band before the playout deadline.
 
 ## Single-core datapath throughput
 
@@ -57,12 +57,12 @@ Read the wire and control-law specification in [docs/PROTOCOL.md](docs/PROTOCOL.
 - `wavey-rt-core`: Sans-I/O protocol core (`gf256.rs`, `fec.rs`, `wire.rs`, `crypto.rs`, `path.rs`, `rtt.rs`, `pacer.rs`, `session.rs`).
 - `wavey-rt-mio`: Non-blocking `mio` engine with a Feistel-30 O(1) Connection-ID slab, `SO_REUSEPORT` support, and zero-copy packet delivery.
 - `wavey-rt`: Multi-shard I/O runtime with lock-free command queues and zero-copy `Arc<[u8]>` frame broadcast.
-- `tools/libsrt-bench`: Real-UDP head-to-head benchmark harness linking system `libsrt` against `wavey-rt-mio::Engine`.
+- `tools/libsrt-bench`: Real-UDP 3-way benchmark harness linking system C `libsrt` and C `librist` against `wavey-rt-mio::Engine`.
 
 ## Reproducing benchmarks and tests
 
 ```bash
-# Live C libsrt vs wavey-rt over real UDP sockets (requires libsrt via pkg-config)
+# Live C libsrt vs C librist vs wavey-rt over real UDP sockets (requires libsrt + librist via pkg-config)
 BENCH_SECS=15 cargo run --release --manifest-path tools/libsrt-bench/Cargo.toml
 
 # Single-core datapath benchmarks
