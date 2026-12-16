@@ -1298,9 +1298,9 @@ impl Session {
         // actually confirmed lost (first NAK sent, FEC-recovered, or expired),
         // keeping loss rate 0% on jitter/reordering-only links!
         self.record_loss_stats(count + 1, 0);
-        if self.observed_reorder_us < 1_000 {
-            // EWMA burst length (8.8 fixed point).
-            let burst_sample = count.min(64) * 256;
+        if self.observed_reorder_us < 1_000 && count <= 16 {
+            // EWMA burst length (8.8 fixed point, bounded to realistic bursts).
+            let burst_sample = count * 256;
             self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 7 + burst_sample) / 8) as u16;
         }
 
@@ -1351,15 +1351,24 @@ impl Session {
     fn record_loss_stats(&mut self, expected_inc: u32, lost_inc: u32) {
         self.win_expected += expected_inc;
         self.win_lost += lost_inc;
-        // Fast cold-start reaction on the first observed loss in Immediate mode
-        // so adaptive proactive RLNC engages within ~32 ms instead of 256 ms.
+        // Fast cold-start reaction on the first observed loss so adaptive
+        // proactive RLNC engages immediately instead of waiting 256 packets.
         if self.rcv_loss_ppm == 0 && self.win_lost > 0 && self.win_expected >= 32 {
             let sample = (self.win_lost as u64 * 1_000_000 / self.win_expected as u64) as u32;
             self.rcv_loss_ppm = sample.max(5_000);
+            self.fb_pending_immediate = true;
         }
         if self.win_expected >= 256 {
             let sample = (self.win_lost as u64 * 1_000_000 / self.win_expected as u64) as u32;
-            self.rcv_loss_ppm = ((self.rcv_loss_ppm as u64 * 3 + sample as u64) / 4) as u32;
+            // Fast-attack (1/2) when loss rises, gentle-decay (7/8) when it clears.
+            self.rcv_loss_ppm = if sample > self.rcv_loss_ppm {
+                ((self.rcv_loss_ppm as u64 + sample as u64) / 2) as u32
+            } else {
+                ((self.rcv_loss_ppm as u64 * 7 + sample as u64) / 8) as u32
+            };
+            if self.win_lost == 0 && self.rcv_burst_fp8 > 256 {
+                self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 7 + 256) / 8) as u16;
+            }
             self.win_expected = 0;
             self.win_lost = 0;
         }
