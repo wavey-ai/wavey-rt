@@ -193,10 +193,12 @@ impl PlayoutClock {
             return;
         }
         let delta = offset - (self.base_offset + self.drift_us);
-        // During initial 64-packet warmup, snap `base_offset` downward if an
-        // earlier-than-initial packet arrives (eliminates initial jitter bias).
+        // During initial 64-packet warmup, pull `base_offset` gently downward if an
+        // earlier-than-initial packet arrives, capped to -4 ms per sample so a
+        // single early normal-jitter outlier cannot under-anchor TSBPD playout.
         if self.drift_us == 0 && self.bucket_samples < 64 && delta < 0 && delta > -50_000 {
-            self.base_offset = offset;
+            let pull = (delta / 2).max(-4_000);
+            self.base_offset += pull;
             self.bucket_min_delta = 0;
             self.bucket_samples += 1;
             return;

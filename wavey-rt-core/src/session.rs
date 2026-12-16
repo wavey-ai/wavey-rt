@@ -1199,21 +1199,22 @@ impl Session {
 
         // Update frame-tail expectation from `frag_count` (instant tail-loss detection!).
         // Refresh `tail_deadline_us` as packets of the frame keep arriving so we
-        // only trigger after `TAIL_GRACE_US` of actual silence before frame end!
+        // only trigger after `TAIL_GRACE_US.max(reorder_wait)` of actual silence!
         if meta.frag_count > 0 && meta.frag_idx < meta.frag_count {
             let rem = (meta.frag_count - 1 - meta.frag_idx) as u32;
             let frame_end = seq.wrapping_add(rem);
+            let tail_grace = TAIL_GRACE_US.max(self.reorder_wait_us());
             if !self.tail_armed || seq_lt(self.expected_tail_seq, frame_end) {
                 self.expected_tail_seq = frame_end;
                 self.tail_armed = rem > 0;
                 if self.tail_armed {
-                    self.tail_deadline_us = now_us + TAIL_GRACE_US;
+                    self.tail_deadline_us = now_us + tail_grace;
                 }
             } else if seq == self.expected_tail_seq {
                 self.tail_armed = false;
                 self.tail_deadline_us = u64::MAX;
             } else if self.tail_armed && seq_lt(self.rcv_highest, seq) {
-                self.tail_deadline_us = now_us + TAIL_GRACE_US;
+                self.tail_deadline_us = now_us + tail_grace;
             }
         }
 
@@ -1239,7 +1240,7 @@ impl Session {
                     self.win_lost = self.win_lost.saturating_sub(1);
                 }
                 let reord = now_us.saturating_sub(h.detected_us);
-                if reord < 25_000 {
+                if reord < 50_000 {
                     self.observed_reorder_us = self.observed_reorder_us.max(reord);
                 }
             }
@@ -1292,6 +1293,16 @@ impl Session {
         out
     }
 
+    #[inline]
+    fn reorder_wait_us(&self) -> u64 {
+        if self.observed_reorder_us > 0 {
+            let max_wait = (self.cfg.latency_us / 3).min(28_000);
+            ((self.observed_reorder_us * 3) / 2 + 500).min(max_wait)
+        } else {
+            0
+        }
+    }
+
     fn record_loss_gap(&mut self, _now_us: u64, first_missing: u32, count: u32, ref_ts32: u32) {
         let count = count.min(2048);
         // Only increment expected here; `win_lost` is credited when a hole is
@@ -1312,11 +1323,7 @@ impl Session {
         // jitter paths), hold the first NAK by 1.5x observed reorder delay.
         let proactive_active = self.last_proactive_repair_us > 0
             && _now_us.saturating_sub(self.last_proactive_repair_us) < 100_000;
-        let reorder_wait = if self.observed_reorder_us > 0 {
-            ((self.observed_reorder_us * 3) / 2 + 500).min(12_000)
-        } else {
-            0
-        };
+        let reorder_wait = self.reorder_wait_us();
         let fec_wait = if proactive_active {
             let srtt = self.rtt.srtt_us() as u64;
             (srtt / 12).clamp(1_500, 3_500)
@@ -1672,51 +1679,71 @@ impl Session {
         self.fb_pkts_since = 0;
         self.next_fb_us = now_us + FEEDBACK_INTERVAL_US;
 
-        let mut naks: Vec<(u32, u32)> = Vec::new();
         if include_naks && !self.holes.is_empty() {
             let iv = self.renak_interval_us();
             let srtt = self.rtt.srtt_us() as u64;
             let tight_copy = self.cfg.latency_us <= srtt * 3 + 10_000;
             let copy_gap = (srtt / 20).clamp(1_000, 5_000).min((srtt / 2).max(200));
 
-            for (&k, h) in self.holes.iter_mut() {
-                if now_us as i64 + srtt as i64 > h.deadline_us {
-                    continue; // Hopeless: cannot arrive before TSBPD playout.
-                }
-                let due_at = if h.naks_sent == 0 {
-                    h.last_nak_us
-                } else {
-                    let left = (h.deadline_us - h.last_nak_us as i64).max(0) as u64;
-                    h.last_nak_us
-                        .saturating_add(iv.min((left / 3).max(MIN_RENAK_US)))
-                };
-                if now_us < due_at {
-                    continue;
-                }
-                let seq = self
-                    .rcv_unwrap_base_seq
-                    .wrapping_add((k.wrapping_sub(self.rcv_unwrap_base_u64)) as u32);
-                if h.naks_sent == 0 {
-                    self.win_lost += 1;
-                }
-                h.last_nak_us = now_us;
-                h.naks_sent = h.naks_sent.saturating_add(1);
-                if tight_copy && self.nak_copies.len() < 256 {
-                    self.nak_copies.push_back((now_us + copy_gap, seq));
-                }
-                if let Some(last) = naks.last_mut() {
-                    if last.1.wrapping_add(1) == seq {
-                        last.1 = seq;
+            // Pack up to 4 Feedback datagrams if > MAX_FEEDBACK_NAKS (64) isolated
+            // holes are simultaneously due (e.g. 324 Mbit/s 4K @ 1-5% loss!), and
+            // NEVER mutate a hole that didn't fit into a packet!
+            let mut sent_any = false;
+            for _pkt in 0..4 {
+                let mut naks: Vec<(u32, u32)> = Vec::new();
+                for (&k, h) in self.holes.iter_mut() {
+                    if now_us as i64 + srtt as i64 > h.deadline_us {
+                        continue; // Hopeless: cannot arrive before TSBPD playout.
+                    }
+                    let due_at = if h.naks_sent == 0 {
+                        h.last_nak_us
+                    } else {
+                        let left = (h.deadline_us - h.last_nak_us as i64).max(0) as u64;
+                        h.last_nak_us
+                            .saturating_add(iv.min((left / 3).max(MIN_RENAK_US)))
+                    };
+                    if now_us < due_at {
                         continue;
                     }
+                    let seq = self
+                        .rcv_unwrap_base_seq
+                        .wrapping_add((k.wrapping_sub(self.rcv_unwrap_base_u64)) as u32);
+                    let merges = naks
+                        .last()
+                        .is_some_and(|last| last.1.wrapping_add(1) == seq);
+                    if !merges && naks.len() >= MAX_FEEDBACK_NAKS {
+                        break; // Full packet: leave remaining due holes untouched for next packet!
+                    }
+                    if h.naks_sent == 0 {
+                        self.win_lost += 1;
+                    }
+                    h.last_nak_us = now_us;
+                    h.naks_sent = h.naks_sent.saturating_add(1);
+                    if tight_copy && self.nak_copies.len() < 256 {
+                        self.nak_copies.push_back((now_us + copy_gap, seq));
+                    }
+                    if merges {
+                        naks.last_mut().unwrap().1 = seq;
+                    } else {
+                        naks.push((seq, seq));
+                    }
                 }
-                if naks.len() < MAX_FEEDBACK_NAKS {
-                    naks.push((seq, seq));
+                if naks.is_empty() {
+                    break;
                 }
+                let full = naks.len() >= MAX_FEEDBACK_NAKS;
+                self.queue_feedback_packet(now_us, naks);
+                sent_any = true;
+                if !full {
+                    break;
+                }
+            }
+            if sent_any {
+                return;
             }
         }
 
-        self.queue_feedback_packet(now_us, naks);
+        self.queue_feedback_packet(now_us, Vec::new());
     }
 
     fn queue_feedback_packet(&mut self, now_us: u64, naks: Vec<(u32, u32)>) {
