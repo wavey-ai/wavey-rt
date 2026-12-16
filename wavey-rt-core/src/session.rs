@@ -1204,7 +1204,7 @@ impl Session {
     }
 
     fn record_loss_gap(&mut self, _now_us: u64, first_missing: u32, count: u32, ref_ts32: u32) {
-        let count = count.min(256);
+        let count = count.min(2048);
         // Only increment expected here; `win_lost` is credited when a hole is
         // actually confirmed lost (first NAK sent, FEC-recovered, or expired),
         // keeping loss rate 0% on jitter/reordering-only links!
@@ -1349,7 +1349,7 @@ impl Session {
 
         for &(lo, hi) in &fb.naks {
             let span = hi.wrapping_sub(lo).wrapping_add(1);
-            if span == 0 || span > 128 {
+            if span == 0 || span > 2048 {
                 continue;
             }
             // Collect eligible missing sequences in this NAK range.
@@ -1389,10 +1389,11 @@ impl Session {
             let last_chance = min_slack < last_chance_round;
             let top_prio = eligible.iter().map(|e| e.1).max().unwrap_or(Priority::Ref);
 
-            if k >= 2 && self.cfg.fec_mode != FecMode::Off {
-                let win_base = eligible[0].0;
-                let win_end = eligible[k - 1].0;
-                let win_len = win_end.wrapping_sub(win_base).wrapping_add(1).min(256) as u16;
+            let win_base = eligible[0].0;
+            let win_end = eligible[k - 1].0;
+            let win_span = win_end.wrapping_sub(win_base).wrapping_add(1);
+            if (2..=16).contains(&k) && win_span <= 64 && self.cfg.fec_mode != FecMode::Off {
+                let win_len = win_span as u16;
                 let extra = usize::from(last_chance && (tight || any_repeat));
                 let n_syms = k + extra;
                 for i in 0..n_syms {
