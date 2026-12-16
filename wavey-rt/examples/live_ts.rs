@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{poll_deadline, Engine};
 
 const TS_UNIT: usize = 1316;
 const ENGINE_TOKEN: Token = Token(0);
@@ -168,7 +168,15 @@ fn run_tx(
                     let linger_end = Instant::now() + Duration::from_millis(800);
                     while Instant::now() < linger_end {
                         engine.service(Instant::now())?;
-                        let _ = poll.poll(&mut events, Some(Duration::from_millis(2)));
+                        let limit = Duration::from_millis(2);
+                        poll_deadline(
+                            &mut poll,
+                            &mut events,
+                            engine
+                                .next_timeout(Instant::now())
+                                .unwrap_or(limit)
+                                .min(limit),
+                        )?;
                     }
                     return Ok(());
                 }
@@ -178,15 +186,17 @@ fn run_tx(
                 let now = Instant::now();
                 engine.service(now)?;
                 let left = due.saturating_duration_since(Instant::now());
-                if left > Duration::from_millis(1) {
-                    let wait = engine
-                        .next_timeout(Instant::now())
-                        .unwrap_or(left)
-                        .min(left.saturating_sub(Duration::from_micros(300)));
-                    let _ = poll.poll(&mut events, Some(wait.max(Duration::from_micros(200))));
+                let wait = engine
+                    .next_timeout(Instant::now())
+                    .unwrap_or(left)
+                    .min(left);
+                if !wait.is_zero() {
+                    poll_deadline(&mut poll, &mut events, wait)?;
                 }
             }
-            let parts = frame_units.len() as u16;
+            let parts = u16::try_from(frame_units.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "too many fragments in frame")
+            })?;
             let prio = if frame_no.is_multiple_of(24) {
                 Priority::Idr
             } else {
@@ -198,7 +208,10 @@ fn run_tx(
                     .is_none()
                 {
                     engine.service(Instant::now())?;
-                    std::thread::sleep(Duration::from_micros(200));
+                    let wait = engine
+                        .next_timeout(Instant::now())
+                        .unwrap_or(Duration::from_millis(1));
+                    poll_deadline(&mut poll, &mut events, wait)?;
                 }
                 if (p + 1) % 32 == 0 || p + 1 == frame_units.len() {
                     engine.service(Instant::now())?;
@@ -246,7 +259,15 @@ fn run_tx(
     let linger_end = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < linger_end {
         engine.service(Instant::now())?;
-        let _ = poll.poll(&mut events, Some(Duration::from_millis(2)));
+        let limit = Duration::from_millis(2);
+        poll_deadline(
+            &mut poll,
+            &mut events,
+            engine
+                .next_timeout(Instant::now())
+                .unwrap_or(limit)
+                .min(limit),
+        )?;
     }
     Ok(())
 }
@@ -287,7 +308,10 @@ fn run_tx_stdin(
             .is_none()
         {
             engine.service(Instant::now())?;
-            let _ = poll.poll(events, Some(Duration::from_micros(500)));
+            let wait = engine
+                .next_timeout(Instant::now())
+                .unwrap_or(Duration::from_millis(1));
+            poll_deadline(poll, events, wait)?;
         }
         frame_no = frame_no.wrapping_add(1);
         engine.service(Instant::now())?;
@@ -398,7 +422,7 @@ fn run_rx(
             .next_timeout(Instant::now())
             .unwrap_or(Duration::from_millis(10))
             .min(Duration::from_millis(10));
-        let _ = poll.poll(&mut events, Some(wait));
+        poll_deadline(&mut poll, &mut events, wait)?;
     }
     let _ = out_writer.flush();
     Ok(())

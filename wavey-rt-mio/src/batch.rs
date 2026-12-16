@@ -103,114 +103,53 @@ mod linux {
         }
     }
 
-    pub struct SendBatch {
-        slab: Vec<u8>,
-        lens: [usize; BATCH],
+    /// Scratch for one system call. The shared queue owns all payloads.
+    pub struct Sender {
         addrs: [libc::sockaddr_storage; BATCH],
-        addr_lens: [libc::socklen_t; BATCH],
         iovs: [libc::iovec; BATCH],
         hdrs: [libc::mmsghdr; BATCH],
-        count: usize,
     }
-
-    // SAFETY: `SendBatch` exclusively owns its `slab`, `iovs`, `addrs`, and
-    // `hdrs` and re-pins every internal raw pointer on every `flush()` call.
-    unsafe impl Send for SendBatch {}
-
-    impl SendBatch {
+    // SAFETY: submit rewrites every pointer before the synchronous syscall.
+    unsafe impl Send for Sender {}
+    impl Sender {
         pub fn new() -> Self {
-            Self {
-                slab: vec![0u8; BATCH * SLOT_BYTES],
-                lens: [0; BATCH],
-                addrs: unsafe { mem::zeroed() },
-                addr_lens: [0; BATCH],
-                iovs: [libc::iovec {
-                    iov_base: std::ptr::null_mut(),
-                    iov_len: 0,
-                }; BATCH],
-                hdrs: unsafe { mem::zeroed() },
-                count: 0,
-            }
+            // SAFETY: zeroed sockaddr, iovec and message headers are valid.
+            unsafe { mem::zeroed() }
         }
-
-        #[inline]
-        pub fn len(&self) -> usize {
-            self.count
-        }
-
-        #[inline]
-        pub fn is_full(&self) -> bool {
-            self.count >= BATCH
-        }
-
-        /// Returns a writable staging slice for the next datagram. Call
-        /// [`commit`](Self::commit) once written.
-        #[inline]
-        pub fn next_slot(&mut self) -> Option<&mut [u8]> {
-            if self.count >= BATCH {
-                return None;
-            }
-            let start = self.count * SLOT_BYTES;
-            Some(&mut self.slab[start..start + SLOT_BYTES])
-        }
-
-        #[inline]
-        pub fn commit(&mut self, len: usize, dst: SocketAddr) {
-            let i = self.count;
-            self.lens[i] = len.min(SLOT_BYTES);
-            let (st, slen) = addr_to_storage(dst);
-            self.addrs[i] = st;
-            self.addr_lens[i] = slen;
-            self.count += 1;
-        }
-
-        /// Flushes all staged datagrams in one `sendmmsg(MSG_DONTWAIT)`.
-        pub fn flush(&mut self, fd: RawFd) -> io::Result<usize> {
-            if self.count == 0 {
-                return Ok(0);
-            }
-            let n = self.count;
-            let base = self.slab.as_mut_ptr();
-            for i in 0..n {
+        pub fn submit(
+            &mut self,
+            socket: &mio::net::UdpSocket,
+            packets: &[super::Packet],
+        ) -> io::Result<usize> {
+            use std::os::fd::AsRawFd;
+            for (i, p) in packets.iter().enumerate() {
+                let (addr, len) = addr_to_storage(p.dst);
+                self.addrs[i] = addr;
                 self.iovs[i] = libc::iovec {
-                    iov_base: unsafe { base.add(i * SLOT_BYTES) as *mut libc::c_void },
-                    iov_len: self.lens[i],
+                    iov_base: p.bytes.as_ptr().cast_mut().cast(),
+                    iov_len: p.len,
                 };
-                self.hdrs[i].msg_hdr.msg_name =
-                    (&mut self.addrs[i] as *mut libc::sockaddr_storage) as *mut libc::c_void;
-                self.hdrs[i].msg_hdr.msg_namelen = self.addr_lens[i];
-                self.hdrs[i].msg_hdr.msg_iov = &mut self.iovs[i] as *mut libc::iovec;
-                self.hdrs[i].msg_hdr.msg_iovlen = 1;
-                self.hdrs[i].msg_hdr.msg_control = std::ptr::null_mut();
-                self.hdrs[i].msg_hdr.msg_controllen = 0;
-                self.hdrs[i].msg_hdr.msg_flags = 0;
+                let h = &mut self.hdrs[i].msg_hdr;
+                h.msg_name = std::ptr::from_mut(&mut self.addrs[i]).cast();
+                h.msg_namelen = len;
+                h.msg_iov = &mut self.iovs[i];
+                h.msg_iovlen = 1;
                 self.hdrs[i].msg_len = 0;
             }
-            let mut sent_total = 0usize;
-            while sent_total < n {
-                let res = unsafe {
-                    libc::sendmmsg(
-                        fd,
-                        self.hdrs.as_mut_ptr().add(sent_total),
-                        (n - sent_total) as libc::c_uint,
-                        libc::MSG_DONTWAIT,
-                    )
-                };
-                if res < 0 {
-                    let err = io::Error::last_os_error();
-                    self.count = 0;
-                    if err.kind() == io::ErrorKind::WouldBlock {
-                        return Ok(sent_total);
-                    }
-                    return Err(err);
-                }
-                if res == 0 {
-                    break;
-                }
-                sent_total += res as usize;
+            // SAFETY: each descriptor borrows a live packet until sendmmsg returns.
+            let n = unsafe {
+                libc::sendmmsg(
+                    socket.as_raw_fd(),
+                    self.hdrs.as_mut_ptr(),
+                    packets.len() as _,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
             }
-            self.count = 0;
-            Ok(sent_total)
         }
     }
 
@@ -282,4 +221,173 @@ mod linux {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use linux::{RecvBatch, SendBatch, BATCH};
+pub use linux::{RecvBatch, Sender, BATCH};
+
+use std::{io, net::SocketAddr};
+use wavey_rt_core::session::MAX_DATAGRAM_LEN;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const BATCH: usize = 64;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub struct Sender;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl Sender {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn submit(
+        &mut self,
+        socket: &mio::net::UdpSocket,
+        packets: &[Packet],
+    ) -> io::Result<usize> {
+        let p = &packets[0];
+        socket.send_to(&p.bytes[..p.len], p.dst).map(|_| 1)
+    }
+}
+
+pub struct Packet {
+    pub bytes: [u8; MAX_DATAGRAM_LEN],
+    pub len: usize,
+    pub dst: SocketAddr,
+    pub owner: usize,
+    pub id: u32,
+    pub expires: u64,
+}
+
+/// At most one batch per socket. A partial write advances only the prefix.
+pub struct Outbox {
+    packets: Box<[Packet]>,
+    head: usize,
+    end: usize,
+}
+
+impl Outbox {
+    pub fn new() -> Self {
+        let packets = (0..BATCH)
+            .map(|_| Packet {
+                bytes: [0; MAX_DATAGRAM_LEN],
+                len: 0,
+                dst: SocketAddr::from(([0; 4], 0)),
+                owner: 0,
+                id: 0,
+                expires: 0,
+            })
+            .collect();
+        Self {
+            packets,
+            head: 0,
+            end: 0,
+        }
+    }
+
+    pub fn slot(&mut self) -> &mut Packet {
+        &mut self.packets[self.end]
+    }
+    pub fn advance(&mut self) {
+        self.end += 1;
+    }
+    pub fn full(&self) -> bool {
+        self.end == BATCH
+    }
+    pub fn deadline(&self) -> Option<u64> {
+        self.packets[self.head..self.end]
+            .iter()
+            .map(|p| p.expires)
+            .min()
+    }
+
+    pub fn flush(
+        &mut self,
+        now: u64,
+        mut submit: impl FnMut(&[Packet]) -> io::Result<usize>,
+        mut account: impl FnMut(&Packet, bool),
+    ) -> io::Result<bool> {
+        // Retire expired writes anywhere in a blocked batch, keeping FIFO order.
+        if self.head < self.end && self.deadline().is_some_and(|t| t <= now) {
+            let mut keep = self.head;
+            for i in self.head..self.end {
+                if self.packets[i].expires <= now {
+                    account(&self.packets[i], false);
+                } else {
+                    if keep != i {
+                        self.packets.swap(keep, i);
+                    }
+                    keep += 1;
+                }
+            }
+            self.end = keep;
+        }
+        while self.head < self.end {
+            let pending = &self.packets[self.head..self.end];
+            match submit(pending) {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    for p in &pending[..n] {
+                        account(p, true);
+                    }
+                    self.head += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) => {
+                    account(&pending[0], false);
+                    self.head += 1;
+                    return Err(e);
+                }
+            }
+        }
+        self.end = 0;
+        self.head = 0;
+        Ok(true)
+    }
+
+    pub fn cancel(&mut self, owner: usize) {
+        for p in &mut self.packets[self.head..self.end] {
+            if p.owner == owner {
+                p.expires = 0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn partial_send_retries_suffix_and_expires_individually() {
+        let mut q = Outbox::new();
+        for id in 0..4 {
+            let p = q.slot();
+            p.id = id;
+            p.expires = if id == 2 { 5 } else { 10 };
+            q.advance();
+        }
+        let mut outcomes = Vec::new();
+        assert!(!q
+            .flush(
+                1,
+                |p| if p[0].id == 0 {
+                    Ok(1)
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                },
+                |p, s| outcomes.push((p.id, s))
+            )
+            .unwrap());
+        assert_eq!(q.deadline(), Some(5));
+        assert!(q
+            .flush(
+                5,
+                |p| {
+                    assert_eq!((p[0].id, p[1].id), (1, 3));
+                    Ok(2)
+                },
+                |p, s| outcomes.push((p.id, s))
+            )
+            .unwrap());
+        assert_eq!(outcomes, [(0, true), (2, false), (1, true), (3, true)]);
+        assert!(q.deadline().is_none());
+    }
+}

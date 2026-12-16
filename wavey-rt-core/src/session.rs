@@ -482,6 +482,11 @@ impl Session {
         self.cfg.peer_conn_id = peer_conn_id;
     }
 
+    /// True while at least one received packet still needs a consumer.
+    pub fn has_buffered_media(&self) -> bool {
+        self.buffered != 0
+    }
+
     pub fn config(&self) -> &SessionConfig {
         &self.cfg
     }
@@ -636,7 +641,7 @@ impl Session {
         }
     }
 
-    /// Computes target proactive FEC rate in parts-per-million (`0..=350_000`).
+    /// Computes target proactive FEC rate in parts-per-million (`0..=1_600_000`).
     #[inline]
     fn target_proactive_fec_ppm(&self, priority: Priority) -> u32 {
         match self.cfg.fec_mode {
@@ -2173,5 +2178,70 @@ impl Session {
             }
         }
         t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mesh_repair_rate_never_falls_as_loss_rises() {
+        let mut s = Session::new(SessionConfig {
+            ring_slots: 64,
+            ..SessionConfig::mesh_video(100_000)
+        });
+        for burst in [256, 512, u16::MAX] {
+            s.peer_burst_fp8 = burst;
+            let mut last = 0;
+            for p in [
+                0, 999, 1_000, 99_999, 100_000, 100_001, 110_000, 150_000, 200_000, 450_000,
+                650_000, 1_000_000,
+            ] {
+                s.peer_loss_ppm = p;
+                let next = s.target_proactive_fec_ppm(Priority::Ref);
+                assert!(
+                    (last..=1_600_000).contains(&next),
+                    "burst {burst}, loss {p}, {last} to {next}"
+                );
+                last = next;
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_coded_retry_trims_across_wrap_and_rejects_missing_sources() {
+        let mut s = Session::new(SessionConfig {
+            ring_slots: 64,
+            max_bw_bps: 0,
+            ..SessionConfig::mesh_video(100_000)
+        });
+        let base = u32::MAX - 1;
+        s.snd_first = base;
+        s.snd_next_new = base;
+        s.snd_next_seq = base;
+        let mut buf = [0; MAX_DATAGRAM_LEN];
+        for i in 0..5 {
+            s.send_unit(10, i, 0, 1, Priority::Ref, &vec![i as u8; 50 + i as usize])
+                .unwrap();
+            s.poll_transmit(10, &mut buf).unwrap();
+        }
+        let job = PendingRepair {
+            win_base: base,
+            win_len: 5,
+            seed: 123,
+            reactive: true,
+            priority: Priority::Ref,
+            due_us: 11,
+        };
+        s.snd_first = 0;
+        let (_, n) = s.emit_repair(100, job, &mut buf).unwrap();
+        let h =
+            RepairHeader::decode_with_common(CommonHeader::decode(&buf[..n]).unwrap(), &buf[..n])
+                .unwrap();
+        assert_eq!((h.win_base, h.win_len, h.is_reactive()), (0, 3, true));
+        s.snd_ring[1].occupied = false;
+        assert!(s.emit_repair(101, job, &mut buf).is_none());
+        s.snd_first = 3;
+        assert!(s.emit_repair(102, job, &mut buf).is_none());
     }
 }
