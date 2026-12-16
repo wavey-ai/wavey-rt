@@ -25,6 +25,18 @@
   <img src="docs/charts/feature-matrix.svg" alt="Feature and real-hardware scorecard comparing wavey-rt vs C libsrt, C librist, and RaptorQ" width="100%" />
 </p>
 
+### Wait: Isn't `wavey-rt` Just Adding More Overhead Than SRT?
+
+**No — only where pure ARQ hits the speed-of-light wall, and everywhere else it uses equal or dramatically *less* overhead:**
+
+| Regime | `wavey-rt` Overhead | Competitors | Why |
+|---|---:|---:|---|
+| **Clean WAN (`0%` loss)** | **`0.00–0.01%`** | SRT `0.00%` · RaptorQ `2.5–3.1%` | Adaptive RLNC sleeps completely on clean paths. |
+| **Relaxed latency (`> 2× RTT`) · `1%` loss (`324M` 4K)** | **`1.04%`** | SRT `1.01%` · RaptorQ `3.04%` | Stays pure ARQ-first (`0%` proactive FEC) when there is time for retransmissions, while dropping `0/360` frames at lower CPU. |
+| **Jitter storm (`±5 ms`, `161M` 4K, `1%` loss)** | **`1.71%`** | **SRT `52.89%`** · RIST `26.20%` | **`31×` less overhead than SRT** — adaptive reorder holdoff stops spurious NAK storms. |
+| **Studio audio (`1 ms` Opus / `24-bit` PCM, `1%` loss)** | **`15.4%`** | **RaptorQ `100.0%`** | **`6.5×` less overhead** than `K=1` packet duplication while cutting burst losses `5.4×`. |
+| **Tight `< 2× RTT` (`5%` loss) & extreme loss (`10–35%`)** | **`11.2%` → `79.2%`** | SRT `5.3%` (`267/360` lost) · `srt-rs` `9.6%` (`233/360` lost) | **Physics:** below `2× RTT` a lost retransmission can never arrive in time. `wavey-rt` tracks just above the Shannon erasure bound `p / (1 - p)` using `0-RTT` sliding-window GF(256) RLNC (`W = 64`), whereas duplicating ARQ packets or SRT's 2D XOR FEC cannot match MDS sliding-window recovery even when spare bandwidth exists. |
+
 ---
 
 ## Case Study: Unifying Needletail's Transport Stack
