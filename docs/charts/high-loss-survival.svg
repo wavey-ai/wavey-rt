@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 452" width="1040" height="452">
+<defs><style>text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace; }</style><linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="55%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#3b82f6"/></linearGradient><linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1220"/><stop offset="100%" stop-color="#0b0f17"/></linearGradient><linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#059669"/></linearGradient><linearGradient id="cyanGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#0891b2"/></linearGradient><linearGradient id="amberGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#d97706"/></linearGradient><linearGradient id="redGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f87171"/><stop offset="100%" stop-color="#dc2626"/></linearGradient><linearGradient id="violetGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#a78bfa"/><stop offset="100%" stop-color="#7c3aed"/></linearGradient><marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981"/></marker><marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#06b6d4"/></marker><marker id="arrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/></marker></defs>
+<rect width="1040" height="452" rx="14" fill="#0b0f17" stroke="#243044" stroke-width="1.2"/>
+<rect x="1" y="1" width="1038" height="4" rx="2" fill="url(#accentBar)"/>
+<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">Extreme-Loss Atlantic Stress: 0% → 50% Bidirectional Loss (152M 4K)</text>
+<text x="32" y="59" fill="#94a3b8" font-size="12.2">London → Newark (65–70 ms RTT, 1.5× RTT buffer) · Real Linux tc-netem bidirectional loss · Interactive slider: wavey.baby/rt-lab</text>
+<rect x="774.0" y="22.0" width="234.0" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/><text x="891.0" y="36.5" fill="#6ee7b7" font-size="11" font-weight="700" text-anchor="middle" class="mono">SUSTAINS 35% LOSS @ 1.5× RTT</text>
+<rect x="32" y="75" width="12" height="12" rx="2.5" fill="#10b981"/>
+<text x="49" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">wavey-rt (Adaptive RLNC)</text>
+<rect x="232.8" y="75" width="12" height="12" rx="2.5" fill="#06b6d4"/>
+<text x="249.8" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">srt-rs (Pure Rust)</text>
+<rect x="390.4" y="75" width="12" height="12" rx="2.5" fill="#f59e0b"/>
+<text x="407.4" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">C libsrt 1.5.7</text>
+<rect x="519.2" y="75" width="12" height="12" rx="2.5" fill="#8b5cf6"/>
+<text x="536.2" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">rist-rs (Pure Rust)</text>
+<rect x="684.0" y="75" width="12" height="12" rx="2.5" fill="#ef4444"/>
+<text x="701.0" y="85" fill="#f8fafc" font-size="11.5" font-weight="600">C librist 0.2.20</text>
+<rect x="32" y="98" width="606" height="316" rx="10" fill="#111827" stroke="#243044" stroke-width="1.1"/>
+<text x="50" y="123" fill="#f8fafc" font-size="13.2" font-weight="700">4K Frame Survival (% of 360 Frames Delivered)</text>
+<rect x="478.0" y="106.0" width="146.0" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/><text x="551.0" y="120.5" fill="#6ee7b7" font-size="11" font-weight="700" text-anchor="middle" class="mono">99.96% PKTS @ 35%</text>
+<line x1="82" y1="362.0" x2="616" y2="362.0" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="366.0" fill="#64748b" font-size="10.2" text-anchor="end" class="mono">0%</text>
+<line x1="82" y1="308.5" x2="616" y2="308.5" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="312.5" fill="#64748b" font-size="10.2" text-anchor="end" class="mono">25%</text>
+<line x1="82" y1="255.0" x2="616" y2="255.0" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="259.0" fill="#64748b" font-size="10.2" text-anchor="end" class="mono">50%</text>
+<line x1="82" y1="201.5" x2="616" y2="201.5" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="205.5" fill="#64748b" font-size="10.2" text-anchor="end" class="mono">75%</text>
+<line x1="82" y1="148.0" x2="616" y2="148.0" stroke="#1e293b" stroke-width="1"/>
+<text x="74" y="152.0" fill="#64748b" font-size="10.2" text-anchor="end" class="mono">100%</text>
+<line x1="82.0" y1="148" x2="82.0" y2="362" stroke="#1e293b" stroke-width="0.7" stroke-dasharray="3 3"/>
+<text x="82.0" y="380" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle" class="mono">0%</text>
+<line x1="188.8" y1="148" x2="188.8" y2="362" stroke="#1e293b" stroke-width="0.7" stroke-dasharray="3 3"/>
+<text x="188.8" y="380" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle" class="mono">10%</text>
+<line x1="295.6" y1="148" x2="295.6" y2="362" stroke="#1e293b" stroke-width="0.7" stroke-dasharray="3 3"/>
+<text x="295.6" y="380" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle" class="mono">20%</text>
+<line x1="402.4" y1="148" x2="402.4" y2="362" stroke="#1e293b" stroke-width="0.7" stroke-dasharray="3 3"/>
+<text x="402.4" y="380" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle" class="mono">30%</text>
+<line x1="509.2" y1="148" x2="509.2" y2="362" stroke="#1e293b" stroke-width="0.7" stroke-dasharray="3 3"/>
+<text x="509.2" y="380" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle" class="mono">40%</text>
+<line x1="616.0" y1="148" x2="616.0" y2="362" stroke="#1e293b" stroke-width="0.7" stroke-dasharray="3 3"/>
+<text x="616.0" y="380" fill="#f8fafc" font-size="10.5" font-weight="600" text-anchor="middle" class="mono">50%</text>
+<rect x="82" y="148" width="373.8" height="214" fill="#10b981" fill-opacity="0.06"/>
+<line x1="455.8" y1="148" x2="455.8" y2="362" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.2" stroke-dasharray="4 3"/>
+<text x="449.8" y="182" fill="#34d399" font-size="10" font-weight="700" text-anchor="end" class="mono">35% SUSTAINED</text>
+<text x="449.8" y="196" fill="#94a3b8" font-size="9.5" text-anchor="end" class="mono">2/360 lost · 0.051 RXc</text>
+<polyline fill="none" stroke="#06b6d4" stroke-width="2" stroke-dasharray="5 3" points="82.0,148.0 135.4,286.5 188.8,352.5"/>
+<circle cx="82.0" cy="148.0" r="3.2" fill="#06b6d4" stroke="#0b0f17" stroke-width="1"/>
+<circle cx="135.4" cy="286.5" r="3.2" fill="#06b6d4" stroke="#0b0f17" stroke-width="1"/>
+<circle cx="188.8" cy="352.5" r="3.2" fill="#06b6d4" stroke="#0b0f17" stroke-width="1"/>
+<polyline fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5 3" points="82.0,148.0 135.4,306.7 188.8,361.4"/>
+<circle cx="82.0" cy="148.0" r="3.2" fill="#f59e0b" stroke="#0b0f17" stroke-width="1"/>
+<circle cx="135.4" cy="306.7" r="3.2" fill="#f59e0b" stroke="#0b0f17" stroke-width="1"/>
+<circle cx="188.8" cy="361.4" r="3.2" fill="#f59e0b" stroke="#0b0f17" stroke-width="1"/>
+<polyline fill="none" stroke="#8b5cf6" stroke-width="2" stroke-dasharray="2 2" points="82.0,148.0 135.4,354.9 188.8,360.8"/>
+<circle cx="82.0" cy="148.0" r="3.2" fill="#8b5cf6" stroke="#0b0f17" stroke-width="1"/>
+<circle cx="135.4" cy="354.9" r="3.2" fill="#8b5cf6" stroke="#0b0f17" stroke-width="1"/>
+<circle cx="188.8" cy="360.8" r="3.2" fill="#8b5cf6" stroke="#0b0f17" stroke-width="1"/>
+<polyline fill="none" stroke="#ef4444" stroke-width="2" stroke-dasharray="2 2" points="82.0,148.0 135.4,362.0 188.8,362.0"/>
+<circle cx="82.0" cy="148.0" r="3.2" fill="#ef4444" stroke="#0b0f17" stroke-width="1"/>
+<circle cx="135.4" cy="362.0" r="3.2" fill="#ef4444" stroke="#0b0f17" stroke-width="1"/>
+<circle cx="188.8" cy="362.0" r="3.2" fill="#ef4444" stroke="#0b0f17" stroke-width="1"/>
+<rect x="204.8" y="263.6" width="178" height="58" rx="6" fill="#0b0f17" stroke="#7f1d1d" stroke-width="1"/>
+<text x="214.8" y="280.6" fill="#fca5a5" font-size="10.2" font-weight="700">All 4 pure-ARQ dead @ 10%</text>
+<text x="214.8" y="296.6" fill="#94a3b8" font-size="9.3" class="mono">srt-rs 344 · libsrt 359/360</text>
+<text x="214.8" y="311.6" fill="#94a3b8" font-size="9.3" class="mono">rist-rs 358 · librist 360/360</text>
+<polyline fill="none" stroke="#10b981" stroke-width="3.2" points="82.0,148.0 135.4,148.0 188.8,149.2 242.2,149.2 295.6,148.6 349.0,149.2 402.4,149.2 455.8,149.2 509.2,155.7 616.0,182.5"/>
+<circle cx="82.0" cy="148.0" r="4.2" fill="#34d399" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="135.4" cy="148.0" r="4.2" fill="#34d399" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="188.8" cy="149.2" r="4.2" fill="#34d399" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="242.2" cy="149.2" r="4.2" fill="#34d399" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="295.6" cy="148.6" r="4.2" fill="#34d399" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="349.0" cy="149.2" r="4.2" fill="#34d399" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="402.4" cy="149.2" r="4.2" fill="#34d399" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="455.8" cy="149.2" r="4.2" fill="#34d399" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="509.2" cy="155.7" r="4.2" fill="#fbbf24" stroke="#0b0f17" stroke-width="1.4"/>
+<circle cx="616.0" cy="182.5" r="4.2" fill="#f87171" stroke="#0b0f17" stroke-width="1.4"/>
+<text x="516.2" y="149.7" fill="#fbbf24" font-size="10" font-weight="700" class="mono">96.4%</text>
+<text x="610.0" y="198.5" fill="#f87171" font-size="10" font-weight="700" text-anchor="end" class="mono">83.9% @ 50%</text>
+<line x1="82" y1="362" x2="616" y2="362" stroke="#243044" stroke-width="1.3"/>
+<text x="349.0" y="398" fill="#94a3b8" font-size="10.5" text-anchor="middle">Bidirectional Packet Loss (%)</text>
+<rect x="656" y="98" width="352" height="316" rx="10" fill="#111827" stroke="#243044" stroke-width="1.1"/>
+<text x="674" y="123" fill="#f8fafc" font-size="13.2" font-weight="700">RLNC Overhead &amp; RX CPU Scaling</text>
+<rect x="898.0" y="106.0" width="98.0" height="22" rx="11" fill="#0e3a4a" stroke="#06b6d4" stroke-width="1"/><text x="947.0" y="120.5" fill="#a5f3fc" font-size="11" font-weight="700" text-anchor="middle" class="mono">0.05c @ 35%</text>
+<line x1="708" y1="362.0" x2="986" y2="362.0" stroke="#1e293b" stroke-width="1"/>
+<text x="701" y="366.0" fill="#64748b" font-size="10" text-anchor="end" class="mono">0%</text>
+<line x1="708" y1="308.5" x2="986" y2="308.5" stroke="#1e293b" stroke-width="1"/>
+<text x="701" y="312.5" fill="#64748b" font-size="10" text-anchor="end" class="mono">40%</text>
+<line x1="708" y1="255.0" x2="986" y2="255.0" stroke="#1e293b" stroke-width="1"/>
+<text x="701" y="259.0" fill="#64748b" font-size="10" text-anchor="end" class="mono">80%</text>
+<line x1="708" y1="201.5" x2="986" y2="201.5" stroke="#1e293b" stroke-width="1"/>
+<text x="701" y="205.5" fill="#64748b" font-size="10" text-anchor="end" class="mono">120%</text>
+<line x1="708" y1="148.0" x2="986" y2="148.0" stroke="#1e293b" stroke-width="1"/>
+<text x="701" y="152.0" fill="#64748b" font-size="10" text-anchor="end" class="mono">160%</text>
+<rect x="720.0" y="347.0" width="26.0" height="15.0" rx="3.5" fill="url(#emeraldGrad)"/>
+<text x="733.0" y="342.0" fill="#f8fafc" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">11%</text>
+<text x="733.0" y="378.0" fill="#f8fafc" font-size="9.8" font-weight="600" text-anchor="middle" class="mono">5%</text>
+<text x="733.0" y="391.0" fill="#06b6d4" font-size="8.6" text-anchor="middle" class="mono">0.05c</text>
+<rect x="758.0" y="333.3" width="26.0" height="28.7" rx="3.5" fill="url(#emeraldGrad)"/>
+<text x="771.0" y="328.3" fill="#f8fafc" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">21%</text>
+<text x="771.0" y="378.0" fill="#f8fafc" font-size="9.8" font-weight="600" text-anchor="middle" class="mono">10%</text>
+<text x="771.0" y="391.0" fill="#06b6d4" font-size="8.6" text-anchor="middle" class="mono">0.03c</text>
+<rect x="796.0" y="306.8" width="26.0" height="55.2" rx="3.5" fill="url(#emeraldGrad)"/>
+<text x="809.0" y="301.8" fill="#f8fafc" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">41%</text>
+<text x="809.0" y="378.0" fill="#f8fafc" font-size="9.8" font-weight="600" text-anchor="middle" class="mono">20%</text>
+<text x="809.0" y="391.0" fill="#06b6d4" font-size="8.6" text-anchor="middle" class="mono">0.03c</text>
+<rect x="834.0" y="275.0" width="26.0" height="87.0" rx="3.5" fill="url(#emeraldGrad)"/>
+<text x="847.0" y="270.0" fill="#f8fafc" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">65%</text>
+<text x="847.0" y="378.0" fill="#f8fafc" font-size="9.8" font-weight="600" text-anchor="middle" class="mono">30%</text>
+<text x="847.0" y="391.0" fill="#06b6d4" font-size="8.6" text-anchor="middle" class="mono">0.04c</text>
+<rect x="872.0" y="256.0" width="26.0" height="106.0" rx="3.5" fill="url(#emeraldGrad)"/>
+<text x="885.0" y="251.0" fill="#f8fafc" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">79%</text>
+<text x="885.0" y="378.0" fill="#f8fafc" font-size="9.8" font-weight="600" text-anchor="middle" class="mono">35%</text>
+<text x="885.0" y="391.0" fill="#06b6d4" font-size="8.6" text-anchor="middle" class="mono">0.05c</text>
+<rect x="910.0" y="225.7" width="26.0" height="136.3" rx="3.5" fill="url(#amberGrad)"/>
+<text x="923.0" y="220.7" fill="#f8fafc" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">102%</text>
+<text x="923.0" y="378.0" fill="#f8fafc" font-size="9.8" font-weight="600" text-anchor="middle" class="mono">40%</text>
+<text x="923.0" y="391.0" fill="#06b6d4" font-size="8.6" text-anchor="middle" class="mono">0.08c</text>
+<rect x="948.0" y="166.1" width="26.0" height="195.9" rx="3.5" fill="url(#redGrad)"/>
+<text x="961.0" y="161.1" fill="#f8fafc" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">146%</text>
+<text x="961.0" y="378.0" fill="#f8fafc" font-size="9.8" font-weight="600" text-anchor="middle" class="mono">50%</text>
+<text x="961.0" y="391.0" fill="#06b6d4" font-size="8.6" text-anchor="middle" class="mono">0.14c</text>
+<polyline fill="none" stroke="#f8fafc" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="4 3" points="733.0,355.0 771.0,347.1 809.0,328.6 847.0,304.7 885.0,290.0 923.0,272.8 961.0,228.2"/>
+<line x1="708" y1="362" x2="986" y2="362" stroke="#243044" stroke-width="1.3"/>
+<text x="712" y="164" fill="#cbd5e1" font-size="9.3" class="mono">- - Shannon bound p/(1-p)</text>
+<text x="847.0" y="405" fill="#06b6d4" font-size="9.5" text-anchor="middle" class="mono">Bottom row = Newark RX CPU cores</text>
+<text x="32" y="438" fill="#94a3b8" font-size="11">All 5 protocols measured on dedicated AMD EPYC (0.0% steal). Even at 50% bidirectional loss, wavey-rt delivers 96.2% of packets at 137.3 ms p99.</text>
+</svg>

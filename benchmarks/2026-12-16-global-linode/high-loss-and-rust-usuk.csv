@@ -1,0 +1,17 @@
+scenario,proto,lost,expected,p50_ms,p99_ms,overhead_pct,tx_cores,rx_cores
+USUK-stable-lori4k,srt-rs (Pure Rust),0,360,296.6,298.6,0.06,0.0629,0.0191
+USUK-stable-lori4k,rist-rs (Pure Rust),0,360,39.7,44.9,0.00,0.1360,0.0211
+USUK-tight1.5x-l5-lori4k,srt-rs (Pure Rust),233,360,135.9,147.6,9.56,0.0875,0.0256
+USUK-tight1.5x-l5-lori4k,rist-rs (Pure Rust),348,360,133.3,135.0,1.06,0.1219,0.3529
+USUK-hl-l10-lori4k,srt-rs (Pure Rust),344,360,133.6,145.7,14.94,0.0897,0.0317
+USUK-hl-l10-lori4k,rist-rs (Pure Rust),358,360,187.6,187.6,3.38,0.1168,0.3481
+USUK-hl-l10-lori4k,C libsrt 1.5.7,359,360,134.3,134.3,10.40,0.1861,0.0561
+USUK-hl-l10-lori4k,C librist 0.2.20,360,360,,,8.82,0.1514,0.0933
+USUK-hl-l10-lori4k,wavey-rt (Adaptive RLNC),2,360,135.2,136.7,21.45,0.1177,0.0284
+USUK-hl-l15-lori4k,wavey-rt (Adaptive RLNC),2,360,136.1,138.9,31.12,0.1396,0.0374
+USUK-hl-l20-lori4k,wavey-rt (Adaptive RLNC),1,360,134.0,135.6,41.25,0.1410,0.0341
+USUK-hl-l25-lori4k,wavey-rt (Adaptive RLNC),2,360,134.4,136.4,52.50,0.1580,0.0417
+USUK-hl-l30-lori4k,wavey-rt (Adaptive RLNC),2,360,134.1,135.2,65.01,0.1619,0.0437
+USUK-hl-l35-lori4k,wavey-rt (Adaptive RLNC),2,360,134.3,135.2,79.23,0.1754,0.0507
+USUK-hl-l40-lori4k,wavey-rt (Adaptive RLNC),13,360,134.3,136.2,101.93,0.2013,0.0756
+USUK-hl-l50-lori4k,wavey-rt (Adaptive RLNC),58,360,135.9,137.3,146.44,0.2505,0.1363

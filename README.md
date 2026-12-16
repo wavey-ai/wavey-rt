@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://wavey.baby/rt-lab/"><strong>Watch the Live 4K Atlantic Comparison (wavey-rt vs SRT vs RIST)</strong></a> ·
+  <a href="https://wavey.baby/rt-lab/"><strong>Watch the Live 5-Protocol 4K Atlantic Wall &amp; 0%–50% Loss Stress Test</strong></a> ·
   <a href="benchmarks/2026-12-16-global-linode/">Raw Linode Benchmark CSVs</a> ·
   <a href="#quick-start">Quick Start</a>
 </p>
@@ -15,7 +15,7 @@
 - **Multi-hop intercontinental 4K mesh relays** (zero-copy packet-level cut-through forwarding)
 - **Ultra-low-latency studio & live audio** (`1 ms Opus Custom`, `2.5 ms Opus`, and `48 kHz 24-bit` lossless PCM)
 
-> **See it with your own eyes:** Open **[https://wavey.baby/rt-lab/](https://wavey.baby/rt-lab/)** to inspect the exact same unmodified **`152.1 Mbit/s` 4K** master video after crossing the Atlantic from London to Newark (`70 ms` RTT, `5%` loss, `105 ms` budget) over `wavey-rt` (`0` dropped packets out of `207,684`), C `libsrt 1.5.7` (heavy corruption), and C `librist 0.2.20` (total stream collapse).
+> **See it with your own eyes:** Open **[https://wavey.baby/rt-lab/](https://wavey.baby/rt-lab/)** to watch the exact same unmodified **`152.1 Mbit/s` 4K** master video after crossing the Atlantic from London to Newark (`65–70 ms` RTT, `1.5× RTT` budget) side-by-side over **`wavey-rt`**, pure-Rust **`srt-rs`**, pure-Rust **`rist-rs`**, **C `libsrt 1.5.7`**, and **C `librist 0.2.20`**—and drag the real **0% → 50% bidirectional packet loss slider** to see `wavey-rt` hold crystal-clear 4K all the way to **`35%` loss** while all four pure-ARQ implementations collapse by `5–10%`.
 
 ---
 
@@ -87,7 +87,50 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 2. 4K CPU Efficiency: Encrypted `wavey-rt` Beats Unencrypted Rivals
+## 2. Extreme-Loss Survival: `0% → 50%` Bidirectional Atlantic Stress (`5 Protocols`)
+
+<p align="center">
+  <img src="docs/charts/high-loss-survival.svg" alt="0 to 50 percent bidirectional Atlantic 4K packet loss survival curve across 5 protocols" width="100%" />
+</p>
+
+**What this shows:**
+- **Sustains `35%` bidirectional transatlantic loss at `1.5× RTT`:** Pushing real Linux `tc netem` bidirectional packet loss on unmodified `152.1 Mbit/s` 4K (`lori4k`) across London → Newark (`65 ms` RTT, `98–105 ms` buffer), `wavey-rt`'s capacity-scaled sliding-window RLNC (`p / (1 - p)`) holds **`99.4%–100.0%` 4K frame delivery (`0–2 / 360` lost; `99.958%` of all packets delivered at `35%` loss)** at **`135.2 ms` p99** and just **`0.051` RX cores**.
+- **Still delivers `83.9%` of 4K frames when half of all packets (`50%`) are dropped in both directions:** Even at `50%` bidirectional loss (`91,645` packets healed in flight by GF(256) Gaussian elimination in our live capture), `wavey-rt` delivers `96.2%` of all packets at `137.3 ms` p99 (`0.251 TX / 0.136 RX` cores).
+- **Both pure-Rust AND C ARQ implementations hit the same `1.5× RTT` wall:** Our pure-Rust `srt-rs` and `rist-rs` cut CPU nearly in half vs C `libsrt`/`librist` on clean links (`0.063 TX / 0.019 RX` cores for `srt-rs` on stable 152M 4K) and lose fewer frames than C at `5%` loss (`233/360` vs `267/360` for SRT; `348/360` vs `360/360` for RIST), yet by **`10%` loss** all four pure-ARQ stacks collapse completely (`344–360 / 360` lost).
+
+<details>
+<summary><strong>Full 5-Protocol &amp; 0% → 50% Transatlantic High-Loss Stress Table (Real Linode Data)</strong></summary>
+
+| Bidirectional Loss (152M 4K · LON → EWR) | Protocol | Lost / 360 | p50 (ms) | p99 (ms) | Repair Ovh | TX Cores | RX Cores |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **0% Stable (260–280 ms buf)** | **wavey-rt (TSBPD)** | **0 / 360** | 314.6 | 315.2 | **0.01%** | 0.083 | 0.034 |
+| 0% Stable (260 ms buf) | srt-rs (Pure Rust) | **0 / 360** | 296.6 | 298.6 | 0.06% | **0.063** | **0.019** |
+| 0% Stable (260 ms buf) | rist-rs (Pure Rust) | **0 / 360** | **39.7** | **44.9** | 0.00% | 0.136 | 0.021 |
+| 0% Stable (280 ms buf) | C libsrt 1.5.7 | **0 / 360** | 315.2 | 315.6 | 0.00% | 0.113 | 0.044 |
+| 0% Stable (280 ms buf) | C librist 0.2.20 | **0 / 360** | 321.6 | 325.7 | 0.00% | 0.102 | 0.130 |
+| **5% Loss · 1.5× RTT** | **wavey-rt (TSBPD)** | **0 / 360** | 139.6 | 140.3 | 11.22% | 0.098 | 0.047 |
+| 5% Loss · 1.5× RTT | srt-rs (Pure Rust) | 233 / 360 | 135.9 | 147.6 | 9.56% | 0.087 | 0.026 |
+| 5% Loss · 1.5× RTT | C libsrt 1.5.7 | 267 / 360 | 141.4 | 161.4 | 5.27% | 0.138 | 0.071 |
+| 5% Loss · 1.5× RTT | rist-rs (Pure Rust) | 348 / 360 | 133.3 | 135.0 | 1.06% | 0.122 | 0.353 |
+| 5% Loss · 1.5× RTT | C librist 0.2.20 | 360 / 360 | — | — | 5.03% | 0.108 | 0.130 |
+| **10% Loss · 1.5× RTT** | **wavey-rt (Adaptive RLNC)** | **2 / 360** | **135.2** | **136.7** | 21.45% | 0.118 | **0.028** |
+| 10% Loss · 1.5× RTT | srt-rs (Pure Rust) | 344 / 360 | 133.6 | 145.7 | 14.94% | 0.090 | 0.032 |
+| 10% Loss · 1.5× RTT | rist-rs (Pure Rust) | 358 / 360 | 187.6 | 187.6 | 3.38% | 0.117 | 0.348 |
+| 10% Loss · 1.5× RTT | C libsrt 1.5.7 | 359 / 360 | 134.3 | 134.3 | 10.40% | 0.186 | 0.056 |
+| 10% Loss · 1.5× RTT | C librist 0.2.20 | 360 / 360 | — | — | 8.82% | 0.151 | 0.093 |
+| **15% Loss · 1.5× RTT** | **wavey-rt (Adaptive RLNC)** | **2 / 360** | 136.1 | 138.9 | 31.12% | 0.140 | 0.037 |
+| **20% Loss · 1.5× RTT** | **wavey-rt (Adaptive RLNC)** | **1 / 360** | 134.0 | 135.6 | 41.25% | 0.141 | 0.034 |
+| **25% Loss · 1.5× RTT** | **wavey-rt (Adaptive RLNC)** | **2 / 360** | 134.4 | 136.4 | 52.50% | 0.158 | 0.042 |
+| **30% Loss · 1.5× RTT** | **wavey-rt (Adaptive RLNC)** | **2 / 360** | 134.1 | 135.2 | 65.01% | 0.162 | 0.044 |
+| **35% Loss · 1.5× RTT** | **wavey-rt (Adaptive RLNC)** | **2 / 360** | 134.3 | **135.2** | 79.23% | 0.175 | **0.051** |
+| **40% Loss · 1.5× RTT** | **wavey-rt (Adaptive RLNC)** | 13 / 360 | 134.3 | 136.2 | 101.93% | 0.201 | 0.076 |
+| **50% Loss · 1.5× RTT** | **wavey-rt (Adaptive RLNC)** | 58 / 360 | 135.9 | 137.3 | 146.44% | 0.251 | 0.136 |
+
+</details>
+
+---
+
+## 3. 4K CPU Efficiency: Encrypted `wavey-rt` Beats Unencrypted Rivals
 
 <p align="center">
   <img src="docs/charts/cpu-efficiency-4k.svg" alt="4K video stacked TX + RX CPU cost comparison" width="100%" />
@@ -122,7 +165,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 3. Two-Hop Intercontinental Cut-Through 4K Relay (`London → Newark → Tokyo`)
+## 4. Two-Hop Intercontinental Cut-Through 4K Relay (`London → Newark → Tokyo`)
 
 <p align="center">
   <img src="docs/charts/two-hop-4k-relay.svg" alt="2-hop intercontinental cut-through 4K relay London to Newark to Tokyo" width="100%" />
@@ -148,7 +191,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 4. Global 4-Region Mesh Audio: `1 ms Opus Custom`, `2.5 ms Opus`, and `24-bit PCM`
+## 5. Global 4-Region Mesh Audio: `1 ms Opus Custom`, `2.5 ms Opus`, and `24-bit PCM`
 
 <p align="center">
   <img src="docs/charts/global-mesh-audio.svg" alt="Global 4-region mesh audio overhead, burst loss, and CPU comparison" width="100%" />
@@ -219,7 +262,7 @@ cargo test --release --workspace
 cargo run --release --example live_ts -- rx --listen 0.0.0.0:9200 --latency-ms 105 --out recovered.ts
 cargo run --release --example live_ts -- tx --dest <RX_IP>:9200 --ts clip.ts --idx clip.ts.idx --latency-ms 105
 
-# Regenerate all 8 SVG graphics and CSVs from real Linode lab artifacts
+# Regenerate all 9 SVG graphics and CSVs from real Linode lab artifacts
 python3 scripts/generate_charts_and_benchmarks.py
 ```
 

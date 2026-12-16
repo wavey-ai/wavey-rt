@@ -125,10 +125,13 @@ def load_tb(run_id: str, cid: str) -> dict:
     elif "retransmitted_packets" in ts and "sent_packets" in ts:
         orig = max(1, ts["sent_packets"] - ts["retransmitted_packets"])
         ovh = 100.0 * ts["retransmitted_packets"] / orig
+    elif "retransmits" in ts and "sent_packets" in ts:
+        ovh = 100.0 * ts.get("retransmits", 0) / max(1, ts["sent_packets"])
     elif "units_sent" in ts and "retransmits" in ts:
         ovh = 100.0 * (ts.get("retransmits", 0) + ts.get("fec_packets_sent", 0)) / max(1, ts["units_sent"])
     elif "packets_sent" in ts and "retransmits" in ts:
-        ovh = 100.0 * (ts.get("retransmits", 0) + ts.get("fec_packets_sent", 0)) / max(1, ts["packets_sent"])
+        orig = max(1, ts["packets_sent"] - ts.get("retransmits", 0))
+        ovh = 100.0 * (ts.get("retransmits", 0) + ts.get("fec_packets_sent", 0)) / orig
     else:
         ovh = 0.0
     lat = rx.get("frame_latency_ms") or rx.get("unit_latency_ms") or {}
@@ -583,6 +586,140 @@ def make_tight_cliff_and_jitter(d: dict) -> str:
     return "\n".join(s) + "\n"
 
 
+def make_high_loss_survival(d: dict, hl: dict) -> str:
+    W, H = 1040, 452
+    s = svg_open(W, H)
+    s.append('<text x="32" y="38" fill="#f8fafc" font-size="19" font-weight="700">Extreme-Loss Atlantic Stress: 0% → 50% Bidirectional Loss (152M 4K)</text>')
+    s.append('<text x="32" y="59" fill="#94a3b8" font-size="12.2">London → Newark (65–70 ms RTT, 1.5× RTT buffer) · Real Linux tc-netem bidirectional loss · Interactive slider: wavey.baby/rt-lab</text>')
+    s.append(badge(774, 22, "SUSTAINS 35% LOSS @ 1.5× RTT", "#064e3b", C_WRT, "#6ee7b7", 234))
+
+    # Legend strip
+    lx, ly = 32, 84
+    leg = [
+        ("wavey-rt (Adaptive RLNC)", C_WRT),
+        ("srt-rs (Pure Rust)", C_MESH),
+        ("C libsrt 1.5.7", C_SRT),
+        ("rist-rs (Pure Rust)", C_RQ),
+        ("C librist 0.2.20", C_RIST),
+    ]
+    for name, col in leg:
+        s.append(f'<rect x="{lx}" y="{ly - 9}" width="12" height="12" rx="2.5" fill="{col}"/>')
+        s.append(f'<text x="{lx + 17}" y="{ly + 1}" fill="{TEXT}" font-size="11.5" font-weight="600">{esc(name)}</text>')
+        lx += len(name) * 7.2 + 28
+
+    # LEFT PANEL: 5-Protocol Survival Curve (x: 32..638, w: 606)
+    s.append(f'<rect x="32" y="98" width="606" height="316" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.1"/>')
+    s.append('<text x="50" y="123" fill="#f8fafc" font-size="13.2" font-weight="700">4K Frame Survival (% of 360 Frames Delivered)</text>')
+    s.append(badge(478, 106, "99.96% PKTS @ 35%", "#064e3b", C_WRT, "#6ee7b7", 146))
+
+    ml, mt, pw, ph = 82, 148, 534, 214
+    x_of = lambda pct: ml + (pct / 50.0) * pw
+    y_of = lambda surv: mt + ph - (surv / 100.0) * ph
+
+    for p in (0, 25, 50, 75, 100):
+        y = y_of(p)
+        s.append(f'<line x1="{ml}" y1="{y:.1f}" x2="{ml + pw}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
+        s.append(f'<text x="{ml - 8}" y="{y + 4:.1f}" fill="{DIM}" font-size="10.2" text-anchor="end" class="mono">{p}%</text>')
+
+    for xp in (0, 10, 20, 30, 40, 50):
+        x = x_of(xp)
+        s.append(f'<line x1="{x:.1f}" y1="{mt}" x2="{x:.1f}" y2="{mt + ph}" stroke="{GRID}" stroke-width="0.7" stroke-dasharray="3 3"/>')
+        s.append(f'<text x="{x:.1f}" y="{mt + ph + 18}" fill="{TEXT}" font-size="10.5" font-weight="600" text-anchor="middle" class="mono">{xp}%</text>')
+
+    x35 = x_of(35)
+    s.append(f'<rect x="{ml}" y="{mt}" width="{x35 - ml:.1f}" height="{ph}" fill="{C_WRT}" fill-opacity="0.06"/>')
+    s.append(f'<line x1="{x35:.1f}" y1="{mt}" x2="{x35:.1f}" y2="{mt + ph}" stroke="{C_WRT}" stroke-opacity="0.55" stroke-width="1.2" stroke-dasharray="4 3"/>')
+    s.append(f'<text x="{x35 - 6:.1f}" y="{mt + 34}" fill="{C_WRT_LT}" font-size="10" font-weight="700" text-anchor="end" class="mono">35% SUSTAINED</text>')
+    s.append(f'<text x="{x35 - 6:.1f}" y="{mt + 48}" fill="{SUB}" font-size="9.5" text-anchor="end" class="mono">2/360 lost · 0.051 RXc</text>')
+
+    def surv(row: dict) -> float:
+        return max(0.0, 100.0 * (1.0 - row["lost"] / max(1, row["expected"])))
+
+    arq_series = [
+        ([(0, surv(hl["s_srt_rs"])), (5, surv(hl["t_srt_rs"])), (10, surv(hl["l10_srt_rs"]))], C_MESH, "5 3"),
+        ([(0, surv(d["usuk_s_srt"])), (5, surv(d["usuk_t_srt"])), (10, surv(hl["l10_srt"]))], C_SRT, "5 3"),
+        ([(0, surv(hl["s_rist_rs"])), (5, surv(hl["t_rist_rs"])), (10, surv(hl["l10_rist_rs"]))], C_RQ, "2 2"),
+        ([(0, surv(d["usuk_s_rist"])), (5, surv(d["usuk_t_rist"])), (10, surv(hl["l10_rist"]))], C_RIST, "2 2"),
+    ]
+    for pts, col, dash in arq_series:
+        pstr = " ".join(f"{x_of(x):.1f},{y_of(y):.1f}" for x, y in pts)
+        s.append(f'<polyline fill="none" stroke="{col}" stroke-width="2" stroke-dasharray="{dash}" points="{pstr}"/>')
+        for x, y in pts:
+            s.append(f'<circle cx="{x_of(x):.1f}" cy="{y_of(y):.1f}" r="3.2" fill="{col}" stroke="{BG}" stroke-width="1"/>')
+
+    s.append(f'<rect x="{x_of(11.5):.1f}" y="{y_of(46):.1f}" width="178" height="58" rx="6" fill="{BG}" stroke="#7f1d1d" stroke-width="1"/>')
+    s.append(f'<text x="{x_of(11.5) + 10:.1f}" y="{y_of(46) + 17:.1f}" fill="#fca5a5" font-size="10.2" font-weight="700">All 4 pure-ARQ dead @ 10%</text>')
+    s.append(f'<text x="{x_of(11.5) + 10:.1f}" y="{y_of(46) + 33:.1f}" fill="{SUB}" font-size="9.3" class="mono">srt-rs 344 · libsrt 359/360</text>')
+    s.append(f'<text x="{x_of(11.5) + 10:.1f}" y="{y_of(46) + 48:.1f}" fill="{SUB}" font-size="9.3" class="mono">rist-rs 358 · librist 360/360</text>')
+
+    wrt_pts = [
+        (0, surv(d["usuk_s_tsbpd"])),
+        (5, surv(d["usuk_t_wrt"])),
+        *[(p, surv(hl[f"l{p}"])) for p in (10, 15, 20, 25, 30, 35, 40, 50)],
+    ]
+    wrt_line = " ".join(f"{x_of(x):.1f},{y_of(y):.1f}" for x, y in wrt_pts)
+    s.append(f'<polyline fill="none" stroke="{C_WRT}" stroke-width="3.2" points="{wrt_line}"/>')
+    for x, y in wrt_pts:
+        col = C_WRT_LT if y >= 99.0 else (C_SRT_LT if y >= 90.0 else C_RIST_LT)
+        s.append(f'<circle cx="{x_of(x):.1f}" cy="{y_of(y):.1f}" r="4.2" fill="{col}" stroke="{BG}" stroke-width="1.4"/>')
+
+    s40 = surv(hl["l40"])
+    s50 = surv(hl["l50"])
+    s.append(f'<text x="{x_of(40) + 7:.1f}" y="{y_of(s40) - 6:.1f}" fill="{C_SRT_LT}" font-size="10" font-weight="700" class="mono">{s40:.1f}%</text>')
+    s.append(f'<text x="{x_of(50) - 6:.1f}" y="{y_of(s50) + 16:.1f}" fill="{C_RIST_LT}" font-size="10" font-weight="700" text-anchor="end" class="mono">{s50:.1f}% @ 50%</text>')
+    s.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="{BORDER}" stroke-width="1.3"/>')
+    s.append(f'<text x="{ml + pw / 2:.1f}" y="{mt + ph + 36}" fill="{SUB}" font-size="10.5" text-anchor="middle">Bidirectional Packet Loss (%)</text>')
+
+    # RIGHT PANEL: wavey-rt Repair Overhead vs Shannon p/(1-p) + RX CPU (x: 656..1008, w: 352)
+    s.append(f'<rect x="656" y="98" width="352" height="316" rx="10" fill="{CARD}" stroke="{BORDER}" stroke-width="1.1"/>')
+    s.append('<text x="674" y="123" fill="#f8fafc" font-size="13.2" font-weight="700">RLNC Overhead &amp; RX CPU Scaling</text>')
+    s.append(badge(898, 106, "0.05c @ 35%", "#0e3a4a", C_MESH, "#a5f3fc", 98))
+
+    rml, rmt, rpw, rph = 708, 148, 278, 214
+    rmax = 160.0
+    for i in range(5):
+        v = int(rmax * i / 4)
+        y = rmt + rph - rph * i / 4
+        s.append(f'<line x1="{rml}" y1="{y:.1f}" x2="{rml + rpw}" y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>')
+        s.append(f'<text x="{rml - 7}" y="{y + 4:.1f}" fill="{DIM}" font-size="10" text-anchor="end" class="mono">{v}%</text>')
+
+    bars = [
+        ("5%", d["usuk_t_wrt"]["ovh"], d["usuk_t_wrt"]["rx_cores"]),
+        ("10%", hl["l10"]["ovh"], hl["l10"]["rx_cores"]),
+        ("20%", hl["l20"]["ovh"], hl["l20"]["rx_cores"]),
+        ("30%", hl["l30"]["ovh"], hl["l30"]["rx_cores"]),
+        ("35%", hl["l35"]["ovh"], hl["l35"]["rx_cores"]),
+        ("40%", hl["l40"]["ovh"], hl["l40"]["rx_cores"]),
+        ("50%", hl["l50"]["ovh"], hl["l50"]["rx_cores"]),
+    ]
+    bw = 26.0
+    bgap = 12.0
+    bx0 = rml + (rpw - (len(bars) * bw + (len(bars) - 1) * bgap)) / 2
+    shannon_pts = []
+    for i, (lbl, ovh, rxc) in enumerate(bars):
+        bx = bx0 + i * (bw + bgap)
+        bh = max(4.0, (ovh / rmax) * rph)
+        by = rmt + rph - bh
+        pct_num = int(lbl[:-1])
+        sh = 100.0 * pct_num / (100.0 - pct_num)
+        shannon_pts.append((bx + bw / 2, rmt + rph - (sh / rmax) * rph))
+        fill = "url(#emeraldGrad)" if pct_num <= 35 else ("url(#amberGrad)" if pct_num == 40 else "url(#redGrad)")
+        s.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3.5" fill="{fill}"/>')
+        s.append(f'<text x="{bx + bw / 2:.1f}" y="{by - 5:.1f}" fill="{TEXT}" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">{ovh:.0f}%</text>')
+        s.append(f'<text x="{bx + bw / 2:.1f}" y="{rmt + rph + 16:.1f}" fill="{TEXT}" font-size="9.8" font-weight="600" text-anchor="middle" class="mono">{lbl}</text>')
+        s.append(f'<text x="{bx + bw / 2:.1f}" y="{rmt + rph + 29:.1f}" fill="{C_MESH}" font-size="8.6" text-anchor="middle" class="mono">{rxc:.2f}c</text>')
+
+    sh_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in shannon_pts)
+    s.append(f'<polyline fill="none" stroke="#f8fafc" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="4 3" points="{sh_str}"/>')
+    s.append(f'<line x1="{rml}" y1="{rmt + rph}" x2="{rml + rpw}" y2="{rmt + rph}" stroke="{BORDER}" stroke-width="1.3"/>')
+    s.append(f'<text x="{rml + 4}" y="{rmt + 16}" fill="#cbd5e1" font-size="9.3" class="mono">- - Shannon bound p/(1-p)</text>')
+    s.append(f'<text x="{rml + rpw / 2:.1f}" y="{rmt + rph + 43}" fill="{C_MESH}" font-size="9.5" text-anchor="middle" class="mono">Bottom row = Newark RX CPU cores</text>')
+
+    s.append('<text x="32" y="438" fill="#94a3b8" font-size="11">All 5 protocols measured on dedicated AMD EPYC (0.0% steal). Even at 50% bidirectional loss, wavey-rt delivers 96.2% of packets at 137.3 ms p99.</text>')
+    s.append('</svg>')
+    return "\n".join(s) + "\n"
+
+
 def make_cpu_efficiency(d: dict) -> str:
     W, H = 1040, 444
     s = svg_open(W, H)
@@ -859,6 +996,18 @@ def main() -> None:
         "sete_rq": load_tb("wrt-20261216a", "NT-SetE-j5-rtt30-l1-160M-raptorq"),
     }
 
+    hl = {
+        "s_srt_rs": load_tb("wrt-rust-cap-20261216", "USUK-stable-lori4k-srt-rs"),
+        "s_rist_rs": load_tb("wrt-rust-cap-20261216", "USUK-stable-lori4k-rist-rs"),
+        "t_srt_rs": load_tb("wrt-rust-cap-20261216", "USUK-tight1.5x-l5-lori4k-srt-rs"),
+        "t_rist_rs": load_tb("wrt-rust-cap-20261216", "USUK-tight1.5x-l5-lori4k-rist-rs"),
+        "l10_srt_rs": load_tb("wrt-rust-l10-20261216", "USUK-hl-l10-lori4k-srt-rs"),
+        "l10_rist_rs": load_tb("wrt-rust-l10-20261216", "USUK-hl-l10-lori4k-rist-rs"),
+        "l10_srt": load_tb("wrt-rust-l10-20261216", "USUK-hl-l10-lori4k-srt"),
+        "l10_rist": load_tb("wrt-rust-l10-20261216", "USUK-hl-l10-lori4k-librist"),
+        **{f"l{p}": load_tb("wrt-high-loss-20261216", f"USUK-hl-l{p}-lori4k-wavey-rt") for p in (10, 15, 20, 25, 30, 35, 40, 50)},
+    }
+
     gdata = json.loads((DATA / "wrt-global-mesh-20261216/global-mesh-results.json").read_text())
     gmap = {(r["label"], r["proto"]): r for r in gdata["results"]}
 
@@ -870,12 +1019,13 @@ def main() -> None:
         "hop2_clean_p50": gmap[("2Hop4K-LonNewTok-clean", "wavey-rt")]["rx"]["p50_ms"],
     }
 
-    # Write all 8 cohesive visual SVGs
+    # Write all 9 cohesive visual SVGs
     (CHARTS / "hero-scorecard.svg").write_text(make_hero_scorecard(hero_metrics))
     (CHARTS / "feature-matrix.svg").write_text(make_feature_matrix(d, gmap))
     (CHARTS / "how-it-works.svg").write_text(make_how_it_works())
     (CHARTS / "global-mesh-map.svg").write_text(make_global_mesh_map())
     (CHARTS / "usuk-tight-cliff.svg").write_text(make_tight_cliff_and_jitter(d))
+    (CHARTS / "high-loss-survival.svg").write_text(make_high_loss_survival(d, hl))
     (CHARTS / "cpu-efficiency-4k.svg").write_text(make_cpu_efficiency(d))
     (CHARTS / "two-hop-4k-relay.svg").write_text(make_two_hop_4k(gmap))
     (CHARTS / "global-mesh-audio.svg").write_text(make_global_audio(gmap))
@@ -947,7 +1097,29 @@ def main() -> None:
                 f"{row['ovh']:.2f}", f"{row['tx_cores']:.4f}", f"{row['rx_cores']:.4f}",
             ])
 
-    print("Generated all 8 publication-grade SVG graphics cleanly!")
+    hl_rows = [
+        ("USUK-stable-lori4k", "srt-rs (Pure Rust)", hl["s_srt_rs"]),
+        ("USUK-stable-lori4k", "rist-rs (Pure Rust)", hl["s_rist_rs"]),
+        ("USUK-tight1.5x-l5-lori4k", "srt-rs (Pure Rust)", hl["t_srt_rs"]),
+        ("USUK-tight1.5x-l5-lori4k", "rist-rs (Pure Rust)", hl["t_rist_rs"]),
+        ("USUK-hl-l10-lori4k", "srt-rs (Pure Rust)", hl["l10_srt_rs"]),
+        ("USUK-hl-l10-lori4k", "rist-rs (Pure Rust)", hl["l10_rist_rs"]),
+        ("USUK-hl-l10-lori4k", "C libsrt 1.5.7", hl["l10_srt"]),
+        ("USUK-hl-l10-lori4k", "C librist 0.2.20", hl["l10_rist"]),
+        *[(f"USUK-hl-l{p}-lori4k", "wavey-rt (Adaptive RLNC)", hl[f"l{p}"]) for p in (10, 15, 20, 25, 30, 35, 40, 50)],
+    ]
+    with (BENCH_OUT / "high-loss-and-rust-usuk.csv").open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["scenario", "proto", "lost", "expected", "p50_ms", "p99_ms", "overhead_pct", "tx_cores", "rx_cores"])
+        for sc, pr, row in hl_rows:
+            w.writerow([
+                sc, pr, row["lost"], row["expected"],
+                "" if row["p50"] is None else f"{row['p50']:.1f}",
+                "" if row["p99"] is None else f"{row['p99']:.1f}",
+                f"{row['ovh']:.2f}", f"{row['tx_cores']:.4f}", f"{row['rx_cores']:.4f}",
+            ])
+
+    print("Generated all 9 publication-grade SVG graphics cleanly!")
 
 
 if __name__ == "__main__":
