@@ -20,6 +20,8 @@ pub struct Pacer {
     quantum_us: u64,
     /// Ideal next departure time in nanoseconds (monotonic µs × 1000).
     ideal_ns: Option<u64>,
+    last_us: u64,
+    burst: u32,
 }
 
 impl Pacer {
@@ -28,6 +30,8 @@ impl Pacer {
             rate_bps,
             quantum_us,
             ideal_ns: None,
+            last_us: 0,
+            burst: 0,
         }
     }
 
@@ -59,6 +63,9 @@ impl Pacer {
         if self.rate_bps == 0 {
             return true;
         }
+        if self.last_us == now_us && self.burst >= MAX_BURST {
+            return false;
+        }
         let Some(ideal) = self.ideal_ns else {
             return true;
         };
@@ -75,9 +82,18 @@ impl Pacer {
         }
         let now_ns = now_us.saturating_mul(1_000);
         let step_ns = ((wire_bytes as u128) * 1_000_000_000 / self.rate_bps as u128) as u64;
+        if now_us != self.last_us {
+            self.burst = 0;
+            self.last_us = now_us;
+        }
+        self.burst += 1;
+        // Preserve a bounded amount of credit when a timer wakes late.
+        // A zero quantum never borrows from the previous burst.
+        let lead = self.max_lead_ns();
         let base = match self.ideal_ns {
-            Some(ideal) if ideal > now_ns.saturating_sub(self.max_lead_ns()) => ideal,
-            _ => now_ns,
+            Some(ideal) if lead != 0 => ideal.max(now_ns.saturating_sub(lead)),
+            Some(ideal) => ideal.max(now_ns),
+            None => now_ns,
         };
         self.ideal_ns = Some(base.saturating_add(step_ns.max(1)));
     }
@@ -101,6 +117,8 @@ impl Pacer {
         if self.rate_bps == 0 {
             return now_us;
         }
+        let now_us =
+            now_us.saturating_add(u64::from(self.last_us == now_us && self.burst >= MAX_BURST));
         match self.ideal_ns {
             None => now_us,
             Some(ideal) => ideal.div_ceil(1_000).max(now_us),
@@ -114,6 +132,8 @@ impl Pacer {
         if self.rate_bps == 0 {
             return now_us;
         }
+        let now_us =
+            now_us.saturating_add(u64::from(self.last_us == now_us && self.burst >= MAX_BURST));
         match self.ideal_ns {
             None => now_us,
             Some(ideal) => ideal

@@ -264,7 +264,6 @@ fn run_tx_stdin(
     let t0 = Instant::now();
     let end_at = duration_s.map(|s| t0 + Duration::from_secs(s));
     let mut frame_no = 0u32;
-    let mut part = 0u16;
     loop {
         if let Some(end) = end_at {
             if Instant::now() >= end {
@@ -280,8 +279,8 @@ fn run_tx_stdin(
                 Instant::now(),
                 cid,
                 frame_no,
-                part,
                 0,
+                1,
                 Priority::Ref,
                 &buf[..n],
             )
@@ -290,11 +289,7 @@ fn run_tx_stdin(
             engine.service(Instant::now())?;
             let _ = poll.poll(events, Some(Duration::from_micros(500)));
         }
-        part = part.wrapping_add(1);
-        if part >= 64 {
-            part = 0;
-            frame_no = frame_no.wrapping_add(1);
-        }
+        frame_no = frame_no.wrapping_add(1);
         engine.service(Instant::now())?;
     }
     Ok(())

@@ -9,7 +9,8 @@
 pub mod mesh;
 
 pub use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, FecMode, Priority, SessionConfig, SessionCrypto, SessionStats,
+    DeliveredPacket, DeliveryMode, FecMode, Priority, SendError, SessionConfig, SessionCrypto,
+    SessionStats,
 };
 pub use wavey_rt_mio::Engine;
 

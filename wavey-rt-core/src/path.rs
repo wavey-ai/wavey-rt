@@ -142,6 +142,13 @@ impl PathManager {
         }
     }
 
+    pub(crate) fn sent_duplicate(&mut self, id: u8, now_us: u64) {
+        if let Some(p) = self.paths.iter_mut().find(|p| p.id == id) {
+            p.packets_tx += 1;
+            p.last_tx_us = now_us;
+        }
+    }
+
     pub fn peer_of(&self, path_id: u8) -> Option<SocketAddr> {
         self.paths.iter().find(|p| p.id == path_id).map(|p| p.peer)
     }
@@ -216,11 +223,13 @@ impl PathManager {
         let p0 = self.paths[chosen.0].id;
         self.paths[chosen.0].last_tx_us = now_us;
         self.paths[chosen.0].packets_tx += 1;
-        let p1 = chosen.1.map(|idx| {
-            self.paths[idx].last_tx_us = now_us;
-            self.paths[idx].packets_tx += 1;
-            self.paths[idx].id
-        });
+        let p1 = chosen
+            .1
+            .filter(|&i| {
+                self.paths[i].active
+                    && now_us.saturating_sub(self.paths[i].last_rx_us) <= self.idle_timeout_us
+            })
+            .map(|idx| self.paths[idx].id);
         (p0, p1)
     }
 }

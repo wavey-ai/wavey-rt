@@ -92,7 +92,7 @@ pub fn seq_lt(a: u32, b: u32) -> bool {
 
 /// Encodes one sliding-window RLNC repair symbol covering `win_base..win_base+win_len`
 /// directly into `out` without allocating. Returns the exact written symbol
-/// length (`META_PREFIX_LEN + max_payload_len`), or `None` if no packets exist
+/// length (`META_PREFIX_LEN + max_payload_len`), or `None` if any source is missing
 /// in the window or `out` is too small.
 pub fn encode_repair<'a, F>(
     win_base: u32,
@@ -104,22 +104,19 @@ pub fn encode_repair<'a, F>(
 where
     F: FnMut(u32) -> Option<(SourceMeta, &'a [u8])>,
 {
-    let w = (win_len as usize).min(MAX_WINDOW);
-    if w == 0 || out.len() < META_PREFIX_LEN {
+    let w = win_len as usize;
+    if !(1..=MAX_WINDOW).contains(&w) {
         return None;
     }
-    // Pass 1: find maximum symbol length across available source packets.
-    let mut max_pay = 0usize;
-    let mut found = 0usize;
+    // Every advertised coefficient must have a corresponding source.
+    let mut max_pay = 0;
     for i in 0..w {
-        if let Some((meta, pay)) = get_src(win_base.wrapping_add(i as u32)) {
-            let plen = (meta.payload_len as usize).min(pay.len());
-            max_pay = max_pay.max(plen);
-            found += 1;
+        let (meta, pay) = get_src(win_base.wrapping_add(i as u32))?;
+        let plen = meta.payload_len as usize;
+        if plen > MAX_PAYLOAD_LEN || plen > pay.len() {
+            return None;
         }
-    }
-    if found == 0 {
-        return None;
+        max_pay = max_pay.max(plen);
     }
     let sym_len = META_PREFIX_LEN + max_pay;
     if out.len() < sym_len {
@@ -131,9 +128,10 @@ where
     let mut prefix = [0u8; META_PREFIX_LEN];
     for i in 0..w {
         let seq = win_base.wrapping_add(i as u32);
-        let Some((meta, pay)) = get_src(seq) else {
-            continue;
-        };
+        let (meta, pay) = get_src(seq)?;
+        if meta.payload_len as usize > pay.len().min(max_pay) {
+            return None;
+        }
         let coeff = coeff_for(seed, i as u16);
         let plen = (meta.payload_len as usize).min(pay.len());
         meta.encode_prefix(&mut prefix);
@@ -456,8 +454,11 @@ impl FecDecoder {
         E: FnMut(u32) -> bool,
         R: FnMut(u32, SourceMeta, &[u8]),
     {
-        let w = (win_len as usize).min(MAX_WINDOW);
-        if w == 0 || symbol.len() < META_PREFIX_LEN || symbol.len() > MAX_SYMBOL_LEN {
+        let w = win_len as usize;
+        if !(1..=MAX_WINDOW).contains(&w)
+            || symbol.len() < META_PREFIX_LEN
+            || symbol.len() > MAX_SYMBOL_LEN
+        {
             return 0;
         }
 
@@ -465,7 +466,10 @@ impl FecDecoder {
         self.missing_scratch.clear();
         for i in 0..w {
             let seq = win_base.wrapping_add(i as u32);
-            if get_src(seq).is_some() {
+            if let Some((m, p)) = get_src(seq) {
+                if m.payload_len as usize > p.len().min(symbol.len() - META_PREFIX_LEN) {
+                    return 0;
+                }
                 continue;
             }
             if is_expired(seq) {
@@ -513,7 +517,10 @@ impl FecDecoder {
                 return 0;
             };
             let plen = meta.payload_len as usize;
-            if META_PREFIX_LEN + plen > self.fast_buf.len() || plen > MAX_PAYLOAD_LEN {
+            if meta.frag_idx >= meta.frag_count
+                || META_PREFIX_LEN + plen > self.fast_buf.len()
+                || plen > MAX_PAYLOAD_LEN
+            {
                 return 0;
             }
             // Copy payload out of fast_buf so we can cascade into self.pivots.
@@ -599,7 +606,10 @@ impl FecDecoder {
                 let solved_seq = cur.terms[0].0;
                 if let Some(meta) = SourceMeta::decode_prefix(&cur.data) {
                     let plen = meta.payload_len as usize;
-                    if META_PREFIX_LEN + plen <= cur.data.len() && plen <= MAX_PAYLOAD_LEN {
+                    if meta.frag_idx < meta.frag_count
+                        && META_PREFIX_LEN + plen <= cur.data.len()
+                        && plen <= MAX_PAYLOAD_LEN
+                    {
                         self.recovered_matrix += 1;
                         recovered += 1;
                         on_recovered(
