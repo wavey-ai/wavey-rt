@@ -1366,10 +1366,6 @@ impl Session {
             return false;
         }
         slot.occupied = true;
-        if fec_recovered {
-            // This repair may advance the ACK even after the last source.
-            self.fb_pkts_since += 1;
-        }
         self.buffered += 1;
         self.last_insert_us = now_us;
         slot.dropped = false;
@@ -1782,11 +1778,14 @@ impl Session {
         }
     }
 
-    // Stop periodic traffic after the final ACK. A repeated original or
-    // tail probe makes the receiver acknowledge again if that ACK was lost.
+    // Preserve feedback between video frames and across a lost ACK.
+    // A new source or tail probe restarts feedback after a quiet spell.
     #[inline]
     fn feedback_due(&self) -> bool {
-        self.rcv_init && (self.fb_pkts_since != 0 || !self.holes.is_empty())
+        self.rcv_init
+            && (self.fb_pkts_since != 0
+                || !self.holes.is_empty()
+                || self.next_fb_us.saturating_sub(self.last_insert_us) <= 5 * FEEDBACK_INTERVAL_US)
     }
 
     #[inline]
@@ -2053,7 +2052,8 @@ impl Session {
             advanced = true;
         }
         if advanced {
-            self.fb_pending_immediate = true;
+            // Acknowledge expired gaps even if media has stopped arriving.
+            self.fb_pkts_since = self.fb_pkts_since.max(1);
             self.rcv_contig = self.rcv_start;
             loop {
                 let s = &self.rcv_ring[self.rcv_contig as usize & self.rcv_mask];

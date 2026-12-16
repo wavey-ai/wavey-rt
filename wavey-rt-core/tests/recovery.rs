@@ -218,13 +218,17 @@ fn idle_receiver_sleeps_after_ack_and_replies_to_a_lost_ack_probe() {
     assert_eq!(recv(&mut rx, 2_000), Some(0));
     rx.on_timer(12_000);
     let _lost = packet(&mut rx, 12_000);
-    assert_eq!(rx.next_timeout_us(12_000), None);
-    assert!(rx.on_datagram(50_000, &mut original));
-    rx.on_timer(50_000);
-    let ack = packet(&mut rx, 50_000);
+    for t in [22_000, 32_000, 42_000, 52_000] {
+        rx.on_timer(t);
+        while rx.poll_transmit(t, &mut [0; MAX_DATAGRAM_LEN]).is_some() {}
+    }
+    assert_eq!(rx.next_timeout_us(52_000), None);
+    assert!(rx.on_datagram(70_000, &mut original));
+    rx.on_timer(70_000);
+    let ack = packet(&mut rx, 70_000);
     assert_eq!(
         CommonHeader::decode(&ack).unwrap().pkt_type,
         PacketType::Feedback
     );
-    assert_eq!(rx.next_timeout_us(50_000), None);
+    assert_eq!(rx.next_timeout_us(70_000), None);
 }
