@@ -10,9 +10,9 @@ Both protocols transmit the same 80 Mbit/s 4K 24fps H.264-profile stream (1,316-
 
 Across all six Set C tight-latency cells, `wavey-rt` cuts corrupted or dropped frames from **569** (`libsrt 1.5.7`) to **72** (-87.3%). Across the four tightest `1.5x RTT` cells, `wavey-rt` cuts bad frames from **449** to **3** (-99.3%).
 
-![Real-UDP Set C bad frames comparison](docs/charts/set-c-totals.svg)
+![Real-UDP Set C bad frames comparison](docs/charts/set-c-totals-live.svg)
 
-![Real-UDP per-cell bad frames comparison](docs/charts/set-c-bad-frames.svg)
+![Real-UDP per-cell bad frames comparison](docs/charts/set-c-bad-frames-live.svg)
 
 | Cell (80 Mbit/s, 24 fps, 15 s) | libsrt 1.5.7 bad frames | libsrt overhead | libsrt p99 | wavey-rt bad frames | wavey-rt overhead | wavey-rt p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
