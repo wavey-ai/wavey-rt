@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
 repository.workspace = true
-description = "Sharded non-blocking Runtime, Broadcaster, and sync/async API for wavey-rt"
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/wavey-rt"
+readme = "../README.md"
+description = "Real-time broadcast and mesh media transport runtime, broadcaster, and Rust client SDK (MIT)"
 
 [dependencies]
 crossbeam-queue = "0.3"

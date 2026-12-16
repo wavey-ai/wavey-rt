@@ -6,8 +6,11 @@
 //! - Fan-out [`Broadcaster`] supporting 1-to-N distribution across shards
 //! - Zero-blocking hot path (no `Mutex` touched on the shard turn)
 
+pub mod client;
 pub mod mesh;
 
+pub use client::{ClientConfig, Listener, Receiver, Sender};
+pub use mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 pub use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, Priority, SessionConfig, SessionCrypto, SessionStats,
 };

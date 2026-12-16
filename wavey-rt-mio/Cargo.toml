@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
 repository.workspace = true
-description = "Non-blocking Mio UDP Engine for wavey-rt (batching, multipath, Feistel slab, O(1) timers)"
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/wavey-rt-mio"
+readme = "../README.md"
+description = "Non-blocking Mio UDP engine for wavey-rt (batching, multipath, Feistel slab, O(1) timers)"
 
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }

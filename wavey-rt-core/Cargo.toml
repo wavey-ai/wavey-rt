@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
 repository.workspace = true
-description = "Sans-I/O broadcast-grade real-time video transport core (frame-native, adaptive sliding-window RLNC FEC + coded ARQ, multipath)"
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/wavey-rt-core"
+readme = "../README.md"
+description = "Sans-I/O broadcast-grade real-time video transport core (frame-native, SIMD sliding-window RLNC FEC + coded ARQ, 1-RTT crypto, multipath)"
 
 [dependencies]
 aes-gcm = "0.11"
