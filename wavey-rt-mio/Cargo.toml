@@ -1,0 +1,19 @@
+[package]
+name = "wavey-rt-mio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Non-blocking Mio UDP Engine for wavey-rt (batching, multipath, Feistel slab, O(1) timers)"
+
+[dependencies]
+mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
+socket2 = { version = "0.6", features = ["all"] }
+wavey-rt-core = { version = "0.1.0", path = "../wavey-rt-core" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+nix = { version = "0.29", features = ["net", "socket", "uio", "time"] }

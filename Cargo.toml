@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "wavey-rt-core",
+    "wavey-rt-mio",
+    "wavey-rt",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/wavey-ai/wavey-rt"
+
+[profile.release]
+debug = 1
+lto = "thin"
+
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
