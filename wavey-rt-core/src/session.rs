@@ -30,7 +30,7 @@ const TAIL_GRACE_US: u64 = 4_000;
 /// Minimum re-NAK interval (µs).
 const MIN_RENAK_US: u64 = 4_000;
 /// Maximum pending proactive/reactive repairs queued.
-const MAX_PENDING_REPAIRS: usize = 256;
+const MAX_PENDING_REPAIRS: usize = 512;
 
 /// Receiver packet release policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -608,16 +608,39 @@ impl Session {
                     // stalling for cross-ocean ARQ!
                     let burst = (self.peer_burst_fp8 as u32).max(256);
                     let burst_extra = ((burst - 256) * p) / 192;
-                    let base = (p * 240) / 100 + 48_000 + burst_extra;
-                    base.min(350_000)
+                    if p <= 100_000 {
+                        let base = (p * 240) / 100 + 48_000 + burst_extra;
+                        base.min(350_000)
+                    } else {
+                        let p_clamped = p.min(650_000) as u64;
+                        let shannon = (p_clamped * 1_000_000) / (1_000_000 - p_clamped);
+                        let base = ((shannon * 155) / 100 + 50_000 + burst_extra as u64) as u32;
+                        base.min(1_600_000)
+                    }
                 } else if tight_latency {
                     // Tight latency (<= 2.0x RTT) TSBPD broadcast mode: proactive
                     // sliding-window RLNC repairs losses in-band with 0 RTT penalty!
-                    // Target: p * 1.55 + 1.2% headroom + burst guard, capped at 30%.
+                    // For <=10% loss: exact p * 1.55 + 1.2% + burst guard.
+                    // Above 10% loss: track true erasure-channel capacity p / (1 - p)
+                    // so extreme-loss paths (15%–45% loss) stay decodable in flight.
                     let burst = (self.peer_burst_fp8 as u32).max(256); // 256 = 1.0
                     let burst_extra = ((burst - 256) * p) / 512;
-                    let base = (p * 155) / 100 + 12_000 + burst_extra;
-                    base.min(300_000)
+                    if p <= 100_000 {
+                        let base = (p * 155) / 100 + 12_000 + burst_extra;
+                        base.min(300_000)
+                    } else {
+                        let p_clamped = p.min(650_000) as u64;
+                        let shannon = (p_clamped * 1_000_000) / (1_000_000 - p_clamped);
+                        let base = ((shannon * 145) / 100 + 40_000 + burst_extra as u64) as u32;
+                        base.min(1_600_000)
+                    }
+                } else if p >= 120_000 {
+                    // Extreme loss (>=12%) even at relaxed latency: pure ARQ stalls
+                    // under repeated retransmit drops, so engage capacity-scaled RLNC.
+                    let p_clamped = p.min(650_000) as u64;
+                    let shannon = (p_clamped * 1_000_000) / (1_000_000 - p_clamped);
+                    let base = ((shannon * 125) / 100 + 20_000) as u32;
+                    base.min(1_400_000)
                 } else if self.cfg.protect_critical_frames
                     && matches!(priority, Priority::Audio | Priority::Idr)
                     && p >= 20_000
