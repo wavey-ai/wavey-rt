@@ -55,7 +55,7 @@ fn main() -> io::Result<()> {
     let stats_file = arg_val(&args, "--stats-file").map(PathBuf::from);
     let max_bw_bps: u64 = arg_val(&args, "--maxbw")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(125_000_000);
+        .unwrap_or(500_000_000);
     let duration_s: Option<u64> = arg_val(&args, "--duration-s").and_then(|v| v.parse().ok());
 
     let cfg = SessionConfig {
@@ -64,7 +64,7 @@ fn main() -> io::Result<()> {
         max_bw_bps,
         ring_slots: 32_768,
         fec_mode: fec,
-        fec_window: 32,
+        fec_window: 64,
         protect_critical_frames: true,
         ..SessionConfig::default()
     };

@@ -29,7 +29,7 @@ pub const MAX_PAYLOAD_LEN: usize = 1456;
 /// Maximum coded symbol length (`META_PREFIX_LEN + MAX_PAYLOAD_LEN`).
 pub const MAX_SYMBOL_LEN: usize = META_PREFIX_LEN + MAX_PAYLOAD_LEN;
 /// Maximum active pivot equations kept in the decoder (caps worst-case work).
-const MAX_PIVOTS: usize = 128;
+const MAX_PIVOTS: usize = 256;
 
 /// Metadata recovered alongside a source packet's payload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
