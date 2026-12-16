@@ -1,17 +1,4 @@
-//! Unified Needletail Mesh Object Transport built on `wavey-rt`.
-//!
-//! Replaces RaptorQ (`raptorq-datagram-fec` + `edge_holes` ARQ) and separate
-//! SRT/RIST ingest stacks with ONE protocol across every media class:
-//! - [`MediaLane::Video4k`]: Zero-TSBPD immediate release + `W=48` sliding-window
-//!   RLNC + coded ARQ (`OWD + ~2 ms`, 0% clean overhead, 208 Gbit/s/core encode).
-//! - [`MediaLane::AudioOpus1ms`] / [`MediaLane::AudioOpus2_5ms`] / [`MediaLane::AudioPcm24`]:
-//!   Zero-quantum immediate transmit + `W=24` sliding-window RLNC healing drops
-//!   at 0 RTT without cross-ocean ARQ stalls and 4–8× less overhead than RaptorQ.
-//! - [`MediaLane::BroadcastIngest`]: Fixed-playout TSBPD mode for broadcast
-//!   contribution (replaces C SRT and C RIST).
-//! - [`FrameReassembler`]: Bounded O(1) object reassembler for edges.
-//! - [`MeshRelay`]: Zero-copy cut-through packet-level forwarder for inter-mesh
-//!   backbone hops (`Origin -> Relay -> Edge`, < 0.2 ms added hop latency).
+//! Transport profiles, frame reassembly and single-upstream packet forwarding.
 
 use mio::{Events, Poll, Token};
 use std::collections::{BTreeMap, VecDeque};
@@ -19,7 +6,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveredPacket, Priority, SessionConfig, SessionStats};
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{poll_deadline, Engine};
 
 /// Media transport lane profile for Needletail contributor and inter-mesh hops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +61,7 @@ impl MediaLane {
 /// Completed media object reassembled from `wavey-rt` fragments.
 #[derive(Clone, Debug)]
 pub struct ReassembledObject {
+    pub conn_id: u32,
     pub frame_id: u32,
     pub priority: Priority,
     pub sender_ts_us: u32,
@@ -89,7 +77,10 @@ struct PartialObject {
     sender_ts_us: u32,
     fec_healed: u16,
     rexmits: u16,
-    frags: Vec<Option<Vec<u8>>>,
+    payload: Vec<u8>,
+    // Offsets fit in u32 even for 65535 fragments of MAX_PAYLOAD_LEN.
+    spans: Vec<Option<(u32, u32)>>,
+    ordered: bool,
 }
 
 /// Bounded sliding-window object reassembler for Needletail edges.
@@ -98,8 +89,8 @@ struct PartialObject {
 /// single-packet 1 ms Opus / PCM audio frames with bounded memory (`max_active`).
 pub struct FrameReassembler {
     max_active: usize,
-    active: BTreeMap<u32, PartialObject>,
-    order: VecDeque<u32>,
+    active: BTreeMap<(u32, u32), PartialObject>,
+    order: VecDeque<(u32, u32)>,
     pub completed: u64,
     pub evicted_incomplete: u64,
 }
@@ -107,21 +98,35 @@ pub struct FrameReassembler {
 impl FrameReassembler {
     pub fn new(max_active: usize) -> Self {
         Self {
-            max_active: max_active.max(8),
+            max_active: max_active.max(1),
             active: BTreeMap::new(),
-            order: VecDeque::with_capacity(max_active.max(8)),
+            order: VecDeque::with_capacity(max_active.max(1)),
             completed: 0,
             evicted_incomplete: 0,
         }
     }
 
-    /// Feeds one delivered `wavey-rt` fragment; returns `Some(ReassembledObject)`
-    /// the instant all `frag_count` fragments of `frame_id` are present.
+    /// Discard pending objects when a connection closes, before reusing its ID.
+    pub fn clear_connection(&mut self, conn_id: u32) {
+        self.active.retain(|&(cid, _), _| cid != conn_id);
+        self.order.retain(|&(cid, _)| cid != conn_id);
+    }
+
+    /// Returns a complete frame on receipt of its last missing fragment.
     pub fn push(&mut self, meta: DeliveredPacket, data: &[u8]) -> Option<ReassembledObject> {
-        // Fast path for single-packet objects (1 ms Opus, 2.5 ms Opus, PCM, small P-frames).
-        if meta.frag_count <= 1 {
+        let key = (meta.conn_id, meta.frame_id);
+        let fc = meta.frag_count as usize;
+        let fi = meta.frag_idx as usize;
+        if fi >= fc || meta.len != data.len() || data.len() > wavey_rt_core::fec::MAX_PAYLOAD_LEN {
+            return None;
+        }
+        if fc == 1 {
+            if self.active.contains_key(&key) {
+                return None;
+            }
             self.completed += 1;
             return Some(ReassembledObject {
+                conn_id: meta.conn_id,
                 frame_id: meta.frame_id,
                 priority: meta.priority,
                 sender_ts_us: meta.sender_ts_us,
@@ -130,23 +135,18 @@ impl FrameReassembler {
                 rexmit_frags: u16::from(meta.retransmitted),
             });
         }
-        let fc = meta.frag_count as usize;
-        let fi = meta.frag_idx as usize;
-        if fi >= fc {
-            return None;
-        }
-        if !self.active.contains_key(&meta.frame_id) {
-            while self.active.len() >= self.max_active {
-                if let Some(old_id) = self.order.pop_front() {
-                    if self.active.remove(&old_id).is_some() {
-                        self.evicted_incomplete += 1;
-                    }
-                } else {
-                    break;
-                }
+
+        if !self.active.contains_key(&key) {
+            if self.active.len() == self.max_active {
+                let oldest = self
+                    .order
+                    .pop_front()
+                    .expect("entry for each active object");
+                self.active.remove(&oldest);
+                self.evicted_incomplete += 1;
             }
             self.active.insert(
-                meta.frame_id,
+                key,
                 PartialObject {
                     frag_count: meta.frag_count,
                     received: 0,
@@ -154,61 +154,76 @@ impl FrameReassembler {
                     sender_ts_us: meta.sender_ts_us,
                     fec_healed: 0,
                     rexmits: 0,
-                    frags: vec![None; fc],
+                    payload: Vec::with_capacity((fc * data.len()).min(2 * 1024 * 1024)),
+                    spans: vec![None; fc],
+                    ordered: true,
                 },
             );
-            self.order.push_back(meta.frame_id);
+            self.order.push_back(key);
         }
 
-        let complete = {
-            let entry = self.active.get_mut(&meta.frame_id)?;
-            if fi >= entry.frags.len() {
-                return None;
+        let entry = self.active.get_mut(&key)?;
+        if entry.frag_count != meta.frag_count
+            || entry.priority != meta.priority
+            || entry.spans[fi].is_some()
+        {
+            return None;
+        }
+        if fi == 0 {
+            entry.sender_ts_us = meta.sender_ts_us;
+        }
+        entry.ordered &= meta.frag_idx == entry.received;
+        let start = entry.payload.len();
+        entry.payload.extend_from_slice(data);
+        entry.spans[fi] = Some((start as u32, entry.payload.len() as u32));
+        entry.received += 1;
+        entry.fec_healed += u16::from(meta.recovered_by_fec);
+        entry.rexmits += u16::from(meta.retransmitted);
+        if entry.received != entry.frag_count {
+            return None;
+        }
+
+        let obj = self.active.remove(&key)?;
+        let pos = self
+            .order
+            .iter()
+            .position(|&k| k == key)
+            .expect("active object in order");
+        self.order.remove(pos);
+        // Sessions normally deliver in sequence, so transfer the original
+        // allocation directly. Repack only shuffled or interleaved input.
+        let payload = if obj.ordered {
+            obj.payload
+        } else {
+            let mut sorted = Vec::with_capacity(obj.payload.len());
+            for (start, end) in obj.spans.into_iter().flatten() {
+                sorted.extend_from_slice(&obj.payload[start as usize..end as usize]);
             }
-            if entry.frags[fi].is_none() {
-                entry.frags[fi] = Some(data.to_vec());
-                entry.received += 1;
-                if meta.recovered_by_fec {
-                    entry.fec_healed += 1;
-                }
-                if meta.retransmitted {
-                    entry.rexmits += 1;
-                }
-            }
-            entry.received == entry.frag_count
+            sorted
         };
-
-        if complete {
-            let obj = self.active.remove(&meta.frame_id)?;
-            let total_len: usize = obj.frags.iter().flatten().map(Vec::len).sum();
-            let mut payload = Vec::with_capacity(total_len);
-            for frag in obj.frags.into_iter().flatten() {
-                payload.extend_from_slice(&frag);
-            }
-            self.completed += 1;
-            return Some(ReassembledObject {
-                frame_id: meta.frame_id,
-                priority: obj.priority,
-                sender_ts_us: obj.sender_ts_us,
-                payload,
-                fec_healed_frags: obj.fec_healed,
-                rexmit_frags: obj.rexmits,
-            });
-        }
-        None
+        self.completed += 1;
+        Some(ReassembledObject {
+            conn_id: meta.conn_id,
+            frame_id: meta.frame_id,
+            priority: obj.priority,
+            sender_ts_us: obj.sender_ts_us,
+            payload,
+            fec_healed_frags: obj.fec_healed,
+            rexmit_frags: obj.rexmits,
+        })
     }
 }
 
-/// Zero-copy packet-level cut-through inter-mesh relay (`1 upstream -> N downstream`).
-///
-/// Forwards every delivered packet immediately without waiting for whole-frame
-/// reassembly or block re-encoding, adding `< 0.2 ms` per backbone hop while
-/// healing hop-by-hop losses via independent sliding-window RLNC + coded ARQ.
+/// Forward one upstream to independent downstream sessions without waiting
+/// for complete frames. Call reset_upstream when replacing the origin.
 pub struct MeshRelay {
     poll: Poll,
     events: Events,
     rx_engine: Engine,
     tx_engine: Engine,
+    upstream: Option<u32>,
+    peers: Vec<SocketAddr>,
+    config: SessionConfig,
     tx_conns: Vec<u32>,
     forwarded_pkts: u64,
     forwarded_bytes: u64,
@@ -227,7 +242,7 @@ impl MeshRelay {
         let poll = Poll::new()?;
         let cfg = lane.session_config(max_recovery_ms);
         let mut rx_engine = Engine::bind(poll.registry(), RELAY_RX_TOK, listen_addr, false)?;
-        rx_engine.set_listen_config(cfg.clone());
+        rx_engine.set_single_listener(cfg.clone());
         let tx_bind: SocketAddr = if listen_addr.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
         } else {
@@ -244,6 +259,9 @@ impl MeshRelay {
             events: Events::with_capacity(128),
             rx_engine,
             tx_engine,
+            upstream: None,
+            peers: downstream_peers.to_vec(),
+            config: cfg,
             tx_conns,
             forwarded_pkts: 0,
             forwarded_bytes: 0,
@@ -260,6 +278,21 @@ impl MeshRelay {
             .all(|&cid| self.tx_engine.is_connected(cid))
     }
 
+    /// Release the current upstream and give its replacement new downstream
+    /// connection IDs. This isolates any incomplete frames at the edges.
+    pub fn reset_upstream(&mut self) {
+        if let Some(id) = self.upstream.take() {
+            self.rx_engine.remove_session(id);
+            let now = Instant::now();
+            for (cid, &peer) in self.tx_conns.iter_mut().zip(&self.peers) {
+                self.tx_engine.remove_session(*cid);
+                *cid = self.tx_engine.connect(now, peer, self.config.clone());
+            }
+        }
+    }
+
+    /// Input packets queued for at least one downstream. See downstream_stats
+    /// for per-peer enqueue refusals, socket sends and drops.
     pub fn forwarded_pkts(&self) -> u64 {
         self.forwarded_pkts
     }
@@ -279,9 +312,14 @@ impl MeshRelay {
         let now = Instant::now();
         self.rx_engine.service(now)?;
         self.tx_engine.service(now)?;
-        while self.rx_engine.pop_accepted().is_some() {}
+        if let Some(id) = self.rx_engine.pop_accepted() {
+            self.upstream = Some(id);
+        }
+        // The downstream side only consumes control traffic.
+        while self.tx_engine.recv_any_with(now, |_, _, _| ()).is_some() {}
 
         let mut moved = 0usize;
+        let mut processed = 0usize;
         let tx_engine = &mut self.tx_engine;
         let tx_conns = &self.tx_conns;
         let forwarded_pkts = &mut self.forwarded_pkts;
@@ -290,24 +328,30 @@ impl MeshRelay {
             .rx_engine
             .recv_any_with(Instant::now(), |_cid, meta, data| {
                 let ts = Instant::now();
+                processed += 1;
+                let mut queued = false;
                 for &dcid in tx_conns {
-                    let _ = tx_engine.send_unit(
-                        ts,
-                        dcid,
-                        meta.frame_id,
-                        meta.frag_idx,
-                        meta.frag_count,
-                        meta.priority,
-                        data,
-                    );
+                    queued |= tx_engine
+                        .send_unit(
+                            ts,
+                            dcid,
+                            meta.frame_id,
+                            meta.frag_idx,
+                            meta.frag_count,
+                            meta.priority,
+                            data,
+                        )
+                        .is_some();
                 }
-                *forwarded_pkts += 1;
-                *forwarded_bytes += data.len() as u64;
-                moved += 1;
+                if queued {
+                    *forwarded_pkts += 1;
+                    *forwarded_bytes += data.len() as u64;
+                    moved += 1;
+                }
             })
             .is_some()
         {
-            if moved.is_multiple_of(32) {
+            if processed.is_multiple_of(32) {
                 tx_engine.service(Instant::now())?;
             }
         }
@@ -320,7 +364,7 @@ impl MeshRelay {
         let w2 = self.tx_engine.next_timeout(now).unwrap_or(max_wait);
         let wait = w1.min(w2).min(max_wait);
         if !wait.is_zero() {
-            let _ = self.poll.poll(&mut self.events, Some(wait));
+            poll_deadline(&mut self.poll, &mut self.events, wait)?;
         }
         Ok(moved)
     }
@@ -329,6 +373,138 @@ impl MeshRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fragment(conn_id: u32, frag_idx: u16) -> DeliveredPacket {
+        DeliveredPacket {
+            conn_id,
+            seq: frag_idx.into(),
+            frame_id: 0,
+            frag_idx,
+            frag_count: 2,
+            priority: Priority::Ref,
+            len: 1,
+            sender_ts_us: frag_idx.into(),
+            delivery_us: 0,
+            recovered_by_fec: false,
+            retransmitted: false,
+        }
+    }
+
+    #[test]
+    fn separate_sessions_and_reject_inconsistent_fragments() {
+        let mut r = FrameReassembler::new(2);
+        let first = fragment(1, 0);
+        let last = fragment(2, 1);
+        assert!(r.push(first, b"A").is_none());
+        assert!(r.push(last, b"B").is_none());
+        assert!(r.push(first, b"x").is_none());
+        for invalid in [
+            DeliveredPacket {
+                frag_count: 1,
+                ..first
+            },
+            DeliveredPacket {
+                frag_count: 0,
+                ..first
+            },
+            DeliveredPacket {
+                frag_count: 3,
+                frag_idx: 1,
+                ..first
+            },
+            DeliveredPacket {
+                priority: Priority::Idr,
+                frag_idx: 1,
+                ..first
+            },
+            DeliveredPacket {
+                len: 3,
+                frag_idx: 1,
+                ..first
+            },
+        ] {
+            assert!(r.push(invalid, b"x").is_none());
+        }
+        let a = r.push(fragment(1, 1), b"a").unwrap();
+        assert_eq!(a.conn_id, 1);
+        assert_eq!(a.payload, b"Aa");
+        let b = r
+            .push(
+                DeliveredPacket {
+                    len: 2,
+                    ..fragment(2, 0)
+                },
+                b"bb",
+            )
+            .unwrap();
+        assert_eq!(b.conn_id, 2);
+        assert_eq!(b.sender_ts_us, 0);
+        assert_eq!(b.payload, b"bbB");
+    }
+
+    #[test]
+    fn eviction_tracks_only_incomplete_objects() {
+        let mut r = FrameReassembler::new(2);
+        for frame_id in 0..10_000 {
+            for idx in 0..2 {
+                assert_eq!(
+                    r.push(
+                        DeliveredPacket {
+                            frame_id,
+                            ..fragment(1, idx)
+                        },
+                        b"x"
+                    )
+                    .is_some(),
+                    idx == 1
+                );
+            }
+        }
+        assert!(r.order.is_empty());
+        for id in 1..=3 {
+            r.push(fragment(id, 0), b"x");
+        }
+        assert_eq!(r.evicted_incomplete, 1);
+        assert_eq!(r.order.len(), 2);
+        r.clear_connection(2);
+        assert_eq!(r.order, [(3, 0)]);
+        assert!(r.push(fragment(2, 1), b"y").is_none());
+    }
+
+    #[test]
+    fn relay_limits_origins_and_does_not_count_unforwarded_media() {
+        let p = Poll::new().unwrap();
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let mut relay = MeshRelay::bind(bind, &[], MediaLane::AudioOpus1ms, 30).unwrap();
+        let mut tx = Engine::bind(p.registry(), Token(3), bind, false).unwrap();
+        let cfg = MediaLane::AudioOpus1ms.session_config(30);
+        let one = tx.connect(Instant::now(), relay.listen_addr(), cfg.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !tx.is_connected(one) && Instant::now() < deadline {
+            relay.step(Duration::from_millis(1)).unwrap();
+            tx.service(Instant::now()).unwrap();
+        }
+        assert!(tx.is_connected(one));
+        let first = relay.upstream.unwrap();
+        let two = tx.connect(Instant::now(), relay.listen_addr(), cfg);
+        tx.send_frame(Instant::now(), one, 0, Priority::Audio, b"a")
+            .unwrap();
+        tx.service(Instant::now()).unwrap();
+        while relay.rx_engine.stats(first).unwrap().pkts_recv == 0 && Instant::now() < deadline {
+            relay.step(Duration::from_millis(1)).unwrap();
+            tx.service(Instant::now()).unwrap();
+        }
+        assert_eq!(relay.rx_engine.stats(first).unwrap().pkts_recv, 1);
+        assert!(!tx.is_connected(two));
+        assert_eq!((relay.forwarded_pkts(), relay.forwarded_bytes()), (0, 0));
+        relay.reset_upstream();
+        while !tx.is_connected(two) && Instant::now() < deadline {
+            relay.step(Duration::from_millis(1)).unwrap();
+            tx.service(Instant::now()).unwrap();
+        }
+        assert!(tx.is_connected(two));
+        assert_ne!(relay.upstream.unwrap(), first);
+    }
 
     #[test]
     fn cut_through_mesh_relay_and_reassembler_4k_and_opus1ms() {
