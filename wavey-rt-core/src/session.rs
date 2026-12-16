@@ -285,6 +285,9 @@ pub struct Session {
     ctrl_queue: VecDeque<(u8, Vec<u8>)>,
     /// Spare control buffers to avoid allocations on feedback packets.
     ctrl_spare: Vec<Vec<u8>>,
+    /// Sender-to-receiver RTT synchronization via 16-byte `PathProbe` packets.
+    last_rtt_sync_us: u64,
+    rtt_sync_pending: bool,
     /// Reusable buffer for collecting FEC recoveries inside `on_datagram`.
     fec_recovered_tmp: Vec<(u32, SourceMeta, Vec<u8>)>,
 }
@@ -354,6 +357,8 @@ impl Session {
             last_reorder_decay_us: 0,
             ctrl_queue: VecDeque::with_capacity(16),
             ctrl_spare: Vec::with_capacity(16),
+            last_rtt_sync_us: 0,
+            rtt_sync_pending: false,
             fec_recovered_tmp: Vec::with_capacity(16),
         }
     }
@@ -380,6 +385,7 @@ impl Session {
     /// Seeds RTT from the 1-RTT handshake so timers and adaptive FEC start accurate.
     pub fn seed_rtt_us(&mut self, rtt_us: u64) {
         self.rtt.seed(rtt_us);
+        self.rtt_sync_pending = true;
     }
 
     #[inline]
@@ -900,7 +906,13 @@ impl Session {
             PacketType::SourceData => self.on_source_data(now_us, common, dgram),
             PacketType::CodedRepair => self.on_coded_repair(now_us, common, dgram),
             PacketType::Feedback => self.on_feedback(now_us, common, dgram),
-            PacketType::PathProbe | PacketType::Handshake | PacketType::Close => true,
+            PacketType::PathProbe => {
+                if common.flags == 0 && (200..10_000_000).contains(&common.seq) {
+                    self.rtt.update(common.seq as u64);
+                }
+                true
+            }
+            PacketType::Handshake | PacketType::Close => true,
         }
     }
 
@@ -1124,7 +1136,15 @@ impl Session {
                 if h.naks_sent == 0 {
                     self.win_lost += 1;
                 }
-            } else if !retransmitted {
+            } else if retransmitted {
+                // First-NAK retransmission yields an exact receiver-side RTT sample.
+                if h.naks_sent == 1 {
+                    let s = now_us.saturating_sub(h.last_nak_us);
+                    if (200..5_000_000).contains(&s) {
+                        self.rtt.update(s);
+                    }
+                }
+            } else {
                 // Reordered original arrival, NOT a loss!
                 if h.naks_sent > 0 {
                     self.win_lost = self.win_lost.saturating_sub(1);
@@ -1294,6 +1314,11 @@ impl Session {
                 if sample >= 200 {
                     self.rtt.update(sample);
                     self.paths.update_rtt(common.path_id, sample);
+                    if self.last_rtt_sync_us == 0
+                        || now_us.saturating_sub(self.last_rtt_sync_us) >= 200_000
+                    {
+                        self.queue_rtt_sync(now_us);
+                    }
                 }
             }
         }
@@ -1422,6 +1447,11 @@ impl Session {
     /// Runs periodic timers due at `now_us` (tail-loss detection, redundant
     /// sub-holdoff NAK copies, per-hole re-NAKs, periodic feedback, expiry).
     pub fn on_timer(&mut self, now_us: u64) {
+        // 0. Sync sender-measured RTT to receiver via 16-byte PathProbe.
+        if self.rtt_sync_pending && self.rtt.is_measured() && self.cfg.peer_conn_id != 0 {
+            self.queue_rtt_sync(now_us);
+        }
+
         // 1. Instant frame-tail loss detection!
         if self.tail_armed && now_us >= self.tail_deadline_us && self.rcv_init {
             self.tail_armed = false;
@@ -1653,6 +1683,27 @@ impl Session {
 
         self.stats.feedback_sent += 1;
         self.ctrl_queue.push_back((self.last_rx_path, buf));
+    }
+
+    fn queue_rtt_sync(&mut self, now_us: u64) {
+        self.rtt_sync_pending = false;
+        self.last_rtt_sync_us = now_us;
+        let mut buf = self
+            .ctrl_spare
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(64));
+        buf.resize(COMMON_HDR_LEN, 0);
+        let hdr = CommonHeader {
+            pkt_type: PacketType::PathProbe,
+            flags: 0,
+            path_id: 0,
+            payload_len: 0,
+            conn_id: self.cfg.peer_conn_id,
+            seq: self.rtt.srtt_us(),
+            timestamp_us: self.rtt.rttvar_us(),
+        };
+        hdr.encode(&mut buf);
+        self.ctrl_queue.push_back((0, buf));
     }
 
     // =========================================================================
