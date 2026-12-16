@@ -161,4 +161,17 @@ mod tests {
         p.on_idle(0);
         assert!(p.next_send_us(0) > 300);
     }
+
+    #[test]
+    fn late_wake_never_releases_more_than_one_batch() {
+        let mut p = Pacer::new(500_000_000, 100);
+        p.on_sent(0, 1000);
+        for _ in 0..MAX_BURST {
+            assert!(p.can_send(10_000));
+            p.on_sent(10_000, 200);
+        }
+        assert!(!p.can_send(10_000));
+        assert!(p.next_send_us(10_000) > 10_000);
+        assert!(p.earliest_send_us(10_000) > 10_000);
+    }
 }

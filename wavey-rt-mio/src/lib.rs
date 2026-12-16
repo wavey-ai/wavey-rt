@@ -164,8 +164,6 @@ pub struct Engine {
     read_again: bool,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     rx_batch: Option<Box<batch::RecvBatch>>,
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    rx_buf: Box<[u8]>,
 }
 
 const HELLO_LEN: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
@@ -273,8 +271,6 @@ impl Engine {
             read_again: false,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             rx_batch: Some(Box::new(batch::RecvBatch::new())),
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            rx_buf: vec![0u8; MAX_DATAGRAM_LEN + 64].into_boxed_slice(),
         })
     }
 
@@ -806,13 +802,11 @@ impl Engine {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
         self.read_again = true;
+        let mut buf = [0; MAX_DATAGRAM_LEN + 64];
         for _ in 0..MAX_READ_PER_PASS {
-            match self.sock.recv_from(&mut self.rx_buf) {
+            match self.sock.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    let mut tmp = [0u8; MAX_DATAGRAM_LEN + 64];
-                    let len = n.min(tmp.len());
-                    tmp[..len].copy_from_slice(&self.rx_buf[..len]);
-                    self.handle_incoming_dgram(now_us, from, &mut tmp[..len]);
+                    self.handle_incoming_dgram(now_us, from, &mut buf[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.read_again = false;

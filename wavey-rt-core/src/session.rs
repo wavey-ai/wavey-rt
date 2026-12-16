@@ -1366,6 +1366,10 @@ impl Session {
             return false;
         }
         slot.occupied = true;
+        if fec_recovered {
+            // This repair may advance the ACK even after the last source.
+            self.fb_pkts_since += 1;
+        }
         self.buffered += 1;
         self.last_insert_us = now_us;
         slot.dropped = false;
@@ -1771,11 +1775,18 @@ impl Session {
         }
 
         // 4. Periodic feedback & per-hole re-NAK check.
-        let need_periodic_fb = self.rcv_init && now_us >= self.next_fb_us;
+        let need_periodic_fb = self.feedback_due() && now_us >= self.next_fb_us;
         let need_renak = self.has_due_renak(now_us);
         if self.fb_pending_immediate || need_renak || need_periodic_fb {
             self.emit_feedback(now_us, self.fb_pending_immediate || need_renak);
         }
+    }
+
+    // Stop periodic traffic after the final ACK. A repeated original or
+    // tail probe makes the receiver acknowledge again if that ACK was lost.
+    #[inline]
+    fn feedback_due(&self) -> bool {
+        self.rcv_init && (self.fb_pkts_since != 0 || !self.holes.is_empty())
     }
 
     #[inline]
@@ -2042,6 +2053,7 @@ impl Session {
             advanced = true;
         }
         if advanced {
+            self.fb_pending_immediate = true;
             self.rcv_contig = self.rcv_start;
             loop {
                 let s = &self.rcv_ring[self.rcv_contig as usize & self.rcv_mask];
@@ -2112,7 +2124,7 @@ impl Session {
         let mut t: Option<u64> = None;
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
 
-        if !self.ctrl_queue.is_empty() {
+        if !self.ctrl_queue.is_empty() || self.fb_pending_immediate {
             return Some(now_us);
         }
         if !self.duplicate.1.is_empty() {
@@ -2153,7 +2165,9 @@ impl Session {
             min(due);
         }
         if self.rcv_init {
-            min(self.next_fb_us);
+            if self.feedback_due() {
+                min(self.next_fb_us);
+            }
             if !self.holes.is_empty() {
                 let iv = self.renak_interval_us();
                 let min_rtt = self.rtt.min_rtt_us() as i64;

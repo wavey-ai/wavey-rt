@@ -138,7 +138,7 @@ fn tail_expires_once_and_poll_can_sleep() {
         rx.on_timer(t);
         while rx.poll_transmit(t, &mut [0; MAX_DATAGRAM_LEN]).is_some() {}
         assert_eq!(recv(&mut rx, t), None);
-        assert!(rx.next_timeout_us(t).unwrap() > t);
+        assert!(rx.next_timeout_us(t).is_none_or(|due| due > t));
     }
     assert_eq!(rx.stats().pkts_dropped, 1);
 }
@@ -208,4 +208,23 @@ fn receiver_wraps_and_reports_the_right_gap() {
     rx.on_datagram(91000, &mut first);
     assert_eq!(recv(&mut rx, 91000), Some(66));
     assert_eq!(rx.stats().pkts_dropped, 65);
+}
+
+#[test]
+fn idle_receiver_sleeps_after_ack_and_replies_to_a_lost_ack_probe() {
+    let (mut tx, mut rx) = pair();
+    let mut original = send(&mut tx, 0, 1_000);
+    assert!(rx.on_datagram(2_000, &mut original));
+    assert_eq!(recv(&mut rx, 2_000), Some(0));
+    rx.on_timer(12_000);
+    let _lost = packet(&mut rx, 12_000);
+    assert_eq!(rx.next_timeout_us(12_000), None);
+    assert!(rx.on_datagram(50_000, &mut original));
+    rx.on_timer(50_000);
+    let ack = packet(&mut rx, 50_000);
+    assert_eq!(
+        CommonHeader::decode(&ack).unwrap().pkt_type,
+        PacketType::Feedback
+    );
+    assert_eq!(rx.next_timeout_us(50_000), None);
 }
