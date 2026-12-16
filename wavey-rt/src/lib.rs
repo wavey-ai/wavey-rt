@@ -8,6 +8,11 @@
 
 pub mod mesh;
 
+pub use wavey_rt_core::{
+    DeliveredPacket, DeliveryMode, FecMode, Priority, SessionConfig, SessionCrypto, SessionStats,
+};
+pub use wavey_rt_mio::Engine;
+
 use crossbeam_queue::SegQueue;
 use mio::{Events, Poll, Token, Waker};
 use std::io;
@@ -16,8 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use wavey_rt_core::{Priority, SessionConfig};
-use wavey_rt_mio::Engine;
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);

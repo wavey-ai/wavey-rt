@@ -1,0 +1,33 @@
+scenario,proto,lost,expected,p50_ms,p99_ms,overhead_pct,tx_cores,rx_cores
+USUK-stable-lori4k,wavey-rt (Immediate mesh),0,360,39.9,45.6,0.07,0.0825,0.0289
+USUK-stable-lori4k,wavey-rt (TSBPD),0,360,314.6,315.2,0.01,0.0827,0.0337
+USUK-stable-lori4k,wavey-rt (AES-128-GCM),0,360,316.8,317.7,0.51,0.0929,0.0469
+USUK-stable-lori4k,C libsrt 1.5.7,0,360,315.2,315.6,0.00,0.1131,0.0443
+USUK-stable-lori4k,C librist 0.2.20,0,360,321.6,325.7,0.00,0.1023,0.1296
+USUK-stable-lori4k,Needletail RaptorQ,0,360,42.4,52.7,3.09,0.1449,0.0554
+USUK-tight1.5x-l5-lori4k,wavey-rt (Immediate mesh),0,360,43.0,77.5,15.19,0.1033,0.0385
+USUK-tight1.5x-l5-lori4k,wavey-rt (TSBPD),0,360,139.6,140.3,11.22,0.0984,0.0467
+USUK-tight1.5x-l5-lori4k,wavey-rt (AES-128-GCM),0,360,139.9,140.9,11.31,0.1109,0.0579
+USUK-tight1.5x-l5-lori4k,C libsrt 1.5.7,267,360,141.4,161.4,5.27,0.1384,0.0706
+USUK-tight1.5x-l5-lori4k,C librist 0.2.20,360,360,,,5.03,0.1077,0.1295
+NT-320M-clean,wavey-rt,0,360,43.7,45.8,0.01,0.1343,0.0491
+NT-320M-clean,wavey-rt (AES-128-GCM),0,360,44.4,47.2,0.00,0.1539,0.0579
+NT-320M-clean,C libsrt 1.5.7,0,360,41.5,48.2,0.00,0.1754,0.0631
+NT-320M-clean,C librist 0.2.20,0,360,53.2,61.2,0.00,0.1630,0.1715
+NT-320M-clean,Needletail RaptorQ,1,360,21.2,30.7,2.49,0.2840,0.0833
+NT-320M-rtt30-l1,wavey-rt,0,360,136.3,139.2,1.04,0.1530,0.0716
+NT-320M-rtt30-l1,C libsrt 1.5.7,1,360,136.1,136.8,1.01,0.1600,0.0719
+NT-320M-rtt30-l1,C librist 0.2.20,6,360,144.9,149.9,0.99,0.1548,0.1604
+NT-320M-rtt30-l1,Needletail RaptorQ,0,360,34.9,41.8,3.04,0.2327,0.1468
+NT-SetC-rtt30-1.5x-l5,wavey-rt,0,360,60.6,61.3,11.73,0.0552,0.0199
+NT-SetC-rtt30-1.5x-l5,C libsrt 1.5.7,291,360,60.4,99.2,4.89,0.0544,0.0241
+NT-SetC-rtt30-1.5x-l5,C librist 0.2.20,360,360,,,4.72,0.0507,0.0515
+NT-SetC-rtt30-1.5x-l5,Needletail RaptorQ,0,360,20.3,25.8,13.78,0.0593,0.0433
+NT-SetC-rtt250-1.5x-l5,wavey-rt,0,360,501.8,502.4,11.31,0.0457,0.0172
+NT-SetC-rtt250-1.5x-l5,C libsrt 1.5.7,231,360,500.7,501.3,5.72,0.0736,0.0289
+NT-SetC-rtt250-1.5x-l5,C librist 0.2.20,360,360,,,5.02,0.0534,0.0632
+NT-SetC-rtt250-1.5x-l5,Needletail RaptorQ,0,360,131.2,137.2,13.78,0.0622,0.0417
+NT-SetE-j5-rtt30-l1-160M,wavey-rt,1,360,121.4,123.5,1.71,0.0884,0.1098
+NT-SetE-j5-rtt30-l1-160M,C libsrt 1.5.7,0,360,126.2,127.0,52.89,0.2361,0.0765
+NT-SetE-j5-rtt30-l1-160M,C librist 0.2.20,10,360,125.9,128.8,26.20,0.1037,0.1545
+NT-SetE-j5-rtt30-l1-160M,Needletail RaptorQ,0,360,32.3,40.0,3.25,0.1217,0.0917
