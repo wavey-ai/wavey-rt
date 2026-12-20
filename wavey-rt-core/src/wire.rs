@@ -268,26 +268,53 @@ pub struct Feedback {
 const FEEDBACK_FIXED_LEN: usize = 28;
 
 impl Feedback {
-    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        let count = self.naks.len().min(MAX_FEEDBACK_NAKS);
+    /// Encodes a `Feedback` payload directly from fields + NAK slice without
+    /// allocating a temporary `Vec<(u32, u32)>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_parts(
+        ack_seq: u32,
+        echo_ts_us: u32,
+        echo_delay_us: u32,
+        sack_bits: u64,
+        loss_ppm: u32,
+        burst_fp8: u16,
+        avail_slots: u16,
+        naks: &[(u32, u32)],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let count = naks.len().min(MAX_FEEDBACK_NAKS);
         let need = FEEDBACK_FIXED_LEN + count * 8;
         if out.len() < need {
             return None;
         }
-        out[0..4].copy_from_slice(&self.ack_seq.to_be_bytes());
-        out[4..8].copy_from_slice(&self.echo_ts_us.to_be_bytes());
-        out[8..12].copy_from_slice(&self.echo_delay_us.to_be_bytes());
-        out[12..20].copy_from_slice(&self.sack_bits.to_be_bytes());
-        out[20..24].copy_from_slice(&self.loss_ppm.to_be_bytes());
-        out[24..26].copy_from_slice(&self.burst_fp8.to_be_bytes());
-        out[26..28].copy_from_slice(&self.avail_slots.to_be_bytes());
+        out[0..4].copy_from_slice(&ack_seq.to_be_bytes());
+        out[4..8].copy_from_slice(&echo_ts_us.to_be_bytes());
+        out[8..12].copy_from_slice(&echo_delay_us.to_be_bytes());
+        out[12..20].copy_from_slice(&sack_bits.to_be_bytes());
+        out[20..24].copy_from_slice(&loss_ppm.to_be_bytes());
+        out[24..26].copy_from_slice(&burst_fp8.to_be_bytes());
+        out[26..28].copy_from_slice(&avail_slots.to_be_bytes());
         let mut off = FEEDBACK_FIXED_LEN;
-        for &(lo, hi) in &self.naks[..count] {
+        for &(lo, hi) in &naks[..count] {
             out[off..off + 4].copy_from_slice(&lo.to_be_bytes());
             out[off + 4..off + 8].copy_from_slice(&hi.to_be_bytes());
             off += 8;
         }
         Some(need)
+    }
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        Self::encode_parts(
+            self.ack_seq,
+            self.echo_ts_us,
+            self.echo_delay_us,
+            self.sack_bits,
+            self.loss_ppm,
+            self.burst_fp8,
+            self.avail_slots,
+            &self.naks,
+            out,
+        )
     }
 
     pub fn decode(buf: &[u8]) -> Option<Self> {

@@ -247,6 +247,18 @@ impl Sender {
     }
 }
 
+#[inline]
+fn is_transient_send_err(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::ENOBUFS) {
+        return true;
+    }
+    false
+}
+
 pub struct Packet {
     pub bytes: [u8; MAX_DATAGRAM_LEN],
     pub len: usize,
@@ -333,7 +345,7 @@ impl Outbox {
                     self.head += n;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if is_transient_send_err(&e) => return Ok(false),
                 Err(e) => {
                     account(&pending[0], false);
                     self.head += 1;
@@ -421,5 +433,29 @@ mod tests {
             .unwrap());
         assert_eq!(outcomes, [(0, true), (2, false), (1, true), (3, true)]);
         assert!(q.deadline().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_enobufs_does_not_drop_packet() {
+        let mut q = Outbox::new();
+        q.slot().id = 7;
+        q.slot().expires = 100;
+        q.advance();
+        let mut outcomes = Vec::new();
+        let flushed = q
+            .flush(
+                10,
+                |_| Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+                |p, ok| outcomes.push((p.id, ok)),
+            )
+            .expect("ENOBUFS must be treated as transient backpressure");
+        assert!(!flushed);
+        assert!(outcomes.is_empty());
+        assert!(!q.is_empty());
+        assert!(q
+            .flush(20, |_| Ok(1), |p, ok| outcomes.push((p.id, ok)))
+            .unwrap());
+        assert_eq!(outcomes, [(7, true)]);
     }
 }

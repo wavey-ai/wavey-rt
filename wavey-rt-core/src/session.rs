@@ -271,6 +271,7 @@ struct SndSlot {
     origin_us: u64,
     last_tx_us: u64,
     rexmits: u16,
+    rexmit_queued: bool,
     data: Vec<u8>,
 }
 
@@ -283,6 +284,7 @@ impl SndSlot {
             origin_us: 0,
             last_tx_us: 0,
             rexmits: 0,
+            rexmit_queued: false,
             data: Vec::new(),
         }
     }
@@ -295,7 +297,10 @@ struct RcvSlot {
     seq: u32,
     meta: SourceMeta,
     fec_recovered: bool,
+    fec_credit_pending: bool,
+    fec_loss_confirmed: bool,
     retransmitted: bool,
+    hole_detected_us: u64,
     data: Vec<u8>,
 }
 
@@ -307,7 +312,10 @@ impl RcvSlot {
             seq: 0,
             meta: SourceMeta::default(),
             fec_recovered: false,
+            fec_credit_pending: false,
+            fec_loss_confirmed: false,
             retransmitted: false,
+            hole_detected_us: 0,
             data: Vec::new(),
         }
     }
@@ -333,6 +341,7 @@ struct Hole {
     last_nak_us: u64,
     deadline_us: i64,
     naks_sent: u16,
+    is_outage: bool,
 }
 
 /// Complete sans-I/O `wavey-rt` session.
@@ -356,8 +365,10 @@ pub struct Session {
     snd_rexmit: VecDeque<(u64, u32, Priority)>,
     /// Last-chance copy queue `(due_us, seq, priority)`.
     snd_copies: VecDeque<(u64, u32, Priority)>,
-    /// Coded repair queue (proactive FEC + reactive coded ARQ).
-    snd_repairs: VecDeque<PendingRepair>,
+    /// Reactive coded ARQ repair queue.
+    snd_reactive_repairs: VecDeque<PendingRepair>,
+    /// Proactive sliding-window FEC repair queue (always FIFO in `due_us` order).
+    snd_proactive_repairs: VecDeque<PendingRepair>,
     /// Fixed-point accumulator for proactive FEC rate (0..1_000_000).
     fec_credit: u32,
     /// Monotonic repair seed counter.
@@ -395,6 +406,11 @@ pub struct Session {
     /// Last timestamp (µs) a proactive `CodedRepair` was received (used to
     /// hold immediate NAKs briefly so in-band FEC heals holes before ARQ fires).
     last_proactive_repair_us: u64,
+    /// Smoothed inter-arrival spacing (µs) between proactive `CodedRepair`
+    /// symbols (adapts `fec_wait` to actual bitrate / FEC cadence).
+    proactive_repair_gap_us: u64,
+    /// Reusable scratch list for NAK processing inside `on_feedback`.
+    eligible_scratch: Vec<(u32, Priority, bool, i64)>,
     /// Unwrap reference for `holes` BTreeMap.
     rcv_unwrap_base_seq: u32,
     rcv_unwrap_base_u64: u64,
@@ -408,13 +424,22 @@ pub struct Session {
     fb_seq: u32,
     /// Loss window counters (EWMA every 128 packets).
     win_expected: u32,
-    win_lost: u32,
+    win_net_lost: i32,
+    win_start_us: u64,
+    win_false_lost: u32,
+    clean_windows: u16,
     rcv_loss_ppm: u32,
     rcv_burst_fp8: u16,
+    /// Deferred FEC-loss confirmation queue `(confirm_at_us, seq)` used on
+    /// reordering paths so FEC beating a reordered original never inflates loss.
+    pending_fec_losses: VecDeque<(u64, u32)>,
     /// Decaying observed reorder delay (µs) for non-retransmitted out-of-order
     /// arrivals (avoids spurious NAKs on jittery paths while staying 0 on clean
     /// ordered paths).
     observed_reorder_us: u64,
+    /// Peak reorder delay (µs) observed during the current 1-second window so
+    /// active jitter never decays prematurely while clean spells still decay to 0.
+    recent_reorder_max_us: u64,
     last_reorder_decay_us: u64,
     /// Preallocated queue for control datagrams ready to leave immediately.
     ctrl_queue: VecDeque<(u8, Vec<u8>)>,
@@ -423,8 +448,12 @@ pub struct Session {
     /// Sender-to-receiver RTT synchronization via 16-byte `PathProbe` packets.
     last_rtt_sync_us: u64,
     rtt_sync_pending: bool,
-    /// Reusable buffer for collecting FEC recoveries inside `on_datagram`.
-    fec_recovered_tmp: Vec<(u32, SourceMeta, Vec<u8>)>,
+    /// Reusable scratch buffer for Feedback NAK range assembly (zero per-feedback alloc).
+    naks_scratch: Vec<(u32, u32)>,
+    /// Reusable flat buffers for collecting FEC recoveries inside `on_datagram`
+    /// without per-packet heap allocations.
+    fec_recovered_meta: Vec<(u32, SourceMeta, usize, usize)>,
+    fec_recovered_slab: Vec<u8>,
 }
 
 impl Session {
@@ -456,7 +485,8 @@ impl Session {
             snd_next_seq: 0,
             snd_rexmit: VecDeque::with_capacity(128),
             snd_copies: VecDeque::with_capacity(128),
-            snd_repairs: VecDeque::with_capacity(64),
+            snd_reactive_repairs: VecDeque::with_capacity(32),
+            snd_proactive_repairs: VecDeque::with_capacity(64),
             fec_credit: 0,
             repair_seed: 1,
             repair_pkt_seq: 1,
@@ -480,6 +510,8 @@ impl Session {
             tail_deadline_us: u64::MAX,
             fec_dec: FecDecoder::new(),
             last_proactive_repair_us: 0,
+            proactive_repair_gap_us: 2_000,
+            eligible_scratch: Vec::with_capacity(64),
             rcv_unwrap_base_seq: 0,
             rcv_unwrap_base_u64: 1u64 << 32,
             next_fb_us: FEEDBACK_INTERVAL_US,
@@ -490,16 +522,23 @@ impl Session {
             last_rx_path: 0,
             fb_seq: 1,
             win_expected: 0,
-            win_lost: 0,
+            win_net_lost: 0,
+            win_start_us: 0,
+            win_false_lost: 0,
+            clean_windows: 0,
             rcv_loss_ppm: 0,
             rcv_burst_fp8: 256,
+            pending_fec_losses: VecDeque::with_capacity(64),
             observed_reorder_us: 0,
+            recent_reorder_max_us: 0,
             last_reorder_decay_us: 0,
             ctrl_queue: VecDeque::with_capacity(16),
             ctrl_spare: Vec::with_capacity(16),
             last_rtt_sync_us: 0,
             rtt_sync_pending: false,
-            fec_recovered_tmp: Vec::with_capacity(16),
+            naks_scratch: Vec::with_capacity(MAX_FEEDBACK_NAKS),
+            fec_recovered_meta: Vec::with_capacity(16),
+            fec_recovered_slab: Vec::with_capacity(4 * MAX_PAYLOAD_LEN),
         }
     }
 
@@ -617,6 +656,7 @@ impl Session {
             slot.origin_us = now_us;
             slot.last_tx_us = 0;
             slot.rexmits = 0;
+            slot.rexmit_queued = false;
             slot.meta = SourceMeta {
                 payload_len: chunk.len() as u16,
                 frame_id,
@@ -677,6 +717,7 @@ impl Session {
         slot.origin_us = now_us;
         slot.last_tx_us = 0;
         slot.rexmits = 0;
+        slot.rexmit_queued = false;
         slot.meta = SourceMeta {
             payload_len: payload.len() as u16,
             frame_id,
@@ -716,16 +757,34 @@ impl Session {
                     return 0;
                 }
                 let srtt = self.rtt.srtt_us() as u64;
+                let rttvar = self.rtt.rttvar_us() as u64;
                 let immediate = self.cfg.delivery_mode == DeliveryMode::Immediate;
                 let tight_latency = self.cfg.latency_us <= srtt.saturating_mul(2) + 5_000;
+                let no_arq_budget =
+                    self.cfg.latency_us <= srtt + (srtt / 5).min(15_000) + 2 * rttvar;
                 if immediate && priority == Priority::Audio {
-                    // Ultra-low-latency audio (1 ms Opus / PCM): sliding window W=32
-                    // heals single & burst-4 packet drops in flight at 0 RTT with
-                    // 2x-6x less overhead than per-packet RaptorQ duplication!
+                    // On LAN / metro links where the audio recovery budget spans
+                    // >= 2x RTT, ARQ can heal drops in a few milliseconds; use
+                    // light proactive FEC instead of paying the 15% WAN floor!
+                    if !tight_latency && p < 80_000 {
+                        let burst = (self.peer_burst_fp8 as u32).max(256);
+                        let burst_extra = (((burst - 256) as u64 * 25_000) / 256) as u32;
+                        return ((p * 140) / 100 + 20_000 + burst_extra).min(180_000);
+                    }
+                    // Ultra-low-latency WAN audio (1 ms / 2.5 ms Opus, PCM):
+                    // sliding-window RLNC heals single & burst-4 drops at 0 RTT
+                    // with far less overhead than 100% K=1 duplication.
                     let burst = (self.peer_burst_fp8 as u32).max(256);
-                    let burst_extra = (((burst - 256) as u64 * 115_000) / 256) as u32;
-                    let base = (p * 250) / 100 + 125_000 + burst_extra;
-                    base.clamp(150_000, 500_000)
+                    let burst_extra = (((burst - 256) as u64 * 125_000) / 256) as u32;
+                    if p <= 100_000 {
+                        let base = (p * 260) / 100 + 125_000 + burst_extra;
+                        base.clamp(150_000, 700_000)
+                    } else {
+                        let p_clamped = p.min(650_000) as u64;
+                        let shannon = (p_clamped * 1_000_000) / (1_000_000 - p_clamped);
+                        let base = ((shannon * 165) / 100 + 125_000 + burst_extra as u64) as u32;
+                        base.max((385_000 + burst_extra).min(700_000)).min(950_000)
+                    }
                 } else if immediate {
                     // Immediate Zero-TSBPD Mesh mode: size sliding-window RLNC (W=64)
                     // so single drops & burst-4 drops heal in flight at 0 RTT without
@@ -741,6 +800,22 @@ impl Session {
                         let base = ((shannon * 155) / 100 + 50_000 + burst_extra as u64) as u32;
                         // Keep the low-loss branch's terminal rate as a floor.
                         base.max((288_000 + burst_extra).min(350_000))
+                            .min(1_600_000)
+                    }
+                } else if no_arq_budget {
+                    // Ultra-tight budget (<= ~1.2x RTT): ARQ cannot physically
+                    // return before playout, so RLNC must carry a 0-RTT safety
+                    // floor covering 2-3 packet coincidences inside W=64.
+                    let burst = (self.peer_burst_fp8 as u32).max(256);
+                    let burst_extra = (((burst - 256) as u64 * p as u64) / 384) as u32;
+                    if p <= 100_000 {
+                        let base = (p * 200) / 100 + 38_000 + burst_extra;
+                        base.min(350_000)
+                    } else {
+                        let p_clamped = p.min(650_000) as u64;
+                        let shannon = (p_clamped * 1_000_000) / (1_000_000 - p_clamped);
+                        let base = ((shannon * 155) / 100 + 50_000 + burst_extra as u64) as u32;
+                        base.max((238_000 + burst_extra).min(350_000))
                             .min(1_600_000)
                     }
                 } else if tight_latency {
@@ -790,23 +865,75 @@ impl Session {
         }
         self.fec_credit = self.fec_credit.saturating_add(rate_ppm);
         let multi_frag_end = meta.frag_count > 1 && meta.frag_idx + 1 >= meta.frag_count;
-        let threshold = if multi_frag_end { 550_000 } else { 1_000_000 };
-        while self.fec_credit >= threshold && self.snd_repairs.len() < MAX_PENDING_REPAIRS {
+        let srtt = self.rtt.srtt_us() as u64;
+        let rttvar = self.rtt.rttvar_us() as u64;
+        let close_tail_always = multi_frag_end
+            && (self.cfg.delivery_mode == DeliveryMode::Immediate
+                || self.cfg.latency_us <= srtt + (srtt / 5).min(15_000) + 2 * rttvar);
+        let threshold = if close_tail_always {
+            1
+        } else if multi_frag_end {
+            350_000
+        } else {
+            1_000_000
+        };
+        let max_age_us = if self.cfg.latency_us > 0 {
+            self.cfg
+                .latency_us
+                .saturating_sub(3_000)
+                .max((self.cfg.latency_us * 3) / 4)
+        } else {
+            u64::MAX
+        };
+        let max_tail_repairs = if close_tail_always && meta.frag_count >= 32 {
+            if self.peer_burst_fp8 >= 768 {
+                4usize // mean burst >= 3.0: close burst-4 tail drops without 41.7 ms inter-frame stall
+            } else if self.peer_burst_fp8 >= 448 || self.peer_loss_ppm >= 120_000 {
+                3usize // burst >= 1.75 or >= 12% loss
+            } else {
+                2usize
+            }
+        } else {
+            1usize
+        };
+        let mut tail_emitted = 0usize;
+        while (self.fec_credit >= threshold
+            || (close_tail_always && tail_emitted < max_tail_repairs))
+            && self.snd_proactive_repairs.len() < MAX_PENDING_REPAIRS
+        {
             self.fec_credit = self.fec_credit.saturating_sub(1_000_000);
             let avail = last_sent_seq.wrapping_sub(self.snd_first).wrapping_add(1) as usize;
-            let w = (self.cfg.fec_window as usize).min(avail).max(1) as u16;
-            let win_base = last_sent_seq.wrapping_sub((w - 1) as u32);
+            let mut w = (self.cfg.fec_window as usize).min(avail).max(1);
+            let mut win_base = last_sent_seq.wrapping_sub((w - 1) as u32);
+            // Time-bound the sliding window so proactive repairs never mix in
+            // already-expired source packets (prevents window poisoning on low-rate
+            // audio and tight-budget inter-frame boundaries).
+            while w > 1 {
+                let s = &self.snd_ring[(win_base as usize) & self.snd_mask];
+                if !s.occupied
+                    || s.seq != win_base
+                    || now_us.saturating_sub(s.origin_us) > max_age_us
+                {
+                    win_base = win_base.wrapping_add(1);
+                    w -= 1;
+                } else {
+                    break;
+                }
+            }
             let seed = self.next_seed();
-            self.snd_repairs.push_back(PendingRepair {
+            self.snd_proactive_repairs.push_back(PendingRepair {
                 due_us: now_us,
                 win_base,
-                win_len: w,
+                win_len: w as u16,
                 seed,
                 reactive: false,
                 priority: prio,
             });
             if multi_frag_end {
-                break;
+                tail_emitted += 1;
+                if tail_emitted >= max_tail_repairs {
+                    break;
+                }
             }
         }
     }
@@ -839,20 +966,25 @@ impl Session {
             // an ARQ tail probe cannot return in time; rely on 0-RTT sliding-window RLNC.
             return None;
         }
-        let rto = srtt + 4 * self.rtt.rttvar_us() as u64 + 2_000;
+        let rttvar = self.rtt.rttvar_us() as u64;
+        let rto = srtt + 4 * rttvar + 2_000;
         let deadline = s.origin_us.saturating_add(self.cfg.latency_us);
+        // Never fire the initial tail probe before 1 RTT + receiver feedback
+        // cadence has elapsed — otherwise every frame on a clean WAN triggers
+        // a spurious retransmission before its ACK can physically return!
+        let min_ack_round = srtt + 2 * rttvar + FEEDBACK_INTERVAL_US + 4_000;
         let latest = deadline.saturating_sub(rto);
         let wait = if self.snd_tail_probes == 0 {
             (rto + FEEDBACK_INTERVAL_US + 5_000)
                 .min(self.cfg.latency_us / 2)
-                .max(FEEDBACK_INTERVAL_US + 6_000)
+                .max(min_ack_round)
         } else {
             rto.max(4_000)
         };
         let min_gap = if self.snd_tail_probes == 0 {
-            (self.rtt.srtt_us() as u64 / 2).max(FEEDBACK_INTERVAL_US + 6_000)
+            min_ack_round
         } else {
-            (self.rtt.srtt_us() as u64 / 2).max(4_000)
+            (srtt / 2).max(4_000)
         };
         let due = self
             .snd_tail_last_us
@@ -906,14 +1038,16 @@ impl Session {
         }
 
         // 2. Reactive coded ARQ repairs due now.
-        if let Some(pos) = self
-            .snd_repairs
-            .iter()
-            .position(|r| r.reactive && r.due_us <= now_us)
-        {
-            let r = self.snd_repairs.remove(pos).unwrap();
-            if let Some(res) = self.emit_repair(now_us, r, out) {
-                return Some(res);
+        if !self.snd_reactive_repairs.is_empty() {
+            if let Some(pos) = self
+                .snd_reactive_repairs
+                .iter()
+                .position(|r| r.due_us <= now_us)
+            {
+                let r = self.snd_reactive_repairs.remove(pos).unwrap();
+                if let Some(res) = self.emit_repair(now_us, r, out) {
+                    return Some(res);
+                }
             }
         }
 
@@ -939,13 +1073,12 @@ impl Session {
             }
         }
 
-        // 5. Proactive sliding-window FEC symbols due now.
-        if let Some(pos) = self
-            .snd_repairs
-            .iter()
-            .position(|r| !r.reactive && r.due_us <= now_us)
-        {
-            let r = self.snd_repairs.remove(pos).unwrap();
+        // 5. Proactive sliding-window FEC symbols due now (FIFO in `due_us` order).
+        while let Some(r) = self.snd_proactive_repairs.front() {
+            if r.due_us > now_us {
+                break;
+            }
+            let r = self.snd_proactive_repairs.pop_front().unwrap();
             if let Some(res) = self.emit_repair(now_us, r, out) {
                 return Some(res);
             }
@@ -1022,6 +1155,7 @@ impl Session {
         slot.last_tx_us = now_us;
         if is_rexmit {
             slot.rexmits = slot.rexmits.saturating_add(1);
+            slot.rexmit_queued = false;
             self.stats.pkts_rexmit += 1;
         } else {
             self.stats.pkts_sent += 1;
@@ -1172,8 +1306,9 @@ impl Session {
             PacketType::CodedRepair => self.on_coded_repair(now_us, common, dgram),
             PacketType::Feedback => self.on_feedback(now_us, common, dgram),
             PacketType::PathProbe => {
-                if common.flags == 0 && (200..10_000_000).contains(&common.seq) {
-                    self.rtt.update(common.seq as u64);
+                if common.flags == 0 && (50..10_000_000).contains(&common.seq) {
+                    self.rtt
+                        .sync_from_peer(common.seq as u64, common.timestamp_us as u64);
                 }
                 true
             }
@@ -1220,7 +1355,9 @@ impl Session {
             self.last_echo_ts_us = common.seq;
             self.last_echo_rx_us = now_us;
             self.last_rx_path = common.path_id;
-            self.playout.observe(now_us, common.timestamp_us);
+            if sh.frag_idx == 0 || !self.playout.is_initialized() {
+                self.playout.observe(now_us, common.timestamp_us);
+            }
         }
         self.stats.pkts_recv += 1;
         self.stats.bytes_recv += plen as u64;
@@ -1237,26 +1374,48 @@ impl Session {
             false,
             is_rexmit,
         );
+        let cached_belated = !inserted
+            && self.rcv_init
+            && seq_lt(seq, self.rcv_start)
+            && self.cache_belated_for_fec(
+                seq,
+                meta,
+                &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
+                false,
+                is_rexmit,
+            );
 
-        // If pending FEC pivot equations exist, feed this source packet in for
-        // a possible domino cascade!
-        if inserted && self.fec_dec.active_pivots() > 0 {
-            self.fec_recovered_tmp.clear();
-            let tmp = &mut self.fec_recovered_tmp;
+        // If pending FEC pivot equations exist, feed this source packet (even a
+        // recently belated arrival!) in for a possible domino cascade!
+        if (inserted || cached_belated) && self.fec_dec.active_pivots() > 0 {
+            self.fec_recovered_meta.clear();
+            self.fec_recovered_slab.clear();
+            let metas = &mut self.fec_recovered_meta;
+            let slab = &mut self.fec_recovered_slab;
             self.fec_dec.on_source_received(
                 seq,
                 meta,
                 &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
-                |rseq, rmeta, rpay| tmp.push((rseq, rmeta, rpay.to_vec())),
+                |rseq, rmeta, rpay| {
+                    let off = slab.len();
+                    slab.extend_from_slice(rpay);
+                    metas.push((rseq, rmeta, off, rpay.len()));
+                },
             );
-            let recovered = std::mem::take(&mut self.fec_recovered_tmp);
-            for (rseq, rmeta, rpay) in &recovered {
-                if self.insert_rcv_packet(now_us, *rseq, *rmeta, rpay, true, false) {
+            let metas = std::mem::take(&mut self.fec_recovered_meta);
+            let slab = std::mem::take(&mut self.fec_recovered_slab);
+            for &(rseq, rmeta, off, len) in &metas {
+                let rpay = &slab[off..off + len];
+                if self.insert_rcv_packet(now_us, rseq, rmeta, rpay, true, false) {
                     self.stats.pkts_fec_recovered += 1;
+                } else if self.rcv_init && seq_lt(rseq, self.rcv_start) {
+                    self.cache_belated_for_fec(rseq, rmeta, rpay, true, false);
                 }
             }
-            self.fec_recovered_tmp = recovered;
-            self.fec_recovered_tmp.clear();
+            self.fec_recovered_meta = metas;
+            self.fec_recovered_slab = slab;
+            self.fec_recovered_meta.clear();
+            self.fec_recovered_slab.clear();
         }
 
         if self.fb_pending_immediate || self.fb_pkts_since >= FAST_FEEDBACK_PKTS {
@@ -1301,15 +1460,23 @@ impl Session {
             return false;
         }
         if !rh.is_reactive() {
+            if self.last_proactive_repair_us > 0 {
+                let dt = now_us.saturating_sub(self.last_proactive_repair_us);
+                if dt > 0 && dt <= 25_000 {
+                    self.proactive_repair_gap_us = (self.proactive_repair_gap_us * 3 + dt) / 4;
+                }
+            }
             self.last_proactive_repair_us = now_us;
         }
         self.last_rx_path = common.path_id;
 
         let rcv_ring = &self.rcv_ring;
         let rcv_mask = self.rcv_mask;
-        let rcv_start = self.rcv_start;
-        self.fec_recovered_tmp.clear();
-        let tmp = &mut self.fec_recovered_tmp;
+        let expire_floor = self.rcv_start.wrapping_sub(self.fec_keep_back() as u32);
+        self.fec_recovered_meta.clear();
+        self.fec_recovered_slab.clear();
+        let metas = &mut self.fec_recovered_meta;
+        let slab = &mut self.fec_recovered_slab;
         self.fec_dec.on_repair(
             rh.win_base,
             rh.win_len,
@@ -1322,17 +1489,29 @@ impl Session {
                 let s = &rcv_ring[(seq as usize) & rcv_mask];
                 (s.occupied && !s.dropped && s.seq == seq).then_some((s.meta, s.data.as_slice()))
             },
-            |seq| seq_lt(seq, rcv_start),
-            |rseq, rmeta, rpay| tmp.push((rseq, rmeta, rpay.to_vec())),
+            |seq| seq_lt(seq, expire_floor),
+            |rseq, rmeta, rpay| {
+                let off = slab.len();
+                slab.extend_from_slice(rpay);
+                metas.push((rseq, rmeta, off, rpay.len()));
+            },
         );
-        let recovered = std::mem::take(&mut self.fec_recovered_tmp);
-        for (rseq, rmeta, rpay) in &recovered {
-            if self.insert_rcv_packet(now_us, *rseq, *rmeta, rpay, true, false) {
+        let metas = std::mem::take(&mut self.fec_recovered_meta);
+        let slab = std::mem::take(&mut self.fec_recovered_slab);
+        for &(rseq, rmeta, off, len) in &metas {
+            let rpay = &slab[off..off + len];
+            if self.insert_rcv_packet(now_us, rseq, rmeta, rpay, true, false) {
                 self.stats.pkts_fec_recovered += 1;
+            } else if self.rcv_init && seq_lt(rseq, self.rcv_start) {
+                // Cache belatedly-solved packets so subsequent repairs covering
+                // the same window subtract them in O(1) without poisoning!
+                self.cache_belated_for_fec(rseq, rmeta, rpay, true, false);
             }
         }
-        self.fec_recovered_tmp = recovered;
-        self.fec_recovered_tmp.clear();
+        self.fec_recovered_meta = metas;
+        self.fec_recovered_slab = slab;
+        self.fec_recovered_meta.clear();
+        self.fec_recovered_slab.clear();
         true
     }
 
@@ -1371,6 +1550,88 @@ impl Session {
         Some(hole)
     }
 
+    #[inline]
+    fn fec_keep_back(&self) -> usize {
+        (self.cfg.fec_window as usize).min(self.rcv_ring.len() / 4)
+    }
+
+    fn cache_belated_for_fec(
+        &mut self,
+        seq: u32,
+        meta: SourceMeta,
+        payload: &[u8],
+        fec_recovered: bool,
+        retransmitted: bool,
+    ) -> bool {
+        let age = self.rcv_start.wrapping_sub(seq) as usize;
+        if age == 0 || age > self.fec_keep_back() {
+            return false;
+        }
+        let idx = (seq as usize) & self.rcv_mask;
+        let slot = &mut self.rcv_ring[idx];
+        if slot.occupied && !seq_lt(slot.seq, seq) {
+            return false;
+        }
+        slot.occupied = true;
+        slot.dropped = false;
+        slot.seq = seq;
+        slot.meta = meta;
+        slot.fec_recovered = fec_recovered;
+        slot.fec_credit_pending = false;
+        slot.fec_loss_confirmed = false;
+        slot.retransmitted = retransmitted;
+        slot.hole_detected_us = 0;
+        slot.data.clear();
+        slot.data.extend_from_slice(payload);
+        true
+    }
+
+    fn flush_pending_fec_losses(&mut self, now_us: u64) {
+        while let Some(&(confirm_at, seq)) = self.pending_fec_losses.front() {
+            if confirm_at > now_us {
+                break;
+            }
+            self.pending_fec_losses.pop_front();
+            let slot = &mut self.rcv_ring[(seq as usize) & self.rcv_mask];
+            if slot.occupied && slot.seq == seq && slot.fec_credit_pending {
+                slot.fec_credit_pending = false;
+                slot.fec_loss_confirmed = true;
+                self.win_net_lost += 1;
+            }
+        }
+    }
+
+    fn note_reordered_original(
+        &mut self,
+        now_us: u64,
+        detected_us: u64,
+        undo_confirmed_loss: bool,
+    ) {
+        let reord = now_us.saturating_sub(detected_us);
+        if reord < 80_000 {
+            let clamped = reord.min(28_000);
+            if clamped > self.recent_reorder_max_us {
+                self.recent_reorder_max_us = clamped;
+            }
+            if clamped > self.observed_reorder_us {
+                self.observed_reorder_us = clamped;
+            }
+        }
+        if undo_confirmed_loss {
+            self.win_net_lost = (self.win_net_lost - 1).max(-256);
+            self.win_false_lost = self.win_false_lost.saturating_add(1);
+            // If premature cold-start losses turned out to be packet reordering,
+            // damp any false loss estimate immediately instead of spiraling into
+            // a self-sustaining proactive-FEC loop!
+            if self.win_net_lost <= 0 && self.win_false_lost >= 4 {
+                self.rcv_loss_ppm /= 2;
+                if self.win_false_lost >= 8 && self.rcv_loss_ppm < 20_000 {
+                    self.rcv_loss_ppm = 0;
+                }
+            }
+        }
+    }
+
     fn insert_rcv_packet(
         &mut self,
         now_us: u64,
@@ -1390,8 +1651,34 @@ impl Session {
         if !self.rcv_init {
             self.rcv_init = true;
             self.rcv_highest = self.rcv_start.wrapping_sub(1);
+            self.win_start_us = now_us;
             if fec_recovered || retransmitted {
                 self.playout.observe(now_us, meta.timestamp_us);
+            }
+        }
+        self.flush_pending_fec_losses(now_us);
+
+        // Check if a non-retransmitted original just arrived for a slot that
+        // proactive FEC already recovered (whether still buffered OR already
+        // delivered in Immediate mode!). That proves the packet was reordered,
+        // NOT lost — undo any FEC loss credit and update observed_reorder_us!
+        if !retransmitted && !fec_recovered {
+            let idx = (seq as usize) & self.rcv_mask;
+            let (was_pending, was_confirmed, det_us) = {
+                let s = &mut self.rcv_ring[idx];
+                if s.occupied && s.seq == seq && (s.fec_credit_pending || s.fec_loss_confirmed) {
+                    let p = s.fec_credit_pending;
+                    let c = s.fec_loss_confirmed;
+                    let d = s.hole_detected_us;
+                    s.fec_credit_pending = false;
+                    s.fec_loss_confirmed = false;
+                    (p, c, d)
+                } else {
+                    (false, false, 0)
+                }
+            };
+            if was_pending || was_confirmed {
+                self.note_reordered_original(now_us, det_us, was_confirmed);
             }
         }
 
@@ -1410,6 +1697,7 @@ impl Session {
             self.stats.pkts_dropped += off as u64;
             self.holes.clear();
             self.nak_copies.clear();
+            self.pending_fec_losses.clear();
             self.fec_dec.clear();
             self.tail_armed = false;
             self.rcv_start = seq;
@@ -1435,7 +1723,10 @@ impl Session {
         slot.seq = seq;
         slot.meta = meta;
         slot.fec_recovered = fec_recovered;
+        slot.fec_credit_pending = false;
+        slot.fec_loss_confirmed = false;
         slot.retransmitted = retransmitted;
+        slot.hole_detected_us = 0;
         slot.data.clear();
         slot.data.extend_from_slice(payload);
 
@@ -1454,33 +1745,51 @@ impl Session {
         let key = self.unwrap_rcv_seq(seq);
         if let Some(h) = self.take_hole(key) {
             if fec_recovered {
-                if h.naks_sent == 0 {
-                    self.win_lost += 1;
+                let s = &mut self.rcv_ring[idx];
+                s.hole_detected_us = h.detected_us;
+                if h.naks_sent == 0 && !h.is_outage {
+                    if self.observed_reorder_us > 0 {
+                        // Defer crediting loss until reorder_wait elapses so an
+                        // in-flight reordered original arriving right after FEC
+                        // never inflates the loss estimate.
+                        s.fec_credit_pending = true;
+                        let confirm_at = h
+                            .detected_us
+                            .saturating_add(self.reorder_wait_us().max(2_000));
+                        if self.pending_fec_losses.len() < self.rcv_ring.len() {
+                            self.pending_fec_losses.push_back((confirm_at, seq));
+                        }
+                    } else {
+                        s.fec_loss_confirmed = true;
+                        self.win_net_lost += 1;
+                    }
                 }
             } else if retransmitted {
                 // First-NAK retransmission yields an exact receiver-side RTT sample.
                 if h.naks_sent == 1 {
                     let s = now_us.saturating_sub(h.last_nak_us);
-                    if (200..5_000_000).contains(&s) {
+                    if (50..5_000_000).contains(&s) {
                         self.rtt.update(s);
                     }
                 }
             } else {
                 // Reordered original arrival, NOT a loss!
-                if h.naks_sent > 0 {
-                    self.win_lost = self.win_lost.saturating_sub(1);
-                }
-                let reord = now_us.saturating_sub(h.detected_us);
-                if reord < 50_000 {
-                    self.observed_reorder_us = self.observed_reorder_us.max(reord);
-                }
+                self.note_reordered_original(
+                    now_us,
+                    h.detected_us,
+                    h.naks_sent > 0 && !h.is_outage,
+                );
             }
         }
-        // Decay observed_reorder_us with ~5s half-life so clean spells return to 0.
+        // Two-bucket sliding decay: keep the live 1-second peak while jitter is
+        // actively reordering packets, and decay 3/4 per second back to 0 once
+        // the path stabilizes.
         if self.observed_reorder_us > 0
             && now_us.saturating_sub(self.last_reorder_decay_us) >= 1_000_000
         {
-            self.observed_reorder_us = (self.observed_reorder_us * 3) / 4;
+            self.observed_reorder_us =
+                ((self.observed_reorder_us * 3) / 4).max(self.recent_reorder_max_us);
+            self.recent_reorder_max_us = 0;
             if self.observed_reorder_us < 200 {
                 self.observed_reorder_us = 0;
             }
@@ -1494,7 +1803,7 @@ impl Session {
                 let gap = seq.wrapping_sub(expected_next);
                 self.record_loss_gap(now_us, expected_next, gap, meta.timestamp_us);
             } else {
-                self.record_loss_stats(1, 0);
+                self.record_loss_stats(now_us, 1, 0);
             }
             self.rcv_highest = seq;
             if self.tail_armed && !seq_lt(self.rcv_highest, self.expected_tail_seq) {
@@ -1527,42 +1836,75 @@ impl Session {
     #[inline]
     fn reorder_wait_us(&self) -> u64 {
         if self.observed_reorder_us > 0 {
-            let max_wait = (self.cfg.latency_us / 3).min(28_000);
-            ((self.observed_reorder_us * 3) / 2 + 500).min(max_wait)
+            let max_wait = (self.cfg.latency_us / 4).min(28_000);
+            let rtt_jit = (self.rtt.rttvar_us() as u64).saturating_mul(3).min(20_000);
+            ((self.observed_reorder_us * 5) / 4 + 1_000)
+                .max(rtt_jit)
+                .min(max_wait)
         } else {
             0
         }
     }
 
-    fn record_loss_gap(&mut self, _now_us: u64, first_missing: u32, count: u32, ref_ts32: u32) {
+    fn record_loss_gap(&mut self, now_us: u64, first_missing: u32, count: u32, ref_ts32: u32) {
         let count = count.min(self.rcv_ring.len() as u32);
-        // Only increment expected here; `win_lost` is credited when a hole is
-        // actually confirmed lost (first NAK sent, FEC-recovered, or expired),
-        // keeping loss rate 0% on jitter/reordering-only links!
-        self.record_loss_stats(count + 1, 0);
-        if self.observed_reorder_us < 1_000 && count <= 16 {
-            // EWMA burst length (8.8 fixed point, bounded to realistic bursts).
-            let burst_sample = count * 256;
-            self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 7 + burst_sample) / 8) as u16;
+        // A single contiguous outage exceeding the FEC sliding window cannot be
+        // healed by proactive RLNC (only ARQ can heal a multi-10ms blackout).
+        // Excluding blackout gaps from the proactive-FEC loss estimator avoids
+        // blasting 100%+ wasted FEC after brief outages on otherwise clean links.
+        let outage_thresh = (self.cfg.fec_window as u32).max(48);
+        let is_outage = count > outage_thresh;
+        if is_outage {
+            self.record_loss_stats(now_us, 1, 0);
+        } else {
+            // Only increment expected here; `win_net_lost` is credited when a hole
+            // is confirmed lost (first NAK sent, FEC-recovered, or expired),
+            // keeping loss rate 0% on jitter/reordering-only links!
+            self.record_loss_stats(now_us, count + 1, 0);
+            if self.observed_reorder_us < 1_000 && count <= 16 {
+                // EWMA burst length (8.8 fixed point, bounded to realistic bursts).
+                let burst_sample = count * 256;
+                self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 7 + burst_sample) / 8) as u16;
+            }
         }
 
         let deadline = self.playout.delivery_time_us(ref_ts32);
         // When proactive sliding-window FEC is actively arriving, hold the
-        // initial NAK for a brief grace window (1.5–3.5 ms) so in-band repair
-        // symbols can heal the hole at 0 RTT without sending a premature NAK!
+        // initial NAK for a brief grace window so in-band repair symbols can
+        // heal the hole at 0 RTT without sending a premature NAK!
         // Likewise, if real packet reordering has been observed (e.g. Set E
         // jitter paths), hold the first NAK by 1.5x observed reorder delay.
         let proactive_active = self.last_proactive_repair_us > 0
-            && _now_us.saturating_sub(self.last_proactive_repair_us) < 100_000;
+            && now_us.saturating_sub(self.last_proactive_repair_us) < 100_000;
         let reorder_wait = self.reorder_wait_us();
         let fec_wait = if proactive_active {
             let srtt = self.rtt.srtt_us() as u64;
-            (srtt / 12).clamp(1_500, 3_500)
+            let rttvar = self.rtt.rttvar_us() as u64;
+            let arq_slack = (deadline - now_us as i64) - (srtt as i64 + 2 * rttvar as i64 + 6_000);
+            let gap = self.proactive_repair_gap_us;
+            if self.cfg.delivery_mode == DeliveryMode::Immediate {
+                // Immediate mode: wait just long enough for the next in-flight
+                // proactive repair (sub-ms for 4K video, ~6-8 ms for 1 ms audio)
+                // so FEC misses trigger ARQ as fast as possible!
+                let want = (gap * 2).clamp(600, 8_000);
+                if arq_slack > 0 {
+                    want.min(arq_slack as u64)
+                } else {
+                    want.min(3_500)
+                }
+            } else if arq_slack > 0 {
+                // TSBPD mode: waiting for in-band FEC costs 0 playout latency
+                // as long as >1 RTT remains for ARQ fallback.
+                let want = (gap * 3 / 2).clamp(3_000, 8_000);
+                want.min(arq_slack as u64)
+            } else {
+                (srtt / 12).clamp(1_500, 3_500)
+            }
         } else {
             0
         };
         let hold_us = reorder_wait.max(fec_wait);
-        let first_nak_at = _now_us + hold_us;
+        let first_nak_at = now_us + hold_us;
         let first_key = self.unwrap_rcv_seq(first_missing);
         // The sender accepts at most 2048 sequences per NAK range.
         for i in (0..count).step_by(2048) {
@@ -1570,10 +1912,11 @@ impl Session {
                 first_key + u64::from(i),
                 Hole {
                     end: first_key + u64::from((i + 2048).min(count) - 1),
-                    detected_us: _now_us,
+                    detected_us: now_us,
                     last_nak_us: first_nak_at,
                     deadline_us: deadline,
                     naks_sent: 0,
+                    is_outage,
                 },
             );
         }
@@ -1583,31 +1926,92 @@ impl Session {
     }
 
     #[inline]
-    fn record_loss_stats(&mut self, expected_inc: u32, lost_inc: u32) {
+    fn record_loss_stats(&mut self, now_us: u64, expected_inc: u32, lost_inc: i32) {
         self.win_expected += expected_inc;
-        self.win_lost += lost_inc;
-        // Fast cold-start reaction on the first observed loss so adaptive
-        // proactive RLNC engages immediately instead of waiting 256 packets.
-        if self.rcv_loss_ppm == 0 && self.win_lost > 0 && self.win_expected >= 32 {
+        self.win_net_lost += lost_inc;
+        let net_lost = self.win_net_lost.max(0) as u32;
+
+        // Fast cold-start reaction on the first confirmed loss (only when no
+        // packet reordering has been seen and the window isn't brand-new).
+        if self.rcv_loss_ppm == 0
+            && net_lost > 0
+            && self.observed_reorder_us == 0
+            && self.win_false_lost == 0
+            && ((self.win_expected >= 32 && now_us.saturating_sub(self.win_start_us) >= 1_500)
+                || (net_lost >= 2
+                    && self.win_expected >= 16
+                    && now_us.saturating_sub(self.win_start_us) >= 3_000))
+        {
             let sample =
-                (self.win_lost as u64 * 1_000_000 / self.win_expected as u64).min(1_000_000) as u32;
+                (net_lost as u64 * 1_000_000 / self.win_expected as u64).min(1_000_000) as u32;
             self.rcv_loss_ppm = sample.max(5_000);
+            self.clean_windows = 0;
             self.fb_pending_immediate = true;
         }
-        if self.win_expected >= 256 {
+
+        // Use 256-packet windows whenever loss or bursty behavior is present
+        // (low binomial variance so 2% GE-4 inter-burst gaps and 20-35% loss
+        // links never dip below capacity), and 128-packet windows when cleanly
+        // settled for fast ramp-down.
+        let bursty = self.rcv_burst_fp8 >= 448;
+        let win_target = if self.observed_reorder_us > 0 || net_lost > 0 || bursty {
+            256
+        } else {
+            128
+        };
+        let min_win_us = if self.observed_reorder_us > 0 {
+            self.reorder_wait_us().max(8_000)
+        } else {
+            0
+        };
+        if self.win_expected >= win_target && now_us.saturating_sub(self.win_start_us) >= min_win_us
+        {
             let sample =
-                (self.win_lost as u64 * 1_000_000 / self.win_expected as u64).min(1_000_000) as u32;
-            // Fast-attack (1/2) when loss rises, gentle-decay (7/8) when it clears.
-            self.rcv_loss_ppm = if sample > self.rcv_loss_ppm {
-                ((self.rcv_loss_ppm as u64 + sample as u64) / 2) as u32
+                (net_lost as u64 * 1_000_000 / self.win_expected as u64).min(1_000_000) as u32;
+            if sample > 0 {
+                self.clean_windows = 0;
+                // Fast-attack (1/2) when loss rises, gentle-decay (7/8) while
+                // loss remains active so random binomial dips never starve FEC.
+                self.rcv_loss_ppm = if sample > self.rcv_loss_ppm {
+                    ((self.rcv_loss_ppm as u64 + sample as u64) / 2) as u32
+                } else {
+                    ((self.rcv_loss_ppm as u64 * 7 + sample as u64) / 8) as u32
+                };
             } else {
-                ((self.rcv_loss_ppm as u64 * 7 + sample as u64) / 8) as u32
-            };
-            if self.win_lost == 0 && self.rcv_burst_fp8 > 256 {
-                self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 7 + 256) / 8) as u16;
+                // Keep decay gentle (7/8) for the first 3 clean windows (or 5
+                // on bursty GE channels where inter-burst gaps span 200-600 pkts)
+                // so sparse loss never under-protects, then accelerate ramp-down
+                // so clean links shed overhead to 0.00% within ~1 second!
+                self.clean_windows = self.clean_windows.saturating_add(1);
+                let hold = if bursty { 5u16 } else { 3u16 };
+                self.rcv_loss_ppm = if self.clean_windows <= hold {
+                    ((self.rcv_loss_ppm as u64 * 7) / 8) as u32
+                } else if self.clean_windows <= hold + 2 {
+                    ((self.rcv_loss_ppm as u64 * 3) / 4) as u32
+                } else if self.clean_windows <= hold + 4 {
+                    self.rcv_loss_ppm / 2
+                } else {
+                    let v = self.rcv_loss_ppm / 4;
+                    if v < 1_500 {
+                        0
+                    } else {
+                        v
+                    }
+                };
+                if self.rcv_burst_fp8 > 256 && self.clean_windows >= hold {
+                    if self.clean_windows >= hold + 3 {
+                        self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 3 + 256) / 4) as u16;
+                    } else {
+                        self.rcv_burst_fp8 = ((self.rcv_burst_fp8 as u32 * 7 + 256) / 8) as u16;
+                    }
+                }
             }
+            // Carry any excess negative undo credit (from late reordered originals)
+            // across at most one window boundary so premature spikes self-cancel.
+            self.win_net_lost = self.win_net_lost.min(0).max(-(win_target as i32));
             self.win_expected = 0;
-            self.win_lost = 0;
+            self.win_false_lost = 0;
+            self.win_start_us = now_us;
         }
     }
 
@@ -1652,7 +2056,7 @@ impl Session {
             let raw_rtt = now_us.saturating_sub(slot.last_tx_us);
             if raw_rtt < 10_000_000 {
                 let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
-                if sample >= 200 {
+                if sample >= 50 {
                     self.rtt.update(sample);
                     self.paths.update_rtt(common.path_id, sample);
                     if self.last_rtt_sync_us == 0
@@ -1680,31 +2084,40 @@ impl Session {
             self.snd_tail_last_us = now_us;
         }
 
-        // Process NAK ranges with asymmetric holdoff + coded ARQ for bursts!
-        let holdoff = self.rtt.srtt_for_holdoff() as u64;
+        // Process NAK ranges with 0.85*RTT holdoff: strictly above 0.55*RTT
+        // NAK #2 (so successful NAK #1 absorbs both `nak_copy` and NAK #2 with
+        // 0 duplicates), yet strictly below `2*iv - pacer_lag` (so NAK #3 after
+        // a dropped rexmit #1 is ALWAYS honored on the first try!).
+        let srtt_h = self.rtt.srtt_for_holdoff() as u64;
+        let holdoff = ((srtt_h * 17) / 20)
+            .min(srtt_h.saturating_sub(3_000))
+            .max(500);
         let srtt = self.rtt.srtt_us() as u64;
         let late_limit = self.cfg.latency_us + srtt / 4 + self.rtt.rttvar_us() as u64 + 2_000;
         let tight = self.cfg.latency_us <= srtt * 2 + 5_000;
         let last_chance_round = (srtt * 3 / 2 + 5_000) as i64;
+        let burst_parity_round = (srtt * 2 + 15_000) as i64;
         let copy_gap = (srtt / 16).clamp(1_000, 5_000);
 
+        // Collect all eligible missing sequences across NAK ranges so nearby
+        // isolated losses within 64 packets coalesce into one Coded ARQ group!
+        let mut all_eligible = std::mem::take(&mut self.eligible_scratch);
+        all_eligible.clear();
         for &(lo, hi) in &fb.naks {
             let span = hi.wrapping_sub(lo).wrapping_add(1);
             if span == 0 || span > 2048 {
                 continue;
             }
-            // Collect eligible missing sequences in this NAK range.
-            let mut eligible: Vec<(u32, Priority, bool, i64)> = Vec::new();
             for off in 0..span {
                 let seq = lo.wrapping_add(off);
                 if seq_lt(seq, self.snd_first) || !seq_lt(seq, self.snd_next_new) {
                     continue;
                 }
                 let s = &self.snd_ring[(seq as usize) & self.snd_mask];
-                if !s.occupied || s.seq != seq {
+                if !s.occupied || s.seq != seq || s.rexmit_queued {
                     continue;
                 }
-                // First request always served; subsequent obey asymmetric holdoff!
+                // First request always served; subsequent obey aligned holdoff.
                 if s.rexmits > 0 && now_us.saturating_sub(s.last_tx_us) <= holdoff {
                     continue;
                 }
@@ -1714,59 +2127,135 @@ impl Session {
                 let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
                 let (prio, _) = Priority::from_flags(s.meta.flags);
                 let repeat = s.rexmits > 0;
-                eligible.push((seq, prio, repeat, slack));
+                all_eligible.push((seq, prio, repeat, slack));
             }
-            if eligible.is_empty() {
-                continue;
-            }
+        }
 
-            // Use Coded ARQ when >= 2 packets in a burst are missing and FEC is not Off:
-            // sending `k` (or `k+1` at last chance) linearly independent GF(256)
-            // repair symbols over the span recovers ALL `k` packets even if any 1
-            // repair packet is lost (only 1/k overhead instead of 2x duplication!).
-            let k = eligible.len();
-            let min_slack = eligible.iter().map(|e| e.3).min().unwrap_or(i64::MAX);
-            let any_repeat = eligible.iter().any(|e| e.2);
-            let last_chance = min_slack < last_chance_round;
-            let top_prio = eligible.iter().map(|e| e.1).max().unwrap_or(Priority::Ref);
-
-            let win_base = eligible[0].0;
-            let win_end = eligible[k - 1].0;
-            let win_span = win_end.wrapping_sub(win_base).wrapping_add(1);
-            if (2..=16).contains(&k) && win_span <= 64 && self.cfg.fec_mode != FecMode::Off {
-                let win_len = win_span as u16;
-                let extra = usize::from(last_chance && (tight || any_repeat));
-                let n_syms = k + extra;
-                for i in 0..n_syms {
-                    if self.snd_repairs.len() >= MAX_PENDING_REPAIRS {
-                        break;
-                    }
-                    let seed = self.next_seed();
-                    let due = if i == k && min_slack > copy_gap as i64 {
-                        now_us + copy_gap
-                    } else {
-                        now_us
-                    };
-                    self.snd_repairs.push_back(PendingRepair {
-                        due_us: due,
-                        win_base,
-                        win_len,
-                        seed,
-                        reactive: true,
-                        priority: top_prio,
-                    });
+        // Partition eligible sequences into tight groups (contiguous or <= 2-pkt
+        // gap, matching repeat status, up to 16 pkts within 32-pkt span) so a
+        // coded repair never spans across dozens of unrelated packets that might
+        // contain unreported losses!
+        let mut idx = 0usize;
+        while idx < all_eligible.len() {
+            let grp_start_seq = all_eligible[idx].0;
+            let grp_repeat = all_eligible[idx].2;
+            let mut end = idx + 1;
+            while end < all_eligible.len() && end - idx < 16 {
+                let s = all_eligible[end].0;
+                let prev = all_eligible[end - 1].0;
+                if all_eligible[end].2 == grp_repeat
+                    && seq_lt(prev, s)
+                    && s.wrapping_sub(prev) <= 3
+                    && s.wrapping_sub(grp_start_seq) < 32
+                {
+                    end += 1;
+                } else {
+                    break;
                 }
-                // Update `last_tx_us` & `rexmits` so holdoff absorbs duplicate NAK copies.
-                for &(seq, _, _, _) in &eligible {
-                    let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
-                    s.last_tx_us = now_us;
-                    s.rexmits = s.rexmits.saturating_add(1);
+            }
+            let group = &all_eligible[idx..end];
+            idx = end;
+
+            let k = group.len();
+            let min_slack = group.iter().map(|e| e.3).min().unwrap_or(i64::MAX);
+            let last_chance = min_slack < last_chance_round;
+            let top_prio = group.iter().map(|e| e.1).max().unwrap_or(Priority::Ref);
+            let win_base = group[0].0;
+            let win_end = group[k - 1].0;
+            let win_span = win_end.wrapping_sub(win_base).wrapping_add(1);
+
+            if (2..=16).contains(&k) && win_span <= 32 && self.cfg.fec_mode != FecMode::Off {
+                let win_len = win_span as u16;
+                if grp_repeat && (last_chance || tight) && win_span as usize <= k + 4 {
+                    // Repeat NAK at tight/last-chance on a contiguous burst: emit
+                    // `k + extra` fresh coded symbols that combine linearly with any
+                    // partial proactive or reactive FEC pivots already held by the receiver!
+                    let extra = if self.peer_loss_ppm >= 35_000 && (last_chance || k >= 3) {
+                        2
+                    } else {
+                        1
+                    };
+                    let n_syms = k + extra;
+                    for i in 0..n_syms {
+                        if self.snd_reactive_repairs.len() >= MAX_PENDING_REPAIRS {
+                            break;
+                        }
+                        let seed = self.next_seed();
+                        let due = if i >= k && min_slack > copy_gap as i64 {
+                            now_us + copy_gap * (i - k + 1) as u64
+                        } else {
+                            now_us
+                        };
+                        self.snd_reactive_repairs.push_back(PendingRepair {
+                            due_us: due,
+                            win_base,
+                            win_len,
+                            seed,
+                            reactive: true,
+                            priority: top_prio,
+                        });
+                    }
+                    for &(seq, _, _, _) in group {
+                        let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
+                        s.last_tx_us = now_us;
+                        s.rexmits = s.rexmits.saturating_add(1);
+                    }
+                } else {
+                    // First NAK (or slightly sparser group): SYSTEMATIC CODED ARQ!
+                    // Send `k` direct retransmissions (0 GF CPU, instant per-packet
+                    // delivery, partial recovery) + time-spaced MDS GF(256) parity!
+                    for &(seq, prio, _, _) in group {
+                        let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
+                        s.last_tx_us = now_us;
+                        s.rexmit_queued = true;
+                        self.snd_rexmit.push_back((now_us, seq, prio));
+                    }
+                    let bursty = self.peer_burst_fp8 >= 448; // >= 1.75 mean burst
+                    let want_parity = (last_chance && (tight || grp_repeat))
+                        || (self.peer_loss_ppm >= 30_000 && min_slack < burst_parity_round)
+                        || (bursty && k >= 3 && min_slack < burst_parity_round);
+                    if want_parity {
+                        let parities =
+                            if last_chance && bursty && self.peer_burst_fp8 >= 1024 && k >= 4 {
+                                // Heavy burst channel (mean burst >= 4, e.g. GE-4/GE-8)
+                                // on a last-chance recovery: add time-spaced MDS parities
+                                // sized to survive a secondary burst hitting the rexmits.
+                                ((self.peer_burst_fp8 as usize) / 256).clamp(2, 5).min(k)
+                            } else if (last_chance && self.peer_loss_ppm >= 150_000 && k >= 3)
+                                || (bursty && k >= 4 && self.peer_loss_ppm >= 30_000)
+                                || (last_chance && grp_repeat && k >= 3)
+                            {
+                                2
+                            } else {
+                                1
+                            };
+                        for i in 0..parities {
+                            if self.snd_reactive_repairs.len() >= MAX_PENDING_REPAIRS {
+                                break;
+                            }
+                            let seed = self.next_seed();
+                            let due = if min_slack > copy_gap as i64 {
+                                now_us + copy_gap * (i + 1) as u64
+                            } else {
+                                now_us
+                            };
+                            self.snd_reactive_repairs.push_back(PendingRepair {
+                                due_us: due,
+                                win_base,
+                                win_len,
+                                seed,
+                                reactive: true,
+                                priority: top_prio,
+                            });
+                        }
+                    }
                 }
             } else {
                 // Direct retransmission for isolated single packet (zero GF cost!).
-                for &(seq, prio, repeat, slack) in &eligible {
+                for &(seq, prio, repeat, slack) in group {
                     let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
                     s.last_tx_us = now_us;
+                    s.rexmit_queued = true;
                     self.snd_rexmit.push_back((now_us, seq, prio));
                     if slack < last_chance_round && (repeat || tight) {
                         let due = if slack > copy_gap as i64 {
@@ -1775,10 +2264,24 @@ impl Session {
                             now_us
                         };
                         self.snd_copies.push_back((due, seq, prio));
+                        // On a final-chance retry under >=3.5% loss (~0.25% of
+                        // packets at 5% loss), a 2nd time-spaced backup copy
+                        // cuts drop probability from p^2 to p^3 (20x at 5% loss)
+                        // for ~0.2% total overhead!
+                        if repeat && self.peer_loss_ppm >= 35_000 {
+                            let due2 = if slack > (copy_gap * 2) as i64 {
+                                now_us + copy_gap * 2
+                            } else {
+                                due
+                            };
+                            self.snd_copies.push_back((due2, seq, prio));
+                        }
                     }
                 }
             }
         }
+        all_eligible.clear();
+        self.eligible_scratch = all_eligible;
         true
     }
 
@@ -1822,6 +2325,7 @@ impl Session {
             }
         }
 
+        self.flush_pending_fec_losses(now_us);
         self.expire_head(now_us);
 
         // 3. Flush due sub-holdoff redundant NAK copies.
@@ -1855,16 +2359,41 @@ impl Session {
     fn renak_interval_us(&self) -> u64 {
         let srtt = self.rtt.srtt_for_renack() as u64;
         let rttvar = self.rtt.rttvar_us() as u64;
-        (srtt / 2 + 2 * rttvar + 2_000).max(MIN_RENAK_US)
+        // Half-RTT cadence (`iv = 0.5*srtt + 2*rttvar + margin`):
+        // - Lost NAK #1 healed by NAK #2 in ~0.55*RTT (when s.rexmits == 0).
+        // - Successful NAK #1 absorbs NAK #2 under 0.85*RTT holdoff (0 duplicates).
+        // - Successful rexmit #1 closes hole at ~1.0*RTT + pacer_lag (< 2*iv).
+        // - Lost rexmit #1 triggers NAK #3 at `2*iv > holdoff`, delivering
+        //   rexmit #2 comfortably inside 2.5*RTT even on short 30ms RTT links.
+        let margin = (srtt / 20).clamp(500, 2_500);
+        (srtt / 2 + 2 * rttvar + margin).max(MIN_RENAK_US)
     }
 
     #[inline]
     fn hole_due_us(&self, h: &Hole, iv: u64) -> u64 {
         if h.naks_sent == 0 {
-            h.last_nak_us
+            let rw = self.reorder_wait_us();
+            if rw > 0 {
+                h.last_nak_us.max(h.detected_us.saturating_add(rw))
+            } else {
+                h.last_nak_us
+            }
         } else {
             let left = (h.deadline_us - h.last_nak_us as i64).max(0) as u64;
-            let capped_iv = iv.min((left / 3).max(MIN_RENAK_US));
+            let srtt = self.rtt.srtt_us() as u64;
+            // On tight budgets (e.g. 1.5x RTT), `left / 3` can exceed remaining
+            // actionable slack `left - srtt`, preventing NAK #2 from ever firing
+            // before the hopeless cutoff when NAK #1 is lost to a reverse burst!
+            // Capping by `slack / 2` fires rescue NAK #2 inside the actionable
+            // window (absorbed at 0% media overhead by sender 0.85*RTT holdoff
+            // whenever NAK #1 succeeded!).
+            let slack = left.saturating_sub(srtt);
+            let tight_cap = if self.cfg.latency_us <= srtt * 2 + 5_000 && slack > MIN_RENAK_US {
+                (slack / 2).max(MIN_RENAK_US)
+            } else {
+                u64::MAX
+            };
+            let capped_iv = iv.min((left / 3).max(MIN_RENAK_US)).min(tight_cap);
             h.last_nak_us.saturating_add(capped_iv)
         }
     }
@@ -1884,7 +2413,8 @@ impl Session {
     }
 
     fn flush_nak_copies(&mut self, now_us: u64) {
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut ranges = std::mem::take(&mut self.naks_scratch);
+        ranges.clear();
         while let Some(&(due, seq)) = self.nak_copies.front() {
             if due > now_us {
                 break;
@@ -1906,13 +2436,16 @@ impl Session {
                 }
             }
             if ranges.len() == MAX_FEEDBACK_NAKS {
-                self.queue_feedback_packet(now_us, std::mem::take(&mut ranges));
+                self.queue_feedback_packet(now_us, &ranges);
+                ranges.clear();
             }
             ranges.push((seq, seq));
         }
         if !ranges.is_empty() {
-            self.queue_feedback_packet(now_us, ranges);
+            self.queue_feedback_packet(now_us, &ranges);
+            ranges.clear();
         }
+        self.naks_scratch = ranges;
     }
 
     fn emit_feedback(&mut self, now_us: u64, include_naks: bool) {
@@ -1930,19 +2463,32 @@ impl Session {
             // Pack up to 4 Feedback datagrams if > MAX_FEEDBACK_NAKS (64) isolated
             // holes are simultaneously due (e.g. 324 Mbit/s 4K @ 1-5% loss!), and
             // NEVER mutate a hole that didn't fit into a packet!
+            let mut naks = std::mem::take(&mut self.naks_scratch);
+            let rw = self.reorder_wait_us();
+            let tight_budget = self.cfg.latency_us <= srtt * 2 + 5_000;
             let mut sent_any = false;
             for _pkt in 0..4 {
-                let mut naks: Vec<(u32, u32)> = Vec::new();
+                naks.clear();
                 for (&k, h) in self.holes.iter_mut() {
                     if now_us as i64 + min_rtt > h.deadline_us {
                         continue; // Hopeless: cannot arrive before TSBPD playout.
                     }
                     let due_at = if h.naks_sent == 0 {
-                        h.last_nak_us
+                        if rw > 0 {
+                            h.last_nak_us.max(h.detected_us.saturating_add(rw))
+                        } else {
+                            h.last_nak_us
+                        }
                     } else {
                         let left = (h.deadline_us - h.last_nak_us as i64).max(0) as u64;
+                        let slack = left.saturating_sub(srtt);
+                        let tight_cap = if tight_budget && slack > MIN_RENAK_US {
+                            (slack / 2).max(MIN_RENAK_US)
+                        } else {
+                            u64::MAX
+                        };
                         h.last_nak_us
-                            .saturating_add(iv.min((left / 3).max(MIN_RENAK_US)))
+                            .saturating_add(iv.min((left / 3).max(MIN_RENAK_US)).min(tight_cap))
                     };
                     if now_us < due_at {
                         continue;
@@ -1954,15 +2500,26 @@ impl Session {
                     if naks.len() == MAX_FEEDBACK_NAKS {
                         break;
                     }
-                    if h.naks_sent == 0 {
-                        self.win_lost += count;
+                    if h.naks_sent == 0 && !h.is_outage {
+                        self.win_net_lost += count as i32;
                     }
                     h.last_nak_us = now_us;
                     h.naks_sent = h.naks_sent.saturating_add(1);
                     if tight_copy {
-                        for i in 0..count.min(256 - self.nak_copies.len() as u32) {
-                            self.nak_copies
-                                .push_back((now_us + copy_gap, seq.wrapping_add(i)));
+                        let copies = if (h.naks_sent >= 2 && self.rcv_loss_ppm >= 35_000)
+                            || (self.rcv_burst_fp8 >= 768 && self.rcv_loss_ppm >= 20_000)
+                        {
+                            2u64
+                        } else {
+                            1u64
+                        };
+                        for c in 1..=copies {
+                            for i in
+                                0..count.min(256u32.saturating_sub(self.nak_copies.len() as u32))
+                            {
+                                self.nak_copies
+                                    .push_back((now_us + copy_gap * c, seq.wrapping_add(i)));
+                            }
                         }
                     }
                     naks.push((seq, seq.wrapping_add(count - 1)));
@@ -1971,28 +2528,33 @@ impl Session {
                     break;
                 }
                 let full = naks.len() >= MAX_FEEDBACK_NAKS;
-                self.queue_feedback_packet(now_us, naks);
+                self.queue_feedback_packet(now_us, &naks);
                 sent_any = true;
                 if !full {
                     break;
                 }
             }
+            naks.clear();
+            self.naks_scratch = naks;
             if sent_any {
                 return;
             }
         }
 
-        self.queue_feedback_packet(now_us, Vec::new());
+        self.queue_feedback_packet(now_us, &[]);
     }
 
-    fn queue_feedback_packet(&mut self, now_us: u64, naks: Vec<(u32, u32)>) {
-        // Build 64-bit SACK bitmap for `rcv_contig + 1 ..= rcv_contig + 64`.
+    fn queue_feedback_packet(&mut self, now_us: u64, naks: &[(u32, u32)]) {
+        // Build 64-bit SACK bitmap for `rcv_contig + 1 ..= rcv_contig + 64`
+        // (skipping the 64-slot ring scan entirely on contiguous clean reception).
         let mut sack = 0u64;
-        for bit in 0..64u32 {
-            let seq = self.rcv_contig.wrapping_add(1 + bit);
-            let s = &self.rcv_ring[(seq as usize) & self.rcv_mask];
-            if s.occupied && !s.dropped && s.seq == seq {
-                sack |= 1u64 << bit;
+        if self.rcv_init && seq_lt(self.rcv_contig, self.rcv_highest.wrapping_add(1)) {
+            for bit in 0..64u32 {
+                let seq = self.rcv_contig.wrapping_add(1 + bit);
+                let s = &self.rcv_ring[(seq as usize) & self.rcv_mask];
+                if s.occupied && !s.dropped && s.seq == seq {
+                    sack |= 1u64 << bit;
+                }
             }
         }
         let used = self
@@ -2004,18 +2566,6 @@ impl Session {
             .len()
             .saturating_sub(used)
             .min(u16::MAX as usize) as u16;
-        let fb = Feedback {
-            ack_seq: self.rcv_contig,
-            echo_ts_us: self.last_echo_ts_us,
-            echo_delay_us: now_us
-                .saturating_sub(self.last_echo_rx_us)
-                .min(u32::MAX as u64) as u32,
-            sack_bits: sack,
-            loss_ppm: self.rcv_loss_ppm,
-            burst_fp8: self.rcv_burst_fp8,
-            avail_slots: avail,
-            naks,
-        };
 
         let mut buf = self
             .ctrl_spare
@@ -2027,7 +2577,19 @@ impl Session {
             0
         };
         buf.resize(COMMON_HDR_LEN + 28 + MAX_FEEDBACK_NAKS * 8 + tag_len, 0);
-        let Some(body_len) = fb.encode(&mut buf[COMMON_HDR_LEN..]) else {
+        let Some(body_len) = Feedback::encode_parts(
+            self.rcv_contig,
+            self.last_echo_ts_us,
+            now_us
+                .saturating_sub(self.last_echo_rx_us)
+                .min(u32::MAX as u64) as u32,
+            sack,
+            self.rcv_loss_ppm,
+            self.rcv_burst_fp8,
+            avail,
+            naks,
+            &mut buf[COMMON_HDR_LEN..],
+        ) else {
             return;
         };
         let wire_len = COMMON_HDR_LEN + body_len + tag_len;
@@ -2106,8 +2668,8 @@ impl Session {
                 break;
             }
             let count = (h.end - first + 1) as u32;
-            if h.naks_sent == 0 {
-                self.win_lost += count;
+            if h.naks_sent == 0 && !h.is_outage {
+                self.win_net_lost += count as i32;
             }
             self.stats.pkts_dropped += u64::from(count);
             self.rcv_start = self.rcv_start.wrapping_add(count);
@@ -2125,7 +2687,8 @@ impl Session {
                 }
                 self.rcv_contig = self.rcv_contig.wrapping_add(1);
             }
-            self.fec_dec.evict_before(self.rcv_start);
+            self.fec_dec
+                .evict_before(self.rcv_start.wrapping_sub(self.fec_keep_back() as u32));
         }
     }
 
@@ -2153,6 +2716,7 @@ impl Session {
         if !self.rcv_init {
             return None;
         }
+        self.flush_pending_fec_losses(now_us);
         self.expire_head(now_us);
         let idx = (self.rcv_start as usize) & self.rcv_mask;
         let head_present = {
@@ -2190,7 +2754,8 @@ impl Session {
             if seq_lt(self.rcv_contig, self.rcv_start) {
                 self.rcv_contig = self.rcv_start;
             }
-            self.fec_dec.evict_before(self.rcv_start);
+            self.fec_dec
+                .evict_before(self.rcv_start.wrapping_sub(self.fec_keep_back() as u32));
             return Some(ret);
         }
 
@@ -2215,13 +2780,10 @@ impl Session {
             min(self.pacer.earliest_send_us(now_us));
         }
         // Urgent repairs / rexmits wake at earliest pacer slot (no quantum delay).
-        if let Some(r) = self
-            .snd_repairs
-            .iter()
-            .filter(|r| r.reactive)
-            .min_by_key(|r| r.due_us)
-        {
-            min(self.pacer.earliest_send_us(now_us).max(r.due_us));
+        if !self.snd_reactive_repairs.is_empty() {
+            if let Some(r) = self.snd_reactive_repairs.iter().min_by_key(|r| r.due_us) {
+                min(self.pacer.earliest_send_us(now_us).max(r.due_us));
+            }
         }
         if let Some(&(due, _, _)) = self.snd_rexmit.front() {
             min(self.pacer.earliest_send_us(now_us).max(due));
@@ -2229,12 +2791,7 @@ impl Session {
         if let Some(&(due, _, _)) = self.snd_copies.front() {
             min(self.pacer.earliest_send_us(now_us).max(due));
         }
-        if let Some(r) = self
-            .snd_repairs
-            .iter()
-            .filter(|r| !r.reactive)
-            .min_by_key(|r| r.due_us)
-        {
+        if let Some(r) = self.snd_proactive_repairs.front() {
             min(self.pacer.next_send_us(now_us).max(r.due_us));
         }
         if self.snd_next_new != self.snd_next_seq {

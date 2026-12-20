@@ -78,9 +78,13 @@ struct PartialObject {
     fec_healed: u16,
     rexmits: u16,
     payload: Vec<u8>,
-    // Offsets fit in u32 even for 65535 fragments of MAX_PAYLOAD_LEN.
+    // Lazily allocated only if fragments arrive out of order (0 allocs on
+    // in-order 4K frames). Offsets fit in u32 even for 65535 fragments.
     spans: Vec<Option<(u32, u32)>>,
     ordered: bool,
+    // Remember per-fragment lengths for fast backfill if an out-of-order
+    // fragment arrives mid-frame (only needed when transitioning ordered -> unordered).
+    ordered_ends: Vec<u32>,
 }
 
 /// Bounded sliding-window object reassembler for Needletail edges.
@@ -154,42 +158,99 @@ impl FrameReassembler {
                     sender_ts_us: meta.sender_ts_us,
                     fec_healed: 0,
                     rexmits: 0,
-                    payload: Vec::with_capacity((fc * data.len()).min(2 * 1024 * 1024)),
-                    spans: vec![None; fc],
+                    payload: Vec::with_capacity((fc * data.len()).min(4 * 1024 * 1024)),
+                    spans: Vec::new(),
                     ordered: true,
+                    ordered_ends: Vec::new(),
                 },
             );
             self.order.push_back(key);
         }
 
         let entry = self.active.get_mut(&key)?;
-        if entry.frag_count != meta.frag_count
-            || entry.priority != meta.priority
-            || entry.spans[fi].is_some()
-        {
+        if entry.frag_count != meta.frag_count || entry.priority != meta.priority {
             return None;
         }
-        if fi == 0 {
-            entry.sender_ts_us = meta.sender_ts_us;
+        if entry.ordered {
+            if meta.frag_idx < entry.received {
+                return None; // Duplicate of an already-received ordered fragment.
+            }
+            if meta.frag_idx == entry.received {
+                if fi == 0 {
+                    entry.sender_ts_us = meta.sender_ts_us;
+                }
+                entry.payload.extend_from_slice(data);
+                // Track end offset only when a non-standard fragment length appears
+                // (all fragments except possibly the last are uniform MTU on ordered streams).
+                if !entry.ordered_ends.is_empty()
+                    || (entry.received > 0
+                        && data.len() * (entry.received as usize + 1) != entry.payload.len())
+                {
+                    if entry.ordered_ends.is_empty() {
+                        let unit = (entry.payload.len() - data.len()) / entry.received as usize;
+                        entry.ordered_ends.reserve(fc);
+                        for i in 1..=entry.received as usize {
+                            entry.ordered_ends.push((i * unit) as u32);
+                        }
+                    }
+                    entry.ordered_ends.push(entry.payload.len() as u32);
+                }
+                entry.received += 1;
+                entry.fec_healed += u16::from(meta.recovered_by_fec);
+                entry.rexmits += u16::from(meta.retransmitted);
+            } else {
+                // Transition from ordered fast path to sparse `spans` table.
+                entry.ordered = false;
+                entry.spans = vec![None; fc];
+                if entry.received > 0 {
+                    if entry.ordered_ends.is_empty() {
+                        let unit = entry.payload.len() / entry.received as usize;
+                        for i in 0..entry.received as usize {
+                            entry.spans[i] = Some(((i * unit) as u32, ((i + 1) * unit) as u32));
+                        }
+                    } else {
+                        let mut prev = 0u32;
+                        for (i, &end) in entry.ordered_ends.iter().enumerate() {
+                            entry.spans[i] = Some((prev, end));
+                            prev = end;
+                        }
+                        entry.ordered_ends.clear();
+                    }
+                }
+                if fi == 0 {
+                    entry.sender_ts_us = meta.sender_ts_us;
+                }
+                let start = entry.payload.len();
+                entry.payload.extend_from_slice(data);
+                entry.spans[fi] = Some((start as u32, entry.payload.len() as u32));
+                entry.received += 1;
+                entry.fec_healed += u16::from(meta.recovered_by_fec);
+                entry.rexmits += u16::from(meta.retransmitted);
+            }
+        } else {
+            if entry.spans[fi].is_some() {
+                return None;
+            }
+            if fi == 0 {
+                entry.sender_ts_us = meta.sender_ts_us;
+            }
+            let start = entry.payload.len();
+            entry.payload.extend_from_slice(data);
+            entry.spans[fi] = Some((start as u32, entry.payload.len() as u32));
+            entry.received += 1;
+            entry.fec_healed += u16::from(meta.recovered_by_fec);
+            entry.rexmits += u16::from(meta.retransmitted);
         }
-        entry.ordered &= meta.frag_idx == entry.received;
-        let start = entry.payload.len();
-        entry.payload.extend_from_slice(data);
-        entry.spans[fi] = Some((start as u32, entry.payload.len() as u32));
-        entry.received += 1;
-        entry.fec_healed += u16::from(meta.recovered_by_fec);
-        entry.rexmits += u16::from(meta.retransmitted);
         if entry.received != entry.frag_count {
             return None;
         }
 
         let obj = self.active.remove(&key)?;
-        let pos = self
-            .order
-            .iter()
-            .position(|&k| k == key)
-            .expect("active object in order");
-        self.order.remove(pos);
+        if self.order.front() == Some(&key) {
+            self.order.pop_front();
+        } else if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+        }
         // Sessions normally deliver in sequence, so transfer the original
         // allocation directly. Repack only shuffled or interleaved input.
         let payload = if obj.ordered {
@@ -320,14 +381,14 @@ impl MeshRelay {
 
         let mut moved = 0usize;
         let mut processed = 0usize;
+        let mut ts = Instant::now();
         let tx_engine = &mut self.tx_engine;
         let tx_conns = &self.tx_conns;
         let forwarded_pkts = &mut self.forwarded_pkts;
         let forwarded_bytes = &mut self.forwarded_bytes;
         while self
             .rx_engine
-            .recv_any_with(Instant::now(), |_cid, meta, data| {
-                let ts = Instant::now();
+            .recv_any_with(ts, |_cid, meta, data| {
                 processed += 1;
                 let mut queued = false;
                 for &dcid in tx_conns {
@@ -352,7 +413,8 @@ impl MeshRelay {
             .is_some()
         {
             if processed.is_multiple_of(32) {
-                tx_engine.service(Instant::now())?;
+                ts = Instant::now();
+                tx_engine.service(ts)?;
             }
         }
         if moved > 0 {
@@ -440,6 +502,66 @@ mod tests {
         assert_eq!(b.conn_id, 2);
         assert_eq!(b.sender_ts_us, 0);
         assert_eq!(b.payload, b"bbB");
+    }
+
+    #[test]
+    fn reassembler_lazy_spans_handles_ordered_and_midframe_reordering() {
+        let mut r = FrameReassembler::new(8);
+        // 1. Ordered 4-fragment frame with shorter tail fragment (0 spans allocated).
+        for (fi, bytes) in [
+            (0u16, b"AAAA".as_slice()),
+            (1, b"BBBB"),
+            (2, b"CCCC"),
+            (3, b"DD"),
+        ] {
+            let meta = DeliveredPacket {
+                conn_id: 10,
+                seq: fi.into(),
+                frame_id: 1,
+                frag_idx: fi,
+                frag_count: 4,
+                priority: Priority::Idr,
+                len: bytes.len(),
+                sender_ts_us: 1000,
+                delivery_us: 0,
+                recovered_by_fec: false,
+                retransmitted: false,
+            };
+            let out = r.push(meta, bytes);
+            if fi < 3 {
+                assert!(out.is_none());
+            } else {
+                assert_eq!(out.unwrap().payload, b"AAAABBBBCCCCDD");
+            }
+        }
+        // 2. Mid-frame transition from ordered (0, 1) -> unordered (3, then 2) with variable lengths.
+        let parts = [
+            (0u16, b"1111".as_slice()),
+            (1, b"22"),
+            (3, b"444"),
+            (2, b"33333"),
+        ];
+        for (step, &(fi, bytes)) in parts.iter().enumerate() {
+            let meta = DeliveredPacket {
+                conn_id: 10,
+                seq: fi.into(),
+                frame_id: 2,
+                frag_idx: fi,
+                frag_count: 4,
+                priority: Priority::Ref,
+                len: bytes.len(),
+                sender_ts_us: 2000,
+                delivery_us: 0,
+                recovered_by_fec: false,
+                retransmitted: false,
+            };
+            let out = r.push(meta, bytes);
+            if step < 3 {
+                assert!(out.is_none());
+            } else {
+                assert_eq!(out.unwrap().payload, b"11112233333444");
+            }
+        }
     }
 
     #[test]

@@ -40,20 +40,20 @@ impl RttEstimator {
     /// Seeds RTT from the 1-RTT handshake so tight-latency timers and FEC
     /// decisions are accurate from packet 1.
     pub fn seed(&mut self, sample_us: u64) {
-        let s = sample_us.clamp(200, 10_000_000) as u32;
+        let s = sample_us.clamp(50, 10_000_000) as u32;
         self.srtt = s;
-        self.rttvar = (s / 8).max(500);
+        self.rttvar = (s / 16).clamp(200, 5_000);
         self.min_rtt = s;
         self.last_sample = s;
         self.measured = true;
     }
 
     pub fn update(&mut self, sample_us: u64) {
-        let s = sample_us.clamp(200, 10_000_000) as u32;
+        let s = sample_us.clamp(50, 10_000_000) as u32;
         self.last_sample = s;
         if !self.measured {
             self.srtt = s;
-            self.rttvar = (s / 4).max(500);
+            self.rttvar = (s / 4).max(200);
             self.min_rtt = s;
             self.measured = true;
         } else {
@@ -67,6 +67,20 @@ impl RttEstimator {
                 ((self.srtt as u64 * 7 + s as u64) / 8) as u32
             };
             self.min_rtt = self.min_rtt.min(s);
+        }
+    }
+
+    /// Syncs smoothed RTT and RTT variance reported by the peer's `PathProbe`.
+    pub fn sync_from_peer(&mut self, srtt_us: u64, rttvar_us: u64) {
+        let was_measured = self.measured;
+        self.update(srtt_us);
+        if rttvar_us > 0 {
+            let v = rttvar_us.min(5_000_000);
+            self.rttvar = if was_measured {
+                ((self.rttvar as u64 * 3 + v) / 4) as u32
+            } else {
+                v as u32
+            };
         }
     }
 
@@ -130,9 +144,14 @@ pub struct PlayoutClock {
     base_offset: i64,
     /// Accumulated crystal drift correction (µs).
     drift_us: i64,
-    /// Current 1-second min-delay sampling window.
+    /// Number of initial `frag_idx == 0` warmup observations used to lock
+    /// `base_offset` to the exact symmetric mean OWD (0 serialization bias).
+    warmup_samples: u32,
+    /// Current 1-second crystal drift sampling window.
     bucket_start_us: u64,
     bucket_min_delta: i64,
+    bucket_max_delta: i64,
+    bucket_sum_delta: i64,
     bucket_samples: u32,
 }
 
@@ -145,10 +164,18 @@ impl PlayoutClock {
             wrap_high: 0,
             base_offset: 0,
             drift_us: 0,
+            warmup_samples: 0,
             bucket_start_us: 0,
             bucket_min_delta: i64::MAX,
+            bucket_max_delta: i64::MIN,
+            bucket_sum_delta: 0,
             bucket_samples: 0,
         }
+    }
+
+    #[inline]
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
     }
 
     #[inline]
@@ -186,27 +213,57 @@ impl PlayoutClock {
         }
     }
 
-    /// Observes a packet arriving at `local_us` with sender timestamp `ts32`.
+    /// Observes a frame-start (`frag_idx == 0`) packet arriving at `local_us`
+    /// with sender timestamp `ts32`.
     pub fn observe(&mut self, local_us: u64, ts32: u32) {
         let ts64 = self.unwrap_ts(ts32);
         let offset = local_us as i64 - ts64 as i64;
         if !self.initialized {
             self.initialized = true;
             self.base_offset = offset;
+            self.warmup_samples = 1;
             self.bucket_start_us = local_us;
-            self.bucket_min_delta = 0;
-            self.bucket_samples = 1;
+            self.bucket_min_delta = i64::MAX;
+            self.bucket_max_delta = i64::MIN;
+            self.bucket_sum_delta = 0;
+            self.bucket_samples = 0;
             return;
         }
         let delta = offset - (self.base_offset + self.drift_us);
-        // During initial 64-packet warmup, pull `base_offset` gently downward if an
-        // earlier-than-initial packet arrives, capped to -4 ms per sample so a
-        // single early normal-jitter outlier cannot under-anchor TSBPD playout.
-        if self.drift_us == 0 && self.bucket_samples < 64 && delta < 0 && delta > -50_000 {
-            let pull = (delta / 2).max(-4_000);
-            self.base_offset += pull;
-            self.bucket_min_delta = 0;
-            self.bucket_samples += 1;
+        // Because `observe` is invoked on `frag_idx == 0` (0.0 ms serialization
+        // delay even on 3 MB VBR 4K IDRs), collect the first 16 frame starts:
+        // - Clean link or one-sided VBR pacer queuing (deltas >= 0): keep exact
+        //   minimum OWD (`base_offset` untouched, 0.0 ms latency creep).
+        // - Startup queuing spike draining down (min < -500, no positive spread):
+        //   pull `base_offset` down to true OWD.
+        // - Symmetric ±jitter (both min < -500 and max > 500): lock `base_offset`
+        //   to the unbiased arithmetic mean of the 16 samples so -3σ outliers
+        //   never steal playout recovery budget.
+        if self.warmup_samples < 16 && delta.abs() < 50_000 {
+            if delta < self.bucket_min_delta {
+                self.bucket_min_delta = delta;
+            }
+            if delta > self.bucket_max_delta {
+                self.bucket_max_delta = delta;
+            }
+            self.bucket_sum_delta = self.bucket_sum_delta.saturating_add(delta);
+            self.warmup_samples += 1;
+            if self.warmup_samples == 16 {
+                if self.bucket_min_delta < -500 || self.bucket_min_delta > 1_000 {
+                    // Either symmetric ±jitter (any sample #0 outlier, early or
+                    // late) or a draining startup queue spike: the arithmetic
+                    // mean of all 16 `frag_idx == 0` arrivals is unbiased under
+                    // jitter and removes 15/16 of any single-frame startup
+                    // spike, while clean links & one-sided VBR pacer queuing
+                    // (which return to `delta == 0` -> `min == 0`) stay at exact OWD.
+                    self.base_offset += self.bucket_sum_delta / 16;
+                }
+                self.bucket_start_us = local_us;
+                self.bucket_min_delta = i64::MAX;
+                self.bucket_max_delta = i64::MIN;
+                self.bucket_sum_delta = 0;
+                self.bucket_samples = 0;
+            }
             return;
         }
         // Reject wild outliers (> 500 ms jump).
@@ -214,16 +271,31 @@ impl PlayoutClock {
             if delta < self.bucket_min_delta {
                 self.bucket_min_delta = delta;
             }
+            if delta > self.bucket_max_delta {
+                self.bucket_max_delta = delta;
+            }
+            self.bucket_sum_delta = self.bucket_sum_delta.saturating_add(delta);
             self.bucket_samples += 1;
         }
         if local_us.saturating_sub(self.bucket_start_us) >= 1_000_000 {
             if self.bucket_samples >= 4 && self.bucket_min_delta != i64::MAX {
-                // Smoothly slew drift (1/8 IIR, capped at ±2 ms/sec).
-                let step = (self.bucket_min_delta / 8).clamp(-2_000, 2_000);
+                // On symmetric-jitter paths (both negative & positive deltas
+                // spanning > 2 ms around zero), track crystal drift via the
+                // unbiased bucket mean so -3σ early jitter outliers never drag
+                // playout down. On clean or one-sided queuing paths, track the
+                // minimum delay so bufferbloat spikes are completely ignored.
+                let err = if self.bucket_min_delta < -1_000 && self.bucket_max_delta > 1_000 {
+                    self.bucket_sum_delta / self.bucket_samples as i64
+                } else {
+                    self.bucket_min_delta
+                };
+                let step = (err / 8).clamp(-250, 250);
                 self.drift_us += step;
             }
             self.bucket_start_us = local_us;
             self.bucket_min_delta = i64::MAX;
+            self.bucket_max_delta = i64::MIN;
+            self.bucket_sum_delta = 0;
             self.bucket_samples = 0;
         }
     }

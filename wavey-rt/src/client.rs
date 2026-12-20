@@ -355,17 +355,35 @@ fn sender_loop(
     let mut events = Events::with_capacity(64);
     let mut hs_notified = false;
     let mut last_stats_at = Instant::now();
+    let mut pending_send: Option<SendMsg> = None;
 
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
 
         if hs_notified {
-            while let Ok(msg) = rx.try_recv() {
-                let _ = engine.send_frame(now, conn_id, msg.frame_id, msg.priority, &msg.payload);
+            if let Some(msg) = pending_send.take() {
+                if engine
+                    .send_frame(now, conn_id, msg.frame_id, msg.priority, &msg.payload)
+                    .is_none()
+                {
+                    pending_send = Some(msg);
+                }
+            }
+            if pending_send.is_none() {
+                while let Ok(msg) = rx.try_recv() {
+                    if engine
+                        .send_frame(now, conn_id, msg.frame_id, msg.priority, &msg.payload)
+                        .is_none()
+                    {
+                        pending_send = Some(msg);
+                        break;
+                    }
+                }
             }
         }
 
         let _ = engine.service(now);
+        while engine.recv_any_with(now, |_, _, _| ()).is_some() {}
 
         if !hs_notified {
             if engine.is_connected(conn_id) {
@@ -387,11 +405,20 @@ fn sender_loop(
             }
         }
 
-        let wait = engine
-            .next_timeout(Instant::now())
-            .unwrap_or(Duration::from_millis(1))
-            .min(Duration::from_millis(2));
-        let _ = poll.poll(&mut events, Some(wait));
+        let after = Instant::now();
+        let mut wait = engine
+            .next_timeout(after)
+            .unwrap_or(Duration::from_millis(50))
+            .min(Duration::from_millis(50));
+        if pending_send.is_some() {
+            wait = wait.min(Duration::from_millis(1));
+        }
+        if !hs_notified {
+            wait = wait.min(hs_deadline.saturating_duration_since(after));
+        }
+        if !wait.is_zero() {
+            let _ = wavey_rt_mio::poll_deadline(&mut poll, &mut events, wait);
+        }
     }
 
     if let Ok(mut g) = stats.lock() {
@@ -596,8 +623,10 @@ fn listener_loop(
 
         let wait = engine
             .next_timeout(Instant::now())
-            .unwrap_or(Duration::from_millis(1))
-            .min(Duration::from_millis(2));
-        let _ = poll.poll(&mut events, Some(wait));
+            .unwrap_or(Duration::from_millis(50))
+            .min(Duration::from_millis(50));
+        if !wait.is_zero() {
+            let _ = wavey_rt_mio::poll_deadline(&mut poll, &mut events, wait);
+        }
     }
 }

@@ -155,20 +155,228 @@ pub fn mul_assign(dst: &mut [u8], coeff: u8) {
     mul_assign_scalar(dst, coeff);
 }
 
+/// Computes `dst[i] = gf_mul(src[i], coeff)` for every `i < dst.len().min(src.len())`.
+#[inline]
+pub fn mul_copy(dst: &mut [u8], src: &[u8], coeff: u8) {
+    let len = dst.len().min(src.len());
+    if len == 0 {
+        return;
+    }
+    let dst = &mut dst[..len];
+    let src = &src[..len];
+    if coeff == 0 {
+        dst.fill(0);
+        return;
+    }
+    if coeff == 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe { mul_copy_neon(dst, src, coeff) };
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked at runtime.
+            unsafe { mul_copy_avx2(dst, src, coeff) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 checked at runtime.
+            unsafe { mul_copy_ssse3(dst, src, coeff) };
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    mul_copy_scalar(dst, src, coeff);
+}
+
+/// Computes `dst[i] ^= sum_{k=0..4} gf_mul(src[k][i], coeff[k])` in a single
+/// pass over `dst`, cutting L1 load/store traffic by 4x during RLNC encode/decode.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn mul_add_4(
+    dst: &mut [u8],
+    s0: &[u8],
+    c0: u8,
+    s1: &[u8],
+    c1: u8,
+    s2: &[u8],
+    c2: u8,
+    s3: &[u8],
+    c3: u8,
+) {
+    let len = dst
+        .len()
+        .min(s0.len())
+        .min(s1.len())
+        .min(s2.len())
+        .min(s3.len());
+    if len == 0 {
+        return;
+    }
+    let dst = &mut dst[..len];
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe {
+            mul_add_4_neon(
+                dst,
+                &s0[..len],
+                c0,
+                &s1[..len],
+                c1,
+                &s2[..len],
+                c2,
+                &s3[..len],
+                c3,
+            )
+        };
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked at runtime.
+            unsafe {
+                mul_add_2_avx2(dst, &s0[..len], c0, &s1[..len], c1);
+                mul_add_2_avx2(dst, &s2[..len], c2, &s3[..len], c3);
+            }
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        mul_add(dst, &s0[..len], c0);
+        mul_add(dst, &s1[..len], c1);
+        mul_add(dst, &s2[..len], c2);
+        mul_add(dst, &s3[..len], c3);
+    }
+}
+
+/// Computes `dst[i] = sum_{k=0..4} gf_mul(src[k][i], coeff[k])` in a single
+/// write-only pass over `dst` (zero reads of `dst`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn mul_copy_4(
+    dst: &mut [u8],
+    s0: &[u8],
+    c0: u8,
+    s1: &[u8],
+    c1: u8,
+    s2: &[u8],
+    c2: u8,
+    s3: &[u8],
+    c3: u8,
+) {
+    let len = dst
+        .len()
+        .min(s0.len())
+        .min(s1.len())
+        .min(s2.len())
+        .min(s3.len());
+    if len == 0 {
+        return;
+    }
+    let dst = &mut dst[..len];
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe {
+            mul_copy_4_neon(
+                dst,
+                &s0[..len],
+                c0,
+                &s1[..len],
+                c1,
+                &s2[..len],
+                c2,
+                &s3[..len],
+                c3,
+            )
+        };
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        mul_copy(dst, &s0[..len], c0);
+        mul_add(dst, &s1[..len], c1);
+        mul_add(dst, &s2[..len], c2);
+        mul_add(dst, &s3[..len], c3);
+    }
+}
+
+/// Computes `dst[i] ^= gf_mul(src[i], coeff)` for a fixed 16-byte SIMD block
+/// (used for the 15-byte `SourceMeta` coding prefix).
+#[inline]
+pub fn mul_add_16(dst: &mut [u8; 16], src: &[u8; 16], coeff: u8) {
+    if coeff == 0 {
+        return;
+    }
+    if coeff == 1 {
+        let a = u128::from_ne_bytes(*dst);
+        let b = u128::from_ne_bytes(*src);
+        *dst = (a ^ b).to_ne_bytes();
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe {
+            use std::arch::aarch64::*;
+            let lo_tbl = vld1q_u8(MUL_LO[coeff as usize].as_ptr());
+            let hi_tbl = vld1q_u8(MUL_HI[coeff as usize].as_ptr());
+            let mask = vdupq_n_u8(0x0F);
+            let s = vld1q_u8(src.as_ptr());
+            let d = vld1q_u8(dst.as_ptr());
+            let p = veorq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(s, mask)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8(s, 4)),
+            );
+            vst1q_u8(dst.as_mut_ptr(), veorq_u8(d, p));
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    mul_add_scalar(dst, src, coeff);
+}
+
 /// Fast XOR: `dst[i] ^= src[i]`.
 #[inline]
 pub fn xor_slice(dst: &mut [u8], src: &[u8]) {
     let len = dst.len().min(src.len());
-    let mut i = 0;
-    while i + 16 <= len {
-        let a = u128::from_ne_bytes(dst[i..i + 16].try_into().unwrap());
-        let b = u128::from_ne_bytes(src[i..i + 16].try_into().unwrap());
-        dst[i..i + 16].copy_from_slice(&(a ^ b).to_ne_bytes());
-        i += 16;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe { xor_slice_neon(&mut dst[..len], &src[..len]) };
+        return;
     }
-    while i < len {
-        dst[i] ^= src[i];
-        i += 1;
+    #[allow(unreachable_code)]
+    {
+        let mut i = 0;
+        while i + 16 <= len {
+            let a = u128::from_ne_bytes(dst[i..i + 16].try_into().unwrap());
+            let b = u128::from_ne_bytes(src[i..i + 16].try_into().unwrap());
+            dst[i..i + 16].copy_from_slice(&(a ^ b).to_ne_bytes());
+            i += 16;
+        }
+        while i < len {
+            dst[i] ^= src[i];
+            i += 1;
+        }
+    }
+}
+
+#[inline]
+fn mul_copy_scalar(dst: &mut [u8], src: &[u8], coeff: u8) {
+    let lo = &MUL_LO[coeff as usize];
+    let hi = &MUL_HI[coeff as usize];
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = lo[(s & 0x0F) as usize] ^ hi[(s >> 4) as usize];
     }
 }
 
@@ -257,6 +465,437 @@ unsafe fn mul_add_neon(dst: &mut [u8], src: &[u8], coeff: u8) {
 
     if i < len {
         mul_add_scalar(&mut dst[i..], &src[i..], coeff);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn xor_slice_neon(dst: &mut [u8], src: &[u8]) {
+    use std::arch::aarch64::*;
+    let len = dst.len();
+    let mut dp = dst.as_mut_ptr();
+    let mut sp = src.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        vst1q_u8(dp, veorq_u8(vld1q_u8(dp), vld1q_u8(sp)));
+        vst1q_u8(
+            dp.add(16),
+            veorq_u8(vld1q_u8(dp.add(16)), vld1q_u8(sp.add(16))),
+        );
+        vst1q_u8(
+            dp.add(32),
+            veorq_u8(vld1q_u8(dp.add(32)), vld1q_u8(sp.add(32))),
+        );
+        vst1q_u8(
+            dp.add(48),
+            veorq_u8(vld1q_u8(dp.add(48)), vld1q_u8(sp.add(48))),
+        );
+        dp = dp.add(64);
+        sp = sp.add(64);
+        i += 64;
+    }
+    while i + 16 <= len {
+        vst1q_u8(dp, veorq_u8(vld1q_u8(dp), vld1q_u8(sp)));
+        dp = dp.add(16);
+        sp = sp.add(16);
+        i += 16;
+    }
+    while i < len {
+        *dp ^= *sp;
+        dp = dp.add(1);
+        sp = sp.add(1);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn mul_copy_neon(dst: &mut [u8], src: &[u8], coeff: u8) {
+    use std::arch::aarch64::*;
+    let len = dst.len();
+    let lo_tbl = vld1q_u8(MUL_LO[coeff as usize].as_ptr());
+    let hi_tbl = vld1q_u8(MUL_HI[coeff as usize].as_ptr());
+    let mask = vdupq_n_u8(0x0F);
+
+    let mut dp = dst.as_mut_ptr();
+    let mut sp = src.as_ptr();
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        let s0 = vld1q_u8(sp);
+        let s1 = vld1q_u8(sp.add(16));
+        let s2 = vld1q_u8(sp.add(32));
+        let s3 = vld1q_u8(sp.add(48));
+
+        vst1q_u8(
+            dp,
+            veorq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(s0, mask)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8(s0, 4)),
+            ),
+        );
+        vst1q_u8(
+            dp.add(16),
+            veorq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(s1, mask)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8(s1, 4)),
+            ),
+        );
+        vst1q_u8(
+            dp.add(32),
+            veorq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(s2, mask)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8(s2, 4)),
+            ),
+        );
+        vst1q_u8(
+            dp.add(48),
+            veorq_u8(
+                vqtbl1q_u8(lo_tbl, vandq_u8(s3, mask)),
+                vqtbl1q_u8(hi_tbl, vshrq_n_u8(s3, 4)),
+            ),
+        );
+
+        dp = dp.add(64);
+        sp = sp.add(64);
+        i += 64;
+    }
+
+    while i + 16 <= len {
+        let s = vld1q_u8(sp);
+        let p = veorq_u8(
+            vqtbl1q_u8(lo_tbl, vandq_u8(s, mask)),
+            vqtbl1q_u8(hi_tbl, vshrq_n_u8(s, 4)),
+        );
+        vst1q_u8(dp, p);
+        dp = dp.add(16);
+        sp = sp.add(16);
+        i += 16;
+    }
+
+    if i < len {
+        mul_copy_scalar(&mut dst[i..], &src[i..], coeff);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mul_add_4_neon(
+    dst: &mut [u8],
+    s0: &[u8],
+    c0: u8,
+    s1: &[u8],
+    c1: u8,
+    s2: &[u8],
+    c2: u8,
+    s3: &[u8],
+    c3: u8,
+) {
+    use std::arch::aarch64::*;
+    let len = dst.len();
+    let lo0 = vld1q_u8(MUL_LO[c0 as usize].as_ptr());
+    let hi0 = vld1q_u8(MUL_HI[c0 as usize].as_ptr());
+    let lo1 = vld1q_u8(MUL_LO[c1 as usize].as_ptr());
+    let hi1 = vld1q_u8(MUL_HI[c1 as usize].as_ptr());
+    let lo2 = vld1q_u8(MUL_LO[c2 as usize].as_ptr());
+    let hi2 = vld1q_u8(MUL_HI[c2 as usize].as_ptr());
+    let lo3 = vld1q_u8(MUL_LO[c3 as usize].as_ptr());
+    let hi3 = vld1q_u8(MUL_HI[c3 as usize].as_ptr());
+    let mask = vdupq_n_u8(0x0F);
+
+    let mut dp = dst.as_mut_ptr();
+    let mut p0 = s0.as_ptr();
+    let mut p1 = s1.as_ptr();
+    let mut p2 = s2.as_ptr();
+    let mut p3 = s3.as_ptr();
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        let mut d0 = vld1q_u8(dp);
+        let mut d1 = vld1q_u8(dp.add(16));
+
+        let a0 = vld1q_u8(p0);
+        let a1 = vld1q_u8(p0.add(16));
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo0, vandq_u8(a0, mask)),
+                vqtbl1q_u8(hi0, vshrq_n_u8(a0, 4)),
+            ),
+        );
+        d1 = veorq_u8(
+            d1,
+            veorq_u8(
+                vqtbl1q_u8(lo0, vandq_u8(a1, mask)),
+                vqtbl1q_u8(hi0, vshrq_n_u8(a1, 4)),
+            ),
+        );
+
+        let b0 = vld1q_u8(p1);
+        let b1 = vld1q_u8(p1.add(16));
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo1, vandq_u8(b0, mask)),
+                vqtbl1q_u8(hi1, vshrq_n_u8(b0, 4)),
+            ),
+        );
+        d1 = veorq_u8(
+            d1,
+            veorq_u8(
+                vqtbl1q_u8(lo1, vandq_u8(b1, mask)),
+                vqtbl1q_u8(hi1, vshrq_n_u8(b1, 4)),
+            ),
+        );
+
+        let e0 = vld1q_u8(p2);
+        let e1 = vld1q_u8(p2.add(16));
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo2, vandq_u8(e0, mask)),
+                vqtbl1q_u8(hi2, vshrq_n_u8(e0, 4)),
+            ),
+        );
+        d1 = veorq_u8(
+            d1,
+            veorq_u8(
+                vqtbl1q_u8(lo2, vandq_u8(e1, mask)),
+                vqtbl1q_u8(hi2, vshrq_n_u8(e1, 4)),
+            ),
+        );
+
+        let f0 = vld1q_u8(p3);
+        let f1 = vld1q_u8(p3.add(16));
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo3, vandq_u8(f0, mask)),
+                vqtbl1q_u8(hi3, vshrq_n_u8(f0, 4)),
+            ),
+        );
+        d1 = veorq_u8(
+            d1,
+            veorq_u8(
+                vqtbl1q_u8(lo3, vandq_u8(f1, mask)),
+                vqtbl1q_u8(hi3, vshrq_n_u8(f1, 4)),
+            ),
+        );
+
+        vst1q_u8(dp, d0);
+        vst1q_u8(dp.add(16), d1);
+
+        dp = dp.add(32);
+        p0 = p0.add(32);
+        p1 = p1.add(32);
+        p2 = p2.add(32);
+        p3 = p3.add(32);
+        i += 32;
+    }
+
+    while i + 16 <= len {
+        let mut d0 = vld1q_u8(dp);
+        let a0 = vld1q_u8(p0);
+        let b0 = vld1q_u8(p1);
+        let e0 = vld1q_u8(p2);
+        let f0 = vld1q_u8(p3);
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo0, vandq_u8(a0, mask)),
+                vqtbl1q_u8(hi0, vshrq_n_u8(a0, 4)),
+            ),
+        );
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo1, vandq_u8(b0, mask)),
+                vqtbl1q_u8(hi1, vshrq_n_u8(b0, 4)),
+            ),
+        );
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo2, vandq_u8(e0, mask)),
+                vqtbl1q_u8(hi2, vshrq_n_u8(e0, 4)),
+            ),
+        );
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo3, vandq_u8(f0, mask)),
+                vqtbl1q_u8(hi3, vshrq_n_u8(f0, 4)),
+            ),
+        );
+        vst1q_u8(dp, d0);
+        dp = dp.add(16);
+        p0 = p0.add(16);
+        p1 = p1.add(16);
+        p2 = p2.add(16);
+        p3 = p3.add(16);
+        i += 16;
+    }
+
+    if i < len {
+        mul_add_scalar(&mut dst[i..], &s0[i..], c0);
+        mul_add_scalar(&mut dst[i..], &s1[i..], c1);
+        mul_add_scalar(&mut dst[i..], &s2[i..], c2);
+        mul_add_scalar(&mut dst[i..], &s3[i..], c3);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mul_copy_4_neon(
+    dst: &mut [u8],
+    s0: &[u8],
+    c0: u8,
+    s1: &[u8],
+    c1: u8,
+    s2: &[u8],
+    c2: u8,
+    s3: &[u8],
+    c3: u8,
+) {
+    use std::arch::aarch64::*;
+    let len = dst.len();
+    let lo0 = vld1q_u8(MUL_LO[c0 as usize].as_ptr());
+    let hi0 = vld1q_u8(MUL_HI[c0 as usize].as_ptr());
+    let lo1 = vld1q_u8(MUL_LO[c1 as usize].as_ptr());
+    let hi1 = vld1q_u8(MUL_HI[c1 as usize].as_ptr());
+    let lo2 = vld1q_u8(MUL_LO[c2 as usize].as_ptr());
+    let hi2 = vld1q_u8(MUL_HI[c2 as usize].as_ptr());
+    let lo3 = vld1q_u8(MUL_LO[c3 as usize].as_ptr());
+    let hi3 = vld1q_u8(MUL_HI[c3 as usize].as_ptr());
+    let mask = vdupq_n_u8(0x0F);
+
+    let mut dp = dst.as_mut_ptr();
+    let mut p0 = s0.as_ptr();
+    let mut p1 = s1.as_ptr();
+    let mut p2 = s2.as_ptr();
+    let mut p3 = s3.as_ptr();
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        let a0 = vld1q_u8(p0);
+        let a1 = vld1q_u8(p0.add(16));
+        let mut d0 = veorq_u8(
+            vqtbl1q_u8(lo0, vandq_u8(a0, mask)),
+            vqtbl1q_u8(hi0, vshrq_n_u8(a0, 4)),
+        );
+        let mut d1 = veorq_u8(
+            vqtbl1q_u8(lo0, vandq_u8(a1, mask)),
+            vqtbl1q_u8(hi0, vshrq_n_u8(a1, 4)),
+        );
+
+        let b0 = vld1q_u8(p1);
+        let b1 = vld1q_u8(p1.add(16));
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo1, vandq_u8(b0, mask)),
+                vqtbl1q_u8(hi1, vshrq_n_u8(b0, 4)),
+            ),
+        );
+        d1 = veorq_u8(
+            d1,
+            veorq_u8(
+                vqtbl1q_u8(lo1, vandq_u8(b1, mask)),
+                vqtbl1q_u8(hi1, vshrq_n_u8(b1, 4)),
+            ),
+        );
+
+        let e0 = vld1q_u8(p2);
+        let e1 = vld1q_u8(p2.add(16));
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo2, vandq_u8(e0, mask)),
+                vqtbl1q_u8(hi2, vshrq_n_u8(e0, 4)),
+            ),
+        );
+        d1 = veorq_u8(
+            d1,
+            veorq_u8(
+                vqtbl1q_u8(lo2, vandq_u8(e1, mask)),
+                vqtbl1q_u8(hi2, vshrq_n_u8(e1, 4)),
+            ),
+        );
+
+        let f0 = vld1q_u8(p3);
+        let f1 = vld1q_u8(p3.add(16));
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo3, vandq_u8(f0, mask)),
+                vqtbl1q_u8(hi3, vshrq_n_u8(f0, 4)),
+            ),
+        );
+        d1 = veorq_u8(
+            d1,
+            veorq_u8(
+                vqtbl1q_u8(lo3, vandq_u8(f1, mask)),
+                vqtbl1q_u8(hi3, vshrq_n_u8(f1, 4)),
+            ),
+        );
+
+        vst1q_u8(dp, d0);
+        vst1q_u8(dp.add(16), d1);
+
+        dp = dp.add(32);
+        p0 = p0.add(32);
+        p1 = p1.add(32);
+        p2 = p2.add(32);
+        p3 = p3.add(32);
+        i += 32;
+    }
+
+    while i + 16 <= len {
+        let a0 = vld1q_u8(p0);
+        let b0 = vld1q_u8(p1);
+        let e0 = vld1q_u8(p2);
+        let f0 = vld1q_u8(p3);
+        let mut d0 = veorq_u8(
+            vqtbl1q_u8(lo0, vandq_u8(a0, mask)),
+            vqtbl1q_u8(hi0, vshrq_n_u8(a0, 4)),
+        );
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo1, vandq_u8(b0, mask)),
+                vqtbl1q_u8(hi1, vshrq_n_u8(b0, 4)),
+            ),
+        );
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo2, vandq_u8(e0, mask)),
+                vqtbl1q_u8(hi2, vshrq_n_u8(e0, 4)),
+            ),
+        );
+        d0 = veorq_u8(
+            d0,
+            veorq_u8(
+                vqtbl1q_u8(lo3, vandq_u8(f0, mask)),
+                vqtbl1q_u8(hi3, vshrq_n_u8(f0, 4)),
+            ),
+        );
+        vst1q_u8(dp, d0);
+        dp = dp.add(16);
+        p0 = p0.add(16);
+        p1 = p1.add(16);
+        p2 = p2.add(16);
+        p3 = p3.add(16);
+        i += 16;
+    }
+
+    if i < len {
+        mul_copy_scalar(&mut dst[i..], &s0[i..], c0);
+        mul_add_scalar(&mut dst[i..], &s1[i..], c1);
+        mul_add_scalar(&mut dst[i..], &s2[i..], c2);
+        mul_add_scalar(&mut dst[i..], &s3[i..], c3);
     }
 }
 
@@ -384,6 +1023,148 @@ unsafe fn mul_add_avx2(dst: &mut [u8], src: &[u8], coeff: u8) {
 
     if i < len {
         mul_add_scalar(&mut dst[i..], &src[i..], coeff);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn mul_copy_avx2(dst: &mut [u8], src: &[u8], coeff: u8) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = dst.len();
+    let lo128 = _mm_loadu_si128(MUL_LO[coeff as usize].as_ptr() as *const __m128i);
+    let hi128 = _mm_loadu_si128(MUL_HI[coeff as usize].as_ptr() as *const __m128i);
+    let lo_tbl = _mm256_broadcastsi128_si256(lo128);
+    let hi_tbl = _mm256_broadcastsi128_si256(hi128);
+    let mask = _mm256_set1_epi8(0x0F);
+
+    let mut dp = dst.as_mut_ptr();
+    let mut sp = src.as_ptr();
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        let s0 = _mm256_loadu_si256(sp as *const __m256i);
+        let s1 = _mm256_loadu_si256(sp.add(32) as *const __m256i);
+        let p0 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(s0, mask)),
+            _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask)),
+        );
+        let p1 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(s1, mask)),
+            _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(s1, 4), mask)),
+        );
+        _mm256_storeu_si256(dp as *mut __m256i, p0);
+        _mm256_storeu_si256(dp.add(32) as *mut __m256i, p1);
+        dp = dp.add(64);
+        sp = sp.add(64);
+        i += 64;
+    }
+
+    while i + 32 <= len {
+        let s = _mm256_loadu_si256(sp as *const __m256i);
+        let p = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(s, mask)),
+            _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(s, 4), mask)),
+        );
+        _mm256_storeu_si256(dp as *mut __m256i, p);
+        dp = dp.add(32);
+        sp = sp.add(32);
+        i += 32;
+    }
+
+    if i < len {
+        mul_copy_scalar(&mut dst[i..], &src[i..], coeff);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn mul_add_2_avx2(dst: &mut [u8], s0: &[u8], c0: u8, s1: &[u8], c1: u8) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = dst.len();
+    let lo0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+        MUL_LO[c0 as usize].as_ptr() as *const __m128i
+    ));
+    let hi0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+        MUL_HI[c0 as usize].as_ptr() as *const __m128i
+    ));
+    let lo1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+        MUL_LO[c1 as usize].as_ptr() as *const __m128i
+    ));
+    let hi1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+        MUL_HI[c1 as usize].as_ptr() as *const __m128i
+    ));
+    let mask = _mm256_set1_epi8(0x0F);
+
+    let mut dp = dst.as_mut_ptr();
+    let mut p0 = s0.as_ptr();
+    let mut p1 = s1.as_ptr();
+    let mut i = 0usize;
+
+    while i + 32 <= len {
+        let mut d = _mm256_loadu_si256(dp as *const __m256i);
+        let a = _mm256_loadu_si256(p0 as *const __m256i);
+        let b = _mm256_loadu_si256(p1 as *const __m256i);
+        let r0 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo0, _mm256_and_si256(a, mask)),
+            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(a, 4), mask)),
+        );
+        let r1 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo1, _mm256_and_si256(b, mask)),
+            _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(b, 4), mask)),
+        );
+        d = _mm256_xor_si256(d, _mm256_xor_si256(r0, r1));
+        _mm256_storeu_si256(dp as *mut __m256i, d);
+        dp = dp.add(32);
+        p0 = p0.add(32);
+        p1 = p1.add(32);
+        i += 32;
+    }
+
+    if i < len {
+        mul_add_scalar(&mut dst[i..], &s0[i..], c0);
+        mul_add_scalar(&mut dst[i..], &s1[i..], c1);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn mul_copy_ssse3(dst: &mut [u8], src: &[u8], coeff: u8) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = dst.len();
+    let lo_tbl = _mm_loadu_si128(MUL_LO[coeff as usize].as_ptr() as *const __m128i);
+    let hi_tbl = _mm_loadu_si128(MUL_HI[coeff as usize].as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0F);
+
+    let mut dp = dst.as_mut_ptr();
+    let mut sp = src.as_ptr();
+    let mut i = 0usize;
+
+    while i + 16 <= len {
+        let s = _mm_loadu_si128(sp as *const __m128i);
+        let p = _mm_xor_si128(
+            _mm_shuffle_epi8(lo_tbl, _mm_and_si128(s, mask)),
+            _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(s, 4), mask)),
+        );
+        _mm_storeu_si128(dp as *mut __m128i, p);
+        dp = dp.add(16);
+        sp = sp.add(16);
+        i += 16;
+    }
+
+    if i < len {
+        mul_copy_scalar(&mut dst[i..], &src[i..], coeff);
     }
 }
 
@@ -529,7 +1310,40 @@ mod tests {
                 mul_assign(&mut x, c);
                 mul_assign_scalar(&mut y, c);
                 assert_eq!(x, y, "mul_assign mismatch len={len} c={c}");
+
+                let mut mc = vec![0xFFu8; len];
+                mul_copy(&mut mc, &src, c);
+                assert_eq!(mc, y, "mul_copy mismatch len={len} c={c}");
             }
+
+            // Verify 4-way fused mul_add_4 / mul_copy_4 across all lengths.
+            let s1: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(19) ^ 0x33) as u8)
+                .collect();
+            let s2: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(41) ^ 0xCC) as u8)
+                .collect();
+            let s3: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(97) ^ 0x1F) as u8)
+                .collect();
+            let (c0, c1, c2, c3) = (7u8, 131u8, 1u8, 254u8);
+            let mut got_add = base.clone();
+            let mut ref_add = base.clone();
+            mul_add_4(&mut got_add, &src, c0, &s1, c1, &s2, c2, &s3, c3);
+            mul_add_scalar(&mut ref_add, &src, c0);
+            mul_add_scalar(&mut ref_add, &s1, c1);
+            mul_add_scalar(&mut ref_add, &s2, c2);
+            mul_add_scalar(&mut ref_add, &s3, c3);
+            assert_eq!(got_add, ref_add, "mul_add_4 mismatch len={len}");
+
+            let mut got_copy = vec![0xEEu8; len];
+            let mut ref_copy = vec![0u8; len];
+            mul_copy_4(&mut got_copy, &src, c0, &s1, c1, &s2, c2, &s3, c3);
+            mul_add_scalar(&mut ref_copy, &src, c0);
+            mul_add_scalar(&mut ref_copy, &s1, c1);
+            mul_add_scalar(&mut ref_copy, &s2, c2);
+            mul_add_scalar(&mut ref_copy, &s3, c3);
+            assert_eq!(got_copy, ref_copy, "mul_copy_4 mismatch len={len}");
         }
     }
 }

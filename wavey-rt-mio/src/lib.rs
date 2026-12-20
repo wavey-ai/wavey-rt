@@ -70,12 +70,12 @@ pub fn poll_deadline(
 pub const DEFAULT_UDP_BUF_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum datagrams read per socket per `service()` pass.
 const MAX_READ_PER_PASS: usize = 2048;
-// Linux issues up to two batch writes per session. Portable sockets need
-// a system call per packet. Hand control back sooner for audio and reads.
+// Linux issues up to two batch writes per session. Portable sockets issue
+// one batch of 64 packets before yielding to audio and reads.
 const MAX_SEND_PER_SESSION: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
     128
 } else {
-    32
+    64
 };
 /// Handshake retry cadence (50 ms).
 const HS_RETRY_US: u64 = 50_000;
@@ -265,8 +265,30 @@ impl Engine {
                 let _ = s2.set_reuse_port(true);
             }
         }
-        let _ = s2.set_recv_buffer_size(DEFAULT_UDP_BUF_BYTES);
-        let _ = s2.set_send_buffer_size(DEFAULT_UDP_BUF_BYTES);
+        // Step down from `DEFAULT_UDP_BUF_BYTES` (32 MiB) so macOS/BSD (where
+        // `setsockopt` fails with ENOBUFS above `kern.ipc.maxsockbuf` instead of
+        // clamping, leaving SO_SNDBUF at 9 KiB and SO_RCVBUF at 768 KiB!) and
+        // unprivileged Linux always obtain the largest buffer the kernel permits.
+        const BUF_LADDER: [usize; 8] = [
+            DEFAULT_UDP_BUF_BYTES,
+            16 * 1024 * 1024,
+            8 * 1024 * 1024,
+            6 * 1024 * 1024,
+            4 * 1024 * 1024,
+            2 * 1024 * 1024,
+            1024 * 1024,
+            512 * 1024,
+        ];
+        for sz in BUF_LADDER {
+            if s2.set_recv_buffer_size(sz).is_ok() {
+                break;
+            }
+        }
+        for sz in BUF_LADDER {
+            if s2.set_send_buffer_size(sz).is_ok() {
+                break;
+            }
+        }
         s2.bind(&bind_addr.into())?;
         let std_sock: std::net::UdpSocket = s2.into();
         let local_addr = std_sock.local_addr()?;
@@ -870,7 +892,7 @@ impl Engine {
                     sess.set_peer_conn_id(hs.peer_conn_id);
                     sess.set_latency_us(hs.latency_us.into());
                     let rtt = (now_us as u32).wrapping_sub(common.timestamp_us) as u64;
-                    if (200..5_000_000).contains(&rtt) {
+                    if (50..5_000_000).contains(&rtt) {
                         sess.seed_rtt_us(rtt);
                     }
                     self.schedule(idx, Some(0));
