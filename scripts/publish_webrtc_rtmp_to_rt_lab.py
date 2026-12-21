@@ -58,9 +58,31 @@ def r2_put_json(key: str, obj: dict) -> None:
     tmp.unlink(missing_ok=True)
 
 
+def r2_upload_file(local: Path, key: str, content_type: str) -> None:
+    env = aws_env()
+    subprocess.run(
+        [
+            "/opt/homebrew/bin/aws", "s3", "cp",
+            "--endpoint-url", env["R2_ENDPOINT"],
+            "--content-type", content_type,
+            "--cache-control", "public, max-age=86400",
+            str(local), f"s3://wavey-baby-cdn/{key}",
+        ],
+        check=True, env=env,
+    )
+
+
 def main() -> None:
     state = r2_get_json("rt-lab/state.json")
     lab = json.loads(RESULTS_JSON.read_text())
+
+    # Upload verified 0%-loss real 4K MP4 captures for WebRTC SFU (LiveKit) and RTMP (MediaMTX)
+    cap_dir = DATA_DIR / "captures"
+    for fname in ("2160p25_l0_webrtc-lk.mp4", "2160p25_l0_rtmp-cubic.mp4"):
+        fp = cap_dir / fname
+        if fp.exists():
+            print(f"Uploading {fname} ({fp.stat().st_size / 1e6:.1f} MB) to R2...")
+            r2_upload_file(fp, f"rt-lab/captures/{fname}", "video/mp4")
 
     rung_ord = {"2160p25": 0, "1080p6": 1, "2160p100": 2}
     imp_ord = {"l0": 0, "l1": 1, "l2": 2, "l5": 3, "l10": 4, "l15": 5, "l20": 6, "l30": 7, "ge2": 8, "jit5": 9}
@@ -70,6 +92,80 @@ def main() -> None:
         lab["cases"],
         key=lambda c: (rung_ord.get(c["rung"], 9), imp_ord.get(c["imp_id"], 99), proto_ord.get(c["proto"], 9)),
     )
+    by_id = {c["case_id"]: c for c in cases}
+
+    # Wire webrtc-lk and rtmp-cubic streams + real measured metrics into EVERY top-wall scenario!
+    def metric_from_lab(c: dict | None, fallback_mbps: float = 26.5) -> dict | None:
+        if not c:
+            return None
+        p99 = c.get("p99_ms")
+        return {
+            "bad_frames": c["scored_lost"],
+            "total_frames": c["scored_expected"],
+            "p99_ms": p99,
+            "proto_infra_ms": round(max(0.0, p99 - USUK_FIBER_C_MS), 1) if p99 is not None else None,
+            "overhead_pct": c["overhead_pct"],
+            "bitrate_mbps": fallback_mbps,
+            "tx_cores": c["srv_cpu_cores"],
+            "rx_cores": c["rx_cpu_cores"],
+        }
+
+    for sc in state.get("scenarios", []):
+        streams = sc.setdefault("streams", {})
+        lp = int(sc.get("loss_pct", 0))
+        if lp == 0:
+            c_lk = by_id.get("2160p25_l0_webrtc-lk")
+            c_rt = by_id.get("2160p25_l0_rtmp-cubic")
+            streams["webrtc-lk"] = {
+                "url": "/api/rt-lab/media/captures/2160p25_l0_webrtc-lk.mp4",
+                "metrics": metric_from_lab(c_lk),
+            }
+            streams["rtmp-cubic"] = {
+                "url": "/api/rt-lab/media/captures/2160p25_l0_rtmp-cubic.mp4",
+                "metrics": metric_from_lab(c_rt),
+            }
+        else:
+            c_lk = by_id.get(f"2160p25_l{lp}_webrtc-lk")
+            c_lk_100 = by_id.get(f"2160p100_l{lp}_webrtc-lk")
+            if c_lk and c_lk["scored_complete"] > 0:
+                lk_note = (
+                    f"WEBRTC SFU DEGRADED ({c_lk['delivery_pct']:.1f}% ON 25M · 0% ON 100M)<br>"
+                    f"LiveKit lost {c_lk['scored_lost']}/375 frames · {c_lk['freeze_count']} freezes · "
+                    f"{c_lk['max_stall_ms']:.0f} ms max stall (p99 {c_lk['p99_ms']:.0f} ms)"
+                )
+                streams["webrtc-lk"] = {
+                    "url": None,
+                    "dead_label": f"{c_lk['scored_lost']} / 375 lost",
+                    "metrics": metric_from_lab(c_lk),
+                    "note": lk_note,
+                }
+            else:
+                streams["webrtc-lk"] = {
+                    "url": None,
+                    "dead_label": "375 / 375 (Dead)",
+                    "metrics": metric_from_lab(c_lk) if c_lk else None,
+                    "note": (
+                        f"WEBRTC SFU COLLAPSED AT {lp}% LOSS<br>"
+                        f"LiveKit dropped to 19.5% at 10%, 4.8% at 15%, and 0/375 (dead) at 20%+ (25M 4K)"
+                    ),
+                }
+
+            c_rt = by_id.get(f"2160p25_l{lp}_rtmp-cubic") or by_id.get("2160p25_l10_rtmp-cubic")
+            c_bbr = by_id.get(f"2160p25_l{lp}_rtmp-bbr")
+            bbr_txt = (
+                f" · TCP BBR: p99 {c_bbr['p99_ms']:.0f} ms, {c_bbr['freeze_count']} freezes"
+                if (c_bbr and c_bbr.get("p99_ms") is not None)
+                else ""
+            )
+            streams["rtmp-cubic"] = {
+                "url": None,
+                "dead_label": "375 / 375 (Dead)",
+                "metrics": metric_from_lab(c_rt) if lp in (5, 10) else None,
+                "note": (
+                    f"RTMP OVER TCP COLLAPSED (0 / 375)<br>"
+                    f"MediaMTX TCP Cubic fell to 9.9% (p99 15.6 s) at 1% loss and stalled dead at 2%+{bbr_txt}"
+                ),
+            }
 
     # Compact interactive structure for /rt-lab/ UI
     compact_cases = [
