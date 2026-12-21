@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 468" width="1120" height="468">
+<defs><style>text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace; }</style><linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#10b981"/><stop offset="55%" stop-color="#06b6d4"/><stop offset="100%" stop-color="#3b82f6"/></linearGradient></defs>
+<rect width="1120" height="468" rx="14" fill="#0b0f17" stroke="#243044" stroke-width="1.2"/>
+<rect x="1" y="1" width="1118" height="4" rx="2" fill="url(#accentBar)"/>
+<text x="32" y="42" fill="#f8fafc" font-size="20" font-weight="750">Latency &amp; Freeze Stability Under Loss (4K @ 25 Mbit/s · London → Newark)</text>
+<text x="32" y="64" fill="#94a3b8" font-size="12.5">One-way NTP-synced wall-clock glass latency (35.5 ms half-RTT floor) &amp; worst freeze/stall gap inside 15 s steady-state window</text>
+<rect x="32" y="80" width="16" height="8" rx="2.5" fill="#10b981"/>
+<text x="54" y="88" fill="#f8fafc" font-size="11.5" font-weight="600">wavey-rt (Immediate)</text>
+<rect x="216.0" y="80" width="16" height="8" rx="2.5" fill="#f59e0b"/>
+<text x="238.0" y="88" fill="#f8fafc" font-size="11.5" font-weight="600">WebRTC SFU (LiveKit)</text>
+<rect x="400.0" y="80" width="16" height="8" rx="2.5" fill="#ef4444"/>
+<text x="422.0" y="88" fill="#f8fafc" font-size="11.5" font-weight="600">RTMP (MediaMTX · Cubic)</text>
+<rect x="32" y="108" width="520" height="332" rx="10" fill="#111827" stroke="#243044"/>
+<text x="50" y="134" fill="#f8fafc" font-size="14" font-weight="700">Glass-to-Glass p99 Latency (lower is better)</text>
+<text x="50" y="152" fill="#94a3b8" font-size="11">Square-root scale (cap 5,000 ms) · half-RTT fiber = 35.5 ms</text>
+<text x="48" y="190" fill="#f8fafc" font-size="11" font-weight="600">0% Clean</text>
+<rect x="124" y="172" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="172" width="30.1" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="474" y="179.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">39 ms</text>
+<rect x="124" y="183" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="183" width="46.4" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="474" y="190.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">92 ms</text>
+<rect x="124" y="194" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="194" width="30.6" height="8" rx="2.5" fill="#ef4444" fill-opacity="1.0"/>
+<text x="474" y="201.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">40 ms</text>
+<text x="48" y="227" fill="#f8fafc" font-size="11" font-weight="600">1% Loss</text>
+<rect x="124" y="209" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="209" width="29.9" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="474" y="216.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">38 ms</text>
+<rect x="124" y="220" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="220" width="74.2" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="474" y="227.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">235 ms</text>
+<rect x="124" y="231" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="231" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="1.0"/>
+<text x="474" y="238.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">15569 ms</text>
+<text x="48" y="264" fill="#f8fafc" font-size="11" font-weight="600">2% Loss</text>
+<rect x="124" y="246" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="246" width="30.0" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="474" y="253.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">38 ms</text>
+<rect x="124" y="257" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="257" width="74.2" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="474" y="264.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">235 ms</text>
+<rect x="124" y="268" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="268" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="0.45"/>
+<text x="474" y="275.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">DEAD (0%)</text>
+<text x="48" y="301" fill="#f8fafc" font-size="11" font-weight="600">5% Loss</text>
+<rect x="124" y="283" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="283" width="29.7" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="474" y="290.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">38 ms</text>
+<rect x="124" y="294" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="294" width="74.4" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="474" y="301.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">237 ms</text>
+<rect x="124" y="305" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="305" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="0.45"/>
+<text x="474" y="312.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">DEAD (0%)</text>
+<text x="48" y="338" fill="#f8fafc" font-size="11" font-weight="600">10% Loss</text>
+<rect x="124" y="320" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="320" width="41.6" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="474" y="327.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">74 ms</text>
+<rect x="124" y="331" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="331" width="74.2" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="474" y="338.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">235 ms</text>
+<rect x="124" y="342" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="342" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="0.45"/>
+<text x="474" y="349.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">DEAD (0%)</text>
+<text x="48" y="375" fill="#f8fafc" font-size="11" font-weight="600">2% GE-4</text>
+<rect x="124" y="357" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="357" width="42.3" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="474" y="364.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">77 ms</text>
+<rect x="124" y="368" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="368" width="74.1" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="474" y="375.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">235 ms</text>
+<rect x="124" y="379" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="379" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="1.0"/>
+<text x="474" y="386.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">10449 ms</text>
+<text x="48" y="412" fill="#f8fafc" font-size="11" font-weight="600">±5ms Jit</text>
+<rect x="124" y="394" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="394" width="35.0" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="474" y="401.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">52 ms</text>
+<rect x="124" y="405" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="405" width="77.2" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="474" y="412.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">254 ms</text>
+<rect x="124" y="416" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="124" y="416" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="0.45"/>
+<text x="474" y="423.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">DEAD (0%)</text>
+<rect x="568" y="108" width="520" height="332" rx="10" fill="#111827" stroke="#243044"/>
+<text x="586" y="134" fill="#f8fafc" font-size="14" font-weight="700">Maximum Video Freeze / Stall Duration (lower is better)</text>
+<text x="586" y="152" fill="#94a3b8" font-size="11">Square-root scale (cap 15,000 ms) · 0 ms = perfectly smooth 25 fps</text>
+<text x="584" y="190" fill="#f8fafc" font-size="11" font-weight="600">0% Clean</text>
+<rect x="660" y="172" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="172" width="4.5" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="1010" y="179.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">3 ms</text>
+<rect x="660" y="183" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="183" width="20.0" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="1010" y="190.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">51 ms</text>
+<rect x="660" y="194" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="194" width="6.6" height="8" rx="2.5" fill="#ef4444" fill-opacity="1.0"/>
+<text x="1010" y="201.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">6 ms</text>
+<text x="584" y="227" fill="#f8fafc" font-size="11" font-weight="600">1% Loss</text>
+<rect x="660" y="209" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="209" width="4.9" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="1010" y="216.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">3 ms</text>
+<rect x="660" y="220" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="220" width="52.0" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="1010" y="227.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">347 ms</text>
+<rect x="660" y="231" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="231" width="68.9" height="8" rx="2.5" fill="#ef4444" fill-opacity="1.0"/>
+<text x="1010" y="238.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">609 ms</text>
+<text x="584" y="264" fill="#f8fafc" font-size="11" font-weight="600">2% Loss</text>
+<rect x="660" y="246" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="246" width="4.9" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="1010" y="253.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">3 ms</text>
+<rect x="660" y="257" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="257" width="66.1" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="1010" y="264.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">561 ms</text>
+<rect x="660" y="268" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="268" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="0.45"/>
+<text x="1010" y="275.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">DEAD (0%)</text>
+<text x="584" y="301" fill="#f8fafc" font-size="11" font-weight="600">5% Loss</text>
+<rect x="660" y="283" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="283" width="17.5" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="1010" y="290.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">39 ms</text>
+<rect x="660" y="294" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="294" width="70.6" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="1010" y="301.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">640 ms</text>
+<rect x="660" y="305" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="305" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="0.45"/>
+<text x="1010" y="312.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">DEAD (0%)</text>
+<text x="584" y="338" fill="#f8fafc" font-size="11" font-weight="600">10% Loss</text>
+<rect x="660" y="320" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="320" width="17.5" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="1010" y="327.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">39 ms</text>
+<rect x="660" y="331" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="331" width="114.4" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="1010" y="338.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">1680 ms</text>
+<rect x="660" y="342" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="342" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="0.45"/>
+<text x="1010" y="349.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">DEAD (0%)</text>
+<text x="584" y="375" fill="#f8fafc" font-size="11" font-weight="600">2% GE-4</text>
+<rect x="660" y="357" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="357" width="17.6" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="1010" y="364.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">40 ms</text>
+<rect x="660" y="368" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="368" width="38.0" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="1010" y="375.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">185 ms</text>
+<rect x="660" y="379" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="379" width="104.9" height="8" rx="2.5" fill="#ef4444" fill-opacity="1.0"/>
+<text x="1010" y="386.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">1412 ms</text>
+<text x="584" y="412" fill="#f8fafc" font-size="11" font-weight="600">±5ms Jit</text>
+<rect x="660" y="394" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="394" width="6.4" height="8" rx="2.5" fill="#10b981" fill-opacity="1.0"/>
+<text x="1010" y="401.5" fill="#10b981" font-size="9.5" font-weight="700" class="mono">5 ms</text>
+<rect x="660" y="405" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="405" width="120.7" height="8" rx="2.5" fill="#f59e0b" fill-opacity="1.0"/>
+<text x="1010" y="412.5" fill="#f59e0b" font-size="9.5" font-weight="700" class="mono">1868 ms</text>
+<rect x="660" y="416" width="342" height="8" rx="2.5" fill="#1b2436"/>
+<rect x="660" y="416" width="342.0" height="8" rx="2.5" fill="#ef4444" fill-opacity="0.45"/>
+<text x="1010" y="423.5" fill="#ef4444" font-size="9.5" font-weight="700" class="mono">DEAD (0%)</text>
+</svg>

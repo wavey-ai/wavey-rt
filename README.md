@@ -241,6 +241,25 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
+## 6. Lossy Networks: `wavey-rt` vs Traditional Server-Served WebRTC (LiveKit SFU) & RTMP
+
+<p align="center">
+  <img src="docs/charts/webrtc-rtmp-loss-survival.svg" alt="wavey-rt vs Traditional WebRTC (LiveKit SFU) and RTMP frame delivery under lossy transatlantic networks" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/charts/webrtc-rtmp-latency-stalls.svg" alt="Glass-to-glass p99 latency and maximum freeze duration under packet loss on 4K 25 Mbit/s" width="100%" />
+</p>
+
+**Fresh dedicated Linode lab (`lon-srv` London → `new-rx` Newark, `71.0 ms` RTT, `0.0%` CPU steal, NTP `< 0.5 ms`, Dec 2026):**
+- **4K live streaming (`2160p25` · 26.5 Mbit/s):** All transports deliver `375 / 375` (`100.0%`) at `0%` loss. Under packet loss, **`wavey-rt` (Immediate)** holds **`375 / 375` (`100.0%`, `0` freezes, `p50 35–37 ms`, `p99 38–76 ms`)** all the way from **`0%` to `30%`** bidirectional loss, plus `2%` GE burst-4 and `±5 ms` jitter (`0.02–0.04` server cores). **LiveKit WebRTC SFU** (`v1.14.1`, RTCP NACK/RTX + `-g 8` PLI recovery) drops to `79.2%` at `1%` loss (`11` freezes), `55.2%` at `5%` loss (`28` freezes), `19.5%` at `10%` loss (`1.68 s` max stall), and `0%` at `20%+`. **RTMP (MediaMTX `v1.22.1`, TCP Cubic)** collapses to `9.9%` (`p99 15.6 s`) at `1%` loss and `0%` at `2%+` (TCP BBR avoids complete disconnect but still suffers `p99 666 ms` / `9` freezes at `5%` and `p99 1.28 s` / `23` freezes at `15%`).
+- **Standard 1080p (`1080p6` · 6.3 Mbit/s):** Even at everyday streaming rates, RTMP (Cubic) drops to `9.3%` at `1%` loss and `0%` at `2%+`. LiveKit WebRTC holds `99.5–100%` through `10%` loss at `p99 436–597 ms` (`6–7` freezes) before falling to `84.8%` (`17` freezes) at `20%` loss. **`wavey-rt`** holds **`375 / 375` (`p99 35–76 ms`, `0` freezes)** through `10%` and **`374 / 375` (`99.7%`, `p99 99 ms`, `0` freezes)** at `20%`.
+- **Broadcast 4K (`2160p100` · 104.4 Mbit/s):** At `1%` loss, LiveKit WebRTC drops to `3 / 375` (`0.8%`) and RTMP (Cubic) to `0 / 375`, while **`wavey-rt`** delivers **`375 / 375` (`100.0%`, `0` freezes)** at `1%`, `5%`, `10%`, and `20%` loss (`61,247` dropped packets healed at `p50 38.8 ms`, `p99 74.4 ms`, `0.11 / 0.05` CPU cores).
+
+See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21-webrtc-rtmp-comparison.md) and [raw CSV](benchmarks/2026-12-21-webrtc-rtmp-linode/webrtc-rtmp-wavey-rt-usuk.csv).
+
+---
+
 ## Crate Layout & Presets
 
 | Crate | Role |
