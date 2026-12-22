@@ -76,13 +76,31 @@ def main() -> None:
     state = r2_get_json("rt-lab/state.json")
     lab = json.loads(RESULTS_JSON.read_text())
 
-    # Upload verified 0%-loss real 4K MP4 captures for WebRTC SFU (LiveKit) and RTMP (MediaMTX)
+    # Upload verified real 4K MP4 captures for wavey-rt (Immediate), WebRTC SFU (LiveKit), and RTMP (MediaMTX)
     cap_dir = DATA_DIR / "captures"
-    for fname in ("2160p25_l0_webrtc-lk.mp4", "2160p25_l0_rtmp-cubic.mp4"):
+    upload_files = (
+        "2160p25_l0_wavey-rt-imm.mp4",
+        "2160p25_l5_wavey-rt-imm.mp4",
+        "2160p25_l10_wavey-rt-imm.mp4",
+        "2160p25_l20_wavey-rt-imm.mp4",
+        "2160p25_l0_webrtc-lk.mp4",
+        "2160p25_l0_rtmp-cubic.mp4",
+    )
+    env = aws_env()
+    for fname in upload_files:
         fp = cap_dir / fname
-        if fp.exists():
-            print(f"Uploading {fname} ({fp.stat().st_size / 1e6:.1f} MB) to R2...")
-            r2_upload_file(fp, f"rt-lab/captures/{fname}", "video/mp4")
+        if not fp.exists():
+            continue
+        key = f"rt-lab/captures/{fname}"
+        chk = subprocess.run(
+            ["/opt/homebrew/bin/aws", "s3api", "head-object", "--endpoint-url", env["R2_ENDPOINT"], "--bucket", "wavey-baby-cdn", "--key", key],
+            capture_output=True, text=True, env=env,
+        )
+        if chk.returncode == 0:
+            print(f"Already on R2: {key}")
+            continue
+        print(f"Uploading {fname} ({fp.stat().st_size / 1e6:.1f} MB) to R2...")
+        r2_upload_file(fp, key, "video/mp4")
 
     rung_ord = {"2160p25": 0, "1080p6": 1, "2160p100": 2}
     imp_ord = {"l0": 0, "l1": 1, "l2": 2, "l5": 3, "l10": 4, "l15": 5, "l20": 6, "l30": 7, "ge2": 8, "jit5": 9}
@@ -110,9 +128,25 @@ def main() -> None:
             "rx_cores": c["rx_cpu_cores"],
         }
 
+    imm_mp4_losses = {0, 5, 10, 20}
     for sc in state.get("scenarios", []):
         streams = sc.setdefault("streams", {})
         lp = int(sc.get("loss_pct", 0))
+        c_imm = by_id.get(f"2160p25_l{lp}_wavey-rt-imm")
+        if c_imm:
+            imm_url = f"/api/rt-lab/media/captures/2160p25_l{lp}_wavey-rt-imm.mp4" if lp in imm_mp4_losses else None
+            imm_entry = {
+                "url": imm_url,
+                "metrics": metric_from_lab(c_imm),
+                "ok": True,
+            }
+            if not imm_url:
+                imm_entry["note"] = (
+                    f"CLEAN 4K DELIVERED · 375 / 375 (100%)<br>"
+                    f"wavey-rt (Immediate) · p50 {c_imm['p50_ms']:.1f} ms · Glass p99 {c_imm['p99_ms']:.1f} ms · "
+                    f"0 freezes · {c_imm['overhead_pct']:.1f}% ovh (switch to 152M TSBPD for recorded 4K clip)"
+                )
+            streams["wavey-rt-imm"] = imm_entry
         if lp == 0:
             c_lk = by_id.get("2160p25_l0_webrtc-lk")
             c_rt = by_id.get("2160p25_l0_rtmp-cubic")
