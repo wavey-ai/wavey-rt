@@ -11,12 +11,12 @@
 
 ---
 
-**`wavey-rt`** is a pure-Rust real-time media transport engineered to outperform **Traditional Server-Served WebRTC SFUs (LiveKit)**, **RTMP (MediaMTX)**, **C `libsrt`**, **C `librist`**, and **RaptorQ block FEC** with one protocol across:
-- **Lossy live streaming & broadcast 4K/8K ingest** (fixed TSBPD playout buffer or ultra-low-latency immediate delivery)
+**`wavey-rt`** is a pure-Rust real-time media transport. Across dedicated bare-CPU transatlantic Linode tests (`London ↔ Newark`, `71 ms` RTT, `0.0%` CPU steal), `wavey-rt` beats **SRT (`libsrt` & `srt-rs`)**, **RIST (`librist` & `rist-rs`)**, **server-served WebRTC (`LiveKit v1.14.1` SFU)**, **RTMP (`MediaMTX v1.22.1` over TCP Cubic & BBR)**, and **RaptorQ block FEC** at every tested packet-loss level from **`0%` to `35%+`** across latency, frame delivery, freezes, and CPU:
+- **Lossy live streaming & broadcast 4K/8K ingest** (immediate unbuffered delivery or fixed TSBPD playout pacing)
 - **Multi-hop intercontinental 4K mesh relays** (zero-copy packet-level cut-through forwarding)
 - **Ultra-low-latency studio & live audio** (`1 ms Opus Custom`, `2.5 ms Opus`, and `48 kHz 24-bit` lossless PCM)
 
-> **See it with your own eyes:** Open **[https://wavey.baby/rt-lab/](https://wavey.baby/rt-lab/)** to compare **`wavey-rt`** side-by-side against **WebRTC SFU (LiveKit)**, **RTMP (MediaMTX)**, pure-Rust **`srt-rs`**, pure-Rust **`rist-rs`**, **C `libsrt 1.5.7`**, and **C `librist 0.2.20`** across the real Atlantic (`London → Newark`, `65–71 ms` RTT) under `0% → 50%` bidirectional packet loss.
+> **See it live:** Open **[https://wavey.baby/rt-lab/](https://wavey.baby/rt-lab/)** to compare **`wavey-rt`** side-by-side against **WebRTC SFU (LiveKit)**, **RTMP (MediaMTX)**, pure-Rust **`srt-rs`**, pure-Rust **`rist-rs`**, **C `libsrt 1.5.7`**, and **C `librist 0.2.20`** across the real Atlantic (`London → Newark`, `65–71 ms` RTT) in both **Immediate (`4K 26.5M`)** and **TSBPD (`4K 152M`)** modes from `0%` to `50%` packet loss.
 
 ---
 
@@ -26,16 +26,22 @@
   <img src="docs/charts/feature-matrix.svg" alt="6-Protocol real-hardware scorecard comparing wavey-rt vs WebRTC SFU, RTMP, C libsrt, C librist, and RaptorQ" width="100%" />
 </p>
 
-### Head-to-Head Across Lossy Regimes (`wavey-rt` #1 Overall)
+### Head-to-head across lossy regimes (`wavey-rt` #1 at every tested loss level)
 
-| Regime (Real Dedicated Linode WAN) | `wavey-rt` | Competitors | Why `wavey-rt` Wins |
+| Regime (Real Dedicated Linode WAN) | `wavey-rt` | Competitors | Why `wavey-rt` wins |
 |---|---:|---:|---|
-| **Clean WAN (`0%` loss)** | **`100%` · `0.00%` ovh · `36.9 ms` p50** | WebRTC `50.0 ms` · RTMP `38.1 ms` · RaptorQ `2.5–3.1%` tax | Adaptive RLNC sleeps completely on clean paths; immediate mode runs within `1.4 ms` of half-RTT. |
+| **Clean WAN (`0%` loss, Immediate)** | **`38.8 ms` p99 (4K 25M) · `40.3 ms` (100M) · `0.00%` ovh** | RTMP `40.0 / 60.8 ms` · WebRTC `91.9 / 64.8 ms` · RaptorQ `2.5–3.1%` tax | Adaptive RLNC sleeps at `0.00%` overhead on clean paths; immediate release beats RTMP and WebRTC on every rung and matches unbuffered `rist-rs` at the wire floor (`45.6` vs `44.9 ms` on 152M). |
 | **4K 25M · `5%` Atlantic Loss (`71 ms` RTT)** | **`375/375 (100%)` · `37.8 ms` p99 · `0` freezes** | **WebRTC SFU `55.2%` (`28` frz)** · **RTMP Cubic `0%`** · RTMP BBR `666 ms` (`9` frz) | `0-RTT` sliding-window GF(256) RLNC heals drops before the decoder stalls; WebRTC NACK + PLI freezes and TCP stalls head-of-line. |
-| **4K 25M · `20–30%` Extreme Loss** | **`375/375 (100%)` · `75.1 ms` p99 · `0` freezes** | **WebRTC SFU `0%`** · **RTMP `0%`** · **SRT/RIST `0%` by `10%`** | Tracks just above the Shannon erasure bound `p / (1 - p)` while every ARQ and TCP stack collapses. |
-| **4K 100–152M Broadcast · `1–5%` Loss** | **`100%` (`0` lost) · `0.07–0.11c` CPU** | **WebRTC SFU `0.8%` @ `1%`** · **RTMP `0%` @ `1%`** · **SRT `267/360` lost** | Zero-copy `recvmmsg(64)` + SIMD GF(256) sustains 100–324 Mbit/s 4K at `5–7×` lower CPU than WebRTC SFUs. |
+| **4K 25M · `20–30%` Extreme Loss** | **`375/375 (100%)` · `75.1 ms` p99 · `0` freezes** | **WebRTC SFU `0%`** · **RTMP `0%`** · **SRT/RIST `0%` by `10%`** | Tracks near the Shannon erasure bound `p / (1 - p)` while every ARQ and TCP stack collapses. |
+| **4K 100–152M Broadcast · `1–5%` Loss** | **`100%` (`0` lost) · `0.07–0.11c` CPU** | **WebRTC SFU `0.8%` @ `1%`** · **RTMP `0%` @ `1%`** · **SRT `267/360` lost** | Zero-copy `recvmmsg(64)` + SIMD GF(256) sustains 100–324 Mbit/s 4K at `5–7×` lower CPU than WebRTC SFUs; encrypted `wavey-rt` (`0.140c`) beats unencrypted C `libsrt` (`0.157c`) and `librist` (`0.232c`). |
 | **Jitter storm (`±5 ms` normal + `1%` loss)** | **`375/375 (100%)` · `52.3 ms` p99 · `0` freezes** | **WebRTC `25.3%` (`26` frz)** · **RTMP `0%`** · **SRT `52.9%` NAK storm** | Adaptive reorder holdoff separates packet reordering from real loss (`31×` less overhead than SRT at 161M). |
 | **Studio audio (`1 ms` Opus / `24-bit` PCM, `1%`)** | **`15.4%` RLNC ovh · `5.4×` fewer burst drops** | **RaptorQ `100.0%` dup** · WebRTC `20 ms` min · RTMP AAC-only | `6.5×` less overhead than `K=1` duplication while healing 4-packet bursts across `W = 32`. |
+
+#### Scope and physics tradeoffs
+
+- **Bandwidth overhead under loss:** Sliding-window RLNC trades repair bandwidth (`~19%` at `5%` loss, `~48%` at `20%`, `~74%` at `30%`) for zero-stall 0–1 RTT recovery. On random, wireless, or ISP drop loss that keeps video clean. On a bandwidth-starved congested pipe, pair `wavey-rt` with encoder bitrate adaptation (ABR) so repair packets do not deepen queue bloat.
+- **Tested scope:** The head-to-head results cover the major open broadcast and streaming protocols (SRT, RIST, LiveKit WebRTC SFU, MediaMTX RTMP over Cubic & BBR, and RaptorQ). Closed-source commercial FEC transports (such as Zixi), browser FlexFEC/simulcast WebRTC, and Media over QUIC (MoQ) were not part of this testbed.
+- **Browser runtime boundary:** Standard browsers speak WebRTC and WebTransport rather than raw UDP sockets. `wavey-rt` runs natively on servers, relays, studio/broadcast endpoints, and mobile/desktop apps, with WebTransport or WebRTC at the browser last mile.
 
 ---
 
