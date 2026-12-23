@@ -10,6 +10,7 @@ wire overhead %, process CPU ms, and RSS MB.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -17,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 KEY = Path.home() / ".ssh/id_ed25519_codex_linode"
-DATA_DIR = Path.home() / "needletail-data/wrt-blood-lab-20261223"
+DATA_DIR = Path(os.environ.get("WRT_LAB_DATA_DIR", str(Path.home() / "needletail-data/wrt-blood-lab-20261223")))
 STATE_FILE = DATA_DIR / "lab-state.json"
 KH = DATA_DIR / "known_hosts"
 
