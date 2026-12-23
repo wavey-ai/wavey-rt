@@ -1,0 +1,511 @@
+/// Exact deterministic 12-case 4K H.264 24 fps network simulator for `wavey-rt-blood`.
+/// Bit-for-bit port of `wavey-rt-core/tests/netsim.rs` (same SplitMix64 RNG,
+/// Gilbert-Elliott loss model, 12 Linode lab cases, full payload verification,
+/// plus wall-clock CPU timing and heap allocation counts).
+namespace wavey_rt.netsim_lab
+
+priv const MTU: u64 = 1316u64
+
+@derive(Copy)
+priv struct Rng {
+    state: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+@inline(always)
+priv fn Rng.unit(mut r: Rng) -> f64 {
+    (r.next() >> 11u64).to_f64() / 9007199254740992.0
+}
+
+@derive(Copy)
+priv struct LossModel {
+    rng: Rng,
+    p_loss: f64,
+    burst_len: f64,
+    in_burst: bool,
+}
+
+priv fn LossModel.new(seed: u64, loss_pct: f64, burst_len: f64) -> LossModel {
+    let bl: f64 = if burst_len > 1.0 { burst_len } else { 1.0 }
+    LossModel {
+        rng: Rng { state: seed },
+        p_loss: loss_pct / 100.0,
+        burst_len: bl,
+        in_burst: false,
+    }
+}
+
+@inline(always)
+priv fn LossModel.drop(mut m: LossModel) -> bool {
+    if m.p_loss <= 0.0 {
+        return false
+    }
+    if m.burst_len <= 1.0 {
+        return m.rng.unit() < m.p_loss
+    }
+    let p_leave: f64 = 1.0 / m.burst_len
+    let denom: f64 = 1.0 - m.p_loss
+    let safe_d: f64 = if denom > 0.000001 { denom } else { 0.000001 }
+    let p_enter: f64 = (m.p_loss * p_leave) / safe_d
+    if m.in_burst {
+        if m.rng.unit() < p_leave {
+            m.in_burst = false
+        }
+    } else if m.rng.unit() < p_enter {
+        m.in_burst = true
+    }
+    m.in_burst
+}
+
+priv struct InFlight {
+    arrive_us: u64,
+    order: u64,
+    to_rx: bool,
+    data: Vec<u8>,
+}
+
+priv struct WireHeap {
+    items: Vec<InFlight>,
+}
+
+priv fn WireHeap.new() -> WireHeap {
+    WireHeap { items: Vec.with_capacity<InFlight>(1024u64) }
+}
+
+@inline(always)
+priv fn before(a: InFlight, b: InFlight) -> bool {
+    a.arrive_us < b.arrive_us || (a.arrive_us == b.arrive_us && a.order < b.order)
+}
+
+@inline(always)
+priv fn WireHeap.peek_arrive(h: WireHeap) -> Option<u64> {
+    if h.items.len() == 0u64 { .None } else { .Some(h.items[0u64].arrive_us) }
+}
+
+priv fn WireHeap.push(mut h: WireHeap, move item: InFlight) {
+    let idx: u64 = h.items.len()
+    h.items.push(move item)
+    while idx > 0u64 {
+        let p: u64 = (idx - 1u64) >> 1u64
+        if before(h.items[idx], h.items[p]) {
+            h.items.swap(idx, p)
+            idx = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn WireHeap.pop(mut h: WireHeap) -> Option<InFlight> {
+    let n: u64 = h.items.len()
+    if n == 0u64 { return .None }
+    let top = try { h.items.swap_remove(0u64)? } catch { _ => return .None }
+    let rem: u64 = h.items.len()
+    let idx: u64 = 0u64
+    loop {
+        let left: u64 = (idx << 1u64) + 1u64
+        if left >= rem { break }
+        let right: u64 = left + 1u64
+        let best: u64 = if right < rem && before(h.items[right], h.items[left]) { right } else { left }
+        if before(h.items[best], h.items[idx]) {
+            h.items.swap(idx, best)
+            idx = best
+        } else {
+            break
+        }
+    }
+    .Some(move top)
+}
+
+pub struct SimCase {
+    pub label: str,
+    pub rtt_ms: u64,
+    pub latency_ms: u64,
+    pub loss_pct: f64,
+    pub burst_len: f64,
+    pub outage_ms: u64,
+    pub outage_every_ms: u64,
+    pub rate_mbps: f64,
+    pub secs: u64,
+    pub encrypted: bool,
+    pub fec_mode: wavey_rt.session.FecMode,
+}
+
+@derive(Copy)
+pub struct SimOutcome {
+    pub frames_total: u64,
+    pub frames_bad: u64,
+    pub pkts_rexmit: u64,
+    pub repairs_pro: u64,
+    pub repairs_arq: u64,
+    pub pkts_fec_recovered: u64,
+    pub tail_naks: u64,
+    pub overhead_pct: f64,
+    pub p50_ms: f64,
+    pub p99_ms: f64,
+    pub wall_ms: f64,
+    pub proto_ms: f64,
+}
+
+@inline(always)
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+@inline
+priv fn stamp(mut frame: [u8], fid: u32) {
+    let n: u64 = frame.len
+    let idx: u64 = 0u64
+    let off: u64 = 0u64
+    while off < n {
+        let id: u64 = (fid.to_u64() << 16u64) | idx
+        let lim: u64 = min_u64(8u64, n - off)
+        for b in 0u64..lim {
+            frame[off + b] = ((id >> (b * 8u64)) & 255u64).to_u8()
+        }
+        off += MTU
+        idx += 1u64
+    }
+}
+
+@inline
+priv fn check_video(
+    m: wavey_rt.session.DeliveredPacket,
+    data: [u8],
+    frame: [u8],
+    sent_ts: u64,
+    sent_count: u16,
+) {
+    assert(m.frag_count == sent_count)
+    assert(m.frag_idx < sent_count)
+    assert(m.seq == m.frame_id * sent_count.to_u32() + m.frag_idx.to_u32())
+    assert(m.sender_ts_us == sent_ts.to_u32())
+    let exp_prio: wavey_rt.wire.Priority = if (m.frame_id % 24u32) == 0u32 { .Idr } else { .Ref }
+    assert(m.priority == exp_prio)
+    let start: u64 = m.frag_idx.to_u64() * MTU
+    let end: u64 = min_u64(frame.len, start + MTU)
+    let part_len: u64 = end - start
+    assert(data.len == part_len)
+    let n: u64 = min_u64(part_len, 8u64)
+    let id: u64 = (m.frame_id.to_u64() << 16u64) | m.frag_idx.to_u64()
+    for b in 0u64..n {
+        assert(data[b] == ((id >> (b * 8u64)) & 255u64).to_u8())
+    }
+    if n < part_len {
+        assert(std.slice.eq(data[n..part_len], frame[start + n..end]))
+    }
+}
+
+@inline(always)
+priv fn in_outage(c: SimCase, t: u64) -> bool {
+    if c.outage_ms == 0u64 || c.outage_every_ms == 0u64 || t < 2_000_000u64 {
+        return false
+    }
+    let phase: u64 = (t - 2_000_000u64) % (c.outage_every_ms * 1_000u64)
+    phase < c.outage_ms * 1_000u64
+}
+
+pub fn simulate(c: SimCase, seed: u64) -> SimOutcome {
+    let t_wall0: u64 = std.perf.now_ns()
+    let proto_ns: u64 = 0u64
+
+    let tx_c: Option<wavey_rt.crypto.SessionCrypto> = .None
+    let rx_c: Option<wavey_rt.crypto.SessionCrypto> = .None
+    if c.encrypted {
+        let ka = wavey_rt.crypto.EphemeralKeypair.from_secret([0x11u8; 32])
+        let kb = wavey_rt.crypto.EphemeralKeypair.from_secret([0x22u8; 32])
+        let psk: [u8; 7] = [108u8, 97u8, 98u8, 45u8, 112u8, 115u8, 107u8] // "lab-psk"
+        try {
+            tx_c = .Some(ka.derive_session(kb.public_bytes(), .Some(psk), true)?)
+            rx_c = .Some(kb.derive_session(ka.public_bytes(), .Some(psk), false)?)
+        } catch { _ => assert(false) }
+    }
+
+    let tx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+        local_conn_id: 1u32,
+        peer_conn_id: 2u32,
+        latency_us: c.latency_ms * 1_000u64,
+        max_payload: MTU,
+        max_bw_bps: 125_000_000u64,
+        pacer_quantum_us: 350u64,
+        ring_slots: 32_768u64,
+        delivery_mode: .Tsbpd,
+        fec_mode: c.fec_mode,
+        fec_window: 32u16,
+        protect_critical_frames: true,
+        crypto: move tx_c,
+    })
+    let rx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+        local_conn_id: 2u32,
+        peer_conn_id: 1u32,
+        latency_us: c.latency_ms * 1_000u64,
+        max_payload: MTU,
+        max_bw_bps: 125_000_000u64,
+        pacer_quantum_us: 350u64,
+        ring_slots: 32_768u64,
+        delivery_mode: .Tsbpd,
+        fec_mode: c.fec_mode,
+        fec_window: 32u16,
+        protect_critical_frames: true,
+        crypto: move rx_c,
+    })
+    tx.seed_rtt_us(c.rtt_ms * 1_000u64)
+    rx.seed_rtt_us(c.rtt_ms * 1_000u64)
+
+    let owd_us: u64 = (c.rtt_ms * 1_000u64) >> 1u64
+    let frame_interval_us: u64 = 41_667u64
+    let frame_bytes: u64 = ((c.rate_mbps * 1_000_000.0 / 8.0) / 24.0 + 0.5).to_u64()
+    let total_frames: u64 = c.secs * 24u64
+    let end_us: u64 = total_frames * frame_interval_us + c.latency_ms * 1_000u64 + c.rtt_ms * 2_000u64 + 200_000u64
+
+    let wire = WireHeap.new()
+    let order: u64 = 0u64
+    let fwd_loss = LossModel.new(seed ^ 0x1111u64, c.loss_pct, c.burst_len)
+    let rev_loss = LossModel.new(seed ^ 0x2222u64, c.loss_pct, c.burst_len)
+
+    let next_frame_id: u32 = 0u32
+    let next_frame_us: u64 = 0u64
+    let frame_payload = Vec.with_capacity_u8(frame_bytes)
+    for i in 0u64..frame_bytes {
+        frame_payload.push(((i * 37u64 + i / 7u64) % 251u64).to_u8())
+    }
+    let has_last_seq: bool = false
+    let last_seq: u32 = 0u32
+    let tx_buf = Vec.filled(wavey_rt.session.MAX_DATAGRAM_LEN, 0u8)
+
+    let frame_sent_ts = Vec.filled(total_frames, 0u64)
+    let frame_sent_frags = Vec.filled(total_frames, 0u16)
+    let frame_rx_got = Vec.filled(total_frames, 0u16)
+    let frame_rx_done = Vec.filled(total_frames, 0u64)
+
+    let now_us: u64 = 0u64
+    while now_us <= end_us {
+        // 1. Feed new video frame if due.
+        while next_frame_id.to_u64() < total_frames && next_frame_us <= now_us {
+            let prio: wavey_rt.wire.Priority = if (next_frame_id % 24u32) == 0u32 { .Idr } else { .Ref }
+            stamp(mut frame_payload.view_of_mut(), next_frame_id)
+            let tp0: u64 = std.perf.now_ns()
+            let .Some(frags) = tx.send_frame(now_us, next_frame_id, prio, frame_payload.view_of()) else {
+                assert(false)
+                break
+            }
+            proto_ns += std.perf.now_ns() - tp0
+            let fid_u: u64 = next_frame_id.to_u64()
+            frame_sent_ts[fid_u] = now_us
+            frame_sent_frags[fid_u] = frags.to_u16()
+            next_frame_id += 1u32
+            next_frame_us = next_frame_id.to_u64() * frame_interval_us
+        }
+
+        // 2. Deliver arriving packets on wire.
+        loop {
+            let .Some(arr) = wire.peek_arrive() else { break }
+            if arr > now_us { break }
+            let .Some(pkt) = wire.pop() else { break }
+            let tp0: u64 = std.perf.now_ns()
+            if pkt.to_rx {
+                let _ = rx.on_datagram(now_us, pkt.data.view_of())
+            } else {
+                let _ = tx.on_datagram(now_us, pkt.data.view_of())
+            }
+            proto_ns += std.perf.now_ns() - tp0
+        }
+
+        // 3. Run timers on both ends.
+        let tp1: u64 = std.perf.now_ns()
+        tx.on_timer(now_us)
+        rx.on_timer(now_us)
+        proto_ns += std.perf.now_ns() - tp1
+
+        // 4. Drain deliverable packets from receiver (zero-copy!).
+        loop {
+            let tp2: u64 = std.perf.now_ns()
+            let check_ns: u64 = 0u64
+            let got_fid: Option<u32> = rx.recv_packet_with(now_us) { m, data =>
+                let tc0: u64 = std.perf.now_ns()
+                let fidx: u64 = m.frame_id.to_u64()
+                check_video(m, data, frame_payload.view_of(), frame_sent_ts[fidx], frame_sent_frags[fidx])
+                assert(!has_last_seq || m.seq > last_seq)
+                has_last_seq = true
+                last_seq = m.seq
+                check_ns = std.perf.now_ns() - tc0
+                m.frame_id
+            }
+            let dt2: u64 = std.perf.now_ns() - tp2
+            proto_ns += sat_sub_u64(dt2, check_ns)
+            let .Some(fid) = got_fid else { break }
+            let fidx: u64 = fid.to_u64()
+            frame_rx_got[fidx] += 1u16
+            frame_rx_done[fidx] = now_us
+        }
+
+        // 5. Transmit from tx -> rx.
+        loop {
+            let tp3: u64 = std.perf.now_ns()
+            let res = tx.poll_transmit(now_us, mut tx_buf.view_of_mut())
+            proto_ns += std.perf.now_ns() - tp3
+            let .Some((_, n)) = res else { break }
+            if !in_outage(c, now_us) && !fwd_loss.drop() {
+                order += 1u64
+                let pkt_data = Vec.with_capacity_u8(n)
+                pkt_data.push_bytes(tx_buf.view_range(0u64, n))
+                wire.push(InFlight {
+                    arrive_us: now_us + owd_us,
+                    order: order,
+                    to_rx: true,
+                    data: move pkt_data,
+                })
+            }
+        }
+
+        // 6. Transmit from rx -> tx (Feedback).
+        loop {
+            let tp4: u64 = std.perf.now_ns()
+            let res = rx.poll_transmit(now_us, mut tx_buf.view_of_mut())
+            proto_ns += std.perf.now_ns() - tp4
+            let .Some((_, n)) = res else { break }
+            if !in_outage(c, now_us) && !rev_loss.drop() {
+                order += 1u64
+                let pkt_data = Vec.with_capacity_u8(n)
+                pkt_data.push_bytes(tx_buf.view_range(0u64, n))
+                wire.push(InFlight {
+                    arrive_us: now_us + owd_us,
+                    order: order,
+                    to_rx: false,
+                    data: move pkt_data,
+                })
+            }
+        }
+
+        // 7. Advance virtual clock to earliest next event.
+        let next: u64 = end_us + 1u64
+        if next_frame_id.to_u64() < total_frames {
+            next = min_u64(next, next_frame_us)
+        }
+        if wire.peek_arrive() is .Some(arr) {
+            next = min_u64(next, arr)
+        }
+        let tp5: u64 = std.perf.now_ns()
+        if tx.next_timeout_us(now_us) is .Some(t) {
+            next = min_u64(next, t)
+        }
+        if rx.next_timeout_us(now_us) is .Some(t) {
+            next = min_u64(next, t)
+        }
+        proto_ns += std.perf.now_ns() - tp5
+        if next <= now_us {
+            now_us += 1u64
+        } else {
+            now_us = next
+        }
+    }
+
+    let wall_ns: u64 = std.perf.now_ns() - t_wall0
+    let scored: u64 = total_frames
+    let bad: u64 = 0u64
+    let lats_us = Vec.with_capacity<u64>(scored)
+    let serial_us: u64 = (frame_bytes * 1_000_000u64) / 125_000_000u64
+    let late_limit_us: u64 = owd_us + c.latency_ms * 1_000u64 + serial_us + 10_000u64
+
+    for fid in 0u64..scored {
+        let sent_at: u64 = frame_sent_ts[fid]
+        let expected: u16 = frame_sent_frags[fid]
+        let got: u16 = frame_rx_got[fid]
+        let done_at: u64 = frame_rx_done[fid]
+        if got == expected {
+            let lat: u64 = sat_sub_u64(done_at, sent_at)
+            lats_us.push(lat)
+            if lat > late_limit_us { bad += 1u64 }
+        } else {
+            bad += 1u64
+        }
+    }
+    lats_us.sort_u64()
+    let p50: f64 = if lats_us.len() > 0u64 { lats_us[lats_us.len() >> 1u64].to_f64() / 1000.0 } else { 0.0 }
+    let p99: f64 = if lats_us.len() > 0u64 { lats_us[(lats_us.len() * 99u64) / 100u64].to_f64() / 1000.0 } else { 0.0 }
+
+    let st = tx.stats()
+    let sr = rx.stats()
+    let total_extra: u64 = st.pkts_rexmit + st.repairs_proactive_sent + st.repairs_coded_arq_sent
+    let denom: u64 = if st.pkts_sent > 0u64 { st.pkts_sent } else { 1u64 }
+    let ovh: f64 = 100.0 * total_extra.to_f64() / denom.to_f64()
+    SimOutcome {
+        frames_total: scored,
+        frames_bad: bad,
+        pkts_rexmit: st.pkts_rexmit,
+        repairs_pro: st.repairs_proactive_sent,
+        repairs_arq: st.repairs_coded_arq_sent,
+        pkts_fec_recovered: sr.pkts_fec_recovered,
+        tail_naks: sr.tail_naks_triggered,
+        overhead_pct: ovh,
+        p50_ms: p50,
+        p99_ms: p99,
+        wall_ms: wall_ns.to_f64() / 1_000_000.0,
+        proto_ms: proto_ns.to_f64() / 1_000_000.0,
+    }
+}
+
+priv fn out_line(mut w: std.io.StdoutWriter, s: str) needs { std.sys.Stdio } {
+    try {
+        w.write_str(s)?
+        w.write_byte(10u8)?
+    } catch { _ => () }
+}
+
+pub fn run_all(mut w: std.io.StdoutWriter) needs { std.sys.Stdio } {
+    let set_c: [SimCase; 6] = [
+        SimCase { label: "Set C: RTT 30, 1%, 1.5x (45ms) 80M@24fps", rtt_ms: 30u64, latency_ms: 45u64, loss_pct: 1.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 80.0, secs: 15u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set C: RTT 30, 5%, 1.5x (45ms) 80M@24fps", rtt_ms: 30u64, latency_ms: 45u64, loss_pct: 5.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 80.0, secs: 15u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set C: RTT 30, 5%, 2.5x (75ms) 80M@24fps", rtt_ms: 30u64, latency_ms: 75u64, loss_pct: 5.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 80.0, secs: 15u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set C: RTT 250, 1%, 1.5x (375ms) 80M@24fps", rtt_ms: 250u64, latency_ms: 375u64, loss_pct: 1.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 80.0, secs: 15u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set C: RTT 250, 5%, 1.5x (375ms) 80M@24fps", rtt_ms: 250u64, latency_ms: 375u64, loss_pct: 5.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 80.0, secs: 15u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set C: RTT 250, 5%, 2.5x (625ms) 80M@24fps", rtt_ms: 250u64, latency_ms: 625u64, loss_pct: 5.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 80.0, secs: 15u64, encrypted: false, fec_mode: .Adaptive },
+    ]
+    let set_ab: [SimCase; 6] = [
+        SimCase { label: "Set A: RTT 1, 5%, 40ms 160M@24fps (tails)", rtt_ms: 1u64, latency_ms: 40u64, loss_pct: 5.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 160.0, secs: 5u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set A: RTT 1, 20ms outage/2s, 40ms 25M@24fps", rtt_ms: 1u64, latency_ms: 40u64, loss_pct: 0.0, burst_len: 1.0, outage_ms: 20u64, outage_every_ms: 2000u64, rate_mbps: 25.0, secs: 8u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set D: RTT 100, 50ms outage/7s, 400ms 80M@24fps", rtt_ms: 100u64, latency_ms: 400u64, loss_pct: 0.0, burst_len: 1.0, outage_ms: 50u64, outage_every_ms: 7000u64, rate_mbps: 80.0, secs: 10u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set A: RTT 30, 2% GE burst-4, 120ms 160M@24fps", rtt_ms: 30u64, latency_ms: 120u64, loss_pct: 2.0, burst_len: 4.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 160.0, secs: 5u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set B: RTT 1, 0% clean, 40ms 320M@24fps", rtt_ms: 1u64, latency_ms: 40u64, loss_pct: 0.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 320.0, secs: 3u64, encrypted: false, fec_mode: .Adaptive },
+        SimCase { label: "Set C AES-256-GCM: RTT 30, 5%, 45ms 80M@24fps", rtt_ms: 30u64, latency_ms: 45u64, loss_pct: 5.0, burst_len: 1.0, outage_ms: 0u64, outage_every_ms: 0u64, rate_mbps: 80.0, secs: 5u64, encrypted: true, fec_mode: .Adaptive },
+    ]
+
+    let total_wall: f64 = 0.0
+    let total_proto: f64 = 0.0
+    let set_c_bad: u64 = 0u64
+
+    out_line(mut w, "=== wavey-rt-blood Set C (80 Mbit/s @ 24 fps, 15s = 360 frames) ===")
+    for i in 0u64..6u64 {
+        let o = simulate(set_c[i], 0xCAFE_BABEu64)
+        set_c_bad += o.frames_bad
+        total_wall += o.wall_ms
+        total_proto += o.proto_ms
+        out_line(mut w, "${set_c[i].label} | bad=${o.frames_bad}/${o.frames_total} ovh=${o.overhead_pct}% (pro=${o.repairs_pro} carq=${o.repairs_arq} rxm=${o.pkts_rexmit}) fec_rec=${o.pkts_fec_recovered} p50=${o.p50_ms} p99=${o.p99_ms}ms | wall=${o.wall_ms}ms proto=${o.proto_ms}ms")
+    }
+    out_line(mut w, "TOTAL Set C bad frames (blood): $set_c_bad")
+
+    out_line(mut w, "")
+    out_line(mut w, "=== wavey-rt-blood Set A / B / D / AES-256-GCM 4K Cases ===")
+    for i in 0u64..6u64 {
+        let o = simulate(set_ab[i], 0x1234_5678u64)
+        total_wall += o.wall_ms
+        total_proto += o.proto_ms
+        out_line(mut w, "${set_ab[i].label} | bad=${o.frames_bad}/${o.frames_total} ovh=${o.overhead_pct}% (pro=${o.repairs_pro} carq=${o.repairs_arq} rxm=${o.pkts_rexmit}) tails=${o.tail_naks} p50=${o.p50_ms} p99=${o.p99_ms}ms | wall=${o.wall_ms}ms proto=${o.proto_ms}ms")
+    }
+    out_line(mut w, "")
+    out_line(mut w, "TOTAL 12-case 4K netsim (blood): wall=${total_wall}ms proto=${total_proto}ms")
+}

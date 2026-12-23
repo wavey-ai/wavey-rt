@@ -19,6 +19,99 @@ use std::collections::{BTreeMap, VecDeque};
 
 /// Default ring buffer slots (power of 2; holds ~680 ms at 160 Mbit/s or ~1.35 s at 80 Mbit/s).
 pub const DEFAULT_RING_SLOTS: usize = 16_384;
+/// Cache-line-aligned per-slot slab stride (>= MAX_PAYLOAD_LEN = 1456).
+const SLOT_STRIDE: usize = 1472;
+/// Recycled 64-slot slab chunks (`64 * 1472 = 94,208` bytes ≈ 92 KiB/chunk).
+/// Keeps physical memory bounded to the active in-flight window (~1–6 MiB, L3-resident)
+/// even with `ring_slots = 32,768`, eliminating monolithic 48 MiB page-fault storms!
+const CHUNK_SHIFT: usize = 6;
+const CHUNK_SLOTS: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_SLOTS - 1;
+const CHUNK_BYTES: usize = CHUNK_SLOTS * SLOT_STRIDE;
+
+struct SlabRing {
+    chunks: Vec<Vec<u8>>,
+    live: Vec<u16>,
+    pool: Vec<Vec<u8>>,
+}
+
+impl SlabRing {
+    fn new(slots: usize) -> Self {
+        let n_chunks = (slots >> CHUNK_SHIFT).max(1);
+        Self {
+            chunks: vec![Vec::new(); n_chunks],
+            live: vec![0; n_chunks],
+            pool: Vec::with_capacity(64),
+        }
+    }
+
+    fn prealloc(&mut self, max_chunks: usize) {
+        let want = max_chunks.min(self.chunks.len());
+        while self.pool.len() < want {
+            self.pool.push(vec![0u8; CHUNK_BYTES]);
+        }
+    }
+
+    #[inline]
+    fn prepare_slot_mut(&mut self, idx: usize, len: usize) -> &mut [u8] {
+        let ci = idx >> CHUNK_SHIFT;
+        if self.chunks[ci].is_empty() {
+            self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
+        }
+        let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
+        &mut self.chunks[ci][off..off + len]
+    }
+
+    #[inline]
+    fn mark_live(&mut self, idx: usize) {
+        self.live[idx >> CHUNK_SHIFT] += 1;
+    }
+
+    #[inline]
+    fn write(&mut self, idx: usize, data: &[u8], was_live: bool) {
+        let ci = idx >> CHUNK_SHIFT;
+        if self.chunks[ci].is_empty() {
+            self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
+        }
+        let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
+        self.chunks[ci][off..off + data.len()].copy_from_slice(data);
+        if !was_live {
+            self.live[ci] += 1;
+        }
+    }
+
+    #[inline]
+    fn release(&mut self, idx: usize) {
+        let ci = idx >> CHUNK_SHIFT;
+        let rem = self.live[ci].saturating_sub(1);
+        self.live[ci] = rem;
+        if rem == 0 && !self.chunks[ci].is_empty() {
+            let buf = std::mem::take(&mut self.chunks[ci]);
+            if self.pool.len() < 128 {
+                self.pool.push(buf);
+            }
+        }
+    }
+
+    #[inline]
+    fn slice(&self, idx: usize, len: usize) -> &[u8] {
+        let ci = idx >> CHUNK_SHIFT;
+        let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
+        &self.chunks[ci][off..off + len]
+    }
+
+    fn clear_all(&mut self) {
+        for (ci, live) in self.live.iter_mut().enumerate() {
+            *live = 0;
+            if !self.chunks[ci].is_empty() {
+                let buf = std::mem::take(&mut self.chunks[ci]);
+                if self.pool.len() < 128 {
+                    self.pool.push(buf);
+                }
+            }
+        }
+    }
+}
 /// Maximum datagram size produced by [`Session::poll_transmit`].
 pub const MAX_DATAGRAM_LEN: usize = MEDIA_HDR_LEN + MAX_SYMBOL_LEN + AEAD_TAG_LEN;
 /// Full feedback cadence (µs).
@@ -263,16 +356,17 @@ pub struct SessionStats {
     pub burst_fp8: u16,
 }
 
-/// A flat power-of-2 ring slot for the sender.
+/// A flat power-of-2 ring slot for the sender (payload lives in `snd_slab`).
+#[derive(Clone, Copy)]
 struct SndSlot {
     occupied: bool,
     seq: u32,
+    data_len: u16,
     meta: SourceMeta,
     origin_us: u64,
     last_tx_us: u64,
     rexmits: u16,
     rexmit_queued: bool,
-    data: Vec<u8>,
 }
 
 impl SndSlot {
@@ -280,43 +374,46 @@ impl SndSlot {
         Self {
             occupied: false,
             seq: 0,
+            data_len: 0,
             meta: SourceMeta::default(),
             origin_us: 0,
             last_tx_us: 0,
             rexmits: 0,
             rexmit_queued: false,
-            data: Vec::new(),
         }
     }
 }
 
-/// A flat power-of-2 ring slot for the receiver.
+/// A flat power-of-2 ring slot for the receiver (payload lives in `rcv_slab`).
+#[derive(Clone, Copy)]
 struct RcvSlot {
     occupied: bool,
+    has_payload: bool,
     dropped: bool,
     seq: u32,
+    data_len: u16,
     meta: SourceMeta,
     fec_recovered: bool,
     fec_credit_pending: bool,
     fec_loss_confirmed: bool,
     retransmitted: bool,
     hole_detected_us: u64,
-    data: Vec<u8>,
 }
 
 impl RcvSlot {
     fn empty() -> Self {
         Self {
             occupied: false,
+            has_payload: false,
             dropped: false,
             seq: 0,
+            data_len: 0,
             meta: SourceMeta::default(),
             fec_recovered: false,
             fec_credit_pending: false,
             fec_loss_confirmed: false,
             retransmitted: false,
             hole_detected_us: 0,
-            data: Vec::new(),
         }
     }
 }
@@ -357,6 +454,7 @@ pub struct Session {
 
     // ----- Sender state -----
     snd_ring: Vec<SndSlot>,
+    snd_slab: SlabRing,
     snd_mask: usize,
     snd_first: u32,
     snd_next_new: u32,
@@ -386,15 +484,23 @@ pub struct Session {
 
     // ----- Receiver state -----
     rcv_ring: Vec<RcvSlot>,
+    rcv_slab: SlabRing,
     rcv_mask: usize,
     rcv_init: bool,
     last_insert_us: u64,
     buffered: usize,
     rcv_start: u32,
+    rcv_reclaim_seq: u32,
     rcv_contig: u32,
     rcv_highest: u32,
     /// Active missing sequence holes keyed by unwrapped monotonic seq.
     holes: BTreeMap<u64, Hole>,
+    holes_max_key: u64,
+    holes_min_due_us: u64,
+    holes_due_dirty: bool,
+    holes_due_iv: u64,
+    holes_due_min_rtt: i64,
+    holes_due_rw: u64,
     /// Sub-holdoff redundant NAK copy queue `(due_us, seq)`.
     nak_copies: VecDeque<(u64, u32)>,
     /// Instant frame-tail detection state.
@@ -479,6 +585,7 @@ impl Session {
             duplicate: (0, Vec::new()),
             stats: SessionStats::default(),
             snd_ring,
+            snd_slab: SlabRing::new(slots),
             snd_mask: slots - 1,
             snd_first: 0,
             snd_next_new: 0,
@@ -496,14 +603,22 @@ impl Session {
             snd_tail_last_us: 0,
             snd_tail_probes: 0,
             rcv_ring,
+            rcv_slab: SlabRing::new(slots),
             rcv_mask: slots - 1,
             rcv_init: false,
             last_insert_us: 0,
             buffered: 0,
             rcv_start: 0,
+            rcv_reclaim_seq: 0,
             rcv_contig: 0,
             rcv_highest: 0,
             holes: BTreeMap::new(),
+            holes_max_key: 0,
+            holes_min_due_us: u64::MAX,
+            holes_due_dirty: false,
+            holes_due_iv: 0,
+            holes_due_min_rtt: 0,
+            holes_due_rw: 0,
             nak_copies: VecDeque::with_capacity(128),
             expected_tail_seq: 0,
             tail_armed: false,
@@ -551,6 +666,14 @@ impl Session {
         while self.ctrl_spare.len() < 16 {
             self.ctrl_spare.push(Vec::with_capacity(512));
         }
+    }
+
+    pub fn prealloc_tx(&mut self) {
+        self.snd_slab.prealloc(64);
+    }
+
+    pub fn prealloc_rx(&mut self) {
+        self.rcv_slab.prealloc(64);
     }
 
     /// Seeds RTT from the 1-RTT handshake so timers and adaptive FEC start accurate.
@@ -650,9 +773,13 @@ impl Session {
             let seq = self.snd_next_seq;
             self.snd_next_seq = seq.wrapping_add(1);
 
-            let slot = &mut self.snd_ring[(seq as usize) & self.snd_mask];
+            let idx = (seq as usize) & self.snd_mask;
+            let slot = &mut self.snd_ring[idx];
+            let was_live = slot.occupied;
+            self.snd_slab.write(idx, chunk, was_live);
             slot.occupied = true;
             slot.seq = seq;
+            slot.data_len = chunk.len() as u16;
             slot.origin_us = now_us;
             slot.last_tx_us = 0;
             slot.rexmits = 0;
@@ -665,8 +792,6 @@ impl Session {
                 timestamp_us: ts32,
                 flags,
             };
-            slot.data.clear();
-            slot.data.extend_from_slice(chunk);
         }
         Some(frag_count)
     }
@@ -711,33 +836,39 @@ impl Session {
         }
         let seq = self.snd_next_seq;
         self.snd_next_seq = seq.wrapping_add(1);
-        let slot = &mut self.snd_ring[(seq as usize) & self.snd_mask];
+        let idx = (seq as usize) & self.snd_mask;
+        let plen = payload.len();
+        let slot = &mut self.snd_ring[idx];
+        let was_live = slot.occupied;
+        self.snd_slab.write(idx, payload, was_live);
         slot.occupied = true;
         slot.seq = seq;
+        slot.data_len = plen as u16;
         slot.origin_us = now_us;
         slot.last_tx_us = 0;
         slot.rexmits = 0;
         slot.rexmit_queued = false;
         slot.meta = SourceMeta {
-            payload_len: payload.len() as u16,
+            payload_len: plen as u16,
             frame_id,
             frag_idx,
             frag_count,
             timestamp_us: now_us as u32,
             flags: priority.to_flags(false),
         };
-        slot.data.clear();
-        slot.data
-            .extend_from_slice(&payload[..slot.meta.payload_len as usize]);
         Ok(seq)
     }
 
     fn reclaim_expired_send(&mut self, now_us: u64) {
         let keep_us = self.cfg.latency_us.saturating_mul(2).max(500_000);
         while self.snd_first != self.snd_next_new {
-            let slot = &self.snd_ring[(self.snd_first as usize) & self.snd_mask];
+            let idx = (self.snd_first as usize) & self.snd_mask;
+            let slot = &self.snd_ring[idx];
             if !slot.occupied || now_us.saturating_sub(slot.origin_us) > keep_us {
-                self.snd_ring[(self.snd_first as usize) & self.snd_mask].occupied = false;
+                if slot.occupied {
+                    self.snd_ring[idx].occupied = false;
+                    self.snd_slab.release(idx);
+                }
                 self.snd_first = self.snd_first.wrapping_add(1);
             } else {
                 break;
@@ -1141,7 +1272,7 @@ impl Session {
         if !slot.occupied || slot.seq != seq {
             return None;
         }
-        let plen = slot.data.len();
+        let plen = slot.data_len as usize;
         let tag_len = if self.cfg.crypto.is_some() {
             AEAD_TAG_LEN
         } else {
@@ -1179,9 +1310,50 @@ impl Session {
             frag_count: meta.frag_count,
         };
         hdr.encode(out)?;
-        out[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen].copy_from_slice(&slot.data);
+        let plain = self.snd_slab.slice(idx, plen);
 
-        self.finish_media(dup_path, &mut out[..wire_len], hdr.common);
+        if let Some(crypto) = &self.cfg.crypto {
+            let mut aad = [0u8; MEDIA_HDR_LEN];
+            aad.copy_from_slice(&out[..MEDIA_HDR_LEN]);
+            aad[0] &= !1;
+            if let Some(dp) = dup_path {
+                self.duplicate.0 = dp;
+                let bytes = &mut self.duplicate.1;
+                bytes.resize(wire_len, 0);
+                bytes[..MEDIA_HDR_LEN].copy_from_slice(&out[..MEDIA_HDR_LEN]);
+                bytes[1] = dp;
+                let mut aad2 = aad;
+                aad2[1] = dp;
+                let tag2 = crypto.encrypt_into(
+                    hdr.common.conn_id,
+                    hdr.common.seq,
+                    PacketType::SourceData as u8,
+                    &aad2,
+                    plain,
+                    &mut bytes[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
+                );
+                bytes[MEDIA_HDR_LEN + plen..wire_len].copy_from_slice(&tag2);
+            }
+            // Single-pass fused encrypt straight from `snd_slab` into `out`!
+            let tag = crypto.encrypt_into(
+                hdr.common.conn_id,
+                hdr.common.seq,
+                PacketType::SourceData as u8,
+                &aad,
+                plain,
+                &mut out[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
+            );
+            out[MEDIA_HDR_LEN + plen..wire_len].copy_from_slice(&tag);
+        } else {
+            out[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen].copy_from_slice(plain);
+            if let Some(dp) = dup_path {
+                self.duplicate.0 = dp;
+                let bytes = &mut self.duplicate.1;
+                bytes.clear();
+                bytes.extend_from_slice(&out[..wire_len]);
+                bytes[1] = dp;
+            }
+        }
         self.pacer.on_sent(now_us, wire_len + 28);
         Some((path_id, wire_len))
     }
@@ -1230,6 +1402,7 @@ impl Session {
             return None;
         }
         let snd_ring = &self.snd_ring;
+        let snd_slab = &self.snd_slab;
         let snd_mask = self.snd_mask;
         let snd_first = self.snd_first;
         let snd_next_new = self.snd_next_new;
@@ -1253,8 +1426,13 @@ impl Session {
                 if seq_lt(seq, snd_first) || !seq_lt(seq, snd_next_new) {
                     return None;
                 }
-                let s = &snd_ring[(seq as usize) & snd_mask];
-                (s.occupied && s.seq == seq).then_some((s.meta, s.data.as_slice()))
+                let idx = (seq as usize) & snd_mask;
+                let s = &snd_ring[idx];
+                if s.occupied && s.seq == seq {
+                    Some((s.meta, snd_slab.slice(idx, s.data_len as usize)))
+                } else {
+                    None
+                }
             },
             &mut out[MEDIA_HDR_LEN..out_limit],
         )?;
@@ -1332,15 +1510,37 @@ impl Session {
         if MEDIA_HDR_LEN + plen + tag_len > dgram.len() || plen > MAX_PAYLOAD_LEN {
             return false;
         }
+        let seq = common.seq;
+        let idx = (seq as usize) & self.rcv_mask;
+        let mut decrypted_in_slab = false;
         if let Some(crypto) = &self.cfg.crypto {
             let mut aad = [0u8; MEDIA_HDR_LEN];
             aad.copy_from_slice(&dgram[..MEDIA_HDR_LEN]);
             aad[0] &= !1;
             let mut tag = [0u8; AEAD_TAG_LEN];
             tag.copy_from_slice(&dgram[MEDIA_HDR_LEN + plen..MEDIA_HDR_LEN + plen + AEAD_TAG_LEN]);
-            if !crypto.decrypt_in_place(
+            let direct_ok = self.rcv_init
+                && !seq_lt(seq, self.rcv_start)
+                && (seq.wrapping_sub(self.rcv_start) as usize) < (self.rcv_ring.len() / 2)
+                && !self.rcv_ring[idx].has_payload
+                && !(self.rcv_ring[idx].occupied && self.rcv_ring[idx].seq == seq);
+            if direct_ok {
+                let dst = self.rcv_slab.prepare_slot_mut(idx, plen);
+                if !crypto.decrypt_into(
+                    self.cfg.local_conn_id,
+                    seq,
+                    PacketType::SourceData as u8,
+                    &aad,
+                    &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
+                    dst,
+                    &tag,
+                ) {
+                    return false;
+                }
+                decrypted_in_slab = true;
+            } else if !crypto.decrypt_in_place(
                 self.cfg.local_conn_id,
-                common.seq,
+                seq,
                 PacketType::SourceData as u8,
                 &aad,
                 &mut dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
@@ -1363,18 +1563,22 @@ impl Session {
         self.stats.bytes_recv += plen as u64;
         self.fb_pkts_since += 1;
 
-        let seq = common.seq;
         let meta = sh.to_source_meta();
 
-        let inserted = self.insert_rcv_packet(
-            now_us,
-            seq,
-            meta,
-            &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
-            false,
-            is_rexmit,
-        );
+        let inserted = if decrypted_in_slab {
+            self.insert_rcv_packet_in_slab(now_us, seq, meta, plen, false, is_rexmit)
+        } else {
+            self.insert_rcv_packet(
+                now_us,
+                seq,
+                meta,
+                &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
+                false,
+                is_rexmit,
+            )
+        };
         let cached_belated = !inserted
+            && !decrypted_in_slab
             && self.rcv_init
             && seq_lt(seq, self.rcv_start)
             && self.cache_belated_for_fec(
@@ -1392,10 +1596,15 @@ impl Session {
             self.fec_recovered_slab.clear();
             let metas = &mut self.fec_recovered_meta;
             let slab = &mut self.fec_recovered_slab;
+            let plain_ref: &[u8] = if decrypted_in_slab {
+                self.rcv_slab.slice(idx, plen)
+            } else {
+                &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen]
+            };
             self.fec_dec.on_source_received(
                 seq,
                 meta,
-                &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
+                plain_ref,
                 |rseq, rmeta, rpay| {
                     let off = slab.len();
                     slab.extend_from_slice(rpay);
@@ -1471,6 +1680,7 @@ impl Session {
         self.last_rx_path = common.path_id;
 
         let rcv_ring = &self.rcv_ring;
+        let rcv_slab = &self.rcv_slab;
         let rcv_mask = self.rcv_mask;
         let expire_floor = self.rcv_start.wrapping_sub(self.fec_keep_back() as u32);
         self.fec_recovered_meta.clear();
@@ -1483,11 +1693,13 @@ impl Session {
             rh.seed,
             &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + sym_len],
             |seq| {
-                // Keep recently delivered packets readable in `rcv_ring` so sliding-window
-                // RLNC repairs spanning across `rcv_start` (especially in Immediate mode!)
-                // subtract already-delivered packets cleanly in O(1)!
-                let s = &rcv_ring[(seq as usize) & rcv_mask];
-                (s.occupied && !s.dropped && s.seq == seq).then_some((s.meta, s.data.as_slice()))
+                let idx = (seq as usize) & rcv_mask;
+                let s = &rcv_ring[idx];
+                if s.occupied && s.has_payload && !s.dropped && s.seq == seq {
+                    Some((s.meta, rcv_slab.slice(idx, s.data_len as usize)))
+                } else {
+                    None
+                }
             },
             |seq| seq_lt(seq, expire_floor),
             |rseq, rmeta, rpay| {
@@ -1522,11 +1734,28 @@ impl Session {
             return false;
         }
         self.rcv_start = seq;
+        self.rcv_reclaim_seq = seq;
         self.rcv_contig = seq;
         self.rcv_highest = seq.wrapping_sub(1);
         self.rcv_unwrap_base_seq = seq;
         self.fec_dec.clear();
         true
+    }
+
+    #[inline]
+    fn reclaim_rcv_chunks(&mut self) {
+        let target = self
+            .rcv_start
+            .wrapping_sub((self.fec_keep_back() + CHUNK_SLOTS) as u32);
+        while seq_lt(self.rcv_reclaim_seq, target) {
+            let idx = (self.rcv_reclaim_seq as usize) & self.rcv_mask;
+            let slot = &mut self.rcv_ring[idx];
+            if slot.has_payload && seq_lt(slot.seq, target) {
+                slot.has_payload = false;
+                self.rcv_slab.release(idx);
+            }
+            self.rcv_reclaim_seq = self.rcv_reclaim_seq.wrapping_add(1);
+        }
     }
 
     fn take_hole(&mut self, key: u64) -> Option<Hole> {
@@ -1547,6 +1776,7 @@ impl Session {
         if key < hole.end {
             self.holes.insert(key + 1, hole);
         }
+        self.holes_due_dirty = true;
         Some(hole)
     }
 
@@ -1572,17 +1802,19 @@ impl Session {
         if slot.occupied && !seq_lt(slot.seq, seq) {
             return false;
         }
+        let was_live = slot.has_payload;
+        self.rcv_slab.write(idx, payload, was_live);
         slot.occupied = true;
+        slot.has_payload = true;
         slot.dropped = false;
         slot.seq = seq;
+        slot.data_len = payload.len() as u16;
         slot.meta = meta;
         slot.fec_recovered = fec_recovered;
         slot.fec_credit_pending = false;
         slot.fec_loss_confirmed = false;
         slot.retransmitted = retransmitted;
         slot.hole_detected_us = 0;
-        slot.data.clear();
-        slot.data.extend_from_slice(payload);
         true
     }
 
@@ -1632,6 +1864,20 @@ impl Session {
         }
     }
 
+    #[inline]
+    fn insert_rcv_packet_in_slab(
+        &mut self,
+        now_us: u64,
+        seq: u32,
+        meta: SourceMeta,
+        plen: usize,
+        fec_recovered: bool,
+        retransmitted: bool,
+    ) -> bool {
+        self.insert_rcv_packet_impl(now_us, seq, meta, plen, None, fec_recovered, retransmitted)
+    }
+
+    #[inline]
     fn insert_rcv_packet(
         &mut self,
         now_us: u64,
@@ -1641,15 +1887,37 @@ impl Session {
         fec_recovered: bool,
         retransmitted: bool,
     ) -> bool {
+        self.insert_rcv_packet_impl(
+            now_us,
+            seq,
+            meta,
+            payload.len(),
+            Some(payload),
+            fec_recovered,
+            retransmitted,
+        )
+    }
+
+    fn insert_rcv_packet_impl(
+        &mut self,
+        now_us: u64,
+        seq: u32,
+        meta: SourceMeta,
+        plen: usize,
+        payload: Option<&[u8]>,
+        fec_recovered: bool,
+        retransmitted: bool,
+    ) -> bool {
         if meta.frag_idx >= meta.frag_count
-            || payload.len() != meta.payload_len as usize
-            || payload.len() > self.cfg.max_payload
+            || plen != meta.payload_len as usize
+            || plen > self.cfg.max_payload
             || meta.flags & !6 != 0
         {
             return false;
         }
         if !self.rcv_init {
             self.rcv_init = true;
+            self.rcv_reclaim_seq = self.rcv_start;
             self.rcv_highest = self.rcv_start.wrapping_sub(1);
             self.win_start_us = now_us;
             if fec_recovered || retransmitted {
@@ -1696,15 +1964,28 @@ impl Session {
         {
             self.stats.pkts_dropped += off as u64;
             self.holes.clear();
+            self.holes_max_key = 0;
+            self.holes_min_due_us = u64::MAX;
+            self.holes_due_dirty = false;
             self.nak_copies.clear();
             self.pending_fec_losses.clear();
             self.fec_dec.clear();
             self.tail_armed = false;
             self.rcv_start = seq;
+            self.rcv_reclaim_seq = seq;
             self.rcv_contig = seq;
             self.rcv_highest = seq.wrapping_sub(1);
             self.rcv_unwrap_base_seq = seq;
             self.rcv_unwrap_base_u64 = 1u64 << 32;
+            for (ci, &live) in self.rcv_slab.live.iter().enumerate() {
+                if live > 0 {
+                    let base = ci << CHUNK_SHIFT;
+                    for s in &mut self.rcv_ring[base..base + CHUNK_SLOTS] {
+                        s.has_payload = false;
+                    }
+                }
+            }
+            self.rcv_slab.clear_all();
             self.fb_pending_immediate = true;
         } else if off >= self.rcv_ring.len() {
             self.stats.out_of_window += 1;
@@ -1716,19 +1997,25 @@ impl Session {
             self.stats.pkts_dup += 1;
             return false;
         }
+        let was_live = slot.has_payload;
+        if let Some(p) = payload {
+            self.rcv_slab.write(idx, p, was_live);
+        } else if !was_live {
+            self.rcv_slab.mark_live(idx);
+        }
         slot.occupied = true;
+        slot.has_payload = true;
         self.buffered += 1;
         self.last_insert_us = now_us;
         slot.dropped = false;
         slot.seq = seq;
+        slot.data_len = plen as u16;
         slot.meta = meta;
         slot.fec_recovered = fec_recovered;
         slot.fec_credit_pending = false;
         slot.fec_loss_confirmed = false;
         slot.retransmitted = retransmitted;
         slot.hole_detected_us = 0;
-        slot.data.clear();
-        slot.data.extend_from_slice(payload);
 
         // Update frame-tail expectation from `frag_count` (instant tail-loss detection!).
         // Refresh `tail_deadline_us` as packets of the frame keep arriving so we
@@ -1740,45 +2027,49 @@ impl Session {
             self.tail_deadline_us = now_us + TAIL_GRACE_US.max(self.reorder_wait_us());
         }
 
-        // Remove from holes if this fills a gap; distinguish confirmed loss
-        // (healed by FEC before NAK) from pure reordering (original arrival).
-        let key = self.unwrap_rcv_seq(seq);
-        if let Some(h) = self.take_hole(key) {
-            if fec_recovered {
-                let s = &mut self.rcv_ring[idx];
-                s.hole_detected_us = h.detected_us;
-                if h.naks_sent == 0 && !h.is_outage {
-                    if self.observed_reorder_us > 0 {
-                        // Defer crediting loss until reorder_wait elapses so an
-                        // in-flight reordered original arriving right after FEC
-                        // never inflates the loss estimate.
-                        s.fec_credit_pending = true;
-                        let confirm_at = h
-                            .detected_us
-                            .saturating_add(self.reorder_wait_us().max(2_000));
-                        if self.pending_fec_losses.len() < self.rcv_ring.len() {
-                            self.pending_fec_losses.push_back((confirm_at, seq));
+        // Remove from holes if this fills a gap; O(1) bypass on fresh in-order
+        // packets (`key > holes_max_key` can never exist in `holes`!).
+        if !self.holes.is_empty() {
+            let key = self.unwrap_rcv_seq(seq);
+            if key <= self.holes_max_key {
+                if let Some(h) = self.take_hole(key) {
+                    if fec_recovered {
+                        let s = &mut self.rcv_ring[idx];
+                        s.hole_detected_us = h.detected_us;
+                        if h.naks_sent == 0 && !h.is_outage {
+                            if self.observed_reorder_us > 0 {
+                                // Defer crediting loss until reorder_wait elapses so an
+                                // in-flight reordered original arriving right after FEC
+                                // never inflates the loss estimate.
+                                s.fec_credit_pending = true;
+                                let confirm_at = h
+                                    .detected_us
+                                    .saturating_add(self.reorder_wait_us().max(2_000));
+                                if self.pending_fec_losses.len() < self.rcv_ring.len() {
+                                    self.pending_fec_losses.push_back((confirm_at, seq));
+                                }
+                            } else {
+                                s.fec_loss_confirmed = true;
+                                self.win_net_lost += 1;
+                            }
+                        }
+                    } else if retransmitted {
+                        // First-NAK retransmission yields an exact receiver-side RTT sample.
+                        if h.naks_sent == 1 {
+                            let s = now_us.saturating_sub(h.last_nak_us);
+                            if (50..5_000_000).contains(&s) {
+                                self.rtt.update(s);
+                            }
                         }
                     } else {
-                        s.fec_loss_confirmed = true;
-                        self.win_net_lost += 1;
+                        // Reordered original arrival, NOT a loss!
+                        self.note_reordered_original(
+                            now_us,
+                            h.detected_us,
+                            h.naks_sent > 0 && !h.is_outage,
+                        );
                     }
                 }
-            } else if retransmitted {
-                // First-NAK retransmission yields an exact receiver-side RTT sample.
-                if h.naks_sent == 1 {
-                    let s = now_us.saturating_sub(h.last_nak_us);
-                    if (50..5_000_000).contains(&s) {
-                        self.rtt.update(s);
-                    }
-                }
-            } else {
-                // Reordered original arrival, NOT a loss!
-                self.note_reordered_original(
-                    now_us,
-                    h.detected_us,
-                    h.naks_sent > 0 && !h.is_outage,
-                );
             }
         }
         // Two-bucket sliding decay: keep the live 1-second peak while jitter is
@@ -1908,10 +2199,14 @@ impl Session {
         let first_key = self.unwrap_rcv_seq(first_missing);
         // The sender accepts at most 2048 sequences per NAK range.
         for i in (0..count).step_by(2048) {
+            let end_k = first_key + u64::from((i + 2048).min(count) - 1);
+            if end_k > self.holes_max_key {
+                self.holes_max_key = end_k;
+            }
             self.holes.insert(
                 first_key + u64::from(i),
                 Hole {
-                    end: first_key + u64::from((i + 2048).min(count) - 1),
+                    end: end_k,
                     detected_us: now_us,
                     last_nak_us: first_nak_at,
                     deadline_us: deadline,
@@ -1923,6 +2218,7 @@ impl Session {
         if hold_us == 0 {
             self.fb_pending_immediate = true;
         }
+        self.holes_due_dirty = true;
     }
 
     #[inline]
@@ -2073,7 +2369,11 @@ impl Session {
 
         // Advance sender ring floor (`snd_first`) up to `fb.ack_seq`.
         while seq_lt(self.snd_first, fb.ack_seq) && self.snd_first != self.snd_next_new {
-            self.snd_ring[(self.snd_first as usize) & self.snd_mask].occupied = false;
+            let idx = (self.snd_first as usize) & self.snd_mask;
+            if self.snd_ring[idx].occupied {
+                self.snd_ring[idx].occupied = false;
+                self.snd_slab.release(idx);
+            }
             self.snd_first = self.snd_first.wrapping_add(1);
         }
         if self.snd_first == self.snd_next_new {
@@ -2343,6 +2643,9 @@ impl Session {
         if self.fb_pending_immediate || need_renak || need_periodic_fb {
             self.emit_feedback(now_us, self.fb_pending_immediate || need_renak);
         }
+        if !self.holes.is_empty() {
+            self.refresh_hole_due_cache(now_us);
+        }
     }
 
     // Preserve feedback between video frames and across a lost ACK.
@@ -2398,18 +2701,43 @@ impl Session {
         }
     }
 
-    fn has_due_renak(&self, now_us: u64) -> bool {
+    fn refresh_hole_due_cache(&mut self, now_us: u64) {
         if self.holes.is_empty() {
-            return false;
+            self.holes_min_due_us = u64::MAX;
+            self.holes_due_dirty = false;
+            return;
         }
         let iv = self.renak_interval_us();
         let min_rtt = self.rtt.min_rtt_us() as i64;
-        self.holes.values().any(|h| {
-            if now_us as i64 + min_rtt > h.deadline_us {
-                return false; // hopeless
+        let rw = self.reorder_wait_us();
+        if !self.holes_due_dirty
+            && self.holes_due_iv == iv
+            && self.holes_due_min_rtt == min_rtt
+            && self.holes_due_rw == rw
+            && now_us < self.holes_min_due_us
+        {
+            return;
+        }
+        let mut best = u64::MAX;
+        for h in self.holes.values() {
+            let due = self.hole_due_us(h, iv);
+            if now_us.max(due) as i64 + min_rtt <= h.deadline_us && due < best {
+                best = due;
             }
-            now_us >= self.hole_due_us(h, iv)
-        })
+        }
+        self.holes_min_due_us = best;
+        self.holes_due_iv = iv;
+        self.holes_due_min_rtt = min_rtt;
+        self.holes_due_rw = rw;
+        self.holes_due_dirty = false;
+    }
+
+    fn has_due_renak(&mut self, now_us: u64) -> bool {
+        if self.holes.is_empty() {
+            return false;
+        }
+        self.refresh_hole_due_cache(now_us);
+        now_us >= self.holes_min_due_us
     }
 
     fn flush_nak_copies(&mut self, now_us: u64) {
@@ -2537,6 +2865,7 @@ impl Session {
             naks.clear();
             self.naks_scratch = naks;
             if sent_any {
+                self.holes_due_dirty = true;
                 return;
             }
         }
@@ -2677,6 +3006,7 @@ impl Session {
             advanced = true;
         }
         if advanced {
+            self.holes_due_dirty = true;
             // Acknowledge expired gaps even if media has stopped arriving.
             self.fb_pkts_since = self.fb_pkts_since.max(1);
             self.rcv_contig = self.rcv_start;
@@ -2689,6 +3019,7 @@ impl Session {
             }
             self.fec_dec
                 .evict_before(self.rcv_start.wrapping_sub(self.fec_keep_back() as u32));
+            self.reclaim_rcv_chunks();
         }
     }
 
@@ -2731,6 +3062,7 @@ impl Session {
                 return None;
             }
             let (prio, _) = Priority::from_flags(s.meta.flags);
+            let plen = s.data_len as usize;
             let info = DeliveredPacket {
                 conn_id: self.cfg.local_conn_id,
                 seq: s.seq,
@@ -2738,24 +3070,25 @@ impl Session {
                 frag_idx: s.meta.frag_idx,
                 frag_count: s.meta.frag_count,
                 priority: prio,
-                len: s.data.len(),
+                len: plen,
                 sender_ts_us: s.meta.timestamp_us,
                 delivery_us: due,
                 recovered_by_fec: s.fec_recovered,
                 retransmitted: s.retransmitted,
             };
-            let ret = f(info, &s.data);
+            let ret = f(info, self.rcv_slab.slice(idx, plen));
             self.buffered -= 1;
             // Keep `s.occupied = true` and `s.seq` intact in the circular ring so
             // sliding-window RLNC repairs spanning across `rcv_start` can still
-            // subtract already-delivered packets in O(1)! Slots are naturally
-            // overwritten when `seq + rcv_ring.len()` wraps around.
+            // subtract already-delivered packets in O(1)! Payload chunks past
+            // `fec_keep_back + 64` are recycled back to `rcv_slab.pool`.
             self.rcv_start = self.rcv_start.wrapping_add(1);
             if seq_lt(self.rcv_contig, self.rcv_start) {
                 self.rcv_contig = self.rcv_start;
             }
             self.fec_dec
                 .evict_before(self.rcv_start.wrapping_sub(self.fec_keep_back() as u32));
+            self.reclaim_rcv_chunks();
             return Some(ret);
         }
 
@@ -2812,10 +3145,22 @@ impl Session {
             if !self.holes.is_empty() {
                 let iv = self.renak_interval_us();
                 let min_rtt = self.rtt.min_rtt_us() as i64;
-                for h in self.holes.values() {
-                    let due = self.hole_due_us(h, iv);
-                    if now_us.max(due) as i64 + min_rtt <= h.deadline_us {
-                        min(due);
+                let rw = self.reorder_wait_us();
+                if !self.holes_due_dirty
+                    && self.holes_due_iv == iv
+                    && self.holes_due_min_rtt == min_rtt
+                    && self.holes_due_rw == rw
+                    && now_us < self.holes_min_due_us
+                {
+                    if self.holes_min_due_us < u64::MAX {
+                        min(self.holes_min_due_us);
+                    }
+                } else {
+                    for h in self.holes.values() {
+                        let due = self.hole_due_us(h, iv);
+                        if now_us.max(due) as i64 + min_rtt <= h.deadline_us {
+                            min(due);
+                        }
                     }
                 }
             }

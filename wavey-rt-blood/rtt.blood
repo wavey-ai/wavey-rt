@@ -41,6 +41,8 @@ pub fn RttEstimator.seed(mut r: RttEstimator, sample_us: u64) {
     r.measured = true
 }
 
+@inline
+@overflow(wrap)
 pub fn RttEstimator.update(mut r: RttEstimator, sample_us: u64) {
     let s: u32 = clamp_u64(sample_us, 50u64, 10_000_000u64).to_u32()
     r.last_sample = s
@@ -62,6 +64,7 @@ pub fn RttEstimator.update(mut r: RttEstimator, sample_us: u64) {
     }
 }
 
+@overflow(wrap)
 pub fn RttEstimator.sync_from_peer(mut r: RttEstimator, srtt_us: u64, rttvar_us: u64) {
     let was_measured: bool = r.measured
     r.update(srtt_us)
@@ -136,6 +139,8 @@ priv fn PlayoutClock.unwrap_ts(mut c: PlayoutClock, ts32: u32) -> u64 {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn PlayoutClock.observe(mut c: PlayoutClock, local_us: u64, ts32: u32) {
     let ts64: u64 = c.unwrap_ts(ts32)
     let offset: i64 = local_us.to_i64() - ts64.to_i64()

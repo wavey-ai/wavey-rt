@@ -112,18 +112,192 @@ pub struct SlabRef {
     pub meta: SourceMeta = SourceMeta {},
 }
 
+/// Descriptor for one present source packet inside a chunked slab (`chunks[chunk][off..off+len]`).
+@derive(Copy)
+pub struct ChunkRef {
+    pub chunk: u16 = 0u16,
+    pub off: u64 = 0u64,
+    pub len: u64 = 0u64,
+    pub meta: SourceMeta = SourceMeta {},
+}
+
 /// Reusable zero-stack-init scratch for RLNC repair encoding (eliminates
 /// per-call 2.5 KiB stack array zeroing in tight encode loops).
 pub struct FecEncoder {
+    priv chunks: Vec<u16>,
     priv offs: Vec<u64>,
     priv lens: Vec<u16>,
+    priv coeffs: Vec<u8>,
+}
+
+pub fn FecEncoder.empty() -> FecEncoder {
+    FecEncoder {
+        chunks: Vec.new<u16>(),
+        offs: Vec.new<u64>(),
+        lens: Vec.new<u16>(),
+        coeffs: Vec.new<u8>(),
+    }
 }
 
 pub fn FecEncoder.new() -> FecEncoder {
     FecEncoder {
+        chunks: Vec.filled(MAX_WINDOW, 0u16),
         offs: Vec.filled(MAX_WINDOW, 0u64),
         lens: Vec.filled(MAX_WINDOW, 0u16),
+        coeffs: Vec.filled(MAX_WINDOW, 0u8),
     }
+}
+
+/// Encodes one sliding-window RLNC repair symbol from a chunked 64-slot slab ring.
+/// Computes each `coeff_for` ONCE (cached in `enc.coeffs`) and dispatches 4-way
+/// single-base-pointer AVX2/NEON whenever all 4 packets share one chunk (~94% of groups!).
+@overflow(wrap)
+pub fn FecEncoder.encode_repair_chunks(
+    mut enc: FecEncoder,
+    win_base: u32,
+    win_len: u16,
+    seed: u16,
+    chunks: [Vec<u8>],
+    lookup: |u32| -> Option<ChunkRef>,
+    mut out: [u8],
+) -> Option<u64> {
+    let w: u64 = win_len.to_u64()
+    if w == 0u64 || w > MAX_WINDOW {
+        return .None
+    }
+    let max_pay: u64 = 0u64
+    let pref_acc: [u8; 16] = [0u8; 16]
+    let pbase: u64 = META_PREFIX_LEN
+
+    for i in 0u64..w {
+        let seq: u32 = win_base + i.to_u32()
+        let .Some(r) = lookup(seq) else { return .None }
+        let plen: u64 = r.meta.payload_len.to_u64()
+        let ci: u64 = r.chunk.to_u64()
+        if plen > MAX_PAYLOAD_LEN || plen > r.len || ci >= chunks.len || r.off + plen > chunks[ci].len() {
+            return .None
+        }
+        if plen > max_pay { max_pay = plen }
+        let c: u8 = coeff_for(seed, i.to_u16())
+        enc.chunks[i] = r.chunk
+        enc.offs[i] = r.off
+        enc.lens[i] = r.meta.payload_len
+        enc.coeffs[i] = c
+        wavey_rt.gf256.mul_add_16(mut pref_acc, r.meta.encode_prefix_16(), c)
+    }
+    let sym_len: u64 = META_PREFIX_LEN + max_pay
+    if out.len < sym_len {
+        return .None
+    }
+    let chs = enc.chunks.view_of()[0u64..w]
+    let offs = enc.offs.view_of()[0u64..w]
+    let lens = enc.lens.view_of()[0u64..w]
+    let coeffs = enc.coeffs.view_of()[0u64..w]
+
+    let i: u64 = 0u64
+    let inited: bool = false
+    if w >= 4u64 {
+        let ch0: u64 = chs[0u64].to_u64()
+        let ch1: u64 = chs[1u64].to_u64()
+        let ch2: u64 = chs[2u64].to_u64()
+        let ch3: u64 = chs[3u64].to_u64()
+        if ch0 == ch1 && ch1 == ch2 && ch2 == ch3 {
+            let o0 = offs[0u64]; let o1 = offs[1u64]; let o2 = offs[2u64]; let o3 = offs[3u64]
+            let l0 = lens[0u64].to_u64(); let l1 = lens[1u64].to_u64()
+            let l2 = lens[2u64].to_u64(); let l3 = lens[3u64].to_u64()
+            let c0 = coeffs[0u64]; let c1 = coeffs[1u64]
+            let c2 = coeffs[2u64]; let c3 = coeffs[3u64]
+            let min_l: u64 = l0
+            if l1 < min_l { min_l = l1 }
+            if l2 < min_l { min_l = l2 }
+            if l3 < min_l { min_l = l3 }
+            let slab = chunks[ch0].view_of()
+            wavey_rt.gf256.mul_copy_4_slab(
+                mut out[pbase..pbase + min_l],
+                slab,
+                o0, c0, o1, c1, o2, c2, o3, c3,
+                min_l,
+            )
+            if min_l < max_pay {
+                std.slice.fill(mut out[pbase + min_l..pbase + max_pay], 0u8)
+                for k in 0u64..4u64 {
+                    let lk: u64 = lens[k].to_u64()
+                    if lk > min_l {
+                        let ok: u64 = offs[k]
+                        wavey_rt.gf256.mul_add(
+                            mut out[pbase + min_l..pbase + lk],
+                            slab[ok + min_l..ok + lk],
+                            coeffs[k],
+                        )
+                    }
+                }
+            }
+            i = 4u64
+            inited = true
+        }
+    }
+    if !inited {
+        let ch0: u64 = chs[0u64].to_u64()
+        let o0: u64 = offs[0u64]
+        let l0: u64 = lens[0u64].to_u64()
+        wavey_rt.gf256.mul_copy(mut out[pbase..pbase + l0], chunks[ch0].view_range(o0, o0 + l0), coeffs[0u64])
+        if l0 < max_pay {
+            std.slice.fill(mut out[pbase + l0..pbase + max_pay], 0u8)
+        }
+        i = 1u64
+    }
+    while i + 4u64 <= w {
+        let ch0: u64 = chs[i].to_u64()
+        let ch1: u64 = chs[i + 1u64].to_u64()
+        let ch2: u64 = chs[i + 2u64].to_u64()
+        let ch3: u64 = chs[i + 3u64].to_u64()
+        if ch0 == ch1 && ch1 == ch2 && ch2 == ch3 {
+            let o0 = offs[i]; let o1 = offs[i + 1u64]; let o2 = offs[i + 2u64]; let o3 = offs[i + 3u64]
+            let l0 = lens[i].to_u64(); let l1 = lens[i + 1u64].to_u64()
+            let l2 = lens[i + 2u64].to_u64(); let l3 = lens[i + 3u64].to_u64()
+            let c0 = coeffs[i]; let c1 = coeffs[i + 1u64]
+            let c2 = coeffs[i + 2u64]; let c3 = coeffs[i + 3u64]
+            let min_l: u64 = l0
+            if l1 < min_l { min_l = l1 }
+            if l2 < min_l { min_l = l2 }
+            if l3 < min_l { min_l = l3 }
+            let slab = chunks[ch0].view_of()
+            wavey_rt.gf256.mul_add_4_slab(
+                mut out[pbase..pbase + min_l],
+                slab,
+                o0, c0, o1, c1, o2, c2, o3, c3,
+                min_l,
+            )
+            if (l0 | l1 | l2 | l3) != min_l {
+                for k in 0u64..4u64 {
+                    let lk: u64 = lens[i + k].to_u64()
+                    if lk > min_l {
+                        let ok: u64 = offs[i + k]
+                        wavey_rt.gf256.mul_add(
+                            mut out[pbase + min_l..pbase + lk],
+                            slab[ok + min_l..ok + lk],
+                            coeffs[i + k],
+                        )
+                    }
+                }
+            }
+            i += 4u64
+        } else {
+            let oi: u64 = offs[i]
+            let li: u64 = lens[i].to_u64()
+            wavey_rt.gf256.mul_add(mut out[pbase..pbase + li], chunks[ch0].view_range(oi, oi + li), coeffs[i])
+            i += 1u64
+        }
+    }
+    while i < w {
+        let chi: u64 = chs[i].to_u64()
+        let oi: u64 = offs[i]
+        let li: u64 = lens[i].to_u64()
+        wavey_rt.gf256.mul_add(mut out[pbase..pbase + li], chunks[chi].view_range(oi, oi + li), coeffs[i])
+        i += 1u64
+    }
+    let _ = std.slice.copy_bytes(mut out[0u64..META_PREFIX_LEN], pref_acc[0u64..META_PREFIX_LEN])
+    .Some(sym_len)
 }
 
 @overflow(wrap)
@@ -372,6 +546,62 @@ pub fn encode_repair_slab(
 
 @inline
 @overflow(wrap)
+priv fn xor_present_slab_scaled(
+    mut pay_dst: [u8],
+    seed: u16,
+    scale: u8,
+    slab: [u8],
+    present_idx: [u16],
+    present_off: [u64],
+    present_len: [u16],
+    n: u64,
+) {
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let o0 = present_off[i]; let o1 = present_off[i + 1u64]
+        let o2 = present_off[i + 2u64]; let o3 = present_off[i + 3u64]
+        let l0 = present_len[i].to_u64(); let l1 = present_len[i + 1u64].to_u64()
+        let l2 = present_len[i + 2u64].to_u64(); let l3 = present_len[i + 3u64].to_u64()
+        let c0 = wavey_rt.gf256.mul(coeff_for(seed, present_idx[i]), scale)
+        let c1 = wavey_rt.gf256.mul(coeff_for(seed, present_idx[i + 1u64]), scale)
+        let c2 = wavey_rt.gf256.mul(coeff_for(seed, present_idx[i + 2u64]), scale)
+        let c3 = wavey_rt.gf256.mul(coeff_for(seed, present_idx[i + 3u64]), scale)
+        let min_l: u64 = l0
+        if l1 < min_l { min_l = l1 }
+        if l2 < min_l { min_l = l2 }
+        if l3 < min_l { min_l = l3 }
+        wavey_rt.gf256.mul_add_4_slab(
+            mut pay_dst[0u64..min_l],
+            slab,
+            o0, c0, o1, c1, o2, c2, o3, c3,
+            min_l,
+        )
+        if (l0 | l1 | l2 | l3) != min_l {
+            for k in 0u64..4u64 {
+                let lk: u64 = present_len[i + k].to_u64()
+                if lk > min_l {
+                    let ok: u64 = present_off[i + k]
+                    wavey_rt.gf256.mul_add(
+                        mut pay_dst[min_l..lk],
+                        slab[ok + min_l..ok + lk],
+                        wavey_rt.gf256.mul(coeff_for(seed, present_idx[i + k]), scale),
+                    )
+                }
+            }
+        }
+        i += 4u64
+    }
+    while i < n {
+        let oi: u64 = present_off[i]
+        let li: u64 = present_len[i].to_u64()
+        let c: u8 = wavey_rt.gf256.mul(coeff_for(seed, present_idx[i]), scale)
+        wavey_rt.gf256.mul_add(mut pay_dst[0u64..li], slab[oi..oi + li], c)
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
 priv fn xor_present_slab(
     mut pay_dst: [u8],
     seed: u16,
@@ -558,9 +788,11 @@ pub struct FecDecoder {
     priv missing_scratch: Vec<Term>,
     priv fast_buf: Vec<u8>,
     priv keys_scratch: Vec<u64>,
+    priv present_chunk: Vec<u16>,
     priv present_idx: Vec<u16>,
     priv present_off: Vec<u64>,
     priv present_len: Vec<u16>,
+    priv present_coeff: Vec<u8>,
     priv max_term_key: u64 = 0u64,
     priv unwrap_base_seq: u32 = 0u32,
     priv unwrap_base_u64: u64 = 0u64,
@@ -578,9 +810,11 @@ pub fn FecDecoder.empty() -> FecDecoder {
         missing_scratch: Vec.new<Term>(),
         fast_buf: Vec.new<u8>(),
         keys_scratch: Vec.new<u64>(),
+        present_chunk: Vec.new<u16>(),
         present_idx: Vec.new<u16>(),
         present_off: Vec.new<u64>(),
         present_len: Vec.new<u16>(),
+        present_coeff: Vec.new<u8>(),
     }
 }
 
@@ -592,9 +826,11 @@ pub fn FecDecoder.new() -> FecDecoder {
         missing_scratch: Vec.with_capacity<Term>(32u64),
         fast_buf: Vec.with_capacity_u8(MAX_SYMBOL_LEN),
         keys_scratch: Vec.with_capacity<u64>(32u64),
+        present_chunk: Vec.with_capacity<u16>(MAX_WINDOW),
         present_idx: Vec.with_capacity<u16>(MAX_WINDOW),
         present_off: Vec.with_capacity<u64>(MAX_WINDOW),
         present_len: Vec.with_capacity<u16>(MAX_WINDOW),
+        present_coeff: Vec.with_capacity<u8>(MAX_WINDOW),
     }
 }
 
@@ -716,6 +952,194 @@ pub fn FecDecoder.on_source_received(
     recovered
 }
 
+@inline
+@overflow(wrap)
+priv fn xor_present_chunks_scaled(
+    mut pay_dst: [u8],
+    scale: u8,
+    chunks: [Vec<u8>],
+    present_chunk: [u16],
+    present_off: [u64],
+    present_len: [u16],
+    present_coeff: [u8],
+    n: u64,
+) {
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let ch0: u64 = present_chunk[i].to_u64()
+        let ch1: u64 = present_chunk[i + 1u64].to_u64()
+        let ch2: u64 = present_chunk[i + 2u64].to_u64()
+        let ch3: u64 = present_chunk[i + 3u64].to_u64()
+        if ch0 == ch1 && ch1 == ch2 && ch2 == ch3 {
+            let o0 = present_off[i]; let o1 = present_off[i + 1u64]
+            let o2 = present_off[i + 2u64]; let o3 = present_off[i + 3u64]
+            let l0 = present_len[i].to_u64(); let l1 = present_len[i + 1u64].to_u64()
+            let l2 = present_len[i + 2u64].to_u64(); let l3 = present_len[i + 3u64].to_u64()
+            let c0 = wavey_rt.gf256.mul(present_coeff[i], scale)
+            let c1 = wavey_rt.gf256.mul(present_coeff[i + 1u64], scale)
+            let c2 = wavey_rt.gf256.mul(present_coeff[i + 2u64], scale)
+            let c3 = wavey_rt.gf256.mul(present_coeff[i + 3u64], scale)
+            let min_l: u64 = l0
+            if l1 < min_l { min_l = l1 }
+            if l2 < min_l { min_l = l2 }
+            if l3 < min_l { min_l = l3 }
+            let slab = chunks[ch0].view_of()
+            wavey_rt.gf256.mul_add_4_slab(
+                mut pay_dst[0u64..min_l],
+                slab,
+                o0, c0, o1, c1, o2, c2, o3, c3,
+                min_l,
+            )
+            if (l0 | l1 | l2 | l3) != min_l {
+                for k in 0u64..4u64 {
+                    let lk: u64 = present_len[i + k].to_u64()
+                    if lk > min_l {
+                        let ok: u64 = present_off[i + k]
+                        wavey_rt.gf256.mul_add(
+                            mut pay_dst[min_l..lk],
+                            slab[ok + min_l..ok + lk],
+                            wavey_rt.gf256.mul(present_coeff[i + k], scale),
+                        )
+                    }
+                }
+            }
+            i += 4u64
+        } else {
+            let oi: u64 = present_off[i]
+            let li: u64 = present_len[i].to_u64()
+            let c: u8 = wavey_rt.gf256.mul(present_coeff[i], scale)
+            wavey_rt.gf256.mul_add(mut pay_dst[0u64..li], chunks[ch0].view_range(oi, oi + li), c)
+            i += 1u64
+        }
+    }
+    while i < n {
+        let chi: u64 = present_chunk[i].to_u64()
+        let oi: u64 = present_off[i]
+        let li: u64 = present_len[i].to_u64()
+        let c: u8 = wavey_rt.gf256.mul(present_coeff[i], scale)
+        wavey_rt.gf256.mul_add(mut pay_dst[0u64..li], chunks[chi].view_range(oi, oi + li), c)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn FecDecoder.on_repair_chunks(
+    mut dec: FecDecoder,
+    win_base: u32,
+    win_len: u16,
+    seed: u16,
+    symbol: [u8],
+    chunks: [Vec<u8>],
+    lookup: |u32| -> Option<ChunkRef>,
+    is_expired: |u32| -> bool,
+    on_recovered: |u32, SourceMeta, [u8]| -> (),
+) -> u64 {
+    let w: u64 = win_len.to_u64()
+    if w == 0u64 || w > MAX_WINDOW || symbol.len < META_PREFIX_LEN || symbol.len > MAX_SYMBOL_LEN {
+        return 0u64
+    }
+    let max_sym_pay: u64 = symbol.len - META_PREFIX_LEN
+    dec.missing_scratch.clear()
+    dec.present_chunk.clear()
+    dec.present_off.clear()
+    dec.present_len.clear()
+    dec.present_coeff.clear()
+    let pref_acc: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut pref_acc[0u64..META_PREFIX_LEN], symbol[0u64..META_PREFIX_LEN])
+
+    for i in 0u64..w {
+        let seq: u32 = win_base + i.to_u32()
+        if lookup(seq) is .Some(r) {
+            let plen: u64 = r.meta.payload_len.to_u64()
+            let ci: u64 = r.chunk.to_u64()
+            let cap: u64 = if r.len < max_sym_pay { r.len } else { max_sym_pay }
+            if plen > cap || ci >= chunks.len || r.off + plen > chunks[ci].len() {
+                return 0u64
+            }
+            let c: u8 = coeff_for(seed, i.to_u16())
+            wavey_rt.gf256.mul_add_16(mut pref_acc, r.meta.encode_prefix_16(), c)
+            dec.present_chunk.push(r.chunk)
+            dec.present_off.push(r.off)
+            dec.present_len.push(r.meta.payload_len)
+            dec.present_coeff.push(c)
+        } else if is_expired(seq) {
+            return 0u64
+        } else {
+            dec.missing_scratch.push(Term { seq: seq, coeff: coeff_for(seed, i.to_u16()) })
+        }
+    }
+
+    if dec.missing_scratch.len() == 0u64 {
+        dec.redundant_repairs += 1u64
+        return 0u64
+    }
+    let present_n: u64 = dec.present_chunk.len()
+
+    if dec.missing_scratch.len() == 1u64 {
+        let miss = dec.missing_scratch[0u64]
+        let inv_c: u8 = wavey_rt.gf256.inv(miss.coeff)
+        wavey_rt.gf256.mul_assign(mut pref_acc, inv_c)
+        let .Some(meta) = SourceMeta.decode_prefix(pref_acc) else { return 0u64 }
+        let plen: u64 = meta.payload_len.to_u64()
+        if meta.frag_idx >= meta.frag_count || plen > max_sym_pay || plen > MAX_PAYLOAD_LEN {
+            return 0u64
+        }
+        dec.fast_buf.resize_u8(max_sym_pay, 0u8)
+        wavey_rt.gf256.mul_copy(
+            mut dec.fast_buf.slice_mut(0u64, plen),
+            symbol[META_PREFIX_LEN..META_PREFIX_LEN + plen],
+            inv_c,
+        )
+        let i_p: u64 = 0u64
+        while i_p < present_n {
+            if dec.present_len[i_p].to_u64() > plen {
+                dec.present_len[i_p] = plen.to_u16()
+            }
+            i_p += 1u64
+        }
+        xor_present_chunks_scaled(
+            mut dec.fast_buf.slice_mut(0u64, plen),
+            inv_c,
+            chunks,
+            dec.present_chunk.view_of(),
+            dec.present_off.view_of(),
+            dec.present_len.view_of(),
+            dec.present_coeff.view_of(),
+            present_n,
+        )
+        dec.recovered_fast += 1u64
+        if dec.pivots.is_empty() {
+            on_recovered(miss.seq, meta, dec.fast_buf.view_range(0u64, plen))
+            return 1u64
+        }
+        let eq = dec.take_eq()
+        eq.data.push_bytes(dec.fast_buf.view_range(0u64, plen))
+        on_recovered(miss.seq, meta, eq.data.view_range(0u64, plen))
+        let total: u64 = 1u64 + dec.on_source_received(miss.seq, meta, eq.data.view_range(0u64, plen), on_recovered)
+        dec.recycle(move eq)
+        return total
+    }
+
+    if dec.pivots.len() >= MAX_PIVOTS { return 0u64 }
+    let eq = dec.take_eq()
+    for i in 0u64..dec.missing_scratch.len() {
+        eq.terms.push(dec.missing_scratch[i])
+    }
+    eq.data.push_bytes(symbol)
+    xor_present_chunks_scaled(
+        mut eq.data.slice_mut(META_PREFIX_LEN, eq.data.len()),
+        1u8,
+        chunks,
+        dec.present_chunk.view_of(),
+        dec.present_off.view_of(),
+        dec.present_len.view_of(),
+        dec.present_coeff.view_of(),
+        present_n,
+    )
+    let _ = std.slice.copy_bytes(mut eq.data.slice_mut(0u64, META_PREFIX_LEN), pref_acc[0u64..META_PREFIX_LEN])
+    dec.insert_and_cascade(move eq, on_recovered)
+}
+
 @overflow(wrap)
 pub fn FecDecoder.on_repair_slab(
     mut dec: FecDecoder,
@@ -767,28 +1191,42 @@ pub fn FecDecoder.on_repair_slab(
     }
     let present_n: u64 = dec.present_idx.len()
 
-    // Fast path #2: exactly 1 missing packet -> instant O(1) recovery!
+    // Fast path #2: exactly 1 missing packet -> instant single-pass O(1) recovery!
+    // Fuse `inv_c = inv(miss.coeff)` directly into the initial `mul_copy` and
+    // per-source coefficients so we skip the entire final `mul_assign` pass!
     if dec.missing_scratch.len() == 1u64 {
         let miss = dec.missing_scratch[0u64]
-        dec.fast_buf.clear()
-        dec.fast_buf.push_bytes(symbol[META_PREFIX_LEN..symbol.len])
-        xor_present_slab(
-            mut dec.fast_buf.view_of_mut(),
+        let inv_c: u8 = wavey_rt.gf256.inv(miss.coeff)
+        wavey_rt.gf256.mul_assign(mut pref_acc, inv_c)
+        let .Some(meta) = SourceMeta.decode_prefix(pref_acc) else { return 0u64 }
+        let plen: u64 = meta.payload_len.to_u64()
+        if meta.frag_idx >= meta.frag_count || plen > max_sym_pay || plen > MAX_PAYLOAD_LEN {
+            return 0u64
+        }
+        dec.fast_buf.resize_u8(max_sym_pay, 0u8)
+        wavey_rt.gf256.mul_copy(
+            mut dec.fast_buf.slice_mut(0u64, plen),
+            symbol[META_PREFIX_LEN..META_PREFIX_LEN + plen],
+            inv_c,
+        )
+        // Only XOR up to `plen` (short tail fragments skip zero-padded bytes!)
+        let i_p: u64 = 0u64
+        while i_p < present_n {
+            if dec.present_len[i_p].to_u64() > plen {
+                dec.present_len[i_p] = plen.to_u16()
+            }
+            i_p += 1u64
+        }
+        xor_present_slab_scaled(
+            mut dec.fast_buf.slice_mut(0u64, plen),
             seed,
+            inv_c,
             slab,
             dec.present_idx.view_of(),
             dec.present_off.view_of(),
             dec.present_len.view_of(),
             present_n,
         )
-        let inv_c: u8 = wavey_rt.gf256.inv(miss.coeff)
-        wavey_rt.gf256.mul_assign(mut pref_acc, inv_c)
-        let .Some(meta) = SourceMeta.decode_prefix(pref_acc) else { return 0u64 }
-        let plen: u64 = meta.payload_len.to_u64()
-        if meta.frag_idx >= meta.frag_count || plen > dec.fast_buf.len() || plen > MAX_PAYLOAD_LEN {
-            return 0u64
-        }
-        wavey_rt.gf256.mul_assign(mut dec.fast_buf.slice_mut(0u64, plen), inv_c)
         dec.recovered_fast += 1u64
         if dec.pivots.is_empty() {
             on_recovered(miss.seq, meta, dec.fast_buf.view_range(0u64, plen))

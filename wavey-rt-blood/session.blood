@@ -8,7 +8,85 @@ namespace wavey_rt.session
 
 pub const DEFAULT_RING_SLOTS: u64 = 16_384u64
 pub const SLOT_STRIDE: u64 = 1472u64 // >= MAX_PAYLOAD_LEN (1456), 64-byte cache-line aligned
+priv const CHUNK_SHIFT: u64 = 6u64 // 64 slots/chunk (~92 KiB/chunk)
+priv const CHUNK_SLOTS: u64 = 64u64
+priv const CHUNK_MASK: u64 = 63u64
+priv const CHUNK_BYTES: u64 = 64u64 * 1472u64
 pub const MAX_DATAGRAM_LEN: u64 = 24u64 + 1471u64 + 16u64 // MEDIA_HDR_LEN + MAX_SYMBOL_LEN + AEAD_TAG_LEN
+
+priv struct SlabRing {
+    chunks: Vec<Vec<u8>>,
+    live: Vec<u16>,
+    pool: Vec<Vec<u8>>,
+}
+
+priv fn SlabRing.new(slots: u64) -> SlabRing {
+    let n_chunks: u64 = slots >> CHUNK_SHIFT
+    if n_chunks == 0u64 { n_chunks = 1u64 }
+    let chunks = Vec.with_capacity<Vec<u8>>(n_chunks)
+    for _ in 0u64..n_chunks {
+        chunks.push(Vec.new<u8>())
+    }
+    SlabRing {
+        chunks: move chunks,
+        live: Vec.filled(n_chunks, 0u16),
+        pool: Vec.with_capacity<Vec<u8>>(64u64),
+    }
+}
+
+priv fn SlabRing.prealloc(mut r: SlabRing, max_chunks: u64) {
+    let want: u64 = min_u64(max_chunks, r.chunks.len())
+    while r.pool.len() < want {
+        r.pool.push(Vec.filled(CHUNK_BYTES, 0u8))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn SlabRing.write(mut r: SlabRing, idx: u64, data: [u8], was_live: bool) {
+    let ci: u64 = idx >> CHUNK_SHIFT
+    if r.chunks[ci].len() == 0u64 {
+        let buf = match r.pool.try_pop() {
+            .Some(b) => move b,
+            .None => Vec.filled(CHUNK_BYTES, 0u8),
+        }
+        r.chunks[ci] = move buf
+    }
+    if data.len > 0u64 {
+        let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+        let _ = std.slice.copy_bytes(mut r.chunks[ci].slice_mut(off, off + data.len), data)
+    }
+    if !was_live {
+        r.live[ci] += 1u16
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn SlabRing.release(mut r: SlabRing, idx: u64) {
+    let ci: u64 = idx >> CHUNK_SHIFT
+    if r.live[ci] > 0u16 {
+        r.live[ci] -= 1u16
+    }
+    if r.live[ci] == 0u16 && r.chunks[ci].len() > 0u64 {
+        let buf = std.mem.take(mut r.chunks[ci])
+        if r.pool.len() < 128u64 {
+            r.pool.push(move buf)
+        }
+    }
+}
+
+priv fn SlabRing.clear_all(mut r: SlabRing) {
+    for ci in 0u64..r.live.len() {
+        r.live[ci] = 0u16
+        if r.chunks[ci].len() > 0u64 {
+            let buf = std.mem.take(mut r.chunks[ci])
+            if r.pool.len() < 128u64 {
+                r.pool.push(move buf)
+            }
+        }
+    }
+}
 priv const FEEDBACK_INTERVAL_US: u64 = 10_000u64
 priv const FAST_FEEDBACK_PKTS: u32 = 64u32
 priv const TAIL_GRACE_US: u64 = 4_000u64
@@ -161,6 +239,7 @@ priv struct SndSlot {
 @derive(Copy)
 priv struct RcvSlot {
     occupied: bool = false,
+    has_payload: bool = false,
     dropped: bool = false,
     fec_recovered: bool = false,
     fec_credit_pending: bool = false,
@@ -230,9 +309,9 @@ pub struct Session {
     priv duplicate_buf: Vec<u8>,
     priv stats: SessionStats = SessionStats {},
 
-    // Flat SoA sender ring: 1 contiguous slab + flat Copy slot metadata
+    // Chunked recycled 64-slot sender ring: L3-hot ~1-6 MiB working set
     priv snd_slots: Vec<SndSlot>,
-    priv snd_slab: Vec<u8>,
+    priv snd_slab: SlabRing,
     priv snd_mask: u64 = 0u64,
     priv snd_first: u32 = 0u32,
     priv snd_next_new: u32 = 0u32,
@@ -250,21 +329,30 @@ pub struct Session {
     priv snd_tail_last_us: u64 = 0u64,
     priv snd_tail_probes: u8 = 0u8,
 
-    // Flat SoA receiver ring: 1 contiguous slab + flat Copy slot metadata
+    // Chunked recycled 64-slot receiver ring: L3-hot ~1-6 MiB working set
     priv rcv_slots: Vec<RcvSlot>,
-    priv rcv_slab: Vec<u8>,
+    priv rcv_slab: SlabRing,
     priv rcv_mask: u64 = 0u64,
     priv rcv_init: bool = false,
     priv last_insert_us: u64 = 0u64,
     priv buffered: u64 = 0u64,
     priv rcv_start: u32 = 0u32,
+    priv rcv_reclaim_seq: u32 = 0u32,
     priv rcv_contig: u32 = 0u32,
     priv rcv_highest: u32 = 0u32,
     priv holes: std.BTreeMap<u64, Hole>,
+    priv holes_max_key: u64 = 0u64,
+    priv holes_max_span: u64 = 0u64,
+    priv holes_min_due_us: u64 = 0xffff_ffff_ffff_ffffu64,
+    priv holes_due_dirty: bool = false,
+    priv holes_due_iv: u64 = 0u64,
+    priv holes_due_min_rtt: i64 = 0i64,
+    priv holes_due_rw: u64 = 0u64,
     priv nak_copies: std.VecDeque<(u64, u32)>,
     priv expected_tail_seq: u32 = 0u32,
     priv tail_armed: bool = false,
     priv tail_deadline_us: u64 = 0xffff_ffff_ffff_ffffu64,
+    priv fec_enc: wavey_rt.fec.FecEncoder,
     priv fec_dec: wavey_rt.fec.FecDecoder,
     priv last_proactive_repair_us: u64 = 0u64,
     priv proactive_repair_gap_us: u64 = 2_000u64,
@@ -311,8 +399,8 @@ pub fn Session.new(move cfg_in: SessionConfig) -> Session {
     let slots: u64 = next_pow2(cfg.ring_slots)
     let snd_slots = Vec.filled(slots, SndSlot {})
     let rcv_slots = Vec.filled(slots, RcvSlot {})
-    let snd_slab = Vec.filled(slots * SLOT_STRIDE, 0u8)
-    let rcv_slab = Vec.filled(slots * SLOT_STRIDE, 0u8)
+    let snd_slab = SlabRing.new(slots)
+    let rcv_slab = SlabRing.new(slots)
     let playout = wavey_rt.rtt.PlayoutClock.new(cfg.latency_us)
     let pacer = wavey_rt.pacer.Pacer.new(cfg.max_bw_bps, cfg.pacer_quantum_us)
     let paths = wavey_rt.path.PathManager.new(cfg.path_policy)
@@ -335,6 +423,7 @@ pub fn Session.new(move cfg_in: SessionConfig) -> Session {
         rcv_mask: slots - 1u64,
         holes: std.BTreeMap.new<u64, Hole>(),
         nak_copies: std.VecDeque.with_capacity<(u64, u32)>(128u64),
+        fec_enc: wavey_rt.fec.FecEncoder.new(),
         fec_dec: wavey_rt.fec.FecDecoder.new(),
         eligible_scratch: Vec.with_capacity<EligibleNak>(64u64),
         pending_fec_losses: std.VecDeque.with_capacity<(u64, u32)>(64u64),
@@ -356,6 +445,14 @@ pub fn Session.warm_up(mut s: Session) {
     while s.ctrl_spare.len() < 16u64 {
         s.ctrl_spare.push(Vec.with_capacity_u8(512u64))
     }
+}
+
+pub fn Session.prealloc_tx(mut s: Session) {
+    s.snd_slab.prealloc(64u64)
+}
+
+pub fn Session.prealloc_rx(mut s: Session) {
+    s.rcv_slab.prealloc(64u64)
 }
 
 pub fn Session.seed_rtt_us(mut s: Session, rtt_us: u64) {
@@ -408,10 +505,8 @@ pub fn Session.send_frame(
         let seq: u32 = s.snd_next_seq
         s.snd_next_seq = seq + 1u32
         let idx: u64 = seq.to_u64() & s.snd_mask
-        let off: u64 = idx * SLOT_STRIDE
-        if plen > 0u64 {
-            let _ = std.slice.copy_bytes(mut s.snd_slab.slice_mut(off, off + plen), payload[start..end])
-        }
+        let was_live: bool = s.snd_slots[idx].occupied
+        s.snd_slab.write(idx, payload[start..end], was_live)
         s.snd_slots[idx] = SndSlot {
             occupied: true,
             rexmit_queued: false,
@@ -458,8 +553,8 @@ pub fn Session.send_unit(
     s.snd_next_seq = seq + 1u32
     let idx: u64 = seq.to_u64() & s.snd_mask
     let plen: u64 = payload.len
-    let off: u64 = idx * SLOT_STRIDE
-    let _ = std.slice.copy_bytes(mut s.snd_slab.slice_mut(off, off + plen), payload)
+    let was_live: bool = s.snd_slots[idx].occupied
+    s.snd_slab.write(idx, payload, was_live)
     s.snd_slots[idx] = SndSlot {
         occupied: true,
         rexmit_queued: false,
@@ -480,6 +575,7 @@ pub fn Session.send_unit(
     .Some(seq)
 }
 
+@cold
 @overflow(wrap)
 priv fn Session.reclaim_expired_send(mut s: Session, now_us: u64) {
     let keep_us: u64 = max_u64(s.cfg.latency_us * 2u64, 500_000u64)
@@ -487,7 +583,10 @@ priv fn Session.reclaim_expired_send(mut s: Session, now_us: u64) {
         let idx: u64 = s.snd_first.to_u64() & s.snd_mask
         let slot = s.snd_slots[idx]
         if !slot.occupied || sat_sub_u64(now_us, slot.origin_us) > keep_us {
-            s.snd_slots[idx].occupied = false
+            if slot.occupied {
+                s.snd_slots[idx].occupied = false
+                s.snd_slab.release(idx)
+            }
             s.snd_first = s.snd_first + 1u32
         } else {
             break
@@ -630,6 +729,47 @@ priv fn Session.maybe_schedule_proactive_fec(mut s: Session, now_us: u64, last_s
     }
 }
 
+/// Computes when a sender tail-loss probe is due (covers full-frame outages
+/// where the receiver never observed fragment 0 of a frame).
+@inline
+priv fn Session.snd_tail_probe_due_us(s: Session) -> Option<u64> {
+    if !s.snd_tail_open || s.snd_next_new != s.snd_next_seq || s.snd_next_new == s.snd_first {
+        return .None
+    }
+    let newest: u32 = wrap_sub_u32(s.snd_next_new, 1u32)
+    let sl = s.snd_slots[newest.to_u64() & s.snd_mask]
+    if !sl.occupied || sl.seq != newest {
+        return .None
+    }
+    let srtt: u64 = s.rtt.srtt_us().to_u64()
+    if s.cfg.latency_us <= srtt {
+        return .None
+    }
+    let rttvar: u64 = s.rtt.rttvar_us().to_u64()
+    let rto: u64 = srtt + 4u64 * rttvar + 2_000u64
+    let deadline: u64 = sl.origin_us + s.cfg.latency_us
+    let min_ack_round: u64 = srtt + 2u64 * rttvar + FEEDBACK_INTERVAL_US + 4_000u64
+    let latest: u64 = sat_sub_u64(deadline, rto)
+    let wait: u64 = if s.snd_tail_probes == 0u8 {
+        max_u64(min_u64(rto + FEEDBACK_INTERVAL_US + 5_000u64, s.cfg.latency_us >> 1u64), min_ack_round)
+    } else {
+        max_u64(rto, 4_000u64)
+    }
+    let min_gap: u64 = if s.snd_tail_probes == 0u8 {
+        min_ack_round
+    } else {
+        max_u64(srtt >> 1u64, 4_000u64)
+    }
+    let due: u64 = min_u64(
+        s.snd_tail_last_us + wait,
+        max_u64(latest, s.snd_tail_last_us + min_gap),
+    )
+    if due >= deadline {
+        return .None
+    }
+    .Some(due)
+}
+
 @inline
 @overflow(wrap)
 pub fn Session.poll_transmit(mut s: Session, now_us: u64, mut out: [u8]) -> Option<(u8, u64)> {
@@ -718,6 +858,24 @@ pub fn Session.poll_transmit(mut s: Session, now_us: u64, mut out: [u8]) -> Opti
         }
     }
 
+    // 7. Sender-side tail-loss probe (recovers complete-frame outages when
+    //    no new packets are waiting and the newest packet is unacknowledged).
+    if s.snd_tail_probe_due_us() is .Some(due) {
+        if now_us >= due && s.snd_next_new != s.snd_first {
+            let newest: u32 = s.snd_next_new - 1u32
+            let sl = s.snd_slots[newest.to_u64() & s.snd_mask]
+            if sl.occupied && sl.seq == newest {
+                let (prio, _) = wavey_rt.wire.Priority.from_flags(sl.meta.flags)
+                if s.emit_source(now_us, newest, true, prio, mut out) is .Some(res) {
+                    s.snd_tail_last_us = now_us
+                    if s.snd_tail_probes < 255u8 { s.snd_tail_probes += 1u8 }
+                    if s.snd_tail_probes >= 8u8 { s.snd_tail_open = false }
+                    return .Some(res)
+                }
+            }
+        }
+    }
+
     s.pacer.on_idle(now_us)
     .None
 }
@@ -771,8 +929,9 @@ priv fn Session.emit_source(
         frag_count: slot.meta.frag_count,
     }
     let _ = hdr.encode(mut out)?
-    let off: u64 = idx * SLOT_STRIDE
-    let plain = s.snd_slab.view_range(off, off + plen)
+    let ci: u64 = idx >> CHUNK_SHIFT
+    let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+    let plain = s.snd_slab.chunks[ci].view_range(off, off + plen)
 
     if s.cfg.crypto is .Some(crypto) {
         let aad: [u8; 24] = [0u8; 24]
@@ -822,34 +981,46 @@ priv fn Session.emit_repair(mut s: Session, now_us: u64, r_in: PendingRepair, mu
     let snd_mask: u64 = s.snd_mask
     let out_len: u64 = out.len
     let rbuf = std.mem.take(mut s.repair_plain_buf)
+    let enc = std.mem.replace(mut s.fec_enc, wavey_rt.fec.FecEncoder.empty())
     let sym_len_opt: Option<u64> = if encrypted {
         if rbuf.len() < wavey_rt.fec.MAX_SYMBOL_LEN { rbuf.resize_u8(wavey_rt.fec.MAX_SYMBOL_LEN, 0u8) }
-        wavey_rt.fec.encode_repair_slab(
-            r.win_base, r.win_len, r.seed, s.snd_slab.view_of(),
+        enc.encode_repair_chunks(
+            r.win_base, r.win_len, r.seed, s.snd_slab.chunks.view_of(),
             { seq =>
                 if wavey_rt.fec.seq_lt(seq, snd_first) || !wavey_rt.fec.seq_lt(seq, snd_next_new) { return .None }
                 let idx: u64 = seq.to_u64() & snd_mask
                 let sl = s.snd_slots[idx]
                 if sl.occupied && sl.seq == seq {
-                    .Some(wavey_rt.fec.SlabRef { win_idx: 0u16, off: idx * SLOT_STRIDE, len: sl.data_len.to_u64(), meta: sl.meta })
+                    .Some(wavey_rt.fec.ChunkRef {
+                        chunk: (idx >> CHUNK_SHIFT).to_u16(),
+                        off: (idx & CHUNK_MASK) * SLOT_STRIDE,
+                        len: sl.data_len.to_u64(),
+                        meta: sl.meta,
+                    })
                 } else { .None }
             },
             mut rbuf.view_of_mut(),
         )
     } else {
-        wavey_rt.fec.encode_repair_slab(
-            r.win_base, r.win_len, r.seed, s.snd_slab.view_of(),
+        enc.encode_repair_chunks(
+            r.win_base, r.win_len, r.seed, s.snd_slab.chunks.view_of(),
             { seq =>
                 if wavey_rt.fec.seq_lt(seq, snd_first) || !wavey_rt.fec.seq_lt(seq, snd_next_new) { return .None }
                 let idx: u64 = seq.to_u64() & snd_mask
                 let sl = s.snd_slots[idx]
                 if sl.occupied && sl.seq == seq {
-                    .Some(wavey_rt.fec.SlabRef { win_idx: 0u16, off: idx * SLOT_STRIDE, len: sl.data_len.to_u64(), meta: sl.meta })
+                    .Some(wavey_rt.fec.ChunkRef {
+                        chunk: (idx >> CHUNK_SHIFT).to_u16(),
+                        off: (idx & CHUNK_MASK) * SLOT_STRIDE,
+                        len: sl.data_len.to_u64(),
+                        meta: sl.meta,
+                    })
                 } else { .None }
             },
             mut out[24u64..out_len],
         )
     }
+    s.fec_enc = move enc
     s.repair_plain_buf = move rbuf
     let .Some(sym_len) = sym_len_opt else { return .None }
 
@@ -877,9 +1048,17 @@ priv fn Session.emit_repair(mut s: Session, now_us: u64, r_in: PendingRepair, mu
     if s.cfg.crypto is .Some(crypto) {
         let aad: [u8; 24] = [0u8; 24]
         let _ = std.slice.copy_bytes(mut aad, out[0u64..24u64])
+        if dup_path is .Some(dp) {
+            s.duplicate_path = dp
+            s.duplicate_buf.resize_u8(wire_len, 0u8)
+            let _ = std.slice.copy_bytes(mut s.duplicate_buf.slice_mut(0u64, 24u64), out[0u64..24u64])
+            s.duplicate_buf[1u64] = dp
+            let aad2: [u8; 24] = aad
+            aad2[1u64] = dp
+            let _ = crypto.seal_into(common.conn_id, common.seq, 1u8, aad2, s.repair_plain_buf.view_range(0u64, sym_len), mut s.duplicate_buf.slice_mut(24u64, wire_len))
+        }
         let _ = crypto.seal_into(common.conn_id, common.seq, 1u8, aad, s.repair_plain_buf.view_range(0u64, sym_len), mut out[24u64..wire_len])
-    }
-    if dup_path is .Some(dp) {
+    } else if dup_path is .Some(dp) {
         s.duplicate_path = dp
         s.duplicate_buf.resize_u8(wire_len, 0u8)
         let _ = std.slice.copy_bytes(mut s.duplicate_buf.slice_mut(0u64, wire_len), out[0u64..wire_len])
@@ -968,8 +1147,9 @@ priv fn Session.on_source_data(mut s: Session, now_us: u64, common: wavey_rt.wir
         rec_meta.clear()
         rec_slab.clear()
         let idx: u64 = seq.to_u64() & s.rcv_mask
-        let off: u64 = idx * SLOT_STRIDE
-        let _ = s.fec_dec.on_source_received(seq, meta, s.rcv_slab.view_range(off, off + plen)) { rseq, rmeta, rpay =>
+        let ci: u64 = idx >> CHUNK_SHIFT
+        let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+        let _ = s.fec_dec.on_source_received(seq, meta, s.rcv_slab.chunks[ci].view_range(off, off + plen)) { rseq, rmeta, rpay =>
             let roff: u64 = rec_slab.len()
             rec_slab.push_bytes(rpay)
             rec_meta.push(FecRecMeta { seq: rseq, meta: rmeta, off: roff, len: rpay.len })
@@ -1040,15 +1220,20 @@ priv fn Session.on_coded_repair(mut s: Session, now_us: u64, common: wavey_rt.wi
     rec_meta.clear()
     rec_slab.clear()
     if encrypted {
-        let _ = dec.on_repair_slab(
+        let _ = dec.on_repair_chunks(
             rh.win_base, rh.win_len, rh.seed,
             s.decrypt_buf.view_of(),
-            s.rcv_slab.view_of(),
+            s.rcv_slab.chunks.view_of(),
             { seq =>
                 let idx: u64 = seq.to_u64() & rcv_mask
                 let sl = s.rcv_slots[idx]
-                if sl.occupied && !sl.dropped && sl.seq == seq {
-                    .Some(wavey_rt.fec.SlabRef { win_idx: 0u16, off: idx * SLOT_STRIDE, len: sl.data_len.to_u64(), meta: sl.meta })
+                if sl.occupied && sl.has_payload && !sl.dropped && sl.seq == seq {
+                    .Some(wavey_rt.fec.ChunkRef {
+                        chunk: (idx >> CHUNK_SHIFT).to_u16(),
+                        off: (idx & CHUNK_MASK) * SLOT_STRIDE,
+                        len: sl.data_len.to_u64(),
+                        meta: sl.meta,
+                    })
                 } else { .None }
             },
             { seq => wavey_rt.fec.seq_lt(seq, expire_floor) },
@@ -1059,15 +1244,20 @@ priv fn Session.on_coded_repair(mut s: Session, now_us: u64, common: wavey_rt.wi
             },
         )
     } else {
-        let _ = dec.on_repair_slab(
+        let _ = dec.on_repair_chunks(
             rh.win_base, rh.win_len, rh.seed,
             dgram[24u64..24u64 + sym_len],
-            s.rcv_slab.view_of(),
+            s.rcv_slab.chunks.view_of(),
             { seq =>
                 let idx: u64 = seq.to_u64() & rcv_mask
                 let sl = s.rcv_slots[idx]
-                if sl.occupied && !sl.dropped && sl.seq == seq {
-                    .Some(wavey_rt.fec.SlabRef { win_idx: 0u16, off: idx * SLOT_STRIDE, len: sl.data_len.to_u64(), meta: sl.meta })
+                if sl.occupied && sl.has_payload && !sl.dropped && sl.seq == seq {
+                    .Some(wavey_rt.fec.ChunkRef {
+                        chunk: (idx >> CHUNK_SHIFT).to_u16(),
+                        off: (idx & CHUNK_MASK) * SLOT_STRIDE,
+                        len: sl.data_len.to_u64(),
+                        meta: sl.meta,
+                    })
                 } else { .None }
             },
             { seq => wavey_rt.fec.seq_lt(seq, expire_floor) },
@@ -1090,11 +1280,31 @@ priv fn Session.fec_keep_back(s: Session) -> u64 {
     min_u64(s.cfg.fec_window.to_u64(), s.rcv_slots.len() >> 2u64)
 }
 
+priv fn Session.hole_contains(s: Session, key: u64) -> bool {
+    if s.holes.contains(key) { return true }
+    if s.holes_max_span == 0u64 { return false }
+    let lo: u64 = sat_sub_u64(key, s.holes_max_span)
+    let found: bool = false
+    s.holes.for_each_range(std.Bound.Included(lo), std.Bound.Included(key)) { _, h =>
+        if key <= h.end { found = true }
+    }
+    found
+}
+
 priv fn Session.take_hole(mut s: Session, key: u64) -> Option<Hole> {
+    if s.holes.remove(key) is .Some(h) {
+        if key < h.end {
+            s.holes.insert(key + 1u64, h)
+        }
+        s.holes_due_dirty = true
+        return .Some(h)
+    }
+    if s.holes_max_span == 0u64 { return .None }
+    let lo: u64 = sat_sub_u64(key, s.holes_max_span)
     let found_start: u64 = 0u64
     let found_hole = Hole { end: 0u64, detected_us: 0u64, last_nak_us: 0u64, deadline_us: 0i64, naks_sent: 0u16, is_outage: false }
     let has_found: bool = false
-    s.holes.for_each_range(std.Bound.Unbounded, std.Bound.Included(key)) { st, h =>
+    s.holes.for_each_range(std.Bound.Included(lo), std.Bound.Included(key)) { st, h =>
         found_start = st
         found_hole = h
         has_found = true
@@ -1107,6 +1317,7 @@ priv fn Session.take_hole(mut s: Session, key: u64) -> Option<Hole> {
     if key < found_hole.end {
         s.holes.insert(key + 1u64, found_hole)
     }
+    s.holes_due_dirty = true
     .Some(found_hole)
 }
 
@@ -1164,6 +1375,21 @@ priv fn Session.note_reordered_original(mut s: Session, now_us: u64, detected_us
     }
 }
 
+@inline
+@overflow(wrap)
+priv fn Session.reclaim_rcv_chunks(mut s: Session) {
+    let target: u32 = s.rcv_start - (s.fec_keep_back() + CHUNK_SLOTS).to_u32()
+    while wavey_rt.fec.seq_lt(s.rcv_reclaim_seq, target) {
+        let idx: u64 = s.rcv_reclaim_seq.to_u64() & s.rcv_mask
+        let sl = s.rcv_slots[idx]
+        if sl.has_payload && wavey_rt.fec.seq_lt(sl.seq, target) {
+            s.rcv_slots[idx].has_payload = false
+            s.rcv_slab.release(idx)
+        }
+        s.rcv_reclaim_seq = s.rcv_reclaim_seq + 1u32
+    }
+}
+
 @overflow(wrap)
 priv fn Session.cache_belated_for_fec(mut s: Session, seq: u32, meta: wavey_rt.fec.SourceMeta, payload: [u8], fec_rec: bool, rexmit: bool) -> bool {
     let age: u64 = (s.rcv_start - seq).to_u64()
@@ -1171,10 +1397,10 @@ priv fn Session.cache_belated_for_fec(mut s: Session, seq: u32, meta: wavey_rt.f
     let idx: u64 = seq.to_u64() & s.rcv_mask
     let sl = s.rcv_slots[idx]
     if sl.occupied && !wavey_rt.fec.seq_lt(sl.seq, seq) { return false }
-    let off: u64 = idx * SLOT_STRIDE
-    let _ = std.slice.copy_bytes(mut s.rcv_slab.slice_mut(off, off + payload.len), payload)
+    let was_live: bool = sl.has_payload
+    s.rcv_slab.write(idx, payload, was_live)
     s.rcv_slots[idx] = RcvSlot {
-        occupied: true, dropped: false, fec_recovered: fec_rec,
+        occupied: true, has_payload: true, dropped: false, fec_recovered: fec_rec,
         fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: rexmit,
         data_len: payload.len.to_u16(), seq: seq, meta: meta, hole_detected_us: 0u64,
     }
@@ -1188,10 +1414,10 @@ priv fn Session.cache_belated_from_decrypt(mut s: Session, seq: u32, meta: wavey
     let idx: u64 = seq.to_u64() & s.rcv_mask
     let sl = s.rcv_slots[idx]
     if sl.occupied && !wavey_rt.fec.seq_lt(sl.seq, seq) { return false }
-    let off: u64 = idx * SLOT_STRIDE
-    let _ = std.slice.copy_bytes(mut s.rcv_slab.slice_mut(off, off + plen), s.decrypt_buf.view_of()[0u64..plen])
+    let was_live: bool = sl.has_payload
+    s.rcv_slab.write(idx, s.decrypt_buf.view_of()[0u64..plen], was_live)
     s.rcv_slots[idx] = RcvSlot {
-        occupied: true, dropped: false, fec_recovered: fec_rec,
+        occupied: true, has_payload: true, dropped: false, fec_recovered: fec_rec,
         fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: rexmit,
         data_len: plen.to_u16(), seq: seq, meta: meta, hole_detected_us: 0u64,
     }
@@ -1205,17 +1431,17 @@ priv fn Session.cache_belated_from_fec_slab(mut s: Session, seq: u32, meta: wave
     let idx: u64 = seq.to_u64() & s.rcv_mask
     let sl = s.rcv_slots[idx]
     if sl.occupied && !wavey_rt.fec.seq_lt(sl.seq, seq) { return false }
-    let off: u64 = idx * SLOT_STRIDE
-    let _ = std.slice.copy_bytes(mut s.rcv_slab.slice_mut(off, off + plen), s.fec_recovered_slab.view_range(src_off, src_off + plen))
+    let was_live: bool = sl.has_payload
+    s.rcv_slab.write(idx, s.fec_recovered_slab.view_range(src_off, src_off + plen), was_live)
     s.rcv_slots[idx] = RcvSlot {
-        occupied: true, dropped: false, fec_recovered: true,
+        occupied: true, has_payload: true, dropped: false, fec_recovered: true,
         fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: false,
         data_len: plen.to_u16(), seq: seq, meta: meta, hole_detected_us: 0u64,
     }
     true
 }
 
-/// Core metadata/window check + slab slot reservation for receive insert; returns `Some(idx)` if newly inserted.
+/// Core metadata/window check + slab slot reservation for receive insert; returns `Some((idx, was_live))` if newly inserted.
 @inline
 @overflow(wrap)
 priv fn Session.insert_rcv_meta_and_post(
@@ -1226,12 +1452,13 @@ priv fn Session.insert_rcv_meta_and_post(
     plen: u64,
     fec_recovered: bool,
     retransmitted: bool,
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     if meta.frag_idx >= meta.frag_count || plen != meta.payload_len.to_u64() || plen > s.cfg.max_payload || (meta.flags & 0xf9u8) != 0u8 {
         return .None
     }
     if !s.rcv_init {
         s.rcv_init = true
+        s.rcv_reclaim_seq = s.rcv_start
         s.rcv_highest = s.rcv_start - 1u32
         s.win_start_us = now_us
         if fec_recovered || retransmitted {
@@ -1262,15 +1489,29 @@ priv fn Session.insert_rcv_meta_and_post(
     if off >= (s.rcv_slots.len() >> 1u64) && s.buffered == 0u64 && !fec_recovered && sat_sub_u64(now_us, s.last_insert_us) >= s.cfg.latency_us {
         s.stats.pkts_dropped += off
         s.holes.clear()
+        s.holes_max_key = 0u64
+        s.holes_max_span = 0u64
+        s.holes_min_due_us = 0xffff_ffff_ffff_ffffu64
+        s.holes_due_dirty = false
         s.nak_copies.clear()
         s.pending_fec_losses.clear()
         s.fec_dec.clear()
         s.tail_armed = false
         s.rcv_start = seq
+        s.rcv_reclaim_seq = seq
         s.rcv_contig = seq
         s.rcv_highest = seq - 1u32
         s.rcv_unwrap_base_seq = seq
         s.rcv_unwrap_base_u64 = 1u64 << 32u64
+        for ci in 0u64..s.rcv_slab.live.len() {
+            if s.rcv_slab.live[ci] > 0u16 {
+                let base: u64 = ci << CHUNK_SHIFT
+                for j in 0u64..CHUNK_SLOTS {
+                    s.rcv_slots[base + j].has_payload = false
+                }
+            }
+        }
+        s.rcv_slab.clear_all()
         s.fb_pending_immediate = true
     } else if off >= s.rcv_slots.len() {
         s.stats.out_of_window += 1u64
@@ -1283,8 +1524,9 @@ priv fn Session.insert_rcv_meta_and_post(
         s.stats.pkts_dup += 1u64
         return .None
     }
+    let was_live: bool = existing.has_payload
     s.rcv_slots[idx] = RcvSlot {
-        occupied: true, dropped: false, fec_recovered: fec_recovered,
+        occupied: true, has_payload: true, dropped: false, fec_recovered: fec_recovered,
         fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: retransmitted,
         data_len: plen.to_u16(), seq: seq, meta: meta, hole_detected_us: 0u64,
     }
@@ -1300,30 +1542,32 @@ priv fn Session.insert_rcv_meta_and_post(
 
     if !s.holes.is_empty() {
         let key: u64 = s.unwrap_rcv_seq(seq)
-        if s.take_hole(key) is .Some(h) {
-            if fec_recovered {
-                s.rcv_slots[idx].hole_detected_us = h.detected_us
-                if h.naks_sent == 0u16 && !h.is_outage {
-                    if s.observed_reorder_us > 0u64 {
-                        s.rcv_slots[idx].fec_credit_pending = true
-                        let confirm_at: u64 = h.detected_us + max_u64(s.reorder_wait_us(), 2_000u64)
-                        if s.pending_fec_losses.len() < s.rcv_slots.len() {
-                            s.pending_fec_losses.push_back((confirm_at, seq))
+        if key <= s.holes_max_key {
+            if s.take_hole(key) is .Some(h) {
+                if fec_recovered {
+                    s.rcv_slots[idx].hole_detected_us = h.detected_us
+                    if h.naks_sent == 0u16 && !h.is_outage {
+                        if s.observed_reorder_us > 0u64 {
+                            s.rcv_slots[idx].fec_credit_pending = true
+                            let confirm_at: u64 = h.detected_us + max_u64(s.reorder_wait_us(), 2_000u64)
+                            if s.pending_fec_losses.len() < s.rcv_slots.len() {
+                                s.pending_fec_losses.push_back((confirm_at, seq))
+                            }
+                        } else {
+                            s.rcv_slots[idx].fec_loss_confirmed = true
+                            s.win_net_lost += 1i32
                         }
-                    } else {
-                        s.rcv_slots[idx].fec_loss_confirmed = true
-                        s.win_net_lost += 1i32
                     }
-                }
-            } else if retransmitted {
-                if h.naks_sent == 1u16 {
-                    let samp: u64 = sat_sub_u64(now_us, h.last_nak_us)
-                    if samp >= 50u64 && samp < 5_000_000u64 {
-                        s.rtt.update(samp)
+                } else if retransmitted {
+                    if h.naks_sent == 1u16 {
+                        let samp: u64 = sat_sub_u64(now_us, h.last_nak_us)
+                        if samp >= 50u64 && samp < 5_000_000u64 {
+                            s.rtt.update(samp)
+                        }
                     }
+                } else {
+                    s.note_reordered_original(now_us, h.detected_us, h.naks_sent > 0u16 && !h.is_outage)
                 }
-            } else {
-                s.note_reordered_original(now_us, h.detected_us, h.naks_sent > 0u16 && !h.is_outage)
             }
         }
     }
@@ -1359,30 +1603,27 @@ priv fn Session.insert_rcv_meta_and_post(
             break
         }
     }
-    .Some(idx)
+    .Some((idx, was_live))
 }
 
 @inline
 priv fn Session.insert_rcv_packet(mut s: Session, now_us: u64, seq: u32, meta: wavey_rt.fec.SourceMeta, payload: [u8], fec_rec: bool, rexmit: bool) -> bool {
-    let .Some(idx) = s.insert_rcv_meta_and_post(now_us, seq, meta, payload.len, fec_rec, rexmit) else { return false }
-    let off: u64 = idx * SLOT_STRIDE
-    let _ = std.slice.copy_bytes(mut s.rcv_slab.slice_mut(off, off + payload.len), payload)
+    let .Some((idx, was_live)) = s.insert_rcv_meta_and_post(now_us, seq, meta, payload.len, fec_rec, rexmit) else { return false }
+    s.rcv_slab.write(idx, payload, was_live)
     true
 }
 
 @inline
 priv fn Session.insert_rcv_packet_from_decrypt(mut s: Session, now_us: u64, seq: u32, meta: wavey_rt.fec.SourceMeta, plen: u64, fec_rec: bool, rexmit: bool) -> bool {
-    let .Some(idx) = s.insert_rcv_meta_and_post(now_us, seq, meta, plen, fec_rec, rexmit) else { return false }
-    let off: u64 = idx * SLOT_STRIDE
-    let _ = std.slice.copy_bytes(mut s.rcv_slab.slice_mut(off, off + plen), s.decrypt_buf.view_of()[0u64..plen])
+    let .Some((idx, was_live)) = s.insert_rcv_meta_and_post(now_us, seq, meta, plen, fec_rec, rexmit) else { return false }
+    s.rcv_slab.write(idx, s.decrypt_buf.view_of()[0u64..plen], was_live)
     true
 }
 
 @inline
 priv fn Session.insert_rcv_packet_from_fec_slab(mut s: Session, now_us: u64, seq: u32, meta: wavey_rt.fec.SourceMeta, src_off: u64, plen: u64) -> bool {
-    let .Some(idx) = s.insert_rcv_meta_and_post(now_us, seq, meta, plen, true, false) else { return false }
-    let off: u64 = idx * SLOT_STRIDE
-    let _ = std.slice.copy_bytes(mut s.rcv_slab.slice_mut(off, off + plen), s.fec_recovered_slab.view_range(src_off, src_off + plen))
+    let .Some((idx, was_live)) = s.insert_rcv_meta_and_post(now_us, seq, meta, plen, true, false) else { return false }
+    s.rcv_slab.write(idx, s.fec_recovered_slab.view_range(src_off, src_off + plen), was_live)
     true
 }
 
@@ -1424,8 +1665,13 @@ priv fn Session.record_loss_gap(mut s: Session, now_us: u64, first_missing: u32,
     let cnt: u64 = count.to_u64()
     while i < cnt {
         let end_off: u64 = min_u64(i + 2048u64, cnt) - 1u64
-        s.holes.insert(first_key + i, Hole {
-            end: first_key + end_off,
+        let start_k: u64 = first_key + i
+        let end_k: u64 = first_key + end_off
+        let span_k: u64 = end_k - start_k
+        if end_k > s.holes_max_key { s.holes_max_key = end_k }
+        if span_k > s.holes_max_span { s.holes_max_span = span_k }
+        s.holes.insert(start_k, Hole {
+            end: end_k,
             detected_us: now_us,
             last_nak_us: first_nak_at,
             deadline_us: deadline,
@@ -1435,9 +1681,11 @@ priv fn Session.record_loss_gap(mut s: Session, now_us: u64, first_missing: u32,
         i += 2048u64
     }
     if hold_us == 0u64 { s.fb_pending_immediate = true }
+    s.holes_due_dirty = true
 }
 
 @inline
+@overflow(wrap)
 priv fn Session.record_loss_stats(mut s: Session, now_us: u64, expected_inc: u32, lost_inc: i32) {
     s.win_expected += expected_inc
     s.win_net_lost += lost_inc
@@ -1536,7 +1784,11 @@ priv fn Session.on_feedback(mut s: Session, now_us: u64, common: wavey_rt.wire.C
     s.paths.update_loss(common.path_id, fb.loss_ppm)
 
     while wavey_rt.fec.seq_lt(s.snd_first, fb.ack_seq) && s.snd_first != s.snd_next_new {
-        s.snd_slots[s.snd_first.to_u64() & s.snd_mask].occupied = false
+        let fidx: u64 = s.snd_first.to_u64() & s.snd_mask
+        if s.snd_slots[fidx].occupied {
+            s.snd_slots[fidx].occupied = false
+            s.snd_slab.release(fidx)
+        }
         s.snd_first = s.snd_first + 1u32
     }
     if s.snd_first == s.snd_next_new { s.snd_tail_open = false }
@@ -1549,7 +1801,7 @@ priv fn Session.on_feedback(mut s: Session, now_us: u64, common: wavey_rt.wire.C
     let srtt: u64 = s.rtt.srtt_us().to_u64()
     let late_limit: u64 = s.cfg.latency_us + (srtt >> 2u64) + s.rtt.rttvar_us().to_u64() + 2_000u64
     let tight: bool = s.cfg.latency_us <= srtt * 2u64 + 5_000u64
-    let last_chance_round: i64 = ((srtt * 3u64) >> 1u64 + 5_000u64).to_i64()
+    let last_chance_round: i64 = (((srtt * 3u64) >> 1u64) + 5_000u64).to_i64()
     let burst_parity_round: i64 = (srtt * 2u64 + 15_000u64).to_i64()
     let copy_gap: u64 = clamp_u64(srtt >> 4u64, 1_000u64, 5_000u64)
 
@@ -1693,17 +1945,69 @@ priv fn Session.hole_due_us(s: Session, h: Hole, iv: u64) -> u64 {
     }
 }
 
-priv fn Session.has_due_renak(s: Session, now_us: u64) -> bool {
-    if s.holes.is_empty() { return false }
+priv fn Session.refresh_hole_due_cache(mut s: Session, now_us: u64) {
+    if s.holes.is_empty() {
+        s.holes_min_due_us = 0xffff_ffff_ffff_ffffu64
+        s.holes_due_dirty = false
+        return
+    }
     let iv: u64 = s.renak_interval_us()
     let min_rtt: i64 = s.rtt.min_rtt_us().to_i64()
-    let due_any: bool = false
+    let rw: u64 = s.reorder_wait_us()
+    if !s.holes_due_dirty && s.holes_due_iv == iv && s.holes_due_min_rtt == min_rtt && s.holes_due_rw == rw && now_us < s.holes_min_due_us {
+        return
+    }
+    let best: u64 = 0xffff_ffff_ffff_ffffu64
     s.holes.for_each { _, h =>
-        if !due_any && now_us.to_i64() + min_rtt <= h.deadline_us && now_us >= s.hole_due_us(h, iv) {
-            due_any = true
+        let due: u64 = s.hole_due_us(h, iv)
+        let eff: u64 = max_u64(now_us, due)
+        if eff.to_i64() + min_rtt <= h.deadline_us && due < best {
+            best = due
         }
     }
-    due_any
+    s.holes_min_due_us = best
+    s.holes_due_iv = iv
+    s.holes_due_min_rtt = min_rtt
+    s.holes_due_rw = rw
+    s.holes_due_dirty = false
+}
+
+priv fn Session.has_due_renak(mut s: Session, now_us: u64) -> bool {
+    if s.holes.is_empty() { return false }
+    s.refresh_hole_due_cache(now_us)
+    now_us >= s.holes_min_due_us
+}
+
+@inline(always)
+priv fn Session.feedback_due(s: Session) -> bool {
+    s.rcv_init && (s.fb_pkts_since != 0u32 || !s.holes.is_empty() || sat_sub_u64(s.next_fb_us, s.last_insert_us) <= 5u64 * FEEDBACK_INTERVAL_US)
+}
+
+priv fn Session.flush_nak_copies(mut s: Session, now_us: u64) {
+    s.naks_scratch.clear()
+    while s.nak_copies.front() is .Some(item) {
+        if item.0 > now_us { break }
+        let .Some((_, seq)) = s.nak_copies.pop_front() else { break }
+        let k: u64 = s.unwrap_rcv_seq(seq)
+        if !s.hole_contains(k) { continue }
+        let n_len: u64 = s.naks_scratch.len()
+        if n_len > 0u64 {
+            let last = s.naks_scratch[n_len - 1u64]
+            if wrap_add_u32(last.hi, 1u32) == seq && wrap_sub_u32(seq, last.lo) < 2048u32 {
+                s.naks_scratch[n_len - 1u64].hi = seq
+                continue
+            }
+        }
+        if s.naks_scratch.len() == wavey_rt.wire.MAX_FEEDBACK_NAKS {
+            s.queue_feedback_packet(now_us)
+            s.naks_scratch.clear()
+        }
+        s.naks_scratch.push(wavey_rt.wire.NakRange { lo: seq, hi: seq })
+    }
+    if s.naks_scratch.len() > 0u64 {
+        s.queue_feedback_packet(now_us)
+        s.naks_scratch.clear()
+    }
 }
 
 @overflow(wrap)
@@ -1733,10 +2037,19 @@ pub fn Session.on_timer(mut s: Session, now_us: u64) {
     if s.pending_fec_losses.len() > 0u64 { s.flush_pending_fec_losses(now_us) }
     if !s.holes.is_empty() { s.expire_head(now_us) }
 
-    let need_periodic: bool = s.rcv_init && (s.fb_pkts_since != 0u32 || !s.holes.is_empty() || sat_sub_u64(s.next_fb_us, s.last_insert_us) <= 5u64 * FEEDBACK_INTERVAL_US) && now_us >= s.next_fb_us
+    if s.nak_copies.front() is .Some(front) {
+        if front.0 <= now_us {
+            s.flush_nak_copies(now_us)
+        }
+    }
+
+    let need_periodic: bool = s.feedback_due() && now_us >= s.next_fb_us
     let need_renak: bool = s.has_due_renak(now_us)
     if s.fb_pending_immediate || need_renak || need_periodic {
         s.emit_feedback(now_us, s.fb_pending_immediate || need_renak)
+    }
+    if !s.holes.is_empty() {
+        s.refresh_hole_due_cache(now_us)
     }
 }
 
@@ -1751,6 +2064,8 @@ priv fn Session.emit_feedback(mut s: Session, now_us: u64, include_naks: bool) {
         let min_rtt: i64 = s.rtt.min_rtt_us().to_i64()
         let rw: u64 = s.reorder_wait_us()
         let tight_budget: bool = s.cfg.latency_us <= srtt * 2u64 + 5_000u64
+        let tight_copy: bool = s.cfg.latency_us <= srtt * 3u64 + 10_000u64
+        let copy_gap: u64 = min_u64(clamp_u64(srtt / 20u64, 1_000u64, 5_000u64), max_u64(srtt >> 1u64, 200u64))
 
         s.hole_keys_scratch.clear()
         s.holes.for_each { k, h =>
@@ -1778,7 +2093,7 @@ priv fn Session.emit_feedback(mut s: Session, now_us: u64, include_naks: bool) {
                 while ki < s.hole_keys_scratch.len() && s.naks_scratch.len() < wavey_rt.wire.MAX_FEEDBACK_NAKS {
                     let k: u64 = s.hole_keys_scratch[ki]
                     ki += 1u64
-                    if s.holes.remove(k) is .Some(h0) {
+                    if s.holes.get_cloned(k) is .Some(h0) {
                         let h = h0
                         let seq: u32 = wrap_add_u32(s.rcv_unwrap_base_seq, wrap_sub_u64(k, s.rcv_unwrap_base_u64).to_u32())
                         let count: u32 = (h.end - k + 1u64).to_u32()
@@ -1787,7 +2102,22 @@ priv fn Session.emit_feedback(mut s: Session, now_us: u64, include_naks: bool) {
                         }
                         h.last_nak_us = now_us
                         if h.naks_sent < 65535u16 { h.naks_sent += 1u16 }
-                        s.holes.insert(k, h)
+                        let cur_naks: u16 = h.naks_sent
+                        let _ = s.holes.replace(k, h)
+                        if tight_copy {
+                            let copies: u64 = if (cur_naks >= 2u16 && s.rcv_loss_ppm >= 35_000u32) || (s.rcv_burst_fp8 >= 768u16 && s.rcv_loss_ppm >= 20_000u32) {
+                                2u64
+                            } else {
+                                1u64
+                            }
+                            for c in 1u64..(copies + 1u64) {
+                                let rem_cap: u64 = sat_sub_u64(256u64, s.nak_copies.len())
+                                let lim: u64 = min_u64(count.to_u64(), rem_cap)
+                                for i in 0u64..lim {
+                                    s.nak_copies.push_back((now_us + copy_gap * c, wrap_add_u32(seq, i.to_u32())))
+                                }
+                            }
+                        }
                         s.naks_scratch.push(wavey_rt.wire.NakRange { lo: seq, hi: wrap_add_u32(seq, count - 1u32) })
                     }
                 }
@@ -1796,7 +2126,10 @@ priv fn Session.emit_feedback(mut s: Session, now_us: u64, include_naks: bool) {
                 sent_any = true
                 if ki >= s.hole_keys_scratch.len() { break }
             }
-            if sent_any { return }
+            if sent_any {
+                s.holes_due_dirty = true
+                return
+            }
         }
     }
     s.naks_scratch.clear()
@@ -1858,10 +2191,14 @@ priv fn Session.queue_feedback_packet(mut s: Session, now_us: u64) {
     s.ctrl_queue.push_back(CtrlBuf { path_id: s.last_rx_path, bytes: move buf })
 }
 
+@cold
 priv fn Session.queue_rtt_sync(mut s: Session, now_us: u64) {
     s.rtt_sync_pending = false
     s.last_rtt_sync_us = now_us
-    let buf = try { s.ctrl_spare.pop()? } catch { _ => Vec.with_capacity_u8(64u64) }
+    let buf = match s.ctrl_spare.try_pop() {
+        .Some(b) => move b,
+        .None => Vec.with_capacity_u8(64u64),
+    }
     buf.resize_u8(16u64, 0u8)
     let hdr = wavey_rt.wire.CommonHeader {
         pkt_type: .PathProbe,
@@ -1885,17 +2222,16 @@ priv fn Session.expire_head(mut s: Session, now_us: u64) {
     if s.holes.is_empty() { return }
     let advanced: bool = false
     loop {
-        let first_opt = s.holes.pop_first()
+        let first_opt = s.holes.first_key_value_cloned()
         let .Some((first, h)) = first_opt else { break }
         if h.deadline_us > now_us.to_i64() {
-            s.holes.insert(first, h)
             break
         }
         let seq: u32 = s.rcv_unwrap_base_seq + (first - s.rcv_unwrap_base_u64).to_u32()
         if seq != s.rcv_start {
-            s.holes.insert(first, h)
             break
         }
+        let _ = s.holes.pop_first()
         let count: u32 = (h.end - first + 1u64).to_u32()
         if h.naks_sent == 0u16 && !h.is_outage {
             s.win_net_lost += count.to_i32()
@@ -1905,6 +2241,7 @@ priv fn Session.expire_head(mut s: Session, now_us: u64) {
         advanced = true
     }
     if advanced {
+        s.holes_due_dirty = true
         if s.fb_pkts_since == 0u32 { s.fb_pkts_since = 1u32 }
         s.rcv_contig = s.rcv_start
         loop {
@@ -1913,6 +2250,7 @@ priv fn Session.expire_head(mut s: Session, now_us: u64) {
             s.rcv_contig = s.rcv_contig + 1u32
         }
         s.fec_dec.evict_before(s.rcv_start - s.fec_keep_back().to_u32())
+        s.reclaim_rcv_chunks()
     }
 }
 
@@ -1959,15 +2297,108 @@ pub fn Session.recv_packet_with<R>(
             recovered_by_fec: sl.fec_recovered,
             retransmitted: sl.retransmitted,
         }
-        let off: u64 = idx * SLOT_STRIDE
-        let ret = f(info, s.rcv_slab.view_range(off, off + plen))
+        let ci: u64 = idx >> CHUNK_SHIFT
+        let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+        let ret = f(info, s.rcv_slab.chunks[ci].view_range(off, off + plen))
         s.buffered -= 1u64
         s.rcv_start = wrap_add_u32(s.rcv_start, 1u32)
         if wavey_rt.fec.seq_lt(s.rcv_contig, s.rcv_start) { s.rcv_contig = s.rcv_start }
         if s.fec_dec.active_pivots() > 0u64 {
             s.fec_dec.evict_before(wrap_sub_u32(s.rcv_start, s.fec_keep_back().to_u32()))
         }
+        s.reclaim_rcv_chunks()
         return .Some(ret)
     }
     .None
+}
+
+/// Next wake-up timestamp (µs) needed by timers, pacer, or TSBPD delivery.
+/// Exact port of `wavey-rt-core/src/session.rs::Session::next_timeout_us`.
+pub fn Session.next_timeout_us(s: Session, now_us: u64) -> Option<u64> {
+    if s.is_immediate_now() && s.buffered > 0u64 {
+        let head = s.rcv_slots[s.rcv_start.to_u64() & s.rcv_mask]
+        if head.occupied && head.seq == s.rcv_start && !head.dropped {
+            return .Some(now_us)
+        }
+    }
+    if !s.ctrl_queue.is_empty() || s.fb_pending_immediate {
+        return .Some(now_us)
+    }
+    let has_t: bool = false
+    let t: u64 = 0xffff_ffff_ffff_ffffu64
+    if s.duplicate_buf.len() > 0u64 {
+        let v: u64 = s.pacer.earliest_send_us(now_us)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_reactive_repairs.len() > 0u64 {
+        let min_due: u64 = s.snd_reactive_repairs[0u64].due_us
+        for i in 1u64..s.snd_reactive_repairs.len() {
+            let d: u64 = s.snd_reactive_repairs[i].due_us
+            if d < min_due { min_due = d }
+        }
+        let v: u64 = max_u64(s.pacer.earliest_send_us(now_us), min_due)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_rexmit.front() is .Some(it) {
+        let v: u64 = max_u64(s.pacer.earliest_send_us(now_us), it.due_us)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_copies.front() is .Some(it) {
+        let v: u64 = max_u64(s.pacer.earliest_send_us(now_us), it.due_us)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_proactive_repairs.front() is .Some(r) {
+        let v: u64 = max_u64(s.pacer.next_send_us(now_us), r.due_us)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_next_new != s.snd_next_seq {
+        let v: u64 = s.pacer.next_send_us(now_us)
+        if !has_t || v < t { t = v; has_t = true }
+    } else if s.snd_tail_probe_due_us() is .Some(due) {
+        let v: u64 = max_u64(s.pacer.earliest_send_us(now_us), due)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.tail_armed {
+        let v: u64 = s.tail_deadline_us
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.nak_copies.front() is .Some(it) {
+        let v: u64 = it.0
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.rcv_init {
+        if s.feedback_due() {
+            let v: u64 = s.next_fb_us
+            if !has_t || v < t { t = v; has_t = true }
+        }
+        if !s.holes.is_empty() {
+            let iv: u64 = s.renak_interval_us()
+            let min_rtt: i64 = s.rtt.min_rtt_us().to_i64()
+            let rw: u64 = s.reorder_wait_us()
+            if !s.holes_due_dirty && s.holes_due_iv == iv && s.holes_due_min_rtt == min_rtt && s.holes_due_rw == rw && now_us < s.holes_min_due_us {
+                if s.holes_min_due_us < 0xffff_ffff_ffff_ffffu64 {
+                    if !has_t || s.holes_min_due_us < t { t = s.holes_min_due_us; has_t = true }
+                }
+            } else {
+                s.holes.for_each { _, h =>
+                    let due: u64 = s.hole_due_us(h, iv)
+                    let eff: u64 = max_u64(now_us, due)
+                    if eff.to_i64() + min_rtt <= h.deadline_us {
+                        if !has_t || due < t { t = due; has_t = true }
+                    }
+                }
+            }
+        }
+        let idx: u64 = s.rcv_start.to_u64() & s.rcv_mask
+        let sl = s.rcv_slots[idx]
+        if sl.occupied && !sl.dropped && sl.seq == s.rcv_start {
+            let dl_i: i64 = s.playout.delivery_time_us(sl.meta.timestamp_us)
+            let v: u64 = if dl_i > 0i64 { dl_i.to_u64() } else { 0u64 }
+            if !has_t || v < t { t = v; has_t = true }
+        } else if s.holes.first_key_value_cloned() is .Some((_, h)) {
+            let v: u64 = if h.deadline_us > 0i64 { h.deadline_us.to_u64() } else { 0u64 }
+            if !has_t || v < t { t = v; has_t = true }
+        }
+    }
+    if has_t { .Some(t) } else { .None }
 }

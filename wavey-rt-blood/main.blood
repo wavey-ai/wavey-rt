@@ -56,7 +56,6 @@ priv fn run_udp_loopback_bench(mut w: std.io.StdoutWriter, encrypted: bool) need
         let total: u64 = 10_000u64
         let sent: u64 = 0u64
         let got: u64 = 0u64
-        let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
         let t0: u64 = std.perf.now_ns()
         while got < total && (std.perf.now_ns() - t0) < 5_000_000_000u64 {
             let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
@@ -132,8 +131,24 @@ priv fn run_parallel_streams_bench(mut w: std.io.StdoutWriter) needs { std.sys.S
     out_line(mut w, "PoolTasks 8x encrypted streams (w=$width): $agg_gbps Gbit/s aggregate ($sum pkts)")
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+pub fn main() needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs } {
     let w = std.io.StdoutWriter.new()
+    let args = std.os.args()
+    if args.len() > 0u64 {
+        let cmd = args[0u64]
+        if cmd == "netsim" {
+            wavey_rt.netsim_lab.run_all(mut w)
+            try { w.finish()? } catch { _ => () }
+            return
+        }
+        if cmd == "wan-tx" || cmd == "wan-rx" || cmd == "wan-relay" || cmd == "wan-swarm-tx" || cmd == "wan-swarm-rx" {
+            provide { std.tasks.PoolTasks } {
+                wavey_rt.wan_lab.dispatch(mut w, cmd, args.view_of()[1u64..args.len()])
+            }
+            try { w.finish()? } catch { _ => () }
+            return
+        }
+    }
 
     // Warmup P-core frequency before measuring.
     let warm_s = Vec.filled(1316u64, 0xabu8)

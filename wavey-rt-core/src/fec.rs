@@ -216,6 +216,56 @@ where
     Some(sym_len)
 }
 
+/// Fused 4-way scaled subtraction of all present window sources into `pay_dst`
+/// (`pay_dst[j] ^= sum_k gf_mul(src_k[j], gf_mul(c_k, scale))`) capped at `pay_dst.len()`.
+///
+/// # Safety
+/// Every element of `present` must have been initialized.
+#[inline]
+unsafe fn xor_present_payload_scaled(
+    pay_dst: &mut [u8],
+    seed: u16,
+    scale: u8,
+    present: &[MaybeUninit<(u16, SourceMeta, &[u8])>],
+) {
+    let lim = pay_dst.len();
+    let n = present.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let (i0, _, p0) = present[i].assume_init();
+        let (i1, _, p1) = present[i + 1].assume_init();
+        let (i2, _, p2) = present[i + 2].assume_init();
+        let (i3, _, p3) = present[i + 3].assume_init();
+        let (c0, c1, c2, c3) = (
+            gf256::mul(coeff_for(seed, i0), scale),
+            gf256::mul(coeff_for(seed, i1), scale),
+            gf256::mul(coeff_for(seed, i2), scale),
+            gf256::mul(coeff_for(seed, i3), scale),
+        );
+        let l0 = p0.len().min(lim);
+        let l1 = p1.len().min(lim);
+        let l2 = p2.len().min(lim);
+        let l3 = p3.len().min(lim);
+        let min_l = l0.min(l1).min(l2).min(l3);
+        gf256::mul_add_4(&mut pay_dst[..min_l], p0, c0, p1, c1, p2, c2, p3, c3);
+        if (l0 | l1 | l2 | l3) != min_l {
+            for (p, l, c) in [(p0, l0, c0), (p1, l1, c1), (p2, l2, c2), (p3, l3, c3)] {
+                if l > min_l {
+                    gf256::mul_add(&mut pay_dst[min_l..l], &p[min_l..l], c);
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        let (idx, _, pay) = present[i].assume_init();
+        let l = pay.len().min(lim);
+        let c = gf256::mul(coeff_for(seed, idx), scale);
+        gf256::mul_add(&mut pay_dst[..l], &pay[..l], c);
+        i += 1;
+    }
+}
+
 /// Fused 4-way subtraction of all present window sources from `(pref_acc, pay_dst)`.
 ///
 /// # Safety
@@ -666,21 +716,16 @@ impl FecDecoder {
             return 0;
         }
 
-        // Fast path #2: exactly 1 missing packet -> instant O(1) recovery!
+        // Fast path #2: exactly 1 missing packet -> instant single-pass O(1) recovery!
+        // Decode 15-byte SourceMeta first and fuse `inv_c` into the initial `mul_copy`
+        // and source coefficients so we skip the entire second 1,316 B `mul_assign` pass!
         if self.missing_scratch.len() == 1 {
             let (miss_seq, miss_coeff) = self.missing_scratch[0];
             let mut pref_acc = [0u8; 16];
             pref_acc[..META_PREFIX_LEN].copy_from_slice(&symbol[..META_PREFIX_LEN]);
-            self.fast_buf.clear();
-            self.fast_buf.extend_from_slice(&symbol[META_PREFIX_LEN..]);
-            // SAFETY: Every element in `present[..present_len]` was written above.
-            unsafe {
-                xor_present_sources(
-                    &mut pref_acc,
-                    &mut self.fast_buf,
-                    seed,
-                    &present[..present_len],
-                );
+            for item in &present[..present_len] {
+                let (idx, m, _) = unsafe { item.assume_init() };
+                gf256::mul_add_16(&mut pref_acc, &m.encode_prefix_16(), coeff_for(seed, idx));
             }
             let inv = gf256::inv(miss_coeff);
             gf256::mul_assign(&mut pref_acc, inv);
@@ -689,19 +734,31 @@ impl FecDecoder {
             };
             let plen = meta.payload_len as usize;
             if meta.frag_idx >= meta.frag_count
-                || plen > self.fast_buf.len()
+                || plen > max_sym_pay
                 || plen > MAX_PAYLOAD_LEN
             {
                 return 0;
             }
-            gf256::mul_assign(&mut self.fast_buf[..plen], inv);
+            self.fast_buf.resize(plen, 0);
+            gf256::mul_copy(
+                &mut self.fast_buf[..plen],
+                &symbol[META_PREFIX_LEN..META_PREFIX_LEN + plen],
+                inv,
+            );
+            // SAFETY: Every element in `present[..present_len]` was written above.
+            unsafe {
+                xor_present_payload_scaled(
+                    &mut self.fast_buf[..plen],
+                    seed,
+                    inv,
+                    &present[..present_len],
+                );
+            }
             self.recovered_fast += 1;
             if self.pivots.is_empty() {
-                // Zero-copy delivery straight out of `fast_buf` when no pivots need cascade.
                 on_recovered(miss_seq, meta, &self.fast_buf[..plen]);
                 return 1;
             }
-            // Copy payload out of fast_buf so we can cascade into self.pivots.
             let mut eq = self.take_eq();
             eq.data.extend_from_slice(&self.fast_buf[..plen]);
             on_recovered(miss_seq, meta, &eq.data[..plen]);

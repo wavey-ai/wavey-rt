@@ -1,0 +1,1710 @@
+/// Real-UDP WAN benchmark & cut-through relay CLI for `wavey-rt-blood`
+/// (`wan-tx`, `wan-rx`, `wan-relay`).
+///
+/// 100% safe Blood (zero `std.Unsafe`, zero external crates):
+/// - Connected UDP sockets (`std.os.connect_fd` + `std.os.send`/`std.os.recv`)
+///   so the Linux kernel caches `sk_dst_cache` (skipping FIB route lookup &
+///   `sockaddr` marshaling on every packet) + 32 MiB socket buffers.
+/// - Optional Linux UDP GSO (`--gso 1`, `std.os.IPPROTO_UDP` / `std.os.UDP_SEGMENT`):
+///   coalesces equal-size datagrams released in the same pacer quantum into one
+///   single `send()` syscall and one kernel IPv4/UDP stack traversal with zero
+///   added pacing jitter!
+/// - 100% wire-compatible and AES-256-GCM-compatible with Rust `wan_bench.rs`.
+namespace wavey_rt.wan_lab
+
+priv const MTU: u64 = 1316u64
+priv const DGRAM_CAP: u64 = 1575u64 // MAX_DATAGRAM_LEN (1511) + 64
+priv const MAX_GSO_BYTES: u64 = 60_000u64 // <= 65,507 B UDP payload cap (~44 x 1360B pkts)
+
+priv fn out_line(mut w: std.io.StdoutWriter, s: str) needs { std.sys.Stdio } {
+    try {
+        w.write_str(s)?
+        w.write_byte(10u8)?
+    } catch { _ => () }
+}
+
+priv fn arg_str(args: [str], flag: str, def: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    def.clone()
+}
+
+priv fn arg_u64(args: [str], flag: str, def: u64) -> u64 {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len {
+        if args[i] == flag {
+            return try { std.num.parse_u64(args[i + 1u64])? } catch { _ => def }
+        }
+        i += 1u64
+    }
+    def
+}
+
+priv fn arg_f64(args: [str], flag: str, def: f64) -> f64 {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len {
+        if args[i] == flag {
+            return try { std.num.parse_f64(args[i + 1u64])? } catch { _ => def }
+        }
+        i += 1u64
+    }
+    def
+}
+
+priv fn parse_mode(s: str) -> wavey_rt.session.DeliveryMode {
+    if s == "immediate" {
+        .Immediate
+    } else if s == "auto" {
+        .Auto
+    } else {
+        .Tsbpd
+    }
+}
+
+priv fn parse_fec(s: str) -> wavey_rt.session.FecMode {
+    if s == "off" {
+        .Off
+    } else {
+        .Adaptive
+    }
+}
+
+priv fn make_lab_crypto(is_tx: bool, enabled: bool) -> Option<wavey_rt.crypto.SessionCrypto> {
+    if !enabled { return .None }
+    let k_tx: [u8; 32] = [0x11u8; 32]
+    let k_rx: [u8; 32] = [0x22u8; 32]
+    try {
+        if is_tx {
+            .Some(wavey_rt.crypto.SessionCrypto.from_keys(k_tx, k_rx)?)
+        } else {
+            .Some(wavey_rt.crypto.SessionCrypto.from_keys(k_rx, k_tx)?)
+        }
+    } catch { _ => .None }
+}
+
+priv fn tune_udp_bufs(fd: std.os.Fd) needs { std.os.Libc } {
+    let sizes: [i32; 4] = [33_554_432i32, 16_777_216i32, 8_388_608i32, 4_194_304i32]
+    for i in 0u64..4u64 {
+        let ok: bool = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, sizes[i])?; true } catch { _ => false }
+        if ok { break }
+    }
+    for i in 0u64..4u64 {
+        let ok: bool = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, sizes[i])?; true } catch { _ => false }
+        if ok { break }
+    }
+}
+
+priv fn read_proc_cpu_ms() -> f64 needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text("/proc/self/stat")? } catch { _ => return 0.0 }
+    let n: u64 = text.len()
+    let rp: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if text.byte(i) == 41u8 {
+            rp = i
+            break
+        }
+    }
+    if rp + 2u64 >= n { return 0.0 }
+    let rest: str = text[rp + 2u64..n].clone()
+    let parts = rest.split(" ")
+    if parts.len() <= 12u64 { return 0.0 }
+    let ut: u64 = try { std.num.parse_u64(parts[11u64])? } catch { _ => 0u64 }
+    let st: u64 = try { std.num.parse_u64(parts[12u64])? } catch { _ => 0u64 }
+    (ut + st).to_f64() * 10.0
+}
+
+priv fn rss_mb() -> f64 {
+    match std.perf.rss_bytes() {
+        .Some(b) => b.to_f64() / (1024.0 * 1024.0),
+        .None => 0.0,
+    }
+}
+
+@inline(always)
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline(always)
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+@inline
+@overflow(wrap)
+priv fn stamp(mut frame: [u8], fid: u32) {
+    let n: u64 = frame.len
+    let idx: u64 = 0u64
+    let off: u64 = 0u64
+    while off < n {
+        let id: u64 = (fid.to_u64() << 16u64) | idx
+        let lim: u64 = min_u64(8u64, n - off)
+        for b in 0u64..lim {
+            frame[off + b] = ((id >> (b * 8u64)) & 255u64).to_u8()
+        }
+        off += MTU
+        idx += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn check_stamp(fid: u32, fidx: u16, data: [u8]) -> bool {
+    let id: u64 = (fid.to_u64() << 16u64) | fidx.to_u64()
+    let lim: u64 = min_u64(8u64, data.len)
+    for b in 0u64..lim {
+        if data[b] != ((id >> (b * 8u64)) & 255u64).to_u8() { return false }
+    }
+    true
+}
+
+/// Flushes a ready connected-UDP batch from `sess`:
+/// - When `gso` is enabled on Linux: packs equal-length datagrams (plus optional
+///   shorter final tail datagram) released in the SAME pacer quantum into one
+///   `UDP_SEGMENT` super-buffer and emits them in ONE `send()` syscall!
+/// - When `gso` is disabled: sends each datagram via connected `std.os.send()`
+///   (using cached `sk_dst_cache`, zero `sockaddr` marshaling).
+@inline
+@overflow(wrap)
+priv fn flush_connected_tx(
+    fd: std.os.Fd,
+    mut sess: wavey_rt.session.Session,
+    now_us: u64,
+    mut buf: Vec<u8>,
+    gso: bool,
+    cur_gso_in: i32,
+    max_pkts: u64,
+) -> (u64, u64, i32) needs { std.os.Libc } {
+    let cur_gso: i32 = cur_gso_in
+    let tot_pkts: u64 = 0u64
+    let tot_bytes: u64 = 0u64
+    let max_dg: u64 = wavey_rt.session.MAX_DATAGRAM_LEN
+
+    if !gso || !std.os.linux() {
+        for _ in 0u64..max_pkts {
+            let sent_opt = sess.poll_transmit(now_us, mut buf.slice_mut(0u64, max_dg))
+            let .Some((_, wlen)) = sent_opt else { break }
+            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, wlen))?; true } catch { _ => false }
+            if !ok { break }
+            tot_pkts += 1u64
+            tot_bytes += wlen
+        }
+        return (tot_pkts, tot_bytes, cur_gso)
+    }
+
+    // Linux UDP_SEGMENT GSO path: coalesce same-quantum equal-size datagrams!
+    let pos: u64 = 0u64
+    let seg_len: u64 = 0u64
+    let batch_pkts: u64 = 0u64
+    let rem: u64 = max_pkts
+
+    while rem > 0u64 {
+        let can_fit: bool = pos + max_dg <= MAX_GSO_BYTES
+        if !can_fit && batch_pkts > 0u64 {
+            let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+            if want_gso != cur_gso {
+                let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+            }
+            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+            if !ok { break }
+            tot_pkts += batch_pkts
+            tot_bytes += pos
+            pos = 0u64
+            seg_len = 0u64
+            batch_pkts = 0u64
+            continue
+        }
+
+        let sent_opt = sess.poll_transmit(now_us, mut buf.slice_mut(pos, pos + max_dg))
+        let .Some((_, wlen)) = sent_opt else { break }
+        rem -= 1u64
+
+        if batch_pkts == 0u64 {
+            seg_len = wlen
+            pos = wlen
+            batch_pkts = 1u64
+        } else if wlen == seg_len {
+            pos += wlen
+            batch_pkts += 1u64
+        } else if wlen < seg_len {
+            // Linux UDP GSO natively supports a shorter trailing final segment!
+            pos += wlen
+            batch_pkts += 1u64
+            let want_gso: i32 = seg_len.to_i32()
+            if want_gso != cur_gso {
+                let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+            }
+            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+            if !ok { return (tot_pkts, tot_bytes, cur_gso) }
+            tot_pkts += batch_pkts
+            tot_bytes += pos
+            pos = 0u64
+            seg_len = 0u64
+            batch_pkts = 0u64
+        } else {
+            // New packet is larger than current seg_len: flush existing batch first,
+            // then slide the new packet down to offset 0!
+            let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+            if want_gso != cur_gso {
+                let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+            }
+            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+            if !ok { return (tot_pkts, tot_bytes, cur_gso) }
+            tot_pkts += batch_pkts
+            tot_bytes += pos
+            // Move buf[pos..pos+wlen] -> buf[0..wlen] (ranges may overlap if pos < wlen, so copy bytewise or via slice).
+            if pos >= wlen {
+                for j in 0u64..wlen { buf[j] = buf[pos + j] }
+            } else {
+                for j in 0u64..wlen { buf[j] = buf[pos + j] }
+            }
+            seg_len = wlen
+            pos = wlen
+            batch_pkts = 1u64
+        }
+    }
+
+    if batch_pkts > 0u64 {
+        let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+        if want_gso != cur_gso {
+            let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+        }
+        let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+        if ok {
+            tot_pkts += batch_pkts
+            tot_bytes += pos
+        }
+    }
+
+    (tot_pkts, tot_bytes, cur_gso)
+}
+
+priv fn emit_tx_json(
+    mut w: std.io.StdoutWriter,
+    n_dests: u64,
+    next_fid: u32,
+    sessions: [wavey_rt.session.Session],
+    wire_pkts: u64,
+    wire_bytes: u64,
+    secs: u64,
+    wall_s: f64,
+    cpu_ms: f64,
+) needs { std.sys.Stdio } {
+    let tot_sent: u64 = 0u64
+    let tot_rxm: u64 = 0u64
+    let tot_pro: u64 = 0u64
+    let tot_carq: u64 = 0u64
+    let srtt_sum: f64 = 0.0
+    let rttvar_sum: f64 = 0.0
+    let loss_max: f64 = 0.0
+    for si in 0u64..sessions.len {
+        let st = sessions[si].stats()
+        tot_sent += st.pkts_sent
+        tot_rxm += st.pkts_rexmit
+        tot_pro += st.repairs_proactive_sent
+        tot_carq += st.repairs_coded_arq_sent
+        srtt_sum += st.srtt_us.to_f64() / 1000.0
+        rttvar_sum += st.rttvar_us.to_f64() / 1000.0
+        let lp: f64 = st.loss_ppm.to_f64() / 10_000.0
+        if lp > loss_max { loss_max = lp }
+    }
+    let extra: u64 = tot_rxm + tot_pro + tot_carq
+    let denom: f64 = if tot_sent > 0u64 { tot_sent.to_f64() } else { 1.0 }
+    let ovh_pct: f64 = 100.0 * extra.to_f64() / denom
+    let wire_mbps: f64 = (wire_bytes.to_f64() * 8.0) / (secs.to_f64() * 1_000_000.0)
+    let srtt_avg: f64 = srtt_sum / n_dests.to_f64()
+    let rttvar_avg: f64 = rttvar_sum / n_dests.to_f64()
+    let rss: f64 = rss_mb()
+    out_line(mut w, "{\"impl\":\"blood\",\"role\":\"tx\",\"dests\":$n_dests,\"frames\":$next_fid,\"pkts_sent\":$tot_sent,\"pkts_rexmit\":$tot_rxm,\"repairs_pro\":$tot_pro,\"repairs_arq\":$tot_carq,\"overhead_pct\":$ovh_pct,\"wire_pkts\":$wire_pkts,\"wire_mbps\":$wire_mbps,\"srtt_ms\":$srtt_avg,\"rttvar_ms\":$rttvar_avg,\"loss_pct\":$loss_max,\"wall_s\":$wall_s,\"cpu_ms\":$cpu_ms,\"rss_mb\":$rss}")
+}
+
+priv fn run_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let dest_str = arg_str(args, "--dest", "127.0.0.1:9500")
+    let rate_mbps: f64 = arg_f64(args, "--rate-mbps", 80.0)
+    let fps: u64 = arg_u64(args, "--fps", 24u64)
+    let secs: u64 = arg_u64(args, "--secs", 10u64)
+    let latency_ms: u64 = arg_u64(args, "--latency-ms", 120u64)
+    let rtt_ms: u64 = arg_u64(args, "--rtt-ms", 0u64)
+    let max_bw_mbps: u64 = arg_u64(args, "--max-bw-mbps", 1000u64)
+    let pacer_q: u64 = arg_u64(args, "--quantum-us", 350u64)
+    let fec_win: u64 = arg_u64(args, "--fec-window", 32u64)
+    let mode_s = arg_str(args, "--mode", "tsbpd")
+    let fec_s = arg_str(args, "--fec", "adaptive")
+    let encrypt: bool = arg_u64(args, "--encrypt", 0u64) != 0u64
+    let gso: bool = arg_u64(args, "--gso", 0u64) != 0u64
+    let conn_id: u32 = arg_u64(args, "--conn-id", 1u64).to_u32()
+    let peer_id: u32 = arg_u64(args, "--peer-id", 2u64).to_u32()
+
+    let dest_parts = dest_str.split(",")
+    let dests = Vec.with_capacity<std.sys.SocketAddr>(dest_parts.len())
+    for i in 0u64..dest_parts.len() {
+        let addr_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(dest_parts[i].trim())?) } catch { _ => .None }
+        if addr_opt is .Some(a) { dests.push(a) }
+    }
+    if dests.len() == 0u64 {
+        out_line(mut w, "{\"error\":\"invalid --dest\"}")
+        return
+    }
+
+    let n_dests: u64 = dests.len()
+    let frame_interval_us: u64 = 1_000_000u64 / fps
+    let frame_bytes: u64 = ((rate_mbps * 1_000_000.0 / 8.0) / fps.to_f64() + 0.5).to_u64()
+    let total_frames: u64 = secs * fps
+    let drain_us: u64 = latency_ms * 1_000u64 + rtt_ms * 2_000u64 + 400_000u64
+    let end_us: u64 = total_frames * frame_interval_us + drain_us
+
+    let frame_payload = Vec.with_capacity_u8(frame_bytes)
+    for i in 0u64..frame_bytes {
+        frame_payload.push(((i * 37u64 + i / 7u64) % 251u64).to_u8())
+    }
+
+    let sessions = Vec.with_capacity<wavey_rt.session.Session>(n_dests)
+    for i in 0u64..n_dests {
+        let cid: u32 = conn_id + i.to_u32() * 2u32
+        let pid: u32 = peer_id + i.to_u32() * 2u32
+        let sess = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: cid,
+            peer_conn_id: pid,
+            latency_us: latency_ms * 1_000u64,
+            max_payload: MTU,
+            max_bw_bps: (max_bw_mbps * 1_000_000u64) / 8u64,
+            pacer_quantum_us: pacer_q,
+            ring_slots: 32_768u64,
+            delivery_mode: parse_mode(mode_s),
+            fec_mode: parse_fec(fec_s),
+            fec_window: fec_win.to_u16(),
+            protect_critical_frames: true,
+            crypto: make_lab_crypto(true, encrypt),
+        })
+        sess.warm_up()
+        sess.prealloc_tx()
+        if rtt_ms > 0u64 { sess.seed_rtt_us(rtt_ms * 1_000u64) }
+        sessions.push(move sess)
+    }
+
+    // Clean local linear socket bindings (1-dest or 4-dest fanout -> zero Vec<linear Fd>!).
+    if n_dests == 1u64 {
+        try {
+            let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+            defer { std.sys.Net.close_quiet(move fd) }
+            std.sys.Net.set_nonblocking(fd, true)?
+            tune_udp_bufs(fd)
+            std.os.connect_fd(fd, dests[0u64])?
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+
+            let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+            let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+            let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+            let gso_cur: i32 = 0i32
+            let wire_pkts: u64 = 0u64
+            let wire_bytes: u64 = 0u64
+            let next_fid: u32 = 0u32
+            let cpu0: f64 = read_proc_cpu_ms()
+            let t0: u64 = std.perf.now_ns()
+
+            loop {
+                let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                if now_us >= end_us { break }
+
+                for _ in 0u64..256u64 {
+                    let n: u64 = try { std.os.recv(fd, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    if n >= wavey_rt.wire.COMMON_HDR_LEN {
+                        let _ = sessions[0u64].on_datagram(now_us, rx_buf.view_range(0u64, n))
+                    }
+                }
+
+                while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+                    let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+                    stamp(mut frame_payload.view_of_mut(), next_fid)
+                    let _ = sessions[0u64].send_frame(now_us, next_fid, prio, frame_payload.view_of())
+                    next_fid += 1u32
+                }
+
+                let earliest: u64 = end_us
+                if next_fid.to_u64() < total_frames {
+                    earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us)
+                }
+                sessions[0u64].on_timer(now_us)
+                let (p, b, ng) = flush_connected_tx(fd, mut sessions[0u64], now_us, mut tx_buf, gso, gso_cur, 256u64)
+                wire_pkts += p
+                wire_bytes += b
+                gso_cur = ng
+                if sessions[0u64].next_timeout_us(now_us) is .Some(t) {
+                    earliest = min_u64(earliest, t)
+                }
+
+                let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                if earliest > now2_us {
+                    let wait_us: u64 = min_u64(earliest - now2_us, 5_000u64)
+                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                }
+            }
+
+            let wall_s: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+            let cpu_ms: f64 = read_proc_cpu_ms() - cpu0
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; () } catch { _ => () }
+            emit_tx_json(mut w, 1u64, next_fid, sessions.view_of(), wire_pkts, wire_bytes, secs, wall_s, cpu_ms)
+        } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"tx\",\"error\":\"io\"}") }
+        return
+    }
+
+    if n_dests == 4u64 {
+        try {
+            let fd0 = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+            defer { std.sys.Net.close_quiet(move fd0) }
+            std.sys.Net.set_nonblocking(fd0, true)?; tune_udp_bufs(fd0); std.os.connect_fd(fd0, dests[0u64])?
+
+            let fd1 = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+            defer { std.sys.Net.close_quiet(move fd1) }
+            std.sys.Net.set_nonblocking(fd1, true)?; tune_udp_bufs(fd1); std.os.connect_fd(fd1, dests[1u64])?
+
+            let fd2 = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+            defer { std.sys.Net.close_quiet(move fd2) }
+            std.sys.Net.set_nonblocking(fd2, true)?; tune_udp_bufs(fd2); std.os.connect_fd(fd2, dests[2u64])?
+
+            let fd3 = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+            defer { std.sys.Net.close_quiet(move fd3) }
+            std.sys.Net.set_nonblocking(fd3, true)?; tune_udp_bufs(fd3); std.os.connect_fd(fd3, dests[3u64])?
+
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+            std.sys.Poll.register_fd(mut poller, fd0.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register_fd(mut poller, fd1.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register_fd(mut poller, fd2.borrow(), std.sys.Token { raw: 3u64 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register_fd(mut poller, fd3.borrow(), std.sys.Token { raw: 4u64 }, std.sys.Interest.of(.Readable))?
+
+            let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+            let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+            let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+            let g0: i32 = 0i32; let g1: i32 = 0i32; let g2: i32 = 0i32; let g3: i32 = 0i32
+            let wire_pkts: u64 = 0u64
+            let wire_bytes: u64 = 0u64
+            let next_fid: u32 = 0u32
+            let cpu0: f64 = read_proc_cpu_ms()
+            let t0: u64 = std.perf.now_ns()
+
+            loop {
+                let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                if now_us >= end_us { break }
+
+                for _ in 0u64..128u64 {
+                    let n: u64 = try { std.os.recv(fd0, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    if n >= wavey_rt.wire.COMMON_HDR_LEN { let _ = sessions[0u64].on_datagram(now_us, rx_buf.view_range(0u64, n)) }
+                }
+                for _ in 0u64..128u64 {
+                    let n: u64 = try { std.os.recv(fd1, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    if n >= wavey_rt.wire.COMMON_HDR_LEN { let _ = sessions[1u64].on_datagram(now_us, rx_buf.view_range(0u64, n)) }
+                }
+                for _ in 0u64..128u64 {
+                    let n: u64 = try { std.os.recv(fd2, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    if n >= wavey_rt.wire.COMMON_HDR_LEN { let _ = sessions[2u64].on_datagram(now_us, rx_buf.view_range(0u64, n)) }
+                }
+                for _ in 0u64..128u64 {
+                    let n: u64 = try { std.os.recv(fd3, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    if n >= wavey_rt.wire.COMMON_HDR_LEN { let _ = sessions[3u64].on_datagram(now_us, rx_buf.view_range(0u64, n)) }
+                }
+
+                while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+                    let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+                    stamp(mut frame_payload.view_of_mut(), next_fid)
+                    for si in 0u64..4u64 {
+                        let _ = sessions[si].send_frame(now_us, next_fid, prio, frame_payload.view_of())
+                    }
+                    next_fid += 1u32
+                }
+
+                let earliest: u64 = end_us
+                if next_fid.to_u64() < total_frames {
+                    earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us)
+                }
+                sessions[0u64].on_timer(now_us)
+                let (p0, b0, ng0) = flush_connected_tx(fd0, mut sessions[0u64], now_us, mut tx_buf, gso, g0, 256u64)
+                wire_pkts += p0; wire_bytes += b0; g0 = ng0
+                sessions[1u64].on_timer(now_us)
+                let (p1, b1, ng1) = flush_connected_tx(fd1, mut sessions[1u64], now_us, mut tx_buf, gso, g1, 256u64)
+                wire_pkts += p1; wire_bytes += b1; g1 = ng1
+                sessions[2u64].on_timer(now_us)
+                let (p2, b2, ng2) = flush_connected_tx(fd2, mut sessions[2u64], now_us, mut tx_buf, gso, g2, 256u64)
+                wire_pkts += p2; wire_bytes += b2; g2 = ng2
+                sessions[3u64].on_timer(now_us)
+                let (p3, b3, ng3) = flush_connected_tx(fd3, mut sessions[3u64], now_us, mut tx_buf, gso, g3, 256u64)
+                wire_pkts += p3; wire_bytes += b3; g3 = ng3
+                for si in 0u64..4u64 {
+                    if sessions[si].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) }
+                }
+
+                let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                if earliest > now2_us {
+                    let wait_us: u64 = min_u64(earliest - now2_us, 5_000u64)
+                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                }
+            }
+
+            let wall_s: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+            let cpu_ms: f64 = read_proc_cpu_ms() - cpu0
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd0.borrow())?; () } catch { _ => () }
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd1.borrow())?; () } catch { _ => () }
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd2.borrow())?; () } catch { _ => () }
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd3.borrow())?; () } catch { _ => () }
+            emit_tx_json(mut w, 4u64, next_fid, sessions.view_of(), wire_pkts, wire_bytes, secs, wall_s, cpu_ms)
+        } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"tx\",\"error\":\"io\"}") }
+        return
+    }
+
+    // Fallback for arbitrary destination counts (2, 3, 5+): single unconnected socket.
+    try {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer { std.sys.Net.close_quiet(move fd) }
+        std.sys.Net.set_nonblocking(fd, true)?
+        tune_udp_bufs(fd)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+
+        let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let tx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+        let wire_pkts: u64 = 0u64
+        let wire_bytes: u64 = 0u64
+        let next_fid: u32 = 0u32
+        let cpu0: f64 = read_proc_cpu_ms()
+        let t0: u64 = std.perf.now_ns()
+
+        loop {
+            let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            if now_us >= end_us { break }
+            for _ in 0u64..512u64 {
+                let got_len: u64 = try { let info = std.os.recv_from_slice(fd, mut rx_buf.view_of_mut())?; info.len } catch { _ => 0u64 }
+                if got_len == 0u64 { break }
+                if got_len >= wavey_rt.wire.COMMON_HDR_LEN {
+                    if wavey_rt.wire.CommonHeader.peek_conn_id(rx_buf.view_range(0u64, got_len)) is .Some(cid) {
+                        for si in 0u64..n_dests {
+                            if cid == conn_id + si.to_u32() * 2u32 {
+                                let _ = sessions[si].on_datagram(now_us, rx_buf.view_range(0u64, got_len))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+                let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+                stamp(mut frame_payload.view_of_mut(), next_fid)
+                for si in 0u64..n_dests { let _ = sessions[si].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
+                next_fid += 1u32
+            }
+            let earliest: u64 = end_us
+            if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
+            for si in 0u64..n_dests {
+                sessions[si].on_timer(now_us)
+                let peer = dests[si]
+                for _ in 0u64..256u64 {
+                    let .Some((_, wlen)) = sessions[si].poll_transmit(now_us, mut tx_buf.view_of_mut()) else { break }
+                    let ok: bool = try { let _ = std.sys.Net.send_to(fd, peer, tx_buf.view_range(0u64, wlen))?; true } catch { _ => false }
+                    if !ok { break }
+                    wire_pkts += 1u64; wire_bytes += wlen
+                }
+                if sessions[si].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) }
+            }
+            let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            if earliest > now2_us {
+                let wait_us: u64 = min_u64(earliest - now2_us, 5_000u64)
+                let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+            }
+        }
+        let wall_s: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+        let cpu_ms: f64 = read_proc_cpu_ms() - cpu0
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; () } catch { _ => () }
+        emit_tx_json(mut w, n_dests, next_fid, sessions.view_of(), wire_pkts, wire_bytes, secs, wall_s, cpu_ms)
+    } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"tx\",\"error\":\"io\"}") }
+}
+
+priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let listen_str = arg_str(args, "--listen", "0.0.0.0:9500")
+    let rate_mbps: f64 = arg_f64(args, "--rate-mbps", 80.0)
+    let fps: u64 = arg_u64(args, "--fps", 24u64)
+    let secs: u64 = arg_u64(args, "--secs", 10u64)
+    let wait_s: u64 = arg_u64(args, "--wait-s", 20u64)
+    let latency_ms: u64 = arg_u64(args, "--latency-ms", 120u64)
+    let rtt_ms: u64 = arg_u64(args, "--rtt-ms", 0u64)
+    let fec_win: u64 = arg_u64(args, "--fec-window", 32u64)
+    let mode_s = arg_str(args, "--mode", "tsbpd")
+    let fec_s = arg_str(args, "--fec", "adaptive")
+    let encrypt: bool = arg_u64(args, "--encrypt", 0u64) != 0u64
+    let conn_id: u32 = arg_u64(args, "--conn-id", 2u64).to_u32()
+    let peer_id: u32 = arg_u64(args, "--peer-id", 1u64).to_u32()
+
+    let listen_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(listen_str)?) } catch { _ => .None }
+    let .Some(listen_addr) = listen_opt else {
+        out_line(mut w, "{\"error\":\"invalid --listen\"}")
+        return
+    }
+    let total_frames: u64 = secs * fps
+    let frame_bytes: u64 = ((rate_mbps * 1_000_000.0 / 8.0) / fps.to_f64() + 0.5).to_u64()
+    let expected_frags_default: u16 = ((frame_bytes + MTU - 1u64) / MTU).to_u16()
+
+    try {
+        let fd = std.sys.bind_udp(listen_addr)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        std.sys.Net.set_nonblocking(fd, true)?
+        tune_udp_bufs(fd)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+
+        let rx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: conn_id,
+            peer_conn_id: peer_id,
+            latency_us: latency_ms * 1_000u64,
+            max_payload: MTU,
+            max_bw_bps: 125_000_000u64,
+            pacer_quantum_us: 350u64,
+            ring_slots: 32_768u64,
+            delivery_mode: parse_mode(mode_s),
+            fec_mode: parse_fec(fec_s),
+            fec_window: fec_win.to_u16(),
+            protect_critical_frames: true,
+            crypto: make_lab_crypto(false, encrypt),
+        })
+        rx.warm_up()
+        rx.prealloc_rx()
+        if rtt_ms > 0u64 { rx.seed_rtt_us(rtt_ms * 1_000u64) }
+
+        let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let tx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+
+        let frame_got = Vec.filled(total_frames, 0u16)
+        let frame_exp = Vec.filled(total_frames, expected_frags_default)
+        let frame_sender_ts = Vec.filled(total_frames, 0u32)
+        let frame_done_us = Vec.filled(total_frames, 0u64)
+        let bad_stamps: u64 = 0u64
+        let delivered_pkts: u64 = 0u64
+        let connected: bool = false
+        let peer_addr = std.sys.SocketAddr.localhost(0u16)
+        let first_rx_ns: u64 = 0u64
+        let last_rx_ns: u64 = 0u64
+        let cpu0: f64 = 0.0
+        let t_start: u64 = std.perf.now_ns()
+        let idle_stop_ns: u64 = (latency_ms + 900u64) * 1_000_000u64
+
+        // Wait for packet 0 to learn sender peer_addr, then connect UDP socket!
+        while first_rx_ns == 0u64 {
+            let now_ns: u64 = std.perf.now_ns()
+            if now_ns - t_start > wait_s * 1_000_000_000u64 { break }
+            let info_opt: Option<std.sys.DatagramInfo> = try {
+                .Some(std.os.recv_from_slice(fd, mut rx_buf.view_of_mut())?)
+            } catch { _ => .None }
+            if info_opt is .Some(info) {
+                first_rx_ns = std.perf.now_ns()
+                last_rx_ns = first_rx_ns
+                cpu0 = read_proc_cpu_ms()
+                peer_addr = info.addr
+                connected = try { std.os.connect_fd(fd, peer_addr)?; true } catch { _ => false }
+                if info.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                    let _ = rx.on_datagram(0u64, rx_buf.view_range(0u64, info.len))
+                }
+                break
+            }
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64))? } catch { _ => 0u64 }
+        }
+
+        if first_rx_ns != 0u64 {
+            loop {
+                let now_ns: u64 = std.perf.now_ns()
+                if now_ns - last_rx_ns > idle_stop_ns { break }
+                if now_ns - first_rx_ns > (secs + 6u64) * 1_000_000_000u64 { break }
+
+                for _ in 0u64..1024u64 {
+                    let got: u64 = if connected {
+                        try { std.os.recv(fd, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                    } else {
+                        try {
+                            let info = std.os.recv_from_slice(fd, mut rx_buf.view_of_mut())?
+                            peer_addr = info.addr
+                            info.len
+                        } catch { _ => 0u64 }
+                    }
+                    if got == 0u64 { break }
+                    let cur_ns: u64 = std.perf.now_ns()
+                    last_rx_ns = cur_ns
+                    if got >= wavey_rt.wire.COMMON_HDR_LEN {
+                        let _ = rx.on_datagram((cur_ns - first_rx_ns) / 1000u64, rx_buf.view_range(0u64, got))
+                    }
+                }
+
+                let cur_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+                rx.on_timer(cur_us)
+
+                loop {
+                    let ok_opt = rx.recv_packet_with(cur_us) { m, data =>
+                        let ok: bool = check_stamp(m.frame_id, m.frag_idx, data)
+                        (m.frame_id, m.frag_count, m.sender_ts_us, ok)
+                    }
+                    let .Some((fid, fcnt, sts, ok)) = ok_opt else { break }
+                    delivered_pkts += 1u64
+                    if !ok { bad_stamps += 1u64 }
+                    let fidx: u64 = fid.to_u64()
+                    if fidx < total_frames {
+                        frame_exp[fidx] = fcnt
+                        frame_got[fidx] += 1u16
+                        frame_sender_ts[fidx] = sts
+                        frame_done_us[fidx] = cur_us
+                    }
+                }
+
+                for _ in 0u64..64u64 {
+                    let res = rx.poll_transmit(cur_us, mut tx_buf.view_of_mut())
+                    let .Some((_, wlen)) = res else { break }
+                    if connected {
+                        let _ = try { std.os.send(fd, tx_buf.view_range(0u64, wlen))? } catch { _ => 0u64 }
+                    } else {
+                        let _ = try { std.sys.Net.send_to(fd, peer_addr, tx_buf.view_range(0u64, wlen))? } catch { _ => 0u64 }
+                    }
+                }
+
+                let wait_us: u64 = match rx.next_timeout_us(cur_us) {
+                    .Some(t) => if t > cur_us { min_u64(t - cur_us, 5_000u64) } else { 0u64 },
+                    .None => 5_000u64,
+                }
+                if wait_us > 0u64 {
+                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                }
+            }
+        }
+
+        let cpu_ms: f64 = if first_rx_ns != 0u64 { read_proc_cpu_ms() - cpu0 } else { 0.0 }
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; () } catch { _ => () }
+
+        let frames_ok: u64 = 0u64
+        let has_min: bool = false
+        let min_delta: i64 = 0i64
+        let deltas = Vec.with_capacity<i64>(total_frames)
+        for f in 0u64..total_frames {
+            if frame_got[f] == frame_exp[f] && frame_exp[f] > 0u16 {
+                frames_ok += 1u64
+                let d: i64 = frame_done_us[f].to_i64() - frame_sender_ts[f].to_u64().to_i64()
+                deltas.push(d)
+                if !has_min || d < min_delta { min_delta = d; has_min = true }
+            }
+        }
+        let jitters = Vec.with_capacity<u64>(deltas.len())
+        for i in 0u64..deltas.len() {
+            let j: i64 = deltas[i] - min_delta
+            jitters.push(if j > 0i64 { j.to_u64() } else { 0u64 })
+        }
+        jitters.sort_u64()
+        let p50: f64 = if jitters.len() > 0u64 { jitters[jitters.len() >> 1u64].to_f64() / 1000.0 } else { 0.0 }
+        let p95: f64 = if jitters.len() > 0u64 { jitters[(jitters.len() * 95u64) / 100u64].to_f64() / 1000.0 } else { 0.0 }
+        let p99: f64 = if jitters.len() > 0u64 { jitters[(jitters.len() * 99u64) / 100u64].to_f64() / 1000.0 } else { 0.0 }
+        let pmax: f64 = if jitters.len() > 0u64 { jitters[jitters.len() - 1u64].to_f64() / 1000.0 } else { 0.0 }
+
+        let sr = rx.stats()
+        let frames_bad: u64 = sat_sub_u64(total_frames, frames_ok)
+        let srtt_ms: f64 = sr.srtt_us.to_f64() / 1000.0
+        let rttvar_ms: f64 = sr.rttvar_us.to_f64() / 1000.0
+        let rss: f64 = rss_mb()
+        out_line(mut w, "{\"impl\":\"blood\",\"role\":\"rx\",\"frames_total\":$total_frames,\"frames_ok\":$frames_ok,\"frames_bad\":$frames_bad,\"bad_stamps\":$bad_stamps,\"delivered_pkts\":$delivered_pkts,\"pkts_recv\":${sr.pkts_recv},\"pkts_fec_recovered\":${sr.pkts_fec_recovered},\"pkts_dropped\":${sr.pkts_dropped},\"tail_naks\":${sr.tail_naks_triggered},\"srtt_ms\":$srtt_ms,\"rttvar_ms\":$rttvar_ms,\"jit_p50_ms\":$p50,\"jit_p95_ms\":$p95,\"jit_p99_ms\":$p99,\"jit_max_ms\":$pmax,\"cpu_ms\":$cpu_ms,\"rss_mb\":$rss}")
+    } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"rx\",\"error\":\"io\"}") }
+}
+
+priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let listen_str = arg_str(args, "--listen", "0.0.0.0:9500")
+    let dest_str = arg_str(args, "--dest", "127.0.0.1:9501")
+    let secs: u64 = arg_u64(args, "--secs", 10u64)
+    let wait_s: u64 = arg_u64(args, "--wait-s", 20u64)
+    let latency_in_ms: u64 = arg_u64(args, "--latency-in-ms", 60u64)
+    let latency_out_ms: u64 = arg_u64(args, "--latency-out-ms", 120u64)
+    let rtt_in_ms: u64 = arg_u64(args, "--rtt-in-ms", 0u64)
+    let rtt_out_ms: u64 = arg_u64(args, "--rtt-out-ms", 0u64)
+    let encrypt: bool = arg_u64(args, "--encrypt", 0u64) != 0u64
+    let gso: bool = arg_u64(args, "--gso", 0u64) != 0u64
+
+    let listen_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(listen_str)?) } catch { _ => .None }
+    let .Some(listen_addr) = listen_opt else {
+        out_line(mut w, "{\"error\":\"invalid --listen\"}")
+        return
+    }
+    let dest_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(dest_str)?) } catch { _ => .None }
+    let .Some(dest_addr) = dest_opt else {
+        out_line(mut w, "{\"error\":\"invalid --dest\"}")
+        return
+    }
+
+    try {
+        let fd_in = std.sys.bind_udp(listen_addr)?
+        defer { std.sys.Net.close_quiet(move fd_in) }
+        std.sys.Net.set_nonblocking(fd_in, true)?
+        tune_udp_bufs(fd_in)
+
+        let fd_out = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer { std.sys.Net.close_quiet(move fd_out) }
+        std.sys.Net.set_nonblocking(fd_out, true)?
+        tune_udp_bufs(fd_out)
+        std.os.connect_fd(fd_out, dest_addr)?
+
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+        std.sys.Poll.register_fd(mut poller, fd_in.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, fd_out.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+
+        let in_sess = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 2u32, peer_conn_id: 1u32,
+            latency_us: latency_in_ms * 1_000u64, max_payload: MTU,
+            max_bw_bps: 250_000_000u64, pacer_quantum_us: 100u64,
+            ring_slots: 32_768u64, delivery_mode: .Immediate,
+            fec_mode: .Adaptive, fec_window: 32u16,
+            crypto: make_lab_crypto(false, encrypt),
+        })
+        let out_sess = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 1u32, peer_conn_id: 2u32,
+            latency_us: latency_out_ms * 1_000u64, max_payload: MTU,
+            max_bw_bps: 250_000_000u64, pacer_quantum_us: 100u64,
+            ring_slots: 32_768u64, delivery_mode: .Immediate,
+            fec_mode: .Adaptive, fec_window: 32u16,
+            crypto: make_lab_crypto(true, encrypt),
+        })
+        in_sess.warm_up()
+        in_sess.prealloc_rx()
+        out_sess.warm_up()
+        out_sess.prealloc_tx()
+        if rtt_in_ms > 0u64 { in_sess.seed_rtt_us(rtt_in_ms * 1_000u64) }
+        if rtt_out_ms > 0u64 { out_sess.seed_rtt_us(rtt_out_ms * 1_000u64) }
+
+        let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+        let in_connected: bool = false
+        let src_addr = std.sys.SocketAddr.localhost(0u16)
+        let first_ns: u64 = 0u64
+        let last_ns: u64 = 0u64
+        let forwarded: u64 = 0u64
+        let out_gso: i32 = 0i32
+        let cpu0: f64 = 0.0
+        let t_start: u64 = std.perf.now_ns()
+
+        while first_ns == 0u64 {
+            let now_ns: u64 = std.perf.now_ns()
+            if now_ns - t_start > wait_s * 1_000_000_000u64 { break }
+            let info_opt: Option<std.sys.DatagramInfo> = try {
+                .Some(std.os.recv_from_slice(fd_in, mut rx_buf.view_of_mut())?)
+            } catch { _ => .None }
+            if info_opt is .Some(info) {
+                first_ns = std.perf.now_ns()
+                last_ns = first_ns
+                cpu0 = read_proc_cpu_ms()
+                src_addr = info.addr
+                in_connected = try { std.os.connect_fd(fd_in, src_addr)?; true } catch { _ => false }
+                let _ = in_sess.on_datagram(0u64, rx_buf.view_range(0u64, info.len))
+                break
+            }
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64))? } catch { _ => 0u64 }
+        }
+
+        if first_ns != 0u64 {
+            loop {
+                let now_ns: u64 = std.perf.now_ns()
+                if now_ns - last_ns > (latency_out_ms + 1200u64) * 1_000_000u64 { break }
+                if now_ns - first_ns > (secs + 8u64) * 1_000_000_000u64 { break }
+
+                for _ in 0u64..1024u64 {
+                    let got: u64 = if in_connected {
+                        try { std.os.recv(fd_in, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                    } else {
+                        try {
+                            let info = std.os.recv_from_slice(fd_in, mut rx_buf.view_of_mut())?
+                            src_addr = info.addr
+                            info.len
+                        } catch { _ => 0u64 }
+                    }
+                    if got == 0u64 { break }
+                    let cns: u64 = std.perf.now_ns()
+                    last_ns = cns
+                    let _ = in_sess.on_datagram((cns - first_ns) / 1000u64, rx_buf.view_range(0u64, got))
+                }
+                for _ in 0u64..512u64 {
+                    let got: u64 = try { std.os.recv(fd_out, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                    if got == 0u64 { break }
+                    let _ = out_sess.on_datagram((std.perf.now_ns() - first_ns) / 1000u64, rx_buf.view_range(0u64, got))
+                }
+
+                let cur_us: u64 = (std.perf.now_ns() - first_ns) / 1000u64
+                in_sess.on_timer(cur_us)
+                out_sess.on_timer(cur_us)
+
+                loop {
+                    let fwd_opt = in_sess.recv_packet_with(cur_us) { m, data =>
+                        let _ = out_sess.send_unit(cur_us, m.frame_id, m.frag_idx, m.frag_count, m.priority, data)
+                        1u64
+                    }
+                    let .Some(_) = fwd_opt else { break }
+                    forwarded += 1u64
+                }
+
+                for _ in 0u64..64u64 {
+                    let res = in_sess.poll_transmit(cur_us, mut tx_buf.slice_mut(0u64, DGRAM_CAP))
+                    let .Some((_, wlen)) = res else { break }
+                    if in_connected {
+                        let _ = try { std.os.send(fd_in, tx_buf.view_range(0u64, wlen))? } catch { _ => 0u64 }
+                    } else {
+                        let _ = try { std.sys.Net.send_to(fd_in, src_addr, tx_buf.view_range(0u64, wlen))? } catch { _ => 0u64 }
+                    }
+                }
+                let (_, _, ng) = flush_connected_tx(fd_out, mut out_sess, cur_us, mut tx_buf, gso, out_gso, 256u64)
+                out_gso = ng
+
+                let earliest: u64 = cur_us + 5_000u64
+                if in_sess.next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
+                if out_sess.next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
+                if earliest > cur_us {
+                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some((earliest - cur_us) * 1000u64))? } catch { _ => 0u64 }
+                }
+            }
+        }
+
+        let cpu_ms: f64 = if first_ns != 0u64 { read_proc_cpu_ms() - cpu0 } else { 0.0 }
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd_in.borrow())?; () } catch { _ => () }
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd_out.borrow())?; () } catch { _ => () }
+        let si = in_sess.stats()
+        let so = out_sess.stats()
+        let rss: f64 = rss_mb()
+        out_line(mut w, "{\"impl\":\"blood\",\"role\":\"relay\",\"forwarded\":$forwarded,\"in_fec_rec\":${si.pkts_fec_recovered},\"in_drop\":${si.pkts_dropped},\"out_rxm\":${so.pkts_rexmit},\"out_pro\":${so.repairs_proactive_sent},\"out_carq\":${so.repairs_coded_arq_sent},\"cpu_ms\":$cpu_ms,\"rss_mb\":$rss}")
+    } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"relay\",\"error\":\"io\"}") }
+}
+
+priv struct SwarmGroup {
+    ip: str,
+    base_port: u16,
+    streams: u64,
+    rtt_ms: u64,
+    lat_ms: u64,
+}
+
+@derive(Copy)
+priv struct SwarmTxRes {
+    sent: u64 = 0u64,
+    rxm: u64 = 0u64,
+    pro: u64 = 0u64,
+    carq: u64 = 0u64,
+    wpkts: u64 = 0u64,
+    wbytes: u64 = 0u64,
+}
+
+priv struct SwarmRxRes {
+    f_tot: u64,
+    f_ok: u64,
+    bad_s: u64,
+    fec_r: u64,
+    p_drop: u64,
+    jitters: Vec<u64>,
+}
+
+/// Cross-stream connected-UDP GSO / send helper for one worker targeting one server socket.
+/// Coalesces equal-size datagrams across ALL `gs` streams into single `62 KiB` GSO super-packets!
+@inline
+@overflow(wrap)
+priv fn flush_group_tx(
+    fd: std.os.Fd,
+    mut gs: [wavey_rt.session.Session],
+    now_us: u64,
+    mut buf: Vec<u8>,
+    gso: bool,
+    cur_gso_in: i32,
+) -> (u64, u64, i32) needs { std.os.Libc } {
+    let tot_pkts: u64 = 0u64
+    let tot_bytes: u64 = 0u64
+    let cur_gso: i32 = cur_gso_in
+    let max_dg: u64 = wavey_rt.session.MAX_DATAGRAM_LEN
+
+    if !gso || !std.os.linux() {
+        for k in 0u64..gs.len {
+            gs[k].on_timer(now_us)
+            let (p, b, ng) = flush_connected_tx(fd, mut gs[k], now_us, mut buf, false, cur_gso, 64u64)
+            tot_pkts += p
+            tot_bytes += b
+            cur_gso = ng
+        }
+        return (tot_pkts, tot_bytes, cur_gso)
+    }
+
+    let pos: u64 = 0u64
+    let seg_len: u64 = 0u64
+    let batch_pkts: u64 = 0u64
+
+    for k in 0u64..gs.len {
+        gs[k].on_timer(now_us)
+        let rem: u64 = 64u64
+        while rem > 0u64 {
+            if pos + max_dg > MAX_GSO_BYTES && batch_pkts > 0u64 {
+                let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+                if want_gso != cur_gso {
+                    let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+                }
+                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+                if !ok { return (tot_pkts, tot_bytes, cur_gso) }
+                tot_pkts += batch_pkts; tot_bytes += pos
+                pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
+                continue
+            }
+            let sent_opt = gs[k].poll_transmit(now_us, mut buf.slice_mut(pos, pos + max_dg))
+            let .Some((_, wlen)) = sent_opt else { break }
+            rem -= 1u64
+            if batch_pkts == 0u64 {
+                seg_len = wlen; pos = wlen; batch_pkts = 1u64
+            } else if wlen == seg_len {
+                pos += wlen; batch_pkts += 1u64
+            } else if wlen < seg_len {
+                pos += wlen; batch_pkts += 1u64
+                let want_gso: i32 = seg_len.to_i32()
+                if want_gso != cur_gso {
+                    let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+                }
+                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+                if !ok { return (tot_pkts, tot_bytes, cur_gso) }
+                tot_pkts += batch_pkts; tot_bytes += pos
+                pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
+            } else {
+                let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+                if want_gso != cur_gso {
+                    let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+                }
+                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+                if !ok { return (tot_pkts, tot_bytes, cur_gso) }
+                tot_pkts += batch_pkts; tot_bytes += pos
+                for j in 0u64..wlen { buf[j] = buf[pos + j] }
+                seg_len = wlen; pos = wlen; batch_pkts = 1u64
+            }
+        }
+    }
+
+    if batch_pkts > 0u64 {
+        let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+        if want_gso != cur_gso {
+            let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+        }
+        let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+        if ok { tot_pkts += batch_pkts; tot_bytes += pos }
+    }
+
+    (tot_pkts, tot_bytes, cur_gso)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn swarm_tx_worker_1(
+    wid: u64,
+    workers: u64,
+    g0: SwarmGroup,
+    frame_bytes: u64,
+    fps: u64,
+    total_frames: u64,
+    frame_interval_us: u64,
+    end_us: u64,
+    pacer_q: u64,
+    fec_win: u16,
+    mode: wavey_rt.session.DeliveryMode,
+    fec: wavey_rt.session.FecMode,
+    encrypt: bool,
+    gso: bool,
+    conn_offset: u64,
+) -> SwarmTxRes needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let per0: u64 = g0.streams / workers + if wid < (g0.streams % workers) { 1u64 } else { 0u64 }
+    let port0: u16 = g0.base_port + wid.to_u16()
+    let dest0_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("${g0.ip}:$port0")?) } catch { _ => .None }
+    let .Some(dest0) = dest0_opt else { return SwarmTxRes {} }
+
+    let frame_payload = Vec.with_capacity_u8(frame_bytes)
+    for i in 0u64..frame_bytes { frame_payload.push(((i * 37u64 + i / 7u64) % 251u64).to_u8()) }
+    let gs0 = Vec.with_capacity<wavey_rt.session.Session>(per0)
+    for k in 0u64..per0 {
+        let s = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 1u32 + (k + conn_offset).to_u32() * 2u32,
+            peer_conn_id: 2u32 + (k + conn_offset).to_u32() * 2u32,
+            latency_us: g0.lat_ms * 1_000u64,
+            max_payload: MTU,
+            max_bw_bps: (500u64 * 1_000_000u64) / 8u64,
+            pacer_quantum_us: pacer_q,
+            ring_slots: 8_192u64,
+            delivery_mode: mode,
+            fec_mode: fec,
+            fec_window: fec_win,
+            protect_critical_frames: true,
+            crypto: make_lab_crypto(true, encrypt),
+        })
+        s.warm_up()
+        s.prealloc_tx()
+        if g0.rtt_ms > 0u64 { s.seed_rtt_us(g0.rtt_ms * 1_000u64) }
+        gs0.push(move s)
+    }
+
+    try {
+        let fd0 = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer { std.sys.Net.close_quiet(move fd0) }
+        std.sys.Net.set_nonblocking(fd0, true)?
+        tune_udp_bufs(fd0)
+        std.os.connect_fd(fd0, dest0)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+        std.sys.Poll.register_fd(mut poller, fd0.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+
+        let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+        let gso0: i32 = 0i32
+        let wpkts: u64 = 0u64
+        let wbytes: u64 = 0u64
+        let next_fid: u32 = 0u32
+        let t0: u64 = std.perf.now_ns()
+
+        loop {
+            let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            if now_us >= end_us { break }
+
+            for _ in 0u64..512u64 {
+                let n: u64 = try { std.os.recv(fd0, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                if n == 0u64 { break }
+                if n >= wavey_rt.wire.COMMON_HDR_LEN {
+                    if wavey_rt.wire.CommonHeader.peek_conn_id(rx_buf.view_range(0u64, n)) is .Some(cid) {
+                        if cid >= 1u32 && (cid & 1u32) == 1u32 {
+                            let idx: u64 = ((cid - 1u32) >> 1u32).to_u64()
+                            if idx >= conn_offset && idx - conn_offset < gs0.len() {
+                                let _ = gs0[idx - conn_offset].on_datagram(now_us, rx_buf.view_range(0u64, n))
+                            }
+                        }
+                    }
+                }
+            }
+
+            while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+                let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+                stamp(mut frame_payload.view_of_mut(), next_fid)
+                for k in 0u64..gs0.len() { let _ = gs0[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
+                next_fid += 1u32
+            }
+
+            let earliest: u64 = end_us
+            if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
+            let (p0, b0, ng0) = flush_group_tx(fd0, mut gs0.view_of_mut(), now_us, mut tx_buf, gso, gso0)
+            wpkts += p0; wbytes += b0; gso0 = ng0
+            for k in 0u64..gs0.len() {
+                if gs0[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) }
+            }
+
+            let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            if earliest > now2_us {
+                let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+                let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+            }
+        }
+
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd0.borrow())?; () } catch { _ => () }
+        let res = SwarmTxRes { wpkts: wpkts, wbytes: wbytes }
+        for k in 0u64..gs0.len() {
+            let st = gs0[k].stats()
+            res.sent += st.pkts_sent; res.rxm += st.pkts_rexmit
+            res.pro += st.repairs_proactive_sent; res.carq += st.repairs_coded_arq_sent
+        }
+        res
+    } catch { _ => SwarmTxRes {} }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn swarm_tx_worker_2(
+    wid: u64,
+    workers: u64,
+    g0: SwarmGroup,
+    g1: SwarmGroup,
+    frame_bytes: u64,
+    fps: u64,
+    total_frames: u64,
+    frame_interval_us: u64,
+    end_us: u64,
+    pacer_q: u64,
+    fec_win: u16,
+    mode: wavey_rt.session.DeliveryMode,
+    fec: wavey_rt.session.FecMode,
+    encrypt: bool,
+    gso: bool,
+    conn_offset: u64,
+) -> SwarmTxRes needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let per0: u64 = g0.streams / workers + if wid < (g0.streams % workers) { 1u64 } else { 0u64 }
+    let per1: u64 = g1.streams / workers + if wid < (g1.streams % workers) { 1u64 } else { 0u64 }
+    let port0: u16 = g0.base_port + wid.to_u16()
+    let port1: u16 = g1.base_port + wid.to_u16()
+    let dest0_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("${g0.ip}:$port0")?) } catch { _ => .None }
+    let dest1_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("${g1.ip}:$port1")?) } catch { _ => .None }
+    let .Some(dest0) = dest0_opt else { return SwarmTxRes {} }
+    let .Some(dest1) = dest1_opt else { return SwarmTxRes {} }
+
+    let frame_payload = Vec.with_capacity_u8(frame_bytes)
+    for i in 0u64..frame_bytes { frame_payload.push(((i * 37u64 + i / 7u64) % 251u64).to_u8()) }
+    let gs0 = Vec.with_capacity<wavey_rt.session.Session>(per0)
+    for k in 0u64..per0 {
+        let s = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 1u32 + k.to_u32() * 2u32,
+            peer_conn_id: 2u32 + k.to_u32() * 2u32,
+            latency_us: g0.lat_ms * 1_000u64, max_payload: MTU,
+            max_bw_bps: (500u64 * 1_000_000u64) / 8u64, pacer_quantum_us: pacer_q,
+            ring_slots: 8_192u64, delivery_mode: mode, fec_mode: fec, fec_window: fec_win,
+            protect_critical_frames: true, crypto: make_lab_crypto(true, encrypt),
+        })
+        s.warm_up(); s.prealloc_tx()
+        if g0.rtt_ms > 0u64 { s.seed_rtt_us(g0.rtt_ms * 1_000u64) }
+        gs0.push(move s)
+    }
+    let gs1 = Vec.with_capacity<wavey_rt.session.Session>(per1)
+    for k in 0u64..per1 {
+        let s = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 1u32 + k.to_u32() * 2u32,
+            peer_conn_id: 2u32 + k.to_u32() * 2u32,
+            latency_us: g1.lat_ms * 1_000u64, max_payload: MTU,
+            max_bw_bps: (500u64 * 1_000_000u64) / 8u64, pacer_quantum_us: pacer_q,
+            ring_slots: 8_192u64, delivery_mode: mode, fec_mode: fec, fec_window: fec_win,
+            protect_critical_frames: true, crypto: make_lab_crypto(true, encrypt),
+        })
+        s.warm_up(); s.prealloc_tx()
+        if g1.rtt_ms > 0u64 { s.seed_rtt_us(g1.rtt_ms * 1_000u64) }
+        gs1.push(move s)
+    }
+
+    try {
+        let fd0 = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer { std.sys.Net.close_quiet(move fd0) }
+        std.sys.Net.set_nonblocking(fd0, true)?; tune_udp_bufs(fd0); std.os.connect_fd(fd0, dest0)?
+
+        let fd1 = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer { std.sys.Net.close_quiet(move fd1) }
+        std.sys.Net.set_nonblocking(fd1, true)?; tune_udp_bufs(fd1); std.os.connect_fd(fd1, dest1)?
+
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+        std.sys.Poll.register_fd(mut poller, fd0.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, fd1.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+
+        let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+        let gso0: i32 = 0i32; let gso1: i32 = 0i32
+        let wpkts: u64 = 0u64; let wbytes: u64 = 0u64
+        let next_fid: u32 = 0u32
+        let t0: u64 = std.perf.now_ns()
+
+        loop {
+            let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            if now_us >= end_us { break }
+
+            for _ in 0u64..512u64 {
+                let n: u64 = try { std.os.recv(fd0, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                if n == 0u64 { break }
+                if n >= wavey_rt.wire.COMMON_HDR_LEN {
+                    if wavey_rt.wire.CommonHeader.peek_conn_id(rx_buf.view_range(0u64, n)) is .Some(cid) {
+                        if cid >= 1u32 && (cid & 1u32) == 1u32 {
+                            let idx: u64 = ((cid - 1u32) >> 1u32).to_u64()
+                            if idx >= conn_offset && idx - conn_offset < gs0.len() {
+                                let _ = gs0[idx - conn_offset].on_datagram(now_us, rx_buf.view_range(0u64, n))
+                            }
+                        }
+                    }
+                }
+            }
+            for _ in 0u64..512u64 {
+                let n: u64 = try { std.os.recv(fd1, mut rx_buf.view_of_mut())? } catch { _ => 0u64 }
+                if n == 0u64 { break }
+                if n >= wavey_rt.wire.COMMON_HDR_LEN {
+                    if wavey_rt.wire.CommonHeader.peek_conn_id(rx_buf.view_range(0u64, n)) is .Some(cid) {
+                        if cid >= 1u32 && (cid & 1u32) == 1u32 {
+                            let k: u64 = ((cid - 1u32) >> 1u32).to_u64()
+                            if k < gs1.len() { let _ = gs1[k].on_datagram(now_us, rx_buf.view_range(0u64, n)) }
+                        }
+                    }
+                }
+            }
+
+            while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+                let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+                stamp(mut frame_payload.view_of_mut(), next_fid)
+                for k in 0u64..gs0.len() { let _ = gs0[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
+                for k in 0u64..gs1.len() { let _ = gs1[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
+                next_fid += 1u32
+            }
+
+            let earliest: u64 = end_us
+            if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
+            let (p0, b0, ng0) = flush_group_tx(fd0, mut gs0.view_of_mut(), now_us, mut tx_buf, gso, gso0)
+            wpkts += p0; wbytes += b0; gso0 = ng0
+            let (p1, b1, ng1) = flush_group_tx(fd1, mut gs1.view_of_mut(), now_us, mut tx_buf, gso, gso1)
+            wpkts += p1; wbytes += b1; gso1 = ng1
+            for k in 0u64..gs0.len() { if gs0[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) } }
+            for k in 0u64..gs1.len() { if gs1[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) } }
+
+            let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            if earliest > now2_us {
+                let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+                let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+            }
+        }
+
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd0.borrow())?; () } catch { _ => () }
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd1.borrow())?; () } catch { _ => () }
+        let res = SwarmTxRes { wpkts: wpkts, wbytes: wbytes }
+        for k in 0u64..gs0.len() {
+            let st = gs0[k].stats()
+            res.sent += st.pkts_sent; res.rxm += st.pkts_rexmit
+            res.pro += st.repairs_proactive_sent; res.carq += st.repairs_coded_arq_sent
+        }
+        for k in 0u64..gs1.len() {
+            let st = gs1[k].stats()
+            res.sent += st.pkts_sent; res.rxm += st.pkts_rexmit
+            res.pro += st.repairs_proactive_sent; res.carq += st.repairs_coded_arq_sent
+        }
+        res
+    } catch { _ => SwarmTxRes {} }
+}
+
+priv fn run_swarm_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let dests_str = arg_str(args, "--dests", "127.0.0.1:10100:16")
+    let workers: u64 = arg_u64(args, "--workers", 4u64)
+    if workers == 0u64 { workers = 1u64 }
+    let rate_mbps: f64 = arg_f64(args, "--rate-mbps", 10.0)
+    let fps: u64 = arg_u64(args, "--fps", 24u64)
+    let secs: u64 = arg_u64(args, "--secs", 8u64)
+    let def_lat_ms: u64 = arg_u64(args, "--latency-ms", 60u64)
+    let def_rtt_ms: u64 = arg_u64(args, "--rtt-ms", 13u64)
+    let pacer_q: u64 = arg_u64(args, "--quantum-us", 350u64)
+    let fec_win: u16 = arg_u64(args, "--fec-window", 32u64).to_u16()
+    let mode = parse_mode(arg_str(args, "--mode", "tsbpd"))
+    let fec = parse_fec(arg_str(args, "--fec", "adaptive"))
+    let encrypt: bool = arg_u64(args, "--encrypt", 1u64) != 0u64
+    let gso: bool = arg_u64(args, "--gso", 0u64) != 0u64
+    let conn_offset: u64 = arg_u64(args, "--conn-offset", 0u64)
+
+    let groups = Vec.with_capacity<SwarmGroup>(2u64)
+    let raw_parts = dests_str.split(",")
+    for i in 0u64..raw_parts.len() {
+        let p = raw_parts[i].trim().split(":")
+        if p.len() >= 3u64 {
+            let bp: u16 = (try { std.num.parse_u64(p[1u64])? } catch { _ => 10100u64 }).to_u16()
+            let st: u64 = try { std.num.parse_u64(p[2u64])? } catch { _ => 4u64 }
+            let rm: u64 = if p.len() >= 4u64 { try { std.num.parse_u64(p[3u64])? } catch { _ => def_rtt_ms } } else { def_rtt_ms }
+            let lm: u64 = if p.len() >= 5u64 { try { std.num.parse_u64(p[4u64])? } catch { _ => def_lat_ms } } else { def_lat_ms }
+            groups.push(SwarmGroup { ip: p[0u64].clone(), base_port: bp, streams: st, rtt_ms: rm, lat_ms: lm })
+        }
+    }
+    if groups.len() == 0u64 {
+        out_line(mut w, "{\"error\":\"invalid --dests\"}")
+        return
+    }
+    let total_streams: u64 = 0u64
+    let max_lat_ms: u64 = def_lat_ms
+    let max_rtt_ms: u64 = def_rtt_ms
+    for i in 0u64..groups.len() {
+        total_streams += groups[i].streams
+        if groups[i].lat_ms > max_lat_ms { max_lat_ms = groups[i].lat_ms }
+        if groups[i].rtt_ms > max_rtt_ms { max_rtt_ms = groups[i].rtt_ms }
+    }
+    let frame_interval_us: u64 = 1_000_000u64 / fps
+    let frame_bytes: u64 = ((rate_mbps * 1_000_000.0 / 8.0) / fps.to_f64() + 0.5).to_u64()
+    let total_frames: u64 = secs * fps
+    let drain_us: u64 = max_lat_ms * 1_000u64 + max_rtt_ms * 2_000u64 + 400_000u64
+    let end_us: u64 = total_frames * frame_interval_us + drain_us
+
+    let wids = Vec.with_capacity<u64>(workers)
+    for wid in 0u64..workers { wids.push(wid) }
+    let cpu0: f64 = read_proc_cpu_ms()
+    let t0_all: u64 = std.perf.now_ns()
+
+    let results = if groups.len() == 1u64 {
+        let g0 = groups[0u64]
+        std.tasks.par_map(wids.view_of()) { wid =>
+            swarm_tx_worker_1(wid, workers, g0, frame_bytes, fps, total_frames, frame_interval_us, end_us, pacer_q, fec_win, mode, fec, encrypt, gso, conn_offset)
+        }
+    } else {
+        let g0 = groups[0u64]
+        let g1 = groups[1u64]
+        std.tasks.par_map(wids.view_of()) { wid =>
+            swarm_tx_worker_2(wid, workers, g0, g1, frame_bytes, fps, total_frames, frame_interval_us, end_us, pacer_q, fec_win, mode, fec, encrypt, gso, conn_offset)
+        }
+    }
+
+    let wall_s: f64 = (std.perf.now_ns() - t0_all).to_f64() / 1_000_000_000.0
+    let cpu_ms: f64 = read_proc_cpu_ms() - cpu0
+    let rss: f64 = rss_mb()
+    let sent: u64 = 0u64; let rxm: u64 = 0u64; let pro: u64 = 0u64; let carq: u64 = 0u64
+    let wpkts: u64 = 0u64; let wbytes: u64 = 0u64
+    for i in 0u64..results.len() {
+        let r = results[i]
+        sent += r.sent; rxm += r.rxm; pro += r.pro; carq += r.carq; wpkts += r.wpkts; wbytes += r.wbytes
+    }
+    let denom: f64 = if sent > 0u64 { sent.to_f64() } else { 1.0 }
+    let ovh_pct: f64 = 100.0 * (rxm + pro + carq).to_f64() / denom
+    let wire_mbps: f64 = (wbytes.to_f64() * 8.0) / (secs.to_f64() * 1_000_000.0)
+    out_line(mut w, "{\"impl\":\"blood\",\"role\":\"swarm-tx\",\"streams\":$total_streams,\"workers\":$workers,\"pkts_sent\":$sent,\"pkts_rexmit\":$rxm,\"repairs_pro\":$pro,\"repairs_arq\":$carq,\"overhead_pct\":$ovh_pct,\"wire_pkts\":$wpkts,\"wire_mbps\":$wire_mbps,\"wall_s\":$wall_s,\"cpu_ms\":$cpu_ms,\"rss_mb\":$rss}")
+}
+
+@inline
+priv fn drain_swarm_rx_stream(
+    mut sess: wavey_rt.session.Session,
+    cur_us: u64,
+    base: u64,
+    total_frames: u64,
+    mut frame_exp: [u16],
+    mut frame_got: [u16],
+    mut frame_sts: [u32],
+    mut frame_done: [u64],
+) -> u64 {
+    let bad_s: u64 = 0u64
+    loop {
+        let ok_opt = sess.recv_packet_with(cur_us) { m, data =>
+            (m.frame_id, m.frag_count, m.sender_ts_us, check_stamp(m.frame_id, m.frag_idx, data))
+        }
+        let .Some((fid, fcnt, sts, ok)) = ok_opt else { break }
+        if !ok { bad_s += 1u64 }
+        let fidx: u64 = fid.to_u64()
+        if fidx < total_frames {
+            let slot: u64 = base + fidx
+            frame_exp[slot] = fcnt
+            frame_got[slot] += 1u16
+            frame_sts[slot] = sts
+            frame_done[slot] = cur_us
+        }
+    }
+    bad_s
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn swarm_rx_worker(
+    wid: u64,
+    workers: u64,
+    listen_ip: str,
+    base_port: u16,
+    streams: u64,
+    total_frames: u64,
+    expected_frags_default: u16,
+    secs: u64,
+    wait_s: u64,
+    latency_ms: u64,
+    rtt_ms: u64,
+    fec_win: u16,
+    mode: wavey_rt.session.DeliveryMode,
+    fec: wavey_rt.session.FecMode,
+    encrypt: bool,
+) -> SwarmRxRes needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let per_w: u64 = streams / workers + if wid < (streams % workers) { 1u64 } else { 0u64 }
+    let port: u16 = base_port + wid.to_u16()
+    let listen_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("$listen_ip:$port")?) } catch { _ => .None }
+    let .Some(listen_addr) = listen_opt else {
+        return SwarmRxRes { f_tot: per_w * total_frames, f_ok: 0u64, bad_s: 0u64, fec_r: 0u64, p_drop: 0u64, jitters: Vec.new<u64>() }
+    }
+
+    try {
+        let fd = std.sys.bind_udp(listen_addr)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        std.sys.Net.set_nonblocking(fd, true)?
+        tune_udp_bufs(fd)
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+
+        let sessions = Vec.with_capacity<wavey_rt.session.Session>(per_w)
+        let peers = Vec.with_capacity<std.sys.SocketAddr>(per_w)
+        let has_peer = Vec.filled(per_w, false)
+        for k in 0u64..per_w {
+            let rx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+                local_conn_id: 2u32 + k.to_u32() * 2u32,
+                peer_conn_id: 1u32 + k.to_u32() * 2u32,
+                latency_us: latency_ms * 1_000u64, max_payload: MTU,
+                max_bw_bps: 125_000_000u64, pacer_quantum_us: 350u64,
+                ring_slots: 8_192u64, delivery_mode: mode, fec_mode: fec, fec_window: fec_win,
+                protect_critical_frames: true, crypto: make_lab_crypto(false, encrypt),
+            })
+            rx.warm_up(); rx.prealloc_rx()
+            if rtt_ms > 0u64 { rx.seed_rtt_us(rtt_ms * 1_000u64) }
+            sessions.push(move rx)
+            peers.push(std.sys.SocketAddr.localhost(0u16))
+        }
+
+        let flat_n: u64 = per_w * total_frames
+        let frame_got = Vec.filled(flat_n, 0u16)
+        let frame_exp = Vec.filled(flat_n, expected_frags_default)
+        let frame_sts = Vec.filled(flat_n, 0u32)
+        let frame_done = Vec.filled(flat_n, 0u64)
+
+        let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let tx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+        let bad_stamps: u64 = 0u64
+        let first_rx_ns: u64 = 0u64
+        let last_rx_ns: u64 = 0u64
+        let t_start: u64 = std.perf.now_ns()
+        let idle_stop_ns: u64 = (latency_ms + 1100u64) * 1_000_000u64
+
+        loop {
+            let now_ns: u64 = std.perf.now_ns()
+            if first_rx_ns != 0u64 {
+                if now_ns - last_rx_ns > idle_stop_ns { break }
+                if now_ns - first_rx_ns > (secs + 7u64) * 1_000_000_000u64 { break }
+            } else if now_ns - t_start > wait_s * 1_000_000_000u64 {
+                break
+            }
+
+            for _ in 0u64..1024u64 {
+                let info_opt: Option<std.sys.DatagramInfo> = try {
+                    .Some(std.os.recv_from_slice(fd, mut rx_buf.view_of_mut())?)
+                } catch { _ => .None }
+                let .Some(info) = info_opt else { break }
+                if info.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                    if wavey_rt.wire.CommonHeader.peek_conn_id(rx_buf.view_range(0u64, info.len)) is .Some(cid) {
+                        if cid >= 2u32 && (cid & 1u32) == 0u32 {
+                            let k: u64 = ((cid - 2u32) >> 1u32).to_u64()
+                            if k < per_w {
+                                let cns: u64 = std.perf.now_ns()
+                                if first_rx_ns == 0u64 { first_rx_ns = cns }
+                                last_rx_ns = cns
+                                peers[k] = info.addr
+                                has_peer[k] = true
+                                let _ = sessions[k].on_datagram((cns - first_rx_ns) / 1000u64, rx_buf.view_range(0u64, info.len))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if first_rx_ns != 0u64 {
+                let cur_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+                let earliest: u64 = cur_us + 2_000u64
+                for k in 0u64..per_w {
+                    sessions[k].on_timer(cur_us)
+                    let base: u64 = k * total_frames
+                    bad_stamps += drain_swarm_rx_stream(
+                        mut sessions[k], cur_us, base, total_frames,
+                        mut frame_exp.view_of_mut(), mut frame_got.view_of_mut(),
+                        mut frame_sts.view_of_mut(), mut frame_done.view_of_mut(),
+                    )
+                    if has_peer[k] {
+                        let peer = peers[k]
+                        for _ in 0u64..32u64 {
+                            let res = sessions[k].poll_transmit(cur_us, mut tx_buf.view_of_mut())
+                            let .Some((_, wlen)) = res else { break }
+                            let _ = try { std.sys.Net.send_to(fd, peer, tx_buf.view_range(0u64, wlen))? } catch { _ => 0u64 }
+                        }
+                    }
+                    if sessions[k].next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
+                }
+                let now2_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+                if earliest > now2_us {
+                    let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                }
+            } else {
+                let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64))? } catch { _ => 0u64 }
+            }
+        }
+
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; () } catch { _ => () }
+        let frames_ok: u64 = 0u64
+        let jitters = Vec.with_capacity<u64>(flat_n)
+        for k in 0u64..per_w {
+            let base: u64 = k * total_frames
+            let deltas = Vec.with_capacity<i64>(total_frames)
+            let has_min: bool = false
+            let min_d: i64 = 0i64
+            for f in 0u64..total_frames {
+                let slot: u64 = base + f
+                if frame_got[slot] == frame_exp[slot] && frame_exp[slot] > 0u16 {
+                    frames_ok += 1u64
+                    let d: i64 = frame_done[slot].to_i64() - frame_sts[slot].to_u64().to_i64()
+                    deltas.push(d)
+                    if !has_min || d < min_d { min_d = d; has_min = true }
+                }
+            }
+            for i in 0u64..deltas.len() {
+                let j: i64 = deltas[i] - min_d
+                jitters.push(if j > 0i64 { j.to_u64() } else { 0u64 })
+            }
+        }
+        let fec_r: u64 = 0u64; let p_drop: u64 = 0u64
+        for k in 0u64..per_w {
+            let st = sessions[k].stats()
+            fec_r += st.pkts_fec_recovered; p_drop += st.pkts_dropped
+        }
+        SwarmRxRes { f_tot: flat_n, f_ok: frames_ok, bad_s: bad_stamps, fec_r: fec_r, p_drop: p_drop, jitters: move jitters }
+    } catch { _ => SwarmRxRes { f_tot: per_w * total_frames, f_ok: 0u64, bad_s: 0u64, fec_r: 0u64, p_drop: 0u64, jitters: Vec.new<u64>() } }
+}
+
+priv fn run_swarm_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let listen_ip = arg_str(args, "--listen-ip", "0.0.0.0")
+    let base_port: u16 = arg_u64(args, "--base-port", 10100u64).to_u16()
+    let streams: u64 = arg_u64(args, "--streams", 16u64)
+    let workers: u64 = arg_u64(args, "--workers", 4u64)
+    if workers == 0u64 { workers = 1u64 }
+    let rate_mbps: f64 = arg_f64(args, "--rate-mbps", 10.0)
+    let fps: u64 = arg_u64(args, "--fps", 24u64)
+    let secs: u64 = arg_u64(args, "--secs", 8u64)
+    let wait_s: u64 = arg_u64(args, "--wait-s", 20u64)
+    let latency_ms: u64 = arg_u64(args, "--latency-ms", 60u64)
+    let rtt_ms: u64 = arg_u64(args, "--rtt-ms", 13u64)
+    let fec_win: u16 = arg_u64(args, "--fec-window", 32u64).to_u16()
+    let mode = parse_mode(arg_str(args, "--mode", "tsbpd"))
+    let fec = parse_fec(arg_str(args, "--fec", "adaptive"))
+    let encrypt: bool = arg_u64(args, "--encrypt", 1u64) != 0u64
+
+    let total_frames: u64 = secs * fps
+    let frame_bytes: u64 = ((rate_mbps * 1_000_000.0 / 8.0) / fps.to_f64() + 0.5).to_u64()
+    let expected_frags_default: u16 = ((frame_bytes + MTU - 1u64) / MTU).to_u16()
+
+    let wids = Vec.with_capacity<u64>(workers)
+    for wid in 0u64..workers { wids.push(wid) }
+    let cpu0: f64 = read_proc_cpu_ms()
+    let t0_all: u64 = std.perf.now_ns()
+
+    let results = std.tasks.par_map(wids.view_of()) { wid =>
+        swarm_rx_worker(wid, workers, listen_ip, base_port, streams, total_frames, expected_frags_default, secs, wait_s, latency_ms, rtt_ms, fec_win, mode, fec, encrypt)
+    }
+
+    let wall_s: f64 = (std.perf.now_ns() - t0_all).to_f64() / 1_000_000_000.0
+    let cpu_ms: f64 = read_proc_cpu_ms() - cpu0
+    let rss: f64 = rss_mb()
+    let f_tot: u64 = 0u64; let f_ok: u64 = 0u64; let bad_s: u64 = 0u64; let fec_r: u64 = 0u64; let p_drop: u64 = 0u64
+    let all_jit = Vec.with_capacity<u64>(streams * total_frames)
+    for i in 0u64..results.len() {
+        f_tot += results[i].f_tot
+        f_ok += results[i].f_ok
+        bad_s += results[i].bad_s
+        fec_r += results[i].fec_r
+        p_drop += results[i].p_drop
+        for j in 0u64..results[i].jitters.len() { all_jit.push(results[i].jitters[j]) }
+    }
+    all_jit.sort_u64()
+    let p50: f64 = if all_jit.len() > 0u64 { all_jit[all_jit.len() >> 1u64].to_f64() / 1000.0 } else { 0.0 }
+    let p95: f64 = if all_jit.len() > 0u64 { all_jit[(all_jit.len() * 95u64) / 100u64].to_f64() / 1000.0 } else { 0.0 }
+    let p99: f64 = if all_jit.len() > 0u64 { all_jit[(all_jit.len() * 99u64) / 100u64].to_f64() / 1000.0 } else { 0.0 }
+    let pmax: f64 = if all_jit.len() > 0u64 { all_jit[all_jit.len() - 1u64].to_f64() / 1000.0 } else { 0.0 }
+    let f_bad: u64 = sat_sub_u64(f_tot, f_ok)
+    out_line(mut w, "{\"impl\":\"blood\",\"role\":\"swarm-rx\",\"streams\":$streams,\"workers\":$workers,\"frames_total\":$f_tot,\"frames_ok\":$f_ok,\"frames_bad\":$f_bad,\"bad_stamps\":$bad_s,\"pkts_fec_recovered\":$fec_r,\"pkts_dropped\":$p_drop,\"jit_p50_ms\":$p50,\"jit_p95_ms\":$p95,\"jit_p99_ms\":$p99,\"jit_max_ms\":$pmax,\"wall_s\":$wall_s,\"cpu_ms\":$cpu_ms,\"rss_mb\":$rss}")
+}
+
+pub fn dispatch(mut w: std.io.StdoutWriter, cmd: str, args: [str]) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    if cmd == "wan-tx" {
+        run_tx(mut w, args)
+    } else if cmd == "wan-rx" {
+        run_rx(mut w, args)
+    } else if cmd == "wan-relay" {
+        run_relay(mut w, args)
+    } else if cmd == "wan-swarm-tx" {
+        run_swarm_tx(mut w, args)
+    } else if cmd == "wan-swarm-rx" {
+        run_swarm_rx(mut w, args)
+    }
+}

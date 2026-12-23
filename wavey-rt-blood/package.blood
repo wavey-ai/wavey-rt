@@ -1,4 +1,5 @@
 Package {
     name: "wavey_rt"
     entry: "wavey_rt.main"
+    ffi: .Some { value: Ffi { symbols: ["setsockopt", "connect", "send", "recv", "recvfrom"] } }
 }

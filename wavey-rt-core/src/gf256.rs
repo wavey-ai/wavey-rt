@@ -107,15 +107,24 @@ pub fn mul_add(dst: &mut [u8], src: &[u8], coeff: u8) {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 checked at runtime.
+        #[cfg(target_feature = "avx2")]
+        {
+            // SAFETY: AVX2 enabled at compile time.
             unsafe { mul_add_avx2(dst, src, coeff) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("ssse3") {
-            // SAFETY: SSSE3 checked at runtime.
-            unsafe { mul_add_ssse3(dst, src, coeff) };
-            return;
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 checked at runtime.
+                unsafe { mul_add_avx2(dst, src, coeff) };
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 checked at runtime.
+                unsafe { mul_add_ssse3(dst, src, coeff) };
+                return;
+            }
         }
     }
     #[allow(unreachable_code)]
@@ -140,15 +149,24 @@ pub fn mul_assign(dst: &mut [u8], coeff: u8) {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 checked at runtime.
+        #[cfg(target_feature = "avx2")]
+        {
+            // SAFETY: AVX2 enabled at compile time.
             unsafe { mul_assign_avx2(dst, coeff) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("ssse3") {
-            // SAFETY: SSSE3 checked at runtime.
-            unsafe { mul_assign_ssse3(dst, coeff) };
-            return;
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 checked at runtime.
+                unsafe { mul_assign_avx2(dst, coeff) };
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 checked at runtime.
+                unsafe { mul_assign_ssse3(dst, coeff) };
+                return;
+            }
         }
     }
     #[allow(unreachable_code)]
@@ -180,15 +198,24 @@ pub fn mul_copy(dst: &mut [u8], src: &[u8], coeff: u8) {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 checked at runtime.
+        #[cfg(target_feature = "avx2")]
+        {
+            // SAFETY: AVX2 enabled at compile time.
             unsafe { mul_copy_avx2(dst, src, coeff) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("ssse3") {
-            // SAFETY: SSSE3 checked at runtime.
-            unsafe { mul_copy_ssse3(dst, src, coeff) };
-            return;
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 checked at runtime.
+                unsafe { mul_copy_avx2(dst, src, coeff) };
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 checked at runtime.
+                unsafe { mul_copy_ssse3(dst, src, coeff) };
+                return;
+            }
         }
     }
     #[allow(unreachable_code)]
@@ -240,6 +267,16 @@ pub fn mul_add_4(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        #[cfg(target_feature = "avx2")]
+        {
+            // SAFETY: AVX2 enabled at compile time.
+            unsafe {
+                mul_add_2_avx2(dst, &s0[..len], c0, &s1[..len], c1);
+                mul_add_2_avx2(dst, &s2[..len], c2, &s3[..len], c3);
+            }
+            return;
+        }
+        #[cfg(not(target_feature = "avx2"))]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 checked at runtime.
             unsafe {
@@ -300,6 +337,27 @@ pub fn mul_copy_4(
             )
         };
         return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        #[cfg(target_feature = "avx2")]
+        {
+            // SAFETY: AVX2 enabled at compile time.
+            unsafe {
+                mul_copy_2_avx2(dst, &s0[..len], c0, &s1[..len], c1);
+                mul_add_2_avx2(dst, &s2[..len], c2, &s3[..len], c3);
+            }
+            return;
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked at runtime.
+            unsafe {
+                mul_copy_2_avx2(dst, &s0[..len], c0, &s1[..len], c1);
+                mul_add_2_avx2(dst, &s2[..len], c2, &s3[..len], c3);
+            }
+            return;
+        }
     }
     #[allow(unreachable_code)]
     {
@@ -1082,6 +1140,87 @@ unsafe fn mul_copy_avx2(dst: &mut [u8], src: &[u8], coeff: u8) {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
+unsafe fn mul_copy_2_avx2(dst: &mut [u8], s0: &[u8], c0: u8, s1: &[u8], c1: u8) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let len = dst.len();
+    let lo0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+        MUL_LO[c0 as usize].as_ptr() as *const __m128i
+    ));
+    let hi0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+        MUL_HI[c0 as usize].as_ptr() as *const __m128i
+    ));
+    let lo1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+        MUL_LO[c1 as usize].as_ptr() as *const __m128i
+    ));
+    let hi1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(
+        MUL_HI[c1 as usize].as_ptr() as *const __m128i
+    ));
+    let mask = _mm256_set1_epi8(0x0F);
+
+    let mut dp = dst.as_mut_ptr();
+    let mut p0 = s0.as_ptr();
+    let mut p1 = s1.as_ptr();
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        let a0 = _mm256_loadu_si256(p0 as *const __m256i);
+        let a1 = _mm256_loadu_si256(p0.add(32) as *const __m256i);
+        let b0 = _mm256_loadu_si256(p1 as *const __m256i);
+        let b1 = _mm256_loadu_si256(p1.add(32) as *const __m256i);
+        let r0a = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo0, _mm256_and_si256(a0, mask)),
+            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(a0, 4), mask)),
+        );
+        let r0b = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo0, _mm256_and_si256(a1, mask)),
+            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(a1, 4), mask)),
+        );
+        let r1a = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo1, _mm256_and_si256(b0, mask)),
+            _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(b0, 4), mask)),
+        );
+        let r1b = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo1, _mm256_and_si256(b1, mask)),
+            _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(b1, 4), mask)),
+        );
+        _mm256_storeu_si256(dp as *mut __m256i, _mm256_xor_si256(r0a, r1a));
+        _mm256_storeu_si256(dp.add(32) as *mut __m256i, _mm256_xor_si256(r0b, r1b));
+        dp = dp.add(64);
+        p0 = p0.add(64);
+        p1 = p1.add(64);
+        i += 64;
+    }
+
+    while i + 32 <= len {
+        let a = _mm256_loadu_si256(p0 as *const __m256i);
+        let b = _mm256_loadu_si256(p1 as *const __m256i);
+        let r0 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo0, _mm256_and_si256(a, mask)),
+            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(a, 4), mask)),
+        );
+        let r1 = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo1, _mm256_and_si256(b, mask)),
+            _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(b, 4), mask)),
+        );
+        _mm256_storeu_si256(dp as *mut __m256i, _mm256_xor_si256(r0, r1));
+        dp = dp.add(32);
+        p0 = p0.add(32);
+        p1 = p1.add(32);
+        i += 32;
+    }
+
+    if i < len {
+        mul_copy_scalar(&mut dst[i..], &s0[i..], c0);
+        mul_add_scalar(&mut dst[i..], &s1[i..], c1);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
 unsafe fn mul_add_2_avx2(dst: &mut [u8], s0: &[u8], c0: u8, s1: &[u8], c1: u8) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
@@ -1107,6 +1246,37 @@ unsafe fn mul_add_2_avx2(dst: &mut [u8], s0: &[u8], c0: u8, s1: &[u8], c1: u8) {
     let mut p0 = s0.as_ptr();
     let mut p1 = s1.as_ptr();
     let mut i = 0usize;
+
+    while i + 64 <= len {
+        let d0 = _mm256_loadu_si256(dp as *const __m256i);
+        let d1 = _mm256_loadu_si256(dp.add(32) as *const __m256i);
+        let a0 = _mm256_loadu_si256(p0 as *const __m256i);
+        let a1 = _mm256_loadu_si256(p0.add(32) as *const __m256i);
+        let b0 = _mm256_loadu_si256(p1 as *const __m256i);
+        let b1 = _mm256_loadu_si256(p1.add(32) as *const __m256i);
+        let r0a = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo0, _mm256_and_si256(a0, mask)),
+            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(a0, 4), mask)),
+        );
+        let r0b = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo0, _mm256_and_si256(a1, mask)),
+            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(a1, 4), mask)),
+        );
+        let r1a = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo1, _mm256_and_si256(b0, mask)),
+            _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(b0, 4), mask)),
+        );
+        let r1b = _mm256_xor_si256(
+            _mm256_shuffle_epi8(lo1, _mm256_and_si256(b1, mask)),
+            _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(b1, 4), mask)),
+        );
+        _mm256_storeu_si256(dp as *mut __m256i, _mm256_xor_si256(d0, _mm256_xor_si256(r0a, r1a)));
+        _mm256_storeu_si256(dp.add(32) as *mut __m256i, _mm256_xor_si256(d1, _mm256_xor_si256(r0b, r1b)));
+        dp = dp.add(64);
+        p0 = p0.add(64);
+        p1 = p1.add(64);
+        i += 64;
+    }
 
     while i + 32 <= len {
         let mut d = _mm256_loadu_si256(dp as *const __m256i);
