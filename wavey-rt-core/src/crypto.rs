@@ -7,9 +7,20 @@
 //! - **Single-pass AES-256-GCM** AEAD (128-bit post-quantum symmetric security)
 //!   over wire header AAD + payload with per-path nonce separation, cached
 //!   expanded key schedules, and authenticated preconfigured-key hellos.
+//!
+//! # AEAD backends
+//!
+//! The per-packet AES-256-GCM runs on one of three interchangeable backends
+//! (same key, nonce, AAD and tag layout: the wire bytes are identical):
+//!
+//! | build                                             | backend                    |
+//! |---------------------------------------------------|----------------------------|
+//! | `fast-aead` (default), `x86_64`                   | `ring` (stitched AES-NI / VAES + VPCLMULQDQ assembly) |
+//! | `fast-aead` (default), `aarch64` Linux and macOS  | `aws-lc-rs` (stitched ARMv8 AES + PMULL assembly) for payloads of 768 B and more, `aes-gcm` below |
+//! | any other target, or `--no-default-features`      | RustCrypto `aes-gcm` (pure Rust, two passes)          |
+//!
+//! [`AEAD_BACKEND`] names the one compiled in.
 
-use aes_gcm::aead::KeyInit;
-use aes_gcm::{AeadInOut, Aes256Gcm};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use fips204::ml_dsa_65;
@@ -23,6 +34,340 @@ use zeroize::Zeroize;
 
 /// AES-256-GCM authentication tag size in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
+
+/// Name of the AES-256-GCM backend compiled into this build:
+/// `"ring"`, `"aws-lc-rs"` or `"aes-gcm"` (pure Rust).
+pub const AEAD_BACKEND: &str = aead::NAME;
+
+/// Pure-Rust AES-256-GCM (RustCrypto `aes-gcm`): the fallback backend, and the
+/// reference the assembly backends are cross-checked against in the tests.
+#[cfg_attr(
+    all(
+        feature = "fast-aead",
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+        )
+    ),
+    allow(dead_code)
+)]
+mod aead_portable {
+    use super::AEAD_TAG_LEN;
+    use aes_gcm::aead::inout::InOutBuf;
+    use aes_gcm::aead::KeyInit;
+    use aes_gcm::{AeadInOut, Aes256Gcm};
+
+    pub(super) const NAME: &str = "aes-gcm";
+
+    #[derive(Clone)]
+    pub(super) struct Key(Aes256Gcm);
+
+    impl Key {
+        pub(super) fn new(key: &[u8; 32]) -> Self {
+            Self(Aes256Gcm::new(key.into()))
+        }
+
+        #[inline]
+        pub(super) fn seal(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            plain: &[u8],
+            out: &mut [u8],
+        ) -> [u8; AEAD_TAG_LEN] {
+            let buf = InOutBuf::new(plain, out).expect("len match");
+            self.0
+                .encrypt_inout_detached(&nonce.into(), aad, buf)
+                .expect("AES-256-GCM encrypt")
+                .into()
+        }
+
+        #[inline]
+        pub(super) fn seal_in_place(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            payload: &mut [u8],
+        ) -> [u8; AEAD_TAG_LEN] {
+            self.0
+                .encrypt_inout_detached(&nonce.into(), aad, payload.into())
+                .expect("AES-256-GCM encrypt")
+                .into()
+        }
+
+        #[inline]
+        pub(super) fn open(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            cipher: &[u8],
+            out: &mut [u8],
+            tag: &[u8; AEAD_TAG_LEN],
+        ) -> bool {
+            let buf = InOutBuf::new(cipher, out).expect("len match");
+            self.0
+                .decrypt_inout_detached(&nonce.into(), aad, buf, &(*tag).into())
+                .is_ok()
+        }
+
+        #[inline]
+        pub(super) fn open_in_place(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            payload: &mut [u8],
+            tag: &[u8; AEAD_TAG_LEN],
+        ) -> bool {
+            self.0
+                .decrypt_inout_detached(&nonce.into(), aad, payload.into(), &(*tag).into())
+                .is_ok()
+        }
+    }
+}
+
+/// `ring` AES-256-GCM for x86_64: one stitched AES-CTR + GHASH pass in
+/// assembly (AES-NI + PCLMULQDQ, or VAES + VPCLMULQDQ on AVX2 where the CPU has
+/// them, e.g. Zen 3). `ring` seals and opens in place only, so the out-of-place
+/// calls pay one `copy_from_slice` of the payload first.
+#[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
+mod aead_ring {
+    use super::AEAD_TAG_LEN;
+    use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
+
+    pub(super) const NAME: &str = "ring";
+
+    #[derive(Clone)]
+    pub(super) struct Key(LessSafeKey);
+
+    impl Key {
+        pub(super) fn new(key: &[u8; 32]) -> Self {
+            Self(LessSafeKey::new(
+                UnboundKey::new(&AES_256_GCM, key).expect("AES-256-GCM key"),
+            ))
+        }
+
+        #[inline]
+        pub(super) fn seal(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            plain: &[u8],
+            out: &mut [u8],
+        ) -> [u8; AEAD_TAG_LEN] {
+            out.copy_from_slice(plain);
+            self.seal_in_place(nonce, aad, out)
+        }
+
+        #[inline]
+        pub(super) fn seal_in_place(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            payload: &mut [u8],
+        ) -> [u8; AEAD_TAG_LEN] {
+            let tag = self
+                .0
+                .seal_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    payload,
+                )
+                .expect("AES-256-GCM encrypt");
+            let mut t = [0u8; AEAD_TAG_LEN];
+            t.copy_from_slice(tag.as_ref());
+            t
+        }
+
+        #[inline]
+        pub(super) fn open(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            cipher: &[u8],
+            out: &mut [u8],
+            tag: &[u8; AEAD_TAG_LEN],
+        ) -> bool {
+            out.copy_from_slice(cipher);
+            self.open_in_place(nonce, aad, out, tag)
+        }
+
+        #[inline]
+        pub(super) fn open_in_place(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            payload: &mut [u8],
+            tag: &[u8; AEAD_TAG_LEN],
+        ) -> bool {
+            self.0
+                .open_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    Tag::from(*tag),
+                    payload,
+                    0..,
+                )
+                .is_ok()
+        }
+    }
+}
+
+/// `aws-lc-rs` AES-256-GCM for aarch64: one stitched AES-CTR + GHASH pass in
+/// assembly (ARMv8 AES + PMULL), truly out of place for the slab <-> datagram
+/// calls (`seal_out_of_place_scatter` / `open_separate_gather`).
+///
+/// Its per-call fixed cost (the `EVP_AEAD` layer) is about 25 ns higher than
+/// the pure-Rust backend's, so it only wins on large payloads: measured on an
+/// Apple M4 it is 1.2x faster at 1316 B but 1.6-2x slower at 48-256 B, with the
+/// crossover between 640 and 1024 B. Payloads below [`FAST_MIN_LEN`] (feedback,
+/// audio, short tails) therefore stay on the pure-Rust backend; both produce
+/// the same bytes, so the split is invisible on the wire.
+#[cfg(all(
+    feature = "fast-aead",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod aead_aws_lc {
+    use super::AEAD_TAG_LEN;
+    use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use std::sync::Arc;
+
+    pub(super) const NAME: &str = "aws-lc-rs";
+
+    /// Smallest payload sealed / opened by aws-lc-rs; shorter ones use the
+    /// pure-Rust backend (see the module comment for the measurement).
+    pub(super) const FAST_MIN_LEN: usize = 768;
+
+    /// `LessSafeKey` owns a heap `EVP_AEAD_CTX` and is not `Clone`; it is
+    /// immutable and `Send + Sync`, so clones of a session's crypto share it.
+    #[derive(Clone)]
+    pub(super) struct Key {
+        fast: Arc<LessSafeKey>,
+        small: super::aead_portable::Key,
+    }
+
+    impl Key {
+        pub(super) fn new(key: &[u8; 32]) -> Self {
+            Self {
+                fast: Arc::new(LessSafeKey::new(
+                    UnboundKey::new(&AES_256_GCM, key).expect("AES-256-GCM key"),
+                )),
+                small: super::aead_portable::Key::new(key),
+            }
+        }
+
+        #[inline]
+        pub(super) fn seal(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            plain: &[u8],
+            out: &mut [u8],
+        ) -> [u8; AEAD_TAG_LEN] {
+            if plain.len() < FAST_MIN_LEN {
+                return self.small.seal(nonce, aad, plain, out);
+            }
+            let mut tag = [0u8; AEAD_TAG_LEN];
+            self.fast
+                .seal_out_of_place_scatter(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    plain,
+                    out,
+                    &[],
+                    &mut tag,
+                )
+                .expect("AES-256-GCM encrypt");
+            tag
+        }
+
+        #[inline]
+        pub(super) fn seal_in_place(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            payload: &mut [u8],
+        ) -> [u8; AEAD_TAG_LEN] {
+            if payload.len() < FAST_MIN_LEN {
+                return self.small.seal_in_place(nonce, aad, payload);
+            }
+            let tag = self
+                .fast
+                .seal_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    payload,
+                )
+                .expect("AES-256-GCM encrypt");
+            let mut t = [0u8; AEAD_TAG_LEN];
+            t.copy_from_slice(tag.as_ref());
+            t
+        }
+
+        #[inline]
+        pub(super) fn open(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            cipher: &[u8],
+            out: &mut [u8],
+            tag: &[u8; AEAD_TAG_LEN],
+        ) -> bool {
+            if cipher.len() < FAST_MIN_LEN {
+                return self.small.open(nonce, aad, cipher, out, tag);
+            }
+            self.fast
+                .open_separate_gather(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    cipher,
+                    tag,
+                    out,
+                )
+                .is_ok()
+        }
+
+        #[inline]
+        pub(super) fn open_in_place(
+            &self,
+            nonce: [u8; 12],
+            aad: &[u8],
+            payload: &mut [u8],
+            tag: &[u8; AEAD_TAG_LEN],
+        ) -> bool {
+            if payload.len() < FAST_MIN_LEN {
+                return self.small.open_in_place(nonce, aad, payload, tag);
+            }
+            self.fast
+                .open_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(aad),
+                    tag,
+                    payload,
+                )
+                .is_ok()
+        }
+    }
+}
+
+#[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
+use aead_ring as aead;
+
+#[cfg(all(
+    feature = "fast-aead",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos")
+))]
+use aead_aws_lc as aead;
+
+#[cfg(not(all(
+    feature = "fast-aead",
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    )
+)))]
+use aead_portable as aead;
 
 /// FIPS 203 ML-KEM-768 encapsulation (public) key length in bytes.
 pub const MLKEM768_EK_LEN: usize = ml_kem_768::EK_LEN;
@@ -376,8 +721,8 @@ fn derive_hybrid_aes256(
 pub struct SessionCrypto {
     tx_hello: [u8; 32],
     rx_hello: [u8; 32],
-    tx: Aes256Gcm,
-    rx: Aes256Gcm,
+    tx: aead::Key,
+    rx: aead::Key,
 }
 
 impl Drop for SessionCrypto {
@@ -403,8 +748,8 @@ impl SessionCrypto {
         };
         let tx_hello = hello(&tx_key, &rx_key);
         let rx_hello = hello(&rx_key, &tx_key);
-        let tx = Aes256Gcm::new(&tx_key.into());
-        let rx = Aes256Gcm::new(&rx_key.into());
+        let tx = aead::Key::new(&tx_key);
+        let rx = aead::Key::new(&rx_key);
         tx_key.zeroize();
         rx_key.zeroize();
         Self {
@@ -441,6 +786,8 @@ impl SessionCrypto {
 
     /// Encrypts `plain` directly into `out` in a single pass (zero intermediate
     /// `copy_from_slice`) and returns the 16-byte GCM tag.
+    ///
+    /// Panics if `plain` and `out` differ in length.
     #[inline]
     pub fn encrypt_into(
         &self,
@@ -451,17 +798,10 @@ impl SessionCrypto {
         plain: &[u8],
         out: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
-        debug_assert_eq!(plain.len(), out.len());
+        assert_eq!(plain.len(), out.len());
         let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
         nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
-        let buf = aes_gcm::aead::inout::InOutBuf::new(plain, out).expect("len match");
-        let tag = self
-            .tx
-            .encrypt_inout_detached(&nonce_bytes.into(), aad, buf)
-            .expect("AES-256-GCM encrypt");
-        let mut t = [0u8; AEAD_TAG_LEN];
-        t.copy_from_slice(tag.as_slice());
-        t
+        self.tx.seal(nonce_bytes, aad, plain, out)
     }
 
     /// Encrypts `payload` in place and returns the 16-byte GCM tag.
@@ -478,17 +818,18 @@ impl SessionCrypto {
         let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
         // Each authenticated media path has a separate nonce space.
         nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
-        let tag = self
-            .tx
-            .encrypt_inout_detached(&nonce_bytes.into(), aad, payload.into())
-            .expect("AES-256-GCM encrypt");
-        let mut out = [0u8; AEAD_TAG_LEN];
-        out.copy_from_slice(tag.as_slice());
-        out
+        self.tx.seal_in_place(nonce_bytes, aad, payload)
     }
 
     /// Decrypts `cipher` directly into `out` in a single pass (zero intermediate
     /// `copy_from_slice`) and authenticates `aad` and `tag`.
+    ///
+    /// Returns `false` if authentication fails. `out` then never holds the
+    /// unauthenticated plaintext: depending on the backend it is left as it was
+    /// or zeroed, so pass a buffer whose previous contents are not needed (the
+    /// session passes a free slab slot).
+    ///
+    /// Panics if `cipher` and `out` differ in length.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn decrypt_into(
@@ -501,16 +842,17 @@ impl SessionCrypto {
         out: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        debug_assert_eq!(cipher.len(), out.len());
+        assert_eq!(cipher.len(), out.len());
         let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
         nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
-        let buf = aes_gcm::aead::inout::InOutBuf::new(cipher, out).expect("len match");
-        self.rx
-            .decrypt_inout_detached(&nonce_bytes.into(), aad, buf, &(*tag).into())
-            .is_ok()
+        self.rx.open(nonce_bytes, aad, cipher, out, tag)
     }
 
     /// Decrypts and authenticates `payload` in place against `aad` and `tag`.
+    ///
+    /// Returns `false` if authentication fails; `payload` is then either the
+    /// untouched ciphertext or zeroed (backend-dependent), never unauthenticated
+    /// plaintext, and the datagram must be dropped.
     #[inline]
     pub fn decrypt_in_place(
         &self,
@@ -524,9 +866,7 @@ impl SessionCrypto {
         let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
         // Each authenticated media path has a separate nonce space.
         nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
-        self.rx
-            .decrypt_inout_detached(&nonce_bytes.into(), aad, payload.into(), &(*tag).into())
-            .is_ok()
+        self.rx.open_in_place(nonce_bytes, aad, payload, tag)
     }
 }
 
@@ -1014,5 +1354,356 @@ mod tests {
             (ca_pk_b[0], ca_pk_b[1], ca_pk_b[30], ca_pk_b[31]),
             (0x33, 0x33, 0x67, 0x19)
         );
+    }
+
+    // ------------------------------------------------------------------
+    // AEAD backends (crypto-1): the selected backend must be byte-identical
+    // to the pure-Rust reference for the session nonce / AAD / tag layout.
+    // ------------------------------------------------------------------
+
+    // Includes both sides of the aarch64 small / large payload split (768 B).
+    const AEAD_TEST_LENS: [usize; 35] = [
+        0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 129, 188, 255, 256, 257, 511,
+        512, 751, 752, 767, 768, 769, 1023, 1024, 1316, 1448, 1456, 1471, 1472, 2048,
+    ];
+
+    fn test_keys() -> ([u8; 32], [u8; 32]) {
+        let (mut k1, mut k2) = ([0u8; 32], [0u8; 32]);
+        for i in 0..32 {
+            k1[i] = i as u8;
+            k2[i] = 0xA0 ^ (i as u8).wrapping_mul(7);
+        }
+        (k1, k2)
+    }
+
+    /// The session nonce layout, restated independently of `make_nonce`.
+    fn ref_nonce(conn_id: u32, seq: u32, pkt_type: u8, aad: &[u8]) -> [u8; 12] {
+        let c = conn_id.to_be_bytes();
+        let q = seq.to_be_bytes();
+        let path = if aad.len() > 1 { aad[1] } else { 0 };
+        [c[0], c[1], c[2], c[3], q[0], q[1], q[2], q[3], pkt_type, 0, path, 0]
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn aead_backend_name_matches_build() {
+        let expect = if cfg!(all(feature = "fast-aead", target_arch = "x86_64")) {
+            "ring"
+        } else if cfg!(all(
+            feature = "fast-aead",
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "macos")
+        )) {
+            "aws-lc-rs"
+        } else {
+            "aes-gcm"
+        };
+        assert_eq!(AEAD_BACKEND, expect);
+        assert_eq!(aead_portable::NAME, "aes-gcm");
+    }
+
+    /// McGrew & Viega GCM spec test case 16 (AES-256, 96-bit IV, AAD) on the
+    /// selected backend and on the pure-Rust one, in all four call shapes.
+    #[test]
+    fn aead_gcm_spec_test_case_16() {
+        let key: [u8; 32] =
+            hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+                .try_into()
+                .unwrap();
+        let nonce: [u8; 12] = hex("cafebabefacedbaddecaf888").try_into().unwrap();
+        let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let plain = hex(concat!(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72",
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"
+        ));
+        let cipher = hex(concat!(
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa",
+            "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+        ));
+        let tag: [u8; 16] = hex("76fc6ece0f4e1768cddf8853bb2d551b").try_into().unwrap();
+
+        macro_rules! check {
+            ($key:expr) => {{
+                let k = $key;
+                let mut out = vec![0u8; plain.len()];
+                assert_eq!(k.seal(nonce, &aad, &plain, &mut out), tag);
+                assert_eq!(out, cipher);
+                let mut buf = plain.clone();
+                assert_eq!(k.seal_in_place(nonce, &aad, &mut buf), tag);
+                assert_eq!(buf, cipher);
+                let mut back = vec![0u8; plain.len()];
+                assert!(k.open(nonce, &aad, &cipher, &mut back, &tag));
+                assert_eq!(back, plain);
+                assert!(k.open_in_place(nonce, &aad, &mut buf, &tag));
+                assert_eq!(buf, plain);
+            }};
+        }
+        check!(aead::Key::new(&key));
+        check!(aead_portable::Key::new(&key));
+    }
+
+    /// Selected backend vs the pure-Rust reference over many lengths, both AAD
+    /// sizes on the wire (16 B feedback header, 24 B media header), several
+    /// connection ids / sequence numbers / packet types / path ids: identical
+    /// ciphertext and tag, and each opens what the other sealed.
+    #[test]
+    fn aead_selected_backend_is_byte_identical_to_rustcrypto() {
+        let (k1, k2) = test_keys();
+        let tx = SessionCrypto::from_keys(k1, k2);
+        let rx = SessionCrypto::from_keys(k2, k1);
+        let reference = aead_portable::Key::new(&k1);
+
+        for (n, &len) in AEAD_TEST_LENS.iter().enumerate() {
+            for aad_len in [0usize, 1, 16, 24] {
+                for round in 0..3u32 {
+                    let aad: Vec<u8> = (0..aad_len)
+                        .map(|i| (i as u8).wrapping_mul(29) ^ (n as u8) ^ (round as u8) << 6)
+                        .collect();
+                    let plain: Vec<u8> = (0..len).map(|i| (i * 131 + 7 + n) as u8).collect();
+                    let conn = 0xDEAD_BEEFu32.wrapping_mul(round + 1).wrapping_add(n as u32);
+                    let seq = 0xFFFF_FFF0u32.wrapping_add(len as u32).wrapping_add(round);
+                    let pkt_type = ((n as u32 + round) % 4) as u8;
+                    let nonce = ref_nonce(conn, seq, pkt_type, &aad);
+
+                    let mut want = vec![0u8; len];
+                    let want_tag = reference.seal(nonce, &aad, &plain, &mut want);
+
+                    // Out of place.
+                    let mut got = vec![0xEEu8; len];
+                    let tag = tx.encrypt_into(conn, seq, pkt_type, &aad, &plain, &mut got);
+                    assert_eq!(got, want, "encrypt_into len={len} aad={aad_len}");
+                    assert_eq!(tag, want_tag, "encrypt_into tag len={len} aad={aad_len}");
+                    // In place.
+                    let mut buf = plain.clone();
+                    let tag = tx.encrypt_in_place(conn, seq, pkt_type, &aad, &mut buf);
+                    assert_eq!(buf, want, "encrypt_in_place len={len} aad={aad_len}");
+                    assert_eq!(tag, want_tag);
+
+                    // The selected backend opens the reference's output...
+                    let mut out = vec![0xEEu8; len];
+                    assert!(rx.decrypt_into(conn, seq, pkt_type, &aad, &want, &mut out, &want_tag));
+                    assert_eq!(out, plain);
+                    let mut buf = want.clone();
+                    assert!(rx.decrypt_in_place(conn, seq, pkt_type, &aad, &mut buf, &want_tag));
+                    assert_eq!(buf, plain);
+                    // ...and the reference opens the selected backend's output.
+                    let mut out = vec![0xEEu8; len];
+                    assert!(reference.open(nonce, &aad, &got, &mut out, &tag));
+                    assert_eq!(out, plain);
+                    let mut buf = got.clone();
+                    assert!(reference.open_in_place(nonce, &aad, &mut buf, &tag));
+                    assert_eq!(buf, plain);
+                }
+            }
+        }
+    }
+
+    /// Digest of the wire bytes the original (RustCrypto-only) implementation
+    /// produced for these inputs, recorded from the commit before the backends
+    /// were added: pins the nonce / AAD / tag layout itself.
+    #[test]
+    fn aead_wire_bytes_match_pre_backend_golden_digest() {
+        let (k1, k2) = test_keys();
+        let tx = SessionCrypto::from_keys(k1, k2);
+        let mut h = blake3::Hasher::new();
+        for (n, &len) in [0usize, 1, 15, 16, 17, 48, 188, 1316, 1448, 1456, 1472]
+            .iter()
+            .enumerate()
+        {
+            for aad_len in [16usize, 24] {
+                let aad: Vec<u8> = (0..aad_len)
+                    .map(|i| (i as u8).wrapping_mul(29) ^ (n as u8) ^ 0x40)
+                    .collect();
+                let plain: Vec<u8> = (0..len).map(|i| (i * 131 + 7 + n) as u8).collect();
+                let conn = 0xDEAD_BEEFu32.wrapping_add(n as u32);
+                let seq = 0xFFFF_FFF0u32.wrapping_add(len as u32);
+                let pkt_type = (n % 4) as u8;
+                let mut ct = vec![0u8; len];
+                let tag = tx.encrypt_into(conn, seq, pkt_type, &aad, &plain, &mut ct);
+                if len == 48 && aad_len == 24 {
+                    assert_eq!(ct[..8], [0x5d, 0xec, 0xb2, 0x71, 0xb3, 0xc9, 0x41, 0xfc]);
+                    assert_eq!(
+                        tag,
+                        [
+                            0x21, 0x37, 0x3e, 0xfa, 0x4d, 0xaf, 0x80, 0xe4, 0x6f, 0xbe, 0xd2, 0x81,
+                            0x13, 0x45, 0x3d, 0xaf
+                        ]
+                    );
+                }
+                h.update(&ct);
+                h.update(&tag);
+            }
+        }
+        assert_eq!(
+            h.finalize().to_hex().as_str(),
+            "1a4668d183598222153045a9dbda96d3b08d666b257f3b226e6ddd632a843c92"
+        );
+        assert_eq!(
+            tx.sign_hello(b"wavey-rt hello")[..8],
+            [0x63, 0x3d, 0x39, 0x1b, 0x85, 0x26, 0x9a, 0x28]
+        );
+    }
+
+    /// A forged tag, AAD, ciphertext, sequence number, connection id, packet
+    /// type or path id must fail on both open paths, and the destination must
+    /// never be left holding the unauthenticated plaintext. `decrypt_into`'s
+    /// destination models the session's free slab slot: stale bytes before,
+    /// stale-or-zero bytes after a failure, and still usable for the next
+    /// (genuine) packet.
+    #[test]
+    fn aead_forgeries_fail_and_never_expose_plaintext() {
+        let (k1, k2) = test_keys();
+        let tx = SessionCrypto::from_keys(k1, k2);
+        let rx = SessionCrypto::from_keys(k2, k1);
+        let (conn, seq, pt) = (0x0102_0304u32, 77u32, 0u8);
+
+        for &len in &[1usize, 15, 16, 17, 48, 188, 767, 768, 1316, 1456] {
+            for aad_len in [16usize, 24] {
+                let aad: Vec<u8> = (0..aad_len).map(|i| 0x30 + i as u8).collect();
+                let plain: Vec<u8> = (0..len).map(|i| (i * 31 + 3) as u8 | 1).collect();
+                let mut cipher = vec![0u8; len];
+                let tag = tx.encrypt_into(conn, seq, pt, &aad, &plain, &mut cipher);
+
+                // (conn, seq, pkt_type, aad, cipher, tag) variants that must all fail.
+                let mut bad_tag = tag;
+                bad_tag[len % 16] ^= 0x01;
+                let mut bad_tag_last = tag;
+                bad_tag_last[15] ^= 0x80;
+                let mut bad_aad = aad.clone();
+                bad_aad[aad_len - 1] ^= 0x01;
+                let mut bad_path = aad.clone();
+                bad_path[1] ^= 0x01; // path id: changes AAD and nonce
+                let mut bad_ct = cipher.clone();
+                bad_ct[len / 2] ^= 0x10;
+                let cases: Vec<(u32, u32, u8, &[u8], &[u8], [u8; 16])> = vec![
+                    (conn, seq, pt, &aad, &cipher, bad_tag),
+                    (conn, seq, pt, &aad, &cipher, bad_tag_last),
+                    (conn, seq, pt, &aad, &cipher, [0u8; 16]),
+                    (conn, seq, pt, &bad_aad, &cipher, tag),
+                    (conn, seq, pt, &bad_path, &cipher, tag),
+                    (conn, seq, pt, &aad[..aad_len - 1], &cipher, tag),
+                    (conn, seq, pt, &aad, &bad_ct, tag),
+                    (conn, seq.wrapping_add(1), pt, &aad, &cipher, tag),
+                    (conn ^ 1, seq, pt, &aad, &cipher, tag),
+                    (conn, seq, pt ^ 1, &aad, &cipher, tag),
+                ];
+
+                // One long-lived destination, like a slab slot that is reused.
+                let stale: Vec<u8> = (0..len).map(|i| 0xA5 ^ (i as u8)).collect();
+                let mut slot = stale.clone();
+                for (i, (c, q, t, a, ct, tg)) in cases.iter().enumerate() {
+                    assert!(
+                        !rx.decrypt_into(*c, *q, *t, a, ct, &mut slot, tg),
+                        "decrypt_into accepted forgery {i} len={len}"
+                    );
+                    let zeroed = slot.iter().all(|&b| b == 0);
+                    assert!(
+                        slot == stale || zeroed,
+                        "decrypt_into left partial output after forgery {i} len={len}"
+                    );
+                    assert_ne!(slot, plain, "decrypt_into exposed plaintext, forgery {i}");
+                    // A failed open may zero the slot; it stays stale-or-zero from here on.
+                    slot.copy_from_slice(&stale);
+
+                    let mut buf = ct.to_vec();
+                    assert!(
+                        !rx.decrypt_in_place(*c, *q, *t, a, &mut buf, tg),
+                        "decrypt_in_place accepted forgery {i} len={len}"
+                    );
+                    let zeroed = buf.iter().all(|&b| b == 0);
+                    assert!(
+                        buf == *ct || zeroed,
+                        "decrypt_in_place left partial output after forgery {i} len={len}"
+                    );
+                    assert_ne!(buf, plain, "decrypt_in_place exposed plaintext, forgery {i}");
+                }
+
+                // The same slot then takes the genuine packet.
+                let mut slot = vec![0u8; len];
+                assert!(!rx.decrypt_into(conn, seq, pt, &aad, &cipher, &mut slot, &bad_tag));
+                assert!(rx.decrypt_into(conn, seq, pt, &aad, &cipher, &mut slot, &tag));
+                assert_eq!(slot, plain);
+                // Keys are directional: the sender's own rx key must not open it.
+                let mut buf = cipher.clone();
+                assert!(!tx.decrypt_in_place(conn, seq, pt, &aad, &mut buf, &tag));
+            }
+        }
+
+        // Empty payload (tag-only packet): the tag still authenticates the AAD.
+        let aad = [7u8; 16];
+        let tag = tx.encrypt_into(conn, seq, pt, &aad, &[], &mut []);
+        assert!(rx.decrypt_into(conn, seq, pt, &aad, &[], &mut [], &tag));
+        assert!(rx.decrypt_in_place(conn, seq, pt, &aad, &mut [], &tag));
+        let mut bad = tag;
+        bad[0] ^= 1;
+        assert!(!rx.decrypt_into(conn, seq, pt, &aad, &[], &mut [], &bad));
+        assert!(!rx.decrypt_in_place(conn, seq, pt, &[8u8; 16], &mut [], &tag));
+    }
+
+    #[test]
+    #[should_panic]
+    fn encrypt_into_panics_on_length_mismatch() {
+        let c = SessionCrypto::from_keys([1; 32], [2; 32]);
+        let _ = c.encrypt_into(1, 1, 0, &[0u8; 24], &[0u8; 32], &mut [0u8; 31]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn decrypt_into_panics_on_length_mismatch() {
+        let c = SessionCrypto::from_keys([1; 32], [2; 32]);
+        let _ = c.decrypt_into(1, 1, 0, &[0u8; 24], &[0u8; 32], &mut [0u8; 33], &[0u8; 16]);
+    }
+
+    /// `SessionCrypto` is `Clone + Send + Sync`; clones used from several
+    /// threads at once produce the same bytes as the original.
+    #[test]
+    fn session_crypto_is_clone_send_sync_and_thread_safe() {
+        fn assert_bounds<T: Clone + Send + Sync + 'static>() {}
+        assert_bounds::<SessionCrypto>();
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<HybridKeypair>();
+        assert_send_sync::<EphemeralKeypair>();
+        assert_send_sync::<CookieKey>();
+
+        let (k1, k2) = test_keys();
+        let tx = SessionCrypto::from_keys(k1, k2);
+        let rx = SessionCrypto::from_keys(k2, k1);
+        let aad = [0x11u8; 24];
+        let plain: Vec<u8> = (0..1316).map(|i| (i * 7) as u8).collect();
+        let mut want = vec![0u8; plain.len()];
+        let want_tag = tx.encrypt_into(9, 1234, 0, &aad, &plain, &mut want);
+
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let (tx, rx) = (tx.clone(), rx.clone());
+                let (plain, want) = (plain.clone(), want.clone());
+                std::thread::spawn(move || {
+                    for i in 0..200u32 {
+                        let mut ct = vec![0u8; plain.len()];
+                        let tag = tx.encrypt_into(9, 1234, 0, &aad, &plain, &mut ct);
+                        assert_eq!(ct, want);
+                        assert_eq!(tag, want_tag);
+                        let mut out = vec![0u8; plain.len()];
+                        assert!(rx.decrypt_into(9, 1234, 0, &aad, &ct, &mut out, &tag));
+                        assert_eq!(out, plain);
+                        // Per-thread distinct nonces as well.
+                        let seq = t * 1000 + i;
+                        let mut buf = plain.clone();
+                        let tag = tx.encrypt_in_place(t, seq, 1, &aad, &mut buf);
+                        assert!(rx.clone().decrypt_in_place(t, seq, 1, &aad, &mut buf, &tag));
+                        assert_eq!(buf, plain);
+                    }
+                })
+            })
+            .collect();
+        drop((tx, rx)); // the originals may go first
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

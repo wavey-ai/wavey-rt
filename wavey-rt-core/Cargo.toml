@@ -13,6 +13,17 @@ documentation = "https://docs.rs/wavey-rt-core"
 readme = "../README.md"
 description = "Sans-I/O broadcast-grade real-time video transport core (frame-native, SIMD sliding-window RLNC FEC + coded ARQ, 1-RTT crypto, multipath)"
 
+[features]
+default = ["fast-aead"]
+# Assembly AES-256-GCM (single pass, stitched AES+GHASH) for the per-packet
+# AEAD, chosen per target; output bytes are identical to the pure-Rust backend:
+#   x86_64                    -> ring (VAES + VPCLMULQDQ AVX2 path on Zen 3 and later)
+#   aarch64 (Linux and macOS) -> aws-lc-rs
+#   anything else             -> RustCrypto `aes-gcm` (as without this feature)
+# Both need a C compiler at build time (no cmake, no bindgen on these targets).
+# Build with `--no-default-features` for the pure-Rust backend everywhere.
+fast-aead = ["dep:ring", "dep:aws-lc-rs"]
+
 [dependencies]
 aes-gcm = "0.11"
 blake3 = "1"
@@ -23,3 +34,9 @@ getrandom = "0.2"
 subtle = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+ring = { version = "0.17.14", optional = true, default-features = false }
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))'.dependencies]
+aws-lc-rs = { version = "1.20", optional = true, default-features = false, features = ["aws-lc-sys"] }
