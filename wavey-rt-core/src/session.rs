@@ -356,33 +356,308 @@ pub struct SessionStats {
     pub burst_fp8: u16,
 }
 
-/// A flat power-of-2 ring slot for the sender (payload lives in `snd_slab`).
+/// One sender ring slot: 32 bytes, two per cache line (was 48).
+///
+/// Occupancy is not stored here: it is one bit per slot in [`SndRing::occ`], so
+/// a cumulative ACK clears whole 64-slot words without touching the slots.
+/// The fields the wire needs that used to be stored twice are derived:
+/// `payload_len == len()`, `timestamp_us == origin_us as u32`, and the old
+/// `rexmits` counter was only ever compared with zero, so it is one bit.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct SndSlot {
-    occupied: bool,
-    seq: u32,
-    data_len: u16,
-    meta: SourceMeta,
     origin_us: u64,
     last_tx_us: u64,
-    rexmits: u16,
-    rexmit_queued: bool,
+    seq: u32,
+    frame_id: u32,
+    frag_idx: u16,
+    frag_count: u16,
+    /// `data_len << 4 | priority << 2 | rexmit_queued << 1 | rexmitted`
+    /// (`data_len <= MAX_PAYLOAD_LEN = 1456` fits the 12 high bits).
+    bits: u16,
 }
 
+const _: () = assert!(std::mem::size_of::<SndSlot>() == 32);
+const _: () = assert!(MAX_PAYLOAD_LEN < (1 << 12));
+
 impl SndSlot {
-    fn empty() -> Self {
+    const EMPTY: Self = Self {
+        origin_us: 0,
+        last_tx_us: 0,
+        seq: 0,
+        frame_id: 0,
+        frag_idx: 0,
+        frag_count: 0,
+        bits: 0,
+    };
+    const REXMITTED: u16 = 1;
+    const REXMIT_QUEUED: u16 = 2;
+
+    /// A freshly queued, never transmitted source packet.
+    #[inline]
+    fn fresh(
+        seq: u32,
+        now_us: u64,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        len: usize,
+        priority: Priority,
+    ) -> Self {
         Self {
-            occupied: false,
-            seq: 0,
-            data_len: 0,
-            meta: SourceMeta::default(),
-            origin_us: 0,
+            origin_us: now_us,
             last_tx_us: 0,
-            rexmits: 0,
-            rexmit_queued: false,
+            seq,
+            frame_id,
+            frag_idx,
+            frag_count,
+            bits: ((len as u16) << 4) | ((priority as u16) << 2),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        (self.bits >> 4) as usize
+    }
+
+    #[inline]
+    fn priority(&self) -> Priority {
+        Priority::from_bits((self.bits >> 2) as u8)
+    }
+
+    /// At least one retransmission (direct or coded) has covered this packet.
+    #[inline]
+    fn rexmitted(&self) -> bool {
+        self.bits & Self::REXMITTED != 0
+    }
+
+    #[inline]
+    fn mark_rexmitted(&mut self) {
+        self.bits |= Self::REXMITTED;
+    }
+
+    #[inline]
+    fn rexmit_queued(&self) -> bool {
+        self.bits & Self::REXMIT_QUEUED != 0
+    }
+
+    #[inline]
+    fn set_rexmit_queued(&mut self, queued: bool) {
+        self.bits = (self.bits & !Self::REXMIT_QUEUED) | ((queued as u16) << 1);
+    }
+
+    /// The coded-metadata view of this packet (what `SourceData` headers and
+    /// RLNC prefixes carry). `flags` is `priority.to_flags(false)`.
+    #[inline]
+    fn meta(&self) -> SourceMeta {
+        SourceMeta {
+            payload_len: self.len() as u16,
+            frame_id: self.frame_id,
+            frag_idx: self.frag_idx,
+            frag_count: self.frag_count,
+            timestamp_us: self.origin_us as u32,
+            flags: self.priority().to_flags(false),
         }
     }
 }
+
+type SlotBlock = [SndSlot; CHUNK_SLOTS];
+type DataChunk = [u8; CHUNK_BYTES];
+
+/// Recycled slot blocks kept per session (2 KiB each).
+const SND_BLOCK_POOL_MAX: usize = 8;
+/// Recycled payload chunks kept per session (92 KiB each; same cap as `SlabRing`).
+const SND_DATA_POOL_MAX: usize = 128;
+
+/// Storage for one 64-slot span of the send ring. Both halves are absent while
+/// no slot of the span is occupied.
+#[derive(Default)]
+struct SndChunk {
+    slots: Option<Box<SlotBlock>>,
+    /// Private payload bytes (`SLOT_STRIDE` per slot).
+    data: Option<Box<DataChunk>>,
+}
+
+/// The sender's slot ring, chunked so memory follows the live window.
+///
+/// The ring used to be one flat `Vec<SndSlot>` of `ring_slots` entries that was
+/// written in full at first use (393 KiB at 8,192 slots, 1.5 MiB at 32,768) and
+/// stayed resident for the life of the session. Now the session holds a table
+/// of one word of occupancy bits plus two pointers per 64 slots (3 KiB at
+/// 8,192 slots), and 2 KiB slot blocks plus 92 KiB payload chunks exist only
+/// for spans that hold unacknowledged packets. A span whose last packet is
+/// acknowledged or reclaimed returns both to small per-session pools.
+struct SndRing {
+    /// One bit per slot; `occ[c] != 0` implies `chunks[c].slots.is_some()`.
+    occ: Vec<u64>,
+    chunks: Vec<SndChunk>,
+    block_pool: Vec<Box<SlotBlock>>,
+    data_pool: Vec<Box<DataChunk>>,
+}
+
+impl SndRing {
+    const fn new() -> Self {
+        Self {
+            occ: Vec::new(),
+            chunks: Vec::new(),
+            block_pool: Vec::new(),
+            data_pool: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_init(&self) -> bool {
+        !self.occ.is_empty()
+    }
+
+    /// Builds the per-span tables for a ring of `slots` (a power of two >= 64).
+    #[cold]
+    fn init(&mut self, slots: usize) {
+        let n_chunks = (slots >> CHUNK_SHIFT).max(1);
+        self.occ = vec![0; n_chunks];
+        self.chunks = Vec::with_capacity(n_chunks);
+        self.chunks.resize_with(n_chunks, SndChunk::default);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_data_chunk() -> Box<DataChunk> {
+        // Zeroed heap allocation (never built on the stack).
+        match vec![0u8; CHUNK_BYTES].into_boxed_slice().try_into() {
+            Ok(chunk) => chunk,
+            Err(_) => unreachable!("chunk length is CHUNK_BYTES"),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_block() -> Box<SlotBlock> {
+        Box::new([SndSlot::EMPTY; CHUNK_SLOTS])
+    }
+
+    /// Parks up to `max_chunks` payload chunks so the first sends do not allocate.
+    fn prealloc_data(&mut self, max_chunks: usize) {
+        let want = max_chunks.min(self.chunks.len());
+        while self.data_pool.len() < want {
+            self.data_pool.push(Self::new_data_chunk());
+        }
+    }
+
+    #[inline]
+    fn occupied(&self, idx: usize) -> bool {
+        self.occ
+            .get(idx >> CHUNK_SHIFT)
+            .is_some_and(|w| (w >> (idx & CHUNK_MASK)) & 1 != 0)
+    }
+
+    /// The slot at ring index `idx`, if it holds an unacknowledged packet.
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&SndSlot> {
+        if !self.occupied(idx) {
+            return None;
+        }
+        let block = self.chunks[idx >> CHUNK_SHIFT].slots.as_deref()?;
+        Some(&block[idx & CHUNK_MASK])
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> Option<&mut SndSlot> {
+        if !self.occupied(idx) {
+            return None;
+        }
+        let block = self.chunks[idx >> CHUNK_SHIFT].slots.as_deref_mut()?;
+        Some(&mut block[idx & CHUNK_MASK])
+    }
+
+    /// Stores `slot` at `idx` with its payload copied into the private chunk.
+    #[inline]
+    fn put_copy(&mut self, idx: usize, slot: SndSlot, payload: &[u8]) {
+        let ci = idx >> CHUNK_SHIFT;
+        let si = idx & CHUNK_MASK;
+        let block_pool = &mut self.block_pool;
+        let data_pool = &mut self.data_pool;
+        let chunk = &mut self.chunks[ci];
+        let data = chunk
+            .data
+            .get_or_insert_with(|| data_pool.pop().unwrap_or_else(Self::new_data_chunk));
+        let off = si * SLOT_STRIDE;
+        data[off..off + payload.len()].copy_from_slice(payload);
+        let block = chunk
+            .slots
+            .get_or_insert_with(|| block_pool.pop().unwrap_or_else(Self::new_block));
+        block[si] = slot;
+        self.occ[ci] |= 1u64 << si;
+    }
+
+    /// The private payload bytes of the occupied slot at `idx`.
+    #[inline]
+    fn payload(&self, idx: usize, len: usize) -> Option<&[u8]> {
+        let data = self.chunks.get(idx >> CHUNK_SHIFT)?.data.as_deref()?;
+        let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
+        data.get(off..off + len)
+    }
+
+    /// Returns a span's storage to the pools once its last slot is released.
+    #[inline]
+    fn recycle(&mut self, ci: usize) {
+        let chunk = &mut self.chunks[ci];
+        if let Some(block) = chunk.slots.take() {
+            if self.block_pool.len() < SND_BLOCK_POOL_MAX {
+                self.block_pool.push(block);
+            }
+        }
+        if let Some(data) = chunk.data.take() {
+            if self.data_pool.len() < SND_DATA_POOL_MAX {
+                self.data_pool.push(data);
+            }
+        }
+    }
+
+    /// Releases the slot at `idx` (no-op when it is not occupied).
+    #[inline]
+    fn clear(&mut self, idx: usize) {
+        let ci = idx >> CHUNK_SHIFT;
+        let Some(&word) = self.occ.get(ci) else {
+            return;
+        };
+        let bit = 1u64 << (idx & CHUNK_MASK);
+        if word & bit != 0 {
+            let left = word & !bit;
+            self.occ[ci] = left;
+            if left == 0 {
+                self.recycle(ci);
+            }
+        }
+    }
+
+    /// Releases the `count` consecutive slots starting at ring index
+    /// `first_idx` (wrapping at `mask + 1`): one word operation per 64 slots.
+    #[inline]
+    fn clear_range(&mut self, first_idx: usize, count: usize, mask: usize) {
+        let mut idx = first_idx & mask;
+        let mut left = count;
+        while left > 0 {
+            let ci = idx >> CHUNK_SHIFT;
+            let si = idx & CHUNK_MASK;
+            let n = (CHUNK_SLOTS - si).min(left);
+            let bits = (u64::MAX >> (CHUNK_SLOTS - n)) << si;
+            let word = self.occ[ci];
+            if word & bits != 0 {
+                let rest = word & !bits;
+                self.occ[ci] = rest;
+                if rest == 0 {
+                    self.recycle(ci);
+                }
+            }
+            idx = (idx + n) & mask;
+            left -= n;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tx_tests.rs"]
+mod tx_tests;
 
 /// A flat power-of-2 ring slot for the receiver (payload lives in `rcv_slab`).
 #[derive(Clone, Copy)]
@@ -454,8 +729,7 @@ pub struct Session {
 
     // ----- Sender state -----
     ring_slots: usize,
-    snd_ring: Vec<SndSlot>,
-    snd_slab: SlabRing,
+    snd: SndRing,
     snd_mask: usize,
     snd_first: u32,
     snd_next_new: u32,
@@ -580,8 +854,7 @@ impl Session {
             duplicate: (0, Vec::new()),
             stats: SessionStats::default(),
             ring_slots: slots,
-            snd_ring: Vec::new(),
-            snd_slab: SlabRing::new(slots),
+            snd: SndRing::new(),
             snd_mask: slots - 1,
             snd_first: 0,
             snd_next_new: 0,
@@ -666,8 +939,8 @@ impl Session {
 
     #[inline]
     fn ensure_snd_init(&mut self) {
-        if self.snd_ring.is_empty() {
-            self.snd_ring.resize_with(self.ring_slots, SndSlot::empty);
+        if !self.snd.is_init() {
+            self.snd.init(self.ring_slots);
         }
     }
 
@@ -680,7 +953,7 @@ impl Session {
 
     pub fn prealloc_tx(&mut self) {
         self.ensure_snd_init();
-        self.snd_slab.prealloc(4);
+        self.snd.prealloc_data(4);
     }
 
     pub fn prealloc_rx(&mut self) {
@@ -768,17 +1041,15 @@ impl Session {
             return None;
         }
         let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
-        if used + frag_count >= self.snd_ring.len() {
+        if used + frag_count >= self.ring_slots {
             // Reclaim any packets older than 2x latency before refusing.
             self.reclaim_expired_send(now_us);
             let used2 = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
-            if used2 + frag_count >= self.snd_ring.len() {
+            if used2 + frag_count >= self.ring_slots {
                 return None;
             }
         }
 
-        let flags = priority.to_flags(false);
-        let ts32 = now_us as u32;
         for frag_idx in 0..frag_count {
             let start = frag_idx * mtu;
             let end = (start + mtu).min(payload.len());
@@ -787,24 +1058,16 @@ impl Session {
             self.snd_next_seq = seq.wrapping_add(1);
 
             let idx = (seq as usize) & self.snd_mask;
-            let slot = &mut self.snd_ring[idx];
-            let was_live = slot.occupied;
-            self.snd_slab.write(idx, chunk, was_live);
-            slot.occupied = true;
-            slot.seq = seq;
-            slot.data_len = chunk.len() as u16;
-            slot.origin_us = now_us;
-            slot.last_tx_us = 0;
-            slot.rexmits = 0;
-            slot.rexmit_queued = false;
-            slot.meta = SourceMeta {
-                payload_len: chunk.len() as u16,
+            let slot = SndSlot::fresh(
+                seq,
+                now_us,
                 frame_id,
-                frag_idx: frag_idx as u16,
-                frag_count: frag_count as u16,
-                timestamp_us: ts32,
-                flags,
-            };
+                frag_idx as u16,
+                frag_count as u16,
+                chunk.len(),
+                priority,
+            );
+            self.snd.put_copy(idx, slot, chunk);
         }
         Some(frag_count)
     }
@@ -842,54 +1105,41 @@ impl Session {
             return Err(SendError::InvalidFragment);
         }
         let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
-        if used + 1 >= self.snd_ring.len() {
+        if used + 1 >= self.ring_slots {
             self.reclaim_expired_send(now_us);
-            if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.snd_ring.len() {
+            if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.ring_slots {
                 return Err(SendError::Full);
             }
         }
         let seq = self.snd_next_seq;
         self.snd_next_seq = seq.wrapping_add(1);
         let idx = (seq as usize) & self.snd_mask;
-        let plen = payload.len();
-        let slot = &mut self.snd_ring[idx];
-        let was_live = slot.occupied;
-        self.snd_slab.write(idx, payload, was_live);
-        slot.occupied = true;
-        slot.seq = seq;
-        slot.data_len = plen as u16;
-        slot.origin_us = now_us;
-        slot.last_tx_us = 0;
-        slot.rexmits = 0;
-        slot.rexmit_queued = false;
-        slot.meta = SourceMeta {
-            payload_len: plen as u16,
+        let slot = SndSlot::fresh(
+            seq,
+            now_us,
             frame_id,
             frag_idx,
             frag_count,
-            timestamp_us: now_us as u32,
-            flags: priority.to_flags(false),
-        };
+            payload.len(),
+            priority,
+        );
+        self.snd.put_copy(idx, slot, payload);
         Ok(seq)
     }
 
     fn reclaim_expired_send(&mut self, now_us: u64) {
-        if self.snd_ring.is_empty() {
+        if !self.snd.is_init() {
             return;
         }
         let keep_us = self.cfg.latency_us.saturating_mul(2).max(500_000);
         while self.snd_first != self.snd_next_new {
             let idx = (self.snd_first as usize) & self.snd_mask;
-            let slot = &self.snd_ring[idx];
-            if !slot.occupied || now_us.saturating_sub(slot.origin_us) > keep_us {
-                if slot.occupied {
-                    self.snd_ring[idx].occupied = false;
-                    self.snd_slab.release(idx);
-                }
-                self.snd_first = self.snd_first.wrapping_add(1);
-            } else {
-                break;
+            match self.snd.get(idx) {
+                Some(slot) if now_us.saturating_sub(slot.origin_us) <= keep_us => break,
+                Some(_) => self.snd.clear(idx),
+                None => {}
             }
+            self.snd_first = self.snd_first.wrapping_add(1);
         }
     }
 
@@ -1057,15 +1307,17 @@ impl Session {
             // already-expired source packets (prevents window poisoning on low-rate
             // audio and tight-budget inter-frame boundaries).
             while w > 1 {
-                let s = &self.snd_ring[(win_base as usize) & self.snd_mask];
-                if !s.occupied
-                    || s.seq != win_base
-                    || now_us.saturating_sub(s.origin_us) > max_age_us
-                {
-                    win_base = win_base.wrapping_add(1);
-                    w -= 1;
-                } else {
-                    break;
+                match self.snd.get((win_base as usize) & self.snd_mask) {
+                    Some(s)
+                        if s.seq == win_base
+                            && now_us.saturating_sub(s.origin_us) <= max_age_us =>
+                    {
+                        break
+                    }
+                    _ => {
+                        win_base = win_base.wrapping_add(1);
+                        w -= 1;
+                    }
                 }
             }
             let seed = self.next_seed();
@@ -1104,8 +1356,8 @@ impl Session {
             return None;
         }
         let newest = self.snd_next_new.wrapping_sub(1);
-        let s = &self.snd_ring[(newest as usize) & self.snd_mask];
-        if !s.occupied || s.seq != newest {
+        let s = self.snd.get((newest as usize) & self.snd_mask)?;
+        if s.seq != newest {
             return None;
         }
         let srtt = self.rtt.srtt_us() as u64;
@@ -1236,16 +1488,18 @@ impl Session {
         if self.snd_next_new != self.snd_next_seq {
             let seq = self.snd_next_new;
 
-            let meta = self.snd_ring[(seq as usize) & self.snd_mask].meta;
-            let (prio, _) = Priority::from_flags(meta.flags);
-            let res = self.emit_source(now_us, seq, false, prio, out);
-            if res.is_some() {
-                self.snd_next_new = seq.wrapping_add(1);
-                self.snd_tail_open = true;
-                self.snd_tail_last_us = now_us;
-                self.snd_tail_probes = 0;
-                self.maybe_schedule_proactive_fec(now_us, seq, meta);
-                return res;
+            if let Some(slot) = self.snd.get((seq as usize) & self.snd_mask) {
+                let meta = slot.meta();
+                let prio = slot.priority();
+                let res = self.emit_source(now_us, seq, false, prio, out);
+                if res.is_some() {
+                    self.snd_next_new = seq.wrapping_add(1);
+                    self.snd_tail_open = true;
+                    self.snd_tail_last_us = now_us;
+                    self.snd_tail_probes = 0;
+                    self.maybe_schedule_proactive_fec(now_us, seq, meta);
+                    return res;
+                }
             }
         }
 
@@ -1254,9 +1508,12 @@ impl Session {
         if let Some(due) = self.snd_tail_probe_due_us() {
             if now_us >= due && self.snd_next_new != self.snd_first {
                 let newest = self.snd_next_new.wrapping_sub(1);
-                let s = &self.snd_ring[(newest as usize) & self.snd_mask];
-                if s.occupied && s.seq == newest {
-                    let (prio, _) = Priority::from_flags(s.meta.flags);
+                let probe = self
+                    .snd
+                    .get((newest as usize) & self.snd_mask)
+                    .filter(|s| s.seq == newest)
+                    .map(SndSlot::priority);
+                if let Some(prio) = probe {
                     if let Some(res) = self.emit_source(now_us, newest, true, prio, out) {
                         self.snd_tail_last_us = now_us;
                         self.snd_tail_probes = self.snd_tail_probes.saturating_add(1);
@@ -1285,11 +1542,11 @@ impl Session {
             return None;
         }
         let idx = (seq as usize) & self.snd_mask;
-        let slot = &mut self.snd_ring[idx];
-        if !slot.occupied || slot.seq != seq {
+        let slot = self.snd.get_mut(idx)?;
+        if slot.seq != seq {
             return None;
         }
-        let plen = slot.data_len as usize;
+        let plen = slot.len();
         let tag_len = if self.cfg.crypto.is_some() {
             AEAD_TAG_LEN
         } else {
@@ -1302,14 +1559,14 @@ impl Session {
 
         slot.last_tx_us = now_us;
         if is_rexmit {
-            slot.rexmits = slot.rexmits.saturating_add(1);
-            slot.rexmit_queued = false;
+            slot.mark_rexmitted();
+            slot.set_rexmit_queued(false);
             self.stats.pkts_rexmit += 1;
         } else {
             self.stats.pkts_sent += 1;
             self.stats.bytes_sent += plen as u64;
         }
-        let meta = slot.meta;
+        let meta = slot.meta();
         let (path_id, dup_path) = self.paths.select_paths(priority, now_us);
 
         let hdr = SourceHeader {
@@ -1327,7 +1584,7 @@ impl Session {
             frag_count: meta.frag_count,
         };
         hdr.encode(out)?;
-        let plain = self.snd_slab.slice(idx, plen);
+        let plain = self.snd.payload(idx, plen)?;
 
         if let Some(crypto) = &self.cfg.crypto {
             let mut aad = [0u8; MEDIA_HDR_LEN];
@@ -1351,7 +1608,7 @@ impl Session {
                 );
                 bytes[MEDIA_HDR_LEN + plen..wire_len].copy_from_slice(&tag2);
             }
-            // Single-pass fused encrypt straight from `snd_slab` into `out`!
+            // Single-pass fused encrypt straight from the stored payload into `out`!
             let tag = crypto.encrypt_into(
                 hdr.common.conn_id,
                 hdr.common.seq,
@@ -1418,8 +1675,7 @@ impl Session {
         if out.len() < MEDIA_HDR_LEN + MAX_SYMBOL_LEN + tag_len {
             return None;
         }
-        let snd_ring = &self.snd_ring;
-        let snd_slab = &self.snd_slab;
+        let snd = &self.snd;
         let snd_mask = self.snd_mask;
         let snd_first = self.snd_first;
         let snd_next_new = self.snd_next_new;
@@ -1444,9 +1700,9 @@ impl Session {
                     return None;
                 }
                 let idx = (seq as usize) & snd_mask;
-                let s = &snd_ring[idx];
-                if s.occupied && s.seq == seq {
-                    Some((s.meta, snd_slab.slice(idx, s.data_len as usize)))
+                let s = snd.get(idx)?;
+                if s.seq == seq {
+                    Some((s.meta(), snd.payload(idx, s.len())?))
                 } else {
                     None
                 }
@@ -2372,9 +2628,8 @@ impl Session {
         // Karn-clean wire RTT measurement using the sender's exact wire
         // departure timestamp for the echoed non-retransmitted sequence!
         let echo_seq = fb.echo_ts_us;
-        if !self.snd_ring.is_empty() {
-            let slot = &self.snd_ring[(echo_seq as usize) & self.snd_mask];
-            if slot.occupied && slot.seq == echo_seq && slot.rexmits == 0 && slot.last_tx_us > 0 {
+        if let Some(slot) = self.snd.get((echo_seq as usize) & self.snd_mask) {
+            if slot.seq == echo_seq && !slot.rexmitted() && slot.last_tx_us > 0 {
                 let raw_rtt = now_us.saturating_sub(slot.last_tx_us);
                 if raw_rtt < 10_000_000 {
                     let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
@@ -2395,15 +2650,17 @@ impl Session {
         self.paths.update_loss(common.path_id, fb.loss_ppm);
 
         // Advance sender ring floor (`snd_first`) up to `fb.ack_seq`.
-        if !self.snd_ring.is_empty() {
-            while seq_lt(self.snd_first, fb.ack_seq) && self.snd_first != self.snd_next_new {
-                let idx = (self.snd_first as usize) & self.snd_mask;
-                if self.snd_ring[idx].occupied {
-                    self.snd_ring[idx].occupied = false;
-                    self.snd_slab.release(idx);
-                }
-                self.snd_first = self.snd_first.wrapping_add(1);
-            }
+        // The floor stops at the first unsent sequence, so the acknowledged
+        // span is `min(ack_seq, snd_next_new) - snd_first` slots, released a
+        // 64-slot occupancy word at a time.
+        if self.snd.is_init() && seq_lt(self.snd_first, fb.ack_seq) {
+            let acked = fb
+                .ack_seq
+                .wrapping_sub(self.snd_first)
+                .min(self.snd_next_new.wrapping_sub(self.snd_first));
+            self.snd
+                .clear_range(self.snd_first as usize, acked as usize, self.snd_mask);
+            self.snd_first = self.snd_first.wrapping_add(acked);
         }
         if self.snd_first == self.snd_next_new {
             self.snd_tail_open = false;
@@ -2442,20 +2699,22 @@ impl Session {
                 if seq_lt(seq, self.snd_first) || !seq_lt(seq, self.snd_next_new) {
                     continue;
                 }
-                let s = &self.snd_ring[(seq as usize) & self.snd_mask];
-                if !s.occupied || s.seq != seq || s.rexmit_queued {
+                let Some(s) = self.snd.get((seq as usize) & self.snd_mask) else {
+                    continue;
+                };
+                if s.seq != seq || s.rexmit_queued() {
                     continue;
                 }
                 // First request always served; subsequent obey aligned holdoff.
-                if s.rexmits > 0 && now_us.saturating_sub(s.last_tx_us) <= holdoff {
+                if s.rexmitted() && now_us.saturating_sub(s.last_tx_us) <= holdoff {
                     continue;
                 }
                 if now_us.saturating_sub(s.origin_us) > late_limit {
                     continue;
                 }
                 let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
-                let (prio, _) = Priority::from_flags(s.meta.flags);
-                let repeat = s.rexmits > 0;
+                let prio = s.priority();
+                let repeat = s.rexmitted();
                 all_eligible.push((seq, prio, repeat, slack));
             }
         }
@@ -2525,18 +2784,20 @@ impl Session {
                         });
                     }
                     for &(seq, _, _, _) in group {
-                        let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
-                        s.last_tx_us = now_us;
-                        s.rexmits = s.rexmits.saturating_add(1);
+                        if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
+                            s.last_tx_us = now_us;
+                            s.mark_rexmitted();
+                        }
                     }
                 } else {
                     // First NAK (or slightly sparser group): SYSTEMATIC CODED ARQ!
                     // Send `k` direct retransmissions (0 GF CPU, instant per-packet
                     // delivery, partial recovery) + time-spaced MDS GF(256) parity!
                     for &(seq, prio, _, _) in group {
-                        let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
-                        s.last_tx_us = now_us;
-                        s.rexmit_queued = true;
+                        if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
+                            s.last_tx_us = now_us;
+                            s.set_rexmit_queued(true);
+                        }
                         self.snd_rexmit.push_back((now_us, seq, prio));
                     }
                     let bursty = self.peer_burst_fp8 >= 448; // >= 1.75 mean burst
@@ -2582,9 +2843,10 @@ impl Session {
             } else {
                 // Direct retransmission for isolated single packet (zero GF cost!).
                 for &(seq, prio, repeat, slack) in group {
-                    let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
-                    s.last_tx_us = now_us;
-                    s.rexmit_queued = true;
+                    if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
+                        s.last_tx_us = now_us;
+                        s.set_rexmit_queued(true);
+                    }
                     self.snd_rexmit.push_back((now_us, seq, prio));
                     if slack < last_chance_round && (repeat || tight) {
                         let due = if slack > copy_gap as i64 {
@@ -3264,7 +3526,7 @@ mod tests {
             RepairHeader::decode_with_common(CommonHeader::decode(&buf[..n]).unwrap(), &buf[..n])
                 .unwrap();
         assert_eq!((h.win_base, h.win_len, h.is_reactive()), (0, 3, true));
-        s.snd_ring[1].occupied = false;
+        s.snd.clear(1);
         assert!(s.emit_repair(101, job, &mut buf).is_none());
         s.snd_first = 3;
         assert!(s.emit_repair(102, job, &mut buf).is_none());
