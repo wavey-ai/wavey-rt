@@ -453,6 +453,7 @@ pub struct Session {
     stats: SessionStats,
 
     // ----- Sender state -----
+    ring_slots: usize,
     snd_ring: Vec<SndSlot>,
     snd_slab: SlabRing,
     snd_mask: usize,
@@ -567,12 +568,6 @@ impl Session {
         cfg.max_payload = cfg.max_payload.clamp(1, MAX_PAYLOAD_LEN);
         cfg.fec_window = cfg.fec_window.clamp(1, crate::fec::MAX_WINDOW as u16);
         let slots = cfg.ring_slots.max(64).next_power_of_two();
-        let mut snd_ring = Vec::with_capacity(slots);
-        let mut rcv_ring = Vec::with_capacity(slots);
-        for _ in 0..slots {
-            snd_ring.push(SndSlot::empty());
-            rcv_ring.push(RcvSlot::empty());
-        }
         let playout = PlayoutClock::new(cfg.latency_us);
         let pacer = Pacer::new(cfg.max_bw_bps, cfg.pacer_quantum_us);
         let paths = PathManager::new(cfg.path_policy);
@@ -584,7 +579,8 @@ impl Session {
             paths,
             duplicate: (0, Vec::new()),
             stats: SessionStats::default(),
-            snd_ring,
+            ring_slots: slots,
+            snd_ring: Vec::new(),
             snd_slab: SlabRing::new(slots),
             snd_mask: slots - 1,
             snd_first: 0,
@@ -602,7 +598,7 @@ impl Session {
             snd_tail_open: false,
             snd_tail_last_us: 0,
             snd_tail_probes: 0,
-            rcv_ring,
+            rcv_ring: Vec::new(),
             rcv_slab: SlabRing::new(slots),
             rcv_mask: slots - 1,
             rcv_init: false,
@@ -668,11 +664,27 @@ impl Session {
         }
     }
 
+    #[inline]
+    fn ensure_snd_init(&mut self) {
+        if self.snd_ring.is_empty() {
+            self.snd_ring.resize_with(self.ring_slots, SndSlot::empty);
+        }
+    }
+
+    #[inline]
+    fn ensure_rcv_init(&mut self) {
+        if self.rcv_ring.is_empty() {
+            self.rcv_ring.resize_with(self.ring_slots, RcvSlot::empty);
+        }
+    }
+
     pub fn prealloc_tx(&mut self) {
+        self.ensure_snd_init();
         self.snd_slab.prealloc(4);
     }
 
     pub fn prealloc_rx(&mut self) {
+        self.ensure_rcv_init();
         self.rcv_slab.prealloc(4);
     }
 
@@ -749,6 +761,7 @@ impl Session {
         priority: Priority,
         payload: &[u8],
     ) -> Option<usize> {
+        self.ensure_snd_init();
         let mtu = self.cfg.max_payload;
         let frag_count = payload.len().max(1).div_ceil(mtu);
         if frag_count > u16::MAX as usize {
@@ -821,6 +834,7 @@ impl Session {
         priority: Priority,
         payload: &[u8],
     ) -> Result<u32, SendError> {
+        self.ensure_snd_init();
         if payload.len() > self.cfg.max_payload {
             return Err(SendError::TooLarge);
         }
@@ -860,6 +874,9 @@ impl Session {
     }
 
     fn reclaim_expired_send(&mut self, now_us: u64) {
+        if self.snd_ring.is_empty() {
+            return;
+        }
         let keep_us = self.cfg.latency_us.saturating_mul(2).max(500_000);
         while self.snd_first != self.snd_next_new {
             let idx = (self.snd_first as usize) & self.snd_mask;
@@ -1511,6 +1528,7 @@ impl Session {
             return false;
         }
         let seq = common.seq;
+        self.ensure_rcv_init();
         let idx = (seq as usize) & self.rcv_mask;
         let mut decrypted_in_slab = false;
         if let Some(crypto) = &self.cfg.crypto {
@@ -1678,6 +1696,7 @@ impl Session {
             self.last_proactive_repair_us = now_us;
         }
         self.last_rx_path = common.path_id;
+        self.ensure_rcv_init();
 
         let rcv_ring = &self.rcv_ring;
         let rcv_slab = &self.rcv_slab;
@@ -1744,6 +1763,9 @@ impl Session {
 
     #[inline]
     fn reclaim_rcv_chunks(&mut self) {
+        if self.rcv_ring.is_empty() {
+            return;
+        }
         let target = self
             .rcv_start
             .wrapping_sub((self.fec_keep_back() + CHUNK_SLOTS) as u32);
@@ -1782,7 +1804,7 @@ impl Session {
 
     #[inline]
     fn fec_keep_back(&self) -> usize {
-        (self.cfg.fec_window as usize).min(self.rcv_ring.len() / 4)
+        (self.cfg.fec_window as usize).min(self.ring_slots / 4)
     }
 
     fn cache_belated_for_fec(
@@ -1819,6 +1841,9 @@ impl Session {
     }
 
     fn flush_pending_fec_losses(&mut self, now_us: u64) {
+        if self.rcv_ring.is_empty() {
+            return;
+        }
         while let Some(&(confirm_at, seq)) = self.pending_fec_losses.front() {
             if confirm_at > now_us {
                 break;
@@ -2347,18 +2372,20 @@ impl Session {
         // Karn-clean wire RTT measurement using the sender's exact wire
         // departure timestamp for the echoed non-retransmitted sequence!
         let echo_seq = fb.echo_ts_us;
-        let slot = &self.snd_ring[(echo_seq as usize) & self.snd_mask];
-        if slot.occupied && slot.seq == echo_seq && slot.rexmits == 0 && slot.last_tx_us > 0 {
-            let raw_rtt = now_us.saturating_sub(slot.last_tx_us);
-            if raw_rtt < 10_000_000 {
-                let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
-                if sample >= 50 {
-                    self.rtt.update(sample);
-                    self.paths.update_rtt(common.path_id, sample);
-                    if self.last_rtt_sync_us == 0
-                        || now_us.saturating_sub(self.last_rtt_sync_us) >= 200_000
-                    {
-                        self.queue_rtt_sync(now_us);
+        if !self.snd_ring.is_empty() {
+            let slot = &self.snd_ring[(echo_seq as usize) & self.snd_mask];
+            if slot.occupied && slot.seq == echo_seq && slot.rexmits == 0 && slot.last_tx_us > 0 {
+                let raw_rtt = now_us.saturating_sub(slot.last_tx_us);
+                if raw_rtt < 10_000_000 {
+                    let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
+                    if sample >= 50 {
+                        self.rtt.update(sample);
+                        self.paths.update_rtt(common.path_id, sample);
+                        if self.last_rtt_sync_us == 0
+                            || now_us.saturating_sub(self.last_rtt_sync_us) >= 200_000
+                        {
+                            self.queue_rtt_sync(now_us);
+                        }
                     }
                 }
             }
@@ -2368,13 +2395,15 @@ impl Session {
         self.paths.update_loss(common.path_id, fb.loss_ppm);
 
         // Advance sender ring floor (`snd_first`) up to `fb.ack_seq`.
-        while seq_lt(self.snd_first, fb.ack_seq) && self.snd_first != self.snd_next_new {
-            let idx = (self.snd_first as usize) & self.snd_mask;
-            if self.snd_ring[idx].occupied {
-                self.snd_ring[idx].occupied = false;
-                self.snd_slab.release(idx);
+        if !self.snd_ring.is_empty() {
+            while seq_lt(self.snd_first, fb.ack_seq) && self.snd_first != self.snd_next_new {
+                let idx = (self.snd_first as usize) & self.snd_mask;
+                if self.snd_ring[idx].occupied {
+                    self.snd_ring[idx].occupied = false;
+                    self.snd_slab.release(idx);
+                }
+                self.snd_first = self.snd_first.wrapping_add(1);
             }
-            self.snd_first = self.snd_first.wrapping_add(1);
         }
         if self.snd_first == self.snd_next_new {
             self.snd_tail_open = false;

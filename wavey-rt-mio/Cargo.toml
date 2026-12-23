@@ -20,3 +20,6 @@ wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }

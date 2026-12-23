@@ -148,6 +148,12 @@ pub fn main() needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std
             try { w.finish()? } catch { _ => () }
             return
         }
+        if cmd == "server-uring" || cmd == "server-pool" {
+            provide { std.tasks.PoolTasks } {
+                wavey_rt.fanout_lab.dispatch(cmd, args.view_of()[1u64..args.len()])
+            }
+            return
+        }
     }
 
     // Warmup P-core frequency before measuring.
