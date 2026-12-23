@@ -2,4 +2,5 @@ Package {
     name: "wavey_rt"
     entry: "wavey_rt.main"
     ffi: .Some { value: Ffi { symbols: ["setsockopt", "connect", "send", "recv", "recvfrom"] } }
+    deps: [Dep { name: "ml_kem", source: .Git { url: "https://github.com/wavey-ai/ml-kem-blood.git", tag: "v0.2.0" }, caps: [.Random] }]
 }

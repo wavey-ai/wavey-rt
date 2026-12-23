@@ -156,6 +156,7 @@ test "session end-to-end encrypted + 10pct loss recovery via rlnc and arq" {
 }
 
 test "hybrid x25519 + ml-kem-768 + blake3 + aes-256-gcm open_into round-trip" {
+    let a0 = std.perf.heap_allocs()
     let client = wavey_rt.crypto.HybridKeypair.from_seeds([0x11u8; 32], [0x42u8; 32], [0x99u8; 32])
     let client_x = client.x25519_public_bytes()
     let client_ek = client.mlkem_ek_bytes()
@@ -173,7 +174,24 @@ test "hybrid x25519 + ml-kem-768 + blake3 + aes-256-gcm open_into round-trip" {
     let opened: [u8; 1316] = [0u8; 1316]
     assert(client_c.seal_into(99u32, 12u32, 0u8, aad, plain, mut sealed))
     assert(server_c.open_into(99u32, 12u32, 0u8, aad, sealed, mut opened))
+    assert(std.perf.heap_allocs() == a0)
     assert(std.bytes.eq(plain, opened))
+
+    // Verify exact Rust-interop ML-KEM-768 KAT hashes from crypto-and-netsim-epyc7713.txt:
+    // ek_b3 = fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3
+    // ct_b3 = 7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20
+    let ek_h = std.hash.blake3(client_ek)
+    let ct_h = std.hash.blake3(ct)
+    assert(ek_h[0u64] == 0xfau8 && ek_h[1u64] == 0x88u8 && ek_h[30u64] == 0x2eu8 && ek_h[31u64] == 0xb3u8)
+    assert(ct_h[0u64] == 0x70u8 && ct_h[1u64] == 0x09u8 && ct_h[30u64] == 0x4fu8 && ct_h[31u64] == 0x20u8)
+
+    // Bidirectional hello confirmation tags match.
+    let hello_msg: [u8; 16] = [0x77u8; 16]
+    let tag_c = client_c.sign_hello(hello_msg)
+    let tag_s = server_c.sign_hello(hello_msg)
+    assert(server_c.verify_hello(hello_msg, tag_c))
+    assert(client_c.verify_hello(hello_msg, tag_s))
+    assert(!client_c.verify_hello(hello_msg, tag_c))
 
     // Wrong PSK must fail authentication and leave output untouched.
     let bad_psk: [u8; 7] = [119u8, 114u8, 111u8, 110u8, 103u8, 45u8, 107u8]
@@ -185,4 +203,146 @@ test "hybrid x25519 + ml-kem-768 + blake3 + aes-256-gcm open_into round-trip" {
     let sentinel: [u8; 1316] = [0xa5u8; 1316]
     assert(!server_c.open_into(99u32, 13u32, 0u8, aad, bad_sealed, mut sentinel))
     assert(sentinel[0u64] == 0xa5u8 && sentinel[1315u64] == 0xa5u8)
+}
+
+test "ipv6 cookies, randomized OS CSPRNG handshakes, low-order/modulus rejection, redaction, and wiping" {
+    provide { std.sys.Random.Live } {
+        // IPv6 retry cookie parity + domain separation from IPv4 + redaction + wiping
+        let ck = wavey_rt.crypto.CookieKey.random()?
+        let ck_shown: str = ""
+        std.Show.show(ck, mut ck_shown)
+        assert(ck_shown == "CookieKey(<REDACTED>)")
+        assert(!ck.is_wiped())
+
+        let ip6: [u8; 16] = [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8]
+        let ip6_other: [u8; 16] = [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x02u8]
+        let pk: [u8; 32] = [0xabu8; 32]
+        let c6 = ck.compute_v6(ip6, 9000u16, pk, 100u64)
+        assert(ck.verify_v6(ip6, 9000u16, pk, 100u64, c6))
+        assert(ck.verify_v6(ip6, 9000u16, pk, 101u64, c6))
+        assert(!ck.verify_v6(ip6, 9000u16, pk, 102u64, c6))
+        assert(!ck.verify_v6(ip6_other, 9000u16, pk, 100u64, c6))
+        assert(!ck.verify_v6(ip6, 9001u16, pk, 100u64, c6))
+        assert(ck.verify_v6(ip6, 9000u16, pk, 0u64, ck.compute_v6(ip6, 9000u16, pk, 0u64)))
+        ck.wipe()
+        assert(ck.is_wiped())
+
+        // Randomized EphemeralKeypair + low-order point rejection
+        let ea = wavey_rt.crypto.EphemeralKeypair.generate()?
+        let eb = wavey_rt.crypto.EphemeralKeypair.generate()?
+        let ea_shown: str = ""
+        std.Show.show(ea, mut ea_shown)
+        assert(ea_shown == "EphemeralKeypair(<REDACTED>)")
+        let sa = ea.derive_session(eb.public_bytes(), .None, true)?
+        let sb = eb.derive_session(ea.public_bytes(), .None, false)?
+        let msg: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        assert(sb.verify_hello(msg, sa.sign_hello(msg)))
+        let low_order: [u8; 32] = [0u8; 32]
+        let low_rejected: bool = try {
+            let _ = ea.derive_session(low_order, .None, true)?
+            false
+        } catch {
+            std.crypto.X25519Error.LowOrderPoint => true,
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => false,
+        }
+        assert(low_rejected)
+        ea.wipe()
+        eb.wipe()
+        sa.wipe()
+        sb.wipe()
+
+        // Randomized HybridKeypair + hybrid_encapsulate + invalid ek / low-order rejection + wiping
+        let client = wavey_rt.crypto.HybridKeypair.generate()?
+        let kp_shown: str = ""
+        std.Show.show(client, mut kp_shown)
+        assert(kp_shown == "HybridKeypair(<REDACTED>)")
+        let client_x = client.x25519_public_bytes()
+        let client_ek = client.mlkem_ek_bytes()
+
+        // Invalid ML-KEM-768 encapsulation key (12-bit coeff 3329 >= q) must be rejected
+        let bad_ek: [u8; 1184] = client_ek
+        bad_ek[0u64] = 0x01u8
+        bad_ek[1u64] = (bad_ek[1u64] & 0xf0u8) | 0x0du8 // 0x0d01 == 3329
+        let bad_ek_rejected: bool = try {
+            let _ = wavey_rt.crypto.hybrid_encapsulate(client_x, bad_ek, .None)?
+            false
+        } catch {
+            ml_kem.MlKemError.InvalidEncapsulationKey => true,
+            ml_kem.MlKemError.InvalidDecapsulationKey | ml_kem.MlKemError.InvalidCiphertext => false,
+            std.crypto.X25519Error.LowOrderPoint => false,
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => false,
+            std.os.Errno { .. } => false,
+        }
+        assert(bad_ek_rejected)
+
+        // Low-order X25519 public key must be rejected in hybrid_encapsulate
+        let hybrid_low_rejected: bool = try {
+            let _ = wavey_rt.crypto.hybrid_encapsulate(low_order, client_ek, .None)?
+            false
+        } catch {
+            std.crypto.X25519Error.LowOrderPoint => true,
+            ml_kem.MlKemError.InvalidEncapsulationKey
+            | ml_kem.MlKemError.InvalidDecapsulationKey
+            | ml_kem.MlKemError.InvalidCiphertext => false,
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => false,
+            std.os.Errno { .. } => false,
+        }
+        assert(hybrid_low_rejected)
+
+        let psk: [u8; 4] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        let (server_x, ct, server_c) = wavey_rt.crypto.hybrid_encapsulate(client_x, client_ek, .Some(psk))?
+        let client_c = client.decapsulate(server_x, ct, .Some(psk))?
+
+        let sc_shown: str = ""
+        std.Show.show(server_c, mut sc_shown)
+        assert(sc_shown == "SessionCrypto(AES-256-GCM, <REDACTED>)")
+
+        let aad: [u8; 24] = [0x12u8; 24]
+        let plain: [u8; 64] = [0x7eu8; 64]
+        let sealed: [u8; 80] = [0u8; 80]
+        let opened: [u8; 64] = [0u8; 64]
+        assert(client_c.seal_into(7u32, 1u32, 0u8, aad, plain, mut sealed))
+        assert(server_c.open_into(7u32, 1u32, 0u8, aad, sealed, mut opened))
+        assert(std.bytes.eq(plain, opened))
+
+        // Wiping SessionCrypto must zero keys and fail closed on open_into & verify_hello (even for forged zero-key tag)
+        assert(!server_c.is_wiped())
+        server_c.wipe()
+        assert(server_c.is_wiped())
+        assert(!server_c.open_into(7u32, 1u32, 0u8, aad, sealed, mut opened))
+        let forged_zero_tag = std.hash.blake3_keyed([0u8; 32], msg)
+        assert(!server_c.verify_hello(msg, forged_zero_tag))
+
+        // Linear std.crypto.Secret<SessionCrypto> compatibility via Wipe + SecretStruct
+        let secret_sc = std.crypto.Secret.new(move client_c)
+        defer std.crypto.Secret.wipe(move secret_sc)
+        let sec_shown: str = ""
+        std.Show.show(secret_sc, mut sec_shown)
+        assert(sec_shown == "<REDACTED>")
+
+        // Wiping HybridKeypair must fail closed on subsequent decapsulate
+        client.wipe()
+        let wiped_dk_rejected: bool = try {
+            let _ = client.decapsulate(server_x, ct, .Some(psk))?
+            false
+        } catch {
+            ml_kem.MlKemError.InvalidDecapsulationKey => true,
+            ml_kem.MlKemError.InvalidEncapsulationKey | ml_kem.MlKemError.InvalidCiphertext => false,
+            std.crypto.X25519Error.LowOrderPoint => false,
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => false,
+        }
+        assert(wiped_dk_rejected)
+    }
 }

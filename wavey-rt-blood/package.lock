@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "ml_kem"
+      url: "https://github.com/wavey-ai/ml-kem-blood.git"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "662797d5d6740d79a0718d3b0768c0749357c573"
+      hash: "blake3:051eeb0d4f3ea7642b10d41ec49b0c01c5d838ad81a3339859f6baaf6902539e"
+      caps: [.Random]
+    }
+  ]
+}

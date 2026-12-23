@@ -570,7 +570,9 @@ dependencies = [
  "blake3",
  "fips203",
  "getrandom 0.2.17",
+ "subtle",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
