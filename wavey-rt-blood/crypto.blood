@@ -1,34 +1,78 @@
 /// 1-RTT Post-Quantum Cryptography for `wavey-rt` in 100% safe Blood:
-/// - Hybrid Ephemeral X25519 + NIST FIPS 203 ML-KEM-768 + optional PSK mixed via BLAKE3 (`derive_key`)
-/// - Stateless BLAKE3 Retry Cookies (`CookieKey`)
+/// - Hybrid Ephemeral X25519 + NIST FIPS 203 ML-KEM-768 (`wavey-ai/ml-kem-blood@v0.2.0`)
+///   + optional PSK mixed via BLAKE3 (`derive_key`)
+/// - Stateless IPv4 & IPv6 BLAKE3 Retry Cookies (`CookieKey`)
 /// - Single-pass hardware-accelerated AES-256-GCM (`std.crypto.AesGcmKey`, ARMv8 AES+PMULL / AES-NI)
 ///   with wire-compatible nonces, per-path nonce separation, and zero-copy `seal_into` / `open_into`.
+///
+/// Constant-time comparisons use `std.crypto.ct_eq_fixed`, all transient secret intermediates and
+/// keyed `Blake3` hashers are volatile-zeroed via `defer`, and every key-bearing type implements
+/// `std.Show` (`<REDACTED>`), `std.crypto.SecretStruct`, `std.crypto.Wipe`, and `.wipe()`.
 namespace wavey_rt.crypto
 
 pub const AEAD_TAG_LEN: u64 = 16u64
-pub const MLKEM768_EK_LEN: u64 = std.crypto.MLKEM768_EK_LEN
-pub const MLKEM768_DK_LEN: u64 = std.crypto.MLKEM768_DK_LEN
-pub const MLKEM768_CT_LEN: u64 = std.crypto.MLKEM768_CT_LEN
+pub const MLKEM768_EK_LEN: u64 = ml_kem.MLKEM768_EK_LEN
+pub const MLKEM768_DK_LEN: u64 = ml_kem.MLKEM768_DK_LEN
+pub const MLKEM768_CT_LEN: u64 = ml_kem.MLKEM768_CT_LEN
 
-@inline(always)
-priv fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
-    let diff: u8 = 0u8
-    for i in 0u64..32u64 {
-        diff = diff | (a[i] ^ b[i])
-    }
-    diff == 0u8
+/// Fills `out` from the OS CSPRNG (`std.sys.Random`) and wipes the temporary staging buffer
+/// across its full allocation before returning (see `anomalyco/blood#2429` for `bytes_into`).
+priv fn crypto_random_fill(mut out: [u8]) needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(out.len)?
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let _ = std.slice.copy_bytes(mut out, raw.view_of())
 }
 
+@inline(always)
+priv fn bytes32_is_zero(b: [u8; 32]) -> bool {
+    let acc: u8 = 0u8
+    for i in 0u64..32u64 {
+        acc = acc | b[i]
+    }
+    std.crypto.ct_is_zero_u64(acc.to_u64()) == 1u64
+}
+
+/// Stateless retry cookie generator & verifier (shared across `SO_REUSEPORT` shards).
+/// Wire-compatible with `wavey-rt-core/src/crypto.rs::CookieKey` for both IPv4 and IPv6.
 pub struct CookieKey {
     priv secret: [u8; 32],
+}
+
+impl std.Show for CookieKey {
+    fn show(_x: Self, mut s: str) { s.push("CookieKey(<REDACTED>)") }
+}
+impl std.crypto.SecretStruct for CookieKey {}
+impl std.crypto.Wipe for CookieKey {
+    fn wipe_in_place(mut x: Self) { x.wipe() }
+    fn wipe_blank() -> Self { CookieKey { secret: [0u8; 32] } }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        let _ = std.slice.copy_bytes(mut dst.secret, src.secret)
+        std.mem.volatile_zero(mut src.secret)
+    }
+}
+
+pub fn CookieKey.random() -> CookieKey needs { std.sys.Random } fails { std.os.Errno } {
+    let secret: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut secret)
+    crypto_random_fill(mut secret)?
+    CookieKey { secret: secret }
 }
 
 pub fn CookieKey.from_bytes(secret: [u8; 32]) -> CookieKey {
     CookieKey { secret: secret }
 }
 
+pub fn CookieKey.wipe(mut ck: CookieKey) {
+    std.mem.volatile_zero(mut ck.secret)
+}
+
+pub fn CookieKey.is_wiped(ck: CookieKey) -> bool {
+    bytes32_is_zero(ck.secret)
+}
+
 pub fn CookieKey.compute_v4(ck: CookieKey, ip: [u8; 4], port: u16, client_pubkey: [u8; 32], bucket: u64) -> [u8; 32] {
     let h = std.hash.Blake3.keyed(ck.secret)
+    defer h.volatile_zero()
     let hdr: [u8; 7] = [
         4u8,
         ip[0u64], ip[1u64], ip[2u64], ip[3u64],
@@ -53,22 +97,91 @@ pub fn CookieKey.compute_v4(ck: CookieKey, ip: [u8; 4], port: u16, client_pubkey
 
 pub fn CookieKey.verify_v4(ck: CookieKey, ip: [u8; 4], port: u16, client_pubkey: [u8; 32], bucket: u64, cookie: [u8; 32]) -> bool {
     let cur = ck.compute_v4(ip, port, client_pubkey, bucket)
-    if ct_eq_32(cur, cookie) { return true }
-    if bucket > 0u64 {
-        let prev = ck.compute_v4(ip, port, client_pubkey, bucket - 1u64)
-        if ct_eq_32(prev, cookie) { return true }
-    }
-    false
+    defer std.mem.volatile_zero(mut cur)
+    let cur_ok = std.crypto.ct_eq_fixed(cur, cookie)
+    if bucket == 0u64 { return cur_ok }
+    let prev = ck.compute_v4(ip, port, client_pubkey, bucket - 1u64)
+    defer std.mem.volatile_zero(mut prev)
+    let prev_ok = std.crypto.ct_eq_fixed(prev, cookie)
+    cur_ok || prev_ok
 }
 
+pub fn CookieKey.compute_v6(ck: CookieKey, ip: [u8; 16], port: u16, client_pubkey: [u8; 32], bucket: u64) -> [u8; 32] {
+    let h = std.hash.Blake3.keyed(ck.secret)
+    defer h.volatile_zero()
+    let hdr: [u8; 19] = [
+        6u8,
+        ip[0u64], ip[1u64], ip[2u64], ip[3u64],
+        ip[4u64], ip[5u64], ip[6u64], ip[7u64],
+        ip[8u64], ip[9u64], ip[10u64], ip[11u64],
+        ip[12u64], ip[13u64], ip[14u64], ip[15u64],
+        (port >> 8u16).to_u8(),
+        (port & 255u16).to_u8(),
+    ]
+    h.update(hdr)
+    h.update(client_pubkey)
+    let b: [u8; 8] = [
+        (bucket >> 56u64).to_u8(),
+        ((bucket >> 48u64) & 255u64).to_u8(),
+        ((bucket >> 40u64) & 255u64).to_u8(),
+        ((bucket >> 32u64) & 255u64).to_u8(),
+        ((bucket >> 24u64) & 255u64).to_u8(),
+        ((bucket >> 16u64) & 255u64).to_u8(),
+        ((bucket >> 8u64) & 255u64).to_u8(),
+        (bucket & 255u64).to_u8(),
+    ]
+    h.update(b)
+    h.finish()
+}
+
+pub fn CookieKey.verify_v6(ck: CookieKey, ip: [u8; 16], port: u16, client_pubkey: [u8; 32], bucket: u64, cookie: [u8; 32]) -> bool {
+    let cur = ck.compute_v6(ip, port, client_pubkey, bucket)
+    defer std.mem.volatile_zero(mut cur)
+    let cur_ok = std.crypto.ct_eq_fixed(cur, cookie)
+    if bucket == 0u64 { return cur_ok }
+    let prev = ck.compute_v6(ip, port, client_pubkey, bucket - 1u64)
+    defer std.mem.volatile_zero(mut prev)
+    let prev_ok = std.crypto.ct_eq_fixed(prev, cookie)
+    cur_ok || prev_ok
+}
+
+/// Ephemeral X25519 keypair (classical fallback / unit helper; derives AES-256-GCM keys).
 pub struct EphemeralKeypair {
     priv secret: [u8; 32],
     priv public: [u8; 32],
 }
 
+impl std.Show for EphemeralKeypair {
+    fn show(_x: Self, mut s: str) { s.push("EphemeralKeypair(<REDACTED>)") }
+}
+impl std.crypto.SecretStruct for EphemeralKeypair {}
+impl std.crypto.Wipe for EphemeralKeypair {
+    fn wipe_in_place(mut x: Self) { x.wipe() }
+    fn wipe_blank() -> Self { EphemeralKeypair { secret: [0u8; 32], public: [0u8; 32] } }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        let _ = std.slice.copy_bytes(mut dst.secret, src.secret)
+        let _ = std.slice.copy_bytes(mut dst.public, src.public)
+        std.mem.volatile_zero(mut src.secret)
+        std.mem.volatile_zero(mut src.public)
+    }
+}
+
+pub fn EphemeralKeypair.generate() -> EphemeralKeypair needs { std.sys.Random } fails { std.os.Errno } {
+    let secret: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut secret)
+    crypto_random_fill(mut secret)?
+    let pub_k = std.crypto.x25519_public(secret)
+    EphemeralKeypair { secret: secret, public: pub_k }
+}
+
 pub fn EphemeralKeypair.from_secret(secret: [u8; 32]) -> EphemeralKeypair {
     let pub_k = std.crypto.x25519_public(secret)
     EphemeralKeypair { secret: secret, public: pub_k }
+}
+
+pub fn EphemeralKeypair.wipe(mut kp: EphemeralKeypair) {
+    std.mem.volatile_zero(mut kp.secret)
+    std.mem.volatile_zero(mut kp.public)
 }
 
 @inline(always)
@@ -82,16 +195,21 @@ pub fn EphemeralKeypair.derive_session(
     psk: Option<[u8]>,
     is_initiator: bool,
 ) -> SessionCrypto fails { std.crypto.X25519Error, std.crypto.AeadError } {
-    let shared = std.crypto.x25519_shared(kp.secret, peer_public)?
+    let shared: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut shared)
+    std.crypto.x25519_shared_into(kp.secret, peer_public, mut shared)?
     let h = std.hash.Blake3.derive_key("wavey-rt v1 aes256 session key")
+    defer h.volatile_zero()
     h.update(shared)
     if psk is .Some(p) {
         h.update(p)
     }
     let out: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut out)
     h.finish_into(mut out)
     let k0: [u8; 32] = [0u8; 32]
     let k1: [u8; 32] = [0u8; 32]
+    defer { std.mem.volatile_zero(mut k0); std.mem.volatile_zero(mut k1) }
     let _ = std.slice.copy_bytes(mut k0, out[0u64..32u64])
     let _ = std.slice.copy_bytes(mut k1, out[32u64..64u64])
     if is_initiator {
@@ -101,6 +219,7 @@ pub fn EphemeralKeypair.derive_session(
     }
 }
 
+/// Cached AES-256-GCM cipher schedules and hello-confirmation keys for one established session.
 pub struct SessionCrypto {
     priv tx_hello: [u8; 32],
     priv rx_hello: [u8; 32],
@@ -108,8 +227,33 @@ pub struct SessionCrypto {
     priv rx: std.crypto.AesGcmKey,
 }
 
+impl std.Show for SessionCrypto {
+    fn show(_x: Self, mut s: str) { s.push("SessionCrypto(AES-256-GCM, <REDACTED>)") }
+}
+impl std.crypto.SecretStruct for SessionCrypto {}
+impl std.crypto.Wipe for SessionCrypto {
+    fn wipe_in_place(mut x: Self) { x.wipe() }
+    fn wipe_blank() -> Self {
+        SessionCrypto {
+            tx_hello: [0u8; 32],
+            rx_hello: [0u8; 32],
+            tx: std.crypto.Wipe.wipe_blank<std.crypto.AesGcmKey>(),
+            rx: std.crypto.Wipe.wipe_blank<std.crypto.AesGcmKey>(),
+        }
+    }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        let _ = std.slice.copy_bytes(mut dst.tx_hello, src.tx_hello)
+        let _ = std.slice.copy_bytes(mut dst.rx_hello, src.rx_hello)
+        std.mem.volatile_zero(mut src.tx_hello)
+        std.mem.volatile_zero(mut src.rx_hello)
+        std.crypto.Wipe.wipe_transfer(mut src.tx, mut dst.tx)
+        std.crypto.Wipe.wipe_transfer(mut src.rx, mut dst.rx)
+    }
+}
+
 priv fn hello_key(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
     let h = std.hash.Blake3.derive_key("wavey-rt v1 hello confirmation")
+    defer h.volatile_zero()
     h.update(a)
     h.update(b)
     h.finish()
@@ -126,12 +270,26 @@ pub fn SessionCrypto.from_keys(tx_key: [u8; 32], rx_key: [u8; 32]) -> SessionCry
     }
 }
 
+pub fn SessionCrypto.wipe(mut c: SessionCrypto) {
+    std.mem.volatile_zero(mut c.tx_hello)
+    std.mem.volatile_zero(mut c.rx_hello)
+    c.tx.wipe()
+    c.rx.wipe()
+}
+
+pub fn SessionCrypto.is_wiped(c: SessionCrypto) -> bool {
+    c.tx.is_wiped() && c.rx.is_wiped() && bytes32_is_zero(c.tx_hello) && bytes32_is_zero(c.rx_hello)
+}
+
 pub fn SessionCrypto.sign_hello(c: SessionCrypto, message: [u8]) -> [u8; 32] {
     std.hash.blake3_keyed(c.tx_hello, message)
 }
 
 pub fn SessionCrypto.verify_hello(c: SessionCrypto, message: [u8], tag: [u8; 32]) -> bool {
-    ct_eq_32(std.hash.blake3_keyed(c.rx_hello, message), tag)
+    if c.is_wiped() { return false }
+    let expected = std.hash.blake3_keyed(c.rx_hello, message)
+    defer std.mem.volatile_zero(mut expected)
+    std.crypto.ct_eq_fixed(expected, tag)
 }
 
 @inline(always)
@@ -170,7 +328,12 @@ pub fn SessionCrypto.seal_into(
     try {
         c.tx.seal_into(nonce, aad, plain, mut out)?
         true
-    } catch { _ => false }
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => false
+    }
 }
 
 /// Post-quantum hybrid ephemeral keypair: X25519 + NIST FIPS 203 ML-KEM-768.
@@ -182,17 +345,67 @@ pub struct HybridKeypair {
     priv mlkem_dk: [u8; 2400],
 }
 
-pub fn HybridKeypair.from_seeds(x_secret: [u8; 32], mlkem_d: [u8; 32], mlkem_z: [u8; 32]) -> HybridKeypair {
+impl std.Show for HybridKeypair {
+    fn show(_x: Self, mut s: str) { s.push("HybridKeypair(<REDACTED>)") }
+}
+impl std.crypto.SecretStruct for HybridKeypair {}
+impl std.crypto.Wipe for HybridKeypair {
+    fn wipe_in_place(mut x: Self) { x.wipe() }
+    fn wipe_blank() -> Self {
+        HybridKeypair {
+            x25519_secret: [0u8; 32],
+            x25519_public: [0u8; 32],
+            mlkem_ek: [0u8; 1184],
+            mlkem_dk: [0u8; 2400],
+        }
+    }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        let _ = std.slice.copy_bytes(mut dst.x25519_secret, src.x25519_secret)
+        let _ = std.slice.copy_bytes(mut dst.x25519_public, src.x25519_public)
+        let _ = std.slice.copy_bytes(mut dst.mlkem_ek, src.mlkem_ek)
+        let _ = std.slice.copy_bytes(mut dst.mlkem_dk, src.mlkem_dk)
+        src.wipe()
+    }
+}
+
+/// Generates a fresh ephemeral X25519 + FIPS 203 ML-KEM-768 keypair using OS CSPRNG.
+pub fn HybridKeypair.generate() -> HybridKeypair needs { std.sys.Random } fails { std.os.Errno } {
+    let x_secret: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut x_secret)
+    crypto_random_fill(mut x_secret)?
     let x_pub = std.crypto.x25519_public(x_secret)
     let ek: [u8; 1184] = [0u8; 1184]
     let dk: [u8; 2400] = [0u8; 2400]
-    std.crypto.mlkem768_keygen_from_seed_into(mlkem_d, mlkem_z, mut ek, mut dk)
+    defer std.mem.volatile_zero(mut dk)
+    ml_kem.mlkem768_keygen_into(mut ek, mut dk)?
     HybridKeypair {
         x25519_secret: x_secret,
         x25519_public: x_pub,
         mlkem_ek: ek,
         mlkem_dk: dk,
     }
+}
+
+/// Deterministic X25519 + FIPS 203 ML-KEM-768 keypair construction (zero heap allocations).
+pub fn HybridKeypair.from_seeds(x_secret: [u8; 32], mlkem_d: [u8; 32], mlkem_z: [u8; 32]) -> HybridKeypair {
+    let x_pub = std.crypto.x25519_public(x_secret)
+    let ek: [u8; 1184] = [0u8; 1184]
+    let dk: [u8; 2400] = [0u8; 2400]
+    defer std.mem.volatile_zero(mut dk)
+    ml_kem.mlkem768_keygen_from_seed_into(mlkem_d, mlkem_z, mut ek, mut dk)
+    HybridKeypair {
+        x25519_secret: x_secret,
+        x25519_public: x_pub,
+        mlkem_ek: ek,
+        mlkem_dk: dk,
+    }
+}
+
+pub fn HybridKeypair.wipe(mut kp: HybridKeypair) {
+    std.mem.volatile_zero(mut kp.x25519_secret)
+    std.mem.volatile_zero(mut kp.x25519_public)
+    std.mem.volatile_zero(mut kp.mlkem_ek)
+    std.mem.volatile_zero(mut kp.mlkem_dk)
 }
 
 @inline(always)
@@ -216,6 +429,7 @@ priv fn derive_hybrid_aes256(
     is_initiator: bool,
 ) -> SessionCrypto fails { std.crypto.AeadError } {
     let h = std.hash.Blake3.derive_key("wavey-rt v1 x25519+mlkem768 aes256")
+    defer h.volatile_zero()
     h.update(x25519_ss)
     h.update(mlkem_ss)
     h.update(client_x25519)
@@ -226,9 +440,11 @@ priv fn derive_hybrid_aes256(
         h.update(p)
     }
     let out: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut out)
     h.finish_into(mut out)
     let k0: [u8; 32] = [0u8; 32]
     let k1: [u8; 32] = [0u8; 32]
+    defer { std.mem.volatile_zero(mut k0); std.mem.volatile_zero(mut k1) }
     let _ = std.slice.copy_bytes(mut k0, out[0u64..32u64])
     let _ = std.slice.copy_bytes(mut k1, out[32u64..64u64])
     if is_initiator {
@@ -244,9 +460,13 @@ pub fn HybridKeypair.decapsulate(
     server_x25519: [u8; 32],
     mlkem_ct: [u8; 1088],
     psk: Option<[u8]>,
-) -> SessionCrypto fails { std.crypto.X25519Error, std.crypto.MlKemError, std.crypto.AeadError } {
-    let pq_ss = std.crypto.mlkem768_decaps(kp.mlkem_dk, mlkem_ct)?
-    let x_ss = std.crypto.x25519_shared(kp.x25519_secret, server_x25519)?
+) -> SessionCrypto fails { std.crypto.X25519Error, ml_kem.MlKemError, std.crypto.AeadError } {
+    let pq_ss: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut pq_ss)
+    ml_kem.mlkem768_decaps_into(kp.mlkem_dk, mlkem_ct, mut pq_ss)?
+    let x_ss: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut x_ss)
+    std.crypto.x25519_shared_into(kp.x25519_secret, server_x25519, mut x_ss)?
     derive_hybrid_aes256(x_ss, pq_ss, kp.x25519_public, server_x25519, kp.mlkem_ek, mlkem_ct, psk, true)?
 }
 
@@ -257,11 +477,37 @@ pub fn hybrid_encapsulate_from_seeds(
     server_x_secret: [u8; 32],
     mlkem_m: [u8; 32],
     psk: Option<[u8]>,
-) -> ([u8; 32], [u8; 1088], SessionCrypto) fails { std.crypto.X25519Error, std.crypto.MlKemError, std.crypto.AeadError } {
+) -> ([u8; 32], [u8; 1088], SessionCrypto) fails { std.crypto.X25519Error, ml_kem.MlKemError, std.crypto.AeadError } {
     let ct: [u8; 1088] = [0u8; 1088]
-    let pq_ss = std.crypto.mlkem768_encaps_from_seed_into(client_mlkem_ek, mlkem_m, mut ct)?
+    let pq_ss: [u8; 32] = ml_kem.mlkem768_encaps_from_seed_into(client_mlkem_ek, mlkem_m, mut ct)?
+    defer std.mem.volatile_zero(mut pq_ss)
     let server_x_pub = std.crypto.x25519_public(server_x_secret)
-    let x_ss = std.crypto.x25519_shared(server_x_secret, client_x25519)?
+    let x_ss: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut x_ss)
+    std.crypto.x25519_shared_into(server_x_secret, client_x25519, mut x_ss)?
+    let crypto = derive_hybrid_aes256(x_ss, pq_ss, client_x25519, server_x_pub, client_mlkem_ek, ct, psk, false)?
+    (server_x_pub, ct, move crypto)
+}
+
+/// Server-side 1-RTT hybrid X25519 + ML-KEM-768 encapsulation using OS CSPRNG (`std.sys.Random`).
+/// Validates `client_mlkem_ek` before drawing OS entropy and wipes all transient secrets before return.
+pub fn hybrid_encapsulate(
+    client_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    psk: Option<[u8]>,
+) -> ([u8; 32], [u8; 1088], SessionCrypto)
+  needs { std.sys.Random }
+  fails { std.crypto.X25519Error, ml_kem.MlKemError, std.crypto.AeadError, std.os.Errno } {
+    let ct: [u8; 1088] = [0u8; 1088]
+    let pq_ss: [u8; 32] = ml_kem.mlkem768_encaps_into(client_mlkem_ek, mut ct)?
+    defer std.mem.volatile_zero(mut pq_ss)
+    let server_x_secret: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut server_x_secret)
+    crypto_random_fill(mut server_x_secret)?
+    let server_x_pub = std.crypto.x25519_public(server_x_secret)
+    let x_ss: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut x_ss)
+    std.crypto.x25519_shared_into(server_x_secret, client_x25519, mut x_ss)?
     let crypto = derive_hybrid_aes256(x_ss, pq_ss, client_x25519, server_x_pub, client_mlkem_ek, ct, psk, false)?
     (server_x_pub, ct, move crypto)
 }
@@ -283,7 +529,12 @@ pub fn SessionCrypto.open_into(
     try {
         c.rx.open_into(nonce, aad, sealed, mut out)?
         true
-    } catch { _ => false }
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => false
+    }
 }
 
 /// Verifies tag and decrypts `sealed` (`cipher || tag`) into `out` (cleared by caller).
@@ -302,5 +553,10 @@ pub fn SessionCrypto.open_into_bytes(
     try {
         c.rx.open(nonce, aad, sealed, mut out)?
         true
-    } catch { _ => false }
+    } catch {
+        std.crypto.AeadError.BadTag
+        | std.crypto.AeadError.InvalidKeyLength
+        | std.crypto.AeadError.InvalidNonceLength
+        | std.crypto.AeadError.InputTooLong => false
+    }
 }
