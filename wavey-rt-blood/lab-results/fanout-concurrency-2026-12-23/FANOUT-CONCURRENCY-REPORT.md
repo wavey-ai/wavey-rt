@@ -105,6 +105,50 @@ Source: [`confirm-final-3rep.json`](confirm-final-3rep.json). Every scenario ran
 
 ---
 
+## Per-Consumer Wait & Latency (`p50 / p95 / p99 / Peak`)
+
+Because `lon-tx`, `fra-srv`, and `new-aud` are independent WAN hosts without hardware PTP clock sync, each audience viewer `k` computes `(frame_done_k - send_ts) - min_k(frame_done_k - send_ts)` ([`fanout_bench.rs`](../../../wavey-rt-mio/examples/fanout_bench.rs#L942-L957)). That isolates **exact per-consumer added wait above the physical wire propagation floor** (server queuing, scheduling, `AES-256-GCM`, UDP pacing, and FEC/ARQ recovery). To get **total glass-to-glass latency**, add the physical one-way propagation floor: **`~13 ms`** regional (`lon → fra → lon`) or **`~50–52 ms`** transatlantic (`lon → fra → new`).
+
+### 8-Scenario Aggregate & Clean-WAN Floor (`confirm-final-3rep.json`, `smoke.json`, `smoke-iter4.json`)
+
+| Metric Scope | `blood-pool` | `blood-uring` | `rust-mio` | `rust-tokio` |
+|---|---:|---:|---:|---:|
+| **8-Scenario Mean of Median `p50` (Typical Wait)**\* | **`1.62 ms`** | `2.01 ms` | `1.93 ms` | `2.64 ms` |
+| **8-Scenario Mean of Median `p95`**\* | **`4.97 ms`** | `6.22 ms` | `7.37 ms` | `7.72 ms` |
+| **8-Scenario Mean of Median `p99`**\* | **`24.46 ms`** | `29.94 ms` | `29.75 ms` | `31.09 ms` |
+| **8-Scenario Mean of Median Peak (`max`)**\* | `151.3 ms` | `173.2 ms` | **`145.8 ms`** | `150.4 ms` |
+| **Clean WAN `S0` (256v, 0% loss): `p50 / p95 / p99 / max`** | **`0.93 / 1.99 / 2.56 / 3.62 ms`** *(Iter 4)* | `0.76 / 1.77 / 2.25 / 3.74 ms` *(base)*<br>`1.02 / 2.15 / 2.83 / 15.11 ms` *(Iter 4)* | `0.94 / 2.01 / 2.64 / 4.95 ms` | `1.16 / 2.22 / 2.70 / 3.63 ms` |
+| **`F5` Steady Viewers (0% loss): `p50 / p95 / p99 / max` (peak)** | **`0.67 / 1.74 / 2.26 / 8.2 ms`** (`140.3`) | `0.90 / 4.46 / 9.10 / 184.9 ms` (`328.6`) | `1.04 / 2.67 / 3.47 / 8.1 ms` (`8.6`) | `1.66 / 2.98 / 3.46 / 5.9 ms` (**`7.0`**) |
+| **`F5` Live PQ Join Latency (true 1-RTT clock `p99` / peak)** | `85.22 / 85.35 ms` | `94.11 / 166.43 ms` | `84.45 / 84.68 ms` | **`84.27 / 84.43 ms`** |
+| **Worst Single-Rep Outlier Peak Across All 102 Runs** | `890.0 ms` (`F3c` r2) | `2,113.0 ms` (`F3b` r2) | **`721.2 ms`** (`F3a` r3) | `2,047.7 ms` (`F3a` r2) |
+
+\*Using `blood-uring-striped` / `rust-mio-striped` on `F4` (static contiguous sharding collapses to `588.2 ms` / `861.7 ms` median peak and `755.0 ms` / `882.7 ms` worst peak under contiguous skew).
+
+### Multi-Region Regional (`lon-tx`) vs. Transatlantic (`new-aud`) Split (`512 → 2,048` Viewers)
+
+| Scenario | Engine | Regional `lon-tx` (`p50 / p95 / p99 / max`) | Transatlantic `new-aud` (`p50 / p95 / p99 / max`) |
+|---|---|---:|---:|
+| **`F2-512v`** | `blood-pool` | **`0.68 / 1.53 / 2.11 / 42.9 ms`** | **`1.41 / 2.53 / 31.40`** / `188.4 ms` |
+| | `blood-uring` | `0.73 / 1.66 / 2.20 / 38.7 ms` | `1.51 / 2.71 / 40.86 / 189.6 ms` |
+| | `rust-mio` | `0.71 / 1.62 / 2.20` / **`37.1 ms`** | `1.43 / 2.63 / 42.08` / **`91.4 ms`** |
+| | `rust-tokio` | `1.14 / 2.03 / 3.03 / 38.5 ms` | `1.77 / 6.36 / 39.54 / 160.3 ms` |
+| **`F3a-1024v`** | `blood-pool` | **`1.04 / 2.45 / 3.92`** / `43.0 ms` | **`2.77 / 5.63 / 15.90`** / `198.0 ms` |
+| | `blood-uring` | `1.23 / 3.05 / 4.29` / **`41.0 ms`** | `3.16 / 7.39 / 42.01 / 196.2 ms` |
+| | `rust-mio` | `1.48 / 3.38 / 6.26 / 42.6 ms` | `3.06 / 10.33 / 42.00 / 196.2 ms` |
+| | `rust-tokio` | `2.24 / 3.89 / 4.93 / 44.8 ms` | `3.71 / 6.74 / 43.95 / 197.9 ms` |
+| **`F3b-1536v`** | `blood-pool` | **`0.90 / 2.12 / 3.01`** / `27.8 ms` | **`1.96 / 4.47 / 7.08`** / `105.0 ms` |
+| | `blood-uring` | `0.97 / 2.55 / 3.36 / 30.5 ms` | `2.60 / 5.17 / 7.83` / **`98.3 ms`** |
+| | `rust-mio` | `1.29 / 3.31 / 4.04` / **`25.8 ms`** | `2.60 / 6.47 / 15.17 / 137.4 ms` |
+| | `rust-tokio` | `2.06 / 3.61 / 4.26 / 28.2 ms` | `3.27 / 5.18 / 8.49 / 98.5 ms` |
+| **`F3c-2048v`** | `blood-pool` | **`0.96 / 2.42 / 4.45 / 43.9 ms`** | **`2.27`** / `8.22 / 42.74 / 201.4 ms` |
+| | `blood-uring` | `1.12 / 3.12 / 4.83 / 44.6 ms` | `2.65` / **`7.05`** / `42.13` / **`195.1 ms`** |
+| | `rust-mio` | `1.43 / 3.62 / 4.77 / 48.8 ms` | `2.66 / 7.26` / **`24.40`** / `208.4 ms` |
+| | `rust-tokio` | `2.32 / 4.18 / 5.32 / 45.8 ms` | `3.73 / 8.33 / 41.99 / 202.0 ms` |
+
+Notice why `max` sits at `~26–49 ms` on regional `lon-tx` (`~13 ms` RTT) and `~188–208 ms` on transatlantic `new-aud` (`~90 ms` RTT) identically across all 4 engines: on `10%` Gilbert-bursty loss tiers, worst-case peak wait is governed by 1–2 link RTTs of ARQ recovery rather than server scheduling, while typical (`p50`) server wait stays **`0.96–2.66 ms`** for Blood/`mio` (`2.32–3.73 ms` for `tokio`) all the way to `2,048` encrypted viewers.
+
+---
+
 ## Engineering Optimization Trail & Root-Cause Findings (Iters 0 → 4)
 
 Every iteration was measured on the same 3 Linodes and archived verbatim below:
