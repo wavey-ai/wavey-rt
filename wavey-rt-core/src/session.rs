@@ -669,11 +669,11 @@ impl Session {
     }
 
     pub fn prealloc_tx(&mut self) {
-        self.snd_slab.prealloc(64);
+        self.snd_slab.prealloc(4);
     }
 
     pub fn prealloc_rx(&mut self) {
-        self.rcv_slab.prealloc(64);
+        self.rcv_slab.prealloc(4);
     }
 
     /// Seeds RTT from the 1-RTT handshake so timers and adaptive FEC start accurate.

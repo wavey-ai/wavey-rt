@@ -482,13 +482,13 @@ pub fn Session.warm_up(mut s: Session) {
 
 pub fn Session.prealloc_tx(mut s: Session) {
     s.ensure_snd_init()
-    s.snd_slab.prealloc(64u64)
+    s.snd_slab.prealloc(4u64)
 }
 
 pub fn Session.prealloc_rx(mut s: Session) {
     s.ensure_rcv_init()
     s.fec_dec.warm_up()
-    s.rcv_slab.prealloc(64u64)
+    s.rcv_slab.prealloc(4u64)
 }
 
 pub fn Session.seed_rtt_us(mut s: Session, rtt_us: u64) {

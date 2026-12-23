@@ -422,67 +422,88 @@ priv fn run_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
             std.sys.Net.set_nonblocking(fd, true)?
             tune_udp_bufs(fd)
             std.os.connect_fd(fd, dests[0u64])?
-            let poller = std.sys.Poll.open()?
-            defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
-            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
 
-            let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-            let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-            let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
-            let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
-            let gso_cur: i32 = 0i32
+            let cpu0: f64 = read_proc_cpu_ms()
+            let t0: u64 = std.perf.now_ns()
             let wire_pkts: u64 = 0u64
             let wire_bytes: u64 = 0u64
             let next_fid: u32 = 0u32
-            let cpu0: f64 = read_proc_cpu_ms()
-            let t0: u64 = std.perf.now_ns()
 
-            loop {
-                let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-                if now_us >= end_us { break }
-
-                for _ in 0u64..4u64 {
-                    let n: u64 = try { rx_batch.recv_connected(fd)? } catch { _ => 0u64 }
-                    if n == 0u64 { break }
-                    for j in 0u64..n {
-                        let pkt = rx_batch.packet(j)
-                        if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
-                            let _ = sessions[0u64].on_datagram(now_us, pkt)
-                        }
+            let used_uring: bool = false
+            if use_uring && std.os.linux() {
+                if std.sys.Net.native_fd(fd) is .Some(nat) {
+                    if std.sys.Uring.open_dgram(nat) is .Some(ring) {
+                        used_uring = true
+                        let (nf, wp, wb) = run_tx_uring_loop(
+                            fd, nat, move ring, mut sessions.view_of_mut(),
+                            mut frame_payload.view_of_mut(), fps, total_frames, frame_interval_us,
+                            end_us, gso, t0,
+                        )
+                        next_fid = nf
+                        wire_pkts = wp
+                        wire_bytes = wb
                     }
-                    if n < 64u64 { break }
                 }
+            }
 
-                while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
-                    let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
-                    stamp(mut frame_payload.view_of_mut(), next_fid)
-                    let _ = sessions[0u64].send_frame(now_us, next_fid, prio, frame_payload.view_of())
-                    next_fid += 1u32
-                }
+            if !used_uring {
+                let poller = std.sys.Poll.open()?
+                defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+                std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
 
-                let earliest: u64 = end_us
-                if next_fid.to_u64() < total_frames {
-                    earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us)
-                }
-                sessions[0u64].on_timer(now_us)
-                let (p, b, ng) = flush_connected_tx(fd, mut sessions[0u64], now_us, mut tx_buf, mut tx_batch, gso, gso_cur, 256u64)
-                wire_pkts += p
-                wire_bytes += b
-                gso_cur = ng
-                if sessions[0u64].next_timeout_us(now_us) is .Some(t) {
-                    earliest = min_u64(earliest, t)
-                }
+                let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
+                let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
+                let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+                let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+                let gso_cur: i32 = 0i32
 
-                let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-                if earliest > now2_us {
-                    let wait_us: u64 = min_u64(earliest - now2_us, 5_000u64)
-                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                loop {
+                    let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                    if now_us >= end_us { break }
+
+                    for _ in 0u64..4u64 {
+                        let n: u64 = try { rx_batch.recv_connected(fd)? } catch { _ => 0u64 }
+                        if n == 0u64 { break }
+                        for j in 0u64..n {
+                            let pkt = rx_batch.packet(j)
+                            if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                                let _ = sessions[0u64].on_datagram(now_us, pkt)
+                            }
+                        }
+                        if n < 64u64 { break }
+                    }
+
+                    while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+                        let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+                        stamp(mut frame_payload.view_of_mut(), next_fid)
+                        let _ = sessions[0u64].send_frame(now_us, next_fid, prio, frame_payload.view_of())
+                        next_fid += 1u32
+                    }
+
+                    let earliest: u64 = end_us
+                    if next_fid.to_u64() < total_frames {
+                        earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us)
+                    }
+                    sessions[0u64].on_timer(now_us)
+                    let (p, b, ng) = flush_connected_tx(fd, mut sessions[0u64], now_us, mut tx_buf, mut tx_batch, gso, gso_cur, 256u64)
+                    wire_pkts += p
+                    wire_bytes += b
+                    gso_cur = ng
+                    if sessions[0u64].next_timeout_us(now_us) is .Some(t) {
+                        earliest = min_u64(earliest, t)
+                    }
+
+                    let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                    if earliest > now2_us {
+                        let wait_us: u64 = min_u64(earliest - now2_us, 5_000u64)
+                        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                    }
                 }
+                let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; () } catch { _ => () }
             }
 
             let wall_s: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
             let cpu_ms: f64 = read_proc_cpu_ms() - cpu0
-            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; () } catch { _ => () }
             emit_tx_json(mut w, 1u64, next_fid, sessions.view_of(), wire_pkts, wire_bytes, secs, wall_s, cpu_ms)
         } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"tx\",\"error\":\"io\"}") }
         return
@@ -668,14 +689,14 @@ priv fn run_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
     } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"tx\",\"error\":\"io\"}") }
 }
 
-/// Connected-UDP single-stream RX loop driven by Linux `io_uring` multishot `IORING_OP_RECV`
-/// (`256 x 2048 B` `PBUF_RING`) + `IORING_ENTER_EXT_ARG` deadline waits (zero `epoll_wait`, zero `recvmmsg`).
+/// Connected-UDP single-stream RX loop driven 100% by Linux `io_uring`:
+/// multishot `IORING_OP_RECV` (`256 x 2048 B` `PBUF_RING`) + `IORING_OP_SEND` feedback +
+/// `IORING_ENTER_EXT_ARG` deadline waits in ONE syscall per tick (zero `epoll`, `recvmmsg`, `sendmmsg`).
 priv fn run_rx_uring_loop(
     fd: std.os.Fd,
     nat: std.sys.NativeSocketFd,
     move ring_in: std.sys.Uring,
     mut rx: wavey_rt.session.Session,
-    mut tx_batch: std.os.UdpBatch,
     mut frame_got: [u16],
     mut frame_exp: [u16],
     mut frame_sender_ts: [u32],
@@ -687,9 +708,14 @@ priv fn run_rx_uring_loop(
 ) -> (u64, u64) needs { std.os.Libc, std.sys.Net } {
     let ring = move ring_in
     defer { std.sys.Uring.close(move ring) }
+    let free_fb_bufs = Vec.with_capacity<std.bytes.Bytes>(16u64)
+    for _ in 0u64..16u64 {
+        free_fb_bufs.push(std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)))
+    }
     let delivered_pkts: u64 = 0u64
     let bad_stamps: u64 = 0u64
     let last_rx_ns: u64 = first_rx_ns
+    let inflight_sends: u32 = 0u32
     let armed: bool = ring.push_recv_mshot(nat, 1u64)
     let _ = ring.submit_and_wait(0u32)
     let waited: bool = true
@@ -710,7 +736,11 @@ priv fn run_rx_uring_loop(
         loop {
             let cqe = ring.pop_cqe()
             if !cqe.ok { break }
-            if cqe.user_data == 1u64 {
+            if cqe.has_send_buf {
+                if inflight_sends > 0u32 { inflight_sends -= 1u32 }
+                let b: std.bytes.Bytes = ring.take_send_buf()
+                if b.len() > 0u64 { free_fb_bufs.push(move b) }
+            } else if cqe.user_data == 1u64 {
                 if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { armed = false }
                 if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
                     if !got_any {
@@ -752,25 +782,58 @@ priv fn run_rx_uring_loop(
             }
         }
 
-        tx_batch.clear()
+        let new_sends: u32 = 0u32
+        let cur_fb = match free_fb_bufs.try_pop() {
+            .Some(b) => move b,
+            .None => std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)),
+        }
         for _ in 0u64..64u64 {
-            let wlen: u64 = try {
-                let slot: [u8] = tx_batch.stage_connected_slot()?
-                if slot.len == 0u64 {
-                    0u64
-                } else {
-                    match rx.poll_transmit(cur_us, mut slot) {
-                        .Some((_, wl)) => wl,
-                        .None => 0u64,
+            let sent_opt = rx.poll_transmit(cur_us, mut cur_fb.slice_mut(0u64, DGRAM_CAP))
+            let .Some((_, wlen)) = sent_opt else { break }
+            match ring.push_send_range(nat, move cur_fb, 0u64, wlen, 200u64) {
+                .Queued => {
+                    inflight_sends += 1u32
+                    new_sends += 1u32
+                }
+                .Full { buf: b } => {
+                    let _ = try { let _ = std.os.send(fd, b.view_of()[0u64..wlen])?; () } catch { _ => () }
+                    free_fb_bufs.push(move b)
+                }
+                .Empty { buf: b } => {
+                    free_fb_bufs.push(move b)
+                }
+            }
+            if free_fb_bufs.len() == 0u64 && inflight_sends > 0u32 {
+                let _ = ring.submit_and_wait(1u32)
+                loop {
+                    let cqe = ring.pop_cqe()
+                    if !cqe.ok { break }
+                    if cqe.has_send_buf {
+                        if inflight_sends > 0u32 { inflight_sends -= 1u32 }
+                        let b: std.bytes.Bytes = ring.take_send_buf()
+                        if b.len() > 0u64 { free_fb_bufs.push(move b) }
+                    } else if cqe.user_data == 1u64 {
+                        if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { armed = false }
+                        if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                            let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                            {
+                                let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
+                                if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                                    let _ = rx.on_datagram(cur_us, pkt)
+                                }
+                            }
+                            ring.recycle_buf(bid)
+                        }
                     }
                 }
-            } catch { _ => 0u64 }
-            if wlen == 0u64 { break }
-            let _ = try { tx_batch.commit_connected(wlen)?; () } catch { _ => break }
+                ring.commit_cq()
+            }
+            cur_fb = match free_fb_bufs.try_pop() {
+                .Some(b) => move b,
+                .None => std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)),
+            }
         }
-        if tx_batch.len() > 0u64 {
-            let _ = try { tx_batch.send_connected(fd)? } catch { _ => 0u64 }
-        }
+        free_fb_bufs.push(move cur_fb)
 
         if !armed { armed = ring.push_recv_mshot(nat, 1u64) }
         let wait_us: u64 = match rx.next_timeout_us(cur_us) {
@@ -778,7 +841,11 @@ priv fn run_rx_uring_loop(
             .None => 5_000u64,
         }
         if wait_us > 0u64 {
-            let _ = ring.submit_and_wait_timeout(1u32, wait_us * 1000u64)
+            let wait_min: u32 = if inflight_sends < 63u32 { inflight_sends + 1u32 } else { 64u32 }
+            let _ = ring.submit_and_wait_timeout(wait_min, wait_us * 1000u64)
+            waited = true
+        } else if new_sends > 0u32 {
+            let _ = ring.submit_and_wait(0u32)
             waited = true
         }
     }
@@ -838,9 +905,8 @@ priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
         if rtt_ms > 0u64 { rx.seed_rtt_us(rtt_ms * 1_000u64) }
 
         let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
-        let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_buf = Vec.filled(DGRAM_CAP, 0u8)
+        let rx_batch = std.os.UdpBatch.new(if use_uring && std.os.linux() { 4u64 } else { 64u64 }, DGRAM_CAP)
+        let tx_batch = std.os.UdpBatch.new(if use_uring && std.os.linux() { 4u64 } else { 64u64 }, DGRAM_CAP)
         let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
 
         let frame_got = Vec.filled(total_frames, 0u16)
@@ -884,7 +950,7 @@ priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
                 if std.sys.Net.native_fd(fd) is .Some(nat) {
                     if std.sys.Uring.open_dgram(nat) is .Some(ring) {
                         let (dp, bs) = run_rx_uring_loop(
-                            fd, nat, move ring, mut rx, mut tx_batch,
+                            fd, nat, move ring, mut rx,
                             mut frame_got.view_of_mut(), mut frame_exp.view_of_mut(),
                             mut frame_sender_ts.view_of_mut(), mut frame_done_us.view_of_mut(),
                             total_frames, first_rx_ns, secs, idle_stop_ns,
@@ -1028,8 +1094,9 @@ priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
     } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"rx\",\"error\":\"io\"}") }
 }
 
-/// 2-hop cut-through relay driven by a single Linux `io_uring` ring serving BOTH `fd_in` and `fd_out`
-/// via multishot `IORING_OP_RECV` (`PBUF_RING`) + `IORING_ENTER_EXT_ARG` waits + zero-copy TX staging.
+/// 2-hop cut-through relay driven 100% by ONE Linux `io_uring` ring serving BOTH `fd_in` and `fd_out`
+/// for multishot RX (`PBUF_RING`), feedback TX (`IORING_OP_SEND`), GSO/non-GSO forward TX
+/// (`IORING_OP_SENDMSG` `UDP_SEGMENT` / `IORING_OP_SEND`), and deadline waits in 1 syscall/tick!
 priv fn run_relay_uring_loop(
     fd_in: std.os.Fd,
     fd_out: std.os.Fd,
@@ -1038,8 +1105,6 @@ priv fn run_relay_uring_loop(
     move ring_in: std.sys.Uring,
     mut in_sess: wavey_rt.session.Session,
     mut out_sess: wavey_rt.session.Session,
-    mut tx_buf: Vec<u8>,
-    mut tx_batch: std.os.UdpBatch,
     gso: bool,
     first_ns: u64,
     secs: u64,
@@ -1047,9 +1112,21 @@ priv fn run_relay_uring_loop(
 ) -> u64 needs { std.os.Libc, std.sys.Net } {
     let ring = move ring_in
     defer { std.sys.Uring.close(move ring) }
+    let free_fb_bufs = Vec.with_capacity<std.bytes.Bytes>(16u64)
+    for _ in 0u64..16u64 {
+        free_fb_bufs.push(std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)))
+    }
+    let out_buf_sz: u64 = if gso { MAX_GSO_BYTES + DGRAM_CAP } else { DGRAM_CAP }
+    let out_pool_n: u64 = if gso { 6u64 } else { 32u64 }
+    let free_out_bufs = Vec.with_capacity<std.bytes.Bytes>(out_pool_n)
+    for _ in 0u64..out_pool_n {
+        free_out_bufs.push(std.bytes.Bytes.from_vec(Vec.filled(out_buf_sz, 0u8)))
+    }
     let last_ns: u64 = first_ns
     let forwarded: u64 = 0u64
     let out_gso: i32 = 0i32
+    let inflight_sends: u32 = 0u32
+    let max_dg: u64 = wavey_rt.session.MAX_DATAGRAM_LEN
     let arm_in: bool = ring.push_recv_mshot(nat_in, 1u64)
     let arm_out: bool = ring.push_recv_mshot(nat_out, 2u64)
     let _ = ring.submit_and_wait(0u32)
@@ -1071,7 +1148,13 @@ priv fn run_relay_uring_loop(
         loop {
             let cqe = ring.pop_cqe()
             if !cqe.ok { break }
-            if cqe.user_data == 1u64 {
+            if cqe.has_send_buf {
+                if inflight_sends > 0u32 { inflight_sends -= 1u32 }
+                let b: std.bytes.Bytes = ring.take_send_buf()
+                if b.len() > 0u64 {
+                    if cqe.user_data == 200u64 { free_fb_bufs.push(move b) } else { free_out_bufs.push(move b) }
+                }
+            } else if cqe.user_data == 1u64 {
                 if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { arm_in = false }
                 if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
                     if !got_any {
@@ -1122,27 +1205,176 @@ priv fn run_relay_uring_loop(
             forwarded += 1u64
         }
 
-        tx_batch.clear()
+        let new_sends: u32 = 0u32
+        // 1. in_sess feedback -> nat_in via IORING_OP_SEND
+        let cur_fb = match free_fb_bufs.try_pop() {
+            .Some(b) => move b,
+            .None => std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)),
+        }
         for _ in 0u64..64u64 {
-            let wlen: u64 = try {
-                let slot: [u8] = tx_batch.stage_connected_slot()?
-                if slot.len == 0u64 {
-                    0u64
-                } else {
-                    match in_sess.poll_transmit(cur_us, mut slot) {
-                        .Some((_, wl)) => wl,
-                        .None => 0u64,
-                    }
+            let sent_opt = in_sess.poll_transmit(cur_us, mut cur_fb.slice_mut(0u64, DGRAM_CAP))
+            let .Some((_, wlen)) = sent_opt else { break }
+            match ring.push_send_range(nat_in, move cur_fb, 0u64, wlen, 200u64) {
+                .Queued => { inflight_sends += 1u32; new_sends += 1u32 }
+                .Full { buf: b } => {
+                    let _ = try { let _ = std.os.send(fd_in, b.view_of()[0u64..wlen])?; () } catch { _ => () }
+                    free_fb_bufs.push(move b)
                 }
-            } catch { _ => 0u64 }
-            if wlen == 0u64 { break }
-            let _ = try { tx_batch.commit_connected(wlen)?; () } catch { _ => break }
+                .Empty { buf: b } => { free_fb_bufs.push(move b) }
+            }
+            cur_fb = match free_fb_bufs.try_pop() {
+                .Some(b) => move b,
+                .None => std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)),
+            }
         }
-        if tx_batch.len() > 0u64 {
-            let _ = try { tx_batch.send_connected(fd_in)? } catch { _ => 0u64 }
+        free_fb_bufs.push(move cur_fb)
+
+        // 2. out_sess forwarded stream -> nat_out via IORING_OP_SENDMSG (GSO) or IORING_OP_SEND
+        if !gso {
+            let cur_out = match free_out_bufs.try_pop() {
+                .Some(b) => move b,
+                .None => std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)),
+            }
+            for _ in 0u64..256u64 {
+                let sent_opt = out_sess.poll_transmit(cur_us, mut cur_out.slice_mut(0u64, max_dg))
+                let .Some((_, wlen)) = sent_opt else { break }
+                match ring.push_send_range(nat_out, move cur_out, 0u64, wlen, 100u64) {
+                    .Queued => { inflight_sends += 1u32; new_sends += 1u32 }
+                    .Full { buf: b } => {
+                        let _ = try { let _ = std.os.send(fd_out, b.view_of()[0u64..wlen])?; () } catch { _ => () }
+                        free_out_bufs.push(move b)
+                    }
+                    .Empty { buf: b } => { free_out_bufs.push(move b) }
+                }
+                if free_out_bufs.len() == 0u64 && inflight_sends > 0u32 {
+                    let _ = ring.submit_and_wait(1u32)
+                    loop {
+                        let cqe = ring.pop_cqe()
+                        if !cqe.ok { break }
+                        if cqe.has_send_buf {
+                            if inflight_sends > 0u32 { inflight_sends -= 1u32 }
+                            let b: std.bytes.Bytes = ring.take_send_buf()
+                            if b.len() > 0u64 {
+                                if cqe.user_data == 200u64 { free_fb_bufs.push(move b) } else { free_out_bufs.push(move b) }
+                            }
+                        } else if cqe.user_data == 1u64 {
+                            if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { arm_in = false }
+                            if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                                let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                                { let pkt = ring.buf_view(bid, cqe.res.to_u32()); if pkt.len > 0u64 { let _ = in_sess.on_datagram(cur_us, pkt) } }
+                                ring.recycle_buf(bid)
+                            }
+                        } else if cqe.user_data == 2u64 {
+                            if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { arm_out = false }
+                            if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                                let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                                { let pkt = ring.buf_view(bid, cqe.res.to_u32()); if pkt.len > 0u64 { let _ = out_sess.on_datagram(cur_us, pkt) } }
+                                ring.recycle_buf(bid)
+                            }
+                        }
+                    }
+                    ring.commit_cq()
+                }
+                cur_out = match free_out_bufs.try_pop() {
+                    .Some(b) => move b,
+                    .None => std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)),
+                }
+            }
+            free_out_bufs.push(move cur_out)
+        } else {
+            let cur_out = match free_out_bufs.try_pop() {
+                .Some(b) => move b,
+                .None => std.bytes.Bytes.from_vec(Vec.filled(out_buf_sz, 0u8)),
+            }
+            let pos: u64 = 0u64; let seg_len: u64 = 0u64; let batch_pkts: u64 = 0u64
+            let buf_cap: u64 = cur_out.len()
+            for _ in 0u64..256u64 {
+                if (pos + max_dg > buf_cap || pos + max_dg > MAX_GSO_BYTES) && batch_pkts > 0u64 {
+                    let gsz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
+                    match ring.push_send_gso(nat_out, move cur_out, 0u64, pos, gsz, 100u64) {
+                        .Queued => { inflight_sends += 1u32; new_sends += 1u32 }
+                        .Full { buf: b } => {
+                            let wg: i32 = gsz.to_i32()
+                            if wg != out_gso { let _ = try { std.os.set_option(fd_out, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, wg)?; out_gso = wg } catch { _ => () } }
+                            let _ = try { let _ = std.os.send(fd_out, b.view_of()[0u64..pos])?; () } catch { _ => () }
+                            if out_gso != 0i32 { let _ = try { std.os.set_option(fd_out, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, 0i32)?; out_gso = 0i32 } catch { _ => () } }
+                            free_out_bufs.push(move b)
+                        }
+                        .Empty { buf: b } => { free_out_bufs.push(move b) }
+                    }
+                    cur_out = match free_out_bufs.try_pop() {
+                        .Some(b) => move b,
+                        .None => std.bytes.Bytes.from_vec(Vec.filled(out_buf_sz, 0u8)),
+                    }
+                    buf_cap = cur_out.len()
+                    pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
+                    continue
+                }
+                let sent_opt = out_sess.poll_transmit(cur_us, mut cur_out.slice_mut(pos, pos + max_dg))
+                let .Some((_, wlen)) = sent_opt else { break }
+                if batch_pkts == 0u64 {
+                    seg_len = wlen; pos = wlen; batch_pkts = 1u64
+                } else if wlen == seg_len {
+                    pos += wlen; batch_pkts += 1u64
+                } else if wlen < seg_len {
+                    pos += wlen; batch_pkts += 1u64
+                    match ring.push_send_gso(nat_out, move cur_out, 0u64, pos, seg_len.to_u16(), 100u64) {
+                        .Queued => { inflight_sends += 1u32; new_sends += 1u32 }
+                        .Full { buf: b } => {
+                            let wg: i32 = seg_len.to_i32()
+                            if wg != out_gso { let _ = try { std.os.set_option(fd_out, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, wg)?; out_gso = wg } catch { _ => () } }
+                            let _ = try { let _ = std.os.send(fd_out, b.view_of()[0u64..pos])?; () } catch { _ => () }
+                            if out_gso != 0i32 { let _ = try { std.os.set_option(fd_out, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, 0i32)?; out_gso = 0i32 } catch { _ => () } }
+                            free_out_bufs.push(move b)
+                        }
+                        .Empty { buf: b } => { free_out_bufs.push(move b) }
+                    }
+                    cur_out = match free_out_bufs.try_pop() {
+                        .Some(b) => move b,
+                        .None => std.bytes.Bytes.from_vec(Vec.filled(out_buf_sz, 0u8)),
+                    }
+                    buf_cap = cur_out.len()
+                    pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
+                } else {
+                    let next_out = match free_out_bufs.try_pop() {
+                        .Some(b) => move b,
+                        .None => std.bytes.Bytes.from_vec(Vec.filled(out_buf_sz, 0u8)),
+                    }
+                    let _ = std.slice.copy_bytes(mut next_out.slice_mut(0u64, wlen), cur_out.view_of()[pos..pos + wlen])
+                    let gsz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
+                    match ring.push_send_gso(nat_out, move cur_out, 0u64, pos, gsz, 100u64) {
+                        .Queued => { inflight_sends += 1u32; new_sends += 1u32 }
+                        .Full { buf: b } => {
+                            let wg: i32 = gsz.to_i32()
+                            if wg != out_gso { let _ = try { std.os.set_option(fd_out, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, wg)?; out_gso = wg } catch { _ => () } }
+                            let _ = try { let _ = std.os.send(fd_out, b.view_of()[0u64..pos])?; () } catch { _ => () }
+                            if out_gso != 0i32 { let _ = try { std.os.set_option(fd_out, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, 0i32)?; out_gso = 0i32 } catch { _ => () } }
+                            free_out_bufs.push(move b)
+                        }
+                        .Empty { buf: b } => { free_out_bufs.push(move b) }
+                    }
+                    cur_out = move next_out
+                    buf_cap = cur_out.len()
+                    pos = wlen; seg_len = wlen; batch_pkts = 1u64
+                }
+            }
+            if batch_pkts > 0u64 {
+                let gsz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
+                match ring.push_send_gso(nat_out, move cur_out, 0u64, pos, gsz, 100u64) {
+                    .Queued => { inflight_sends += 1u32; new_sends += 1u32 }
+                    .Full { buf: b } => {
+                        let wg: i32 = gsz.to_i32()
+                        if wg != out_gso { let _ = try { std.os.set_option(fd_out, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, wg)?; out_gso = wg } catch { _ => () } }
+                        let _ = try { let _ = std.os.send(fd_out, b.view_of()[0u64..pos])?; () } catch { _ => () }
+                        if out_gso != 0i32 { let _ = try { std.os.set_option(fd_out, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, 0i32)?; out_gso = 0i32 } catch { _ => () } }
+                        free_out_bufs.push(move b)
+                    }
+                    .Empty { buf: b } => { free_out_bufs.push(move b) }
+                }
+            } else {
+                free_out_bufs.push(move cur_out)
+            }
         }
-        let (_, _, ng) = flush_connected_tx(fd_out, mut out_sess, cur_us, mut tx_buf, mut tx_batch, gso, out_gso, 256u64)
-        out_gso = ng
 
         if !arm_in { arm_in = ring.push_recv_mshot(nat_in, 1u64) }
         if !arm_out { arm_out = ring.push_recv_mshot(nat_out, 2u64) }
@@ -1150,7 +1382,11 @@ priv fn run_relay_uring_loop(
         if in_sess.next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
         if out_sess.next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
         if earliest > cur_us {
-            let _ = ring.submit_and_wait_timeout(1u32, (earliest - cur_us) * 1000u64)
+            let wait_min: u32 = if inflight_sends < 255u32 { inflight_sends + 1u32 } else { 256u32 }
+            let _ = ring.submit_and_wait_timeout(wait_min, (earliest - cur_us) * 1000u64)
+            waited = true
+        } else if new_sends > 0u32 {
+            let _ = ring.submit_and_wait(0u32)
             waited = true
         }
     }
@@ -1222,9 +1458,9 @@ priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, 
         if rtt_out_ms > 0u64 { out_sess.seed_rtt_us(rtt_out_ms * 1_000u64) }
 
         let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
-        let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+        let rx_batch = std.os.UdpBatch.new(if use_uring && std.os.linux() { 4u64 } else { 64u64 }, DGRAM_CAP)
+        let tx_batch = std.os.UdpBatch.new(if use_uring && std.os.linux() { 4u64 } else { 64u64 }, DGRAM_CAP)
+        let tx_buf = Vec.filled(if use_uring && std.os.linux() { DGRAM_CAP } else { MAX_GSO_BYTES + DGRAM_CAP }, 0u8)
         let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
         let in_connected: bool = false
         let src_addr = std.sys.SocketAddr.localhost(0u16)
@@ -1261,7 +1497,7 @@ priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, 
                         if std.sys.Uring.open_dgram(nat_in) is .Some(ring) {
                             forwarded = run_relay_uring_loop(
                                 fd_in, fd_out, nat_in, nat_out, move ring,
-                                mut in_sess, mut out_sess, mut tx_buf, mut tx_batch,
+                                mut in_sess, mut out_sess,
                                 gso, first_ns, secs, latency_out_ms,
                             )
                             used_uring = true
@@ -1528,6 +1764,615 @@ priv fn flush_group_tx(
     (tot_pkts, tot_bytes, cur_gso)
 }
 
+/// Reaps all ready `IORING_OP_SEND` completions (recycling `Bytes` back into `free_bufs`) and
+/// zero-copy multishot `IORING_OP_RECV` feedback datagrams for 1 or 2 TX groups on one `Uring`.
+@inline
+@overflow(wrap)
+priv fn uring_reap_tx_cqes(
+    mut ring: std.sys.Uring,
+    mut free_bufs: Vec<std.bytes.Bytes>,
+    mut inflight_sends: u32,
+    mut gs0: [wavey_rt.session.Session],
+    mut gs1: [wavey_rt.session.Session],
+    conn_offset: u64,
+    single_sess: bool,
+    has_g1: bool,
+    now_us: u64,
+    mut arm0: bool,
+    mut arm1: bool,
+) {
+    loop {
+        let cqe = ring.pop_cqe()
+        if !cqe.ok { break }
+        if cqe.has_send_buf {
+            if inflight_sends > 0u32 { inflight_sends -= 1u32 }
+            let b: std.bytes.Bytes = ring.take_send_buf()
+            if b.len() > 0u64 { free_bufs.push(move b) }
+        } else if cqe.user_data == 1u64 {
+            if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { arm0 = false }
+            if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                {
+                    let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
+                    if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                        if single_sess {
+                            if gs0.len > 0u64 { let _ = gs0[0u64].on_datagram(now_us, pkt) }
+                        } else if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                            if cid >= 1u32 && (cid & 1u32) == 1u32 {
+                                let idx: u64 = ((cid - 1u32) >> 1u32).to_u64()
+                                if idx >= conn_offset && idx - conn_offset < gs0.len {
+                                    let _ = gs0[idx - conn_offset].on_datagram(now_us, pkt)
+                                }
+                            }
+                        }
+                    }
+                }
+                ring.recycle_buf(bid)
+            }
+        } else if has_g1 && cqe.user_data == 2u64 {
+            if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { arm1 = false }
+            if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                {
+                    let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
+                    if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                        if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                            if cid >= 1u32 && (cid & 1u32) == 1u32 {
+                                let k: u64 = ((cid - 1u32) >> 1u32).to_u64()
+                                if k < gs1.len { let _ = gs1[k].on_datagram(now_us, pkt) }
+                            }
+                        }
+                    }
+                }
+                ring.recycle_buf(bid)
+            }
+        }
+    }
+    ring.commit_cq()
+}
+
+/// Acquires a recycled send buffer (`buf_sz` bytes) from `free_bufs`, reaping completed sends if needed.
+@inline
+@overflow(wrap)
+priv fn uring_acquire_tx_buf(
+    mut ring: std.sys.Uring,
+    mut free_bufs: Vec<std.bytes.Bytes>,
+    mut inflight_sends: u32,
+    mut gs0: [wavey_rt.session.Session],
+    mut gs1: [wavey_rt.session.Session],
+    conn_offset: u64,
+    single_sess: bool,
+    has_g1: bool,
+    now_us: u64,
+    mut arm0: bool,
+    mut arm1: bool,
+    buf_sz: u64,
+) -> std.bytes.Bytes {
+    let tries: u64 = 0u64
+    while free_bufs.len() == 0u64 && inflight_sends > 0u32 && tries < 4u64 {
+        let _ = ring.submit_and_wait(1u32)
+        uring_reap_tx_cqes(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1)
+        tries += 1u64
+    }
+    match free_bufs.try_pop() {
+        .Some(b) => move b,
+        .None => std.bytes.Bytes.from_vec(Vec.filled(buf_sz, 0u8)),
+    }
+}
+
+/// Submits one GSO super-packet buffer (`send_buf[0..span]`) via `IORING_OP_SENDMSG` with inline
+/// `UDP_SEGMENT` `cmsghdr` (`gso_size > 0`) or `IORING_OP_SEND` (`gso_size == 0`): ZERO `setsockopt`
+/// syscalls and ZERO in-flight pipeline stalls!
+@inline
+@overflow(wrap)
+priv fn uring_queue_gso_buf(
+    fd: std.os.Fd,
+    nat: std.sys.NativeSocketFd,
+    mut ring: std.sys.Uring,
+    mut free_bufs: Vec<std.bytes.Bytes>,
+    mut inflight_sends: u32,
+    mut new_sends: u32,
+    mut gs0: [wavey_rt.session.Session],
+    mut gs1: [wavey_rt.session.Session],
+    conn_offset: u64,
+    single_sess: bool,
+    has_g1: bool,
+    now_us: u64,
+    mut arm0: bool,
+    mut arm1: bool,
+    move send_buf: std.bytes.Bytes,
+    span: u64,
+    gso_sz: u16,
+    mut cur_gso: i32,
+) -> bool needs { std.os.Libc, std.sys.Net } {
+    match ring.push_send_gso(nat, move send_buf, 0u64, span, gso_sz, 100u64) {
+        .Queued => {
+            inflight_sends += 1u32
+            new_sends += 1u32
+            true
+        }
+        .Full { buf: b } => {
+            let _ = ring.submit_and_wait(1u32)
+            uring_reap_tx_cqes(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1)
+            match ring.push_send_gso(nat, move b, 0u64, span, gso_sz, 100u64) {
+                .Queued => {
+                    inflight_sends += 1u32
+                    new_sends += 1u32
+                    true
+                }
+                .Full { buf: b2 } => {
+                    let want_gso: i32 = gso_sz.to_i32()
+                    if want_gso != cur_gso {
+                        let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
+                    }
+                    let ok: bool = try { let _ = std.os.send(fd, b2.view_of()[0u64..span])?; true } catch { _ => false }
+                    if cur_gso != 0i32 {
+                        let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, 0i32)?; cur_gso = 0i32 } catch { _ => () }
+                    }
+                    free_bufs.push(move b2)
+                    ok
+                }
+                .Empty { buf: b2 } => {
+                    free_bufs.push(move b2)
+                    false
+                }
+            }
+        }
+        .Empty { buf: b } => {
+            free_bufs.push(move b)
+            false
+        }
+    }
+}
+
+/// Unified 100% pure-`io_uring` group TX flush:
+/// - With `gso=true`: writes packets directly into recycled `62 KiB` `Bytes` buffers and queues
+///   `IORING_OP_SENDMSG` (`UDP_SEGMENT` inline cmsg) SQEs (zero `setsockopt`, zero `send` syscalls!).
+/// - With `gso=false`: writes packets directly into recycled `1600 B` `Bytes` buffers and queues
+///   `IORING_OP_SEND` SQEs so TX + RX pbuf publish + pacing sleep execute in ONE `io_uring_enter`!
+@inline
+@overflow(wrap)
+priv fn flush_group_tx_uring(
+    fd: std.os.Fd,
+    nat: std.sys.NativeSocketFd,
+    mut ring: std.sys.Uring,
+    mut free_bufs: Vec<std.bytes.Bytes>,
+    mut inflight_sends: u32,
+    mut new_sends: u32,
+    mut gs0: [wavey_rt.session.Session],
+    mut gs1: [wavey_rt.session.Session],
+    target_idx: u8,
+    conn_offset: u64,
+    single_sess: bool,
+    has_g1: bool,
+    now_us: u64,
+    mut arm0: bool,
+    mut arm1: bool,
+    gso: bool,
+    cur_gso_in: i32,
+    max_per_sess: u64,
+) -> (u64, u64, i32) needs { std.os.Libc, std.sys.Net } {
+    let cur_gso: i32 = cur_gso_in
+    let tot_pkts: u64 = 0u64
+    let tot_bytes: u64 = 0u64
+    let max_dg: u64 = wavey_rt.session.MAX_DATAGRAM_LEN
+    let n_sess: u64 = if target_idx == 0u8 { gs0.len } else { gs1.len }
+
+    if !gso {
+        let cur_buf = uring_acquire_tx_buf(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1, DGRAM_CAP)
+        for k in 0u64..n_sess {
+            if target_idx == 0u8 { gs0[k].on_timer(now_us) } else { gs1[k].on_timer(now_us) }
+            let rem: u64 = max_per_sess
+            while rem > 0u64 {
+                let sent_opt = if target_idx == 0u8 {
+                    gs0[k].poll_transmit(now_us, mut cur_buf.slice_mut(0u64, max_dg))
+                } else {
+                    gs1[k].poll_transmit(now_us, mut cur_buf.slice_mut(0u64, max_dg))
+                }
+                let .Some((_, wlen)) = sent_opt else { break }
+                rem -= 1u64
+                let ok: bool = match ring.push_send_range(nat, move cur_buf, 0u64, wlen, 100u64) {
+                    .Queued => {
+                        inflight_sends += 1u32
+                        new_sends += 1u32
+                        true
+                    }
+                    .Full { buf: b } => {
+                        let _ = ring.submit_and_wait(1u32)
+                        uring_reap_tx_cqes(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1)
+                        match ring.push_send_range(nat, move b, 0u64, wlen, 100u64) {
+                            .Queued => {
+                                inflight_sends += 1u32
+                                new_sends += 1u32
+                                true
+                            }
+                            .Full { buf: b2 } => {
+                                let sok: bool = try { let _ = std.os.send(fd, b2.view_of()[0u64..wlen])?; true } catch { _ => false }
+                                free_bufs.push(move b2)
+                                sok
+                            }
+                            .Empty { buf: b2 } => {
+                                free_bufs.push(move b2)
+                                false
+                            }
+                        }
+                    }
+                    .Empty { buf: b } => {
+                        free_bufs.push(move b)
+                        false
+                    }
+                }
+                cur_buf = uring_acquire_tx_buf(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1, DGRAM_CAP)
+                if !ok {
+                    free_bufs.push(move cur_buf)
+                    return (tot_pkts, tot_bytes, cur_gso)
+                }
+                tot_pkts += 1u64
+                tot_bytes += wlen
+            }
+        }
+        free_bufs.push(move cur_buf)
+        return (tot_pkts, tot_bytes, cur_gso)
+    }
+
+    let gso_buf_sz: u64 = MAX_GSO_BYTES + DGRAM_CAP
+    let cur_buf = uring_acquire_tx_buf(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1, gso_buf_sz)
+    let pos: u64 = 0u64
+    let seg_len: u64 = 0u64
+    let batch_pkts: u64 = 0u64
+    let buf_cap: u64 = cur_buf.len()
+
+    for k in 0u64..n_sess {
+        if target_idx == 0u8 { gs0[k].on_timer(now_us) } else { gs1[k].on_timer(now_us) }
+        let rem: u64 = max_per_sess
+        while rem > 0u64 {
+            if (pos + max_dg > buf_cap || pos + max_dg > MAX_GSO_BYTES) && batch_pkts > 0u64 {
+                let gso_sz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
+                let ok: bool = uring_queue_gso_buf(
+                    fd, nat, mut ring, mut free_bufs, mut inflight_sends, mut new_sends,
+                    mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1,
+                    move cur_buf, pos, gso_sz, mut cur_gso,
+                )
+                cur_buf = uring_acquire_tx_buf(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1, gso_buf_sz)
+                buf_cap = cur_buf.len()
+                if !ok { free_bufs.push(move cur_buf); return (tot_pkts, tot_bytes, cur_gso) }
+                tot_pkts += batch_pkts; tot_bytes += pos
+                pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
+                continue
+            }
+            let sent_opt = if target_idx == 0u8 {
+                gs0[k].poll_transmit(now_us, mut cur_buf.slice_mut(pos, pos + max_dg))
+            } else {
+                gs1[k].poll_transmit(now_us, mut cur_buf.slice_mut(pos, pos + max_dg))
+            }
+            let .Some((_, wlen)) = sent_opt else { break }
+            rem -= 1u64
+            if batch_pkts == 0u64 {
+                seg_len = wlen; pos = wlen; batch_pkts = 1u64
+            } else if wlen == seg_len {
+                pos += wlen; batch_pkts += 1u64
+            } else if wlen < seg_len {
+                pos += wlen; batch_pkts += 1u64
+                let gso_sz: u16 = seg_len.to_u16()
+                let ok: bool = uring_queue_gso_buf(
+                    fd, nat, mut ring, mut free_bufs, mut inflight_sends, mut new_sends,
+                    mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1,
+                    move cur_buf, pos, gso_sz, mut cur_gso,
+                )
+                cur_buf = uring_acquire_tx_buf(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1, gso_buf_sz)
+                buf_cap = cur_buf.len()
+                if !ok { free_bufs.push(move cur_buf); return (tot_pkts, tot_bytes, cur_gso) }
+                tot_pkts += batch_pkts; tot_bytes += pos
+                pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
+            } else {
+                // Rare: new packet larger than previous GSO segment -> carry it into fresh next_buf.
+                let next_buf = uring_acquire_tx_buf(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1, gso_buf_sz)
+                let _ = std.slice.copy_bytes(mut next_buf.slice_mut(0u64, wlen), cur_buf.view_of()[pos..pos + wlen])
+                let gso_sz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
+                let ok: bool = uring_queue_gso_buf(
+                    fd, nat, mut ring, mut free_bufs, mut inflight_sends, mut new_sends,
+                    mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1,
+                    move cur_buf, pos, gso_sz, mut cur_gso,
+                )
+                cur_buf = move next_buf
+                buf_cap = cur_buf.len()
+                if !ok { free_bufs.push(move cur_buf); return (tot_pkts, tot_bytes, cur_gso) }
+                tot_pkts += batch_pkts; tot_bytes += pos
+                pos = wlen; seg_len = wlen; batch_pkts = 1u64
+            }
+        }
+    }
+
+    if batch_pkts > 0u64 {
+        let gso_sz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
+        let ok: bool = uring_queue_gso_buf(
+            fd, nat, mut ring, mut free_bufs, mut inflight_sends, mut new_sends,
+            mut gs0, mut gs1, conn_offset, single_sess, has_g1, now_us, mut arm0, mut arm1,
+            move cur_buf, pos, gso_sz, mut cur_gso,
+        )
+        if ok { tot_pkts += batch_pkts; tot_bytes += pos }
+    } else {
+        free_bufs.push(move cur_buf)
+    }
+
+    (tot_pkts, tot_bytes, cur_gso)
+}
+
+/// Single-destination `wan-tx` unified `io_uring` event loop: multishot `IORING_OP_RECV` feedback
+/// + queued `IORING_OP_SENDMSG` (GSO) / `IORING_OP_SEND` + `IORING_ENTER_EXT_ARG` pacing in 1 syscall!
+@overflow(wrap)
+priv fn run_tx_uring_loop(
+    fd: std.os.Fd,
+    nat: std.sys.NativeSocketFd,
+    move ring_in: std.sys.Uring,
+    mut sessions: [wavey_rt.session.Session],
+    mut frame_payload: [u8],
+    fps: u64,
+    total_frames: u64,
+    frame_interval_us: u64,
+    end_us: u64,
+    gso: bool,
+    t0: u64,
+) -> (u32, u64, u64) needs { std.os.Libc, std.sys.Net } {
+    let ring = move ring_in
+    defer { std.sys.Uring.close(move ring) }
+    let empty_gs = Vec.new<wavey_rt.session.Session>()
+    let free_bufs = if gso {
+        let fb = Vec.with_capacity<std.bytes.Bytes>(6u64)
+        for _ in 0u64..6u64 {
+            fb.push(std.bytes.Bytes.from_vec(Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)))
+        }
+        move fb
+    } else {
+        let fb = Vec.with_capacity<std.bytes.Bytes>(64u64)
+        for _ in 0u64..64u64 {
+            fb.push(std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)))
+        }
+        move fb
+    }
+    let gso_cur: i32 = 0i32
+    let wire_pkts: u64 = 0u64
+    let wire_bytes: u64 = 0u64
+    let next_fid: u32 = 0u32
+    let inflight_sends: u32 = 0u32
+    let arm0: bool = ring.push_recv_mshot(nat, 1u64)
+    let arm1: bool = false
+    let _ = ring.submit_and_wait(0u32)
+    let waited: bool = true
+
+    loop {
+        let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+        if now_us >= end_us { break }
+
+        if !waited || !arm0 {
+            if !arm0 { arm0 = ring.push_recv_mshot(nat, 1u64) }
+            let _ = ring.submit_and_wait(0u32)
+        }
+        waited = false
+        uring_reap_tx_cqes(mut ring, mut free_bufs, mut inflight_sends, mut sessions, mut empty_gs.view_of_mut(), 0u64, true, false, now_us, mut arm0, mut arm1)
+
+        while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+            let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+            stamp(mut frame_payload, next_fid)
+            let _ = sessions[0u64].send_frame(now_us, next_fid, prio, frame_payload)
+            next_fid += 1u32
+        }
+
+        let earliest: u64 = end_us
+        if next_fid.to_u64() < total_frames {
+            earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us)
+        }
+        let new_sends: u32 = 0u32
+        let (p, b, ng) = flush_group_tx_uring(
+            fd, nat, mut ring, mut free_bufs, mut inflight_sends, mut new_sends,
+            mut sessions, mut empty_gs.view_of_mut(), 0u8, 0u64, true, false, now_us,
+            mut arm0, mut arm1, gso, gso_cur, 256u64,
+        )
+        wire_pkts += p; wire_bytes += b; gso_cur = ng
+        if sessions[0u64].next_timeout_us(now_us) is .Some(t) {
+            earliest = min_u64(earliest, t)
+        }
+
+        if !arm0 { arm0 = ring.push_recv_mshot(nat, 1u64) }
+        let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+        if earliest > now2_us {
+            let wait_us: u64 = min_u64(earliest - now2_us, 5_000u64)
+            let wait_min: u32 = if inflight_sends < 255u32 { inflight_sends + 1u32 } else { 256u32 }
+            let _ = ring.submit_and_wait_timeout(wait_min, wait_us * 1000u64)
+            waited = true
+        } else if new_sends > 0u32 {
+            let _ = ring.submit_and_wait(0u32)
+            waited = true
+        }
+    }
+    (next_fid, wire_pkts, wire_bytes)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn swarm_tx_worker_1_uring(
+    fd0: std.os.Fd,
+    nat0: std.sys.NativeSocketFd,
+    move ring_in: std.sys.Uring,
+    mut gs0: [wavey_rt.session.Session],
+    mut frame_payload: [u8],
+    fps: u64,
+    total_frames: u64,
+    frame_interval_us: u64,
+    end_us: u64,
+    gso: bool,
+    conn_offset: u64,
+) -> (u64, u64) needs { std.os.Libc, std.sys.Net } {
+    let ring = move ring_in
+    defer { std.sys.Uring.close(move ring) }
+    let empty_gs = Vec.new<wavey_rt.session.Session>()
+    let free_bufs = if gso {
+        let fb = Vec.with_capacity<std.bytes.Bytes>(6u64)
+        for _ in 0u64..6u64 {
+            fb.push(std.bytes.Bytes.from_vec(Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)))
+        }
+        move fb
+    } else {
+        let fb = Vec.with_capacity<std.bytes.Bytes>(64u64)
+        for _ in 0u64..64u64 {
+            fb.push(std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)))
+        }
+        move fb
+    }
+    let gso0: i32 = 0i32
+    let wpkts: u64 = 0u64
+    let wbytes: u64 = 0u64
+    let next_fid: u32 = 0u32
+    let inflight_sends: u32 = 0u32
+    let arm0: bool = ring.push_recv_mshot(nat0, 1u64)
+    let arm1: bool = false
+    let _ = ring.submit_and_wait(0u32)
+    let waited: bool = true
+    let t0: u64 = std.perf.now_ns()
+
+    loop {
+        let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+        if now_us >= end_us { break }
+
+        if !waited || !arm0 {
+            if !arm0 { arm0 = ring.push_recv_mshot(nat0, 1u64) }
+            let _ = ring.submit_and_wait(0u32)
+        }
+        waited = false
+        uring_reap_tx_cqes(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut empty_gs.view_of_mut(), conn_offset, false, false, now_us, mut arm0, mut arm1)
+
+        while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+            let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+            stamp(mut frame_payload, next_fid)
+            for k in 0u64..gs0.len { let _ = gs0[k].send_frame(now_us, next_fid, prio, frame_payload) }
+            next_fid += 1u32
+        }
+
+        let earliest: u64 = end_us
+        if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
+        let new_sends: u32 = 0u32
+        let (p0, b0, ng0) = flush_group_tx_uring(
+            fd0, nat0, mut ring, mut free_bufs, mut inflight_sends, mut new_sends,
+            mut gs0, mut empty_gs.view_of_mut(), 0u8, conn_offset, false, false, now_us,
+            mut arm0, mut arm1, gso, gso0, 64u64,
+        )
+        wpkts += p0; wbytes += b0; gso0 = ng0
+        for k in 0u64..gs0.len {
+            if gs0[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) }
+        }
+
+        if !arm0 { arm0 = ring.push_recv_mshot(nat0, 1u64) }
+        let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+        if earliest > now2_us {
+            let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+            let wait_min: u32 = if inflight_sends < 255u32 { inflight_sends + 1u32 } else { 256u32 }
+            let _ = ring.submit_and_wait_timeout(wait_min, wait_us * 1000u64)
+            waited = true
+        } else if new_sends > 0u32 {
+            let _ = ring.submit_and_wait(0u32)
+            waited = true
+        }
+    }
+    (wpkts, wbytes)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn swarm_tx_worker_2_uring(
+    fd0: std.os.Fd,
+    nat0: std.sys.NativeSocketFd,
+    fd1: std.os.Fd,
+    nat1: std.sys.NativeSocketFd,
+    move ring_in: std.sys.Uring,
+    mut gs0: [wavey_rt.session.Session],
+    mut gs1: [wavey_rt.session.Session],
+    mut frame_payload: [u8],
+    fps: u64,
+    total_frames: u64,
+    frame_interval_us: u64,
+    end_us: u64,
+    gso: bool,
+    conn_offset: u64,
+) -> (u64, u64) needs { std.os.Libc, std.sys.Net } {
+    let ring = move ring_in
+    defer { std.sys.Uring.close(move ring) }
+    let free_bufs = if gso {
+        let fb = Vec.with_capacity<std.bytes.Bytes>(8u64)
+        for _ in 0u64..8u64 {
+            fb.push(std.bytes.Bytes.from_vec(Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)))
+        }
+        move fb
+    } else {
+        let fb = Vec.with_capacity<std.bytes.Bytes>(64u64)
+        for _ in 0u64..64u64 {
+            fb.push(std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)))
+        }
+        move fb
+    }
+    let gso0: i32 = 0i32; let gso1: i32 = 0i32
+    let wpkts: u64 = 0u64; let wbytes: u64 = 0u64
+    let next_fid: u32 = 0u32
+    let inflight_sends: u32 = 0u32
+    let arm0: bool = ring.push_recv_mshot(nat0, 1u64)
+    let arm1: bool = ring.push_recv_mshot(nat1, 2u64)
+    let _ = ring.submit_and_wait(0u32)
+    let waited: bool = true
+    let t0: u64 = std.perf.now_ns()
+
+    loop {
+        let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+        if now_us >= end_us { break }
+
+        if !waited || !arm0 || !arm1 {
+            if !arm0 { arm0 = ring.push_recv_mshot(nat0, 1u64) }
+            if !arm1 { arm1 = ring.push_recv_mshot(nat1, 2u64) }
+            let _ = ring.submit_and_wait(0u32)
+        }
+        waited = false
+        uring_reap_tx_cqes(mut ring, mut free_bufs, mut inflight_sends, mut gs0, mut gs1, conn_offset, false, true, now_us, mut arm0, mut arm1)
+
+        while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+            let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+            stamp(mut frame_payload, next_fid)
+            for k in 0u64..gs0.len { let _ = gs0[k].send_frame(now_us, next_fid, prio, frame_payload) }
+            for k in 0u64..gs1.len { let _ = gs1[k].send_frame(now_us, next_fid, prio, frame_payload) }
+            next_fid += 1u32
+        }
+
+        let earliest: u64 = end_us
+        if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
+        let new_sends: u32 = 0u32
+        let (p0, b0, ng0) = flush_group_tx_uring(
+            fd0, nat0, mut ring, mut free_bufs, mut inflight_sends, mut new_sends,
+            mut gs0, mut gs1, 0u8, conn_offset, false, true, now_us,
+            mut arm0, mut arm1, gso, gso0, 64u64,
+        )
+        wpkts += p0; wbytes += b0; gso0 = ng0
+        let (p1, b1, ng1) = flush_group_tx_uring(
+            fd1, nat1, mut ring, mut free_bufs, mut inflight_sends, mut new_sends,
+            mut gs0, mut gs1, 1u8, conn_offset, false, true, now_us,
+            mut arm0, mut arm1, gso, gso1, 64u64,
+        )
+        wpkts += p1; wbytes += b1; gso1 = ng1
+        for k in 0u64..gs0.len { if gs0[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) } }
+        for k in 0u64..gs1.len { if gs1[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) } }
+
+        if !arm0 { arm0 = ring.push_recv_mshot(nat0, 1u64) }
+        if !arm1 { arm1 = ring.push_recv_mshot(nat1, 2u64) }
+        let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+        if earliest > now2_us {
+            let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+            let wait_min: u32 = if inflight_sends < 255u32 { inflight_sends + 1u32 } else { 256u32 }
+            let _ = ring.submit_and_wait_timeout(wait_min, wait_us * 1000u64)
+            waited = true
+        } else if new_sends > 0u32 {
+            let _ = ring.submit_and_wait(0u32)
+            waited = true
+        }
+    }
+    (wpkts, wbytes)
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn swarm_tx_worker_1(
@@ -1546,6 +2391,7 @@ priv fn swarm_tx_worker_1(
     encrypt: bool,
     gso: bool,
     conn_offset: u64,
+    use_uring: bool,
 ) -> SwarmTxRes needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     let per0: u64 = g0.streams / workers + if wid < (g0.streams % workers) { 1u64 } else { 0u64 }
     let port0: u16 = g0.base_port + wid.to_u16()
@@ -1582,66 +2428,82 @@ priv fn swarm_tx_worker_1(
         std.sys.Net.set_nonblocking(fd0, true)?
         tune_udp_bufs(fd0)
         std.os.connect_fd(fd0, dest0)?
-        let poller = std.sys.Poll.open()?
-        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
-        std.sys.Poll.register_fd(mut poller, fd0.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-
-        let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
-        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
-        let gso0: i32 = 0i32
         let wpkts: u64 = 0u64
         let wbytes: u64 = 0u64
-        let next_fid: u32 = 0u32
-        let t0: u64 = std.perf.now_ns()
+        let used_uring: bool = false
+        if use_uring && std.os.linux() {
+            if std.sys.Net.native_fd(fd0) is .Some(nat0) {
+                if std.sys.Uring.open_dgram(nat0) is .Some(ring) {
+                    used_uring = true
+                    let (wp, wb) = swarm_tx_worker_1_uring(
+                        fd0, nat0, move ring, mut gs0.view_of_mut(),
+                        mut frame_payload.view_of_mut(), fps, total_frames, frame_interval_us,
+                        end_us, gso, conn_offset,
+                    )
+                    wpkts = wp; wbytes = wb
+                }
+            }
+        }
+        if !used_uring {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+            std.sys.Poll.register_fd(mut poller, fd0.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
 
-        loop {
-            let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-            if now_us >= end_us { break }
+            let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
+            let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
+            let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+            let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+            let gso0: i32 = 0i32
+            let next_fid: u32 = 0u32
+            let t0: u64 = std.perf.now_ns()
 
-            for _ in 0u64..8u64 {
-                let n: u64 = try { rx_batch.recv_connected(fd0)? } catch { _ => 0u64 }
-                if n == 0u64 { break }
-                for j in 0u64..n {
-                    let pkt = rx_batch.packet(j)
-                    if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
-                        if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
-                            if cid >= 1u32 && (cid & 1u32) == 1u32 {
-                                let idx: u64 = ((cid - 1u32) >> 1u32).to_u64()
-                                if idx >= conn_offset && idx - conn_offset < gs0.len() {
-                                    let _ = gs0[idx - conn_offset].on_datagram(now_us, pkt)
+            loop {
+                let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                if now_us >= end_us { break }
+
+                for _ in 0u64..8u64 {
+                    let n: u64 = try { rx_batch.recv_connected(fd0)? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    for j in 0u64..n {
+                        let pkt = rx_batch.packet(j)
+                        if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                            if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                                if cid >= 1u32 && (cid & 1u32) == 1u32 {
+                                    let idx: u64 = ((cid - 1u32) >> 1u32).to_u64()
+                                    if idx >= conn_offset && idx - conn_offset < gs0.len() {
+                                        let _ = gs0[idx - conn_offset].on_datagram(now_us, pkt)
+                                    }
                                 }
                             }
                         }
                     }
+                    if n < 64u64 { break }
                 }
-                if n < 64u64 { break }
+
+                while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+                    let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+                    stamp(mut frame_payload.view_of_mut(), next_fid)
+                    for k in 0u64..gs0.len() { let _ = gs0[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
+                    next_fid += 1u32
+                }
+
+                let earliest: u64 = end_us
+                if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
+                let (p0, b0, ng0) = flush_group_tx(fd0, mut gs0.view_of_mut(), now_us, mut tx_buf, mut tx_batch, gso, gso0)
+                wpkts += p0; wbytes += b0; gso0 = ng0
+                for k in 0u64..gs0.len() {
+                    if gs0[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) }
+                }
+
+                let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                if earliest > now2_us {
+                    let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                }
             }
 
-            while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
-                let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
-                stamp(mut frame_payload.view_of_mut(), next_fid)
-                for k in 0u64..gs0.len() { let _ = gs0[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
-                next_fid += 1u32
-            }
-
-            let earliest: u64 = end_us
-            if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
-            let (p0, b0, ng0) = flush_group_tx(fd0, mut gs0.view_of_mut(), now_us, mut tx_buf, mut tx_batch, gso, gso0)
-            wpkts += p0; wbytes += b0; gso0 = ng0
-            for k in 0u64..gs0.len() {
-                if gs0[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) }
-            }
-
-            let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-            if earliest > now2_us {
-                let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
-                let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
-            }
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd0.borrow())?; () } catch { _ => () }
         }
-
-        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd0.borrow())?; () } catch { _ => () }
         let res = SwarmTxRes { wpkts: wpkts, wbytes: wbytes }
         for k in 0u64..gs0.len() {
             let st = gs0[k].stats()
@@ -1671,6 +2533,7 @@ priv fn swarm_tx_worker_2(
     encrypt: bool,
     gso: bool,
     conn_offset: u64,
+    use_uring: bool,
 ) -> SwarmTxRes needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     let per0: u64 = g0.streams / workers + if wid < (g0.streams % workers) { 1u64 } else { 0u64 }
     let per1: u64 = g1.streams / workers + if wid < (g1.streams % workers) { 1u64 } else { 0u64 }
@@ -1721,85 +2584,103 @@ priv fn swarm_tx_worker_2(
         defer { std.sys.Net.close_quiet(move fd1) }
         std.sys.Net.set_nonblocking(fd1, true)?; tune_udp_bufs(fd1); std.os.connect_fd(fd1, dest1)?
 
-        let poller = std.sys.Poll.open()?
-        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
-        std.sys.Poll.register_fd(mut poller, fd0.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, fd1.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
-
-        let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
-        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
-        let gso0: i32 = 0i32; let gso1: i32 = 0i32
         let wpkts: u64 = 0u64; let wbytes: u64 = 0u64
-        let next_fid: u32 = 0u32
-        let t0: u64 = std.perf.now_ns()
+        let used_uring: bool = false
+        if use_uring && std.os.linux() {
+            if std.sys.Net.native_fd(fd0) is .Some(nat0) {
+                if std.sys.Net.native_fd(fd1) is .Some(nat1) {
+                    if std.sys.Uring.open_dgram(nat0) is .Some(ring) {
+                        used_uring = true
+                        let (wp, wb) = swarm_tx_worker_2_uring(
+                            fd0, nat0, fd1, nat1, move ring, mut gs0.view_of_mut(), mut gs1.view_of_mut(),
+                            mut frame_payload.view_of_mut(), fps, total_frames, frame_interval_us,
+                            end_us, gso, conn_offset,
+                        )
+                        wpkts = wp; wbytes = wb
+                    }
+                }
+            }
+        }
+        if !used_uring {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+            std.sys.Poll.register_fd(mut poller, fd0.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register_fd(mut poller, fd1.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
 
-        loop {
-            let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-            if now_us >= end_us { break }
+            let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
+            let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
+            let tx_buf = Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8)
+            let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+            let gso0: i32 = 0i32; let gso1: i32 = 0i32
+            let next_fid: u32 = 0u32
+            let t0: u64 = std.perf.now_ns()
 
-            for _ in 0u64..8u64 {
-                let n: u64 = try { rx_batch.recv_connected(fd0)? } catch { _ => 0u64 }
-                if n == 0u64 { break }
-                for j in 0u64..n {
-                    let pkt = rx_batch.packet(j)
-                    if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
-                        if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
-                            if cid >= 1u32 && (cid & 1u32) == 1u32 {
-                                let idx: u64 = ((cid - 1u32) >> 1u32).to_u64()
-                                if idx >= conn_offset && idx - conn_offset < gs0.len() {
-                                    let _ = gs0[idx - conn_offset].on_datagram(now_us, pkt)
+            loop {
+                let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                if now_us >= end_us { break }
+
+                for _ in 0u64..8u64 {
+                    let n: u64 = try { rx_batch.recv_connected(fd0)? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    for j in 0u64..n {
+                        let pkt = rx_batch.packet(j)
+                        if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                            if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                                if cid >= 1u32 && (cid & 1u32) == 1u32 {
+                                    let idx: u64 = ((cid - 1u32) >> 1u32).to_u64()
+                                    if idx >= conn_offset && idx - conn_offset < gs0.len() {
+                                        let _ = gs0[idx - conn_offset].on_datagram(now_us, pkt)
+                                    }
                                 }
                             }
                         }
                     }
+                    if n < 64u64 { break }
                 }
-                if n < 64u64 { break }
-            }
-            for _ in 0u64..8u64 {
-                let n: u64 = try { rx_batch.recv_connected(fd1)? } catch { _ => 0u64 }
-                if n == 0u64 { break }
-                for j in 0u64..n {
-                    let pkt = rx_batch.packet(j)
-                    if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
-                        if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
-                            if cid >= 1u32 && (cid & 1u32) == 1u32 {
-                                let k: u64 = ((cid - 1u32) >> 1u32).to_u64()
-                                if k < gs1.len() { let _ = gs1[k].on_datagram(now_us, pkt) }
+                for _ in 0u64..8u64 {
+                    let n: u64 = try { rx_batch.recv_connected(fd1)? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    for j in 0u64..n {
+                        let pkt = rx_batch.packet(j)
+                        if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                            if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                                if cid >= 1u32 && (cid & 1u32) == 1u32 {
+                                    let k: u64 = ((cid - 1u32) >> 1u32).to_u64()
+                                    if k < gs1.len() { let _ = gs1[k].on_datagram(now_us, pkt) }
+                                }
                             }
                         }
                     }
+                    if n < 64u64 { break }
                 }
-                if n < 64u64 { break }
+
+                while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
+                    let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
+                    stamp(mut frame_payload.view_of_mut(), next_fid)
+                    for k in 0u64..gs0.len() { let _ = gs0[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
+                    for k in 0u64..gs1.len() { let _ = gs1[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
+                    next_fid += 1u32
+                }
+
+                let earliest: u64 = end_us
+                if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
+                let (p0, b0, ng0) = flush_group_tx(fd0, mut gs0.view_of_mut(), now_us, mut tx_buf, mut tx_batch, gso, gso0)
+                wpkts += p0; wbytes += b0; gso0 = ng0
+                let (p1, b1, ng1) = flush_group_tx(fd1, mut gs1.view_of_mut(), now_us, mut tx_buf, mut tx_batch, gso, gso1)
+                wpkts += p1; wbytes += b1; gso1 = ng1
+                for k in 0u64..gs0.len() { if gs0[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) } }
+                for k in 0u64..gs1.len() { if gs1[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) } }
+
+                let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+                if earliest > now2_us {
+                    let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                }
             }
 
-            while next_fid.to_u64() < total_frames && next_fid.to_u64() * frame_interval_us <= now_us {
-                let prio: wavey_rt.wire.Priority = if (next_fid.to_u64() % fps) == 0u64 { .Idr } else { .Ref }
-                stamp(mut frame_payload.view_of_mut(), next_fid)
-                for k in 0u64..gs0.len() { let _ = gs0[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
-                for k in 0u64..gs1.len() { let _ = gs1[k].send_frame(now_us, next_fid, prio, frame_payload.view_of()) }
-                next_fid += 1u32
-            }
-
-            let earliest: u64 = end_us
-            if next_fid.to_u64() < total_frames { earliest = min_u64(earliest, next_fid.to_u64() * frame_interval_us) }
-            let (p0, b0, ng0) = flush_group_tx(fd0, mut gs0.view_of_mut(), now_us, mut tx_buf, mut tx_batch, gso, gso0)
-            wpkts += p0; wbytes += b0; gso0 = ng0
-            let (p1, b1, ng1) = flush_group_tx(fd1, mut gs1.view_of_mut(), now_us, mut tx_buf, mut tx_batch, gso, gso1)
-            wpkts += p1; wbytes += b1; gso1 = ng1
-            for k in 0u64..gs0.len() { if gs0[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) } }
-            for k in 0u64..gs1.len() { if gs1[k].next_timeout_us(now_us) is .Some(t) { earliest = min_u64(earliest, t) } }
-
-            let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-            if earliest > now2_us {
-                let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
-                let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
-            }
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd0.borrow())?; () } catch { _ => () }
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd1.borrow())?; () } catch { _ => () }
         }
-
-        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd0.borrow())?; () } catch { _ => () }
-        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd1.borrow())?; () } catch { _ => () }
         let res = SwarmTxRes { wpkts: wpkts, wbytes: wbytes }
         for k in 0u64..gs0.len() {
             let st = gs0[k].stats()
@@ -1831,6 +2712,7 @@ priv fn run_swarm_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Lib
     let encrypt: bool = arg_u64(args, "--encrypt", 1u64) != 0u64
     let gso: bool = arg_u64(args, "--gso", 0u64) != 0u64
     let conn_offset: u64 = arg_u64(args, "--conn-offset", 0u64)
+    let use_uring: bool = arg_u64(args, "--uring", 1u64) != 0u64
 
     let groups = Vec.with_capacity<SwarmGroup>(2u64)
     let raw_parts = dests_str.split(",")
@@ -1870,13 +2752,13 @@ priv fn run_swarm_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Lib
     let results = if groups.len() == 1u64 {
         let g0 = groups[0u64]
         std.tasks.par_map(wids.view_of()) { wid =>
-            swarm_tx_worker_1(wid, workers, g0, frame_bytes, fps, total_frames, frame_interval_us, end_us, pacer_q, fec_win, mode, fec, encrypt, gso, conn_offset)
+            swarm_tx_worker_1(wid, workers, g0, frame_bytes, fps, total_frames, frame_interval_us, end_us, pacer_q, fec_win, mode, fec, encrypt, gso, conn_offset, use_uring)
         }
     } else {
         let g0 = groups[0u64]
         let g1 = groups[1u64]
         std.tasks.par_map(wids.view_of()) { wid =>
-            swarm_tx_worker_2(wid, workers, g0, g1, frame_bytes, fps, total_frames, frame_interval_us, end_us, pacer_q, fec_win, mode, fec, encrypt, gso, conn_offset)
+            swarm_tx_worker_2(wid, workers, g0, g1, frame_bytes, fps, total_frames, frame_interval_us, end_us, pacer_q, fec_win, mode, fec, encrypt, gso, conn_offset, use_uring)
         }
     }
 
@@ -1925,83 +2807,202 @@ priv fn drain_swarm_rx_stream(
     bad_s
 }
 
-/// High-concurrency swarm-RX steady-state loop driven by Linux `io_uring` multishot
-/// `IORING_OP_RECV` (`256 x 2048 B` `PBUF_RING`) once all `per_w` peer addresses have been learned:
-/// zero `epoll_wait`, zero `recvmmsg`, zero per-packet `sockaddr` copies, zero-copy feedback TX!
+@inline
+@overflow(wrap)
+priv fn uring_reap_swarm_rx_cqes(
+    mut ring: std.sys.Uring,
+    mut free_tx_bufs: Vec<std.bytes.Bytes>,
+    mut inflight_sends: u32,
+    mut sessions: [wavey_rt.session.Session],
+    mut peers: [std.sys.SocketAddr],
+    mut has_peer: [bool],
+    mut learned: u64,
+    using_fast: bool,
+    mut dirty: [bool],
+    now_ns: u64,
+    mut first_rx_ns: u64,
+    mut last_rx_ns: u64,
+    mut armed: bool,
+) {
+    let per_w: u64 = sessions.len
+    let got_any: bool = false
+    let ts_us: u64 = 0u64
+    loop {
+        let cqe = ring.pop_cqe()
+        if !cqe.ok { break }
+        if cqe.has_send_buf {
+            if inflight_sends > 0u32 { inflight_sends -= 1u32 }
+            let b: std.bytes.Bytes = ring.take_send_buf()
+            if b.len() > 0u64 { free_tx_bufs.push(move b) }
+        } else if cqe.user_data == 2u64 {
+            if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { armed = false }
+            if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                if !got_any {
+                    if first_rx_ns == 0u64 { first_rx_ns = now_ns }
+                    last_rx_ns = now_ns
+                    ts_us = (now_ns - first_rx_ns) / 1000u64
+                    got_any = true
+                }
+                let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                {
+                    let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
+                    if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                        if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                            if cid >= 2u32 && (cid & 1u32) == 0u32 {
+                                let k: u64 = ((cid - 2u32) >> 1u32).to_u64()
+                                if k < per_w {
+                                    let _ = sessions[k].on_datagram(ts_us, pkt)
+                                    dirty[k] = true
+                                }
+                            }
+                        }
+                    }
+                }
+                ring.recycle_buf(bid)
+            }
+        } else if cqe.user_data == 1u64 {
+            if !using_fast && (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { armed = false }
+            if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                if !got_any {
+                    if first_rx_ns == 0u64 { first_rx_ns = now_ns }
+                    last_rx_ns = now_ns
+                    ts_us = (now_ns - first_rx_ns) / 1000u64
+                    got_any = true
+                }
+                let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                let res_u32: u32 = cqe.res.to_u32()
+                let learned_k: u64 = per_w
+                {
+                    let pkt: [u8] = ring.recvmsg_payload(bid, res_u32)
+                    if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                        if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                            if cid >= 2u32 && (cid & 1u32) == 0u32 {
+                                let k: u64 = ((cid - 2u32) >> 1u32).to_u64()
+                                if k < per_w {
+                                    if !has_peer[k] { learned_k = k }
+                                    let _ = sessions[k].on_datagram(ts_us, pkt)
+                                    dirty[k] = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if learned_k < per_w {
+                    if ring.recvmsg_peer(bid, res_u32) is .Some(paddr) {
+                        peers[learned_k] = paddr
+                        has_peer[learned_k] = true
+                        learned += 1u64
+                    }
+                }
+                ring.recycle_buf(bid)
+            }
+        }
+    }
+    ring.commit_cq()
+}
+
+/// High-concurrency swarm-RX loop driven 100% by Linux `io_uring` from packet 0:
+/// starts with multishot `IORING_OP_RECVMSG` to learn all `per_w` peer addresses with ZERO
+/// `epoll`/`recvmmsg`/`sendmmsg`, then switches automatically to zero-`sockaddr` multishot
+/// `IORING_OP_RECV` (`PBUF_RING`) + `IORING_OP_SENDMSG` (`push_send_to`) feedback + `EXT_ARG` waits!
 @overflow(wrap)
 priv fn swarm_rx_uring_loop(
     fd: std.os.Fd,
     nat: std.sys.NativeSocketFd,
     move ring_in: std.sys.Uring,
     mut sessions: [wavey_rt.session.Session],
-    peers: [std.sys.SocketAddr],
-    mut tx_batch: std.os.UdpBatch,
+    mut peers: [std.sys.SocketAddr],
+    mut has_peer: [bool],
     mut frame_exp: [u16],
     mut frame_got: [u16],
     mut frame_sts: [u32],
     mut frame_done: [u64],
     total_frames: u64,
-    first_rx_ns: u64,
     secs: u64,
+    wait_s: u64,
     idle_stop_ns: u64,
 ) -> u64 needs { std.os.Libc, std.sys.Net } {
     let ring = move ring_in
     defer { std.sys.Uring.close(move ring) }
     let per_w: u64 = sessions.len
+    let dirty = Vec.filled(per_w, true)
+    let due_us = Vec.filled(per_w, 0u64)
+    let free_tx_bufs = Vec.with_capacity<std.bytes.Bytes>(32u64)
+    for _ in 0u64..32u64 {
+        free_tx_bufs.push(std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)))
+    }
     let bad_stamps: u64 = 0u64
-    let last_rx_ns: u64 = std.perf.now_ns()
-    let armed: bool = ring.push_recv_mshot(nat, 1u64)
+    let t_start: u64 = std.perf.now_ns()
+    let first_rx_ns: u64 = 0u64
+    let last_rx_ns: u64 = t_start
+    let learned: u64 = 0u64
+    let using_fast: bool = false
+    let inflight_sends: u32 = 0u32
+    let armed: bool = ring.push_recvmsg_mshot(nat, 1u64)
     let _ = ring.submit_and_wait(0u32)
     let waited: bool = true
 
     loop {
         let now_ns: u64 = std.perf.now_ns()
-        if now_ns - last_rx_ns > idle_stop_ns { break }
-        if now_ns - first_rx_ns > (secs + 7u64) * 1_000_000_000u64 { break }
+        if first_rx_ns != 0u64 {
+            if now_ns - last_rx_ns > idle_stop_ns { break }
+            if now_ns - first_rx_ns > (secs + 7u64) * 1_000_000_000u64 { break }
+        } else if now_ns - t_start > wait_s * 1_000_000_000u64 {
+            break
+        }
 
         if !waited || !armed {
-            if !armed { armed = ring.push_recv_mshot(nat, 1u64) }
+            if !armed {
+                armed = if using_fast { ring.push_recv_mshot(nat, 2u64) } else { ring.push_recvmsg_mshot(nat, 1u64) }
+            }
             let _ = ring.submit_and_wait(0u32)
         }
         waited = false
-        let got_any: bool = false
-        let ts_us: u64 = 0u64
-        loop {
-            let cqe = ring.pop_cqe()
-            if !cqe.ok { break }
-            if cqe.user_data == 1u64 {
-                if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { armed = false }
-                if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
-                    if !got_any {
-                        let cns: u64 = std.perf.now_ns()
-                        last_rx_ns = cns
-                        ts_us = (cns - first_rx_ns) / 1000u64
-                        got_any = true
-                    }
-                    let bid: u16 = (cqe.flags >> 16u32).to_u16()
-                    {
-                        let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
-                        if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
-                            if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
-                                if cid >= 2u32 && (cid & 1u32) == 0u32 {
-                                    let k: u64 = ((cid - 2u32) >> 1u32).to_u64()
-                                    if k < per_w {
-                                        let _ = sessions[k].on_datagram(ts_us, pkt)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ring.recycle_buf(bid)
-                }
-            }
-        }
-        ring.commit_cq()
+        uring_reap_swarm_rx_cqes(
+            mut ring, mut free_tx_bufs, mut inflight_sends, mut sessions,
+            mut peers, mut has_peer, mut learned, using_fast, mut dirty.view_of_mut(),
+            now_ns, mut first_rx_ns, mut last_rx_ns, mut armed,
+        )
 
-        let cur_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+        if !using_fast && learned == per_w {
+            let _ = ring.push_cancel_recv(1u64, 99u64)
+            armed = ring.push_recv_mshot(nat, 2u64)
+            using_fast = true
+        }
+
+        if first_rx_ns == 0u64 {
+            if !armed {
+                armed = if using_fast { ring.push_recv_mshot(nat, 2u64) } else { ring.push_recvmsg_mshot(nat, 1u64) }
+            }
+            let _ = ring.submit_and_wait_timeout(1u32, 5_000_000u64)
+            waited = true
+            continue
+        }
+
+        let cur_us: u64 = (now_ns - first_rx_ns) / 1000u64
         let earliest: u64 = cur_us + 2_000u64
-        tx_batch.clear()
+        let new_sends: u32 = 0u32
+        let tries0: u64 = 0u64
+        while free_tx_bufs.len() == 0u64 && inflight_sends > 0u32 && tries0 < 4u64 {
+            let _ = ring.submit_and_wait(1u32)
+            uring_reap_swarm_rx_cqes(
+                mut ring, mut free_tx_bufs, mut inflight_sends, mut sessions,
+                mut peers, mut has_peer, mut learned, using_fast, mut dirty.view_of_mut(),
+                now_ns, mut first_rx_ns, mut last_rx_ns, mut armed,
+            )
+            tries0 += 1u64
+        }
+        let cur_fb = match free_tx_bufs.try_pop() {
+            .Some(b) => move b,
+            .None => std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)),
+        }
         for k in 0u64..per_w {
+            if !has_peer[k] { continue }
+            if !dirty[k] && cur_us < due_us[k] {
+                earliest = min_u64(earliest, due_us[k])
+                continue
+            }
+            dirty[k] = false
             sessions[k].on_timer(cur_us)
             let base: u64 = k * total_frames
             bad_stamps += drain_swarm_rx_stream(
@@ -2010,34 +3011,69 @@ priv fn swarm_rx_uring_loop(
             )
             let peer = peers[k]
             for _ in 0u64..32u64 {
-                if tx_batch.len() >= 64u64 {
-                    let _ = try { tx_batch.send_to_all(fd)? } catch { _ => 0u64 }
-                    tx_batch.clear()
-                }
-                let wlen: u64 = try {
-                    let slot: [u8] = tx_batch.stage_to_slot()?
-                    if slot.len == 0u64 {
-                        0u64
-                    } else {
-                        match sessions[k].poll_transmit(cur_us, mut slot) {
-                            .Some((_, wl)) => wl,
-                            .None => 0u64,
+                let sent_opt = sessions[k].poll_transmit(cur_us, mut cur_fb.slice_mut(0u64, DGRAM_CAP))
+                let .Some((_, wlen)) = sent_opt else { break }
+                match ring.push_send_to(nat, peer, move cur_fb, 0u64, wlen, 200u64) {
+                    .Queued => {
+                        inflight_sends += 1u32
+                        new_sends += 1u32
+                    }
+                    .Full { buf: b } => {
+                        let _ = ring.submit_and_wait(1u32)
+                        uring_reap_swarm_rx_cqes(
+                            mut ring, mut free_tx_bufs, mut inflight_sends, mut sessions,
+                            mut peers, mut has_peer, mut learned, using_fast, mut dirty.view_of_mut(),
+                            now_ns, mut first_rx_ns, mut last_rx_ns, mut armed,
+                        )
+                        match ring.push_send_to(nat, peer, move b, 0u64, wlen, 200u64) {
+                            .Queued => {
+                                inflight_sends += 1u32
+                                new_sends += 1u32
+                            }
+                            .Full { buf: b2 } => {
+                                let _ = try { let _ = std.sys.Net.send_to(fd, peer, b2.view_of()[0u64..wlen])?; () } catch { _ => () }
+                                free_tx_bufs.push(move b2)
+                            }
+                            .Empty { buf: b2 } => { free_tx_bufs.push(move b2) }
                         }
                     }
-                } catch { _ => 0u64 }
-                if wlen == 0u64 { break }
-                let _ = try { tx_batch.commit_to(peer, wlen)?; () } catch { _ => break }
+                    .Empty { buf: b } => { free_tx_bufs.push(move b) }
+                }
+                let tries1: u64 = 0u64
+                while free_tx_bufs.len() == 0u64 && inflight_sends > 0u32 && tries1 < 4u64 {
+                    let _ = ring.submit_and_wait(1u32)
+                    uring_reap_swarm_rx_cqes(
+                        mut ring, mut free_tx_bufs, mut inflight_sends, mut sessions,
+                        mut peers, mut has_peer, mut learned, using_fast, mut dirty.view_of_mut(),
+                        now_ns, mut first_rx_ns, mut last_rx_ns, mut armed,
+                    )
+                    tries1 += 1u64
+                }
+                cur_fb = match free_tx_bufs.try_pop() {
+                    .Some(b) => move b,
+                    .None => std.bytes.Bytes.from_vec(Vec.filled(DGRAM_CAP, 0u8)),
+                }
             }
-            if sessions[k].next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
+            let next_d: u64 = match sessions[k].next_timeout_us(cur_us) {
+                .Some(t) => t,
+                .None => cur_us + 2_000u64,
+            }
+            due_us[k] = next_d
+            earliest = min_u64(earliest, next_d)
         }
-        if tx_batch.len() > 0u64 {
-            let _ = try { tx_batch.send_to_all(fd)? } catch { _ => 0u64 }
+        free_tx_bufs.push(move cur_fb)
+
+        if !armed {
+            armed = if using_fast { ring.push_recv_mshot(nat, 2u64) } else { ring.push_recvmsg_mshot(nat, 1u64) }
         }
-        if !armed { armed = ring.push_recv_mshot(nat, 1u64) }
         let now2_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
         if earliest > now2_us {
             let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
-            let _ = ring.submit_and_wait_timeout(1u32, wait_us * 1000u64)
+            let wait_min: u32 = if inflight_sends < 63u32 { inflight_sends + 1u32 } else { 64u32 }
+            let _ = ring.submit_and_wait_timeout(wait_min, wait_us * 1000u64)
+            waited = true
+        } else if new_sends > 0u32 {
+            let _ = ring.submit_and_wait(0u32)
             waited = true
         }
     }
@@ -2076,9 +3112,6 @@ priv fn swarm_rx_worker(
         defer { std.sys.Net.close_quiet(move fd) }
         std.sys.Net.set_nonblocking(fd, true)?
         tune_udp_bufs(fd)
-        let poller = std.sys.Poll.open()?
-        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
 
         let sessions = Vec.with_capacity<wavey_rt.session.Session>(per_w)
         let peers = Vec.with_capacity<std.sys.SocketAddr>(per_w)
@@ -2103,91 +3136,93 @@ priv fn swarm_rx_worker(
         let frame_exp = Vec.filled(flat_n, expected_frags_default)
         let frame_sts = Vec.filled(flat_n, 0u32)
         let frame_done = Vec.filled(flat_n, 0u64)
-
-        let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
-        let tx_buf = Vec.filled(DGRAM_CAP, 0u8)
-        let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
         let bad_stamps: u64 = 0u64
-        let learned: u64 = 0u64
-        let first_rx_ns: u64 = 0u64
-        let last_rx_ns: u64 = 0u64
-        let t_start: u64 = std.perf.now_ns()
         let idle_stop_ns: u64 = (latency_ms + 1100u64) * 1_000_000u64
 
-        loop {
-            let now_ns: u64 = std.perf.now_ns()
-            if first_rx_ns != 0u64 {
-                if now_ns - last_rx_ns > idle_stop_ns { break }
-                if now_ns - first_rx_ns > (secs + 7u64) * 1_000_000_000u64 { break }
-            } else if now_ns - t_start > wait_s * 1_000_000_000u64 {
-                break
+        let used_uring: bool = false
+        if use_uring && per_w > 0u64 && std.os.linux() {
+            if std.sys.Net.native_fd(fd) is .Some(nat) {
+                if std.sys.Uring.open_dgram(nat) is .Some(ring) {
+                    bad_stamps = swarm_rx_uring_loop(
+                        fd, nat, move ring, mut sessions.view_of_mut(),
+                        mut peers.view_of_mut(), mut has_peer.view_of_mut(),
+                        mut frame_exp.view_of_mut(), mut frame_got.view_of_mut(),
+                        mut frame_sts.view_of_mut(), mut frame_done.view_of_mut(),
+                        total_frames, secs, wait_s, idle_stop_ns,
+                    )
+                    used_uring = true
+                }
             }
+        }
 
-            for _ in 0u64..16u64 {
-                let n: u64 = try { rx_batch.recv_from(fd)? } catch { _ => 0u64 }
-                if n == 0u64 { break }
-                let cns: u64 = std.perf.now_ns()
-                if first_rx_ns == 0u64 { first_rx_ns = cns }
-                last_rx_ns = cns
-                let ts_us: u64 = (cns - first_rx_ns) / 1000u64
-                for j in 0u64..n {
-                    let pkt = rx_batch.packet(j)
-                    if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
-                        if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
-                            if cid >= 2u32 && (cid & 1u32) == 0u32 {
-                                let k: u64 = ((cid - 2u32) >> 1u32).to_u64()
-                                if k < per_w {
-                                    if !has_peer[k] {
-                                        let p_opt: Option<std.sys.SocketAddr> = try { .Some(rx_batch.peer(j)?) } catch { _ => .None }
-                                        if p_opt is .Some(paddr) {
-                                            peers[k] = paddr
-                                            has_peer[k] = true
-                                            learned += 1u64
+        if !used_uring {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+
+            let rx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
+            let tx_batch = std.os.UdpBatch.new(64u64, DGRAM_CAP)
+            let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+            let first_rx_ns: u64 = 0u64
+            let last_rx_ns: u64 = 0u64
+            let t_start: u64 = std.perf.now_ns()
+
+            loop {
+                let now_ns: u64 = std.perf.now_ns()
+                if first_rx_ns != 0u64 {
+                    if now_ns - last_rx_ns > idle_stop_ns { break }
+                    if now_ns - first_rx_ns > (secs + 7u64) * 1_000_000_000u64 { break }
+                } else if now_ns - t_start > wait_s * 1_000_000_000u64 {
+                    break
+                }
+
+                for _ in 0u64..16u64 {
+                    let n: u64 = try { rx_batch.recv_from(fd)? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    let cns: u64 = std.perf.now_ns()
+                    if first_rx_ns == 0u64 { first_rx_ns = cns }
+                    last_rx_ns = cns
+                    let ts_us: u64 = (cns - first_rx_ns) / 1000u64
+                    for j in 0u64..n {
+                        let pkt = rx_batch.packet(j)
+                        if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                            if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                                if cid >= 2u32 && (cid & 1u32) == 0u32 {
+                                    let k: u64 = ((cid - 2u32) >> 1u32).to_u64()
+                                    if k < per_w {
+                                        if !has_peer[k] {
+                                            let p_opt: Option<std.sys.SocketAddr> = try { .Some(rx_batch.peer(j)?) } catch { _ => .None }
+                                            if p_opt is .Some(paddr) {
+                                                peers[k] = paddr
+                                                has_peer[k] = true
+                                            }
                                         }
+                                        let _ = sessions[k].on_datagram(ts_us, pkt)
                                     }
-                                    let _ = sessions[k].on_datagram(ts_us, pkt)
                                 }
                             }
                         }
                     }
+                    if n < 64u64 { break }
                 }
-                if n < 64u64 { break }
-            }
 
-            // Once all per_w stream peer addresses are learned (~1ms), switch steady-state RX
-            // to zero-recvmmsg, zero-epoll, zero-sockaddr-copy Linux io_uring multishot PBUF_RING!
-            if use_uring && first_rx_ns != 0u64 && learned == per_w && per_w > 0u64 && std.os.linux() {
-                if std.sys.Net.native_fd(fd) is .Some(nat) {
-                    if std.sys.Uring.open_dgram(nat) is .Some(ring) {
-                        bad_stamps += swarm_rx_uring_loop(
-                            fd, nat, move ring, mut sessions.view_of_mut(), peers.view_of(),
-                            mut tx_batch,
+                if first_rx_ns != 0u64 {
+                    let cur_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+                    let earliest: u64 = cur_us + 2_000u64
+                    let batch_cap: u64 = tx_batch.capacity()
+                    tx_batch.clear()
+                    for k in 0u64..per_w {
+                        if !has_peer[k] { continue }
+                        sessions[k].on_timer(cur_us)
+                        let base: u64 = k * total_frames
+                        bad_stamps += drain_swarm_rx_stream(
+                            mut sessions[k], cur_us, base, total_frames,
                             mut frame_exp.view_of_mut(), mut frame_got.view_of_mut(),
                             mut frame_sts.view_of_mut(), mut frame_done.view_of_mut(),
-                            total_frames, first_rx_ns, secs, idle_stop_ns,
                         )
-                        break
-                    }
-                }
-            }
-
-            if first_rx_ns != 0u64 {
-                let cur_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
-                let earliest: u64 = cur_us + 2_000u64
-                tx_batch.clear()
-                for k in 0u64..per_w {
-                    sessions[k].on_timer(cur_us)
-                    let base: u64 = k * total_frames
-                    bad_stamps += drain_swarm_rx_stream(
-                        mut sessions[k], cur_us, base, total_frames,
-                        mut frame_exp.view_of_mut(), mut frame_got.view_of_mut(),
-                        mut frame_sts.view_of_mut(), mut frame_done.view_of_mut(),
-                    )
-                    if has_peer[k] {
                         let peer = peers[k]
                         for _ in 0u64..32u64 {
-                            if tx_batch.len() >= 64u64 {
+                            if tx_batch.len() >= batch_cap {
                                 let _ = try { tx_batch.send_to_all(fd)? } catch { _ => 0u64 }
                                 tx_batch.clear()
                             }
@@ -2205,23 +3240,22 @@ priv fn swarm_rx_worker(
                             if wlen == 0u64 { break }
                             let _ = try { tx_batch.commit_to(peer, wlen)?; () } catch { _ => break }
                         }
+                        if sessions[k].next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
                     }
-                    if sessions[k].next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
+                    if tx_batch.len() > 0u64 {
+                        let _ = try { tx_batch.send_to_all(fd)? } catch { _ => 0u64 }
+                    }
+                    let now2_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+                    if earliest > now2_us {
+                        let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+                        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                    }
+                } else {
+                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64))? } catch { _ => 0u64 }
                 }
-                if tx_batch.len() > 0u64 {
-                    let _ = try { tx_batch.send_to_all(fd)? } catch { _ => 0u64 }
-                }
-                let now2_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
-                if earliest > now2_us {
-                    let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
-                    let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
-                }
-            } else {
-                let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64))? } catch { _ => 0u64 }
             }
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; () } catch { _ => () }
         }
-
-        let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; () } catch { _ => () }
         let frames_ok: u64 = 0u64
         let jitters = Vec.with_capacity<u64>(flat_n)
         for k in 0u64..per_w {

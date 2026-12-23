@@ -1,0 +1,28 @@
+=== CRYPTO BENCHMARK (AMD EPYC 7713 Zen 3) ===
+Model name:                              AMD EPYC 7713 64-Core Processor
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm rep_good nopl xtopology cpuid extd_apicid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm cmp_legacy cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw perfctr_core ssbd ibrs ibpb stibp vmmcall fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves clzero xsaveerptr wbnoinvd arat umip pku ospke vaes vpclmulqdq rdpid overflow_recov succor fsrm
+{"impl":"blood","bench":"aes256gcm","trial":0,"seal_ns":555.479616,"open_ns":534.630772}
+{"impl":"blood","bench":"aes256gcm","trial":1,"seal_ns":578.942144,"open_ns":540.805418}
+{"impl":"blood","bench":"aes256gcm","trial":2,"seal_ns":562.030448,"open_ns":531.83199}
+{"impl":"blood","bench":"aes256gcm","trial":3,"seal_ns":562.10891,"open_ns":541.246544}
+{"impl":"blood","bench":"aes256gcm","trial":4,"seal_ns":584.450446,"open_ns":589.721008}
+{"impl":"blood","bench":"mlkem768_kat","ss_e":"aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9","ss_d":"aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9","ek_b3":"fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3","dk_b3":"a63518233aacc2e004574be0584c1ec17bae1b9d4c0a2d9c51f85bde847c5167","ct_b3":"7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20"}
+{"impl":"blood","bench":"mlkem768","trial":0,"keygen_us":22.360037,"encaps_us":27.11159,"decaps_us":36.8767265}
+{"impl":"blood","bench":"mlkem768","trial":1,"keygen_us":24.9856025,"encaps_us":27.7336995,"decaps_us":35.556576}
+{"impl":"blood","bench":"mlkem768","trial":2,"keygen_us":22.952327,"encaps_us":26.298428,"decaps_us":32.398787}
+{"impl":"blood","bench":"mlkem768","trial":3,"keygen_us":21.9032335,"encaps_us":26.5300845,"decaps_us":32.078594}
+{"impl":"blood","bench":"mlkem768","trial":4,"keygen_us":22.9162565,"encaps_us":25.888885,"decaps_us":31.884362}
+{"impl":"rust","bench":"aes256gcm","trial":0,"seal_ns":653.563,"open_ns":628.179}
+{"impl":"rust","bench":"aes256gcm","trial":1,"seal_ns":639.964,"open_ns":627.992}
+{"impl":"rust","bench":"aes256gcm","trial":2,"seal_ns":639.604,"open_ns":625.482}
+{"impl":"rust","bench":"aes256gcm","trial":3,"seal_ns":639.368,"open_ns":625.049}
+{"impl":"rust","bench":"aes256gcm","trial":4,"seal_ns":639.463,"open_ns":625.493}
+{"impl":"rust","bench":"mlkem768_kat","ss_e":"aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9","ss_d":"aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9","ek_b3":"fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3","dk_b3":"a63518233aacc2e004574be0584c1ec17bae1b9d4c0a2d9c51f85bde847c5167","ct_b3":"7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20"}
+{"impl":"rust","bench":"mlkem768","trial":0,"keygen_us":54.030,"encaps_us":56.981,"decaps_us":75.436}
+{"impl":"rust","bench":"mlkem768","trial":1,"keygen_us":54.161,"encaps_us":57.129,"decaps_us":75.483}
+{"impl":"rust","bench":"mlkem768","trial":2,"keygen_us":53.980,"encaps_us":57.218,"decaps_us":75.528}
+{"impl":"rust","bench":"mlkem768","trial":3,"keygen_us":53.970,"encaps_us":57.108,"decaps_us":75.437}
+{"impl":"rust","bench":"mlkem768","trial":4,"keygen_us":54.008,"encaps_us":57.070,"decaps_us":75.386}
+=== NETSIM 12-CASE PARITY + SPEED (AMD EPYC 7713 Zen 3) ===
+--- netsim trial 1 ---
+bash: line 16: /usr/bin/time: No such file or directory

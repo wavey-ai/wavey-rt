@@ -281,3 +281,18 @@ All 7 raw JSON files from the dedicated-CPU Linode testbed are committed verbati
 - [`results-iter3-extreme-stress.json`](lab-results/results-iter3-extreme-stress.json) — Iteration 3 Suite 8 extreme stress with apples-to-apples `VmHWM` peak RSS: dual-continent 32-contrib 5% loss, 64-audience 5% loss, and 128-audience @ `530 Mbps` (6 WAN cases)
 - [`results-iter4-hw-fixes.json`](lab-results/results-iter4-hw-fixes.json) — **Iteration 4 Hardware / Kernel I/O Fixes** (`wavey-ai/blood@integration/wavey-rt-lab`: safe `std.os.UdpBatch` `sendmmsg`/`recvmmsg` + Linux 6.8 `io_uring` fix) Suites 0–7 (34 WAN cases + EPYC `netsim`)
 - [`results-iter4-hw-fixes-extreme.json`](lab-results/results-iter4-hw-fixes-extreme.json) — **Iteration 4 Hardware / Kernel I/O Fixes** Suite 8 extreme stress with apples-to-apples `VmHWM` peak RSS (6 WAN cases; note: the file's internal `"tag"` string still reads `"iter3-extreme-stress"` from the script template, while its timestamp and node IPs `172.236.22.11` are Iteration 4)
+
+---
+
+## Iteration 5–10 & Final 12×5 Confirmation Shootout (2026-12-23): Pure Safe Blood Beats Fair-Rust
+
+Full report & verbatim raw JSON archive: [`lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md`](lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) (`shootout-final-12case-5rep-vs-fair-rust.json`, `interop-final.json`, `crypto-and-netsim-epyc7713.txt`, `netsim-epyc7713.txt`).
+
+- **Test rig:** 3 dedicated AMD EPYC Arch Linux `7.3.6-arch1-1` Linodes (`gb-lon` EPYC 7713, `eu-central` EPYC 7642, `us-east` EPYC 7713), compiled natively per CPU generation, torn down immediately after completion (`$0.97` total).
+- **Fair-Rust parity:** Upgraded Rust with identical `SlabRing::prealloc(4)`, `!peers[k]` pre-connect spin fix, and `dirty`/`due_us` scheduler (`wavey-rt-core/src/session.rs`, `wavey-rt-mio/examples/wan_bench.rs`) before final verification.
+- **Final 12-workload × 5 interleaved pairs (60 pairs = 120 real-WAN runs):**
+  - **Blood won `10`, tied `2`, lost `0` (`10–0–2`)** on workload median total CPU; **`48–11–1`** on individual paired trials (`p = 1.24e-06`), including **six `5–0–0` sweeps**.
+  - **Aggregate CPU (sum of 12 medians):** Total **`16,540` vs `17,300 ms` (`-4.39%`)**, TX **`7,750` vs `7,990 ms` (`-3.00%`)**, RX **`8,810` vs `9,270 ms` (`-4.96%`)**.
+  - **Peak `VmHWM` RSS:** Blood won **`12/12`** workloads on RX (`-6.8%` to `-50.1%`), **`11/12`** on TX (up to **`-60.8%`** on 128-audience: `47.7` vs `121.6 MB`), and **`-19.4%`** on the 2-hop relay (`9.1` vs `11.3 MB`).
+  - **Wire correctness & cross-interop:** `0` bad stamps across all `443,040` real-WAN frames (`29` vs `51` bad frames); `4/4` encrypted `Blood <-> Fair-Rust` cross-interop checks passed with `0` bad frames and `0` bad stamps.
+  - **Crypto & `netsim`:** Pure-Blood AES-256-GCM beat `target-cpu=native` Rust `aes-gcm` by `1.14×`/`1.16×` (`562.1`/`540.8 ns` vs `639.6`/`625.5 ns`) and FIPS 203 ML-KEM-768 beat `fips203` by `2.15×–2.36×` (`22.92/26.53/32.40 µs` vs `54.01/57.11/75.44 µs`, bit-exact KAT match) on EPYC 7713; `5–0–0` `netsim` sweeps on both M4 (`-9.45%`) and EPYC 7713 (`-3.58%`). Pure-Blood crypto remains unaudited prototype code.

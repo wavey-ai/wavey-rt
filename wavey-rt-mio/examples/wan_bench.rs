@@ -1589,6 +1589,8 @@ fn run_swarm_rx(args: &[String]) {
                 let mut frame_sts = vec![vec![0u32; total_frames]; per_w];
                 let mut frame_done = vec![vec![0u64; total_frames]; per_w];
                 let mut peers: Vec<Option<SocketAddr>> = vec![None; per_w];
+                let mut dirty: Vec<bool> = vec![false; per_w];
+                let mut due_us: Vec<u64> = vec![0; per_w];
 
                 #[cfg(target_os = "linux")]
                 let mut rx_batch = LinuxBatchRx::new();
@@ -1629,6 +1631,7 @@ fn run_swarm_rx(args: &[String]) {
                                             last_rx = now;
                                             peers[k] = Some(peer);
                                             sessions[k].on_datagram(now.duration_since(t0).as_micros() as u64, dgram);
+                                            dirty[k] = true;
                                         }
                                     }
                                 }
@@ -1640,6 +1643,12 @@ fn run_swarm_rx(args: &[String]) {
                         let cur_us = t0.elapsed().as_micros() as u64;
                         let mut earliest = cur_us + 2_000;
                         for k in 0..per_w {
+                            let Some(peer) = peers[k] else { continue };
+                            if !dirty[k] && cur_us < due_us[k] {
+                                earliest = earliest.min(due_us[k]);
+                                continue;
+                            }
+                            dirty[k] = false;
                             let rx = &mut sessions[k];
                             rx.on_timer(cur_us);
                             while let Some((fid, fcnt, sts, ok)) = rx.recv_packet_with(cur_us, |m, data| {
@@ -1654,24 +1663,22 @@ fn run_swarm_rx(args: &[String]) {
                                     frame_done[k][fidx] = cur_us;
                                 }
                             }
-                            if let Some(peer) = peers[k] {
-                                let _ = flush_session_tx(
-                                    rx,
-                                    cur_us,
-                                    &sock,
-                                    Some(peer),
-                                    #[cfg(target_os = "linux")]
-                                    &mut tx_batch,
-                                    #[cfg(target_os = "linux")]
-                                    &mut gso_tx,
-                                    false,
-                                    &mut dummy_gso,
-                                    32,
-                                );
-                            }
-                            if let Some(t) = rx.next_timeout_us(cur_us) {
-                                earliest = earliest.min(t);
-                            }
+                            let _ = flush_session_tx(
+                                rx,
+                                cur_us,
+                                &sock,
+                                Some(peer),
+                                #[cfg(target_os = "linux")]
+                                &mut tx_batch,
+                                #[cfg(target_os = "linux")]
+                                &mut gso_tx,
+                                false,
+                                &mut dummy_gso,
+                                32,
+                            );
+                            let next_d = rx.next_timeout_us(cur_us).unwrap_or(cur_us + 2_000);
+                            due_us[k] = next_d;
+                            earliest = earliest.min(next_d);
                         }
                         let now2_us = t0.elapsed().as_micros() as u64;
                         if earliest > now2_us {

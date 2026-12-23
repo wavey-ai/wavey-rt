@@ -1068,7 +1068,8 @@ pub fn mul_copy_2_slab(
 
 /// 4-way fused over a single contiguous byte slab + 4 offsets:
 /// - On AArch64 (32 NEON regs): single-pass 4-way `u8x16` (2x fewer `dst` loads/stores!).
-/// - On x86_64 (16 YMM regs): two spill-free 2-way 256-bit AVX2 `u8x32` passes.
+/// - On x86_64 (16 YMM regs): single-pass 4-way 256-bit AVX2 `u8x32` (13 live YMM regs -> zero
+///   spills, 2x fewer `dst` loads/stores and 2x fewer loop iterations!).
 @inline
 @overflow(wrap)
 pub fn mul_add_4_slab(
@@ -1080,6 +1081,7 @@ pub fn mul_add_4_slab(
     o3: u64, c3: u8,
     len: u64,
 ) requires len <= dst.len && o0 + len <= slab.len && o1 + len <= slab.len && o2 + len <= slab.len && o3 + len <= slab.len {
+    if len == 0u64 { return }
     if std.os.host_cpu() is std.os.CpuArch.Aarch64 {
         mul_add_4(
             mut dst[0..len],
@@ -1090,8 +1092,32 @@ pub fn mul_add_4_slab(
         )
         return
     }
-    mul_add_2_slab(mut dst, slab, o0, c0, o1, c1, len)
-    mul_add_2_slab(mut dst, slab, o2, c2, o3, c3, len)
+    let s0 = slab[o0..o0 + len]
+    let s1 = slab[o1..o1 + len]
+    let s2 = slab[o2..o2 + len]
+    let s3 = slab[o3..o3 + len]
+    let lo0 = load_lo_32(c0); let hi0 = load_hi_32(c0)
+    let lo1 = load_lo_32(c1); let hi1 = load_hi_32(c1)
+    let lo2 = load_lo_32(c2); let hi2 = load_hi_32(c2)
+    let lo3 = load_lo_32(c3); let hi3 = load_hi_32(c3)
+    let mask = std.simd.u8x32.splat(0x0fu8)
+    let sh4 = std.simd.u8x32.splat(4u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= len {
+        let d0 = std.simd.u8x32.load_slice(dst, i)
+        d0 = d0 ^ gf_vec_32(lo0, hi0, mask, sh4, std.simd.u8x32.load_slice(s0, i))
+        d0 = d0 ^ gf_vec_32(lo1, hi1, mask, sh4, std.simd.u8x32.load_slice(s1, i))
+        d0 = d0 ^ gf_vec_32(lo2, hi2, mask, sh4, std.simd.u8x32.load_slice(s2, i))
+        d0 = d0 ^ gf_vec_32(lo3, hi3, mask, sh4, std.simd.u8x32.load_slice(s3, i))
+        std.simd.u8x32.store_slice(d0, mut dst, i)
+        i += 32u64
+    }
+    if i < len {
+        mul_add(mut dst[i..len], s0[i..len], c0)
+        mul_add(mut dst[i..len], s1[i..len], c1)
+        mul_add(mut dst[i..len], s2[i..len], c2)
+        mul_add(mut dst[i..len], s3[i..len], c3)
+    }
 }
 
 /// 4-way write-only fused over a single contiguous byte slab + 4 offsets.
@@ -1106,6 +1132,7 @@ pub fn mul_copy_4_slab(
     o3: u64, c3: u8,
     len: u64,
 ) requires len <= dst.len && o0 + len <= slab.len && o1 + len <= slab.len && o2 + len <= slab.len && o3 + len <= slab.len {
+    if len == 0u64 { return }
     if std.os.host_cpu() is std.os.CpuArch.Aarch64 {
         mul_copy_4(
             mut dst[0..len],
@@ -1116,7 +1143,30 @@ pub fn mul_copy_4_slab(
         )
         return
     }
-    mul_copy_2_slab(mut dst, slab, o0, c0, o1, c1, len)
-    mul_add_2_slab(mut dst, slab, o2, c2, o3, c3, len)
+    let s0 = slab[o0..o0 + len]
+    let s1 = slab[o1..o1 + len]
+    let s2 = slab[o2..o2 + len]
+    let s3 = slab[o3..o3 + len]
+    let lo0 = load_lo_32(c0); let hi0 = load_hi_32(c0)
+    let lo1 = load_lo_32(c1); let hi1 = load_hi_32(c1)
+    let lo2 = load_lo_32(c2); let hi2 = load_hi_32(c2)
+    let lo3 = load_lo_32(c3); let hi3 = load_hi_32(c3)
+    let mask = std.simd.u8x32.splat(0x0fu8)
+    let sh4 = std.simd.u8x32.splat(4u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= len {
+        let d0 = gf_vec_32(lo0, hi0, mask, sh4, std.simd.u8x32.load_slice(s0, i))
+        d0 = d0 ^ gf_vec_32(lo1, hi1, mask, sh4, std.simd.u8x32.load_slice(s1, i))
+        d0 = d0 ^ gf_vec_32(lo2, hi2, mask, sh4, std.simd.u8x32.load_slice(s2, i))
+        d0 = d0 ^ gf_vec_32(lo3, hi3, mask, sh4, std.simd.u8x32.load_slice(s3, i))
+        std.simd.u8x32.store_slice(d0, mut dst, i)
+        i += 32u64
+    }
+    if i < len {
+        mul_copy(mut dst[i..len], s0[i..len], c0)
+        mul_add(mut dst[i..len], s1[i..len], c1)
+        mul_add(mut dst[i..len], s2[i..len], c2)
+        mul_add(mut dst[i..len], s3[i..len], c3)
+    }
 }
 
