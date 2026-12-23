@@ -1,0 +1,302 @@
+namespace wavey_rt
+
+priv fn out_line(mut w: std.io.StdoutWriter, s: str) needs { std.sys.Stdio } {
+    try {
+        w.write_str(s)?
+        w.write_byte(10u8)?
+    } catch { _ => () }
+}
+
+priv fn run_udp_loopback_bench(mut w: std.io.StdoutWriter, encrypted: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let tag: str = if encrypted { "AES-256-GCM" } else { "clear      " }
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+        let tx_eng = wavey_rt.engine.Engine.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer { tx_eng.close() }
+        let rx_eng = wavey_rt.engine.Engine.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer { rx_eng.close() }
+        let tx_addr = std.sys.SocketAddr.localhost(tx_eng.local_port())
+        let rx_addr = std.sys.SocketAddr.localhost(rx_eng.local_port())
+        let ri = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, tx_eng.borrow_fd(), std.sys.Token { raw: 1u64 }, ri)?
+        std.sys.Poll.register_fd(mut poller, rx_eng.borrow_fd(), std.sys.Token { raw: 2u64 }, ri)?
+
+        let tx_c: Option<wavey_rt.crypto.SessionCrypto> = .None
+        let rx_c: Option<wavey_rt.crypto.SessionCrypto> = .None
+        if encrypted {
+            let ka = wavey_rt.crypto.EphemeralKeypair.from_secret([0x31u8; 32])
+            let kb = wavey_rt.crypto.EphemeralKeypair.from_secret([0x42u8; 32])
+            let psk: [u8; 1] = [107u8]
+            tx_c = .Some(ka.derive_session(kb.public_bytes(), .Some(psk), true)?)
+            rx_c = .Some(kb.derive_session(ka.public_bytes(), .Some(psk), false)?)
+        }
+        let rx_id: u32 = rx_eng.add_session(tx_addr, wavey_rt.session.SessionConfig {
+            local_conn_id: 200u32,
+            peer_conn_id: 100u32,
+            latency_us: 20_000u64,
+            max_bw_bps: 0u64,
+            ring_slots: 4096u64,
+            delivery_mode: .Immediate,
+            fec_mode: .Off,
+            crypto: move rx_c,
+        })
+        let tx_id: u32 = tx_eng.add_session(rx_addr, wavey_rt.session.SessionConfig {
+            local_conn_id: 100u32,
+            peer_conn_id: 200u32,
+            latency_us: 20_000u64,
+            max_bw_bps: 0u64,
+            ring_slots: 4096u64,
+            delivery_mode: .Immediate,
+            fec_mode: .Off,
+            crypto: move tx_c,
+        })
+
+        let payload = Vec.filled(1316u64, 0x47u8)
+        let total: u64 = 10_000u64
+        let sent: u64 = 0u64
+        let got: u64 = 0u64
+        let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+        let t0: u64 = std.perf.now_ns()
+        while got < total && (std.perf.now_ns() - t0) < 5_000_000_000u64 {
+            let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            // Feed in bursts of 32 packets so loopback socket buffers never overflow.
+            while sent < total && sent - got < 64u64 {
+                if tx_eng.send_unit(now_us, tx_id, (sent / 32u64).to_u32(), (sent % 32u64).to_u16(), 32u16, .Ref, payload.view_of()) is .Some(_) {
+                    sent += 1u64
+                } else { break }
+            }
+            let _ = tx_eng.service(now_us)
+            let _ = rx_eng.service(now_us)
+            while rx_eng.recv_packet_with(now_us, rx_id, { m, p => m.len + p[0u64].to_u64() }) is .Some(v) {
+                let _ = v.black_box()
+                got += 1u64
+            }
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        let _ = std.sys.Poll.deregister_fd(mut poller, tx_eng.borrow_fd())?
+        let _ = std.sys.Poll.deregister_fd(mut poller, rx_eng.borrow_fd())?
+        let ns_pkt: f64 = dt.to_f64() / got.to_f64()
+        let gbps: f64 = (got.to_f64() * 1316.0 * 8.0) / dt.to_f64()
+        out_line(mut w, "UDP 127.0.0.1 loopback ($tag): $ns_pkt ns/pkt   $gbps Gbit/s ($got/$total pkts)")
+    } catch { _ => out_line(mut w, "UDP loopback ($tag) failed") }
+}
+
+priv fn run_parallel_streams_bench(mut w: std.io.StdoutWriter) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let n_streams: u64 = 8u64
+    let pkts_per_stream: u64 = 50_000u64
+    let stream_ids = Vec.with_capacity<u64>(n_streams)
+    for i in 0u64..n_streams { stream_ids.push(i) }
+
+    let t0: u64 = std.perf.now_ns()
+    let totals = std.tasks.par_map(stream_ids.view_of()) { sid =>
+        let ka = wavey_rt.crypto.EphemeralKeypair.from_secret([0x11u8; 32])
+        let kb = wavey_rt.crypto.EphemeralKeypair.from_secret([0x22u8; 32])
+        let psk: [u8; 1] = [sid.to_u8()]
+        let tx_c: Option<wavey_rt.crypto.SessionCrypto> = try { .Some(ka.derive_session(kb.public_bytes(), .Some(psk), true)?) } catch { _ => .None }
+        let rx_c: Option<wavey_rt.crypto.SessionCrypto> = try { .Some(kb.derive_session(ka.public_bytes(), .Some(psk), false)?) } catch { _ => .None }
+        let tx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 1u32, peer_conn_id: 2u32, latency_us: 0u64, max_bw_bps: 0u64,
+            ring_slots: 1024u64, fec_mode: .Off, crypto: move tx_c,
+        })
+        let rx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 2u32, peer_conn_id: 1u32, latency_us: 0u64, max_bw_bps: 0u64,
+            ring_slots: 1024u64, fec_mode: .Off, crypto: move rx_c,
+        })
+        tx.warm_up()
+        rx.warm_up()
+        let payload = Vec.filled(1316u64, 0x47u8)
+        let dgram = Vec.filled(wavey_rt.session.MAX_DATAGRAM_LEN, 0u8)
+        let del: u64 = 0u64
+        for i in 0u64..pkts_per_stream {
+            let now: u64 = i * 10u64
+            let _ = tx.send_unit(now, (i / 32u64).to_u32(), (i % 32u64).to_u16(), 32u16, .Ref, payload.view_of())
+            let .Some((_, wlen)) = tx.poll_transmit(now, mut dgram.view_of_mut()) else { break }
+            let _ = rx.on_datagram(now, dgram.view_range(0u64, wlen))
+            if rx.recv_packet_with(now, { m, p => m.len + p[0u64].to_u64() }) is .Some(_) {
+                del += 1u64
+            }
+            if (i & 63u64) == 63u64 {
+                while rx.poll_transmit(now, mut dgram.view_of_mut()) is .Some((_, flen)) {
+                    let _ = tx.on_datagram(now, dgram.view_range(0u64, flen))
+                }
+            }
+        }
+        del
+    }
+    let dt: u64 = std.perf.now_ns() - t0
+    let sum: u64 = 0u64
+    for i in 0u64..totals.len() { sum += totals[i] }
+    let width: u64 = std.tasks.Tasks.width()
+    let agg_gbps: f64 = (sum.to_f64() * 1316.0 * 8.0) / dt.to_f64()
+    out_line(mut w, "PoolTasks 8x encrypted streams (w=$width): $agg_gbps Gbit/s aggregate ($sum pkts)")
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let w = std.io.StdoutWriter.new()
+
+    // Warmup P-core frequency before measuring.
+    let warm_s = Vec.filled(1316u64, 0xabu8)
+    let warm_d = Vec.filled(1316u64, 0x55u8)
+    for i in 0u64..50_000u64 {
+        wavey_rt.gf256.mul_add(mut warm_d.view_of_mut(), warm_s.view_of(), ((i % 253u64) + 2u64).to_u8())
+    }
+    let _ = warm_d[0u64].black_box()
+
+    // 1. GF(256) SIMD mul_add (1316 B) — non-constant pseudo-random bytes so zero constant-folding!
+    let src = Vec.with_capacity_u8(1316u64)
+    let dst = Vec.with_capacity_u8(1316u64)
+    for j in 0u64..1316u64 {
+        src.push(((j * 37u64 + 11u64) & 255u64).to_u8())
+        dst.push(((j * 13u64 + 5u64) & 255u64).to_u8())
+    }
+    let iters: u64 = 200_000u64
+    let t0: u64 = std.perf.now_ns()
+    for i in 0u64..iters {
+        let c: u8 = ((i % 253u64) + 2u64).to_u8()
+        wavey_rt.gf256.mul_add(mut dst.view_of_mut(), src.view_of(), c)
+    }
+    let dt: u64 = std.perf.now_ns() - t0
+    let _ = dst[0u64].black_box()
+    let ns_op: f64 = dt.to_f64() / iters.to_f64()
+    let gbps: f64 = (iters.to_f64() * 1316.0 * 8.0) / dt.to_f64()
+    out_line(mut w, "GF(256) SIMD mul_add (1316 B):         $ns_op ns/pkt   $gbps Gbit/s per core")
+
+    // 2. Sliding-window RLNC encode_repair (W=32, 1316 B) + 1-loss fast-path decode
+    let stride: u64 = wavey_rt.fec.MAX_PAYLOAD_LEN
+    let slab = Vec.filled(32u64 * stride, 0u8)
+    let metas = Vec.with_capacity<wavey_rt.fec.SourceMeta>(32u64)
+    for i in 0u64..32u64 {
+        metas.push(wavey_rt.fec.SourceMeta {
+            payload_len: 1316u16, frame_id: 1u32, frag_idx: i.to_u16(),
+            frag_count: 32u16, timestamp_us: (i * 100u64).to_u32(), flags: 2u8,
+        })
+        let fill_b: u8 = ((i * 17u64 + 3u64) & 255u64).to_u8()
+        std.slice.fill(mut slab.slice_mut(i * stride, i * stride + 1316u64), fill_b)
+    }
+    let sym = Vec.filled(wavey_rt.fec.MAX_SYMBOL_LEN, 0u8)
+    let enc = wavey_rt.fec.FecEncoder.new()
+    let enc_iters: u64 = 10_000u64
+    let t1: u64 = std.perf.now_ns()
+    for i in 0u64..enc_iters {
+        let seed: u16 = ((i + 1u64) & 65535u64).to_u16()
+        let .Some(n) = enc.encode_repair_slab(
+            0u32, 32u16, seed, slab.view_of(),
+            { s =>
+                let idx: u64 = s.to_u64()
+                if idx < 32u64 {
+                    .Some(wavey_rt.fec.SlabRef { win_idx: 0u16, off: idx * stride, len: stride, meta: metas[idx] })
+                } else { .None }
+            },
+            mut sym.view_of_mut(),
+        ) else { return }
+        let _ = n.black_box()
+    }
+    let dt1: u64 = std.perf.now_ns() - t1
+    let enc_us: f64 = dt1.to_f64() / enc_iters.to_f64() / 1000.0
+    let amort_ns: f64 = (dt1.to_f64() / enc_iters.to_f64()) / 20.0
+    let equiv_gbps: f64 = (1316.0 * 8.0) / amort_ns
+    out_line(mut w, "RLNC encode_repair (W=32, 1316 B):     $enc_us us/sym   ($amort_ns ns/src pkt @ 5% FEC = $equiv_gbps Gbit/s)")
+
+    let dec = wavey_rt.fec.FecDecoder.new()
+    dec.warm_up()
+    let .Some(sym_len) = enc.encode_repair_slab(
+        0u32, 32u16, 7u16, slab.view_of(),
+        { s =>
+            let idx: u64 = s.to_u64()
+            if idx < 32u64 {
+                .Some(wavey_rt.fec.SlabRef { win_idx: 0u16, off: idx * stride, len: stride, meta: metas[idx] })
+            } else { .None }
+        },
+        mut sym.view_of_mut(),
+    ) else { return }
+    let t2: u64 = std.perf.now_ns()
+    for _ in 0u64..enc_iters {
+        let r = dec.on_repair_slab(
+            0u32, 32u16, 7u16,
+            sym.view_range(0u64, sym_len),
+            slab.view_of(),
+            { s =>
+                if s == 15u32 { return .None }
+                let idx: u64 = s.to_u64()
+                if idx < 32u64 {
+                    .Some(wavey_rt.fec.SlabRef { win_idx: 0u16, off: idx * stride, len: stride, meta: metas[idx] })
+                } else { .None }
+            },
+            { _ => false },
+            { _, _, p => let _ = p.len.black_box() },
+        )
+        assert(r == 1u64)
+    }
+    let dt2: u64 = std.perf.now_ns() - t2
+    let dec_us: f64 = dt2.to_f64() / enc_iters.to_f64() / 1000.0
+    out_line(mut w, "RLNC decode 1-loss fast path (W=32):   $dec_us us/pkt")
+
+    // 3. Full Session end-to-end TX + RX (clear & AES-256-GCM, 0 heap allocs!)
+    let payload = Vec.filled(1316u64, 0x47u8)
+    let dgram = Vec.filled(wavey_rt.session.MAX_DATAGRAM_LEN, 0u8)
+    let n_pkts: u64 = 100_000u64
+    for mode in 0u64..2u64 {
+        let enc_on: bool = mode == 1u64
+        let tx_c: Option<wavey_rt.crypto.SessionCrypto> = .None
+        let rx_c: Option<wavey_rt.crypto.SessionCrypto> = .None
+        if enc_on {
+            let ka = wavey_rt.crypto.EphemeralKeypair.from_secret([0x11u8; 32])
+            let kb = wavey_rt.crypto.EphemeralKeypair.from_secret([0x22u8; 32])
+            let psk: [u8; 1] = [107u8]
+            try {
+                tx_c = .Some(ka.derive_session(kb.public_bytes(), .Some(psk), true)?)
+                rx_c = .Some(kb.derive_session(ka.public_bytes(), .Some(psk), false)?)
+            } catch { _ => return }
+        }
+        let tx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 1u32, peer_conn_id: 2u32, latency_us: 0u64, max_bw_bps: 0u64,
+            fec_mode: .Off, crypto: move tx_c,
+        })
+        let rx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+            local_conn_id: 2u32, peer_conn_id: 1u32, latency_us: 0u64, max_bw_bps: 0u64,
+            fec_mode: .Off, crypto: move rx_c,
+        })
+        tx.warm_up()
+        rx.warm_up()
+
+        let allocs0: u64 = std.perf.heap_allocs()
+        let t_dp: u64 = std.perf.now_ns()
+        let delivered: u64 = 0u64
+        let sink: u64 = 0u64
+        for i in 0u64..n_pkts {
+            let now: u64 = i * 10u64
+            let _ = tx.send_unit(now, (i / 32u64).to_u32(), (i % 32u64).to_u16(), 32u16, .Ref, payload.view_of())
+            let .Some((_, wlen)) = tx.poll_transmit(now, mut dgram.view_of_mut()) else { return }
+            assert(rx.on_datagram(now, dgram.view_range(0u64, wlen)))
+            if rx.recv_packet_with(now, { m, p => m.len + p[0u64].to_u64() }) is .Some(v) {
+                sink += v
+                delivered += 1u64
+            }
+            if (i & 63u64) == 63u64 {
+                while rx.poll_transmit(now, mut dgram.view_of_mut()) is .Some((_, flen)) {
+                    let _ = tx.on_datagram(now, dgram.view_range(0u64, flen))
+                }
+            }
+        }
+        let dt_dp: u64 = std.perf.now_ns() - t_dp
+        let allocs1: u64 = std.perf.heap_allocs() - allocs0
+        let _ = sink.black_box()
+        assert(delivered == n_pkts)
+        let ns_pkt: f64 = dt_dp.to_f64() / n_pkts.to_f64()
+        let dp_gbps: f64 = (n_pkts.to_f64() * 1316.0 * 8.0) / dt_dp.to_f64()
+        let tag: str = if enc_on { "AES-256-GCM" } else { "clear      " }
+        out_line(mut w, "Session end-to-end TX+RX ($tag): $ns_pkt ns/pkt   $dp_gbps Gbit/s per core  (allocs=$allocs1)")
+    }
+
+    // 4. Real 127.0.0.1 kqueue UDP loopback (clear & AES-256-GCM)
+    run_udp_loopback_bench(mut w, false)
+    run_udp_loopback_bench(mut w, true)
+
+    // 5. Multithreaded PoolTasks: 8 concurrent encrypted sessions across M4 cores!
+    provide { std.tasks.PoolTasks } {
+        run_parallel_streams_bench(mut w)
+    }
+
+    try { w.finish()? } catch { _ => () }
+}

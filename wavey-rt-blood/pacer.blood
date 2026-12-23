@@ -1,0 +1,91 @@
+/// Exact integer pacer (no floating-point on the hot path).
+/// Exact port of `wavey-rt-core/src/pacer.rs`.
+namespace wavey_rt.pacer
+
+pub const DEFAULT_QUANTUM_US: u64 = 350u64
+pub const MAX_BURST: u32 = 64u32
+
+@derive(Copy)
+pub struct Pacer {
+    priv rate_bps: u64 = 0u64,
+    priv quantum_us: u64 = DEFAULT_QUANTUM_US,
+    priv has_ideal: bool = false,
+    priv ideal_ns: u64 = 0u64,
+    priv last_us: u64 = 0u64,
+    priv burst: u32 = 0u32,
+}
+
+pub fn Pacer.new(rate_bps: u64, quantum_us: u64) -> Pacer {
+    Pacer { rate_bps: rate_bps, quantum_us: quantum_us }
+}
+
+@inline(always) pub fn Pacer.set_rate_bps(mut p: Pacer, rate_bps: u64) { p.rate_bps = rate_bps }
+@inline(always) pub fn Pacer.rate_bps(p: Pacer) -> u64 { p.rate_bps }
+
+@inline(always)
+priv fn Pacer.max_lead_ns(p: Pacer) -> u64 {
+    if p.rate_bps == 0u64 || p.quantum_us == 0u64 { return 0u64 }
+    let max_burst_ns: u64 = (64u64 * 1360u64 * 1_000_000_000u64) / p.rate_bps
+    let q_ns: u64 = p.quantum_us * 1_000u64
+    if q_ns < max_burst_ns { q_ns } else { max_burst_ns }
+}
+
+@inline(always)
+pub fn Pacer.can_send(p: Pacer, now_us: u64) -> bool {
+    if p.rate_bps == 0u64 { return true }
+    if p.last_us == now_us && p.burst >= MAX_BURST { return false }
+    if !p.has_ideal { return true }
+    let now_ns: u64 = now_us * 1_000u64
+    let lead: u64 = p.max_lead_ns()
+    let earliest: u64 = if p.ideal_ns > lead { p.ideal_ns - lead } else { 0u64 }
+    now_ns >= earliest
+}
+
+@inline(always)
+pub fn Pacer.on_sent(mut p: Pacer, now_us: u64, wire_bytes: u64) {
+    if p.rate_bps == 0u64 { return }
+    let now_ns: u64 = now_us * 1_000u64
+    let step_ns: u64 = (wire_bytes * 1_000_000_000u64) / p.rate_bps
+    if now_us != p.last_us {
+        p.burst = 0u32
+        p.last_us = now_us
+    }
+    p.burst += 1u32
+    let lead: u64 = p.max_lead_ns()
+    let base: u64 = if p.has_ideal {
+        let floor: u64 = if lead != 0u64 && now_ns > lead { now_ns - lead } else { now_ns }
+        if p.ideal_ns > floor { p.ideal_ns } else { floor }
+    } else {
+        now_ns
+    }
+    let step: u64 = if step_ns > 0u64 { step_ns } else { 1u64 }
+    p.has_ideal = true
+    p.ideal_ns = base + step
+}
+
+@inline(always)
+pub fn Pacer.on_idle(mut p: Pacer, now_us: u64) {
+    if p.has_ideal && p.ideal_ns <= now_us * 1_000u64 {
+        p.has_ideal = false
+    }
+}
+
+@inline(always)
+pub fn Pacer.next_send_us(p: Pacer, now_us: u64) -> u64 {
+    if p.rate_bps == 0u64 { return now_us }
+    let floor: u64 = if p.last_us == now_us && p.burst >= MAX_BURST { now_us + 1u64 } else { now_us }
+    if !p.has_ideal { return floor }
+    let t: u64 = (p.ideal_ns + 999u64) / 1_000u64
+    if t > floor { t } else { floor }
+}
+
+@inline(always)
+pub fn Pacer.earliest_send_us(p: Pacer, now_us: u64) -> u64 {
+    if p.rate_bps == 0u64 { return now_us }
+    let floor: u64 = if p.last_us == now_us && p.burst >= MAX_BURST { now_us + 1u64 } else { now_us }
+    if !p.has_ideal { return floor }
+    let lead: u64 = p.max_lead_ns()
+    let e_ns: u64 = if p.ideal_ns > lead { p.ideal_ns - lead } else { 0u64 }
+    let t: u64 = (e_ns + 999u64) / 1_000u64
+    if t > floor { t } else { floor }
+}

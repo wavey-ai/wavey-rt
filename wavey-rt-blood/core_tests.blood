@@ -1,0 +1,156 @@
+namespace wavey_rt.tests
+
+test "wire headers and feedback round-trip" {
+    let buf = Vec.filled(256u64, 0u8)
+    let sh = wavey_rt.wire.SourceHeader {
+        common: wavey_rt.wire.CommonHeader {
+            pkt_type: .SourceData,
+            flags: wavey_rt.wire.Priority.Idr.to_flags(true),
+            path_id: 2u8,
+            payload_len: 1316u16,
+            conn_id: 0xdead_beefu32,
+            seq: 42_000u32,
+            timestamp_us: 1_234_567u32,
+        },
+        frame_id: 99u32,
+        frag_idx: 3u16,
+        frag_count: 14u16,
+    }
+    assert(sh.encode(mut buf.view_of_mut()) == .Some(wavey_rt.wire.MEDIA_HDR_LEN))
+    assert(wavey_rt.wire.CommonHeader.peek_conn_id(buf.view_of()) == .Some(0xdead_beefu32))
+    let .Some(c) = wavey_rt.wire.CommonHeader.decode(buf.view_of()) else { assert(false); return }
+    let .Some(dec) = wavey_rt.wire.SourceHeader.decode_with_common(c, buf.view_of()) else { assert(false); return }
+    assert(dec == sh)
+    assert(dec.priority() == .Idr)
+    assert(dec.is_retransmitted())
+
+    let naks = Vec.with_capacity<wavey_rt.wire.NakRange>(4u64)
+    naks.push(wavey_rt.wire.NakRange { lo: 1001u32, hi: 1001u32 })
+    naks.push(wavey_rt.wire.NakRange { lo: 1010u32, hi: 1015u32 })
+    let .Some(n) = wavey_rt.wire.Feedback.encode_parts(
+        1000u32, 555_000u32, 120u32, 0xffff_0000_aaaa_5555u64, 50_000u32, 512u16, 4096u16,
+        naks.view_of(), mut buf.view_of_mut(),
+    ) else { assert(false); return }
+    let out_naks = Vec.with_capacity<wavey_rt.wire.NakRange>(4u64)
+    let .Some(fh) = wavey_rt.wire.decode_feedback_into(buf.view_range(0u64, n), mut out_naks) else { assert(false); return }
+    assert(fh.ack_seq == 1000u32)
+    assert(fh.sack_bits == 0xffff_0000_aaaa_5555u64)
+    assert(out_naks.len() == 2u64)
+    assert(out_naks[1u64] == wavey_rt.wire.NakRange { lo: 1010u32, hi: 1015u32 })
+}
+
+test "x25519 + aes-256-gcm session crypto and cookie round-trip" {
+    let sa: [u8; 32] = [0x11u8; 32]
+    let sb: [u8; 32] = [0x22u8; 32]
+    let ka = wavey_rt.crypto.EphemeralKeypair.from_secret(sa)
+    let kb = wavey_rt.crypto.EphemeralKeypair.from_secret(sb)
+    let psk: [u8; 13] = [98u8, 114u8, 111u8, 97u8, 100u8, 99u8, 97u8, 115u8, 116u8, 45u8, 112u8, 115u8, 107u8]
+    let ca = ka.derive_session(kb.public_bytes(), .Some(psk), true)?
+    let cb = kb.derive_session(ka.public_bytes(), .Some(psk), false)?
+
+    let aad: [u8; 24] = [1u8; 24]
+    let plain = Vec.filled(64u64, 0x5au8)
+    let sealed = Vec.filled(80u64, 0u8)
+    assert(ca.seal_into(42u32, 7u32, 0u8, aad, plain.view_of(), mut sealed.view_of_mut()))
+    let opened = std.bytes.Bytes.with_capacity(80u64)
+    assert(cb.open_into_bytes(42u32, 7u32, 0u8, aad, sealed.view_of(), mut opened))
+    assert(opened.len() == 64u64)
+    for i in 0u64..64u64 {
+        assert(opened.byte(i) == 0x5au8)
+    }
+
+    // Tampered ciphertext must fail authentication.
+    sealed[10u64] = sealed[10u64] ^ 1u8
+    opened.clear()
+    assert(!cb.open_into_bytes(42u32, 7u32, 0u8, aad, sealed.view_of(), mut opened))
+
+    let ck = wavey_rt.crypto.CookieKey.from_bytes([0x33u8; 32])
+    let ip: [u8; 4] = [198u8, 51u8, 100u8, 7u8]
+    let pk: [u8; 32] = [0xabu8; 32]
+    let c = ck.compute_v4(ip, 9000u16, pk, 100u64)
+    assert(ck.verify_v4(ip, 9000u16, pk, 100u64, c))
+    assert(ck.verify_v4(ip, 9000u16, pk, 101u64, c))
+    assert(!ck.verify_v4(ip, 9000u16, pk, 102u64, c))
+}
+
+test "session end-to-end encrypted + 10pct loss recovery via rlnc and arq" {
+    let sa: [u8; 32] = [0x41u8; 32]
+    let sb: [u8; 32] = [0x52u8; 32]
+    let ka = wavey_rt.crypto.EphemeralKeypair.from_secret(sa)
+    let kb = wavey_rt.crypto.EphemeralKeypair.from_secret(sb)
+    let ca = ka.derive_session(kb.public_bytes(), .None, true)?
+    let cb = kb.derive_session(ka.public_bytes(), .None, false)?
+
+    let tx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+        local_conn_id: 1u32,
+        peer_conn_id: 2u32,
+        latency_us: 100_000u64,
+        max_bw_bps: 0u64,
+        ring_slots: 256u64,
+        delivery_mode: .Immediate,
+        fec_mode: .FixedPpm { ppm: 200_000u32 },
+        fec_window: 16u16,
+        crypto: .Some(move ca),
+    })
+    let rx = wavey_rt.session.Session.new(wavey_rt.session.SessionConfig {
+        local_conn_id: 2u32,
+        peer_conn_id: 1u32,
+        latency_us: 100_000u64,
+        max_bw_bps: 0u64,
+        ring_slots: 256u64,
+        delivery_mode: .Immediate,
+        fec_mode: .Adaptive,
+        fec_window: 16u16,
+        crypto: .Some(move cb),
+    })
+    tx.warm_up()
+    rx.warm_up()
+
+    let payload = Vec.filled(1316u64, 0u8)
+    let dgram = Vec.filled(wavey_rt.session.MAX_DATAGRAM_LEN, 0u8)
+    let delivered: u64 = 0u64
+    let drop_counter: u64 = 0u64
+    for i in 0u64..128u64 {
+        let now: u64 = i * 500u64
+        payload[0u64] = (i & 255u64).to_u8()
+        let _ = tx.send_unit(now, (i / 16u64).to_u32(), (i % 16u64).to_u16(), 16u16, .Ref, payload.view_of())
+        while tx.poll_transmit(now, mut dgram.view_of_mut()) is .Some((_, wlen)) {
+            drop_counter += 1u64
+            // Drop every 11th packet (except repair feedback) -> healed by RLNC!
+            if drop_counter % 11u64 != 5u64 {
+                assert(rx.on_datagram(now, dgram.view_range(0u64, wlen)))
+            }
+        }
+        rx.on_timer(now)
+        while rx.poll_transmit(now, mut dgram.view_of_mut()) is .Some((_, flen)) {
+            assert(tx.on_datagram(now, dgram.view_range(0u64, flen)))
+        }
+        while rx.recv_packet_with(now, { info, p =>
+            assert(p.len == 1316u64)
+            assert(p[0u64] == (info.seq & 255u32).to_u8())
+            1u64
+        }) is .Some(_) {
+            delivered += 1u64
+        }
+    }
+    // Flush any tail ARQ
+    for step in 0u64..10u64 {
+        let now: u64 = 70_000u64 + step * 5_000u64
+        rx.on_timer(now)
+        while rx.poll_transmit(now, mut dgram.view_of_mut()) is .Some((_, flen)) {
+            let _ = tx.on_datagram(now, dgram.view_range(0u64, flen))
+        }
+        while tx.poll_transmit(now, mut dgram.view_of_mut()) is .Some((_, wlen)) {
+            let _ = rx.on_datagram(now, dgram.view_range(0u64, wlen))
+        }
+        while rx.recv_packet_with(now, { info, p =>
+            assert(p[0u64] == (info.seq & 255u32).to_u8())
+            1u64
+        }) is .Some(_) {
+            delivered += 1u64
+        }
+    }
+    assert(delivered == 128u64)
+    let st = rx.stats()
+    assert(st.pkts_fec_recovered > 0u64)
+}

@@ -1,0 +1,82 @@
+namespace wavey_rt.engine
+
+test "udp loopback encrypted 4k frames" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
+        let tx_eng = Engine.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer { tx_eng.close() }
+        let rx_eng = Engine.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer { rx_eng.close() }
+        let tx_addr = std.sys.SocketAddr.localhost(tx_eng.local_port())
+        let rx_addr = std.sys.SocketAddr.localhost(rx_eng.local_port())
+
+        let read_interest = std.sys.Interest.of(.Readable)
+        std.sys.Poll.register_fd(mut poller, tx_eng.borrow_fd(), std.sys.Token { raw: 1u64 }, read_interest)?
+        std.sys.Poll.register_fd(mut poller, rx_eng.borrow_fd(), std.sys.Token { raw: 2u64 }, read_interest)?
+
+        let ka = wavey_rt.crypto.EphemeralKeypair.from_secret([0x31u8; 32])
+        let kb = wavey_rt.crypto.EphemeralKeypair.from_secret([0x42u8; 32])
+        let psk: [u8; 12] = [108u8, 111u8, 111u8, 112u8, 98u8, 97u8, 99u8, 107u8, 45u8, 112u8, 115u8, 107u8]
+        let ca = ka.derive_session(kb.public_bytes(), .Some(psk), true)?
+        let cb = kb.derive_session(ka.public_bytes(), .Some(psk), false)?
+
+        let rx_id: u32 = rx_eng.add_session(tx_addr, wavey_rt.session.SessionConfig {
+            local_conn_id: 200u32,
+            peer_conn_id: 100u32,
+            latency_us: 20_000u64,
+            ring_slots: 1024u64,
+            delivery_mode: .Immediate,
+            fec_mode: .Adaptive,
+            crypto: .Some(move cb),
+        })
+        let tx_id: u32 = tx_eng.add_session(rx_addr, wavey_rt.session.SessionConfig {
+            local_conn_id: 100u32,
+            peer_conn_id: 200u32,
+            latency_us: 20_000u64,
+            ring_slots: 1024u64,
+            delivery_mode: .Immediate,
+            fec_mode: .Adaptive,
+            crypto: .Some(move ca),
+        })
+
+        // Send 10 simulated 4K frames (40 KB each = 310 encrypted UDP datagrams over real 127.0.0.1!)
+        let frame_size: u64 = 40_000u64
+        let frame = Vec.with_capacity_u8(frame_size)
+        for i in 0u64..frame_size {
+            frame.push(((i * 13u64 + 7u64) & 255u64).to_u8())
+        }
+        let t0: u64 = std.perf.now_ns()
+        let expected_frags: u64 = 0u64
+        for fid in 0u64..10u64 {
+            let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            let prio: wavey_rt.wire.Priority = if fid == 0u64 { .Idr } else { .Ref }
+            let .Some(nf) = tx_eng.send_frame(now_us, tx_id, fid.to_u32(), prio, frame.view_of()) else { assert(false); break }
+            expected_frags += nf
+        }
+
+        let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+        let got_frags: u64 = 0u64
+        let got_bytes: u64 = 0u64
+        while got_frags < expected_frags && (std.perf.now_ns() - t0) < 2_000_000_000u64 {
+            let now_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+            let _ = tx_eng.service(now_us)
+            let _ = rx_eng.service(now_us)
+            while rx_eng.recv_packet_with(now_us, rx_id, { meta, data =>
+                assert(meta.len == data.len)
+                data.len
+            }) is .Some(n) {
+                got_frags += 1u64
+                got_bytes += n
+            }
+            if got_frags < expected_frags {
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000u64))?
+            }
+        }
+
+        std.sys.Poll.deregister_fd(mut poller, tx_eng.borrow_fd())?
+        std.sys.Poll.deregister_fd(mut poller, rx_eng.borrow_fd())?
+        assert(got_frags == expected_frags)
+        assert(got_bytes == frame_size * 10u64)
+    }
+}

@@ -1,0 +1,214 @@
+namespace wavey_rt.fec
+
+priv fn make_test_slab(n: u64) -> (Vec<u8>, Vec<SourceMeta>) {
+    let slab = Vec.filled(n * MAX_PAYLOAD_LEN, 0u8)
+    let metas = Vec.with_capacity<SourceMeta>(n)
+    for i in 0u64..n {
+        let plen: u64 = if i % 7u64 == 6u64 { 564u64 } else { 1316u64 }
+        metas.push(SourceMeta {
+            payload_len: plen.to_u16(),
+            frame_id: (i / 7u64).to_u32(),
+            frag_idx: (i % 7u64).to_u16(),
+            frag_count: 7u16,
+            timestamp_us: (i * 1000u64).to_u32(),
+            flags: (i % 4u64).to_u8(),
+        })
+        let base: u64 = i * MAX_PAYLOAD_LEN
+        for j in 0u64..plen {
+            slab[base + j] = (((i * 31u64 + j * 17u64) ^ 0x5cu64) & 255u64).to_u8()
+        }
+    }
+    (move slab, move metas)
+}
+
+test "single loss recovers short tail exact" {
+    let (slab, metas) = make_test_slab(16u64)
+    let sym = Vec.filled(MAX_SYMBOL_LEN, 0u8)
+    let .Some(sym_len) = encode_repair_slab(
+        100u32,
+        16u16,
+        42u16,
+        slab.view_of(),
+        { seq =>
+            let idx: u64 = (seq - 100u32).to_u64()
+            if idx < 16u64 {
+                .Some(SlabRef { win_idx: 0u16, off: idx * MAX_PAYLOAD_LEN, len: MAX_PAYLOAD_LEN, meta: metas[idx] })
+            } else {
+                .None
+            }
+        },
+        mut sym.view_of_mut(),
+    ) else { assert(false); return }
+
+    let dec = FecDecoder.new()
+    dec.warm_up()
+    let got_count: u64 = 0u64
+    let got_seq: u32 = 0u32
+    let got_meta = SourceMeta {}
+    let got_pay = Vec.with_capacity_u8(MAX_PAYLOAD_LEN)
+    let r = dec.on_repair_slab(
+        100u32,
+        16u16,
+        42u16,
+        sym.view_range(0u64, sym_len),
+        slab.view_of(),
+        { seq =>
+            if seq == 106u32 { return .None }
+            let idx: u64 = (seq - 100u32).to_u64()
+            if idx < 16u64 {
+                .Some(SlabRef { win_idx: 0u16, off: idx * MAX_PAYLOAD_LEN, len: MAX_PAYLOAD_LEN, meta: metas[idx] })
+            } else {
+                .None
+            }
+        },
+        { _ => false },
+        { seq, meta, pay =>
+            got_count += 1u64
+            got_seq = seq
+            got_meta = meta
+            got_pay.clear()
+            got_pay.push_bytes(pay)
+        },
+    )
+    assert(r == 1u64)
+    assert(dec.recovered_fast == 1u64)
+    assert(got_count == 1u64)
+    assert(got_seq == 106u32)
+    assert(got_meta == metas[6u64])
+    assert(got_pay.len() == 564u64)
+    let base6: u64 = 6u64 * MAX_PAYLOAD_LEN
+    for j in 0u64..564u64 {
+        assert(got_pay[j] == slab[base6 + j])
+    }
+}
+
+test "burst of eight recovers with eight repairs" {
+    let (slab, metas) = make_test_slab(32u64)
+    let rx_slab = slab.clone()
+    let rx_metas = metas.clone()
+    let present = Vec.filled(32u64, true)
+    for i in 8u64..16u64 {
+        present[i] = false
+        std.slice.fill(mut rx_slab.slice_mut(i * MAX_PAYLOAD_LEN, (i + 1u64) * MAX_PAYLOAD_LEN), 0u8)
+    }
+    let dec = FecDecoder.new()
+    dec.warm_up()
+    let sym = Vec.filled(MAX_SYMBOL_LEN, 0u8)
+    let total_rec: u64 = 0u64
+    let rec_seqs = Vec.with_capacity<u32>(16u64)
+    let rec_metas = Vec.with_capacity<SourceMeta>(16u64)
+    let rec_pays = Vec.with_capacity<Vec<u8>>(16u64)
+    for seed in 1u64..11u64 {
+        let .Some(sym_len) = encode_repair_slab(
+            100u32,
+            32u16,
+            seed.to_u16(),
+            slab.view_of(),
+            { seq =>
+                let idx: u64 = (seq - 100u32).to_u64()
+                if idx < 32u64 {
+                    .Some(SlabRef { win_idx: 0u16, off: idx * MAX_PAYLOAD_LEN, len: MAX_PAYLOAD_LEN, meta: metas[idx] })
+                } else { .None }
+            },
+            mut sym.view_of_mut(),
+        ) else { assert(false); return }
+        rec_seqs.clear()
+        rec_metas.clear()
+        rec_pays.clear()
+        let r = dec.on_repair_slab(
+            100u32,
+            32u16,
+            seed.to_u16(),
+            sym.view_range(0u64, sym_len),
+            rx_slab.view_of(),
+            { seq =>
+                let idx: u64 = (seq - 100u32).to_u64()
+                if idx < 32u64 && present[idx] {
+                    .Some(SlabRef { win_idx: 0u16, off: idx * MAX_PAYLOAD_LEN, len: MAX_PAYLOAD_LEN, meta: rx_metas[idx] })
+                } else { .None }
+            },
+            { _ => false },
+            { seq, meta, pay =>
+                rec_seqs.push(seq)
+                rec_metas.push(meta)
+                let p = Vec.with_capacity_u8(pay.len)
+                p.push_bytes(pay)
+                rec_pays.push(move p)
+            },
+        )
+        total_rec += r
+        for k in 0u64..rec_seqs.len() {
+            let idx: u64 = (rec_seqs[k] - 100u32).to_u64()
+            present[idx] = true
+            rx_metas[idx] = rec_metas[k]
+            let dst_off: u64 = idx * MAX_PAYLOAD_LEN
+            let p_len: u64 = rec_pays[k].len()
+            let _ = std.slice.copy_bytes(mut rx_slab.slice_mut(dst_off, dst_off + p_len), rec_pays[k].view_of())
+        }
+        if total_rec == 8u64 { break }
+    }
+    assert(total_rec == 8u64)
+    for i in 0u64..32u64 {
+        assert(present[i])
+        assert(rx_metas[i] == metas[i])
+        let base: u64 = i * MAX_PAYLOAD_LEN
+        let plen: u64 = metas[i].payload_len.to_u64()
+        for j in 0u64..plen {
+            assert(rx_slab[base + j] == slab[base + j])
+        }
+    }
+}
+
+test "late arq source triggers domino cascade" {
+    let (slab, metas) = make_test_slab(16u64)
+    let present = Vec.filled(16u64, true)
+    for i in 4u64..8u64 { present[i] = false }
+    let dec = FecDecoder.new()
+    let sym = Vec.filled(MAX_SYMBOL_LEN, 0u8)
+
+    for seed in 1u64..4u64 {
+        let .Some(sym_len) = encode_repair_slab(
+            100u32,
+            16u16,
+            seed.to_u16(),
+            slab.view_of(),
+            { seq =>
+                let idx: u64 = (seq - 100u32).to_u64()
+                if idx < 16u64 {
+                    .Some(SlabRef { win_idx: 0u16, off: idx * MAX_PAYLOAD_LEN, len: MAX_PAYLOAD_LEN, meta: metas[idx] })
+                } else { .None }
+            },
+            mut sym.view_of_mut(),
+        ) else { assert(false); return }
+        let r = dec.on_repair_slab(
+            100u32,
+            16u16,
+            seed.to_u16(),
+            sym.view_range(0u64, sym_len),
+            slab.view_of(),
+            { seq =>
+                let idx: u64 = (seq - 100u32).to_u64()
+                if idx < 16u64 && present[idx] {
+                    .Some(SlabRef { win_idx: 0u16, off: idx * MAX_PAYLOAD_LEN, len: MAX_PAYLOAD_LEN, meta: metas[idx] })
+                } else { .None }
+            },
+            { _ => false },
+            { _, _, _ => () },
+        )
+        assert(r == 0u64)
+    }
+    assert(dec.active_pivots() == 3u64)
+
+    let got: u64 = 0u64
+    let base6: u64 = 6u64 * MAX_PAYLOAD_LEN
+    let plen6: u64 = metas[6u64].payload_len.to_u64()
+    let r = dec.on_source_received(106u32, metas[6u64], slab.view_range(base6, base6 + plen6)) { seq, meta, pay =>
+        let idx: u64 = (seq - 100u32).to_u64()
+        assert(meta == metas[idx])
+        assert(pay.len == metas[idx].payload_len.to_u64())
+        got += 1u64
+    }
+    assert(r == 3u64)
+    assert(got == 3u64)
+    assert(dec.active_pivots() == 0u64)
+}

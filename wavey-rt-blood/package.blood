@@ -1,0 +1,4 @@
+Package {
+    name: "wavey_rt"
+    entry: "wavey_rt.main"
+}

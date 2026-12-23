@@ -1,0 +1,366 @@
+/// Compact, zero-allocation big-endian wire codec for `wavey-rt` v1.
+/// Bit-for-bit compatible with `wavey-rt-core/src/wire.rs`.
+namespace wavey_rt.wire
+
+pub const VERSION: u8 = 1u8
+pub const COMMON_HDR_LEN: u64 = 16u64
+pub const MEDIA_HDR_LEN: u64 = 24u64
+pub const DEFAULT_MTU_PAYLOAD: u64 = 1316u64
+pub const MAX_FEEDBACK_NAKS: u64 = 64u64
+pub const FEEDBACK_FIXED_LEN: u64 = 28u64
+pub const HANDSHAKE_PAYLOAD_LEN: u64 = 76u64
+pub const PATH_PROBE_LEN: u64 = 16u64
+
+@inline(always)
+@overflow(wrap)
+pub fn store_u16_be(mut buf: [u8], at: u64, v: u16) requires at + 2u64 <= buf.len {
+    buf[at] = (v >> 8u16).to_u8()
+    buf[at + 1u64] = (v & 255u16).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_u32_be(mut buf: [u8], at: u64, v: u32) requires at + 4u64 <= buf.len {
+    buf[at] = (v >> 24u32).to_u8()
+    buf[at + 1u64] = ((v >> 16u32) & 255u32).to_u8()
+    buf[at + 2u64] = ((v >> 8u32) & 255u32).to_u8()
+    buf[at + 3u64] = (v & 255u32).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_u64_be(mut buf: [u8], at: u64, v: u64) requires at + 8u64 <= buf.len {
+    buf[at] = (v >> 56u64).to_u8()
+    buf[at + 1u64] = ((v >> 48u64) & 255u64).to_u8()
+    buf[at + 2u64] = ((v >> 40u64) & 255u64).to_u8()
+    buf[at + 3u64] = ((v >> 32u64) & 255u64).to_u8()
+    buf[at + 4u64] = ((v >> 24u64) & 255u64).to_u8()
+    buf[at + 5u64] = ((v >> 16u64) & 255u64).to_u8()
+    buf[at + 6u64] = ((v >> 8u64) & 255u64).to_u8()
+    buf[at + 7u64] = (v & 255u64).to_u8()
+}
+
+@derive(Copy, Eq, Ord)
+pub enum Priority {
+    NonRef,
+    Ref,
+    Idr,
+    Audio,
+}
+
+@inline(always)
+pub fn Priority.to_u8(p: Priority) -> u8 {
+    match p {
+        .NonRef => 0u8,
+        .Ref => 1u8,
+        .Idr => 2u8,
+        .Audio => 3u8,
+    }
+}
+
+@inline(always)
+pub fn Priority.from_bits(bits: u8) -> Priority {
+    match bits & 3u8 {
+        0u8 => .NonRef,
+        1u8 => .Ref,
+        2u8 => .Idr,
+        _ => .Audio,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Priority.to_flags(p: Priority, retransmitted: bool) -> u8 {
+    (p.to_u8() << 1u8) | if retransmitted { 1u8 } else { 0u8 }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Priority.from_flags(flags: u8) -> (Priority, bool) {
+    (Priority.from_bits(flags >> 1u8), (flags & 1u8) != 0u8)
+}
+
+@derive(Copy, Eq)
+pub enum PacketType {
+    SourceData,
+    CodedRepair,
+    Feedback,
+    Handshake,
+    PathProbe,
+    Close,
+}
+
+@inline(always)
+pub fn PacketType.to_u8(t: PacketType) -> u8 {
+    match t {
+        .SourceData => 0u8,
+        .CodedRepair => 1u8,
+        .Feedback => 2u8,
+        .Handshake => 3u8,
+        .PathProbe => 4u8,
+        .Close => 5u8,
+    }
+}
+
+@inline(always)
+pub fn PacketType.from_u8(v: u8) -> Option<PacketType> {
+    match v {
+        0u8 => .Some(.SourceData),
+        1u8 => .Some(.CodedRepair),
+        2u8 => .Some(.Feedback),
+        3u8 => .Some(.Handshake),
+        4u8 => .Some(.PathProbe),
+        5u8 => .Some(.Close),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CommonHeader {
+    pub pkt_type: PacketType,
+    pub flags: u8,
+    pub path_id: u8,
+    pub payload_len: u16,
+    pub conn_id: u32,
+    pub seq: u32,
+    pub timestamp_us: u32,
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn CommonHeader.encode(h: CommonHeader, mut out: [u8]) -> Option<u64> {
+    if out.len < COMMON_HDR_LEN { return .None }
+    out[0u64] = (VERSION << 6u8) | (h.pkt_type.to_u8() << 3u8) | (h.flags & 7u8)
+    out[1u64] = h.path_id
+    store_u16_be(mut out, 2u64, h.payload_len)
+    store_u32_be(mut out, 4u64, h.conn_id)
+    store_u32_be(mut out, 8u64, h.seq)
+    store_u32_be(mut out, 12u64, h.timestamp_us)
+    .Some(COMMON_HDR_LEN)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn CommonHeader.decode(buf: [u8]) -> Option<CommonHeader> {
+    if buf.len < COMMON_HDR_LEN { return .None }
+    let b0: u8 = buf[0u64]
+    if (b0 >> 6u8) != VERSION { return .None }
+    let .Some(pt) = PacketType.from_u8((b0 >> 3u8) & 7u8) else { return .None }
+    .Some(CommonHeader {
+        pkt_type: pt,
+        flags: b0 & 7u8,
+        path_id: buf[1u64],
+        payload_len: std.bytes.load_u16_be(buf, 2u64),
+        conn_id: std.bytes.load_u32_be(buf, 4u64),
+        seq: std.bytes.load_u32_be(buf, 8u64),
+        timestamp_us: std.bytes.load_u32_be(buf, 12u64),
+    })
+}
+
+@inline(always)
+pub fn CommonHeader.peek_conn_id(buf: [u8]) -> Option<u32> {
+    if buf.len < COMMON_HDR_LEN || (buf[0u64] >> 6u8) != VERSION { return .None }
+    .Some(std.bytes.load_u32_be(buf, 4u64))
+}
+
+@derive(Copy, Eq)
+pub struct SourceHeader {
+    pub common: CommonHeader,
+    pub frame_id: u32,
+    pub frag_idx: u16,
+    pub frag_count: u16,
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SourceHeader.encode(h: SourceHeader, mut out: [u8]) -> Option<u64> {
+    if out.len < MEDIA_HDR_LEN { return .None }
+    let _ = h.common.encode(mut out)?
+    store_u32_be(mut out, 16u64, h.frame_id)
+    store_u16_be(mut out, 20u64, h.frag_idx)
+    store_u16_be(mut out, 22u64, h.frag_count)
+    .Some(MEDIA_HDR_LEN)
+}
+
+@inline(always)
+pub fn SourceHeader.decode_with_common(common: CommonHeader, buf: [u8]) -> Option<SourceHeader> {
+    if buf.len < MEDIA_HDR_LEN { return .None }
+    .Some(SourceHeader {
+        common: common,
+        frame_id: std.bytes.load_u32_be(buf, 16u64),
+        frag_idx: std.bytes.load_u16_be(buf, 20u64),
+        frag_count: std.bytes.load_u16_be(buf, 22u64),
+    })
+}
+
+@inline(always)
+pub fn SourceHeader.to_source_meta(h: SourceHeader) -> wavey_rt.fec.SourceMeta {
+    wavey_rt.fec.SourceMeta {
+        payload_len: h.common.payload_len,
+        frame_id: h.frame_id,
+        frag_idx: h.frag_idx,
+        frag_count: h.frag_count,
+        timestamp_us: h.common.timestamp_us,
+        flags: h.common.flags & 0xfeu8,
+    }
+}
+
+@inline(always)
+pub fn SourceHeader.priority(h: SourceHeader) -> Priority {
+    Priority.from_flags(h.common.flags).0
+}
+
+@inline(always)
+pub fn SourceHeader.is_retransmitted(h: SourceHeader) -> bool {
+    (h.common.flags & 1u8) != 0u8
+}
+
+@derive(Copy, Eq)
+pub struct RepairHeader {
+    pub common: CommonHeader,
+    pub win_base: u32,
+    pub win_len: u16,
+    pub seed: u16,
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn RepairHeader.encode(h: RepairHeader, mut out: [u8]) -> Option<u64> {
+    if out.len < MEDIA_HDR_LEN { return .None }
+    let _ = h.common.encode(mut out)?
+    store_u32_be(mut out, 16u64, h.win_base)
+    store_u16_be(mut out, 20u64, h.win_len)
+    store_u16_be(mut out, 22u64, h.seed)
+    .Some(MEDIA_HDR_LEN)
+}
+
+@inline(always)
+pub fn RepairHeader.decode_with_common(common: CommonHeader, buf: [u8]) -> Option<RepairHeader> {
+    if buf.len < MEDIA_HDR_LEN { return .None }
+    .Some(RepairHeader {
+        common: common,
+        win_base: std.bytes.load_u32_be(buf, 16u64),
+        win_len: std.bytes.load_u16_be(buf, 20u64),
+        seed: std.bytes.load_u16_be(buf, 22u64),
+    })
+}
+
+@inline(always)
+pub fn RepairHeader.is_reactive(h: RepairHeader) -> bool {
+    (h.common.flags & 1u8) != 0u8
+}
+
+@derive(Copy, Eq)
+pub struct NakRange {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+pub struct Feedback {
+    pub ack_seq: u32,
+    pub echo_ts_us: u32,
+    pub echo_delay_us: u32,
+    pub sack_bits: u64,
+    pub loss_ppm: u32,
+    pub burst_fp8: u16,
+    pub avail_slots: u16,
+    pub naks: Vec<NakRange>,
+}
+
+pub fn Feedback.encode_parts(
+    ack_seq: u32,
+    echo_ts_us: u32,
+    echo_delay_us: u32,
+    sack_bits: u64,
+    loss_ppm: u32,
+    burst_fp8: u16,
+    avail_slots: u16,
+    naks: [NakRange],
+    mut out: [u8],
+) -> Option<u64> {
+    let count: u64 = if naks.len < MAX_FEEDBACK_NAKS { naks.len } else { MAX_FEEDBACK_NAKS }
+    let need: u64 = FEEDBACK_FIXED_LEN + count * 8u64
+    if out.len < need { return .None }
+    store_u32_be(mut out, 0u64, ack_seq)
+    store_u32_be(mut out, 4u64, echo_ts_us)
+    store_u32_be(mut out, 8u64, echo_delay_us)
+    store_u64_be(mut out, 12u64, sack_bits)
+    store_u32_be(mut out, 20u64, loss_ppm)
+    store_u16_be(mut out, 24u64, burst_fp8)
+    store_u16_be(mut out, 26u64, avail_slots)
+    let off: u64 = FEEDBACK_FIXED_LEN
+    for i in 0u64..count {
+        store_u32_be(mut out, off, naks[i].lo)
+        store_u32_be(mut out, off + 4u64, naks[i].hi)
+        off += 8u64
+    }
+    .Some(need)
+}
+
+pub fn Feedback.decode_into(buf: [u8], mut naks_out: Vec<NakRange>) -> Option<Feedback> {
+    if buf.len < FEEDBACK_FIXED_LEN { return .None }
+    let rem: u64 = buf.len - FEEDBACK_FIXED_LEN
+    if (rem & 7u64) != 0u64 { return .None }
+    let count: u64 = rem >> 3u64
+    if count > MAX_FEEDBACK_NAKS { count = MAX_FEEDBACK_NAKS }
+    naks_out.clear()
+    let off: u64 = FEEDBACK_FIXED_LEN
+    for _ in 0u64..count {
+        naks_out.push(NakRange {
+            lo: std.bytes.load_u32_be(buf, off),
+            hi: std.bytes.load_u32_be(buf, off + 4u64),
+        })
+        off += 8u64
+    }
+    let out_naks = Vec.with_capacity<NakRange>(naks_out.len())
+    for i in 0u64..naks_out.len() { out_naks.push(naks_out[i]) }
+    .Some(Feedback {
+        ack_seq: std.bytes.load_u32_be(buf, 0u64),
+        echo_ts_us: std.bytes.load_u32_be(buf, 4u64),
+        echo_delay_us: std.bytes.load_u32_be(buf, 8u64),
+        sack_bits: std.bytes.load_u64_be(buf, 12u64),
+        loss_ppm: std.bytes.load_u32_be(buf, 20u64),
+        burst_fp8: std.bytes.load_u16_be(buf, 24u64),
+        avail_slots: std.bytes.load_u16_be(buf, 26u64),
+        naks: move out_naks,
+    })
+}
+
+/// Zero-allocation feedback header decoder (fills caller's `naks_out` directly).
+@derive(Copy)
+pub struct FeedbackHead {
+    pub ack_seq: u32,
+    pub echo_ts_us: u32,
+    pub echo_delay_us: u32,
+    pub sack_bits: u64,
+    pub loss_ppm: u32,
+    pub burst_fp8: u16,
+    pub avail_slots: u16,
+}
+
+@inline
+pub fn decode_feedback_into(buf: [u8], mut naks_out: Vec<NakRange>) -> Option<FeedbackHead> {
+    if buf.len < FEEDBACK_FIXED_LEN { return .None }
+    let rem: u64 = buf.len - FEEDBACK_FIXED_LEN
+    if (rem & 7u64) != 0u64 { return .None }
+    let count: u64 = rem >> 3u64
+    if count > MAX_FEEDBACK_NAKS { count = MAX_FEEDBACK_NAKS }
+    naks_out.clear()
+    let off: u64 = FEEDBACK_FIXED_LEN
+    for _ in 0u64..count {
+        naks_out.push(NakRange {
+            lo: std.bytes.load_u32_be(buf, off),
+            hi: std.bytes.load_u32_be(buf, off + 4u64),
+        })
+        off += 8u64
+    }
+    .Some(FeedbackHead {
+        ack_seq: std.bytes.load_u32_be(buf, 0u64),
+        echo_ts_us: std.bytes.load_u32_be(buf, 4u64),
+        echo_delay_us: std.bytes.load_u32_be(buf, 8u64),
+        sack_bits: std.bytes.load_u64_be(buf, 12u64),
+        loss_ppm: std.bytes.load_u32_be(buf, 20u64),
+        burst_fp8: std.bytes.load_u16_be(buf, 24u64),
+        avail_slots: std.bytes.load_u16_be(buf, 26u64),
+    })
+}

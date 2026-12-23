@@ -1,0 +1,57 @@
+namespace wavey_rt.gf256
+
+test "gf256 mul/inv algebraic identities" {
+    for a in 1u64..256u64 {
+        let ab: u8 = a.to_u8()
+        let ia: u8 = inv(ab)
+        assert(mul(ab, ia) == 1u8)
+        assert(div(ab, ab) == 1u8)
+    }
+    assert(mul(0u8, 123u8) == 0u8)
+    assert(inv(0u8) == 0u8)
+}
+
+test "gf256 simd mul_add, mul_copy, mul_assign, mul_add_4 match scalar" {
+    let n: u64 = 1316u64
+    let s0 = Vec.with_capacity_u8(n)
+    let s1 = Vec.with_capacity_u8(n)
+    let s2 = Vec.with_capacity_u8(n)
+    let s3 = Vec.with_capacity_u8(n)
+    let dst = Vec.with_capacity_u8(n)
+    let expected = Vec.with_capacity_u8(n)
+    for i in 0u64..n {
+        let b0: u8 = ((i * 31u64 + 7u64) & 255u64).to_u8()
+        let b1: u8 = ((i * 17u64 + 13u64) & 255u64).to_u8()
+        let b2: u8 = ((i * 53u64 + 29u64) & 255u64).to_u8()
+        let b3: u8 = ((i * 97u64 + 41u64) & 255u64).to_u8()
+        s0.push(b0)
+        s1.push(b1)
+        s2.push(b2)
+        s3.push(b3)
+        dst.push(0x55u8)
+        expected.push(0x55u8 ^ mul(b0, 0x37u8))
+    }
+    mul_add(mut dst.view_of_mut(), s0.view_of(), 0x37u8)
+    for i in 0u64..n {
+        assert(dst[i] == expected[i])
+    }
+
+    let out4 = Vec.filled(n, 0u8)
+    mul_copy_4(
+        mut out4.view_of_mut(),
+        s0.view_of(), 0x12u8,
+        s1.view_of(), 0x34u8,
+        s2.view_of(), 0x56u8,
+        s3.view_of(), 0x78u8,
+    )
+    for i in 0u64..n {
+        let want: u8 = mul(s0[i], 0x12u8) ^ mul(s1[i], 0x34u8) ^ mul(s2[i], 0x56u8) ^ mul(s3[i], 0x78u8)
+        assert(out4[i] == want)
+    }
+
+    mul_assign(mut out4.view_of_mut(), 0x9bu8)
+    for i in 0u64..n {
+        let prev: u8 = mul(s0[i], 0x12u8) ^ mul(s1[i], 0x34u8) ^ mul(s2[i], 0x56u8) ^ mul(s3[i], 0x78u8)
+        assert(out4[i] == mul(prev, 0x9bu8))
+    }
+}
