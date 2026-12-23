@@ -1,12 +1,30 @@
 Lock {
   deps: [
     LockedDep {
+      name: "ml_dsa"
+      url: "https://github.com/wavey-ai/ml-dsa-blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "432d7cb8f20fc266b1e40918a08dfe9944adb93f"
+      hash: "blake3:79552dc54a3549fcdff0424a9ca988791b1224688f8bda80b5b9ef3dbb73da8c"
+      caps: [.Random]
+    }
+    LockedDep {
       name: "ml_kem"
       url: "https://github.com/wavey-ai/ml-kem-blood.git"
       version: "0.2.0"
       ref: "refs/tags/v0.2.0"
       commit: "662797d5d6740d79a0718d3b0768c0749357c573"
       hash: "blake3:051eeb0d4f3ea7642b10d41ec49b0c01c5d838ad81a3339859f6baaf6902539e"
+      caps: [.Random]
+    }
+    LockedDep {
+      name: "slh_dsa"
+      url: "https://github.com/wavey-ai/slh-dsa-blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "65d5ff41b76b0f1420aa78c961e2a56a9f650f5a"
+      hash: "blake3:a92c46abf8251f5dc5263cffe0419020e8fabe7a42b8141388ed6ad8f5b717b4"
       caps: [.Random]
     }
   ]

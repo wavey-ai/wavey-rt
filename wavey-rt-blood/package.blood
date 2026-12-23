@@ -2,5 +2,5 @@ Package {
     name: "wavey_rt"
     entry: "wavey_rt.main"
     ffi: .Some { value: Ffi { symbols: ["setsockopt", "connect", "send", "recv", "recvfrom"] } }
-    deps: [Dep { name: "ml_kem", source: .Git { url: "https://github.com/wavey-ai/ml-kem-blood.git", tag: "v0.2.0" }, caps: [.Random] }]
+    deps: [Dep { name: "ml_kem", source: .Git { url: "https://github.com/wavey-ai/ml-kem-blood.git", tag: "v0.2.0" }, caps: [.Random] }, Dep { name: "ml_dsa", source: .Git { url: "https://github.com/wavey-ai/ml-dsa-blood.git", tag: "v0.1.0" }, caps: [.Random] }, Dep { name: "slh_dsa", source: .Git { url: "https://github.com/wavey-ai/slh-dsa-blood.git", tag: "v0.1.0" }, caps: [.Random] }]
 }
