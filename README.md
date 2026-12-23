@@ -3,8 +3,9 @@
 </p>
 
 <p align="center">
-  <a href="wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md"><strong>Rust vs. Blood Final 12×5 Shootout</strong></a> ·
-  <a href="wavey-rt-blood/LAB-LOG.md"><strong>Engineering Decision Log (Iters 0–10)</strong></a> ·
+  <a href="wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md"><strong>Rust vs. Blood 12×5 Shootout</strong></a> ·
+  <a href="wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md"><strong>4-Engine 2,048-Viewer Concurrency Shootout</strong></a> ·
+  <a href="wavey-rt-blood/LAB-LOG.md"><strong>Engineering Log</strong></a> ·
   <a href="https://wavey.baby/rt-lab/"><strong>Live 4K Atlantic Lab Demo</strong></a> ·
   <a href="#protocol-benchmarks-wavey-rt-vs-webrtc-rtmp-srt-rist--raptorq">Protocol Matrix</a> ·
   <a href="#quick-start">Quick Start (Rust &amp; Blood)</a>
@@ -75,12 +76,58 @@ Across **12 encrypted real-WAN workloads** (`AES-256-GCM`, up to **128 concurren
 
 </details>
 
+---
+
+## 1b. High-Concurrency 4-Engine Fanout & Work-Stealing Shootout (`256 → 2,048` Encrypted Viewers, `102` Runs)
+
+To test multi-core scheduler scalability and work-stealing far beyond 128 streams, we built a wire-compatible 4-engine fanout shootout on **`3× g6-dedicated-8` AMD EPYC 7713** Arch Linux `7.3.6` Linodes (**London ↔ Frankfurt ↔ Newark**, `0.0%` steal) pitting **`rust-mio`** (8 thread-per-core sharded `epoll` workers), **`rust-tokio`** (8-worker multi-threaded work-stealing async tasks + `broadcast` + exact per-viewer timers), **`blood-uring`** (8 thread-per-core pure `io_uring` shards + `Shared<FanoutBatch>`), and **`blood-pool`** (unified dual-`Poll` reactor + `std.tasks.PoolTasks` dynamic atomic chunk work-stealing) head-to-head across **8 scenarios × 3 interleaved repetitions (`102` runs, `16,515,072` `AES-256-GCM` frames, `0` bad payload stamps)**:
+
+<p align="center">
+  <img src="docs/charts/fanout-4engine-cpu.svg" alt="4-engine real-WAN CPU shootout across 8 scenarios from 256 to 2,048 live encrypted viewers" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/charts/fanout-work-stealing-skew.svg" alt="6-engine F4 skewed 15%-loss work-stealing stress breakdown and voluntary context-switch comparison" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/charts/fanout-scale-2048v.svg" alt="CPU and Peak VmHWM RSS scaling from 256 to 2,048 encrypted viewers plus 4.3+ Gbps NIC-cliff probe" width="100%" />
+</p>
+
+### Key Takeaways & Honest Trade-Offs
+
+- **Both Blood Engines Beat Both Rust Engines on Aggregate CPU:** Across the sum of all 8 scenario medians (`F1–F6` + `F3a–F3c`), **`blood-uring`** (`101,398 ms`) beat **`rust-mio`** (`110,828 ms`) by **`-8.51%`** and **`rust-tokio`** (`127,018 ms`) by **`-20.17%`** (winning **`8 / 8`** medians). **`blood-pool`** (`107,327 ms`) beat **`rust-tokio`** on **`8 / 8`** scenarios (**`-15.50%`** aggregate, `-2.8%` to `-23.4%`) and beat **`rust-mio`** on **`6 / 8`** scenarios (**`-3.16%`** aggregate), while cutting voluntary context switches **`3.5×–7.0×`** (`56k–74k` vs Rust `166k–397k`).
+- **2,048 Encrypted Viewers Across 2 Continents (`F3c`, `3.29 Gbps`):** **`blood-pool`** posted the lowest median CPU (**`19,754 ms`**, `-10.3%` vs `rust-mio`, `-23.4%` vs `rust-tokio`); **`blood-uring`** delivered **`100.00%` (`0 / 393,216` bad on all 3 reps)** at **`20,067 ms`** (`-8.8%` / `-22.1%`) with the **lowest Peak `VmHWM` RSS (`459.1 MB`** vs `rust-mio` `465.0 MB` and `rust-tokio` `495.6 MB`).
+- **Extreme Skew & Work-Stealing (`F4`, `2.67 Gbps`, 25% viewers @ `3×` bitrate + `15%` loss):** Both static contiguous sharders cracked (`rust-mio`: `94.6%`, `230 ms` p99, `4.39×` skew; `blood-uring`: `91.9%`, `203 ms` p99, `4.86×` skew). **`blood-uring-striped`** took `#1` overall (`12,652 ms`, `100.00%`, `42.8 ms` p99 vs `rust-mio-striped` `13,873 ms` / `56.2 ms`), while dynamic work-stealing **`blood-pool`** held **`100.00%` (`1, 6, 4` bad) across all 3 reps** (`16,872 ms`, `44.0 ms` p99) where **`rust-tokio`** collapsed on rep 2 (`70.6%`, `28,933` bad, `35.2s` CPU).
+- **Where Rust Still Leads:** `rust-mio` holds lower Peak `VmHWM` RSS from `256v` to `1,536v` (`78.8–409.8 MB` vs `blood-uring` `90.7–410.8 MB`; `blood-pool` trades `+19–200 MB` higher RSS for its `7×` context-switch reduction), `rust-tokio` keeps the flattest thread balance (`1.02–1.06×` skew), and on **`F5` live ML-KEM-768 churn** Rust retained more frames during the 250 ms key-rotation windows (`91.8–92.2%` overall vs Blood `87.1–89.3%`, though `blood-pool`, `rust-mio`, and `rust-tokio` all delivered `0` steady-viewer drops and `blood-pool` led steady jitter at `2.17 ms`).
+
+<details>
+<summary><strong>Full 8-Scenario × 3-Rep 4-Engine Fanout Matrix &amp; 4.3+ Gbps NIC-Cliff Probe (Verbatim 102-Run Data)</strong></summary>
+
+| Scenario (3× Interleaved Reps) | `blood-uring` CPU (RSS · p99) | `blood-pool` CPU (vctx · p99) | `rust-mio` CPU (RSS · p99) | `rust-tokio` CPU (RSS · p99) | Blood Δ vs `mio` / `tokio` |
+|---|---:|---:|---:|---:|---:|
+| **`F1-256v-hetero`** (833M) | **5,634 ms** (90.7M · 42.2 ms) | 6,067 ms (56k · 39.4 ms) | 6,026 ms (**78.8M** · 41.7 ms) | 6,398 ms (84.8M · **39.3 ms**) | **-6.5%** / **-11.9%** (`uring`) |
+| **`F2-512v-2region`** (1.64G) | **9,820 ms** (150.0M · 40.9 ms) | **10,291 ms** (63k · **31.4 ms**) | 10,340 ms (**132.3M** · 42.1 ms) | 11,792 ms (146.5M · 39.5 ms) | **-5.0%** / **-16.7%** (`uring`) |
+| **`F4-512v-skew-15pct`**\* (2.67G) | **12,652 ms** (178.8M · **42.8 ms**) | **16,872 ms** (60k · 44.0 ms) | 13,873 ms (**165.3M** · 56.2 ms) | 17,356 ms (175.7M · 58.9 ms) | **-8.8%** (`striped`) / **-2.8%** (`pool` vs `tok`) |
+| **`F5-512v-pq-churn`** (~7k PQ hs) | **9,044 ms** (259.6M · 9.1 ms) | **9,788 ms** (56k · **2.26 ms**) | 10,482 ms (**213.3M** · 3.47 ms) | 11,156 ms (243.1M · 3.46 ms) | **-13.7%** / **-18.9%** (`uring`) |
+| **`F6-16c-512v-lossy`** (1.62G) | **10,510 ms** (154.0M · **12.6 ms**) | **10,415 ms** (74k · 12.9 ms) | 11,014 ms (**136.2M** · 13.0 ms) | 12,111 ms (150.8M · 13.0 ms) | **-5.4%** / **-14.0%** (`pool` #1) |
+| **`F3a-1024v-hetero`** (3.30G) | **16,698 ms** (248.8M · 42.0 ms) | **17,083 ms** (60k · **15.9 ms**) | 18,425 ms (**236.2M** · 42.0 ms) | 20,808 ms (259.2M · 44.0 ms) | **-9.4%** / **-19.8%** (`uring`, both Blood 3/3 0 bad) |
+| **`F3b-1536v-hetero`** (3.00G) | **16,971 ms** (410.8M · 7.8 ms) | **17,057 ms** (59k · **7.08 ms**) | 18,657 ms (**409.8M** · 15.2 ms) | 21,623 ms (435.7M · 8.5 ms) | **-9.0%** / **-21.5%** (`uring`; `pool` 3/3 0 bad) |
+| **`F3c-2048v-hetero`** (3.29G) | **20,067 ms** (**459.1M** · 42.1 ms) | **19,754 ms** (57k · 42.7 ms) | 22,011 ms (465.0M · **24.4 ms**) | 25,774 ms (495.6M · 42.0 ms) | **-10.3%** / **-23.4%** (`pool` #1; `uring` 3/3 0 bad) |
+| **Aggregate (Sum of 8 Medians)** | **101,398 ms** (`8 / 8` wins) | **107,327 ms** (`8 / 8` vs `tok`) | 110,828 ms | 127,018 ms | **`uring` -8.51% / -20.17%** · **`pool` -3.16% / -15.50%** |
+| **`F3d-1280v-4gbps-cliff`** *(NIC cap)* | **18,741 ms** (94.25% · **528 ms**) | 21,808 ms (94.61% · 877 ms) | 24,949 ms (88.97% · 532 ms) | 25,420 ms (**94.75%** · 675 ms) | **-24.9%** / **-26.3%** (`uring`) |
+
+\*`F4` compares `blood-uring-striped` vs `rust-mio-striped` and `blood-pool` vs `rust-tokio`; full 6-engine table and all per-rep arrays are in [`FANOUT-CONCURRENCY-REPORT.md`](wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md).
+
+</details>
+
 ### Decision Logs & Verbatim Evidence Archive (All Retained on `main`)
 
 Every experiment — including reverted regressions and raw per-run JSON/text logs (Markdown, JSON, CSV, and plain text only; zero HTML) — is preserved directly on `main`:
 
 | Artifact | Scope |
 |---|---|
+| [`wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md`](wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md) | **4-Engine `256 → 2,048`-viewer concurrency & work-stealing shootout** (`rust-mio`, `rust-tokio`, `blood-uring`, `blood-pool`), `perf` hotspot findings, `IOU_F_TWQ_LAZY_WAKE` revert, and 13 raw JSON logs (`confirm-final-3rep.json`, `ceiling-iter4.json`, Iters 0–4). |
 | [`wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md`](wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) | **Final 12×5 (120-run) shootout**, Iterations 5–10 engineering decisions, reverted experiments, crypto & `netsim` tables, cross-interop verification. |
 | [`wavey-rt-blood/lab-results/beat-rust-2026-12-23/`](wavey-rt-blood/lab-results/beat-rust-2026-12-23/) | Verbatim raw JSONs for Iterations 5–10 + `shootout-final-12case-5rep-vs-fair-rust.json` + `interop-final.json` + EPYC 7713 crypto/`netsim` logs. |
 | [`wavey-rt-blood/LAB-LOG.md`](wavey-rt-blood/LAB-LOG.md) & [`wavey-rt-blood/lab-results/`](wavey-rt-blood/lab-results/) | **Iterations 0–4 decision log** (stock `0.0.19` baseline → slabs/AVX2 → chunk pools/GSO → 128-stream stress → HW/Kernel I/O fixes) + 7 raw JSON datasets. |

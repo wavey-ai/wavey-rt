@@ -498,6 +498,16 @@ pub fn Session.seed_rtt_us(mut s: Session, rtt_us: u64) {
 
 @inline(always) pub fn Session.is_encrypted(s: Session) -> bool { s.cfg.crypto is .Some(_) }
 @inline(always) pub fn Session.has_buffered_media(s: Session) -> bool { s.buffered != 0u64 }
+@inline(always) pub fn Session.has_tx_work(s: Session) -> bool {
+    !s.ctrl_queue.is_empty()
+        || s.duplicate_buf.len() > 0u64
+        || s.snd_reactive_repairs.len() > 0u64
+        || !s.snd_rexmit.is_empty()
+        || !s.snd_copies.is_empty()
+        || !s.snd_proactive_repairs.is_empty()
+        || s.snd_next_new != s.snd_next_seq
+        || s.snd_tail_open
+}
 
 pub fn Session.stats(s: Session) -> SessionStats {
     let st = s.stats

@@ -6,15 +6,16 @@ Zero-dependency, 100% safe [Blood](https://github.com/anomalyco/blood) (`0.0.19`
 - **Safe SIMD GF(2^8):** `gf256.blood` uses 4-way single-pass 256-bit AVX2 `u8x32` / 128-bit NEON `u8x16` swizzles (`mul_copy_4_slab` / `mul_add_4_slab`, 13 live YMM registers on x86-64, zero inner-loop bounds checks).
 - **Sliding-Window RLNC FEC:** `fec.blood` implements `FecEncoder` + `FecDecoder` (O(1) 0-loss / 1-loss fast paths + sparse banded Gaussian elimination & late-ARQ domino cascade).
 - **Sans-I/O `Session` & 3-Layer NIST PQC Crypto:** `wire.blood`, `crypto.blood` (hybrid X25519 + FIPS 203 ML-KEM-768 key exchange + FIPS 204 ML-DSA-65 handshake transcript auth + FIPS 205 SLH-DSA-SHA2-128s offline root-CA identity certification + BLAKE3 KDF/IPv4+IPv6 cookies + fused `AesGcmKey.seal_into`/`open_into` + `ct_eq_fixed` + `Wipe`/`SecretStruct` redaction and volatile zeroization), `rtt.blood`, `pacer.blood`, `path.blood`, `session.blood` (lazy per-direction `SlabRing::prealloc(4)` chunk pools).
-- **Pure `io_uring` Linux WAN Harness & Non-blocking UDP Engine:** `engine.blood` (`std.sys.Net` + `std.sys.Poll`) and `wan_lab.blood` (`std.sys.Uring.open_dgram`, zero-copy `buf_view`, inline `UDP_SEGMENT` GSO, `push_send_range`, `push_send_to`, `push_recvmsg_mshot`).
+- **Pure `io_uring` Linux WAN Harness, 4-Engine Fanout Lab & Non-blocking UDP Engine:** `engine.blood` (`std.sys.Net` + `std.sys.Poll`), `wan_lab.blood` (`std.sys.Uring.open_dgram`, zero-copy `buf_view`, inline `UDP_SEGMENT` GSO, `push_send_range`, `push_send_to`, `push_recvmsg_mshot`), and `fanout_lab.blood` (`server-uring` sharded `io_uring` + `Shared<FanoutBatch>` and `server-pool` `PoolTasks` dynamic chunk work-stealing).
 
 > **Pre-alpha notice:** Blood `0.0.19` and its `std.crypto` / `std.hash` BLAKE3 modules are early pre-alpha and **unaudited — do not use in production**. Use the Rust workspace (`wavey-rt-core`, `wavey-rt-mio`, `wavey-rt`) for production deployments. Our standalone pure-Blood NIST PQC suite (running on stock `blood 0.0.19`) is published at [`wavey-ai/ml-kem-blood`](https://github.com/wavey-ai/ml-kem-blood), [`wavey-ai/ml-dsa-blood`](https://github.com/wavey-ai/ml-dsa-blood), and [`wavey-ai/slh-dsa-blood`](https://github.com/wavey-ai/slh-dsa-blood).
 
 ## Reports & Verbatim Evidence Logs
 
+- **4-Engine `256 → 2,048`-Viewer Fanout & Work-Stealing Shootout (`mio` vs. `tokio` vs. `blood-uring` vs. `blood-pool`, 102 runs):** [`lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md`](lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md) (`blood-uring` `-8.51%` vs `rust-mio` / `-20.17%` vs `rust-tokio`, `8/8` wins; `blood-pool` `-15.50%` vs `rust-tokio`, `8/8` wins, `3.5–7.0×` fewer vol_ctx)
 - **Final 12×5 (120-run) Real-WAN Shootout vs. Fair-Rust (Iters 5–10):** [`lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md`](lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) (10–0–2 workload medians, `-4.39%` aggregate CPU, `12/12` RX RSS wins up to `-60.8%` TX RSS, `4/4` encrypted WAN cross-interop)
 - **Earlier Iterations 0–4 Lab Analysis (Stock `0.0.19` → HW/Kernel I/O Fixes):** [`LAB-LOG.md`](LAB-LOG.md)
-- **Raw JSON & Text Evidence:** [`lab-results/`](lab-results/) and [`lab-results/beat-rust-2026-12-23/`](lab-results/beat-rust-2026-12-23/)
+- **Raw JSON & Text Evidence:** [`lab-results/`](lab-results/), [`lab-results/beat-rust-2026-12-23/`](lab-results/beat-rust-2026-12-23/), and [`lab-results/fanout-concurrency-2026-12-23/`](lab-results/fanout-concurrency-2026-12-23/)
 
 ## Quick start
 

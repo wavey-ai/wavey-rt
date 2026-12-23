@@ -298,3 +298,15 @@ Full report & verbatim raw JSON archive: [`lab-results/beat-rust-2026-12-23/BEAT
   - **Peak `VmHWM` RSS:** Blood won **`12/12`** workloads on RX (`-6.8%` to `-50.1%`), **`11/12`** on TX (up to **`-60.8%`** on 128-audience: `47.7` vs `121.6 MB`), and **`-19.4%`** on the 2-hop relay (`9.1` vs `11.3 MB`).
   - **Wire correctness & cross-interop:** `0` bad stamps across all `443,040` real-WAN frames (`29` vs `51` bad frames); `4/4` encrypted `Blood <-> Fair-Rust` cross-interop checks passed with `0` bad frames and `0` bad stamps.
   - **Crypto & `netsim`:** Pure-Blood AES-256-GCM beat `target-cpu=native` Rust `aes-gcm` by `1.14×`/`1.16×` (`562.1`/`540.8 ns` vs `639.6`/`625.5 ns`) and FIPS 203 ML-KEM-768 beat `fips203` by `2.15×–2.36×` (`22.92/26.53/32.40 µs` vs `54.01/57.11/75.44 µs`, bit-exact KAT match) on EPYC 7713; `5–0–0` `netsim` sweeps on both M4 (`-9.45%`) and EPYC 7713 (`-3.58%`). Pure-Blood crypto remains unaudited prototype code.
+
+---
+
+## 4-Engine High-Concurrency Fanout & Work-Stealing Lab (`256 → 2,048` Viewers, 2026-12-23)
+
+Full report & 13 verbatim raw JSON logs: [`lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md`](lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md) (`confirm-final-3rep.json`, `ceiling-iter4.json`, Iters 0–4).
+
+- **Test rig:** `3× g6-dedicated-8` AMD EPYC 7713 Arch Linux `7.3.6-arch1-1` Linodes (`gb-lon`, `eu-central`, `us-east`), torn down immediately after completion (`$1.94` total).
+- **4 engines compared head-to-head across 8 scenarios × 3 interleaved reps (`102` runs, `16.52M` encrypted frames, `0` bad stamps):**
+  - **`blood-uring`** (+ `blood-uring-striped` on `F4`): **`101,398 ms`** aggregate 8-scenario median CPU (**`-8.51%`** vs `rust-mio` `110,828 ms`, **`-20.17%`** vs `rust-tokio` `127,018 ms`; **`8/8`** CPU wins; `100.00%` `0` bad across all 3 reps at `1,024v` and `2,048v`, lowest RSS at `2,048v` `459.1 MB`).
+  - **`blood-pool`** (`std.tasks.PoolTasks` dynamic work-stealing): **`107,327 ms`** aggregate (**`-3.16%`** vs `rust-mio`, **`-15.50%`** vs `rust-tokio`; **`8/8`** wins vs `rust-tokio`, **`6/8`** vs `rust-mio`; **`3.5×–7.0×`** fewer voluntary context switches; `#1` overall on `F6` 16c→512v and `F3c` 2,048v median CPU; held `100.00%` across all 3 reps of skewed `F4` where `rust-tokio` collapsed on rep 2).
+- **Key engineering fixes:** `perf` on `fra-srv` exposed `Vec.slice(lo, hi)` allocating + copying byte-by-byte (`20.02%` of `blood-pool` CPU in `flush_viewer_fd_gso`), replaced with zero-copy `.view_of()[lo..hi]` + `copy_within`; replaced `clone_batch` with `std.sync.Shared<FanoutBatch>`; reverted Linux `IORING_FEAT_MIN_TIMEOUT` (`submit_and_wait_batch`) after confirming `IOU_F_TWQ_LAZY_WAKE` stalls under `DEFER_TASKRUN`; added `snd_tail_open` to `Session.has_tx_work()`; smoothed multi-region bursts in `blood-pool` with half-interleaved chunk order + `rlim < 24`.
