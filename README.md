@@ -3,11 +3,14 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md"><strong>NEW: Rust vs. 100% Safe Blood Real-WAN &amp; 128-Stream Contended Lab Analysis</strong></a> ·
   <a href="https://wavey.baby/rt-lab/"><strong>Watch the Live 4K Atlantic Comparison &amp; 0%–50% Loss Stress Test</strong></a> ·
   <a href="benchmarks/2026-12-21-webrtc-rtmp-linode/">WebRTC &amp; RTMP Lossy Lab CSV</a> ·
   <a href="benchmarks/2026-12-16-global-linode/">Global 4-Region Mesh CSVs</a> ·
   <a href="#quick-start">Quick Start</a>
 </p>
+
+> **Rust vs. Pure-Blood Lab Analysis ([Read Full Report &amp; Raw JSON](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md)):** Across 103 live dedicated-CPU Linode real-WAN runs (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM, up to **128 concurrent encrypted streams @ `530 Mbps`**), the zero-`unsafe`, zero-dependency Blood port on this branch achieved **100% bit-exact parity** and matched or beat tuned `unsafe` Rust on multi-core GSO & contended fanout (**64-audience `330M`**: `9,216/9,216`, Blood `tx=1,130 / rx=2,710 ms`, `p99=0.73 ms` vs Rust `1,240 / 2,750 ms`, `p99=1.14 ms`; **32-contrib dual-continent `5%` loss**: `6,144/6,144`, Blood `rx=6,670 ms` vs Rust `7,170 ms`), while highlighting where Rust still leads (audited crypto, non-GSO `sendmmsg`/`recvmmsg`, tighter tail jitter under heavy multi-stream loss, and lower high-concurrency peak RSS).
 
 ---
 
@@ -266,26 +269,28 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 
 ---
 
-## 7. Experimental Pure-Blood Port (`blood` branch): Apple M4 Head-to-Head vs Rust
+## 7. Experimental Pure-Blood Port (`blood` branch): Real-WAN & Contended Load vs. Rust
 
-An experimental **100% pure-Blood** port of `wavey-rt` lives on the [`blood`](https://github.com/wavey-ai/wavey-rt/tree/blood/wavey-rt-blood) branch (`wavey-rt-blood/`). It uses **zero external packages**, **zero C libraries** (links only `/usr/lib/libSystem.B.dylib`, `763 KB` release binary), and **zero `std.Unsafe`** — relying solely on Blood `0.0.19` + `std` (`std.simd.u8x16.swizzle`, `std.crypto`, `std.hash` BLAKE3, `std.sys.Net`, `std.sys.Poll`, and `std.tasks.PoolTasks`).
+An experimental **100% pure, safe, zero-dependency Blood** port of `wavey-rt` lives on the [`blood`](https://github.com/wavey-ai/wavey-rt/tree/blood/wavey-rt-blood) branch (`wavey-rt-blood/`). It uses **zero external packages** and **zero `std.Unsafe`** (declaring only 5 libc socket symbols in `package.blood`) — relying solely on Blood `0.0.19` + `std` (`std.simd`, `std.crypto`, `std.hash` BLAKE3, `std.os`, `std.sys.Net`, `std.sys.Poll`, and `std.tasks.PoolTasks`).
 
-### 5-Round Interleaved Apple M4 Benchmark (Native CPU, ThinLTO, 1,316 B Video Packets)
+> **Full 4-iteration lab report, strengths/weaknesses breakdown, and all 5 raw JSON datasets:** [`wavey-rt-blood/LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md)
 
-Both binaries were built for Apple M4 (`RUSTFLAGS="-C target-cpu=native"` release with `lto = "thin"` vs Blood `--opt 3 --lto thin --pgo`), warmed up, and executed interleaved 5× back-to-back:
+### Highlights: Dedicated-CPU Linode Real-WAN & High-Concurrency Contended Swarms (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM)
 
-| Workload (1,316 B video packets, Apple M4) | Rust (`unsafe` NEON) median (best) | **100% Safe Blood (PGO+LTO) median (best)** | Delta |
-|---|---:|---:|---:|
-| **GF(256) SIMD `mul_add`** | `27.2 ns/pkt` · `387.4 Gbit/s` (`26.7 ns`) | **`26.9 ns/pkt` · `391.2 Gbit/s`** (`26.0 ns` / `405.4 Gbit/s`) | **1.01× faster** (0 `unsafe`) |
-| **RLNC `encode_repair` (`W=32`)** | **`0.94 µs/sym`** · `224.2 Gbit/s` (`0.92 µs`) | `0.965 µs/sym` · `218.3 Gbit/s` (`0.935 µs` / `225.3 Gbit/s`) | ~2.6% behind (tie at peak) |
-| **RLNC `decode` 1-loss (`W=32`)** | **`0.96 µs/pkt`** (`0.96 µs`) | `1.038 µs/pkt` (`0.977 µs`) | ~8% behind (~2% at peak) |
-| **Session TX+RX (`clear`, 100k pkts)** | `143.8 ns/pkt` · `73.2 Gbit/s` (`138.0 ns`) | **`106.9 ns/pkt` · `98.5 Gbit/s`** (`99.7 ns` / **`105.6 Gbit/s`**) | **1.35× faster (+35%)** |
-| **Session TX+RX (`AES-256-GCM`, 100k pkts)** | `643.1 ns/pkt` · `16.4 Gbit/s` (`624.2 ns`) | **`554.7 ns/pkt` · `19.0 Gbit/s`** (`524.6 ns` / **`20.1 Gbit/s`**) | **1.16× faster (+16%)** |
+Both Rust (`-C target-cpu=native`, ThinLTO, `unsafe` AVX2 + `recvmmsg`/`sendmmsg` + GSO) and Blood (`--opt 3 --lto thin`, zero `unsafe` + GSO) were co-optimized across 4 fair iterations and tested interleaved on 4-vCPU dedicated AMD EPYC Linodes (`0.0%` steal):
 
-- **Real `127.0.0.1` `kqueue` UDP loopback (10,000 × 1,316 B):** `1.58–1.98 Gbit/s` clear / `1.59–1.85 Gbit/s` AES-256-GCM (macOS loopback syscalls dominate ~6 µs, making encryption essentially free on the wire).
-- **Multithreaded `std.tasks.PoolTasks` (8 concurrent AES-256-GCM sessions, `w=10`):** **`95.0 Gbit/s` median (`104.2 Gbit/s` peak)** aggregate encrypted throughput (`400,000` packets).
-- **Why the Blood prototype pulled ahead on `Session`:** (1) flat 64B-aligned SoA ring slabs (`snd_slab` / `rcv_slab`, 1 allocation total instead of 32,768 per-slot `Vec<u8>` heap pointers), (2) single-pass fused TX `seal_into` straight from `snd_slab` into the wire buffer without a separate `copy_from_slice` pass, and (3) zero inner-loop bounds checks + Apple M4 `eor3.16b` generated from safe `std.simd.u8x16.swizzle`. *(We plan to backport the flat-slab and fused-seal wins to Rust as well for fair multi-server WAN lab tests.)*
-- **Experimental status & caveats:** Blood is `0.0.19` pre-alpha, and Blood's own docs explicitly warn that `std.crypto` and `std.hash` BLAKE3 are **early pre-alpha and unaudited (do not use in production)**. The `blood` branch does not yet include the 1-RTT ML-KEM-768 handshake CLI (`live_ts`/`h264_bench`) or Linux `io_uring`/`recvmmsg` batching.
+| Real-WAN / Contended Workload (AES-256-GCM) | Rust (`unsafe` AVX2 + `recvmmsg`) | **100% Safe Blood (0 `unsafe`, 0 deps)** | Outcome |
+|---|---|---|---|
+| **12-Case 4K `netsim` (>1.2M pkts, EPYC / M4)** | `1,274 / 727 ms` · M4 `466 / 272 ms` | **`1,256`** `/ 843 ms` · M4 **`429`** `/ 293 ms` | **100% bit-exact**; Blood faster wall on both CPUs |
+| **320 Mbps 4K Mezzanine (`UDP_SEGMENT` GSO)** | `144/144` · `tx=640 / rx=840 ms` · `11.9/9.9 MB` | `144/144` · `tx=660` / **`rx=810 ms`** · **`10.5/8.2 MB`** | Near-tie TX, Blood beats RX & RSS |
+| **16 Contributors · 160M · 3% Loss (4 cores, GSO)** | `3,072/3,072` · `p99=1.51 ms` · `930 / 1,770 ms` | `3,072/3,072` · **`p99=1.03 ms`** · `950 / 1,920 ms` | Blood tighter p99, within 2–8% CPU |
+| **Dual-Continent 32 Contrib → 1 Server · 320M · 5% Loss** | `6,144/6,144` · **`p99=2.22 ms`** · `2,280 / 7,170 ms` | `6,144/6,144` · `p99=7.95 ms` · `2,290` / **`6,670 ms`** | Tied TX (`+0.4%`), Blood **-7% RX CPU**; Rust `3.6×` tighter p99 |
+| **64 Audience (32 EU + 32 US) · 320M · GSO** | `9,216/9,216` · `p99=1.14 ms` · `1,240 / 2,750 ms` | **`9,216/9,216` · `p99=0.73 ms` · `1,130 / 2,710 ms`** | **Blood sweeps TX (`-9%`), RX, & p99** |
+| **64 Audience (32 EU + 32 US) · 320M · 5% Loss** | `12,288/12,288` · **`p99=1.83 ms`** · **`2,410 / 4,880 ms`** | `12,288/12,288` · `p99=3.45 ms` · `2,540 / 5,100 ms` | Blood within 4.5–5.4% CPU; Rust tighter p99 & `-14%` peak RSS |
+| **128 Audience (64 EU + 64 US) · 530M · GSO** | `18,432/18,432` · `p99=4.04 ms` · **`1,600 / 3,750 ms`** | `18,432/18,432` · **`p99=1.55 ms`** · `1,770 / 3,820 ms` | Blood **`2.6×` tighter p99** & within `1.8%` RX CPU |
+| **Cross-Interop (`Blood → 32×Rust` · 256M · 3% Loss)** | — | **`6,144/6,144` (`0` bad) · `p99=0.69 ms`** | Seamless wire & crypto interop across 2 continents |
+
+- **Experimental status & production caveats:** Blood is `0.0.19` pre-alpha, and `std.crypto` / `std.hash` BLAKE3 are **unaudited (do not use in production)**. Without Linux `UDP_SEGMENT` GSO, safe Blood cannot invoke `sendmmsg`/`recvmmsg` (`+25–45%` single-stream non-GSO TX CPU), and Blood `v0.0.19`'s `std.sys.Uring.open` failed with `EINVAL` on Linux `6.8`. See [`wavey-rt-blood/LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md) for the full breakdown.
 
 ---
 
