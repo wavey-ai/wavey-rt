@@ -1,0 +1,215 @@
+/// Asymmetric RTT estimator and 1-second min-delay TSBPD playout clock.
+/// Exact port of `wavey-rt-core/src/rtt.rs`.
+namespace wavey_rt.rtt
+
+pub const INITIAL_RTT_US: u32 = 40_000u32
+
+@inline(always)
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+@derive(Copy)
+pub struct RttEstimator {
+    priv srtt: u32 = INITIAL_RTT_US,
+    priv rttvar: u32 = 10_000u32,
+    priv min_rtt: u32 = 0xffff_ffffu32,
+    priv last_sample: u32 = INITIAL_RTT_US,
+    priv measured: bool = false,
+}
+
+pub fn RttEstimator.new() -> RttEstimator {
+    RttEstimator {}
+}
+
+pub fn RttEstimator.seed(mut r: RttEstimator, sample_us: u64) {
+    let s: u32 = clamp_u64(sample_us, 50u64, 10_000_000u64).to_u32()
+    r.srtt = s
+    r.rttvar = clamp_u64((s >> 4u32).to_u64(), 200u64, 5_000u64).to_u32()
+    r.min_rtt = s
+    r.last_sample = s
+    r.measured = true
+}
+
+@inline
+@overflow(wrap)
+pub fn RttEstimator.update(mut r: RttEstimator, sample_us: u64) {
+    let s: u32 = clamp_u64(sample_us, 50u64, 10_000_000u64).to_u32()
+    r.last_sample = s
+    if !r.measured {
+        r.srtt = s
+        let v: u32 = s >> 2u32
+        r.rttvar = if v > 200u32 { v } else { 200u32 }
+        r.min_rtt = s
+        r.measured = true
+    } else {
+        let err: u64 = if r.srtt > s { (r.srtt - s).to_u64() } else { (s - r.srtt).to_u64() }
+        r.rttvar = ((r.rttvar.to_u64() * 3u64 + err) >> 2u64).to_u32()
+        if s < (r.srtt >> 1u32) {
+            r.srtt = ((r.srtt.to_u64() + s.to_u64()) >> 1u64).to_u32()
+        } else {
+            r.srtt = ((r.srtt.to_u64() * 7u64 + s.to_u64()) >> 3u64).to_u32()
+        }
+        if s < r.min_rtt { r.min_rtt = s }
+    }
+}
+
+@overflow(wrap)
+pub fn RttEstimator.sync_from_peer(mut r: RttEstimator, srtt_us: u64, rttvar_us: u64) {
+    let was_measured: bool = r.measured
+    r.update(srtt_us)
+    if rttvar_us > 0u64 {
+        let v: u64 = if rttvar_us < 5_000_000u64 { rttvar_us } else { 5_000_000u64 }
+        r.rttvar = if was_measured {
+            ((r.rttvar.to_u64() * 3u64 + v) >> 2u64).to_u32()
+        } else {
+            v.to_u32()
+        }
+    }
+}
+
+@inline(always) pub fn RttEstimator.is_measured(r: RttEstimator) -> bool { r.measured }
+@inline(always) pub fn RttEstimator.srtt_us(r: RttEstimator) -> u32 { r.srtt }
+@inline(always) pub fn RttEstimator.rttvar_us(r: RttEstimator) -> u32 { r.rttvar }
+@inline(always) pub fn RttEstimator.min_rtt_us(r: RttEstimator) -> u32 { if r.measured { r.min_rtt } else { r.srtt } }
+
+@inline(always)
+pub fn RttEstimator.srtt_for_renack(r: RttEstimator) -> u32 {
+    if r.measured && r.last_sample > r.srtt { r.last_sample } else { r.srtt }
+}
+
+@inline(always)
+pub fn RttEstimator.srtt_for_holdoff(r: RttEstimator) -> u32 {
+    if r.measured && r.last_sample < r.srtt { r.last_sample } else { r.srtt }
+}
+
+@derive(Copy)
+pub struct PlayoutClock {
+    priv latency_us: u64 = 0u64,
+    priv initialized: bool = false,
+    priv last_ts32: u32 = 0u32,
+    priv wrap_high: u64 = 0u64,
+    priv base_offset: i64 = 0i64,
+    priv drift_us: i64 = 0i64,
+    priv warmup_samples: u32 = 0u32,
+    priv bucket_start_us: u64 = 0u64,
+    priv bucket_min_delta: i64 = 0x7fff_ffff_ffff_ffffi64,
+    priv bucket_max_delta: i64 = -0x7fff_ffff_ffff_ffffi64,
+    priv bucket_sum_delta: i64 = 0i64,
+    priv bucket_samples: u32 = 0u32,
+}
+
+pub fn PlayoutClock.new(latency_us: u64) -> PlayoutClock {
+    PlayoutClock { latency_us: latency_us }
+}
+
+@inline(always) pub fn PlayoutClock.is_initialized(c: PlayoutClock) -> bool { c.initialized }
+@inline(always) pub fn PlayoutClock.latency_us(c: PlayoutClock) -> u64 { c.latency_us }
+@inline(always) pub fn PlayoutClock.set_latency_us(mut c: PlayoutClock, latency_us: u64) { c.latency_us = latency_us }
+
+@inline(always)
+@overflow(wrap)
+priv fn PlayoutClock.unwrap_ts(mut c: PlayoutClock, ts32: u32) -> u64 {
+    if !c.initialized {
+        c.last_ts32 = ts32
+        c.wrap_high = 0u64
+        return ts32.to_u64()
+    }
+    let diff: i32 = (ts32 - c.last_ts32).to_i32()
+    if diff >= 0i32 {
+        if ts32 < c.last_ts32 {
+            c.wrap_high = c.wrap_high + (1u64 << 32u64)
+        }
+        c.last_ts32 = ts32
+        c.wrap_high + ts32.to_u64()
+    } else if ts32 > c.last_ts32 && c.wrap_high >= (1u64 << 32u64) {
+        (c.wrap_high - (1u64 << 32u64)) + ts32.to_u64()
+    } else {
+        c.wrap_high + ts32.to_u64()
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn PlayoutClock.observe(mut c: PlayoutClock, local_us: u64, ts32: u32) {
+    let ts64: u64 = c.unwrap_ts(ts32)
+    let offset: i64 = local_us.to_i64() - ts64.to_i64()
+    if !c.initialized {
+        c.initialized = true
+        c.base_offset = offset
+        c.warmup_samples = 1u32
+        c.bucket_start_us = local_us
+        c.bucket_min_delta = 0x7fff_ffff_ffff_ffffi64
+        c.bucket_max_delta = -0x7fff_ffff_ffff_ffffi64
+        c.bucket_sum_delta = 0i64
+        c.bucket_samples = 0u32
+        return
+    }
+    let delta: i64 = offset - (c.base_offset + c.drift_us)
+    if c.warmup_samples < 16u32 && abs_i64(delta) < 50_000i64 {
+        if delta < c.bucket_min_delta { c.bucket_min_delta = delta }
+        if delta > c.bucket_max_delta { c.bucket_max_delta = delta }
+        c.bucket_sum_delta = c.bucket_sum_delta + delta
+        c.warmup_samples += 1u32
+        if c.warmup_samples == 16u32 {
+            if c.bucket_min_delta < -500i64 || c.bucket_min_delta > 1_000i64 {
+                c.base_offset = c.base_offset + (c.bucket_sum_delta / 16i64)
+            }
+            c.bucket_start_us = local_us
+            c.bucket_min_delta = 0x7fff_ffff_ffff_ffffi64
+            c.bucket_max_delta = -0x7fff_ffff_ffff_ffffi64
+            c.bucket_sum_delta = 0i64
+            c.bucket_samples = 0u32
+        }
+        return
+    }
+    if abs_i64(delta) < 500_000i64 {
+        if delta < c.bucket_min_delta { c.bucket_min_delta = delta }
+        if delta > c.bucket_max_delta { c.bucket_max_delta = delta }
+        c.bucket_sum_delta = c.bucket_sum_delta + delta
+        c.bucket_samples += 1u32
+    }
+    if local_us >= c.bucket_start_us && local_us - c.bucket_start_us >= 1_000_000u64 {
+        if c.bucket_samples >= 4u32 && c.bucket_min_delta != 0x7fff_ffff_ffff_ffffi64 {
+            let err: i64 = if c.bucket_min_delta < -1_000i64 && c.bucket_max_delta > 1_000i64 {
+                c.bucket_sum_delta / c.bucket_samples.to_i64()
+            } else {
+                c.bucket_min_delta
+            }
+            c.drift_us = c.drift_us + clamp_i64(err / 8i64, -250i64, 250i64)
+        }
+        c.bucket_start_us = local_us
+        c.bucket_min_delta = 0x7fff_ffff_ffff_ffffi64
+        c.bucket_max_delta = -0x7fff_ffff_ffff_ffffi64
+        c.bucket_sum_delta = 0i64
+        c.bucket_samples = 0u32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn PlayoutClock.delivery_time_us(c: PlayoutClock, ts32: u32) -> i64 {
+    let ts64: u64 = if !c.initialized {
+        ts32.to_u64()
+    } else {
+        let diff: i32 = (ts32 - c.last_ts32).to_i32()
+        if diff < 0i32 && ts32 > c.last_ts32 && c.wrap_high >= (1u64 << 32u64) {
+            (c.wrap_high - (1u64 << 32u64)) + ts32.to_u64()
+        } else if diff > 0i32 && ts32 < c.last_ts32 {
+            c.wrap_high + (1u64 << 32u64) + ts32.to_u64()
+        } else {
+            c.wrap_high + ts32.to_u64()
+        }
+    }
+    ts64.to_i64() + c.base_offset + c.drift_us + c.latency_us.to_i64()
+}

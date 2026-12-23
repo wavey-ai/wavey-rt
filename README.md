@@ -3,14 +3,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md"><strong>NEW: Rust vs. 100% Safe Blood Real-WAN &amp; 128-Stream Contended Lab Analysis</strong></a> ·
+  <a href="wavey-rt-blood/LAB-LOG.md"><strong>NEW: Rust vs. 100% Safe Blood Real-WAN &amp; 128-Stream Contended Lab Analysis</strong></a> ·
   <a href="https://wavey.baby/rt-lab/"><strong>Watch the Live 4K Atlantic Comparison &amp; 0%–50% Loss Stress Test</strong></a> ·
   <a href="benchmarks/2026-12-21-webrtc-rtmp-linode/">WebRTC &amp; RTMP Lossy Lab CSV</a> ·
   <a href="benchmarks/2026-12-16-global-linode/">Global 4-Region Mesh CSVs</a> ·
   <a href="#quick-start">Quick Start</a>
 </p>
 
-> **Rust vs. Pure-Blood Lab Analysis ([Read Full Report &amp; Raw JSON](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md)):** Across **143 live dedicated-CPU Linode real-WAN runs** (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM, up to **128 concurrent encrypted streams @ `529 Mbps`**), our zero-`unsafe`, zero-dependency Blood port — paired with two **Hardware / Kernel I/O Fixes** in [`wavey-ai/blood@dev`](https://github.com/wavey-ai/blood) ([`#1131`](https://github.com/anomalyco/blood/issues/1131) Ubuntu 24.04 `6.8.0-155-generic` `io_uring` fallback &amp; [`#1132`](https://github.com/anomalyco/blood/issues/1132) safe `std.os.UdpBatch` `sendmmsg`/`recvmmsg`) — cut non-GSO sender CPU overhead vs. `unsafe` Rust from **`+40.3% → +3.3%`** across all 8 non-GSO workloads (every case improving by 13–66 percentage points; non-GSO total `+28.5% → +8.5%`) and brought all-18 paired WAN CPU to **`+4.1%`** (`+1.7%` pure RX; see single-run noise notes in the report), while Rust still leads on audited crypto, multi-core GSO TX, and high-concurrency peak RSS.
+> **Rust vs. Pure-Blood Lab Analysis ([Read Full Report &amp; Raw JSON](wavey-rt-blood/LAB-LOG.md)):** Across **143 live dedicated-CPU Linode real-WAN runs** (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM, up to **128 concurrent encrypted streams @ `529 Mbps`**), our zero-`unsafe`, zero-dependency Blood port — paired with two **Hardware / Kernel I/O Fixes** in [`wavey-ai/blood@dev`](https://github.com/wavey-ai/blood) ([`#1131`](https://github.com/anomalyco/blood/issues/1131) Ubuntu 24.04 `6.8.0-155-generic` `io_uring` fallback &amp; [`#1132`](https://github.com/anomalyco/blood/issues/1132) safe `std.os.UdpBatch` `sendmmsg`/`recvmmsg`) — cut non-GSO sender CPU overhead vs. `unsafe` Rust from **`+40.3% → +3.3%`** across all 8 non-GSO workloads (every case improving by 13–66 percentage points; non-GSO total `+28.5% → +8.5%`) and brought all-18 paired WAN CPU to **`+4.1%`** (`+1.7%` pure RX; see single-run noise notes in the report), while Rust still leads on audited crypto, multi-core GSO TX, and high-concurrency peak RSS.
 
 ---
 
@@ -273,11 +273,11 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 
 An experimental **100% pure, safe, zero-dependency Blood** port of `wavey-rt` lives on the [`blood`](https://github.com/wavey-ai/wavey-rt/tree/blood/wavey-rt-blood) branch (`wavey-rt-blood/`). It uses **zero external packages** and **zero `std.Unsafe`** (declaring only 5 libc socket symbols in `package.blood`) — relying solely on Blood `0.0.19` + `std` (`std.simd`, `std.crypto`, `std.hash` BLAKE3, `std.os`, `std.sys.Net`, `std.sys.Poll`, and `std.tasks.PoolTasks`).
 
-> **Full 5-iteration lab report (stock `v0.0.19` vs. Hardware / Kernel I/O Fixes) and all 7 raw JSON datasets:** [`wavey-rt-blood/LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md)
+> **Full 5-iteration lab report (stock `v0.0.19` vs. Hardware / Kernel I/O Fixes) and all 7 raw JSON datasets:** [`wavey-rt-blood/LAB-LOG.md`](wavey-rt-blood/LAB-LOG.md)
 
 ### Highlights: Iteration 4 Hardware / Kernel I/O Fixes vs. `unsafe` Rust (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM)
 
-After stock Blood `v0.0.19` (Iter 3) exposed two kernel I/O gaps (Ubuntu 24.04 `6.8.0-155-generic` `io_uring` `EINVAL` and missing safe `sendmmsg`/`recvmmsg`), we landed both **Hardware / Kernel I/O Fixes** on [`wavey-ai/blood@dev`](https://github.com/wavey-ai/blood) ([4-file diff vs upstream](https://github.com/anomalyco/blood/compare/dev...wavey-ai:blood:dev); upstream issues [`anomalyco/blood#1131`](https://github.com/anomalyco/blood/issues/1131) & [`#1132`](https://github.com/anomalyco/blood/issues/1132)) and re-ran all Suites 0–8 interleaved against tuned Rust (`-C target-cpu=native`, ThinLTO, `unsafe` AVX2 + `recvmmsg`/`sendmmsg` + GSO) on 4-vCPU dedicated AMD EPYC Linodes (`0.0%` steal). *(Single-run note: only the 8/8 monotonic non-GSO TX drop `+40.3% → +3.3%` is unambiguously above ~4.7% session-to-session run noise; multi-core GSO moved `+1.6% → +4.4%` — see [`LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md).)*
+After stock Blood `v0.0.19` (Iter 3) exposed two kernel I/O gaps (Ubuntu 24.04 `6.8.0-155-generic` `io_uring` `EINVAL` and missing safe `sendmmsg`/`recvmmsg`), we landed both **Hardware / Kernel I/O Fixes** on [`wavey-ai/blood@dev`](https://github.com/wavey-ai/blood) ([4-file diff vs upstream](https://github.com/anomalyco/blood/compare/dev...wavey-ai:blood:dev); upstream issues [`anomalyco/blood#1131`](https://github.com/anomalyco/blood/issues/1131) & [`#1132`](https://github.com/anomalyco/blood/issues/1132)) and re-ran all Suites 0–8 interleaved against tuned Rust (`-C target-cpu=native`, ThinLTO, `unsafe` AVX2 + `recvmmsg`/`sendmmsg` + GSO) on 4-vCPU dedicated AMD EPYC Linodes (`0.0%` steal). *(Single-run note: only the 8/8 monotonic non-GSO TX drop `+40.3% → +3.3%` is unambiguously above ~4.7% session-to-session run noise; multi-core GSO moved `+1.6% → +4.4%` — see [`LAB-LOG.md`](wavey-rt-blood/LAB-LOG.md).)*
 
 | Real-WAN / Contended Workload (Iter 4, AES-256-GCM) | Rust (`unsafe` AVX2 + `recvmmsg`) | **100% Safe Blood (Patched HW/Kernel I/O, 0 `unsafe`, 0 deps)** | Outcome (Iter 3 → Iter 4) |
 |---|---|---|---|
@@ -291,7 +291,7 @@ After stock Blood `v0.0.19` (Iter 3) exposed two kernel I/O gaps (Ubuntu 24.04 `
 | **128 Audience (64 EU + 64 US) · 529M · GSO (`8C`)** | `18,432/18,432` · `p99=1.67 ms` · `1,600 / 3,710 ms` | `18,432/18,432` · `p99=1.55 ms` · `1,750 / 3,700 ms` | `0` bad frames @ 529 Mbps; Rust `-16%` peak RSS (`180.9` vs `214.3 MB`) |
 | **Cross-Interop (`Blood → 32×Rust` · 256M · 3% Loss)** | — | **`6,144/6,144` (`0` bad) · `p99=0.88 ms`** | Seamless wire & AES-256-GCM interop across 2 continents |
 
-- **Experimental status & production caveats:** Blood is `0.0.19` pre-alpha, and `std.crypto` / `std.hash` BLAKE3 are **unaudited (do not use in production)**. Building `wavey-rt-blood` on the `blood` branch currently uses `BLOOD_STD_STORE` sealed from [`wavey-ai/blood@integration/wavey-rt-lab`](https://github.com/wavey-ai/blood/tree/integration/wavey-rt-lab) until upstream merges `#1131` & `#1132`. See [`wavey-rt-blood/LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md) for full details and build steps.
+- **Experimental status & production caveats:** Blood is `0.0.19` pre-alpha, and `std.crypto` / `std.hash` BLAKE3 are **unaudited (do not use in production)**. Building `wavey-rt-blood` on the `blood` branch currently uses `BLOOD_STD_STORE` sealed from [`wavey-ai/blood@integration/wavey-rt-lab`](https://github.com/wavey-ai/blood/tree/integration/wavey-rt-lab) until upstream merges `#1131` & `#1132`. See [`wavey-rt-blood/LAB-LOG.md`](wavey-rt-blood/LAB-LOG.md) for full details and build steps.
 
 ---
 

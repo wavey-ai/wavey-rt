@@ -315,6 +315,31 @@ impl SessionCrypto {
         n
     }
 
+    /// Encrypts `plain` directly into `out` in a single pass (zero intermediate
+    /// `copy_from_slice`) and returns the 16-byte GCM tag.
+    #[inline]
+    pub fn encrypt_into(
+        &self,
+        conn_id: u32,
+        seq: u32,
+        pkt_type: u8,
+        aad: &[u8],
+        plain: &[u8],
+        out: &mut [u8],
+    ) -> [u8; AEAD_TAG_LEN] {
+        debug_assert_eq!(plain.len(), out.len());
+        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
+        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let buf = aes_gcm::aead::inout::InOutBuf::new(plain, out).expect("len match");
+        let tag = self
+            .tx
+            .encrypt_inout_detached(&nonce_bytes.into(), aad, buf)
+            .expect("AES-256-GCM encrypt");
+        let mut t = [0u8; AEAD_TAG_LEN];
+        t.copy_from_slice(tag.as_slice());
+        t
+    }
+
     /// Encrypts `payload` in place and returns the 16-byte GCM tag.
     /// Authenticates `aad` (wire header with rexmit bit cleared).
     #[inline]
@@ -336,6 +361,28 @@ impl SessionCrypto {
         let mut out = [0u8; AEAD_TAG_LEN];
         out.copy_from_slice(tag.as_slice());
         out
+    }
+
+    /// Decrypts `cipher` directly into `out` in a single pass (zero intermediate
+    /// `copy_from_slice`) and authenticates `aad` and `tag`.
+    #[inline]
+    pub fn decrypt_into(
+        &self,
+        conn_id: u32,
+        seq: u32,
+        pkt_type: u8,
+        aad: &[u8],
+        cipher: &[u8],
+        out: &mut [u8],
+        tag: &[u8; AEAD_TAG_LEN],
+    ) -> bool {
+        debug_assert_eq!(cipher.len(), out.len());
+        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
+        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let buf = aes_gcm::aead::inout::InOutBuf::new(cipher, out).expect("len match");
+        self.rx
+            .decrypt_inout_detached(&nonce_bytes.into(), aad, buf, &(*tag).into())
+            .is_ok()
     }
 
     /// Decrypts and authenticates `payload` in place against `aad` and `tag`.

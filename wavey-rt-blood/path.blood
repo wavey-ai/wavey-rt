@@ -1,0 +1,184 @@
+/// Native multipath bonding & Connection-ID migration for `wavey-rt`.
+namespace wavey_rt.path
+
+pub const MAX_PATHS: u64 = 8u64
+
+@derive(Copy, Eq)
+pub struct PeerAddr {
+    pub ip4: u32 = 0u32,
+    pub port: u16 = 0u16,
+}
+
+@derive(Copy, Eq)
+pub enum PathPolicy {
+    BestPath,
+    BondedWithCriticalDup,
+    FullDuplicate,
+}
+
+@derive(Copy)
+pub struct PathState {
+    pub id: u8 = 0u8,
+    pub peer: PeerAddr = PeerAddr {},
+    pub rtt: wavey_rt.rtt.RttEstimator = wavey_rt.rtt.RttEstimator.new(),
+    pub loss_ppm: u32 = 0u32,
+    pub last_rx_us: u64 = 0u64,
+    pub last_tx_us: u64 = 0u64,
+    pub packets_tx: u64 = 0u64,
+    pub packets_rx: u64 = 0u64,
+    pub active: bool = false,
+}
+
+@inline(always)
+pub fn PathState.score(p: PathState) -> u64 {
+    let rtt: u64 = p.rtt.srtt_us().to_u64()
+    let loss_pen: u64 = (p.loss_ppm.to_u64() * 25u64) / 10u64
+    rtt + loss_pen
+}
+
+pub struct PathManager {
+    priv paths: Vec<PathState>,
+    priv policy: PathPolicy = .BestPath,
+    priv rr_cursor: u64 = 0u64,
+    priv idle_timeout_us: u64 = 3_000_000u64,
+}
+
+pub fn PathManager.new(policy: PathPolicy) -> PathManager {
+    PathManager {
+        paths: Vec.with_capacity<PathState>(2u64),
+        policy: policy,
+    }
+}
+
+@inline(always) pub fn PathManager.policy(pm: PathManager) -> PathPolicy { pm.policy }
+@inline(always) pub fn PathManager.set_policy(mut pm: PathManager, p: PathPolicy) { pm.policy = p }
+
+pub fn PathManager.add_or_update(mut pm: PathManager, id: u8, peer: PeerAddr, now_us: u64) -> bool {
+    for i in 0u64..pm.paths.len() {
+        if pm.paths[i].id == id {
+            pm.paths[i].peer = peer
+            pm.paths[i].active = true
+            pm.paths[i].last_rx_us = now_us
+            return true
+        }
+    }
+    if pm.paths.len() >= MAX_PATHS { return false }
+    pm.paths.push(PathState {
+        id: id,
+        peer: peer,
+        rtt: wavey_rt.rtt.RttEstimator.new(),
+        loss_ppm: 0u32,
+        last_rx_us: now_us,
+        last_tx_us: now_us,
+        packets_tx: 0u64,
+        packets_rx: 0u64,
+        active: true,
+    })
+    true
+}
+
+pub fn PathManager.on_rx(mut pm: PathManager, path_id: u8, from: PeerAddr, now_us: u64) {
+    for i in 0u64..pm.paths.len() {
+        if pm.paths[i].id == path_id {
+            pm.paths[i].peer = from
+            pm.paths[i].last_rx_us = now_us
+            pm.paths[i].packets_rx += 1u64
+            pm.paths[i].active = true
+            return
+        }
+    }
+    let _ = pm.add_or_update(path_id, from, now_us)
+}
+
+pub fn PathManager.update_rtt(mut pm: PathManager, path_id: u8, rtt_us: u64) {
+    for i in 0u64..pm.paths.len() {
+        if pm.paths[i].id == path_id {
+            pm.paths[i].rtt.update(rtt_us)
+            return
+        }
+    }
+}
+
+pub fn PathManager.update_loss(mut pm: PathManager, path_id: u8, loss_ppm: u32) {
+    for i in 0u64..pm.paths.len() {
+        if pm.paths[i].id == path_id {
+            pm.paths[i].loss_ppm = loss_ppm
+            return
+        }
+    }
+}
+
+pub fn PathManager.sent_duplicate(mut pm: PathManager, id: u8, now_us: u64) {
+    for i in 0u64..pm.paths.len() {
+        if pm.paths[i].id == id {
+            pm.paths[i].packets_tx += 1u64
+            pm.paths[i].last_tx_us = now_us
+            return
+        }
+    }
+}
+
+@inline(always)
+pub fn PathManager.select_paths(mut pm: PathManager, priority: wavey_rt.wire.Priority, now_us: u64) -> (u8, Option<u8>) {
+    let n: u64 = pm.paths.len()
+    if n == 0u64 { return (0u8, .None) }
+    if n == 1u64 {
+        pm.paths[0u64].last_tx_us = now_us
+        pm.paths[0u64].packets_tx += 1u64
+        return (pm.paths[0u64].id, .None)
+    }
+    let best_idx: u64 = 0u64
+    let best_sc: u64 = 0xffff_ffff_ffff_ffffu64
+    let sec_idx: u64 = 0xffff_ffff_ffff_ffffu64
+    let sec_sc: u64 = 0xffff_ffff_ffff_ffffu64
+    for i in 0u64..n {
+        let p = pm.paths[i]
+        let alive: bool = p.active && (now_us >= p.last_rx_us && now_us - p.last_rx_us <= pm.idle_timeout_us)
+        let sc: u64 = if alive { p.score() } else { p.score() + 10_000_000u64 }
+        if sc < best_sc {
+            sec_idx = best_idx
+            sec_sc = best_sc
+            best_idx = i
+            best_sc = sc
+        } else if sc < sec_sc {
+            sec_idx = i
+            sec_sc = sc
+        }
+    }
+    let chosen0: u64 = best_idx
+    let has_backup: bool = false
+    let chosen1: u64 = 0u64
+    match pm.policy {
+        .BestPath => (),
+        .FullDuplicate => {
+            if sec_idx < n { has_backup = true; chosen1 = sec_idx }
+        },
+        .BondedWithCriticalDup => {
+            if priority is .Audio | .Idr {
+                if sec_idx < n { has_backup = true; chosen1 = sec_idx }
+            } else {
+                let lim: u64 = if best_sc * 2u64 > 20_000u64 { best_sc * 2u64 } else { 20_000u64 }
+                for step in 0u64..n {
+                    let idx: u64 = (pm.rr_cursor + step) % n
+                    let p = pm.paths[idx]
+                    let alive: bool = p.active && (now_us >= p.last_rx_us && now_us - p.last_rx_us <= pm.idle_timeout_us)
+                    if alive && p.score() <= lim {
+                        chosen0 = idx
+                        pm.rr_cursor = (idx + 1u64) % n
+                        break
+                    }
+                }
+            }
+        },
+    }
+    let p0: u8 = pm.paths[chosen0].id
+    pm.paths[chosen0].last_tx_us = now_us
+    pm.paths[chosen0].packets_tx += 1u64
+    let p1: Option<u8> = if has_backup {
+        let bp = pm.paths[chosen1]
+        if bp.active && (now_us >= bp.last_rx_us && now_us - bp.last_rx_us <= pm.idle_timeout_us) {
+            .Some(bp.id)
+        } else { .None }
+    } else { .None }
+    (p0, p1)
+}

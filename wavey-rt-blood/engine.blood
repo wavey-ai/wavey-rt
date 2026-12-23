@@ -1,0 +1,139 @@
+/// Non-blocking `kqueue` / `epoll` UDP engine for `wavey-rt` in 100% safe Blood
+/// (zero `std.Unsafe`, linear `std.os.Fd` ownership, zero per-packet heap allocation).
+namespace wavey_rt.engine
+
+priv struct Entry {
+    conn_id: u32,
+    peer: std.sys.SocketAddr,
+    session: wavey_rt.session.Session,
+}
+
+pub linear struct Engine {
+    priv fd: std.os.Fd,
+    priv local_port: u16,
+    priv entries: Vec<Entry>,
+    priv by_conn: Map<u32, u64>,
+    priv rx_buf: std.bytes.Bytes,
+    priv tx_buf: Vec<u8>,
+}
+
+pub fn Engine.bind(addr: std.sys.SocketAddr) -> Engine needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(addr)?
+    let ok_nb: Option<std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, true)?; .None } catch { e => .Some(e) }
+    if ok_nb is .Some(e) { std.sys.Net.close_quiet(move fd); fail e }
+    let port_res: Result<u16, std.sys.IoError> = try { .Ok(std.sys.Net.local_port(fd)?) } catch { e => .Err(e) }
+    let port: u16 = match port_res {
+        .Ok(p) => p,
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e },
+    }
+    Engine {
+        fd: move fd,
+        local_port: port,
+        entries: Vec.with_capacity<Entry>(8u64),
+        by_conn: Map.new<u32, u64>(),
+        rx_buf: std.bytes.Bytes.with_capacity(wavey_rt.session.MAX_DATAGRAM_LEN + 64u64),
+        tx_buf: Vec.filled(wavey_rt.session.MAX_DATAGRAM_LEN + 64u64, 0u8),
+    }
+}
+
+pub fn Engine.local_port(e: Engine) -> u16 { e.local_port }
+
+pub fn Engine.borrow_fd(e: view Engine) -> std.os.BorrowedFd from { e } {
+    e.fd.borrow()
+}
+
+pub fn Engine.close(move e: Engine) needs { std.sys.Net } {
+    let Engine { fd, .. } = move e
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Engine.add_session(mut e: Engine, peer: std.sys.SocketAddr, move cfg: wavey_rt.session.SessionConfig) -> u32 {
+    let cid: u32 = cfg.local_conn_id
+    let sess = wavey_rt.session.Session.new(move cfg)
+    sess.warm_up()
+    let idx: u64 = e.entries.len()
+    e.entries.push(Entry { conn_id: cid, peer: peer, session: move sess })
+    e.by_conn.insert(cid, idx)
+    cid
+}
+
+pub fn Engine.send_frame(
+    mut e: Engine,
+    now_us: u64,
+    conn_id: u32,
+    frame_id: u32,
+    priority: wavey_rt.wire.Priority,
+    payload: [u8],
+) -> Option<u64> {
+    let .Some(idx_v) = e.by_conn.get_view(conn_id) else { return .None }
+    e.entries[idx_v.to_owned()].session.send_frame(now_us, frame_id, priority, payload)
+}
+
+pub fn Engine.send_unit(
+    mut e: Engine,
+    now_us: u64,
+    conn_id: u32,
+    frame_id: u32,
+    frag_idx: u16,
+    frag_count: u16,
+    priority: wavey_rt.wire.Priority,
+    payload: [u8],
+) -> Option<u32> {
+    let .Some(idx_v) = e.by_conn.get_view(conn_id) else { return .None }
+    e.entries[idx_v.to_owned()].session.send_unit(now_us, frame_id, frag_idx, frag_count, priority, payload)
+}
+
+/// Drains non-blocking UDP RX, runs session timers, and flushes pending TX datagrams.
+/// Returns `(rx_pkts, tx_pkts)`.
+pub fn Engine.service(mut e: Engine, now_us: u64) -> (u64, u64) needs { std.sys.Net } {
+    let rx_pkts: u64 = 0u64
+    let tx_pkts: u64 = 0u64
+    let max_dgram: u64 = wavey_rt.session.MAX_DATAGRAM_LEN + 64u64
+
+    // 1. Drain up to 256 non-blocking UDP datagrams per tick.
+    for _ in 0u64..256u64 {
+        e.rx_buf.clear()
+        let got_info: Option<std.sys.DatagramInfo> = try {
+            let info = std.sys.Net.recv_from(e.fd, mut e.rx_buf, max_dgram)?
+            .Some(info)
+        } catch { _ => .None }
+        let .Some(info) = got_info else { break }
+        let len: u64 = info.len
+        if len >= wavey_rt.wire.COMMON_HDR_LEN {
+            if wavey_rt.wire.CommonHeader.peek_conn_id(e.rx_buf.view_of()[0u64..len]) is .Some(cid) {
+                if e.by_conn.get_view(cid) is .Some(idx_v) {
+                    let _ = e.entries[idx_v.to_owned()].session.on_datagram(now_us, e.rx_buf.view_of()[0u64..len])
+                    rx_pkts += 1u64
+                }
+            }
+        }
+    }
+
+    // 2. Run timers & flush up to 256 outbound datagrams per session.
+    for i in 0u64..e.entries.len() {
+        e.entries[i].session.on_timer(now_us)
+        let peer = e.entries[i].peer
+        for _ in 0u64..256u64 {
+            let sent_opt = e.entries[i].session.poll_transmit(now_us, mut e.tx_buf.view_of_mut())
+            let .Some((_, wlen)) = sent_opt else { break }
+            let ok: bool = try {
+                let _ = std.sys.Net.send_to(e.fd, peer, e.tx_buf.view_range(0u64, wlen))?
+                true
+            } catch { _ => false }
+            if !ok { break }
+            tx_pkts += 1u64
+        }
+    }
+
+    (rx_pkts, tx_pkts)
+}
+
+pub fn Engine.recv_packet_with<R>(
+    mut e: Engine,
+    now_us: u64,
+    conn_id: u32,
+    f: |wavey_rt.session.DeliveredPacket, [u8]| -> R,
+) -> Option<R> {
+    let .Some(idx_v) = e.by_conn.get_view(conn_id) else { return .None }
+    e.entries[idx_v.to_owned()].session.recv_packet_with(now_us, f)
+}

@@ -1,0 +1,2520 @@
+/// Complete sans-I/O `wavey-rt` Session in 100% safe Blood:
+/// - Flat 64-byte cache-line-aligned ring slabs (`snd_slab`, `rcv_slab`, 0 per-slot heap allocs)
+/// - Fused single-pass TX AES-256-GCM (`seal_into` directly from `snd_slab` into wire buffer)
+/// - Adaptive Sliding-Window Convolutional RLNC FEC (8-way/4-way safe SIMD) + Coded ARQ
+/// - Instant frame-tail loss detection, reorder-aware holdoff, asymmetric RTT, TSBPD/Immediate/Auto
+/// - Zero-copy `recv_packet_with` delivery & Connection-ID multipath bonding
+namespace wavey_rt.session
+
+pub const DEFAULT_RING_SLOTS: u64 = 16_384u64
+pub const SLOT_STRIDE: u64 = 1472u64 // >= MAX_PAYLOAD_LEN (1456), 64-byte cache-line aligned
+priv const CHUNK_SHIFT: u64 = 6u64 // 64 slots/chunk (~92 KiB/chunk)
+priv const CHUNK_SLOTS: u64 = 64u64
+priv const CHUNK_MASK: u64 = 63u64
+priv const CHUNK_BYTES: u64 = 64u64 * 1472u64
+pub const MAX_DATAGRAM_LEN: u64 = 24u64 + 1471u64 + 16u64 // MEDIA_HDR_LEN + MAX_SYMBOL_LEN + AEAD_TAG_LEN
+
+priv struct SlabRing {
+    chunks: Vec<Vec<u8>>,
+    live: Vec<u16>,
+    pool: Vec<Vec<u8>>,
+}
+
+priv fn SlabRing.empty() -> SlabRing {
+    SlabRing {
+        chunks: Vec.new<Vec<u8>>(),
+        live: Vec.new<u16>(),
+        pool: Vec.new<Vec<u8>>(),
+    }
+}
+
+priv fn SlabRing.new(slots: u64) -> SlabRing {
+    let n_chunks: u64 = slots >> CHUNK_SHIFT
+    if n_chunks == 0u64 { n_chunks = 1u64 }
+    let chunks = Vec.with_capacity<Vec<u8>>(n_chunks)
+    for _ in 0u64..n_chunks {
+        chunks.push(Vec.new<u8>())
+    }
+    SlabRing {
+        chunks: move chunks,
+        live: Vec.filled(n_chunks, 0u16),
+        pool: Vec.with_capacity<Vec<u8>>(64u64),
+    }
+}
+
+priv fn SlabRing.prealloc(mut r: SlabRing, max_chunks: u64) {
+    let want: u64 = min_u64(max_chunks, r.chunks.len())
+    while r.pool.len() < want {
+        r.pool.push(Vec.filled(CHUNK_BYTES, 0u8))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn SlabRing.ensure_chunk(mut r: SlabRing, idx: u64) -> (u64, u64) {
+    let ci: u64 = idx >> CHUNK_SHIFT
+    if r.chunks[ci].len() == 0u64 {
+        let buf = match r.pool.try_pop() {
+            .Some(b) => move b,
+            .None => Vec.filled(CHUNK_BYTES, 0u8),
+        }
+        r.chunks[ci] = move buf
+    }
+    (ci, (idx & CHUNK_MASK) * SLOT_STRIDE)
+}
+
+@inline
+@overflow(wrap)
+priv fn SlabRing.write(mut r: SlabRing, idx: u64, data: [u8], was_live: bool) {
+    let ci: u64 = idx >> CHUNK_SHIFT
+    if r.chunks[ci].len() == 0u64 {
+        let buf = match r.pool.try_pop() {
+            .Some(b) => move b,
+            .None => Vec.filled(CHUNK_BYTES, 0u8),
+        }
+        r.chunks[ci] = move buf
+    }
+    if data.len > 0u64 {
+        let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+        let _ = std.slice.copy_bytes(mut r.chunks[ci].slice_mut(off, off + data.len), data)
+    }
+    if !was_live {
+        r.live[ci] += 1u16
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn SlabRing.release(mut r: SlabRing, idx: u64) {
+    let ci: u64 = idx >> CHUNK_SHIFT
+    if r.live[ci] > 0u16 {
+        r.live[ci] -= 1u16
+    }
+    if r.live[ci] == 0u16 && r.chunks[ci].len() > 0u64 {
+        let buf = std.mem.take(mut r.chunks[ci])
+        if r.pool.len() < 128u64 {
+            r.pool.push(move buf)
+        }
+    }
+}
+
+priv fn SlabRing.clear_all(mut r: SlabRing) {
+    for ci in 0u64..r.live.len() {
+        r.live[ci] = 0u16
+        if r.chunks[ci].len() > 0u64 {
+            let buf = std.mem.take(mut r.chunks[ci])
+            if r.pool.len() < 128u64 {
+                r.pool.push(move buf)
+            }
+        }
+    }
+}
+priv const FEEDBACK_INTERVAL_US: u64 = 10_000u64
+priv const FAST_FEEDBACK_PKTS: u32 = 64u32
+priv const TAIL_GRACE_US: u64 = 4_000u64
+priv const MIN_RENAK_US: u64 = 4_000u64
+priv const MAX_PENDING_REPAIRS: u64 = 512u64
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+@inline(always)
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+@inline(always)
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn next_pow2(n: u64) -> u64 {
+    let p: u64 = 64u64
+    while p < n && p < (1u64 << 24u64) {
+        p = p << 1u64
+    }
+    p
+}
+
+@derive(Copy, Eq)
+pub enum DeliveryMode {
+    Tsbpd,
+    Immediate,
+    Auto,
+}
+
+@derive(Copy, Eq)
+pub enum FecMode {
+    Adaptive,
+    FixedPpm { ppm: u32 },
+    Off,
+}
+
+@derive(Copy, Eq)
+pub enum SendError {
+    TooLarge,
+    InvalidFragment,
+    Full,
+}
+
+pub struct SessionConfig {
+    pub local_conn_id: u32 = 1u32,
+    pub peer_conn_id: u32 = 1u32,
+    pub latency_us: u64 = 120_000u64,
+    pub max_payload: u64 = 1316u64,
+    pub max_bw_bps: u64 = 125_000_000u64,
+    pub pacer_quantum_us: u64 = 350u64,
+    pub ring_slots: u64 = DEFAULT_RING_SLOTS,
+    pub delivery_mode: DeliveryMode = .Tsbpd,
+    pub fec_mode: FecMode = .Adaptive,
+    pub fec_window: u16 = 32u16,
+    pub protect_critical_frames: bool = true,
+    pub path_policy: wavey_rt.path.PathPolicy = .BestPath,
+    pub crypto: Option<wavey_rt.crypto.SessionCrypto> = .None,
+}
+
+pub fn SessionConfig.default() -> SessionConfig {
+    SessionConfig {}
+}
+
+pub fn SessionConfig.mesh_video(max_recovery_us: u64) -> SessionConfig {
+    SessionConfig {
+        latency_us: max_recovery_us,
+        max_bw_bps: 500_000_000u64,
+        pacer_quantum_us: 100u64,
+        delivery_mode: .Immediate,
+        fec_mode: .Adaptive,
+        fec_window: 64u16,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DeliveredPacket {
+    pub conn_id: u32,
+    pub seq: u32,
+    pub frame_id: u32,
+    pub frag_idx: u16,
+    pub frag_count: u16,
+    pub priority: wavey_rt.wire.Priority,
+    pub len: u64,
+    pub sender_ts_us: u32,
+    pub delivery_us: i64,
+    pub recovered_by_fec: bool,
+    pub retransmitted: bool,
+}
+
+@derive(Copy)
+pub struct SessionStats {
+    pub out_of_window: u64 = 0u64,
+    pub pkts_sent: u64 = 0u64,
+    pub bytes_sent: u64 = 0u64,
+    pub pkts_rexmit: u64 = 0u64,
+    pub repairs_proactive_sent: u64 = 0u64,
+    pub repairs_coded_arq_sent: u64 = 0u64,
+    pub pkts_recv: u64 = 0u64,
+    pub bytes_recv: u64 = 0u64,
+    pub pkts_dup: u64 = 0u64,
+    pub pkts_belated: u64 = 0u64,
+    pub pkts_dropped: u64 = 0u64,
+    pub pkts_fec_recovered: u64 = 0u64,
+    pub tail_naks_triggered: u64 = 0u64,
+    pub feedback_sent: u64 = 0u64,
+    pub feedback_recv: u64 = 0u64,
+    pub srtt_us: u32 = 0u32,
+    pub rttvar_us: u32 = 0u32,
+    pub loss_ppm: u32 = 0u32,
+    pub burst_fp8: u16 = 0u16,
+}
+
+@derive(Copy)
+priv struct SndSlot {
+    origin_us: u64 = 0u64,
+    last_tx_us: u64 = 0u64,
+    meta: wavey_rt.fec.SourceMeta = wavey_rt.fec.SourceMeta {},
+    seq: u32 = 0u32,
+    data_len: u16 = 0u16,
+    rexmits: u16 = 0u16,
+    occupied: bool = false,
+    rexmit_queued: bool = false,
+}
+
+@derive(Copy)
+priv struct RcvSlot {
+    hole_detected_us: u64 = 0u64,
+    meta: wavey_rt.fec.SourceMeta = wavey_rt.fec.SourceMeta {},
+    seq: u32 = 0u32,
+    data_len: u16 = 0u16,
+    occupied: bool = false,
+    has_payload: bool = false,
+    dropped: bool = false,
+    fec_recovered: bool = false,
+    fec_credit_pending: bool = false,
+    fec_loss_confirmed: bool = false,
+    retransmitted: bool = false,
+}
+
+@derive(Copy)
+priv struct PendingRepair {
+    due_us: u64,
+    win_base: u32,
+    win_len: u16,
+    seed: u16,
+    reactive: bool,
+    priority: wavey_rt.wire.Priority,
+}
+
+@derive(Copy)
+priv struct RexmitItem {
+    due_us: u64,
+    seq: u32,
+    priority: wavey_rt.wire.Priority,
+}
+
+@derive(Copy)
+priv struct Hole {
+    end: u64,
+    detected_us: u64,
+    last_nak_us: u64,
+    deadline_us: i64,
+    naks_sent: u16,
+    is_outage: bool,
+}
+
+@derive(Copy)
+priv struct EligibleNak {
+    seq: u32,
+    prio: wavey_rt.wire.Priority,
+    repeat: bool,
+    slack: i64,
+}
+
+@derive(Copy)
+priv struct FecRecMeta {
+    seq: u32,
+    meta: wavey_rt.fec.SourceMeta,
+    off: u64,
+    len: u64,
+}
+
+priv struct CtrlBuf {
+    path_id: u8,
+    bytes: Vec<u8>,
+}
+
+pub struct Session {
+    priv cfg: SessionConfig,
+    priv rtt: wavey_rt.rtt.RttEstimator,
+    priv playout: wavey_rt.rtt.PlayoutClock,
+    priv pacer: wavey_rt.pacer.Pacer,
+    priv paths: wavey_rt.path.PathManager,
+    priv duplicate_path: u8 = 0u8,
+    priv duplicate_buf: Vec<u8>,
+    priv stats: SessionStats = SessionStats {},
+
+    // Chunked recycled 64-slot sender ring (lazy-allocated on first send/prealloc_tx)
+    priv ring_slots: u64 = 0u64,
+    priv snd_slots: Vec<SndSlot>,
+    priv snd_slab: SlabRing,
+    priv snd_mask: u64 = 0u64,
+    priv snd_first: u32 = 0u32,
+    priv snd_next_new: u32 = 0u32,
+    priv snd_next_seq: u32 = 0u32,
+    priv snd_rexmit: std.VecDeque<RexmitItem>,
+    priv snd_copies: std.VecDeque<RexmitItem>,
+    priv snd_reactive_repairs: Vec<PendingRepair>,
+    priv snd_proactive_repairs: std.VecDeque<PendingRepair>,
+    priv fec_credit: u32 = 0u32,
+    priv repair_seed: u16 = 1u16,
+    priv repair_pkt_seq: u32 = 1u32,
+    priv peer_loss_ppm: u32 = 0u32,
+    priv peer_burst_fp8: u16 = 256u16,
+    priv snd_tail_open: bool = false,
+    priv snd_tail_last_us: u64 = 0u64,
+    priv snd_tail_probes: u8 = 0u8,
+
+    // Chunked recycled 64-slot receiver ring: L3-hot ~1-6 MiB working set
+    priv rcv_slots: Vec<RcvSlot>,
+    priv rcv_slab: SlabRing,
+    priv rcv_mask: u64 = 0u64,
+    priv rcv_init: bool = false,
+    priv last_insert_us: u64 = 0u64,
+    priv buffered: u64 = 0u64,
+    priv rcv_start: u32 = 0u32,
+    priv rcv_reclaim_seq: u32 = 0u32,
+    priv rcv_contig: u32 = 0u32,
+    priv rcv_highest: u32 = 0u32,
+    priv holes: std.BTreeMap<u64, Hole>,
+    priv holes_max_key: u64 = 0u64,
+    priv holes_max_span: u64 = 0u64,
+    priv holes_min_due_us: u64 = 0xffff_ffff_ffff_ffffu64,
+    priv holes_due_dirty: bool = false,
+    priv holes_due_iv: u64 = 0u64,
+    priv holes_due_min_rtt: i64 = 0i64,
+    priv holes_due_rw: u64 = 0u64,
+    priv nak_copies: std.VecDeque<(u64, u32)>,
+    priv expected_tail_seq: u32 = 0u32,
+    priv tail_armed: bool = false,
+    priv tail_deadline_us: u64 = 0xffff_ffff_ffff_ffffu64,
+    priv fec_enc: wavey_rt.fec.FecEncoder,
+    priv fec_dec: wavey_rt.fec.FecDecoder,
+    priv last_proactive_repair_us: u64 = 0u64,
+    priv proactive_repair_gap_us: u64 = 2_000u64,
+    priv eligible_scratch: Vec<EligibleNak>,
+    priv rcv_unwrap_base_seq: u32 = 0u32,
+    priv rcv_unwrap_base_u64: u64 = 4_294_967_296u64, // 1 << 32
+    priv next_fb_us: u64 = FEEDBACK_INTERVAL_US,
+    priv fb_pkts_since: u32 = 0u32,
+    priv fb_pending_immediate: bool = false,
+    priv last_echo_ts_us: u32 = 0u32,
+    priv last_echo_rx_us: u64 = 0u64,
+    priv last_rx_path: u8 = 0u8,
+    priv fb_seq: u32 = 1u32,
+    priv win_expected: u32 = 0u32,
+    priv win_net_lost: i32 = 0i32,
+    priv win_start_us: u64 = 0u64,
+    priv win_false_lost: u32 = 0u32,
+    priv clean_windows: u16 = 0u16,
+    priv rcv_loss_ppm: u32 = 0u32,
+    priv rcv_burst_fp8: u16 = 256u16,
+    priv pending_fec_losses: std.VecDeque<(u64, u32)>,
+    priv observed_reorder_us: u64 = 0u64,
+    priv recent_reorder_max_us: u64 = 0u64,
+    priv last_reorder_decay_us: u64 = 0u64,
+    priv ctrl_queue: std.VecDeque<CtrlBuf>,
+    priv ctrl_spare: Vec<Vec<u8>>,
+    priv last_rtt_sync_us: u64 = 0u64,
+    priv rtt_sync_pending: bool = false,
+    priv naks_scratch: Vec<wavey_rt.wire.NakRange>,
+    priv fb_naks_rx: Vec<wavey_rt.wire.NakRange>,
+    priv hole_keys_scratch: Vec<u64>,
+    priv fec_recovered_meta: Vec<FecRecMeta>,
+    priv fec_recovered_slab: Vec<u8>,
+    priv repair_plain_buf: Vec<u8>,
+    priv fb_plain_buf: Vec<u8>,
+}
+
+pub fn Session.new(move cfg_in: SessionConfig) -> Session {
+    let cfg = move cfg_in
+    cfg.max_payload = clamp_u64(cfg.max_payload, 1u64, wavey_rt.fec.MAX_PAYLOAD_LEN)
+    let fw: u64 = clamp_u64(cfg.fec_window.to_u64(), 1u64, wavey_rt.fec.MAX_WINDOW)
+    cfg.fec_window = fw.to_u16()
+    let slots: u64 = next_pow2(cfg.ring_slots)
+    let playout = wavey_rt.rtt.PlayoutClock.new(cfg.latency_us)
+    let pacer = wavey_rt.pacer.Pacer.new(cfg.max_bw_bps, cfg.pacer_quantum_us)
+    let paths = wavey_rt.path.PathManager.new(cfg.path_policy)
+    Session {
+        cfg: move cfg,
+        rtt: wavey_rt.rtt.RttEstimator.new(),
+        playout: playout,
+        pacer: pacer,
+        paths: move paths,
+        duplicate_buf: Vec.new<u8>(),
+        ring_slots: slots,
+        snd_slots: Vec.new<SndSlot>(),
+        snd_slab: SlabRing.empty(),
+        snd_mask: slots - 1u64,
+        snd_rexmit: std.VecDeque.with_capacity<RexmitItem>(16u64),
+        snd_copies: std.VecDeque.with_capacity<RexmitItem>(16u64),
+        snd_reactive_repairs: Vec.new<PendingRepair>(),
+        snd_proactive_repairs: std.VecDeque.with_capacity<PendingRepair>(16u64),
+        rcv_slots: Vec.new<RcvSlot>(),
+        rcv_slab: SlabRing.empty(),
+        rcv_mask: slots - 1u64,
+        holes: std.BTreeMap.new<u64, Hole>(),
+        nak_copies: std.VecDeque.new<(u64, u32)>(),
+        fec_enc: wavey_rt.fec.FecEncoder.new(),
+        fec_dec: wavey_rt.fec.FecDecoder.new(),
+        eligible_scratch: Vec.new<EligibleNak>(),
+        pending_fec_losses: std.VecDeque.new<(u64, u32)>(),
+        ctrl_queue: std.VecDeque.with_capacity<CtrlBuf>(8u64),
+        ctrl_spare: Vec.with_capacity<Vec<u8>>(8u64),
+        naks_scratch: Vec.new<wavey_rt.wire.NakRange>(),
+        fb_naks_rx: Vec.new<wavey_rt.wire.NakRange>(),
+        hole_keys_scratch: Vec.new<u64>(),
+        fec_recovered_meta: Vec.new<FecRecMeta>(),
+        fec_recovered_slab: Vec.new<u8>(),
+        repair_plain_buf: Vec.new<u8>(),
+        fb_plain_buf: Vec.new<u8>(),
+    }
+}
+
+@inline
+priv fn Session.ensure_snd_init(mut s: Session) {
+    if s.snd_slots.len() == 0u64 {
+        s.snd_slots = Vec.filled(s.ring_slots, SndSlot {})
+        s.snd_slab = SlabRing.new(s.ring_slots)
+    }
+}
+
+@inline
+priv fn Session.ensure_rcv_init(mut s: Session) {
+    if s.rcv_slots.len() == 0u64 {
+        s.rcv_slots = Vec.filled(s.ring_slots, RcvSlot {})
+        s.rcv_slab = SlabRing.new(s.ring_slots)
+    }
+}
+
+pub fn Session.warm_up(mut s: Session) {
+    while s.ctrl_spare.len() < 8u64 {
+        s.ctrl_spare.push(Vec.with_capacity_u8(512u64))
+    }
+}
+
+pub fn Session.prealloc_tx(mut s: Session) {
+    s.ensure_snd_init()
+    s.snd_slab.prealloc(4u64)
+}
+
+pub fn Session.prealloc_rx(mut s: Session) {
+    s.ensure_rcv_init()
+    s.fec_dec.warm_up()
+    s.rcv_slab.prealloc(4u64)
+}
+
+pub fn Session.seed_rtt_us(mut s: Session, rtt_us: u64) {
+    s.rtt.seed(rtt_us)
+    s.rtt_sync_pending = true
+}
+
+@inline(always) pub fn Session.is_encrypted(s: Session) -> bool { s.cfg.crypto is .Some(_) }
+@inline(always) pub fn Session.has_buffered_media(s: Session) -> bool { s.buffered != 0u64 }
+
+pub fn Session.stats(s: Session) -> SessionStats {
+    let st = s.stats
+    st.srtt_us = s.rtt.srtt_us()
+    st.rttvar_us = s.rtt.rttvar_us()
+    st.loss_ppm = if s.rcv_loss_ppm > s.peer_loss_ppm { s.rcv_loss_ppm } else { s.peer_loss_ppm }
+    st.burst_fp8 = if s.rcv_burst_fp8 > s.peer_burst_fp8 { s.rcv_burst_fp8 } else { s.peer_burst_fp8 }
+    st
+}
+
+// ============================================================================
+// SENDER API
+// ============================================================================
+
+/// Fragments and queues an entire video/audio frame, returning fragment count.
+@overflow(wrap)
+pub fn Session.send_frame(
+    mut s: Session,
+    now_us: u64,
+    frame_id: u32,
+    priority: wavey_rt.wire.Priority,
+    payload: [u8],
+) -> Option<u64> {
+    let mtu: u64 = s.cfg.max_payload
+    let eff_len: u64 = if payload.len > 0u64 { payload.len } else { 1u64 }
+    let frag_count: u64 = (eff_len + mtu - 1u64) / mtu
+    if frag_count > 65535u64 { return .None }
+    s.ensure_snd_init()
+    let used: u64 = (s.snd_next_seq - s.snd_first).to_u64()
+    if used + frag_count >= s.snd_slots.len() {
+        s.reclaim_expired_send(now_us)
+        if (s.snd_next_seq - s.snd_first).to_u64() + frag_count >= s.snd_slots.len() {
+            return .None
+        }
+    }
+    let flags: u8 = priority.to_flags(false)
+    let ts32: u32 = now_us.to_u32()
+    for fi in 0u64..frag_count {
+        let start: u64 = fi * mtu
+        let end: u64 = min_u64(start + mtu, payload.len)
+        let plen: u64 = if end > start { end - start } else { 0u64 }
+        let seq: u32 = s.snd_next_seq
+        s.snd_next_seq = seq + 1u32
+        let idx: u64 = seq.to_u64() & s.snd_mask
+        let was_live: bool = s.snd_slots[idx].occupied
+        s.snd_slab.write(idx, payload[start..end], was_live)
+        s.snd_slots[idx] = SndSlot {
+            occupied: true,
+            rexmit_queued: false,
+            rexmits: 0u16,
+            seq: seq,
+            data_len: plen.to_u16(),
+            meta: wavey_rt.fec.SourceMeta {
+                payload_len: plen.to_u16(),
+                frame_id: frame_id,
+                frag_idx: fi.to_u16(),
+                frag_count: frag_count.to_u16(),
+                timestamp_us: ts32,
+                flags: flags,
+            },
+            origin_us: now_us,
+            last_tx_us: 0u64,
+        }
+    }
+    .Some(frag_count)
+}
+
+@inline
+@overflow(wrap)
+pub fn Session.send_unit(
+    mut s: Session,
+    now_us: u64,
+    frame_id: u32,
+    frag_idx: u16,
+    frag_count: u16,
+    priority: wavey_rt.wire.Priority,
+    payload: [u8],
+) -> Option<u32> {
+    if payload.len > s.cfg.max_payload || frag_idx >= frag_count {
+        return .None
+    }
+    s.ensure_snd_init()
+    let used: u64 = (s.snd_next_seq - s.snd_first).to_u64()
+    if used + 1u64 >= s.snd_slots.len() {
+        s.reclaim_expired_send(now_us)
+        if (s.snd_next_seq - s.snd_first).to_u64() + 1u64 >= s.snd_slots.len() {
+            return .None
+        }
+    }
+    let seq: u32 = s.snd_next_seq
+    s.snd_next_seq = seq + 1u32
+    let idx: u64 = seq.to_u64() & s.snd_mask
+    let plen: u64 = payload.len
+    let was_live: bool = s.snd_slots[idx].occupied
+    s.snd_slab.write(idx, payload, was_live)
+    s.snd_slots[idx] = SndSlot {
+        occupied: true,
+        rexmit_queued: false,
+        rexmits: 0u16,
+        seq: seq,
+        data_len: plen.to_u16(),
+        meta: wavey_rt.fec.SourceMeta {
+            payload_len: plen.to_u16(),
+            frame_id: frame_id,
+            frag_idx: frag_idx,
+            frag_count: frag_count,
+            timestamp_us: now_us.to_u32(),
+            flags: priority.to_flags(false),
+        },
+        origin_us: now_us,
+        last_tx_us: 0u64,
+    }
+    .Some(seq)
+}
+
+@cold
+@overflow(wrap)
+priv fn Session.reclaim_expired_send(mut s: Session, now_us: u64) {
+    let keep_us: u64 = max_u64(s.cfg.latency_us * 2u64, 500_000u64)
+    while s.snd_first != s.snd_next_new {
+        let idx: u64 = s.snd_first.to_u64() & s.snd_mask
+        let slot = s.snd_slots[idx]
+        if !slot.occupied || sat_sub_u64(now_us, slot.origin_us) > keep_us {
+            if slot.occupied {
+                s.snd_slots[idx].occupied = false
+                s.snd_slab.release(idx)
+            }
+            s.snd_first = s.snd_first + 1u32
+        } else {
+            break
+        }
+    }
+}
+
+@inline
+priv fn Session.target_proactive_fec_ppm(s: Session, priority: wavey_rt.wire.Priority) -> u32 {
+    match s.cfg.fec_mode {
+        .Off => 0u32,
+        .FixedPpm { ppm } => if ppm < 400_000u32 { ppm } else { 400_000u32 },
+        .Adaptive => {
+            let p: u64 = min_u64(s.peer_loss_ppm.to_u64(), 1_000_000u64)
+            if p < 1_000u64 { return 0u32 }
+            let srtt: u64 = s.rtt.srtt_us().to_u64()
+            let rttvar: u64 = s.rtt.rttvar_us().to_u64()
+            let immediate: bool = s.cfg.delivery_mode == .Immediate
+            let tight_latency: bool = s.cfg.latency_us <= srtt * 2u64 + 5_000u64
+            let no_arq_budget: bool = s.cfg.latency_us <= srtt + min_u64(srtt / 5u64, 15_000u64) + 2u64 * rttvar
+            let burst: u64 = max_u64(s.peer_burst_fp8.to_u64(), 256u64)
+            if immediate && priority == .Audio {
+                if !tight_latency && p < 80_000u64 {
+                    let be: u64 = ((burst - 256u64) * 25_000u64) / 256u64
+                    return min_u64((p * 140u64) / 100u64 + 20_000u64 + be, 180_000u64).to_u32()
+                }
+                let be: u64 = ((burst - 256u64) * 125_000u64) / 256u64
+                if p <= 100_000u64 {
+                    return clamp_u64((p * 260u64) / 100u64 + 125_000u64 + be, 150_000u64, 700_000u64).to_u32()
+                }
+                let pc: u64 = min_u64(p, 650_000u64)
+                let sh: u64 = (pc * 1_000_000u64) / (1_000_000u64 - pc)
+                let base: u64 = (sh * 165u64) / 100u64 + 125_000u64 + be
+                let fl: u64 = min_u64(385_000u64 + be, 700_000u64)
+                return min_u64(max_u64(base, fl), 950_000u64).to_u32()
+            } else if immediate {
+                let be: u64 = ((burst - 256u64) * p) / 192u64
+                if p <= 100_000u64 {
+                    return min_u64((p * 240u64) / 100u64 + 48_000u64 + be, 350_000u64).to_u32()
+                }
+                let pc: u64 = min_u64(p, 650_000u64)
+                let sh: u64 = (pc * 1_000_000u64) / (1_000_000u64 - pc)
+                let base: u64 = (sh * 155u64) / 100u64 + 50_000u64 + be
+                let fl: u64 = min_u64(288_000u64 + be, 350_000u64)
+                return min_u64(max_u64(base, fl), 1_600_000u64).to_u32()
+            } else if no_arq_budget {
+                let be: u64 = ((burst - 256u64) * p) / 384u64
+                if p <= 100_000u64 {
+                    return min_u64((p * 200u64) / 100u64 + 38_000u64 + be, 350_000u64).to_u32()
+                }
+                let pc: u64 = min_u64(p, 650_000u64)
+                let sh: u64 = (pc * 1_000_000u64) / (1_000_000u64 - pc)
+                let base: u64 = (sh * 155u64) / 100u64 + 50_000u64 + be
+                let fl: u64 = min_u64(238_000u64 + be, 350_000u64)
+                return min_u64(max_u64(base, fl), 1_600_000u64).to_u32()
+            } else if tight_latency {
+                let be: u64 = ((burst - 256u64) * p) / 512u64
+                if p <= 100_000u64 {
+                    return min_u64((p * 155u64) / 100u64 + 12_000u64 + be, 300_000u64).to_u32()
+                }
+                let pc: u64 = min_u64(p, 650_000u64)
+                let sh: u64 = (pc * 1_000_000u64) / (1_000_000u64 - pc)
+                return min_u64((sh * 145u64) / 100u64 + 40_000u64 + be, 1_600_000u64).to_u32()
+            } else if p >= 120_000u64 {
+                let pc: u64 = min_u64(p, 650_000u64)
+                let sh: u64 = (pc * 1_000_000u64) / (1_000_000u64 - pc)
+                return min_u64((sh * 125u64) / 100u64 + 20_000u64, 1_400_000u64).to_u32()
+            } else if s.cfg.protect_critical_frames && (priority is .Audio | .Idr) && p >= 20_000u64 {
+                return min_u64((p * 110u64) / 100u64, 120_000u64).to_u32()
+            } else {
+                0u32
+            }
+        },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Session.next_seed(mut s: Session) -> u16 {
+    let cur: u16 = s.repair_seed
+    let nxt: u16 = cur + 1u16
+    s.repair_seed = if nxt == 0u16 { 1u16 } else { nxt }
+    cur
+}
+
+@inline
+@overflow(wrap)
+priv fn Session.maybe_schedule_proactive_fec(mut s: Session, now_us: u64, last_sent_seq: u32, meta: wavey_rt.fec.SourceMeta) {
+    let (prio, _) = wavey_rt.wire.Priority.from_flags(meta.flags)
+    let rate_ppm: u32 = s.target_proactive_fec_ppm(prio)
+    if rate_ppm == 0u32 {
+        s.fec_credit = 0u32
+        return
+    }
+    let next_cred: u64 = s.fec_credit.to_u64() + rate_ppm.to_u64()
+    s.fec_credit = if next_cred > 0xffff_ffffu64 { 0xffff_ffffu32 } else { next_cred.to_u32() }
+    let multi_frag_end: bool = meta.frag_count > 1u16 && meta.frag_idx + 1u16 >= meta.frag_count
+    let srtt: u64 = s.rtt.srtt_us().to_u64()
+    let rttvar: u64 = s.rtt.rttvar_us().to_u64()
+    let close_tail_always: bool = multi_frag_end && (s.cfg.delivery_mode == .Immediate || s.cfg.latency_us <= srtt + min_u64(srtt / 5u64, 15_000u64) + 2u64 * rttvar)
+    let threshold: u32 = if close_tail_always { 1u32 } else if multi_frag_end { 350_000u32 } else { 1_000_000u32 }
+    let max_age_us: u64 = if s.cfg.latency_us > 0u64 {
+        max_u64(sat_sub_u64(s.cfg.latency_us, 3_000u64), (s.cfg.latency_us * 3u64) / 4u64)
+    } else {
+        0xffff_ffff_ffff_ffffu64
+    }
+    let max_tail_repairs: u64 = if close_tail_always && meta.frag_count >= 32u16 {
+        if s.peer_burst_fp8 >= 768u16 { 4u64 } else if s.peer_burst_fp8 >= 448u16 || s.peer_loss_ppm >= 120_000u32 { 3u64 } else { 2u64 }
+    } else { 1u64 }
+    let tail_emitted: u64 = 0u64
+    while (s.fec_credit >= threshold || (close_tail_always && tail_emitted < max_tail_repairs))
+        && s.snd_proactive_repairs.len() < MAX_PENDING_REPAIRS
+    {
+        s.fec_credit = if s.fec_credit >= 1_000_000u32 { s.fec_credit - 1_000_000u32 } else { 0u32 }
+        let avail: u64 = ((last_sent_seq - s.snd_first) + 1u32).to_u64()
+        let w: u64 = max_u64(min_u64(s.cfg.fec_window.to_u64(), avail), 1u64)
+        let win_base: u32 = last_sent_seq - (w - 1u64).to_u32()
+        while w > 1u64 {
+            let slot = s.snd_slots[win_base.to_u64() & s.snd_mask]
+            if !slot.occupied || slot.seq != win_base || sat_sub_u64(now_us, slot.origin_us) > max_age_us {
+                win_base = win_base + 1u32
+                w -= 1u64
+            } else {
+                break
+            }
+        }
+        let seed: u16 = s.next_seed()
+        s.snd_proactive_repairs.push_back(PendingRepair {
+            due_us: now_us,
+            win_base: win_base,
+            win_len: w.to_u16(),
+            seed: seed,
+            reactive: false,
+            priority: prio,
+        })
+        if multi_frag_end {
+            tail_emitted += 1u64
+            if tail_emitted >= max_tail_repairs { break }
+        }
+    }
+}
+
+/// Computes when a sender tail-loss probe is due (covers full-frame outages
+/// where the receiver never observed fragment 0 of a frame).
+@inline
+priv fn Session.snd_tail_probe_due_us(s: Session) -> Option<u64> {
+    if !s.snd_tail_open || s.snd_next_new != s.snd_next_seq || s.snd_next_new == s.snd_first {
+        return .None
+    }
+    let newest: u32 = wrap_sub_u32(s.snd_next_new, 1u32)
+    let sl = s.snd_slots[newest.to_u64() & s.snd_mask]
+    if !sl.occupied || sl.seq != newest {
+        return .None
+    }
+    let srtt: u64 = s.rtt.srtt_us().to_u64()
+    if s.cfg.latency_us <= srtt {
+        return .None
+    }
+    let rttvar: u64 = s.rtt.rttvar_us().to_u64()
+    let rto: u64 = srtt + 4u64 * rttvar + 2_000u64
+    let deadline: u64 = sl.origin_us + s.cfg.latency_us
+    let min_ack_round: u64 = srtt + 2u64 * rttvar + FEEDBACK_INTERVAL_US + 4_000u64
+    let latest: u64 = sat_sub_u64(deadline, rto)
+    let wait: u64 = if s.snd_tail_probes == 0u8 {
+        max_u64(min_u64(rto + FEEDBACK_INTERVAL_US + 5_000u64, s.cfg.latency_us >> 1u64), min_ack_round)
+    } else {
+        max_u64(rto, 4_000u64)
+    }
+    let min_gap: u64 = if s.snd_tail_probes == 0u8 {
+        min_ack_round
+    } else {
+        max_u64(srtt >> 1u64, 4_000u64)
+    }
+    let due: u64 = min_u64(
+        s.snd_tail_last_us + wait,
+        max_u64(latest, s.snd_tail_last_us + min_gap),
+    )
+    if due >= deadline {
+        return .None
+    }
+    .Some(due)
+}
+
+@inline
+@overflow(wrap)
+pub fn Session.poll_transmit(mut s: Session, now_us: u64, mut out: [u8]) -> Option<(u8, u64)> {
+    // 1. Control queue (Feedback / Probes) — unpaced.
+    if s.ctrl_queue.front() is .Some(front) {
+        if front.bytes.len() > out.len { return .None }
+    }
+    if s.ctrl_queue.pop_front() is .Some(cb) {
+        let n: u64 = cb.bytes.len()
+        let _ = std.slice.copy_bytes(mut out[0u64..n], cb.bytes.view_of())
+        let pid: u8 = cb.path_id
+        if s.ctrl_spare.len() < 32u64 {
+            s.ctrl_spare.push(move cb.bytes)
+        }
+        return .Some((pid, n))
+    }
+
+    if !s.pacer.can_send(now_us) { return .None }
+
+    if s.duplicate_buf.len() > 0u64 {
+        let n: u64 = s.duplicate_buf.len()
+        if out.len < n { return .None }
+        let _ = std.slice.copy_bytes(mut out[0u64..n], s.duplicate_buf.view_of())
+        s.duplicate_buf.clear()
+        s.paths.sent_duplicate(s.duplicate_path, now_us)
+        s.pacer.on_sent(now_us, n + 28u64)
+        return .Some((s.duplicate_path, n))
+    }
+
+    // 2. Reactive coded ARQ repairs due now.
+    if s.snd_reactive_repairs.len() > 0u64 {
+        let found: u64 = 0xffff_ffff_ffff_ffffu64
+        for i in 0u64..s.snd_reactive_repairs.len() {
+            if s.snd_reactive_repairs[i].due_us <= now_us {
+                found = i
+                break
+            }
+        }
+        if found < s.snd_reactive_repairs.len() {
+            let r = try { s.snd_reactive_repairs.remove(found)? } catch { _ => return .None }
+            if s.emit_repair(now_us, r, mut out) is .Some(res) {
+                return .Some(res)
+            }
+        }
+    }
+
+    // 3. Direct retransmissions due now.
+    while s.snd_rexmit.front() is .Some(item) {
+        if item.due_us > now_us { break }
+        let .Some(it) = s.snd_rexmit.pop_front() else { break }
+        if s.emit_source(now_us, it.seq, true, it.priority, mut out) is .Some(res) {
+            return .Some(res)
+        }
+    }
+
+    // 4. Last-chance copies due now.
+    while s.snd_copies.front() is .Some(item) {
+        if item.due_us > now_us { break }
+        let .Some(it) = s.snd_copies.pop_front() else { break }
+        if s.emit_source(now_us, it.seq, true, it.priority, mut out) is .Some(res) {
+            return .Some(res)
+        }
+    }
+
+    // 5. Proactive sliding-window FEC symbols due now.
+    while s.snd_proactive_repairs.front() is .Some(r) {
+        if r.due_us > now_us { break }
+        let .Some(job) = s.snd_proactive_repairs.pop_front() else { break }
+        if s.emit_repair(now_us, job, mut out) is .Some(res) {
+            return .Some(res)
+        }
+    }
+
+    // 6. Fresh source packet.
+    if s.snd_next_new != s.snd_next_seq {
+        let seq: u32 = s.snd_next_new
+        let meta = s.snd_slots[seq.to_u64() & s.snd_mask].meta
+        let (prio, _) = wavey_rt.wire.Priority.from_flags(meta.flags)
+        if s.emit_source(now_us, seq, false, prio, mut out) is .Some(res) {
+            s.snd_next_new = seq + 1u32
+            s.snd_tail_open = true
+            s.snd_tail_last_us = now_us
+            s.snd_tail_probes = 0u8
+            s.maybe_schedule_proactive_fec(now_us, seq, meta)
+            return .Some(res)
+        }
+    }
+
+    // 7. Sender-side tail-loss probe (recovers complete-frame outages when
+    //    no new packets are waiting and the newest packet is unacknowledged).
+    if s.snd_tail_probe_due_us() is .Some(due) {
+        if now_us >= due && s.snd_next_new != s.snd_first {
+            let newest: u32 = s.snd_next_new - 1u32
+            let sl = s.snd_slots[newest.to_u64() & s.snd_mask]
+            if sl.occupied && sl.seq == newest {
+                let (prio, _) = wavey_rt.wire.Priority.from_flags(sl.meta.flags)
+                if s.emit_source(now_us, newest, true, prio, mut out) is .Some(res) {
+                    s.snd_tail_last_us = now_us
+                    if s.snd_tail_probes < 255u8 { s.snd_tail_probes += 1u8 }
+                    if s.snd_tail_probes >= 8u8 { s.snd_tail_open = false }
+                    return .Some(res)
+                }
+            }
+        }
+    }
+
+    s.pacer.on_idle(now_us)
+    .None
+}
+
+@inline
+@overflow(wrap)
+priv fn Session.emit_source(
+    mut s: Session,
+    now_us: u64,
+    seq: u32,
+    is_rexmit: bool,
+    priority: wavey_rt.wire.Priority,
+    mut out: [u8],
+) -> Option<(u8, u64)> {
+    if wavey_rt.fec.seq_lt(seq, s.snd_first) || !wavey_rt.fec.seq_lt(seq, s.snd_next_seq) {
+        return .None
+    }
+    let idx: u64 = seq.to_u64() & s.snd_mask
+    let slot = s.snd_slots[idx]
+    if !slot.occupied || slot.seq != seq { return .None }
+    let plen: u64 = slot.data_len.to_u64()
+    let encrypted: bool = s.cfg.crypto is .Some(_)
+    let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
+    let wire_len: u64 = wavey_rt.wire.MEDIA_HDR_LEN + plen + tag_len
+    if out.len < wire_len { return .None }
+
+    s.snd_slots[idx].last_tx_us = now_us
+    if is_rexmit {
+        if s.snd_slots[idx].rexmits < 65535u16 { s.snd_slots[idx].rexmits += 1u16 }
+        s.snd_slots[idx].rexmit_queued = false
+        s.stats.pkts_rexmit += 1u64
+    } else {
+        s.stats.pkts_sent += 1u64
+        s.stats.bytes_sent += plen
+    }
+
+    let (path_id, dup_path) = s.paths.select_paths(priority, now_us)
+    let common = wavey_rt.wire.CommonHeader {
+        pkt_type: .SourceData,
+        flags: priority.to_flags(is_rexmit),
+        path_id: path_id,
+        payload_len: plen.to_u16(),
+        conn_id: s.cfg.peer_conn_id,
+        seq: seq,
+        timestamp_us: slot.meta.timestamp_us,
+    }
+    let hdr = wavey_rt.wire.SourceHeader {
+        common: common,
+        frame_id: slot.meta.frame_id,
+        frag_idx: slot.meta.frag_idx,
+        frag_count: slot.meta.frag_count,
+    }
+    let _ = hdr.encode(mut out)?
+    let ci: u64 = idx >> CHUNK_SHIFT
+    let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+    let plain = s.snd_slab.chunks[ci].view_range(off, off + plen)
+
+    if s.cfg.crypto is .Some(crypto) {
+        let aad: [u8; 24] = [0u8; 24]
+        std.bytes.store_u64_le_slice(mut aad, 0u64, std.bytes.load_u64_le(out, 0u64) & ~1u64)
+        std.bytes.store_u64_le_slice(mut aad, 8u64, std.bytes.load_u64_le(out, 8u64))
+        std.bytes.store_u64_le_slice(mut aad, 16u64, std.bytes.load_u64_le(out, 16u64))
+        if dup_path is .Some(dp) {
+            s.duplicate_path = dp
+            s.duplicate_buf.resize_u8(wire_len, 0u8)
+            let _ = std.slice.copy_bytes(mut s.duplicate_buf.slice_mut(0u64, 24u64), out[0u64..24u64])
+            s.duplicate_buf[1u64] = dp
+            let aad2: [u8; 24] = aad
+            aad2[1u64] = dp
+            let _ = crypto.seal_into(common.conn_id, common.seq, 0u8, aad2, plain, mut s.duplicate_buf.slice_mut(24u64, wire_len))
+        }
+        let _ = crypto.seal_into(common.conn_id, common.seq, 0u8, aad, plain, mut out[24u64..wire_len])
+    } else {
+        let _ = std.slice.copy_bytes(mut out[24u64..24u64 + plen], plain)
+        if dup_path is .Some(dp) {
+            s.duplicate_path = dp
+            s.duplicate_buf.resize_u8(wire_len, 0u8)
+            let _ = std.slice.copy_bytes(mut s.duplicate_buf.slice_mut(0u64, wire_len), out[0u64..wire_len])
+            s.duplicate_buf[1u64] = dp
+        }
+    }
+
+    s.pacer.on_sent(now_us, wire_len + 28u64)
+    .Some((path_id, wire_len))
+}
+
+@overflow(wrap)
+priv fn Session.emit_repair(mut s: Session, now_us: u64, r_in: PendingRepair, mut out: [u8]) -> Option<(u8, u64)> {
+    let encrypted: bool = s.cfg.crypto is .Some(_)
+    let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
+    if out.len < wavey_rt.wire.MEDIA_HDR_LEN + wavey_rt.fec.MAX_SYMBOL_LEN + tag_len {
+        return .None
+    }
+    let r = r_in
+    if wavey_rt.fec.seq_lt(r.win_base, s.snd_first) {
+        let trim: u32 = s.snd_first - r.win_base
+        if trim >= r.win_len.to_u32() { return .None }
+        r.win_base = s.snd_first
+        r.win_len = r.win_len - trim.to_u16()
+    }
+    let snd_first: u32 = s.snd_first
+    let snd_next_new: u32 = s.snd_next_new
+    let snd_mask: u64 = s.snd_mask
+    let out_len: u64 = out.len
+    let rbuf = std.mem.take(mut s.repair_plain_buf)
+    let enc = std.mem.replace(mut s.fec_enc, wavey_rt.fec.FecEncoder.empty())
+    let sym_len_opt: Option<u64> = if encrypted {
+        if rbuf.len() < wavey_rt.fec.MAX_SYMBOL_LEN { rbuf.resize_u8(wavey_rt.fec.MAX_SYMBOL_LEN, 0u8) }
+        enc.encode_repair_chunks(
+            r.win_base, r.win_len, r.seed, s.snd_slab.chunks.view_of(),
+            { seq =>
+                if wavey_rt.fec.seq_lt(seq, snd_first) || !wavey_rt.fec.seq_lt(seq, snd_next_new) { return .None }
+                let idx: u64 = seq.to_u64() & snd_mask
+                let sl = s.snd_slots[idx]
+                if sl.occupied && sl.seq == seq {
+                    .Some(wavey_rt.fec.ChunkRef {
+                        chunk: (idx >> CHUNK_SHIFT).to_u16(),
+                        off: (idx & CHUNK_MASK) * SLOT_STRIDE,
+                        len: sl.data_len.to_u64(),
+                        meta: sl.meta,
+                    })
+                } else { .None }
+            },
+            mut rbuf.view_of_mut(),
+        )
+    } else {
+        enc.encode_repair_chunks(
+            r.win_base, r.win_len, r.seed, s.snd_slab.chunks.view_of(),
+            { seq =>
+                if wavey_rt.fec.seq_lt(seq, snd_first) || !wavey_rt.fec.seq_lt(seq, snd_next_new) { return .None }
+                let idx: u64 = seq.to_u64() & snd_mask
+                let sl = s.snd_slots[idx]
+                if sl.occupied && sl.seq == seq {
+                    .Some(wavey_rt.fec.ChunkRef {
+                        chunk: (idx >> CHUNK_SHIFT).to_u16(),
+                        off: (idx & CHUNK_MASK) * SLOT_STRIDE,
+                        len: sl.data_len.to_u64(),
+                        meta: sl.meta,
+                    })
+                } else { .None }
+            },
+            mut out[24u64..out_len],
+        )
+    }
+    s.fec_enc = move enc
+    s.repair_plain_buf = move rbuf
+    let .Some(sym_len) = sym_len_opt else { return .None }
+
+    let wire_len: u64 = 24u64 + sym_len + tag_len
+    let (path_id, dup_path) = s.paths.select_paths(r.priority, now_us)
+    let rseq: u32 = s.repair_pkt_seq
+    s.repair_pkt_seq = rseq + 1u32
+    let common = wavey_rt.wire.CommonHeader {
+        pkt_type: .CodedRepair,
+        flags: if r.reactive { 1u8 } else { 0u8 },
+        path_id: path_id,
+        payload_len: sym_len.to_u16(),
+        conn_id: s.cfg.peer_conn_id,
+        seq: rseq,
+        timestamp_us: now_us.to_u32(),
+    }
+    let hdr = wavey_rt.wire.RepairHeader {
+        common: common,
+        win_base: r.win_base,
+        win_len: r.win_len,
+        seed: r.seed,
+    }
+    let _ = hdr.encode(mut out)?
+
+    if s.cfg.crypto is .Some(crypto) {
+        let aad: [u8; 24] = [0u8; 24]
+        std.bytes.store_u64_le_slice(mut aad, 0u64, std.bytes.load_u64_le(out, 0u64))
+        std.bytes.store_u64_le_slice(mut aad, 8u64, std.bytes.load_u64_le(out, 8u64))
+        std.bytes.store_u64_le_slice(mut aad, 16u64, std.bytes.load_u64_le(out, 16u64))
+        if dup_path is .Some(dp) {
+            s.duplicate_path = dp
+            s.duplicate_buf.resize_u8(wire_len, 0u8)
+            let _ = std.slice.copy_bytes(mut s.duplicate_buf.slice_mut(0u64, 24u64), out[0u64..24u64])
+            s.duplicate_buf[1u64] = dp
+            let aad2: [u8; 24] = aad
+            aad2[1u64] = dp
+            let _ = crypto.seal_into(common.conn_id, common.seq, 1u8, aad2, s.repair_plain_buf.view_range(0u64, sym_len), mut s.duplicate_buf.slice_mut(24u64, wire_len))
+        }
+        let _ = crypto.seal_into(common.conn_id, common.seq, 1u8, aad, s.repair_plain_buf.view_range(0u64, sym_len), mut out[24u64..wire_len])
+    } else if dup_path is .Some(dp) {
+        s.duplicate_path = dp
+        s.duplicate_buf.resize_u8(wire_len, 0u8)
+        let _ = std.slice.copy_bytes(mut s.duplicate_buf.slice_mut(0u64, wire_len), out[0u64..wire_len])
+        s.duplicate_buf[1u64] = dp
+    }
+    if r.reactive { s.stats.repairs_coded_arq_sent += 1u64 } else { s.stats.repairs_proactive_sent += 1u64 }
+    s.pacer.on_sent(now_us, wire_len + 28u64)
+    .Some((path_id, wire_len))
+}
+
+// ============================================================================
+// INPUT PATH
+// ============================================================================
+
+@inline
+pub fn Session.on_datagram(mut s: Session, now_us: u64, dgram: [u8]) -> bool {
+    let .Some(common) = wavey_rt.wire.CommonHeader.decode(dgram) else { return false }
+    if common.conn_id != s.cfg.local_conn_id { return false }
+    match common.pkt_type {
+        .SourceData => s.on_source_data(now_us, common, dgram),
+        .CodedRepair => s.on_coded_repair(now_us, common, dgram),
+        .Feedback => s.on_feedback(now_us, common, dgram),
+        .PathProbe => {
+            if common.flags == 0u8 && common.seq >= 50u32 && common.seq < 10_000_000u32 {
+                s.rtt.sync_from_peer(common.seq.to_u64(), common.timestamp_us.to_u64())
+            }
+            true
+        },
+        .Handshake | .Close => true,
+    }
+}
+
+@cold
+priv fn Session.on_source_data_collision_decrypt(
+    mut s: Session,
+    now_us: u64,
+    seq: u32,
+    meta: wavey_rt.fec.SourceMeta,
+    plen: u64,
+    is_rexmit: bool,
+    aad: [u8],
+    sealed: [u8],
+    sh: wavey_rt.wire.SourceHeader,
+    common: wavey_rt.wire.CommonHeader,
+) -> bool {
+    let fallback_plain: [u8; 1456] = [0u8; 1456]
+    let .Some(crypto) = s.cfg.crypto else { return false }
+    if !crypto.open_into(s.cfg.local_conn_id, seq, 0u8, aad, sealed, mut fallback_plain[0u64..plen]) {
+        return false
+    }
+    if !is_rexmit {
+        s.last_echo_ts_us = seq
+        s.last_echo_rx_us = now_us
+        s.last_rx_path = common.path_id
+        if sh.frag_idx == 0u16 || !s.playout.is_initialized() {
+            s.playout.observe(now_us, common.timestamp_us)
+        }
+    }
+    s.stats.pkts_recv += 1u64
+    s.stats.bytes_recv += plen
+    s.fb_pkts_since += 1u32
+    let inserted: bool = s.insert_rcv_packet(now_us, seq, meta, fallback_plain[0u64..plen], false, is_rexmit)
+    let cached_belated: bool = if !inserted && s.rcv_init && wavey_rt.fec.seq_lt(seq, s.rcv_start) {
+        s.cache_belated_for_fec(seq, meta, fallback_plain[0u64..plen], false, is_rexmit)
+    } else { false }
+    if (inserted || cached_belated) && s.fec_dec.active_pivots() > 0u64 {
+        let rec_meta = std.mem.take(mut s.fec_recovered_meta)
+        let rec_slab = std.mem.take(mut s.fec_recovered_slab)
+        rec_meta.clear()
+        rec_slab.clear()
+        let idx: u64 = seq.to_u64() & s.rcv_mask
+        let ci: u64 = idx >> CHUNK_SHIFT
+        let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+        let _ = s.fec_dec.on_source_received(seq, meta, s.rcv_slab.chunks[ci].view_range(off, off + plen)) { rseq, rmeta, rpay =>
+            let roff: u64 = rec_slab.len()
+            rec_slab.push_bytes(rpay)
+            rec_meta.push(FecRecMeta { seq: rseq, meta: rmeta, off: roff, len: rpay.len })
+        }
+        s.fec_recovered_meta = move rec_meta
+        s.fec_recovered_slab = move rec_slab
+        s.drain_fec_recovered(now_us)
+    }
+    if s.fb_pending_immediate || s.fb_pkts_since >= FAST_FEEDBACK_PKTS {
+        s.emit_feedback(now_us, s.fb_pending_immediate)
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn Session.on_source_data(mut s: Session, now_us: u64, common: wavey_rt.wire.CommonHeader, dgram: [u8]) -> bool {
+    let .Some(sh) = wavey_rt.wire.SourceHeader.decode_with_common(common, dgram) else { return false }
+    let plen: u64 = common.payload_len.to_u64()
+    if sh.frag_idx >= sh.frag_count || plen > s.cfg.max_payload || plen > wavey_rt.fec.MAX_PAYLOAD_LEN {
+        return false
+    }
+    let encrypted: bool = s.cfg.crypto is .Some(_)
+    let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
+    if 24u64 + plen + tag_len > dgram.len { return false }
+
+    s.ensure_rcv_init()
+    let seq: u32 = common.seq
+    let is_rexmit: bool = sh.is_retransmitted()
+    let meta = sh.to_source_meta()
+    let in_place_slab: bool = false
+
+    if s.cfg.crypto is .Some(crypto) {
+        let sealed = dgram[24u64..24u64 + plen + tag_len]
+        let pre_idx: u64 = seq.to_u64() & s.rcv_mask
+        let direct_aad: bool = (dgram[0u64] & 1u8) == 0u8
+        let aad_fix: [u8; 24] = [0u8; 24]
+        if !direct_aad {
+            std.bytes.store_u64_le_slice(mut aad_fix, 0u64, std.bytes.load_u64_le(dgram, 0u64) & ~1u64)
+            std.bytes.store_u64_le_slice(mut aad_fix, 8u64, std.bytes.load_u64_le(dgram, 8u64))
+            std.bytes.store_u64_le_slice(mut aad_fix, 16u64, std.bytes.load_u64_le(dgram, 16u64))
+        }
+        let aad: [u8] = if direct_aad { dgram[0u64..24u64] } else { aad_fix }
+        // Single-pass zero-copy decrypt straight into rcv_slab when slot has no live payload!
+        // `open_into` verifies the 16-byte GCM tag BEFORE writing any byte to `out`, so failed
+        // auth leaves `rcv_slab` completely untouched.
+        if !s.rcv_slots[pre_idx].has_payload && plen > 0u64 {
+            let (ci, off) = s.rcv_slab.ensure_chunk(pre_idx)
+            if !crypto.open_into(s.cfg.local_conn_id, seq, 0u8, aad, sealed, mut s.rcv_slab.chunks[ci].slice_mut(off, off + plen)) {
+                return false
+            }
+            in_place_slab = true
+        } else {
+            return s.on_source_data_collision_decrypt(now_us, seq, meta, plen, is_rexmit, aad, sealed, sh, common)
+        }
+    }
+
+    if !is_rexmit {
+        s.last_echo_ts_us = seq
+        s.last_echo_rx_us = now_us
+        s.last_rx_path = common.path_id
+        if sh.frag_idx == 0u16 || !s.playout.is_initialized() {
+            s.playout.observe(now_us, common.timestamp_us)
+        }
+    }
+    s.stats.pkts_recv += 1u64
+    s.stats.bytes_recv += plen
+    s.fb_pkts_since += 1u32
+
+    let inserted: bool = if in_place_slab {
+        s.insert_rcv_packet_already_in_slab(now_us, seq, meta, plen, false, is_rexmit)
+    } else {
+        s.insert_rcv_packet(now_us, seq, meta, dgram[24u64..24u64 + plen], false, is_rexmit)
+    }
+    let cached_belated: bool = if !inserted && s.rcv_init && wavey_rt.fec.seq_lt(seq, s.rcv_start) {
+        if in_place_slab {
+            s.cache_belated_already_in_slab(seq, meta, plen, false, is_rexmit)
+        } else {
+            s.cache_belated_for_fec(seq, meta, dgram[24u64..24u64 + plen], false, is_rexmit)
+        }
+    } else { false }
+
+    if (inserted || cached_belated) && s.fec_dec.active_pivots() > 0u64 {
+        let rec_meta = std.mem.take(mut s.fec_recovered_meta)
+        let rec_slab = std.mem.take(mut s.fec_recovered_slab)
+        rec_meta.clear()
+        rec_slab.clear()
+        let idx: u64 = seq.to_u64() & s.rcv_mask
+        let ci: u64 = idx >> CHUNK_SHIFT
+        let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+        let _ = s.fec_dec.on_source_received(seq, meta, s.rcv_slab.chunks[ci].view_range(off, off + plen)) { rseq, rmeta, rpay =>
+            let roff: u64 = rec_slab.len()
+            rec_slab.push_bytes(rpay)
+            rec_meta.push(FecRecMeta { seq: rseq, meta: rmeta, off: roff, len: rpay.len })
+        }
+        s.fec_recovered_meta = move rec_meta
+        s.fec_recovered_slab = move rec_slab
+        s.drain_fec_recovered(now_us)
+    }
+
+    if s.fb_pending_immediate || s.fb_pkts_since >= FAST_FEEDBACK_PKTS {
+        s.emit_feedback(now_us, s.fb_pending_immediate)
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Session.drain_fec_recovered(mut s: Session, now_us: u64) {
+    let n: u64 = s.fec_recovered_meta.len()
+    for i in 0u64..n {
+        let rm = s.fec_recovered_meta[i]
+        let idx: u64 = rm.seq.to_u64() & s.rcv_mask
+        // Copy via temporary staging slice from fec_recovered_slab
+        if s.insert_rcv_packet_from_fec_slab(now_us, rm.seq, rm.meta, rm.off, rm.len) {
+            s.stats.pkts_fec_recovered += 1u64
+        } else if s.rcv_init && wavey_rt.fec.seq_lt(rm.seq, s.rcv_start) {
+            let _ = s.cache_belated_from_fec_slab(rm.seq, rm.meta, rm.off, rm.len)
+        }
+        let _ = idx
+    }
+    s.fec_recovered_meta.clear()
+    s.fec_recovered_slab.clear()
+}
+
+@overflow(wrap)
+priv fn Session.on_coded_repair(mut s: Session, now_us: u64, common: wavey_rt.wire.CommonHeader, dgram: [u8]) -> bool {
+    let .Some(rh) = wavey_rt.wire.RepairHeader.decode_with_common(common, dgram) else { return false }
+    let sym_len: u64 = common.payload_len.to_u64()
+    let encrypted: bool = s.cfg.crypto is .Some(_)
+    let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
+    if 24u64 + sym_len + tag_len > dgram.len || sym_len > wavey_rt.fec.MAX_SYMBOL_LEN { return false }
+    if rh.win_len == 0u16 || rh.win_len.to_u64() > wavey_rt.fec.MAX_WINDOW { return false }
+    s.ensure_rcv_init()
+
+    if s.cfg.crypto is .Some(crypto) {
+        if s.repair_plain_buf.len() < sym_len { s.repair_plain_buf.resize_u8(wavey_rt.fec.MAX_SYMBOL_LEN, 0u8) }
+        if !crypto.open_into(s.cfg.local_conn_id, common.seq, 1u8, dgram[0u64..24u64], dgram[24u64..24u64 + sym_len + tag_len], mut s.repair_plain_buf.slice_mut(0u64, sym_len)) {
+            return false
+        }
+    }
+
+    if !rh.is_reactive() {
+        if s.last_proactive_repair_us > 0u64 {
+            let dt: u64 = sat_sub_u64(now_us, s.last_proactive_repair_us)
+            if dt > 0u64 && dt <= 25_000u64 {
+                s.proactive_repair_gap_us = (s.proactive_repair_gap_us * 3u64 + dt) >> 2u64
+            }
+        }
+        s.last_proactive_repair_us = now_us
+    }
+    s.last_rx_path = common.path_id
+
+    let rcv_mask: u64 = s.rcv_mask
+    let expire_floor: u32 = s.rcv_start - s.fec_keep_back().to_u32()
+    let rec_meta = std.mem.take(mut s.fec_recovered_meta)
+    let rec_slab = std.mem.take(mut s.fec_recovered_slab)
+    let dec = std.mem.replace(mut s.fec_dec, wavey_rt.fec.FecDecoder.empty())
+    rec_meta.clear()
+    rec_slab.clear()
+    if encrypted {
+        let _ = dec.on_repair_chunks(
+            rh.win_base, rh.win_len, rh.seed,
+            s.repair_plain_buf.view_range(0u64, sym_len),
+            s.rcv_slab.chunks.view_of(),
+            { seq =>
+                let idx: u64 = seq.to_u64() & rcv_mask
+                let sl = s.rcv_slots[idx]
+                if sl.occupied && sl.has_payload && !sl.dropped && sl.seq == seq {
+                    .Some(wavey_rt.fec.ChunkRef {
+                        chunk: (idx >> CHUNK_SHIFT).to_u16(),
+                        off: (idx & CHUNK_MASK) * SLOT_STRIDE,
+                        len: sl.data_len.to_u64(),
+                        meta: sl.meta,
+                    })
+                } else { .None }
+            },
+            { seq => wavey_rt.fec.seq_lt(seq, expire_floor) },
+            { rseq, rmeta, rpay =>
+                let roff: u64 = rec_slab.len()
+                rec_slab.push_bytes(rpay)
+                rec_meta.push(FecRecMeta { seq: rseq, meta: rmeta, off: roff, len: rpay.len })
+            },
+        )
+    } else {
+        let _ = dec.on_repair_chunks(
+            rh.win_base, rh.win_len, rh.seed,
+            dgram[24u64..24u64 + sym_len],
+            s.rcv_slab.chunks.view_of(),
+            { seq =>
+                let idx: u64 = seq.to_u64() & rcv_mask
+                let sl = s.rcv_slots[idx]
+                if sl.occupied && sl.has_payload && !sl.dropped && sl.seq == seq {
+                    .Some(wavey_rt.fec.ChunkRef {
+                        chunk: (idx >> CHUNK_SHIFT).to_u16(),
+                        off: (idx & CHUNK_MASK) * SLOT_STRIDE,
+                        len: sl.data_len.to_u64(),
+                        meta: sl.meta,
+                    })
+                } else { .None }
+            },
+            { seq => wavey_rt.fec.seq_lt(seq, expire_floor) },
+            { rseq, rmeta, rpay =>
+                let roff: u64 = rec_slab.len()
+                rec_slab.push_bytes(rpay)
+                rec_meta.push(FecRecMeta { seq: rseq, meta: rmeta, off: roff, len: rpay.len })
+            },
+        )
+    }
+    s.fec_dec = move dec
+    s.fec_recovered_meta = move rec_meta
+    s.fec_recovered_slab = move rec_slab
+    s.drain_fec_recovered(now_us)
+    true
+}
+
+@inline(always)
+priv fn Session.fec_keep_back(s: Session) -> u64 {
+    min_u64(s.cfg.fec_window.to_u64(), s.ring_slots >> 2u64)
+}
+
+priv fn Session.hole_contains(s: Session, key: u64) -> bool {
+    if s.holes.contains(key) { return true }
+    if s.holes_max_span == 0u64 { return false }
+    let lo: u64 = sat_sub_u64(key, s.holes_max_span)
+    let found: bool = false
+    s.holes.for_each_range(std.Bound.Included(lo), std.Bound.Included(key)) { _, h =>
+        if key <= h.end { found = true }
+    }
+    found
+}
+
+priv fn Session.take_hole(mut s: Session, key: u64) -> Option<Hole> {
+    if s.holes.remove(key) is .Some(h) {
+        if key < h.end {
+            s.holes.insert(key + 1u64, h)
+        }
+        s.holes_due_dirty = true
+        return .Some(h)
+    }
+    if s.holes_max_span == 0u64 { return .None }
+    let lo: u64 = sat_sub_u64(key, s.holes_max_span)
+    let found_start: u64 = 0u64
+    let found_hole = Hole { end: 0u64, detected_us: 0u64, last_nak_us: 0u64, deadline_us: 0i64, naks_sent: 0u16, is_outage: false }
+    let has_found: bool = false
+    s.holes.for_each_range(std.Bound.Included(lo), std.Bound.Included(key)) { st, h =>
+        found_start = st
+        found_hole = h
+        has_found = true
+    }
+    if !has_found || key > found_hole.end { return .None }
+    let _ = s.holes.remove(found_start)
+    if found_start < key {
+        s.holes.insert(found_start, Hole { end: key - 1u64, ..found_hole })
+    }
+    if key < found_hole.end {
+        s.holes.insert(key + 1u64, found_hole)
+    }
+    s.holes_due_dirty = true
+    .Some(found_hole)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Session.unwrap_rcv_seq(mut s: Session, seq: u32) -> u64 {
+    let delta: i64 = (seq - s.rcv_unwrap_base_seq).to_i32().to_i64()
+    let out: u64 = (s.rcv_unwrap_base_u64.to_i64() + delta).to_u64()
+    if delta > 65_536i64 {
+        s.rcv_unwrap_base_seq = seq
+        s.rcv_unwrap_base_u64 = out
+    }
+    out
+}
+
+@inline(always)
+priv fn Session.reorder_wait_us(s: Session) -> u64 {
+    if s.observed_reorder_us > 0u64 {
+        let max_wait: u64 = min_u64(s.cfg.latency_us >> 2u64, 28_000u64)
+        let rtt_jit: u64 = min_u64(s.rtt.rttvar_us().to_u64() * 3u64, 20_000u64)
+        min_u64(max_u64((s.observed_reorder_us * 5u64) / 4u64 + 1_000u64, rtt_jit), max_wait)
+    } else { 0u64 }
+}
+
+priv fn Session.flush_pending_fec_losses(mut s: Session, now_us: u64) {
+    while s.pending_fec_losses.front() is .Some(item) {
+        if item.0 > now_us { break }
+        let .Some((_, seq)) = s.pending_fec_losses.pop_front() else { break }
+        let idx: u64 = seq.to_u64() & s.rcv_mask
+        let sl = s.rcv_slots[idx]
+        if sl.occupied && sl.seq == seq && sl.fec_credit_pending {
+            s.rcv_slots[idx].fec_credit_pending = false
+            s.rcv_slots[idx].fec_loss_confirmed = true
+            s.win_net_lost += 1i32
+        }
+    }
+}
+
+priv fn Session.note_reordered_original(mut s: Session, now_us: u64, detected_us: u64, undo_confirmed_loss: bool) {
+    let reord: u64 = sat_sub_u64(now_us, detected_us)
+    if reord < 80_000u64 {
+        let clamped: u64 = min_u64(reord, 28_000u64)
+        if clamped > s.recent_reorder_max_us { s.recent_reorder_max_us = clamped }
+        if clamped > s.observed_reorder_us { s.observed_reorder_us = clamped }
+    }
+    if undo_confirmed_loss {
+        s.win_net_lost = if s.win_net_lost - 1i32 < -256i32 { -256i32 } else { s.win_net_lost - 1i32 }
+        s.win_false_lost += 1u32
+        if s.win_net_lost <= 0i32 && s.win_false_lost >= 4u32 {
+            s.rcv_loss_ppm = s.rcv_loss_ppm >> 1u32
+            if s.win_false_lost >= 8u32 && s.rcv_loss_ppm < 20_000u32 {
+                s.rcv_loss_ppm = 0u32
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Session.reclaim_rcv_chunks(mut s: Session) {
+    let target: u32 = s.rcv_start - (s.fec_keep_back() + CHUNK_SLOTS).to_u32()
+    while wavey_rt.fec.seq_lt(s.rcv_reclaim_seq, target) {
+        let idx: u64 = s.rcv_reclaim_seq.to_u64() & s.rcv_mask
+        let sl = s.rcv_slots[idx]
+        if sl.has_payload && wavey_rt.fec.seq_lt(sl.seq, target) {
+            s.rcv_slots[idx].has_payload = false
+            s.rcv_slab.release(idx)
+        }
+        s.rcv_reclaim_seq = s.rcv_reclaim_seq + 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn Session.cache_belated_for_fec(mut s: Session, seq: u32, meta: wavey_rt.fec.SourceMeta, payload: [u8], fec_rec: bool, rexmit: bool) -> bool {
+    let age: u64 = (s.rcv_start - seq).to_u64()
+    if age == 0u64 || age > s.fec_keep_back() { return false }
+    let idx: u64 = seq.to_u64() & s.rcv_mask
+    let sl = s.rcv_slots[idx]
+    if sl.occupied && !wavey_rt.fec.seq_lt(sl.seq, seq) { return false }
+    let was_live: bool = sl.has_payload
+    s.rcv_slab.write(idx, payload, was_live)
+    s.rcv_slots[idx] = RcvSlot {
+        occupied: true, has_payload: true, dropped: false, fec_recovered: fec_rec,
+        fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: rexmit,
+        data_len: payload.len.to_u16(), seq: seq, meta: meta, hole_detected_us: 0u64,
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Session.cache_belated_already_in_slab(mut s: Session, seq: u32, meta: wavey_rt.fec.SourceMeta, plen: u64, fec_rec: bool, rexmit: bool) -> bool {
+    let age: u64 = (s.rcv_start - seq).to_u64()
+    if age == 0u64 || age > s.fec_keep_back() { return false }
+    let idx: u64 = seq.to_u64() & s.rcv_mask
+    let sl = s.rcv_slots[idx]
+    if sl.occupied && !wavey_rt.fec.seq_lt(sl.seq, seq) { return false }
+    let was_live: bool = sl.has_payload
+    if !was_live {
+        s.rcv_slab.live[idx >> CHUNK_SHIFT] += 1u16
+    }
+    s.rcv_slots[idx] = RcvSlot {
+        occupied: true, has_payload: true, dropped: false, fec_recovered: fec_rec,
+        fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: rexmit,
+        data_len: plen.to_u16(), seq: seq, meta: meta, hole_detected_us: 0u64,
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Session.cache_belated_from_fec_slab(mut s: Session, seq: u32, meta: wavey_rt.fec.SourceMeta, src_off: u64, plen: u64) -> bool {
+    let age: u64 = (s.rcv_start - seq).to_u64()
+    if age == 0u64 || age > s.fec_keep_back() { return false }
+    let idx: u64 = seq.to_u64() & s.rcv_mask
+    let sl = s.rcv_slots[idx]
+    if sl.occupied && !wavey_rt.fec.seq_lt(sl.seq, seq) { return false }
+    let was_live: bool = sl.has_payload
+    s.rcv_slab.write(idx, s.fec_recovered_slab.view_range(src_off, src_off + plen), was_live)
+    s.rcv_slots[idx] = RcvSlot {
+        occupied: true, has_payload: true, dropped: false, fec_recovered: true,
+        fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: false,
+        data_len: plen.to_u16(), seq: seq, meta: meta, hole_detected_us: 0u64,
+    }
+    true
+}
+
+/// Core metadata/window check + slab slot reservation for receive insert; returns `Some((idx, was_live))` if newly inserted.
+@inline
+@overflow(wrap)
+priv fn Session.insert_rcv_meta_and_post(
+    mut s: Session,
+    now_us: u64,
+    seq: u32,
+    meta: wavey_rt.fec.SourceMeta,
+    plen: u64,
+    fec_recovered: bool,
+    retransmitted: bool,
+) -> Option<(u64, bool)> {
+    if meta.frag_idx >= meta.frag_count || plen != meta.payload_len.to_u64() || plen > s.cfg.max_payload || (meta.flags & 0xf9u8) != 0u8 {
+        return .None
+    }
+    if !s.rcv_init {
+        s.rcv_init = true
+        s.rcv_reclaim_seq = s.rcv_start
+        s.rcv_highest = s.rcv_start - 1u32
+        s.win_start_us = now_us
+        if fec_recovered || retransmitted {
+            s.playout.observe(now_us, meta.timestamp_us)
+        }
+    }
+    if s.pending_fec_losses.len() > 0u64 {
+        s.flush_pending_fec_losses(now_us)
+    }
+
+    if !retransmitted && !fec_recovered {
+        let idx0: u64 = seq.to_u64() & s.rcv_mask
+        let sl0 = s.rcv_slots[idx0]
+        if sl0.occupied && sl0.seq == seq && (sl0.fec_credit_pending || sl0.fec_loss_confirmed) {
+            let was_conf: bool = sl0.fec_loss_confirmed
+            let det: u64 = sl0.hole_detected_us
+            s.rcv_slots[idx0].fec_credit_pending = false
+            s.rcv_slots[idx0].fec_loss_confirmed = false
+            s.note_reordered_original(now_us, det, was_conf)
+        }
+    }
+
+    if wavey_rt.fec.seq_lt(seq, s.rcv_start) {
+        s.stats.pkts_belated += 1u64
+        return .None
+    }
+    let off: u64 = (seq - s.rcv_start).to_u64()
+    if off >= (s.rcv_slots.len() >> 1u64) && s.buffered == 0u64 && !fec_recovered && sat_sub_u64(now_us, s.last_insert_us) >= s.cfg.latency_us {
+        s.stats.pkts_dropped += off
+        s.holes.clear()
+        s.holes_max_key = 0u64
+        s.holes_max_span = 0u64
+        s.holes_min_due_us = 0xffff_ffff_ffff_ffffu64
+        s.holes_due_dirty = false
+        s.nak_copies.clear()
+        s.pending_fec_losses.clear()
+        s.fec_dec.clear()
+        s.tail_armed = false
+        s.rcv_start = seq
+        s.rcv_reclaim_seq = seq
+        s.rcv_contig = seq
+        s.rcv_highest = seq - 1u32
+        s.rcv_unwrap_base_seq = seq
+        s.rcv_unwrap_base_u64 = 1u64 << 32u64
+        for ci in 0u64..s.rcv_slab.live.len() {
+            if s.rcv_slab.live[ci] > 0u16 {
+                let base: u64 = ci << CHUNK_SHIFT
+                for j in 0u64..CHUNK_SLOTS {
+                    s.rcv_slots[base + j].has_payload = false
+                }
+            }
+        }
+        s.rcv_slab.clear_all()
+        s.fb_pending_immediate = true
+    } else if off >= s.rcv_slots.len() {
+        s.stats.out_of_window += 1u64
+        return .None
+    }
+
+    let idx: u64 = seq.to_u64() & s.rcv_mask
+    let existing = s.rcv_slots[idx]
+    if existing.occupied && existing.seq == seq {
+        s.stats.pkts_dup += 1u64
+        return .None
+    }
+    let was_live: bool = existing.has_payload
+    s.rcv_slots[idx] = RcvSlot {
+        occupied: true, has_payload: true, dropped: false, fec_recovered: fec_recovered,
+        fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: retransmitted,
+        data_len: plen.to_u16(), seq: seq, meta: meta, hole_detected_us: 0u64,
+    }
+    s.buffered += 1u64
+    s.last_insert_us = now_us
+
+    if wavey_rt.fec.seq_lt(s.rcv_highest, seq) {
+        let rem: u32 = (meta.frag_count - 1u16 - meta.frag_idx).to_u32()
+        s.expected_tail_seq = seq + rem
+        s.tail_armed = rem > 0u32
+        s.tail_deadline_us = now_us + max_u64(TAIL_GRACE_US, s.reorder_wait_us())
+    }
+
+    if !s.holes.is_empty() {
+        let key: u64 = s.unwrap_rcv_seq(seq)
+        if key <= s.holes_max_key {
+            if s.take_hole(key) is .Some(h) {
+                if fec_recovered {
+                    s.rcv_slots[idx].hole_detected_us = h.detected_us
+                    if h.naks_sent == 0u16 && !h.is_outage {
+                        if s.observed_reorder_us > 0u64 {
+                            s.rcv_slots[idx].fec_credit_pending = true
+                            let confirm_at: u64 = h.detected_us + max_u64(s.reorder_wait_us(), 2_000u64)
+                            if s.pending_fec_losses.len() < s.rcv_slots.len() {
+                                s.pending_fec_losses.push_back((confirm_at, seq))
+                            }
+                        } else {
+                            s.rcv_slots[idx].fec_loss_confirmed = true
+                            s.win_net_lost += 1i32
+                        }
+                    }
+                } else if retransmitted {
+                    if h.naks_sent == 1u16 {
+                        let samp: u64 = sat_sub_u64(now_us, h.last_nak_us)
+                        if samp >= 50u64 && samp < 5_000_000u64 {
+                            s.rtt.update(samp)
+                        }
+                    }
+                } else {
+                    s.note_reordered_original(now_us, h.detected_us, h.naks_sent > 0u16 && !h.is_outage)
+                }
+            }
+        }
+    }
+
+    if s.observed_reorder_us > 0u64 && sat_sub_u64(now_us, s.last_reorder_decay_us) >= 1_000_000u64 {
+        s.observed_reorder_us = max_u64((s.observed_reorder_us * 3u64) >> 2u64, s.recent_reorder_max_us)
+        s.recent_reorder_max_us = 0u64
+        if s.observed_reorder_us < 200u64 { s.observed_reorder_us = 0u64 }
+        s.last_reorder_decay_us = now_us
+    }
+
+    if wavey_rt.fec.seq_lt(s.rcv_highest, seq) {
+        let expected_next: u32 = s.rcv_highest + 1u32
+        if seq != expected_next {
+            let gap: u32 = seq - expected_next
+            s.record_loss_gap(now_us, expected_next, gap, meta.timestamp_us)
+        } else {
+            s.record_loss_stats(now_us, 1u32, 0i32)
+        }
+        s.rcv_highest = seq
+        if s.tail_armed && !wavey_rt.fec.seq_lt(s.rcv_highest, s.expected_tail_seq) {
+            s.tail_armed = false
+            s.tail_deadline_us = 0xffff_ffff_ffff_ffffu64
+        }
+    }
+
+    loop {
+        let cidx: u64 = s.rcv_contig.to_u64() & s.rcv_mask
+        let cs = s.rcv_slots[cidx]
+        if cs.occupied && cs.seq == s.rcv_contig {
+            s.rcv_contig = s.rcv_contig + 1u32
+        } else {
+            break
+        }
+    }
+    .Some((idx, was_live))
+}
+
+@inline
+priv fn Session.insert_rcv_packet(mut s: Session, now_us: u64, seq: u32, meta: wavey_rt.fec.SourceMeta, payload: [u8], fec_rec: bool, rexmit: bool) -> bool {
+    let .Some((idx, was_live)) = s.insert_rcv_meta_and_post(now_us, seq, meta, payload.len, fec_rec, rexmit) else { return false }
+    s.rcv_slab.write(idx, payload, was_live)
+    true
+}
+
+@inline
+priv fn Session.insert_rcv_packet_already_in_slab(mut s: Session, now_us: u64, seq: u32, meta: wavey_rt.fec.SourceMeta, plen: u64, fec_rec: bool, rexmit: bool) -> bool {
+    let .Some((idx, was_live)) = s.insert_rcv_meta_and_post(now_us, seq, meta, plen, fec_rec, rexmit) else { return false }
+    if !was_live {
+        s.rcv_slab.live[idx >> CHUNK_SHIFT] += 1u16
+    }
+    true
+}
+
+@inline
+priv fn Session.insert_rcv_packet_from_fec_slab(mut s: Session, now_us: u64, seq: u32, meta: wavey_rt.fec.SourceMeta, src_off: u64, plen: u64) -> bool {
+    let .Some((idx, was_live)) = s.insert_rcv_meta_and_post(now_us, seq, meta, plen, true, false) else { return false }
+    s.rcv_slab.write(idx, s.fec_recovered_slab.view_range(src_off, src_off + plen), was_live)
+    true
+}
+
+@overflow(wrap)
+priv fn Session.record_loss_gap(mut s: Session, now_us: u64, first_missing: u32, count_in: u32, ref_ts32: u32) {
+    let count: u32 = min_u64(count_in.to_u64(), s.rcv_slots.len()).to_u32()
+    let outage_thresh: u32 = max_u64(s.cfg.fec_window.to_u64(), 48u64).to_u32()
+    let is_outage: bool = count > outage_thresh
+    if is_outage {
+        s.record_loss_stats(now_us, 1u32, 0i32)
+    } else {
+        s.record_loss_stats(now_us, count + 1u32, 0i32)
+        if s.observed_reorder_us < 1_000u64 && count <= 16u32 {
+            let bs: u32 = count * 256u32
+            s.rcv_burst_fp8 = ((s.rcv_burst_fp8.to_u32() * 7u32 + bs) >> 3u32).to_u16()
+        }
+    }
+    let deadline: i64 = s.playout.delivery_time_us(ref_ts32)
+    let proactive_active: bool = s.last_proactive_repair_us > 0u64 && sat_sub_u64(now_us, s.last_proactive_repair_us) < 100_000u64
+    let reorder_wait: u64 = s.reorder_wait_us()
+    let fec_wait: u64 = if proactive_active {
+        let srtt: u64 = s.rtt.srtt_us().to_u64()
+        let rttvar: u64 = s.rtt.rttvar_us().to_u64()
+        let arq_slack: i64 = (deadline - now_us.to_i64()) - (srtt + 2u64 * rttvar + 6_000u64).to_i64()
+        let gap: u64 = s.proactive_repair_gap_us
+        if s.cfg.delivery_mode == .Immediate {
+            let want: u64 = clamp_u64(gap * 2u64, 600u64, 8_000u64)
+            if arq_slack > 0i64 { min_u64(want, arq_slack.to_u64()) } else { min_u64(want, 3_500u64) }
+        } else if arq_slack > 0i64 {
+            min_u64(clamp_u64((gap * 3u64) >> 1u64, 3_000u64, 8_000u64), arq_slack.to_u64())
+        } else {
+            clamp_u64(srtt / 12u64, 1_500u64, 3_500u64)
+        }
+    } else { 0u64 }
+    let hold_us: u64 = max_u64(reorder_wait, fec_wait)
+    let first_nak_at: u64 = now_us + hold_us
+    let first_key: u64 = s.unwrap_rcv_seq(first_missing)
+    let i: u64 = 0u64
+    let cnt: u64 = count.to_u64()
+    while i < cnt {
+        let end_off: u64 = min_u64(i + 2048u64, cnt) - 1u64
+        let start_k: u64 = first_key + i
+        let end_k: u64 = first_key + end_off
+        let span_k: u64 = end_k - start_k
+        if end_k > s.holes_max_key { s.holes_max_key = end_k }
+        if span_k > s.holes_max_span { s.holes_max_span = span_k }
+        s.holes.insert(start_k, Hole {
+            end: end_k,
+            detected_us: now_us,
+            last_nak_us: first_nak_at,
+            deadline_us: deadline,
+            naks_sent: 0u16,
+            is_outage: is_outage,
+        })
+        i += 2048u64
+    }
+    if hold_us == 0u64 { s.fb_pending_immediate = true }
+    s.holes_due_dirty = true
+}
+
+@inline
+@overflow(wrap)
+priv fn Session.record_loss_stats(mut s: Session, now_us: u64, expected_inc: u32, lost_inc: i32) {
+    s.win_expected += expected_inc
+    s.win_net_lost += lost_inc
+    let net_lost: u32 = if s.win_net_lost > 0i32 { s.win_net_lost.to_u32() } else { 0u32 }
+    if s.rcv_loss_ppm == 0u32 && net_lost > 0u32 && s.observed_reorder_us == 0u64 && s.win_false_lost == 0u32 {
+        let elapsed: u64 = sat_sub_u64(now_us, s.win_start_us)
+        if (s.win_expected >= 32u32 && elapsed >= 1_500u64) || (net_lost >= 2u32 && s.win_expected >= 16u32 && elapsed >= 3_000u64) {
+            let samp: u32 = min_u64((net_lost.to_u64() * 1_000_000u64) / s.win_expected.to_u64(), 1_000_000u64).to_u32()
+            s.rcv_loss_ppm = if samp > 5_000u32 { samp } else { 5_000u32 }
+            s.clean_windows = 0u16
+            s.fb_pending_immediate = true
+        }
+    }
+    let bursty: bool = s.rcv_burst_fp8 >= 448u16
+    let win_target: u32 = if s.observed_reorder_us > 0u64 || net_lost > 0u32 || bursty { 256u32 } else { 128u32 }
+    let min_win_us: u64 = if s.observed_reorder_us > 0u64 { max_u64(s.reorder_wait_us(), 8_000u64) } else { 0u64 }
+    if s.win_expected >= win_target && sat_sub_u64(now_us, s.win_start_us) >= min_win_us {
+        let samp: u64 = min_u64((net_lost.to_u64() * 1_000_000u64) / s.win_expected.to_u64(), 1_000_000u64)
+        if samp > 0u64 {
+            s.clean_windows = 0u16
+            let cur: u64 = s.rcv_loss_ppm.to_u64()
+            s.rcv_loss_ppm = if samp > cur { ((cur + samp) >> 1u64).to_u32() } else { ((cur * 7u64 + samp) >> 3u64).to_u32() }
+        } else {
+            if s.clean_windows < 65535u16 { s.clean_windows += 1u16 }
+            let hold: u16 = if bursty { 5u16 } else { 3u16 }
+            let cur: u64 = s.rcv_loss_ppm.to_u64()
+            if s.clean_windows <= hold {
+                s.rcv_loss_ppm = ((cur * 7u64) >> 3u64).to_u32()
+            } else if s.clean_windows <= hold + 2u16 {
+                s.rcv_loss_ppm = ((cur * 3u64) >> 2u64).to_u32()
+            } else if s.clean_windows <= hold + 4u16 {
+                s.rcv_loss_ppm = (cur >> 1u64).to_u32()
+            } else {
+                let v: u32 = (cur >> 2u64).to_u32()
+                s.rcv_loss_ppm = if v < 1_500u32 { 0u32 } else { v }
+            }
+            if s.rcv_burst_fp8 > 256u16 && s.clean_windows >= hold {
+                let cb: u32 = s.rcv_burst_fp8.to_u32()
+                s.rcv_burst_fp8 = if s.clean_windows >= hold + 3u16 {
+                    ((cb * 3u32 + 256u32) >> 2u32).to_u16()
+                } else {
+                    ((cb * 7u32 + 256u32) >> 3u32).to_u16()
+                }
+            }
+        }
+        let wt_neg: i32 = 0i32 - win_target.to_i32()
+        if s.win_net_lost > 0i32 { s.win_net_lost = 0i32 }
+        if s.win_net_lost < wt_neg { s.win_net_lost = wt_neg }
+        s.win_expected = 0u32
+        s.win_false_lost = 0u32
+        s.win_start_us = now_us
+    }
+}
+
+@overflow(wrap)
+priv fn Session.on_feedback(mut s: Session, now_us: u64, common: wavey_rt.wire.CommonHeader, dgram: [u8]) -> bool {
+    let plen: u64 = common.payload_len.to_u64()
+    let encrypted: bool = s.cfg.crypto is .Some(_)
+    let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
+    if 16u64 + plen + tag_len > dgram.len || plen > 640u64 { return false }
+
+    let fb_dec: [u8; 640] = [0u8; 640]
+    if s.cfg.crypto is .Some(crypto) {
+        if !crypto.open_into(s.cfg.local_conn_id, common.seq, 2u8, dgram[0u64..16u64], dgram[16u64..16u64 + plen + tag_len], mut fb_dec[0u64..plen]) {
+            return false
+        }
+    }
+
+    let fb_opt: Option<wavey_rt.wire.FeedbackHead> = if encrypted {
+        wavey_rt.wire.decode_feedback_into(fb_dec[0u64..plen], mut s.fb_naks_rx)
+    } else {
+        wavey_rt.wire.decode_feedback_into(dgram[16u64..16u64 + plen], mut s.fb_naks_rx)
+    }
+    let .Some(fb) = fb_opt else { return false }
+    s.stats.feedback_recv += 1u64
+    if s.snd_slots.len() == 0u64 { return true }
+
+    let echo_seq: u32 = fb.echo_ts_us
+    let eslot = s.snd_slots[echo_seq.to_u64() & s.snd_mask]
+    if eslot.occupied && eslot.seq == echo_seq && eslot.rexmits == 0u16 && eslot.last_tx_us > 0u64 {
+        let raw_rtt: u64 = sat_sub_u64(now_us, eslot.last_tx_us)
+        if raw_rtt < 10_000_000u64 {
+            let samp: u64 = sat_sub_u64(raw_rtt, fb.echo_delay_us.to_u64())
+            if samp >= 50u64 {
+                s.rtt.update(samp)
+                s.paths.update_rtt(common.path_id, samp)
+                if s.last_rtt_sync_us == 0u64 || sat_sub_u64(now_us, s.last_rtt_sync_us) >= 200_000u64 {
+                    s.queue_rtt_sync(now_us)
+                }
+            }
+        }
+    }
+    s.peer_loss_ppm = fb.loss_ppm
+    s.peer_burst_fp8 = fb.burst_fp8
+    s.paths.update_loss(common.path_id, fb.loss_ppm)
+
+    while wavey_rt.fec.seq_lt(s.snd_first, fb.ack_seq) && s.snd_first != s.snd_next_new {
+        let fidx: u64 = s.snd_first.to_u64() & s.snd_mask
+        if s.snd_slots[fidx].occupied {
+            s.snd_slots[fidx].occupied = false
+            s.snd_slab.release(fidx)
+        }
+        s.snd_first = s.snd_first + 1u32
+    }
+    if s.snd_first == s.snd_next_new { s.snd_tail_open = false }
+    if s.fb_naks_rx.len() > 0u64 { s.snd_tail_last_us = now_us }
+
+    if s.fb_naks_rx.len() == 0u64 { return true }
+
+    let srtt_h: u64 = s.rtt.srtt_for_holdoff().to_u64()
+    let holdoff: u64 = max_u64(min_u64((srtt_h * 17u64) / 20u64, sat_sub_u64(srtt_h, 3_000u64)), 500u64)
+    let srtt: u64 = s.rtt.srtt_us().to_u64()
+    let late_limit: u64 = s.cfg.latency_us + (srtt >> 2u64) + s.rtt.rttvar_us().to_u64() + 2_000u64
+    let tight: bool = s.cfg.latency_us <= srtt * 2u64 + 5_000u64
+    let last_chance_round: i64 = (((srtt * 3u64) >> 1u64) + 5_000u64).to_i64()
+    let burst_parity_round: i64 = (srtt * 2u64 + 15_000u64).to_i64()
+    let copy_gap: u64 = clamp_u64(srtt >> 4u64, 1_000u64, 5_000u64)
+
+    s.eligible_scratch.clear()
+    for ni in 0u64..s.fb_naks_rx.len() {
+        let nr = s.fb_naks_rx[ni]
+        let span: u32 = (nr.hi - nr.lo) + 1u32
+        if span == 0u32 || span > 2048u32 { continue }
+        for off in 0u64..span.to_u64() {
+            let seq: u32 = nr.lo + off.to_u32()
+            if wavey_rt.fec.seq_lt(seq, s.snd_first) || !wavey_rt.fec.seq_lt(seq, s.snd_next_new) { continue }
+            let sl = s.snd_slots[seq.to_u64() & s.snd_mask]
+            if !sl.occupied || sl.seq != seq || sl.rexmit_queued { continue }
+            if sl.rexmits > 0u16 && sat_sub_u64(now_us, sl.last_tx_us) <= holdoff { continue }
+            if sat_sub_u64(now_us, sl.origin_us) > late_limit { continue }
+            let slack: i64 = (sl.origin_us + s.cfg.latency_us).to_i64() - now_us.to_i64()
+            let (prio, _) = wavey_rt.wire.Priority.from_flags(sl.meta.flags)
+            s.eligible_scratch.push(EligibleNak { seq: seq, prio: prio, repeat: sl.rexmits > 0u16, slack: slack })
+        }
+    }
+
+    let n_elig: u64 = s.eligible_scratch.len()
+    let gi: u64 = 0u64
+    while gi < n_elig {
+        let grp_start_seq: u32 = s.eligible_scratch[gi].seq
+        let grp_repeat: bool = s.eligible_scratch[gi].repeat
+        let gend: u64 = gi + 1u64
+        while gend < n_elig && gend - gi < 16u64 {
+            let e = s.eligible_scratch[gend]
+            let prev = s.eligible_scratch[gend - 1u64].seq
+            if e.repeat == grp_repeat && wavey_rt.fec.seq_lt(prev, e.seq) && (e.seq - prev) <= 3u32 && (e.seq - grp_start_seq) < 32u32 {
+                gend += 1u64
+            } else { break }
+        }
+        let k: u64 = gend - gi
+        let min_slack: i64 = 0x7fff_ffff_ffff_ffffi64
+        let top_prio = wavey_rt.wire.Priority.NonRef
+        for j in gi..gend {
+            let e = s.eligible_scratch[j]
+            if e.slack < min_slack { min_slack = e.slack }
+            if e.prio.to_u8() > top_prio.to_u8() { top_prio = e.prio }
+        }
+        let last_chance: bool = min_slack < last_chance_round
+        let win_base: u32 = s.eligible_scratch[gi].seq
+        let win_end: u32 = s.eligible_scratch[gend - 1u64].seq
+        let win_span: u32 = (win_end - win_base) + 1u32
+
+        if k >= 2u64 && k <= 16u64 && win_span <= 32u32 && s.cfg.fec_mode != .Off {
+            let win_len: u16 = win_span.to_u16()
+            if grp_repeat && (last_chance || tight) && win_span.to_u64() <= k + 4u64 {
+                let extra: u64 = if s.peer_loss_ppm >= 35_000u32 && (last_chance || k >= 3u64) { 2u64 } else { 1u64 }
+                let n_syms: u64 = k + extra
+                for si in 0u64..n_syms {
+                    if s.snd_reactive_repairs.len() >= MAX_PENDING_REPAIRS { break }
+                    let seed: u16 = s.next_seed()
+                    let due: u64 = if si >= k && min_slack > copy_gap.to_i64() {
+                        now_us + copy_gap * (si - k + 1u64)
+                    } else { now_us }
+                    s.snd_reactive_repairs.push(PendingRepair { due_us: due, win_base: win_base, win_len: win_len, seed: seed, reactive: true, priority: top_prio })
+                }
+                for j in gi..gend {
+                    let sidx: u64 = s.eligible_scratch[j].seq.to_u64() & s.snd_mask
+                    s.snd_slots[sidx].last_tx_us = now_us
+                    if s.snd_slots[sidx].rexmits < 65535u16 { s.snd_slots[sidx].rexmits += 1u16 }
+                }
+            } else {
+                for j in gi..gend {
+                    let e = s.eligible_scratch[j]
+                    let sidx: u64 = e.seq.to_u64() & s.snd_mask
+                    s.snd_slots[sidx].last_tx_us = now_us
+                    s.snd_slots[sidx].rexmit_queued = true
+                    s.snd_rexmit.push_back(RexmitItem { due_us: now_us, seq: e.seq, priority: e.prio })
+                }
+                let bursty: bool = s.peer_burst_fp8 >= 448u16
+                let want_parity: bool = (last_chance && (tight || grp_repeat))
+                    || (s.peer_loss_ppm >= 30_000u32 && min_slack < burst_parity_round)
+                    || (bursty && k >= 3u64 && min_slack < burst_parity_round)
+                if want_parity {
+                    let parities: u64 = if last_chance && bursty && s.peer_burst_fp8 >= 1024u16 && k >= 4u64 {
+                        min_u64(clamp_u64(s.peer_burst_fp8.to_u64() >> 8u64, 2u64, 5u64), k)
+                    } else if (last_chance && s.peer_loss_ppm >= 150_000u32 && k >= 3u64) || (bursty && k >= 4u64 && s.peer_loss_ppm >= 30_000u32) || (last_chance && grp_repeat && k >= 3u64) {
+                        2u64
+                    } else { 1u64 }
+                    for pi in 0u64..parities {
+                        if s.snd_reactive_repairs.len() >= MAX_PENDING_REPAIRS { break }
+                        let seed: u16 = s.next_seed()
+                        let due: u64 = if min_slack > copy_gap.to_i64() { now_us + copy_gap * (pi + 1u64) } else { now_us }
+                        s.snd_reactive_repairs.push(PendingRepair { due_us: due, win_base: win_base, win_len: win_len, seed: seed, reactive: true, priority: top_prio })
+                    }
+                }
+            }
+        } else {
+            for j in gi..gend {
+                let e = s.eligible_scratch[j]
+                let sidx: u64 = e.seq.to_u64() & s.snd_mask
+                s.snd_slots[sidx].last_tx_us = now_us
+                s.snd_slots[sidx].rexmit_queued = true
+                s.snd_rexmit.push_back(RexmitItem { due_us: now_us, seq: e.seq, priority: e.prio })
+                if e.slack < last_chance_round && (e.repeat || tight) {
+                    let due: u64 = if e.slack > copy_gap.to_i64() { now_us + copy_gap } else { now_us }
+                    s.snd_copies.push_back(RexmitItem { due_us: due, seq: e.seq, priority: e.prio })
+                    if e.repeat && s.peer_loss_ppm >= 35_000u32 {
+                        let due2: u64 = if e.slack > (copy_gap * 2u64).to_i64() { now_us + copy_gap * 2u64 } else { due }
+                        s.snd_copies.push_back(RexmitItem { due_us: due2, seq: e.seq, priority: e.prio })
+                    }
+                }
+            }
+        }
+        gi = gend
+    }
+    true
+}
+
+// ============================================================================
+// TIMERS & FEEDBACK
+// ============================================================================
+
+@inline(always)
+priv fn Session.renak_interval_us(s: Session) -> u64 {
+    let srtt: u64 = s.rtt.srtt_for_renack().to_u64()
+    let rttvar: u64 = s.rtt.rttvar_us().to_u64()
+    let margin: u64 = clamp_u64(srtt / 20u64, 500u64, 2_500u64)
+    max_u64((srtt >> 1u64) + 2u64 * rttvar + margin, MIN_RENAK_US)
+}
+
+@inline(always)
+priv fn Session.hole_due_us(s: Session, h: Hole, iv: u64) -> u64 {
+    if h.naks_sent == 0u16 {
+        let rw: u64 = s.reorder_wait_us()
+        if rw > 0u64 { max_u64(h.last_nak_us, h.detected_us + rw) } else { h.last_nak_us }
+    } else {
+        let diff: i64 = h.deadline_us - h.last_nak_us.to_i64()
+        let left: u64 = if diff > 0i64 { diff.to_u64() } else { 0u64 }
+        let srtt: u64 = s.rtt.srtt_us().to_u64()
+        let slack: u64 = sat_sub_u64(left, srtt)
+        let tight_cap: u64 = if s.cfg.latency_us <= srtt * 2u64 + 5_000u64 && slack > MIN_RENAK_US {
+            max_u64(slack >> 1u64, MIN_RENAK_US)
+        } else { 0xffff_ffff_ffff_ffffu64 }
+        let capped_iv: u64 = min_u64(min_u64(iv, max_u64(left / 3u64, MIN_RENAK_US)), tight_cap)
+        h.last_nak_us + capped_iv
+    }
+}
+
+priv fn Session.refresh_hole_due_cache(mut s: Session, now_us: u64) {
+    if s.holes.is_empty() {
+        s.holes_min_due_us = 0xffff_ffff_ffff_ffffu64
+        s.holes_due_dirty = false
+        return
+    }
+    let iv: u64 = s.renak_interval_us()
+    let min_rtt: i64 = s.rtt.min_rtt_us().to_i64()
+    let rw: u64 = s.reorder_wait_us()
+    if !s.holes_due_dirty && s.holes_due_iv == iv && s.holes_due_min_rtt == min_rtt && s.holes_due_rw == rw && now_us < s.holes_min_due_us {
+        return
+    }
+    let best: u64 = 0xffff_ffff_ffff_ffffu64
+    s.holes.for_each { _, h =>
+        let due: u64 = s.hole_due_us(h, iv)
+        let eff: u64 = max_u64(now_us, due)
+        if eff.to_i64() + min_rtt <= h.deadline_us && due < best {
+            best = due
+        }
+    }
+    s.holes_min_due_us = best
+    s.holes_due_iv = iv
+    s.holes_due_min_rtt = min_rtt
+    s.holes_due_rw = rw
+    s.holes_due_dirty = false
+}
+
+priv fn Session.has_due_renak(mut s: Session, now_us: u64) -> bool {
+    if s.holes.is_empty() { return false }
+    s.refresh_hole_due_cache(now_us)
+    now_us >= s.holes_min_due_us
+}
+
+@inline(always)
+priv fn Session.feedback_due(s: Session) -> bool {
+    s.rcv_init && (s.fb_pkts_since != 0u32 || !s.holes.is_empty() || sat_sub_u64(s.next_fb_us, s.last_insert_us) <= 5u64 * FEEDBACK_INTERVAL_US)
+}
+
+priv fn Session.flush_nak_copies(mut s: Session, now_us: u64) {
+    s.naks_scratch.clear()
+    while s.nak_copies.front() is .Some(item) {
+        if item.0 > now_us { break }
+        let .Some((_, seq)) = s.nak_copies.pop_front() else { break }
+        let k: u64 = s.unwrap_rcv_seq(seq)
+        if !s.hole_contains(k) { continue }
+        let n_len: u64 = s.naks_scratch.len()
+        if n_len > 0u64 {
+            let last = s.naks_scratch[n_len - 1u64]
+            if wrap_add_u32(last.hi, 1u32) == seq && wrap_sub_u32(seq, last.lo) < 2048u32 {
+                s.naks_scratch[n_len - 1u64].hi = seq
+                continue
+            }
+        }
+        if s.naks_scratch.len() == wavey_rt.wire.MAX_FEEDBACK_NAKS {
+            s.queue_feedback_packet(now_us)
+            s.naks_scratch.clear()
+        }
+        s.naks_scratch.push(wavey_rt.wire.NakRange { lo: seq, hi: seq })
+    }
+    if s.naks_scratch.len() > 0u64 {
+        s.queue_feedback_packet(now_us)
+        s.naks_scratch.clear()
+    }
+}
+
+@overflow(wrap)
+pub fn Session.on_timer(mut s: Session, now_us: u64) {
+    if s.rtt_sync_pending && s.rtt.is_measured() && s.cfg.peer_conn_id != 0u32 {
+        s.queue_rtt_sync(now_us)
+    }
+    if s.tail_armed && now_us >= s.tail_deadline_us && s.rcv_init {
+        s.tail_armed = false
+        s.tail_deadline_us = 0xffff_ffff_ffff_ffffu64
+        if wavey_rt.fec.seq_lt(s.rcv_highest, s.expected_tail_seq) {
+            let first_miss: u32 = s.rcv_highest + 1u32
+            let count: u32 = (s.expected_tail_seq - first_miss) + 1u32
+            let ref_ts: u32 = s.rcv_slots[s.rcv_highest.to_u64() & s.rcv_mask].meta.timestamp_us
+            let dl_i: i64 = s.playout.delivery_time_us(ref_ts)
+            let dl: u64 = if dl_i > 0i64 { dl_i.to_u64() } else { 0u64 }
+            if count > 16u32 && now_us < dl {
+                s.tail_armed = true
+                s.tail_deadline_us = dl
+            } else if count.to_u64() <= s.rcv_slots.len() {
+                if count <= 16u32 { s.stats.tail_naks_triggered += count.to_u64() }
+                s.record_loss_gap(now_us, first_miss, count, ref_ts)
+                s.rcv_highest = s.expected_tail_seq
+            }
+        }
+    }
+    if s.pending_fec_losses.len() > 0u64 { s.flush_pending_fec_losses(now_us) }
+    if !s.holes.is_empty() { s.expire_head(now_us) }
+
+    if s.nak_copies.front() is .Some(front) {
+        if front.0 <= now_us {
+            s.flush_nak_copies(now_us)
+        }
+    }
+
+    let need_periodic: bool = s.feedback_due() && now_us >= s.next_fb_us
+    let need_renak: bool = s.has_due_renak(now_us)
+    if s.fb_pending_immediate || need_renak || need_periodic {
+        s.emit_feedback(now_us, s.fb_pending_immediate || need_renak)
+    }
+    if !s.holes.is_empty() {
+        s.refresh_hole_due_cache(now_us)
+    }
+}
+
+priv fn Session.emit_feedback(mut s: Session, now_us: u64, include_naks: bool) {
+    s.fb_pending_immediate = false
+    s.fb_pkts_since = 0u32
+    s.next_fb_us = now_us + FEEDBACK_INTERVAL_US
+
+    if include_naks && !s.holes.is_empty() {
+        let iv: u64 = s.renak_interval_us()
+        let srtt: u64 = s.rtt.srtt_us().to_u64()
+        let min_rtt: i64 = s.rtt.min_rtt_us().to_i64()
+        let rw: u64 = s.reorder_wait_us()
+        let tight_budget: bool = s.cfg.latency_us <= srtt * 2u64 + 5_000u64
+        let tight_copy: bool = s.cfg.latency_us <= srtt * 3u64 + 10_000u64
+        let copy_gap: u64 = min_u64(clamp_u64(srtt / 20u64, 1_000u64, 5_000u64), max_u64(srtt >> 1u64, 200u64))
+
+        s.hole_keys_scratch.clear()
+        s.holes.for_each { k, h =>
+            if now_us.to_i64() + min_rtt <= h.deadline_us {
+                let due_at: u64 = if h.naks_sent == 0u16 {
+                    if rw > 0u64 { max_u64(h.last_nak_us, h.detected_us + rw) } else { h.last_nak_us }
+                } else {
+                    let diff: i64 = h.deadline_us - h.last_nak_us.to_i64()
+                    let left: u64 = if diff > 0i64 { diff.to_u64() } else { 0u64 }
+                    let slack: u64 = sat_sub_u64(left, srtt)
+                    let tc: u64 = if tight_budget && slack > MIN_RENAK_US { max_u64(slack >> 1u64, MIN_RENAK_US) } else { 0xffff_ffff_ffff_ffffu64 }
+                    h.last_nak_us + min_u64(min_u64(iv, max_u64(left / 3u64, MIN_RENAK_US)), tc)
+                }
+                if now_us >= due_at {
+                    s.hole_keys_scratch.push(k)
+                }
+            }
+        }
+
+        if s.hole_keys_scratch.len() > 0u64 {
+            let sent_any: bool = false
+            let ki: u64 = 0u64
+            for _pkt in 0u64..4u64 {
+                s.naks_scratch.clear()
+                while ki < s.hole_keys_scratch.len() && s.naks_scratch.len() < wavey_rt.wire.MAX_FEEDBACK_NAKS {
+                    let k: u64 = s.hole_keys_scratch[ki]
+                    ki += 1u64
+                    if s.holes.get_cloned(k) is .Some(h0) {
+                        let h = h0
+                        let seq: u32 = wrap_add_u32(s.rcv_unwrap_base_seq, wrap_sub_u64(k, s.rcv_unwrap_base_u64).to_u32())
+                        let count: u32 = (h.end - k + 1u64).to_u32()
+                        if h.naks_sent == 0u16 && !h.is_outage {
+                            s.win_net_lost += count.to_i32()
+                        }
+                        h.last_nak_us = now_us
+                        if h.naks_sent < 65535u16 { h.naks_sent += 1u16 }
+                        let cur_naks: u16 = h.naks_sent
+                        let _ = s.holes.replace(k, h)
+                        if tight_copy {
+                            let copies: u64 = if (cur_naks >= 2u16 && s.rcv_loss_ppm >= 35_000u32) || (s.rcv_burst_fp8 >= 768u16 && s.rcv_loss_ppm >= 20_000u32) {
+                                2u64
+                            } else {
+                                1u64
+                            }
+                            for c in 1u64..(copies + 1u64) {
+                                let rem_cap: u64 = sat_sub_u64(256u64, s.nak_copies.len())
+                                let lim: u64 = min_u64(count.to_u64(), rem_cap)
+                                for i in 0u64..lim {
+                                    s.nak_copies.push_back((now_us + copy_gap * c, wrap_add_u32(seq, i.to_u32())))
+                                }
+                            }
+                        }
+                        s.naks_scratch.push(wavey_rt.wire.NakRange { lo: seq, hi: wrap_add_u32(seq, count - 1u32) })
+                    }
+                }
+                if s.naks_scratch.len() == 0u64 { break }
+                s.queue_feedback_packet(now_us)
+                sent_any = true
+                if ki >= s.hole_keys_scratch.len() { break }
+            }
+            if sent_any {
+                s.holes_due_dirty = true
+                return
+            }
+        }
+    }
+    s.naks_scratch.clear()
+    s.queue_feedback_packet(now_us)
+}
+
+@overflow(wrap)
+priv fn Session.queue_feedback_packet(mut s: Session, now_us: u64) {
+    let sack: u64 = 0u64
+    if s.rcv_init && wavey_rt.fec.seq_lt(s.rcv_contig, s.rcv_highest + 1u32) {
+        for bit in 0u64..64u64 {
+            let seq: u32 = s.rcv_contig + 1u32 + bit.to_u32()
+            let sl = s.rcv_slots[seq.to_u64() & s.rcv_mask]
+            if sl.occupied && !sl.dropped && sl.seq == seq {
+                sack = sack | (1u64 << bit)
+            }
+        }
+    }
+    let used: u64 = ((s.rcv_highest + 1u32) - s.rcv_start).to_u64()
+    let avail: u16 = min_u64(sat_sub_u64(s.ring_slots, used), 65535u64).to_u16()
+    let buf = try { s.ctrl_spare.pop()? } catch { _ => Vec.with_capacity_u8(512u64) }
+    let encrypted: bool = s.cfg.crypto is .Some(_)
+    let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
+    let need_max: u64 = 16u64 + 28u64 + wavey_rt.wire.MAX_FEEDBACK_NAKS * 8u64 + tag_len
+    buf.resize_u8(need_max, 0u8)
+
+    let echo_delay: u32 = min_u64(sat_sub_u64(now_us, s.last_echo_rx_us), 0xffff_ffffu64).to_u32()
+    let .Some(body_len) = wavey_rt.wire.Feedback.encode_parts(
+        s.rcv_contig, s.last_echo_ts_us, echo_delay, sack,
+        s.rcv_loss_ppm, s.rcv_burst_fp8, avail,
+        s.naks_scratch.view_of(),
+        mut buf.slice_mut(16u64, need_max),
+    ) else { return }
+    let wire_len: u64 = 16u64 + body_len + tag_len
+    buf.resize_u8(wire_len, 0u8)
+
+    let fseq: u32 = s.fb_seq
+    s.fb_seq = fseq + 1u32
+    let hdr = wavey_rt.wire.CommonHeader {
+        pkt_type: .Feedback,
+        flags: 0u8,
+        path_id: s.last_rx_path,
+        payload_len: body_len.to_u16(),
+        conn_id: s.cfg.peer_conn_id,
+        seq: fseq,
+        timestamp_us: now_us.to_u32(),
+    }
+    let _ = hdr.encode(mut buf.slice_mut(0u64, 16u64))
+
+    if s.cfg.crypto is .Some(crypto) {
+        let aad: [u8; 16] = [0u8; 16]
+        let _ = std.slice.copy_bytes(mut aad, buf.view_range(0u64, 16u64))
+        s.fb_plain_buf.clear()
+        s.fb_plain_buf.push_bytes(buf.view_range(16u64, 16u64 + body_len))
+        let _ = crypto.seal_into(s.cfg.peer_conn_id, fseq, 2u8, aad, s.fb_plain_buf.view_of(), mut buf.slice_mut(16u64, wire_len))
+    }
+
+    s.stats.feedback_sent += 1u64
+    s.ctrl_queue.push_back(CtrlBuf { path_id: s.last_rx_path, bytes: move buf })
+}
+
+@cold
+priv fn Session.queue_rtt_sync(mut s: Session, now_us: u64) {
+    s.rtt_sync_pending = false
+    s.last_rtt_sync_us = now_us
+    let buf = match s.ctrl_spare.try_pop() {
+        .Some(b) => move b,
+        .None => Vec.with_capacity_u8(64u64),
+    }
+    buf.resize_u8(16u64, 0u8)
+    let hdr = wavey_rt.wire.CommonHeader {
+        pkt_type: .PathProbe,
+        flags: 0u8,
+        path_id: 0u8,
+        payload_len: 0u16,
+        conn_id: s.cfg.peer_conn_id,
+        seq: s.rtt.srtt_us(),
+        timestamp_us: s.rtt.rttvar_us(),
+    }
+    let _ = hdr.encode(mut buf.slice_mut(0u64, 16u64))
+    s.ctrl_queue.push_back(CtrlBuf { path_id: 0u8, bytes: move buf })
+}
+
+// ============================================================================
+// ZERO-COPY RECEIVER DELIVERY
+// ============================================================================
+
+@overflow(wrap)
+priv fn Session.expire_head(mut s: Session, now_us: u64) {
+    if s.holes.is_empty() { return }
+    let advanced: bool = false
+    loop {
+        let first_opt = s.holes.first_key_value_cloned()
+        let .Some((first, h)) = first_opt else { break }
+        if h.deadline_us > now_us.to_i64() {
+            break
+        }
+        let seq: u32 = s.rcv_unwrap_base_seq + (first - s.rcv_unwrap_base_u64).to_u32()
+        if seq != s.rcv_start {
+            break
+        }
+        let _ = s.holes.pop_first()
+        let count: u32 = (h.end - first + 1u64).to_u32()
+        if h.naks_sent == 0u16 && !h.is_outage {
+            s.win_net_lost += count.to_i32()
+        }
+        s.stats.pkts_dropped += count.to_u64()
+        s.rcv_start = s.rcv_start + count
+        advanced = true
+    }
+    if advanced {
+        s.holes_due_dirty = true
+        if s.fb_pkts_since == 0u32 { s.fb_pkts_since = 1u32 }
+        s.rcv_contig = s.rcv_start
+        loop {
+            let sl = s.rcv_slots[s.rcv_contig.to_u64() & s.rcv_mask]
+            if !sl.occupied || sl.seq != s.rcv_contig { break }
+            s.rcv_contig = s.rcv_contig + 1u32
+        }
+        s.fec_dec.evict_before(s.rcv_start - s.fec_keep_back().to_u32())
+        s.reclaim_rcv_chunks()
+    }
+}
+
+@inline(always)
+priv fn Session.is_immediate_now(s: Session) -> bool {
+    match s.cfg.delivery_mode {
+        .Immediate => true,
+        .Tsbpd => false,
+        .Auto => {
+            let loss: u32 = if s.rcv_loss_ppm > s.peer_loss_ppm { s.rcv_loss_ppm } else { s.peer_loss_ppm }
+            let jitter_ok: bool = !s.rtt.is_measured() || s.rtt.rttvar_us().to_u64() <= max_u64((s.rtt.srtt_us() >> 2u32).to_u64(), 5_000u64)
+            loss < 1_000u32 && jitter_ok && s.holes.is_empty()
+        },
+    }
+}
+
+@inline
+pub fn Session.recv_packet_with<R>(
+    mut s: Session,
+    now_us: u64,
+    f: |DeliveredPacket, [u8]| -> R,
+) -> Option<R> {
+    if !s.rcv_init { return .None }
+    if s.pending_fec_losses.len() > 0u64 { s.flush_pending_fec_losses(now_us) }
+    if !s.holes.is_empty() { s.expire_head(now_us) }
+    let idx: u64 = s.rcv_start.to_u64() & s.rcv_mask
+    let sl = s.rcv_slots[idx]
+    if sl.occupied && sl.seq == s.rcv_start && !sl.dropped {
+        let immediate: bool = s.is_immediate_now()
+        let due: i64 = s.playout.delivery_time_us(sl.meta.timestamp_us)
+        if !immediate && now_us.to_i64() < due { return .None }
+        let (prio, _) = wavey_rt.wire.Priority.from_flags(sl.meta.flags)
+        let plen: u64 = sl.data_len.to_u64()
+        let info = DeliveredPacket {
+            conn_id: s.cfg.local_conn_id,
+            seq: sl.seq,
+            frame_id: sl.meta.frame_id,
+            frag_idx: sl.meta.frag_idx,
+            frag_count: sl.meta.frag_count,
+            priority: prio,
+            len: plen,
+            sender_ts_us: sl.meta.timestamp_us,
+            delivery_us: due,
+            recovered_by_fec: sl.fec_recovered,
+            retransmitted: sl.retransmitted,
+        }
+        let ci: u64 = idx >> CHUNK_SHIFT
+        let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+        let ret = f(info, s.rcv_slab.chunks[ci].view_range(off, off + plen))
+        s.buffered -= 1u64
+        s.rcv_start = wrap_add_u32(s.rcv_start, 1u32)
+        if wavey_rt.fec.seq_lt(s.rcv_contig, s.rcv_start) { s.rcv_contig = s.rcv_start }
+        if s.fec_dec.active_pivots() > 0u64 {
+            s.fec_dec.evict_before(wrap_sub_u32(s.rcv_start, s.fec_keep_back().to_u32()))
+        }
+        s.reclaim_rcv_chunks()
+        return .Some(ret)
+    }
+    .None
+}
+
+/// Next wake-up timestamp (µs) needed by timers, pacer, or TSBPD delivery.
+/// Exact port of `wavey-rt-core/src/session.rs::Session::next_timeout_us`.
+pub fn Session.next_timeout_us(s: Session, now_us: u64) -> Option<u64> {
+    if s.is_immediate_now() && s.buffered > 0u64 {
+        let head = s.rcv_slots[s.rcv_start.to_u64() & s.rcv_mask]
+        if head.occupied && head.seq == s.rcv_start && !head.dropped {
+            return .Some(now_us)
+        }
+    }
+    if !s.ctrl_queue.is_empty() || s.fb_pending_immediate {
+        return .Some(now_us)
+    }
+    let has_t: bool = false
+    let t: u64 = 0xffff_ffff_ffff_ffffu64
+    if s.duplicate_buf.len() > 0u64 {
+        let v: u64 = s.pacer.earliest_send_us(now_us)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_reactive_repairs.len() > 0u64 {
+        let min_due: u64 = s.snd_reactive_repairs[0u64].due_us
+        for i in 1u64..s.snd_reactive_repairs.len() {
+            let d: u64 = s.snd_reactive_repairs[i].due_us
+            if d < min_due { min_due = d }
+        }
+        let v: u64 = max_u64(s.pacer.earliest_send_us(now_us), min_due)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_rexmit.front() is .Some(it) {
+        let v: u64 = max_u64(s.pacer.earliest_send_us(now_us), it.due_us)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_copies.front() is .Some(it) {
+        let v: u64 = max_u64(s.pacer.earliest_send_us(now_us), it.due_us)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_proactive_repairs.front() is .Some(r) {
+        let v: u64 = max_u64(s.pacer.next_send_us(now_us), r.due_us)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.snd_next_new != s.snd_next_seq {
+        let v: u64 = s.pacer.next_send_us(now_us)
+        if !has_t || v < t { t = v; has_t = true }
+    } else if s.snd_tail_probe_due_us() is .Some(due) {
+        let v: u64 = max_u64(s.pacer.earliest_send_us(now_us), due)
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.tail_armed {
+        let v: u64 = s.tail_deadline_us
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.nak_copies.front() is .Some(it) {
+        let v: u64 = it.0
+        if !has_t || v < t { t = v; has_t = true }
+    }
+    if s.rcv_init {
+        if s.feedback_due() {
+            let v: u64 = s.next_fb_us
+            if !has_t || v < t { t = v; has_t = true }
+        }
+        if !s.holes.is_empty() {
+            let iv: u64 = s.renak_interval_us()
+            let min_rtt: i64 = s.rtt.min_rtt_us().to_i64()
+            let rw: u64 = s.reorder_wait_us()
+            if !s.holes_due_dirty && s.holes_due_iv == iv && s.holes_due_min_rtt == min_rtt && s.holes_due_rw == rw && now_us < s.holes_min_due_us {
+                if s.holes_min_due_us < 0xffff_ffff_ffff_ffffu64 {
+                    if !has_t || s.holes_min_due_us < t { t = s.holes_min_due_us; has_t = true }
+                }
+            } else {
+                s.holes.for_each { _, h =>
+                    let due: u64 = s.hole_due_us(h, iv)
+                    let eff: u64 = max_u64(now_us, due)
+                    if eff.to_i64() + min_rtt <= h.deadline_us {
+                        if !has_t || due < t { t = due; has_t = true }
+                    }
+                }
+            }
+        }
+        let idx: u64 = s.rcv_start.to_u64() & s.rcv_mask
+        let sl = s.rcv_slots[idx]
+        if sl.occupied && !sl.dropped && sl.seq == s.rcv_start {
+            let dl_i: i64 = s.playout.delivery_time_us(sl.meta.timestamp_us)
+            let v: u64 = if dl_i > 0i64 { dl_i.to_u64() } else { 0u64 }
+            if !has_t || v < t { t = v; has_t = true }
+        } else if s.holes.first_key_value_cloned() is .Some((_, h)) {
+            let v: u64 = if h.deadline_us > 0i64 { h.deadline_us.to_u64() } else { 0u64 }
+            if !has_t || v < t { t = v; has_t = true }
+        }
+    }
+    if has_t { .Some(t) } else { .None }
+}
