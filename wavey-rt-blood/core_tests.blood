@@ -154,3 +154,35 @@ test "session end-to-end encrypted + 10pct loss recovery via rlnc and arq" {
     let st = rx.stats()
     assert(st.pkts_fec_recovered > 0u64)
 }
+
+test "hybrid x25519 + ml-kem-768 + blake3 + aes-256-gcm open_into round-trip" {
+    let client = wavey_rt.crypto.HybridKeypair.from_seeds([0x11u8; 32], [0x42u8; 32], [0x99u8; 32])
+    let client_x = client.x25519_public_bytes()
+    let client_ek = client.mlkem_ek_bytes()
+    let psk: [u8; 7] = [112u8, 113u8, 99u8, 45u8, 112u8, 115u8, 107u8] // "pqc-psk"
+    let (server_x, ct, server_c) = try {
+        wavey_rt.crypto.hybrid_encapsulate_from_seeds(client_x, client_ek, [0x22u8; 32], [0x5au8; 32], .Some(psk))?
+    } catch { _ => { assert(false); return } }
+    let client_c = try {
+        client.decapsulate(server_x, ct, .Some(psk))?
+    } catch { _ => { assert(false); return } }
+
+    let aad: [u8; 24] = [0x5au8; 24]
+    let plain: [u8; 1316] = [0x3cu8; 1316]
+    let sealed: [u8; 1332] = [0u8; 1332]
+    let opened: [u8; 1316] = [0u8; 1316]
+    assert(client_c.seal_into(99u32, 12u32, 0u8, aad, plain, mut sealed))
+    assert(server_c.open_into(99u32, 12u32, 0u8, aad, sealed, mut opened))
+    assert(std.bytes.eq(plain, opened))
+
+    // Wrong PSK must fail authentication and leave output untouched.
+    let bad_psk: [u8; 7] = [119u8, 114u8, 111u8, 110u8, 103u8, 45u8, 107u8]
+    let wrong_c = try {
+        client.decapsulate(server_x, ct, .Some(bad_psk))?
+    } catch { _ => { assert(false); return } }
+    let bad_sealed: [u8; 1332] = [0u8; 1332]
+    assert(wrong_c.seal_into(99u32, 13u32, 0u8, aad, plain, mut bad_sealed))
+    let sentinel: [u8; 1316] = [0xa5u8; 1316]
+    assert(!server_c.open_into(99u32, 13u32, 0u8, aad, bad_sealed, mut sentinel))
+    assert(sentinel[0u64] == 0xa5u8 && sentinel[1315u64] == 0xa5u8)
+}

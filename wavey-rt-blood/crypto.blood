@@ -1,11 +1,14 @@
-/// 1-RTT Cryptography for `wavey-rt` in 100% safe Blood:
-/// - Ephemeral X25519 + optional PSK mixed via BLAKE3 (`derive_key`)
+/// 1-RTT Post-Quantum Cryptography for `wavey-rt` in 100% safe Blood:
+/// - Hybrid Ephemeral X25519 + NIST FIPS 203 ML-KEM-768 + optional PSK mixed via BLAKE3 (`derive_key`)
 /// - Stateless BLAKE3 Retry Cookies (`CookieKey`)
 /// - Single-pass hardware-accelerated AES-256-GCM (`std.crypto.AesGcmKey`, ARMv8 AES+PMULL / AES-NI)
-///   with wire-compatible nonces, per-path nonce separation, and `seal_into` fused encrypt+copy.
+///   with wire-compatible nonces, per-path nonce separation, and zero-copy `seal_into` / `open_into`.
 namespace wavey_rt.crypto
 
 pub const AEAD_TAG_LEN: u64 = 16u64
+pub const MLKEM768_EK_LEN: u64 = std.crypto.MLKEM768_EK_LEN
+pub const MLKEM768_DK_LEN: u64 = std.crypto.MLKEM768_DK_LEN
+pub const MLKEM768_CT_LEN: u64 = std.crypto.MLKEM768_CT_LEN
 
 @inline(always)
 priv fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
@@ -166,6 +169,119 @@ pub fn SessionCrypto.seal_into(
     let nonce = make_nonce(conn_id, seq, pkt_type, path_id)
     try {
         c.tx.seal_into(nonce, aad, plain, mut out)?
+        true
+    } catch { _ => false }
+}
+
+/// Post-quantum hybrid ephemeral keypair: X25519 + NIST FIPS 203 ML-KEM-768.
+/// Wire-compatible with `wavey-rt-core/src/crypto.rs::HybridKeypair`.
+pub struct HybridKeypair {
+    priv x25519_secret: [u8; 32],
+    priv x25519_public: [u8; 32],
+    priv mlkem_ek: [u8; 1184],
+    priv mlkem_dk: [u8; 2400],
+}
+
+pub fn HybridKeypair.from_seeds(x_secret: [u8; 32], mlkem_d: [u8; 32], mlkem_z: [u8; 32]) -> HybridKeypair {
+    let x_pub = std.crypto.x25519_public(x_secret)
+    let ek: [u8; 1184] = [0u8; 1184]
+    let dk: [u8; 2400] = [0u8; 2400]
+    std.crypto.mlkem768_keygen_from_seed_into(mlkem_d, mlkem_z, mut ek, mut dk)
+    HybridKeypair {
+        x25519_secret: x_secret,
+        x25519_public: x_pub,
+        mlkem_ek: ek,
+        mlkem_dk: dk,
+    }
+}
+
+@inline(always)
+pub fn HybridKeypair.x25519_public_bytes(kp: HybridKeypair) -> [u8; 32] {
+    kp.x25519_public
+}
+
+@inline(always)
+pub fn HybridKeypair.mlkem_ek_bytes(kp: HybridKeypair) -> [u8; 1184] {
+    kp.mlkem_ek
+}
+
+priv fn derive_hybrid_aes256(
+    x25519_ss: [u8; 32],
+    mlkem_ss: [u8; 32],
+    client_x25519: [u8; 32],
+    server_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    mlkem_ct: [u8; 1088],
+    psk: Option<[u8]>,
+    is_initiator: bool,
+) -> SessionCrypto fails { std.crypto.AeadError } {
+    let h = std.hash.Blake3.derive_key("wavey-rt v1 x25519+mlkem768 aes256")
+    h.update(x25519_ss)
+    h.update(mlkem_ss)
+    h.update(client_x25519)
+    h.update(server_x25519)
+    h.update(client_mlkem_ek)
+    h.update(mlkem_ct)
+    if psk is .Some(p) {
+        h.update(p)
+    }
+    let out: [u8; 64] = [0u8; 64]
+    h.finish_into(mut out)
+    let k0: [u8; 32] = [0u8; 32]
+    let k1: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut k0, out[0u64..32u64])
+    let _ = std.slice.copy_bytes(mut k1, out[32u64..64u64])
+    if is_initiator {
+        SessionCrypto.from_keys(k0, k1)?
+    } else {
+        SessionCrypto.from_keys(k1, k0)?
+    }
+}
+
+/// Client-side completion of the 1-RTT hybrid X25519 + ML-KEM-768 handshake.
+pub fn HybridKeypair.decapsulate(
+    kp: HybridKeypair,
+    server_x25519: [u8; 32],
+    mlkem_ct: [u8; 1088],
+    psk: Option<[u8]>,
+) -> SessionCrypto fails { std.crypto.X25519Error, std.crypto.MlKemError, std.crypto.AeadError } {
+    let pq_ss = std.crypto.mlkem768_decaps(kp.mlkem_dk, mlkem_ct)?
+    let x_ss = std.crypto.x25519_shared(kp.x25519_secret, server_x25519)?
+    derive_hybrid_aes256(x_ss, pq_ss, kp.x25519_public, server_x25519, kp.mlkem_ek, mlkem_ct, psk, true)?
+}
+
+/// Server-side 1-RTT hybrid X25519 + ML-KEM-768 encapsulation (deterministic seeds for zero-alloc/interop).
+pub fn hybrid_encapsulate_from_seeds(
+    client_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    server_x_secret: [u8; 32],
+    mlkem_m: [u8; 32],
+    psk: Option<[u8]>,
+) -> ([u8; 32], [u8; 1088], SessionCrypto) fails { std.crypto.X25519Error, std.crypto.MlKemError, std.crypto.AeadError } {
+    let ct: [u8; 1088] = [0u8; 1088]
+    let pq_ss = std.crypto.mlkem768_encaps_from_seed_into(client_mlkem_ek, mlkem_m, mut ct)?
+    let server_x_pub = std.crypto.x25519_public(server_x_secret)
+    let x_ss = std.crypto.x25519_shared(server_x_secret, client_x25519)?
+    let crypto = derive_hybrid_aes256(x_ss, pq_ss, client_x25519, server_x_pub, client_mlkem_ek, ct, psk, false)?
+    (server_x_pub, ct, move crypto)
+}
+
+/// Verifies tag in constant time and decrypts `sealed` (`cipher || tag`) directly into `out`
+/// (`out.len == sealed.len - 16`) with zero heap allocations and zero intermediate copy!
+@inline(always)
+pub fn SessionCrypto.open_into(
+    c: SessionCrypto,
+    conn_id: u32,
+    seq: u32,
+    pkt_type: u8,
+    aad: [u8],
+    sealed: [u8],
+    mut out: [u8],
+) -> bool requires sealed.len >= AEAD_TAG_LEN && out.len == sealed.len - AEAD_TAG_LEN {
+    let path_id: u8 = if aad.len > 1u64 { aad[1u64] } else { 0u8 }
+    let nonce = make_nonce(conn_id, seq, pkt_type, path_id)
+    try {
+        c.rx.open_into(nonce, aad, sealed, mut out)?
         true
     } catch { _ => false }
 }

@@ -1067,8 +1067,8 @@ pub fn mul_copy_2_slab(
 }
 
 /// 4-way fused over a single contiguous byte slab + 4 offsets:
-/// Implemented as two spill-free 2-way 256-bit `u8x32` passes (11 live YMM regs
-/// on x86_64 AVX2, zero spills, and full dual-NEON throughput on ARM64!).
+/// - On AArch64 (32 NEON regs): single-pass 4-way `u8x16` (2x fewer `dst` loads/stores!).
+/// - On x86_64 (16 YMM regs): two spill-free 2-way 256-bit AVX2 `u8x32` passes.
 @inline
 @overflow(wrap)
 pub fn mul_add_4_slab(
@@ -1080,6 +1080,16 @@ pub fn mul_add_4_slab(
     o3: u64, c3: u8,
     len: u64,
 ) requires len <= dst.len && o0 + len <= slab.len && o1 + len <= slab.len && o2 + len <= slab.len && o3 + len <= slab.len {
+    if std.os.host_cpu() is std.os.CpuArch.Aarch64 {
+        mul_add_4(
+            mut dst[0..len],
+            slab[o0..o0 + len], c0,
+            slab[o1..o1 + len], c1,
+            slab[o2..o2 + len], c2,
+            slab[o3..o3 + len], c3,
+        )
+        return
+    }
     mul_add_2_slab(mut dst, slab, o0, c0, o1, c1, len)
     mul_add_2_slab(mut dst, slab, o2, c2, o3, c3, len)
 }
@@ -1096,6 +1106,16 @@ pub fn mul_copy_4_slab(
     o3: u64, c3: u8,
     len: u64,
 ) requires len <= dst.len && o0 + len <= slab.len && o1 + len <= slab.len && o2 + len <= slab.len && o3 + len <= slab.len {
+    if std.os.host_cpu() is std.os.CpuArch.Aarch64 {
+        mul_copy_4(
+            mut dst[0..len],
+            slab[o0..o0 + len], c0,
+            slab[o1..o1 + len], c1,
+            slab[o2..o2 + len], c2,
+            slab[o3..o3 + len], c3,
+        )
+        return
+    }
     mul_copy_2_slab(mut dst, slab, o0, c0, o1, c1, len)
     mul_add_2_slab(mut dst, slab, o2, c2, o3, c3, len)
 }

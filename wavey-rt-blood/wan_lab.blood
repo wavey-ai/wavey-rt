@@ -188,12 +188,24 @@ priv fn flush_connected_tx(
         let rem: u64 = max_pkts
         while rem > 0u64 {
             tx_batch.clear()
+            let staged_lens: [u64; 64] = [0u64; 64]
             let batch_bytes: u64 = 0u64
             let staged: u64 = 0u64
             while rem > 0u64 && staged < 64u64 {
-                let sent_opt = sess.poll_transmit(now_us, mut buf.slice_mut(0u64, max_dg))
-                let .Some((_, wlen)) = sent_opt else { break }
-                if !tx_batch.push_connected(buf.view_range(0u64, wlen)) { break }
+                let wlen: u64 = try {
+                    let slot: [u8] = tx_batch.stage_connected_slot()?
+                    if slot.len == 0u64 {
+                        0u64
+                    } else {
+                        match sess.poll_transmit(now_us, mut slot) {
+                            .Some((_, wl)) => wl,
+                            .None => 0u64,
+                        }
+                    }
+                } catch { _ => 0u64 }
+                if wlen == 0u64 { break }
+                let _ = try { tx_batch.commit_connected(wlen)?; () } catch { _ => break }
+                staged_lens[staged] = wlen
                 batch_bytes += wlen
                 staged += 1u64
                 rem -= 1u64
@@ -204,30 +216,34 @@ priv fn flush_connected_tx(
             if sent == staged {
                 tot_bytes += batch_bytes
             } else {
-                for j in 0u64..sent { tot_bytes += tx_batch.packet(j).len }
+                for j in 0u64..sent { tot_bytes += staged_lens[j] }
                 break
             }
         }
         return (tot_pkts, tot_bytes, cur_gso)
     }
 
-    // Linux UDP_SEGMENT GSO path: coalesce same-quantum equal-size datagrams!
+    // Linux UDP_SEGMENT GSO path: zero-copy start..pos sliding window coalescing!
+    let start: u64 = 0u64
     let pos: u64 = 0u64
     let seg_len: u64 = 0u64
     let batch_pkts: u64 = 0u64
     let rem: u64 = max_pkts
+    let buf_cap: u64 = buf.len()
 
     while rem > 0u64 {
-        let can_fit: bool = pos + max_dg <= MAX_GSO_BYTES
+        let span: u64 = pos - start
+        let can_fit: bool = pos + max_dg <= buf_cap && span + max_dg <= MAX_GSO_BYTES
         if !can_fit && batch_pkts > 0u64 {
-            let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+            let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && span > cur_gso.to_u64() { 0i32 } else { cur_gso }
             if want_gso != cur_gso {
                 let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
             }
-            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(start, pos))?; true } catch { _ => false }
             if !ok { break }
             tot_pkts += batch_pkts
-            tot_bytes += pos
+            tot_bytes += span
+            start = 0u64
             pos = 0u64
             seg_len = 0u64
             batch_pkts = 0u64
@@ -240,7 +256,7 @@ priv fn flush_connected_tx(
 
         if batch_pkts == 0u64 {
             seg_len = wlen
-            pos = wlen
+            pos = start + wlen
             batch_pkts = 1u64
         } else if wlen == seg_len {
             pos += wlen
@@ -253,45 +269,41 @@ priv fn flush_connected_tx(
             if want_gso != cur_gso {
                 let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
             }
-            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(start, pos))?; true } catch { _ => false }
             if !ok { return (tot_pkts, tot_bytes, cur_gso) }
             tot_pkts += batch_pkts
-            tot_bytes += pos
+            tot_bytes += pos - start
+            start = 0u64
             pos = 0u64
             seg_len = 0u64
             batch_pkts = 0u64
         } else {
-            // New packet is larger than current seg_len: flush existing batch first,
-            // then slide the new packet down to offset 0!
-            let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+            // New packet is larger than current seg_len: flush [start..pos], then advance start = pos (zero copy!).
+            let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && span > cur_gso.to_u64() { 0i32 } else { cur_gso }
             if want_gso != cur_gso {
                 let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
             }
-            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+            let ok: bool = try { let _ = std.os.send(fd, buf.view_range(start, pos))?; true } catch { _ => false }
             if !ok { return (tot_pkts, tot_bytes, cur_gso) }
             tot_pkts += batch_pkts
-            tot_bytes += pos
-            // Move buf[pos..pos+wlen] -> buf[0..wlen] (ranges may overlap if pos < wlen, so copy bytewise or via slice).
-            if pos >= wlen {
-                for j in 0u64..wlen { buf[j] = buf[pos + j] }
-            } else {
-                for j in 0u64..wlen { buf[j] = buf[pos + j] }
-            }
+            tot_bytes += span
+            start = pos
+            pos = start + wlen
             seg_len = wlen
-            pos = wlen
             batch_pkts = 1u64
         }
     }
 
     if batch_pkts > 0u64 {
-        let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+        let span: u64 = pos - start
+        let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && span > cur_gso.to_u64() { 0i32 } else { cur_gso }
         if want_gso != cur_gso {
             let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
         }
-        let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+        let ok: bool = try { let _ = std.os.send(fd, buf.view_range(start, pos))?; true } catch { _ => false }
         if ok {
             tot_pkts += batch_pkts
-            tot_bytes += pos
+            tot_bytes += span
         }
     }
 
@@ -351,6 +363,7 @@ priv fn run_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
     let fec_s = arg_str(args, "--fec", "adaptive")
     let encrypt: bool = arg_u64(args, "--encrypt", 0u64) != 0u64
     let gso: bool = arg_u64(args, "--gso", 0u64) != 0u64
+    let use_uring: bool = arg_u64(args, "--uring", 1u64) != 0u64
     let conn_id: u32 = arg_u64(args, "--conn-id", 1u64).to_u32()
     let peer_id: u32 = arg_u64(args, "--peer-id", 2u64).to_u32()
 
@@ -429,7 +442,7 @@ priv fn run_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
                 if now_us >= end_us { break }
 
                 for _ in 0u64..4u64 {
-                    let n: u64 = try { rx_batch.recv(fd, true)? } catch { _ => 0u64 }
+                    let n: u64 = try { rx_batch.recv_connected(fd)? } catch { _ => 0u64 }
                     if n == 0u64 { break }
                     for j in 0u64..n {
                         let pkt = rx_batch.packet(j)
@@ -516,25 +529,25 @@ priv fn run_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
                 if now_us >= end_us { break }
 
                 for _ in 0u64..2u64 {
-                    let n: u64 = try { rx_batch.recv(fd0, true)? } catch { _ => 0u64 }
+                    let n: u64 = try { rx_batch.recv_connected(fd0)? } catch { _ => 0u64 }
                     if n == 0u64 { break }
                     for j in 0u64..n { let pkt = rx_batch.packet(j); if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN { let _ = sessions[0u64].on_datagram(now_us, pkt) } }
                     if n < 64u64 { break }
                 }
                 for _ in 0u64..2u64 {
-                    let n: u64 = try { rx_batch.recv(fd1, true)? } catch { _ => 0u64 }
+                    let n: u64 = try { rx_batch.recv_connected(fd1)? } catch { _ => 0u64 }
                     if n == 0u64 { break }
                     for j in 0u64..n { let pkt = rx_batch.packet(j); if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN { let _ = sessions[1u64].on_datagram(now_us, pkt) } }
                     if n < 64u64 { break }
                 }
                 for _ in 0u64..2u64 {
-                    let n: u64 = try { rx_batch.recv(fd2, true)? } catch { _ => 0u64 }
+                    let n: u64 = try { rx_batch.recv_connected(fd2)? } catch { _ => 0u64 }
                     if n == 0u64 { break }
                     for j in 0u64..n { let pkt = rx_batch.packet(j); if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN { let _ = sessions[2u64].on_datagram(now_us, pkt) } }
                     if n < 64u64 { break }
                 }
                 for _ in 0u64..2u64 {
-                    let n: u64 = try { rx_batch.recv(fd3, true)? } catch { _ => 0u64 }
+                    let n: u64 = try { rx_batch.recv_connected(fd3)? } catch { _ => 0u64 }
                     if n == 0u64 { break }
                     for j in 0u64..n { let pkt = rx_batch.packet(j); if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN { let _ = sessions[3u64].on_datagram(now_us, pkt) } }
                     if n < 64u64 { break }
@@ -655,6 +668,123 @@ priv fn run_tx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
     } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"tx\",\"error\":\"io\"}") }
 }
 
+/// Connected-UDP single-stream RX loop driven by Linux `io_uring` multishot `IORING_OP_RECV`
+/// (`256 x 2048 B` `PBUF_RING`) + `IORING_ENTER_EXT_ARG` deadline waits (zero `epoll_wait`, zero `recvmmsg`).
+priv fn run_rx_uring_loop(
+    fd: std.os.Fd,
+    nat: std.sys.NativeSocketFd,
+    move ring_in: std.sys.Uring,
+    mut rx: wavey_rt.session.Session,
+    mut tx_batch: std.os.UdpBatch,
+    mut frame_got: [u16],
+    mut frame_exp: [u16],
+    mut frame_sender_ts: [u32],
+    mut frame_done_us: [u64],
+    total_frames: u64,
+    first_rx_ns: u64,
+    secs: u64,
+    idle_stop_ns: u64,
+) -> (u64, u64) needs { std.os.Libc, std.sys.Net } {
+    let ring = move ring_in
+    defer { std.sys.Uring.close(move ring) }
+    let delivered_pkts: u64 = 0u64
+    let bad_stamps: u64 = 0u64
+    let last_rx_ns: u64 = first_rx_ns
+    let armed: bool = ring.push_recv_mshot(nat, 1u64)
+    let _ = ring.submit_and_wait(0u32)
+    let waited: bool = true
+
+    loop {
+        let now_ns: u64 = std.perf.now_ns()
+        if now_ns - last_rx_ns > idle_stop_ns { break }
+        if now_ns - first_rx_ns > (secs + 6u64) * 1_000_000_000u64 { break }
+
+        if !waited || !armed {
+            if !armed { armed = ring.push_recv_mshot(nat, 1u64) }
+            let _ = ring.submit_and_wait(0u32)
+        }
+        waited = false
+        let got_any: bool = false
+        let cns: u64 = 0u64
+        let ts_us: u64 = 0u64
+        loop {
+            let cqe = ring.pop_cqe()
+            if !cqe.ok { break }
+            if cqe.user_data == 1u64 {
+                if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { armed = false }
+                if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                    if !got_any {
+                        cns = std.perf.now_ns()
+                        last_rx_ns = cns
+                        ts_us = (cns - first_rx_ns) / 1000u64
+                        got_any = true
+                    }
+                    let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                    {
+                        let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
+                        if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                            let _ = rx.on_datagram(ts_us, pkt)
+                        }
+                    }
+                    ring.recycle_buf(bid)
+                }
+            }
+        }
+        ring.commit_cq()
+
+        let cur_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+        rx.on_timer(cur_us)
+
+        loop {
+            let ok_opt = rx.recv_packet_with(cur_us) { m, data =>
+                let ok: bool = check_stamp(m.frame_id, m.frag_idx, data)
+                (m.frame_id, m.frag_count, m.sender_ts_us, ok)
+            }
+            let .Some((fid, fcnt, sts, ok)) = ok_opt else { break }
+            delivered_pkts += 1u64
+            if !ok { bad_stamps += 1u64 }
+            let fidx: u64 = fid.to_u64()
+            if fidx < total_frames {
+                frame_exp[fidx] = fcnt
+                frame_got[fidx] += 1u16
+                frame_sender_ts[fidx] = sts
+                frame_done_us[fidx] = cur_us
+            }
+        }
+
+        tx_batch.clear()
+        for _ in 0u64..64u64 {
+            let wlen: u64 = try {
+                let slot: [u8] = tx_batch.stage_connected_slot()?
+                if slot.len == 0u64 {
+                    0u64
+                } else {
+                    match rx.poll_transmit(cur_us, mut slot) {
+                        .Some((_, wl)) => wl,
+                        .None => 0u64,
+                    }
+                }
+            } catch { _ => 0u64 }
+            if wlen == 0u64 { break }
+            let _ = try { tx_batch.commit_connected(wlen)?; () } catch { _ => break }
+        }
+        if tx_batch.len() > 0u64 {
+            let _ = try { tx_batch.send_connected(fd)? } catch { _ => 0u64 }
+        }
+
+        if !armed { armed = ring.push_recv_mshot(nat, 1u64) }
+        let wait_us: u64 = match rx.next_timeout_us(cur_us) {
+            .Some(t) => if t > cur_us { min_u64(t - cur_us, 5_000u64) } else { 0u64 },
+            .None => 5_000u64,
+        }
+        if wait_us > 0u64 {
+            let _ = ring.submit_and_wait_timeout(1u32, wait_us * 1000u64)
+            waited = true
+        }
+    }
+    (delivered_pkts, bad_stamps)
+}
+
 priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let listen_str = arg_str(args, "--listen", "0.0.0.0:9500")
     let rate_mbps: f64 = arg_f64(args, "--rate-mbps", 80.0)
@@ -667,6 +797,7 @@ priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
     let mode_s = arg_str(args, "--mode", "tsbpd")
     let fec_s = arg_str(args, "--fec", "adaptive")
     let encrypt: bool = arg_u64(args, "--encrypt", 0u64) != 0u64
+    let use_uring: bool = arg_u64(args, "--uring", 1u64) != 0u64
     let conn_id: u32 = arg_u64(args, "--conn-id", 2u64).to_u32()
     let peer_id: u32 = arg_u64(args, "--peer-id", 1u64).to_u32()
 
@@ -748,13 +879,34 @@ priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
         }
 
         if first_rx_ns != 0u64 {
+            let used_uring: bool = false
+            if use_uring && connected && std.os.linux() {
+                if std.sys.Net.native_fd(fd) is .Some(nat) {
+                    if std.sys.Uring.open_dgram(nat) is .Some(ring) {
+                        let (dp, bs) = run_rx_uring_loop(
+                            fd, nat, move ring, mut rx, mut tx_batch,
+                            mut frame_got.view_of_mut(), mut frame_exp.view_of_mut(),
+                            mut frame_sender_ts.view_of_mut(), mut frame_done_us.view_of_mut(),
+                            total_frames, first_rx_ns, secs, idle_stop_ns,
+                        )
+                        delivered_pkts += dp
+                        bad_stamps += bs
+                        used_uring = true
+                    }
+                }
+            }
+            if !used_uring {
             loop {
                 let now_ns: u64 = std.perf.now_ns()
                 if now_ns - last_rx_ns > idle_stop_ns { break }
                 if now_ns - first_rx_ns > (secs + 6u64) * 1_000_000_000u64 { break }
 
                 for _ in 0u64..16u64 {
-                    let n: u64 = try { rx_batch.recv(fd, connected)? } catch { _ => 0u64 }
+                    let n: u64 = if connected {
+                        try { rx_batch.recv_connected(fd)? } catch { _ => 0u64 }
+                    } else {
+                        try { rx_batch.recv_from(fd)? } catch { _ => 0u64 }
+                    }
                     if n == 0u64 { break }
                     let cur_ns: u64 = std.perf.now_ns()
                     last_rx_ns = cur_ns
@@ -790,12 +942,36 @@ priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
 
                 tx_batch.clear()
                 for _ in 0u64..64u64 {
-                    let res = rx.poll_transmit(cur_us, mut tx_buf.view_of_mut())
-                    let .Some((_, wlen)) = res else { break }
-                    if connected {
-                        let _ = tx_batch.push_connected(tx_buf.view_range(0u64, wlen))
+                    let wlen: u64 = if connected {
+                        try {
+                            let slot: [u8] = tx_batch.stage_connected_slot()?
+                            if slot.len == 0u64 {
+                                0u64
+                            } else {
+                                match rx.poll_transmit(cur_us, mut slot) {
+                                    .Some((_, wl)) => wl,
+                                    .None => 0u64,
+                                }
+                            }
+                        } catch { _ => 0u64 }
                     } else {
-                        let _ = tx_batch.push_to(peer_addr, tx_buf.view_range(0u64, wlen))
+                        try {
+                            let slot: [u8] = tx_batch.stage_to_slot()?
+                            if slot.len == 0u64 {
+                                0u64
+                            } else {
+                                match rx.poll_transmit(cur_us, mut slot) {
+                                    .Some((_, wl)) => wl,
+                                    .None => 0u64,
+                                }
+                            }
+                        } catch { _ => 0u64 }
+                    }
+                    if wlen == 0u64 { break }
+                    if connected {
+                        let _ = try { tx_batch.commit_connected(wlen)?; () } catch { _ => break }
+                    } else {
+                        let _ = try { tx_batch.commit_to(peer_addr, wlen)?; () } catch { _ => break }
                     }
                 }
                 if tx_batch.len() > 0u64 {
@@ -813,6 +989,7 @@ priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
                 if wait_us > 0u64 {
                     let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
                 }
+            }
             }
         }
 
@@ -851,6 +1028,135 @@ priv fn run_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std
     } catch { _ => out_line(mut w, "{\"impl\":\"blood\",\"role\":\"rx\",\"error\":\"io\"}") }
 }
 
+/// 2-hop cut-through relay driven by a single Linux `io_uring` ring serving BOTH `fd_in` and `fd_out`
+/// via multishot `IORING_OP_RECV` (`PBUF_RING`) + `IORING_ENTER_EXT_ARG` waits + zero-copy TX staging.
+priv fn run_relay_uring_loop(
+    fd_in: std.os.Fd,
+    fd_out: std.os.Fd,
+    nat_in: std.sys.NativeSocketFd,
+    nat_out: std.sys.NativeSocketFd,
+    move ring_in: std.sys.Uring,
+    mut in_sess: wavey_rt.session.Session,
+    mut out_sess: wavey_rt.session.Session,
+    mut tx_buf: Vec<u8>,
+    mut tx_batch: std.os.UdpBatch,
+    gso: bool,
+    first_ns: u64,
+    secs: u64,
+    latency_out_ms: u64,
+) -> u64 needs { std.os.Libc, std.sys.Net } {
+    let ring = move ring_in
+    defer { std.sys.Uring.close(move ring) }
+    let last_ns: u64 = first_ns
+    let forwarded: u64 = 0u64
+    let out_gso: i32 = 0i32
+    let arm_in: bool = ring.push_recv_mshot(nat_in, 1u64)
+    let arm_out: bool = ring.push_recv_mshot(nat_out, 2u64)
+    let _ = ring.submit_and_wait(0u32)
+    let waited: bool = true
+
+    loop {
+        let now_ns: u64 = std.perf.now_ns()
+        if now_ns - last_ns > (latency_out_ms + 1200u64) * 1_000_000u64 { break }
+        if now_ns - first_ns > (secs + 8u64) * 1_000_000_000u64 { break }
+
+        if !waited || !arm_in || !arm_out {
+            if !arm_in { arm_in = ring.push_recv_mshot(nat_in, 1u64) }
+            if !arm_out { arm_out = ring.push_recv_mshot(nat_out, 2u64) }
+            let _ = ring.submit_and_wait(0u32)
+        }
+        waited = false
+        let got_any: bool = false
+        let ts_us: u64 = 0u64
+        loop {
+            let cqe = ring.pop_cqe()
+            if !cqe.ok { break }
+            if cqe.user_data == 1u64 {
+                if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { arm_in = false }
+                if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                    if !got_any {
+                        let cns: u64 = std.perf.now_ns()
+                        last_ns = cns
+                        ts_us = (cns - first_ns) / 1000u64
+                        got_any = true
+                    }
+                    let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                    {
+                        let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
+                        if pkt.len > 0u64 {
+                            let _ = in_sess.on_datagram(ts_us, pkt)
+                        }
+                    }
+                    ring.recycle_buf(bid)
+                }
+            } else if cqe.user_data == 2u64 {
+                if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { arm_out = false }
+                if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                    if !got_any {
+                        ts_us = (std.perf.now_ns() - first_ns) / 1000u64
+                        got_any = true
+                    }
+                    let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                    {
+                        let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
+                        if pkt.len > 0u64 {
+                            let _ = out_sess.on_datagram(ts_us, pkt)
+                        }
+                    }
+                    ring.recycle_buf(bid)
+                }
+            }
+        }
+        ring.commit_cq()
+
+        let cur_us: u64 = (std.perf.now_ns() - first_ns) / 1000u64
+        in_sess.on_timer(cur_us)
+        out_sess.on_timer(cur_us)
+
+        loop {
+            let fwd_opt = in_sess.recv_packet_with(cur_us) { m, data =>
+                let _ = out_sess.send_unit(cur_us, m.frame_id, m.frag_idx, m.frag_count, m.priority, data)
+                1u64
+            }
+            let .Some(_) = fwd_opt else { break }
+            forwarded += 1u64
+        }
+
+        tx_batch.clear()
+        for _ in 0u64..64u64 {
+            let wlen: u64 = try {
+                let slot: [u8] = tx_batch.stage_connected_slot()?
+                if slot.len == 0u64 {
+                    0u64
+                } else {
+                    match in_sess.poll_transmit(cur_us, mut slot) {
+                        .Some((_, wl)) => wl,
+                        .None => 0u64,
+                    }
+                }
+            } catch { _ => 0u64 }
+            if wlen == 0u64 { break }
+            let _ = try { tx_batch.commit_connected(wlen)?; () } catch { _ => break }
+        }
+        if tx_batch.len() > 0u64 {
+            let _ = try { tx_batch.send_connected(fd_in)? } catch { _ => 0u64 }
+        }
+        let (_, _, ng) = flush_connected_tx(fd_out, mut out_sess, cur_us, mut tx_buf, mut tx_batch, gso, out_gso, 256u64)
+        out_gso = ng
+
+        if !arm_in { arm_in = ring.push_recv_mshot(nat_in, 1u64) }
+        if !arm_out { arm_out = ring.push_recv_mshot(nat_out, 2u64) }
+        let earliest: u64 = cur_us + 5_000u64
+        if in_sess.next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
+        if out_sess.next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
+        if earliest > cur_us {
+            let _ = ring.submit_and_wait_timeout(1u32, (earliest - cur_us) * 1000u64)
+            waited = true
+        }
+    }
+    forwarded
+}
+
 priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let listen_str = arg_str(args, "--listen", "0.0.0.0:9500")
     let dest_str = arg_str(args, "--dest", "127.0.0.1:9501")
@@ -862,6 +1168,7 @@ priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, 
     let rtt_out_ms: u64 = arg_u64(args, "--rtt-out-ms", 0u64)
     let encrypt: bool = arg_u64(args, "--encrypt", 0u64) != 0u64
     let gso: bool = arg_u64(args, "--gso", 0u64) != 0u64
+    let use_uring: bool = arg_u64(args, "--uring", 1u64) != 0u64
 
     let listen_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(listen_str)?) } catch { _ => .None }
     let .Some(listen_addr) = listen_opt else {
@@ -947,13 +1254,33 @@ priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, 
         }
 
         if first_ns != 0u64 {
+            let used_uring: bool = false
+            if use_uring && in_connected && std.os.linux() {
+                if std.sys.Net.native_fd(fd_in) is .Some(nat_in) {
+                    if std.sys.Net.native_fd(fd_out) is .Some(nat_out) {
+                        if std.sys.Uring.open_dgram(nat_in) is .Some(ring) {
+                            forwarded = run_relay_uring_loop(
+                                fd_in, fd_out, nat_in, nat_out, move ring,
+                                mut in_sess, mut out_sess, mut tx_buf, mut tx_batch,
+                                gso, first_ns, secs, latency_out_ms,
+                            )
+                            used_uring = true
+                        }
+                    }
+                }
+            }
+            if !used_uring {
             loop {
                 let now_ns: u64 = std.perf.now_ns()
                 if now_ns - last_ns > (latency_out_ms + 1200u64) * 1_000_000u64 { break }
                 if now_ns - first_ns > (secs + 8u64) * 1_000_000_000u64 { break }
 
                 for _ in 0u64..16u64 {
-                    let n: u64 = try { rx_batch.recv(fd_in, in_connected)? } catch { _ => 0u64 }
+                    let n: u64 = if in_connected {
+                        try { rx_batch.recv_connected(fd_in)? } catch { _ => 0u64 }
+                    } else {
+                        try { rx_batch.recv_from(fd_in)? } catch { _ => 0u64 }
+                    }
                     if n == 0u64 { break }
                     let cns: u64 = std.perf.now_ns()
                     last_ns = cns
@@ -962,7 +1289,7 @@ priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, 
                     if n < 64u64 { break }
                 }
                 for _ in 0u64..8u64 {
-                    let n: u64 = try { rx_batch.recv(fd_out, true)? } catch { _ => 0u64 }
+                    let n: u64 = try { rx_batch.recv_connected(fd_out)? } catch { _ => 0u64 }
                     if n == 0u64 { break }
                     let ts_us: u64 = (std.perf.now_ns() - first_ns) / 1000u64
                     for j in 0u64..n { let _ = out_sess.on_datagram(ts_us, rx_batch.packet(j)) }
@@ -984,12 +1311,36 @@ priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, 
 
                 tx_batch.clear()
                 for _ in 0u64..64u64 {
-                    let res = in_sess.poll_transmit(cur_us, mut tx_buf.slice_mut(0u64, DGRAM_CAP))
-                    let .Some((_, wlen)) = res else { break }
-                    if in_connected {
-                        let _ = tx_batch.push_connected(tx_buf.view_range(0u64, wlen))
+                    let wlen: u64 = if in_connected {
+                        try {
+                            let slot: [u8] = tx_batch.stage_connected_slot()?
+                            if slot.len == 0u64 {
+                                0u64
+                            } else {
+                                match in_sess.poll_transmit(cur_us, mut slot) {
+                                    .Some((_, wl)) => wl,
+                                    .None => 0u64,
+                                }
+                            }
+                        } catch { _ => 0u64 }
                     } else {
-                        let _ = tx_batch.push_to(src_addr, tx_buf.view_range(0u64, wlen))
+                        try {
+                            let slot: [u8] = tx_batch.stage_to_slot()?
+                            if slot.len == 0u64 {
+                                0u64
+                            } else {
+                                match in_sess.poll_transmit(cur_us, mut slot) {
+                                    .Some((_, wl)) => wl,
+                                    .None => 0u64,
+                                }
+                            }
+                        } catch { _ => 0u64 }
+                    }
+                    if wlen == 0u64 { break }
+                    if in_connected {
+                        let _ = try { tx_batch.commit_connected(wlen)?; () } catch { _ => break }
+                    } else {
+                        let _ = try { tx_batch.commit_to(src_addr, wlen)?; () } catch { _ => break }
                     }
                 }
                 if tx_batch.len() > 0u64 {
@@ -1008,6 +1359,7 @@ priv fn run_relay(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Libc, 
                 if earliest > cur_us {
                     let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some((earliest - cur_us) * 1000u64))? } catch { _ => 0u64 }
                 }
+            }
             }
         }
 
@@ -1068,6 +1420,7 @@ priv fn flush_group_tx(
 
     if !gso || !std.os.linux() {
         tx_batch.clear()
+        let staged_lens: [u64; 64] = [0u64; 64]
         let batch_bytes: u64 = 0u64
         let staged: u64 = 0u64
         for k in 0u64..gs.len {
@@ -1077,13 +1430,24 @@ priv fn flush_group_tx(
                 if staged >= 64u64 {
                     let sent: u64 = try { tx_batch.send_connected(fd)? } catch { _ => 0u64 }
                     tot_pkts += sent
-                    if sent == staged { tot_bytes += batch_bytes } else { for j in 0u64..sent { tot_bytes += tx_batch.packet(j).len } }
+                    if sent == staged { tot_bytes += batch_bytes } else { for j in 0u64..sent { tot_bytes += staged_lens[j] } }
                     batch_bytes = 0u64; staged = 0u64
-                    if sent < 64u64 { return (tot_pkts, tot_bytes, cur_gso) }
+                    if sent < 64u64 { tx_batch.clear(); return (tot_pkts, tot_bytes, cur_gso) }
                 }
-                let sent_opt = gs[k].poll_transmit(now_us, mut buf.slice_mut(0u64, max_dg))
-                let .Some((_, wlen)) = sent_opt else { break }
-                if !tx_batch.push_connected(buf.view_range(0u64, wlen)) { break }
+                let wlen: u64 = try {
+                    let slot: [u8] = tx_batch.stage_connected_slot()?
+                    if slot.len == 0u64 {
+                        0u64
+                    } else {
+                        match gs[k].poll_transmit(now_us, mut slot) {
+                            .Some((_, wl)) => wl,
+                            .None => 0u64,
+                        }
+                    }
+                } catch { _ => 0u64 }
+                if wlen == 0u64 { break }
+                let _ = try { tx_batch.commit_connected(wlen)?; () } catch { _ => break }
+                staged_lens[staged] = wlen
                 batch_bytes += wlen
                 staged += 1u64
                 rem -= 1u64
@@ -1092,35 +1456,38 @@ priv fn flush_group_tx(
         if staged > 0u64 {
             let sent: u64 = try { tx_batch.send_connected(fd)? } catch { _ => 0u64 }
             tot_pkts += sent
-            if sent == staged { tot_bytes += batch_bytes } else { for j in 0u64..sent { tot_bytes += tx_batch.packet(j).len } }
+            if sent == staged { tot_bytes += batch_bytes } else { for j in 0u64..sent { tot_bytes += staged_lens[j] } }
         }
         return (tot_pkts, tot_bytes, cur_gso)
     }
 
+    let start: u64 = 0u64
     let pos: u64 = 0u64
     let seg_len: u64 = 0u64
     let batch_pkts: u64 = 0u64
+    let buf_cap: u64 = buf.len()
 
     for k in 0u64..gs.len {
         gs[k].on_timer(now_us)
         let rem: u64 = 64u64
         while rem > 0u64 {
-            if pos + max_dg > MAX_GSO_BYTES && batch_pkts > 0u64 {
-                let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+            let span: u64 = pos - start
+            if (pos + max_dg > buf_cap || span + max_dg > MAX_GSO_BYTES) && batch_pkts > 0u64 {
+                let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && span > cur_gso.to_u64() { 0i32 } else { cur_gso }
                 if want_gso != cur_gso {
                     let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
                 }
-                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(start, pos))?; true } catch { _ => false }
                 if !ok { return (tot_pkts, tot_bytes, cur_gso) }
-                tot_pkts += batch_pkts; tot_bytes += pos
-                pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
+                tot_pkts += batch_pkts; tot_bytes += span
+                start = 0u64; pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
                 continue
             }
             let sent_opt = gs[k].poll_transmit(now_us, mut buf.slice_mut(pos, pos + max_dg))
             let .Some((_, wlen)) = sent_opt else { break }
             rem -= 1u64
             if batch_pkts == 0u64 {
-                seg_len = wlen; pos = wlen; batch_pkts = 1u64
+                seg_len = wlen; pos = start + wlen; batch_pkts = 1u64
             } else if wlen == seg_len {
                 pos += wlen; batch_pkts += 1u64
             } else if wlen < seg_len {
@@ -1129,31 +1496,33 @@ priv fn flush_group_tx(
                 if want_gso != cur_gso {
                     let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
                 }
-                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(start, pos))?; true } catch { _ => false }
                 if !ok { return (tot_pkts, tot_bytes, cur_gso) }
-                tot_pkts += batch_pkts; tot_bytes += pos
-                pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
+                tot_pkts += batch_pkts; tot_bytes += pos - start
+                start = 0u64; pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
             } else {
-                let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+                let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && span > cur_gso.to_u64() { 0i32 } else { cur_gso }
                 if want_gso != cur_gso {
                     let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
                 }
-                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
+                let ok: bool = try { let _ = std.os.send(fd, buf.view_range(start, pos))?; true } catch { _ => false }
                 if !ok { return (tot_pkts, tot_bytes, cur_gso) }
-                tot_pkts += batch_pkts; tot_bytes += pos
-                for j in 0u64..wlen { buf[j] = buf[pos + j] }
-                seg_len = wlen; pos = wlen; batch_pkts = 1u64
+                tot_pkts += batch_pkts; tot_bytes += span
+                start = pos
+                pos = start + wlen
+                seg_len = wlen; batch_pkts = 1u64
             }
         }
     }
 
     if batch_pkts > 0u64 {
-        let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && pos > cur_gso.to_u64() { 0i32 } else { cur_gso }
+        let span: u64 = pos - start
+        let want_gso: i32 = if batch_pkts > 1u64 { seg_len.to_i32() } else if cur_gso != 0i32 && span > cur_gso.to_u64() { 0i32 } else { cur_gso }
         if want_gso != cur_gso {
             let _ = try { std.os.set_option(fd, std.os.IPPROTO_UDP, std.os.UDP_SEGMENT, want_gso)?; cur_gso = want_gso } catch { _ => () }
         }
-        let ok: bool = try { let _ = std.os.send(fd, buf.view_range(0u64, pos))?; true } catch { _ => false }
-        if ok { tot_pkts += batch_pkts; tot_bytes += pos }
+        let ok: bool = try { let _ = std.os.send(fd, buf.view_range(start, pos))?; true } catch { _ => false }
+        if ok { tot_pkts += batch_pkts; tot_bytes += span }
     }
 
     (tot_pkts, tot_bytes, cur_gso)
@@ -1232,7 +1601,7 @@ priv fn swarm_tx_worker_1(
             if now_us >= end_us { break }
 
             for _ in 0u64..8u64 {
-                let n: u64 = try { rx_batch.recv(fd0, true)? } catch { _ => 0u64 }
+                let n: u64 = try { rx_batch.recv_connected(fd0)? } catch { _ => 0u64 }
                 if n == 0u64 { break }
                 for j in 0u64..n {
                     let pkt = rx_batch.packet(j)
@@ -1371,7 +1740,7 @@ priv fn swarm_tx_worker_2(
             if now_us >= end_us { break }
 
             for _ in 0u64..8u64 {
-                let n: u64 = try { rx_batch.recv(fd0, true)? } catch { _ => 0u64 }
+                let n: u64 = try { rx_batch.recv_connected(fd0)? } catch { _ => 0u64 }
                 if n == 0u64 { break }
                 for j in 0u64..n {
                     let pkt = rx_batch.packet(j)
@@ -1389,7 +1758,7 @@ priv fn swarm_tx_worker_2(
                 if n < 64u64 { break }
             }
             for _ in 0u64..8u64 {
-                let n: u64 = try { rx_batch.recv(fd1, true)? } catch { _ => 0u64 }
+                let n: u64 = try { rx_batch.recv_connected(fd1)? } catch { _ => 0u64 }
                 if n == 0u64 { break }
                 for j in 0u64..n {
                     let pkt = rx_batch.packet(j)
@@ -1556,6 +1925,125 @@ priv fn drain_swarm_rx_stream(
     bad_s
 }
 
+/// High-concurrency swarm-RX steady-state loop driven by Linux `io_uring` multishot
+/// `IORING_OP_RECV` (`256 x 2048 B` `PBUF_RING`) once all `per_w` peer addresses have been learned:
+/// zero `epoll_wait`, zero `recvmmsg`, zero per-packet `sockaddr` copies, zero-copy feedback TX!
+@overflow(wrap)
+priv fn swarm_rx_uring_loop(
+    fd: std.os.Fd,
+    nat: std.sys.NativeSocketFd,
+    move ring_in: std.sys.Uring,
+    mut sessions: [wavey_rt.session.Session],
+    peers: [std.sys.SocketAddr],
+    mut tx_batch: std.os.UdpBatch,
+    mut frame_exp: [u16],
+    mut frame_got: [u16],
+    mut frame_sts: [u32],
+    mut frame_done: [u64],
+    total_frames: u64,
+    first_rx_ns: u64,
+    secs: u64,
+    idle_stop_ns: u64,
+) -> u64 needs { std.os.Libc, std.sys.Net } {
+    let ring = move ring_in
+    defer { std.sys.Uring.close(move ring) }
+    let per_w: u64 = sessions.len
+    let bad_stamps: u64 = 0u64
+    let last_rx_ns: u64 = std.perf.now_ns()
+    let armed: bool = ring.push_recv_mshot(nat, 1u64)
+    let _ = ring.submit_and_wait(0u32)
+    let waited: bool = true
+
+    loop {
+        let now_ns: u64 = std.perf.now_ns()
+        if now_ns - last_rx_ns > idle_stop_ns { break }
+        if now_ns - first_rx_ns > (secs + 7u64) * 1_000_000_000u64 { break }
+
+        if !waited || !armed {
+            if !armed { armed = ring.push_recv_mshot(nat, 1u64) }
+            let _ = ring.submit_and_wait(0u32)
+        }
+        waited = false
+        let got_any: bool = false
+        let ts_us: u64 = 0u64
+        loop {
+            let cqe = ring.pop_cqe()
+            if !cqe.ok { break }
+            if cqe.user_data == 1u64 {
+                if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { armed = false }
+                if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                    if !got_any {
+                        let cns: u64 = std.perf.now_ns()
+                        last_rx_ns = cns
+                        ts_us = (cns - first_rx_ns) / 1000u64
+                        got_any = true
+                    }
+                    let bid: u16 = (cqe.flags >> 16u32).to_u16()
+                    {
+                        let pkt: [u8] = ring.buf_view(bid, cqe.res.to_u32())
+                        if pkt.len >= wavey_rt.wire.COMMON_HDR_LEN {
+                            if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                                if cid >= 2u32 && (cid & 1u32) == 0u32 {
+                                    let k: u64 = ((cid - 2u32) >> 1u32).to_u64()
+                                    if k < per_w {
+                                        let _ = sessions[k].on_datagram(ts_us, pkt)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ring.recycle_buf(bid)
+                }
+            }
+        }
+        ring.commit_cq()
+
+        let cur_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+        let earliest: u64 = cur_us + 2_000u64
+        tx_batch.clear()
+        for k in 0u64..per_w {
+            sessions[k].on_timer(cur_us)
+            let base: u64 = k * total_frames
+            bad_stamps += drain_swarm_rx_stream(
+                mut sessions[k], cur_us, base, total_frames,
+                mut frame_exp, mut frame_got, mut frame_sts, mut frame_done,
+            )
+            let peer = peers[k]
+            for _ in 0u64..32u64 {
+                if tx_batch.len() >= 64u64 {
+                    let _ = try { tx_batch.send_to_all(fd)? } catch { _ => 0u64 }
+                    tx_batch.clear()
+                }
+                let wlen: u64 = try {
+                    let slot: [u8] = tx_batch.stage_to_slot()?
+                    if slot.len == 0u64 {
+                        0u64
+                    } else {
+                        match sessions[k].poll_transmit(cur_us, mut slot) {
+                            .Some((_, wl)) => wl,
+                            .None => 0u64,
+                        }
+                    }
+                } catch { _ => 0u64 }
+                if wlen == 0u64 { break }
+                let _ = try { tx_batch.commit_to(peer, wlen)?; () } catch { _ => break }
+            }
+            if sessions[k].next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
+        }
+        if tx_batch.len() > 0u64 {
+            let _ = try { tx_batch.send_to_all(fd)? } catch { _ => 0u64 }
+        }
+        if !armed { armed = ring.push_recv_mshot(nat, 1u64) }
+        let now2_us: u64 = (std.perf.now_ns() - first_rx_ns) / 1000u64
+        if earliest > now2_us {
+            let wait_us: u64 = min_u64(earliest - now2_us, 2_000u64)
+            let _ = ring.submit_and_wait_timeout(1u32, wait_us * 1000u64)
+            waited = true
+        }
+    }
+    bad_stamps
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn swarm_rx_worker(
@@ -1574,6 +2062,7 @@ priv fn swarm_rx_worker(
     mode: wavey_rt.session.DeliveryMode,
     fec: wavey_rt.session.FecMode,
     encrypt: bool,
+    use_uring: bool,
 ) -> SwarmRxRes needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
     let per_w: u64 = streams / workers + if wid < (streams % workers) { 1u64 } else { 0u64 }
     let port: u16 = base_port + wid.to_u16()
@@ -1620,6 +2109,7 @@ priv fn swarm_rx_worker(
         let tx_buf = Vec.filled(DGRAM_CAP, 0u8)
         let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
         let bad_stamps: u64 = 0u64
+        let learned: u64 = 0u64
         let first_rx_ns: u64 = 0u64
         let last_rx_ns: u64 = 0u64
         let t_start: u64 = std.perf.now_ns()
@@ -1635,7 +2125,7 @@ priv fn swarm_rx_worker(
             }
 
             for _ in 0u64..16u64 {
-                let n: u64 = try { rx_batch.recv(fd, false)? } catch { _ => 0u64 }
+                let n: u64 = try { rx_batch.recv_from(fd)? } catch { _ => 0u64 }
                 if n == 0u64 { break }
                 let cns: u64 = std.perf.now_ns()
                 if first_rx_ns == 0u64 { first_rx_ns = cns }
@@ -1653,6 +2143,7 @@ priv fn swarm_rx_worker(
                                         if p_opt is .Some(paddr) {
                                             peers[k] = paddr
                                             has_peer[k] = true
+                                            learned += 1u64
                                         }
                                     }
                                     let _ = sessions[k].on_datagram(ts_us, pkt)
@@ -1662,6 +2153,23 @@ priv fn swarm_rx_worker(
                     }
                 }
                 if n < 64u64 { break }
+            }
+
+            // Once all per_w stream peer addresses are learned (~1ms), switch steady-state RX
+            // to zero-recvmmsg, zero-epoll, zero-sockaddr-copy Linux io_uring multishot PBUF_RING!
+            if use_uring && first_rx_ns != 0u64 && learned == per_w && per_w > 0u64 && std.os.linux() {
+                if std.sys.Net.native_fd(fd) is .Some(nat) {
+                    if std.sys.Uring.open_dgram(nat) is .Some(ring) {
+                        bad_stamps += swarm_rx_uring_loop(
+                            fd, nat, move ring, mut sessions.view_of_mut(), peers.view_of(),
+                            mut tx_batch,
+                            mut frame_exp.view_of_mut(), mut frame_got.view_of_mut(),
+                            mut frame_sts.view_of_mut(), mut frame_done.view_of_mut(),
+                            total_frames, first_rx_ns, secs, idle_stop_ns,
+                        )
+                        break
+                    }
+                }
             }
 
             if first_rx_ns != 0u64 {
@@ -1679,12 +2187,23 @@ priv fn swarm_rx_worker(
                     if has_peer[k] {
                         let peer = peers[k]
                         for _ in 0u64..32u64 {
-                            let res = sessions[k].poll_transmit(cur_us, mut tx_buf.view_of_mut())
-                            let .Some((_, wlen)) = res else { break }
                             if tx_batch.len() >= 64u64 {
                                 let _ = try { tx_batch.send_to_all(fd)? } catch { _ => 0u64 }
+                                tx_batch.clear()
                             }
-                            let _ = tx_batch.push_to(peer, tx_buf.view_range(0u64, wlen))
+                            let wlen: u64 = try {
+                                let slot: [u8] = tx_batch.stage_to_slot()?
+                                if slot.len == 0u64 {
+                                    0u64
+                                } else {
+                                    match sessions[k].poll_transmit(cur_us, mut slot) {
+                                        .Some((_, wl)) => wl,
+                                        .None => 0u64,
+                                    }
+                                }
+                            } catch { _ => 0u64 }
+                            if wlen == 0u64 { break }
+                            let _ = try { tx_batch.commit_to(peer, wlen)?; () } catch { _ => break }
                         }
                     }
                     if sessions[k].next_timeout_us(cur_us) is .Some(t) { earliest = min_u64(earliest, t) }
@@ -1749,6 +2268,7 @@ priv fn run_swarm_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Lib
     let mode = parse_mode(arg_str(args, "--mode", "tsbpd"))
     let fec = parse_fec(arg_str(args, "--fec", "adaptive"))
     let encrypt: bool = arg_u64(args, "--encrypt", 1u64) != 0u64
+    let use_uring: bool = arg_u64(args, "--uring", 1u64) != 0u64
 
     let total_frames: u64 = secs * fps
     let frame_bytes: u64 = ((rate_mbps * 1_000_000.0 / 8.0) / fps.to_f64() + 0.5).to_u64()
@@ -1760,7 +2280,7 @@ priv fn run_swarm_rx(mut w: std.io.StdoutWriter, args: [str]) needs { std.os.Lib
     let t0_all: u64 = std.perf.now_ns()
 
     let results = std.tasks.par_map(wids.view_of()) { wid =>
-        swarm_rx_worker(wid, workers, listen_ip, base_port, streams, total_frames, expected_frags_default, secs, wait_s, latency_ms, rtt_ms, fec_win, mode, fec, encrypt)
+        swarm_rx_worker(wid, workers, listen_ip, base_port, streams, total_frames, expected_frags_default, secs, wait_s, latency_ms, rtt_ms, fec_win, mode, fec, encrypt, use_uring)
     }
 
     let wall_s: f64 = (std.perf.now_ns() - t0_all).to_f64() / 1_000_000_000.0

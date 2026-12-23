@@ -17,11 +17,11 @@ priv const MAX_PIVOTS: u64 = 256u64
 
 @derive(Copy, Eq)
 pub struct SourceMeta {
-    pub payload_len: u16 = 0u16,
     pub frame_id: u32 = 0u32,
+    pub timestamp_us: u32 = 0u32,
+    pub payload_len: u16 = 0u16,
     pub frag_idx: u16 = 0u16,
     pub frag_count: u16 = 0u16,
-    pub timestamp_us: u32 = 0u32,
     pub flags: u8 = 0u8,
 }
 
@@ -140,11 +140,15 @@ pub fn FecEncoder.empty() -> FecEncoder {
 }
 
 pub fn FecEncoder.new() -> FecEncoder {
-    FecEncoder {
-        chunks: Vec.filled(MAX_WINDOW, 0u16),
-        offs: Vec.filled(MAX_WINDOW, 0u64),
-        lens: Vec.filled(MAX_WINDOW, 0u16),
-        coeffs: Vec.filled(MAX_WINDOW, 0u8),
+    FecEncoder.empty()
+}
+
+priv fn FecEncoder.ensure_init(mut enc: FecEncoder) {
+    if enc.chunks.len() < MAX_WINDOW {
+        enc.chunks = Vec.filled(MAX_WINDOW, 0u16)
+        enc.offs = Vec.filled(MAX_WINDOW, 0u64)
+        enc.lens = Vec.filled(MAX_WINDOW, 0u16)
+        enc.coeffs = Vec.filled(MAX_WINDOW, 0u8)
     }
 }
 
@@ -165,6 +169,7 @@ pub fn FecEncoder.encode_repair_chunks(
     if w == 0u64 || w > MAX_WINDOW {
         return .None
     }
+    enc.ensure_init()
     let max_pay: u64 = 0u64
     let pref_acc: [u8; 16] = [0u8; 16]
     let pbase: u64 = META_PREFIX_LEN
@@ -314,6 +319,7 @@ pub fn FecEncoder.encode_repair_slab(
     if w == 0u64 || w > MAX_WINDOW {
         return .None
     }
+    enc.ensure_init()
     let max_pay: u64 = 0u64
     let pref_acc: [u8; 16] = [0u8; 16]
     let pbase: u64 = META_PREFIX_LEN
@@ -793,6 +799,8 @@ pub struct FecDecoder {
     priv present_off: Vec<u64>,
     priv present_len: Vec<u16>,
     priv present_coeff: Vec<u8>,
+    priv cascade_queue: Vec<Equation>,
+    priv touched_scratch: Vec<Equation>,
     priv max_term_key: u64 = 0u64,
     priv unwrap_base_seq: u32 = 0u32,
     priv unwrap_base_u64: u64 = 0u64,
@@ -815,26 +823,42 @@ pub fn FecDecoder.empty() -> FecDecoder {
         present_off: Vec.new<u64>(),
         present_len: Vec.new<u16>(),
         present_coeff: Vec.new<u8>(),
+        cascade_queue: Vec.new<Equation>(),
+        touched_scratch: Vec.new<Equation>(),
     }
 }
 
 pub fn FecDecoder.new() -> FecDecoder {
     FecDecoder {
         pivots: std.BTreeMap.new<u64, Equation>(),
-        spare: Vec.with_capacity<Equation>(16u64),
-        merge_scratch: Vec.with_capacity<Term>(32u64),
-        missing_scratch: Vec.with_capacity<Term>(32u64),
-        fast_buf: Vec.with_capacity_u8(MAX_SYMBOL_LEN),
-        keys_scratch: Vec.with_capacity<u64>(32u64),
-        present_chunk: Vec.with_capacity<u16>(MAX_WINDOW),
-        present_idx: Vec.with_capacity<u16>(MAX_WINDOW),
-        present_off: Vec.with_capacity<u64>(MAX_WINDOW),
-        present_len: Vec.with_capacity<u16>(MAX_WINDOW),
-        present_coeff: Vec.with_capacity<u8>(MAX_WINDOW),
+        spare: Vec.new<Equation>(),
+        merge_scratch: Vec.new<Term>(),
+        missing_scratch: Vec.new<Term>(),
+        fast_buf: Vec.new<u8>(),
+        keys_scratch: Vec.new<u64>(),
+        present_chunk: Vec.new<u16>(),
+        present_idx: Vec.new<u16>(),
+        present_off: Vec.new<u64>(),
+        present_len: Vec.new<u16>(),
+        present_coeff: Vec.new<u8>(),
+        cascade_queue: Vec.new<Equation>(),
+        touched_scratch: Vec.new<Equation>(),
     }
 }
 
 pub fn FecDecoder.warm_up(mut dec: FecDecoder) {
+    if dec.fast_buf.len() == 0u64 {
+        dec.fast_buf = Vec.with_capacity_u8(MAX_SYMBOL_LEN)
+        dec.merge_scratch = Vec.with_capacity<Term>(32u64)
+        dec.missing_scratch = Vec.with_capacity<Term>(32u64)
+        dec.keys_scratch = Vec.with_capacity<u64>(32u64)
+        dec.present_chunk = Vec.with_capacity<u16>(MAX_WINDOW)
+        dec.present_off = Vec.with_capacity<u64>(MAX_WINDOW)
+        dec.present_len = Vec.with_capacity<u16>(MAX_WINDOW)
+        dec.present_coeff = Vec.with_capacity<u8>(MAX_WINDOW)
+        dec.cascade_queue = Vec.with_capacity<Equation>(16u64)
+        dec.touched_scratch = Vec.with_capacity<Equation>(16u64)
+    }
     while dec.spare.len() < 16u64 {
         dec.spare.push(Equation.new())
     }
@@ -925,7 +949,8 @@ pub fn FecDecoder.on_source_received(
     let plen: u64 = meta.payload_len.to_u64()
     if payload.len < plen { plen = payload.len }
 
-    let touched = Vec.with_capacity<Equation>(dec.keys_scratch.len())
+    let touched = std.mem.take(mut dec.touched_scratch)
+    touched.clear()
     for i in 0u64..dec.keys_scratch.len() {
         let k: u64 = dec.keys_scratch[i]
         if dec.pivots.remove(k) is .Some(eq) {
@@ -943,9 +968,17 @@ pub fn FecDecoder.on_source_received(
     }
 
     let recovered: u64 = 0u64
-    for eq in move touched {
+    let tn: u64 = touched.len()
+    let rev_i: u64 = 0u64
+    while rev_i + 1u64 < tn - rev_i {
+        touched.swap(rev_i, tn - 1u64 - rev_i)
+        rev_i += 1u64
+    }
+    while touched.len() > 0u64 {
+        let eq = try { touched.pop()? } catch { _ => break }
         recovered += dec.insert_and_cascade(move eq, on_recovered)
     }
+    dec.touched_scratch = move touched
     if dec.pivots.is_empty() {
         dec.max_term_key = 0u64
     }
@@ -1266,7 +1299,8 @@ priv fn FecDecoder.insert_and_cascade(
     on_recovered: |u32, SourceMeta, [u8]| -> (),
 ) -> u64 {
     let recovered: u64 = 0u64
-    let queue = Vec.with_capacity<Equation>(16u64)
+    let queue = std.mem.take(mut dec.cascade_queue)
+    queue.clear()
     queue.push(move start_eq)
 
     while queue.len() > 0u64 {
@@ -1358,6 +1392,7 @@ priv fn FecDecoder.insert_and_cascade(
         }
     }
 
+    dec.cascade_queue = move queue
     if dec.pivots.is_empty() {
         dec.max_term_key = 0u64
     }

@@ -20,6 +20,14 @@ priv struct SlabRing {
     pool: Vec<Vec<u8>>,
 }
 
+priv fn SlabRing.empty() -> SlabRing {
+    SlabRing {
+        chunks: Vec.new<Vec<u8>>(),
+        live: Vec.new<u16>(),
+        pool: Vec.new<Vec<u8>>(),
+    }
+}
+
 priv fn SlabRing.new(slots: u64) -> SlabRing {
     let n_chunks: u64 = slots >> CHUNK_SHIFT
     if n_chunks == 0u64 { n_chunks = 1u64 }
@@ -39,6 +47,20 @@ priv fn SlabRing.prealloc(mut r: SlabRing, max_chunks: u64) {
     while r.pool.len() < want {
         r.pool.push(Vec.filled(CHUNK_BYTES, 0u8))
     }
+}
+
+@inline
+@overflow(wrap)
+priv fn SlabRing.ensure_chunk(mut r: SlabRing, idx: u64) -> (u64, u64) {
+    let ci: u64 = idx >> CHUNK_SHIFT
+    if r.chunks[ci].len() == 0u64 {
+        let buf = match r.pool.try_pop() {
+            .Some(b) => move b,
+            .None => Vec.filled(CHUNK_BYTES, 0u8),
+        }
+        r.chunks[ci] = move buf
+    }
+    (ci, (idx & CHUNK_MASK) * SLOT_STRIDE)
 }
 
 @inline
@@ -226,18 +248,22 @@ pub struct SessionStats {
 
 @derive(Copy)
 priv struct SndSlot {
-    occupied: bool = false,
-    rexmit_queued: bool = false,
-    rexmits: u16 = 0u16,
-    seq: u32 = 0u32,
-    data_len: u16 = 0u16,
-    meta: wavey_rt.fec.SourceMeta = wavey_rt.fec.SourceMeta {},
     origin_us: u64 = 0u64,
     last_tx_us: u64 = 0u64,
+    meta: wavey_rt.fec.SourceMeta = wavey_rt.fec.SourceMeta {},
+    seq: u32 = 0u32,
+    data_len: u16 = 0u16,
+    rexmits: u16 = 0u16,
+    occupied: bool = false,
+    rexmit_queued: bool = false,
 }
 
 @derive(Copy)
 priv struct RcvSlot {
+    hole_detected_us: u64 = 0u64,
+    meta: wavey_rt.fec.SourceMeta = wavey_rt.fec.SourceMeta {},
+    seq: u32 = 0u32,
+    data_len: u16 = 0u16,
     occupied: bool = false,
     has_payload: bool = false,
     dropped: bool = false,
@@ -245,10 +271,6 @@ priv struct RcvSlot {
     fec_credit_pending: bool = false,
     fec_loss_confirmed: bool = false,
     retransmitted: bool = false,
-    data_len: u16 = 0u16,
-    seq: u32 = 0u32,
-    meta: wavey_rt.fec.SourceMeta = wavey_rt.fec.SourceMeta {},
-    hole_detected_us: u64 = 0u64,
 }
 
 @derive(Copy)
@@ -309,7 +331,8 @@ pub struct Session {
     priv duplicate_buf: Vec<u8>,
     priv stats: SessionStats = SessionStats {},
 
-    // Chunked recycled 64-slot sender ring: L3-hot ~1-6 MiB working set
+    // Chunked recycled 64-slot sender ring (lazy-allocated on first send/prealloc_tx)
+    priv ring_slots: u64 = 0u64,
     priv snd_slots: Vec<SndSlot>,
     priv snd_slab: SlabRing,
     priv snd_mask: u64 = 0u64,
@@ -386,7 +409,6 @@ pub struct Session {
     priv hole_keys_scratch: Vec<u64>,
     priv fec_recovered_meta: Vec<FecRecMeta>,
     priv fec_recovered_slab: Vec<u8>,
-    priv decrypt_buf: std.bytes.Bytes,
     priv repair_plain_buf: Vec<u8>,
     priv fb_plain_buf: Vec<u8>,
 }
@@ -397,10 +419,6 @@ pub fn Session.new(move cfg_in: SessionConfig) -> Session {
     let fw: u64 = clamp_u64(cfg.fec_window.to_u64(), 1u64, wavey_rt.fec.MAX_WINDOW)
     cfg.fec_window = fw.to_u16()
     let slots: u64 = next_pow2(cfg.ring_slots)
-    let snd_slots = Vec.filled(slots, SndSlot {})
-    let rcv_slots = Vec.filled(slots, RcvSlot {})
-    let snd_slab = SlabRing.new(slots)
-    let rcv_slab = SlabRing.new(slots)
     let playout = wavey_rt.rtt.PlayoutClock.new(cfg.latency_us)
     let pacer = wavey_rt.pacer.Pacer.new(cfg.max_bw_bps, cfg.pacer_quantum_us)
     let paths = wavey_rt.path.PathManager.new(cfg.path_policy)
@@ -410,48 +428,66 @@ pub fn Session.new(move cfg_in: SessionConfig) -> Session {
         playout: playout,
         pacer: pacer,
         paths: move paths,
-        duplicate_buf: Vec.with_capacity_u8(MAX_DATAGRAM_LEN),
-        snd_slots: move snd_slots,
-        snd_slab: move snd_slab,
+        duplicate_buf: Vec.new<u8>(),
+        ring_slots: slots,
+        snd_slots: Vec.new<SndSlot>(),
+        snd_slab: SlabRing.empty(),
         snd_mask: slots - 1u64,
-        snd_rexmit: std.VecDeque.with_capacity<RexmitItem>(128u64),
-        snd_copies: std.VecDeque.with_capacity<RexmitItem>(128u64),
-        snd_reactive_repairs: Vec.with_capacity<PendingRepair>(32u64),
-        snd_proactive_repairs: std.VecDeque.with_capacity<PendingRepair>(64u64),
-        rcv_slots: move rcv_slots,
-        rcv_slab: move rcv_slab,
+        snd_rexmit: std.VecDeque.with_capacity<RexmitItem>(16u64),
+        snd_copies: std.VecDeque.with_capacity<RexmitItem>(16u64),
+        snd_reactive_repairs: Vec.new<PendingRepair>(),
+        snd_proactive_repairs: std.VecDeque.with_capacity<PendingRepair>(16u64),
+        rcv_slots: Vec.new<RcvSlot>(),
+        rcv_slab: SlabRing.empty(),
         rcv_mask: slots - 1u64,
         holes: std.BTreeMap.new<u64, Hole>(),
-        nak_copies: std.VecDeque.with_capacity<(u64, u32)>(128u64),
+        nak_copies: std.VecDeque.new<(u64, u32)>(),
         fec_enc: wavey_rt.fec.FecEncoder.new(),
         fec_dec: wavey_rt.fec.FecDecoder.new(),
-        eligible_scratch: Vec.with_capacity<EligibleNak>(64u64),
-        pending_fec_losses: std.VecDeque.with_capacity<(u64, u32)>(64u64),
-        ctrl_queue: std.VecDeque.with_capacity<CtrlBuf>(16u64),
-        ctrl_spare: Vec.with_capacity<Vec<u8>>(16u64),
-        naks_scratch: Vec.with_capacity<wavey_rt.wire.NakRange>(wavey_rt.wire.MAX_FEEDBACK_NAKS),
-        fb_naks_rx: Vec.with_capacity<wavey_rt.wire.NakRange>(wavey_rt.wire.MAX_FEEDBACK_NAKS),
-        hole_keys_scratch: Vec.with_capacity<u64>(64u64),
-        fec_recovered_meta: Vec.with_capacity<FecRecMeta>(16u64),
-        fec_recovered_slab: Vec.with_capacity_u8(4u64 * wavey_rt.fec.MAX_PAYLOAD_LEN),
-        decrypt_buf: std.bytes.Bytes.with_capacity(MAX_DATAGRAM_LEN),
-        repair_plain_buf: Vec.filled(wavey_rt.fec.MAX_SYMBOL_LEN, 0u8),
-        fb_plain_buf: Vec.with_capacity_u8(560u64),
+        eligible_scratch: Vec.new<EligibleNak>(),
+        pending_fec_losses: std.VecDeque.new<(u64, u32)>(),
+        ctrl_queue: std.VecDeque.with_capacity<CtrlBuf>(8u64),
+        ctrl_spare: Vec.with_capacity<Vec<u8>>(8u64),
+        naks_scratch: Vec.new<wavey_rt.wire.NakRange>(),
+        fb_naks_rx: Vec.new<wavey_rt.wire.NakRange>(),
+        hole_keys_scratch: Vec.new<u64>(),
+        fec_recovered_meta: Vec.new<FecRecMeta>(),
+        fec_recovered_slab: Vec.new<u8>(),
+        repair_plain_buf: Vec.new<u8>(),
+        fb_plain_buf: Vec.new<u8>(),
+    }
+}
+
+@inline
+priv fn Session.ensure_snd_init(mut s: Session) {
+    if s.snd_slots.len() == 0u64 {
+        s.snd_slots = Vec.filled(s.ring_slots, SndSlot {})
+        s.snd_slab = SlabRing.new(s.ring_slots)
+    }
+}
+
+@inline
+priv fn Session.ensure_rcv_init(mut s: Session) {
+    if s.rcv_slots.len() == 0u64 {
+        s.rcv_slots = Vec.filled(s.ring_slots, RcvSlot {})
+        s.rcv_slab = SlabRing.new(s.ring_slots)
     }
 }
 
 pub fn Session.warm_up(mut s: Session) {
-    s.fec_dec.warm_up()
-    while s.ctrl_spare.len() < 16u64 {
+    while s.ctrl_spare.len() < 8u64 {
         s.ctrl_spare.push(Vec.with_capacity_u8(512u64))
     }
 }
 
 pub fn Session.prealloc_tx(mut s: Session) {
+    s.ensure_snd_init()
     s.snd_slab.prealloc(64u64)
 }
 
 pub fn Session.prealloc_rx(mut s: Session) {
+    s.ensure_rcv_init()
+    s.fec_dec.warm_up()
     s.rcv_slab.prealloc(64u64)
 }
 
@@ -489,6 +525,7 @@ pub fn Session.send_frame(
     let eff_len: u64 = if payload.len > 0u64 { payload.len } else { 1u64 }
     let frag_count: u64 = (eff_len + mtu - 1u64) / mtu
     if frag_count > 65535u64 { return .None }
+    s.ensure_snd_init()
     let used: u64 = (s.snd_next_seq - s.snd_first).to_u64()
     if used + frag_count >= s.snd_slots.len() {
         s.reclaim_expired_send(now_us)
@@ -542,6 +579,7 @@ pub fn Session.send_unit(
     if payload.len > s.cfg.max_payload || frag_idx >= frag_count {
         return .None
     }
+    s.ensure_snd_init()
     let used: u64 = (s.snd_next_seq - s.snd_first).to_u64()
     if used + 1u64 >= s.snd_slots.len() {
         s.reclaim_expired_send(now_us)
@@ -935,8 +973,9 @@ priv fn Session.emit_source(
 
     if s.cfg.crypto is .Some(crypto) {
         let aad: [u8; 24] = [0u8; 24]
-        let _ = std.slice.copy_bytes(mut aad, out[0u64..24u64])
-        aad[0u64] = aad[0u64] & 0xfeu8
+        std.bytes.store_u64_le_slice(mut aad, 0u64, std.bytes.load_u64_le(out, 0u64) & ~1u64)
+        std.bytes.store_u64_le_slice(mut aad, 8u64, std.bytes.load_u64_le(out, 8u64))
+        std.bytes.store_u64_le_slice(mut aad, 16u64, std.bytes.load_u64_le(out, 16u64))
         if dup_path is .Some(dp) {
             s.duplicate_path = dp
             s.duplicate_buf.resize_u8(wire_len, 0u8)
@@ -946,7 +985,6 @@ priv fn Session.emit_source(
             aad2[1u64] = dp
             let _ = crypto.seal_into(common.conn_id, common.seq, 0u8, aad2, plain, mut s.duplicate_buf.slice_mut(24u64, wire_len))
         }
-        // Fused single-pass encrypt + copy straight from snd_slab into out!
         let _ = crypto.seal_into(common.conn_id, common.seq, 0u8, aad, plain, mut out[24u64..wire_len])
     } else {
         let _ = std.slice.copy_bytes(mut out[24u64..24u64 + plen], plain)
@@ -1047,7 +1085,9 @@ priv fn Session.emit_repair(mut s: Session, now_us: u64, r_in: PendingRepair, mu
 
     if s.cfg.crypto is .Some(crypto) {
         let aad: [u8; 24] = [0u8; 24]
-        let _ = std.slice.copy_bytes(mut aad, out[0u64..24u64])
+        std.bytes.store_u64_le_slice(mut aad, 0u64, std.bytes.load_u64_le(out, 0u64))
+        std.bytes.store_u64_le_slice(mut aad, 8u64, std.bytes.load_u64_le(out, 8u64))
+        std.bytes.store_u64_le_slice(mut aad, 16u64, std.bytes.load_u64_le(out, 16u64))
         if dup_path is .Some(dp) {
             s.duplicate_path = dp
             s.duplicate_buf.resize_u8(wire_len, 0u8)
@@ -1091,6 +1131,62 @@ pub fn Session.on_datagram(mut s: Session, now_us: u64, dgram: [u8]) -> bool {
     }
 }
 
+@cold
+priv fn Session.on_source_data_collision_decrypt(
+    mut s: Session,
+    now_us: u64,
+    seq: u32,
+    meta: wavey_rt.fec.SourceMeta,
+    plen: u64,
+    is_rexmit: bool,
+    aad: [u8],
+    sealed: [u8],
+    sh: wavey_rt.wire.SourceHeader,
+    common: wavey_rt.wire.CommonHeader,
+) -> bool {
+    let fallback_plain: [u8; 1456] = [0u8; 1456]
+    let .Some(crypto) = s.cfg.crypto else { return false }
+    if !crypto.open_into(s.cfg.local_conn_id, seq, 0u8, aad, sealed, mut fallback_plain[0u64..plen]) {
+        return false
+    }
+    if !is_rexmit {
+        s.last_echo_ts_us = seq
+        s.last_echo_rx_us = now_us
+        s.last_rx_path = common.path_id
+        if sh.frag_idx == 0u16 || !s.playout.is_initialized() {
+            s.playout.observe(now_us, common.timestamp_us)
+        }
+    }
+    s.stats.pkts_recv += 1u64
+    s.stats.bytes_recv += plen
+    s.fb_pkts_since += 1u32
+    let inserted: bool = s.insert_rcv_packet(now_us, seq, meta, fallback_plain[0u64..plen], false, is_rexmit)
+    let cached_belated: bool = if !inserted && s.rcv_init && wavey_rt.fec.seq_lt(seq, s.rcv_start) {
+        s.cache_belated_for_fec(seq, meta, fallback_plain[0u64..plen], false, is_rexmit)
+    } else { false }
+    if (inserted || cached_belated) && s.fec_dec.active_pivots() > 0u64 {
+        let rec_meta = std.mem.take(mut s.fec_recovered_meta)
+        let rec_slab = std.mem.take(mut s.fec_recovered_slab)
+        rec_meta.clear()
+        rec_slab.clear()
+        let idx: u64 = seq.to_u64() & s.rcv_mask
+        let ci: u64 = idx >> CHUNK_SHIFT
+        let off: u64 = (idx & CHUNK_MASK) * SLOT_STRIDE
+        let _ = s.fec_dec.on_source_received(seq, meta, s.rcv_slab.chunks[ci].view_range(off, off + plen)) { rseq, rmeta, rpay =>
+            let roff: u64 = rec_slab.len()
+            rec_slab.push_bytes(rpay)
+            rec_meta.push(FecRecMeta { seq: rseq, meta: rmeta, off: roff, len: rpay.len })
+        }
+        s.fec_recovered_meta = move rec_meta
+        s.fec_recovered_slab = move rec_slab
+        s.drain_fec_recovered(now_us)
+    }
+    if s.fb_pending_immediate || s.fb_pkts_since >= FAST_FEEDBACK_PKTS {
+        s.emit_feedback(now_us, s.fb_pending_immediate)
+    }
+    true
+}
+
 @inline
 @overflow(wrap)
 priv fn Session.on_source_data(mut s: Session, now_us: u64, common: wavey_rt.wire.CommonHeader, dgram: [u8]) -> bool {
@@ -1103,19 +1199,39 @@ priv fn Session.on_source_data(mut s: Session, now_us: u64, common: wavey_rt.wir
     let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
     if 24u64 + plen + tag_len > dgram.len { return false }
 
+    s.ensure_rcv_init()
+    let seq: u32 = common.seq
+    let is_rexmit: bool = sh.is_retransmitted()
+    let meta = sh.to_source_meta()
+    let in_place_slab: bool = false
+
     if s.cfg.crypto is .Some(crypto) {
-        let aad: [u8; 24] = [0u8; 24]
-        let _ = std.slice.copy_bytes(mut aad, dgram[0u64..24u64])
-        aad[0u64] = aad[0u64] & 0xfeu8
-        s.decrypt_buf.clear()
-        if !crypto.open_into_bytes(s.cfg.local_conn_id, common.seq, 0u8, aad, dgram[24u64..24u64 + plen + tag_len], mut s.decrypt_buf) {
-            return false
+        let sealed = dgram[24u64..24u64 + plen + tag_len]
+        let pre_idx: u64 = seq.to_u64() & s.rcv_mask
+        let direct_aad: bool = (dgram[0u64] & 1u8) == 0u8
+        let aad_fix: [u8; 24] = [0u8; 24]
+        if !direct_aad {
+            std.bytes.store_u64_le_slice(mut aad_fix, 0u64, std.bytes.load_u64_le(dgram, 0u64) & ~1u64)
+            std.bytes.store_u64_le_slice(mut aad_fix, 8u64, std.bytes.load_u64_le(dgram, 8u64))
+            std.bytes.store_u64_le_slice(mut aad_fix, 16u64, std.bytes.load_u64_le(dgram, 16u64))
+        }
+        let aad: [u8] = if direct_aad { dgram[0u64..24u64] } else { aad_fix }
+        // Single-pass zero-copy decrypt straight into rcv_slab when slot has no live payload!
+        // `open_into` verifies the 16-byte GCM tag BEFORE writing any byte to `out`, so failed
+        // auth leaves `rcv_slab` completely untouched.
+        if !s.rcv_slots[pre_idx].has_payload && plen > 0u64 {
+            let (ci, off) = s.rcv_slab.ensure_chunk(pre_idx)
+            if !crypto.open_into(s.cfg.local_conn_id, seq, 0u8, aad, sealed, mut s.rcv_slab.chunks[ci].slice_mut(off, off + plen)) {
+                return false
+            }
+            in_place_slab = true
+        } else {
+            return s.on_source_data_collision_decrypt(now_us, seq, meta, plen, is_rexmit, aad, sealed, sh, common)
         }
     }
 
-    let is_rexmit: bool = sh.is_retransmitted()
     if !is_rexmit {
-        s.last_echo_ts_us = common.seq
+        s.last_echo_ts_us = seq
         s.last_echo_rx_us = now_us
         s.last_rx_path = common.path_id
         if sh.frag_idx == 0u16 || !s.playout.is_initialized() {
@@ -1126,16 +1242,14 @@ priv fn Session.on_source_data(mut s: Session, now_us: u64, common: wavey_rt.wir
     s.stats.bytes_recv += plen
     s.fb_pkts_since += 1u32
 
-    let seq: u32 = common.seq
-    let meta = sh.to_source_meta()
-    let inserted: bool = if encrypted {
-        s.insert_rcv_packet_from_decrypt(now_us, seq, meta, plen, false, is_rexmit)
+    let inserted: bool = if in_place_slab {
+        s.insert_rcv_packet_already_in_slab(now_us, seq, meta, plen, false, is_rexmit)
     } else {
         s.insert_rcv_packet(now_us, seq, meta, dgram[24u64..24u64 + plen], false, is_rexmit)
     }
     let cached_belated: bool = if !inserted && s.rcv_init && wavey_rt.fec.seq_lt(seq, s.rcv_start) {
-        if encrypted {
-            s.cache_belated_from_decrypt(seq, meta, plen, false, is_rexmit)
+        if in_place_slab {
+            s.cache_belated_already_in_slab(seq, meta, plen, false, is_rexmit)
         } else {
             s.cache_belated_for_fec(seq, meta, dgram[24u64..24u64 + plen], false, is_rexmit)
         }
@@ -1191,12 +1305,11 @@ priv fn Session.on_coded_repair(mut s: Session, now_us: u64, common: wavey_rt.wi
     let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
     if 24u64 + sym_len + tag_len > dgram.len || sym_len > wavey_rt.fec.MAX_SYMBOL_LEN { return false }
     if rh.win_len == 0u16 || rh.win_len.to_u64() > wavey_rt.fec.MAX_WINDOW { return false }
+    s.ensure_rcv_init()
 
     if s.cfg.crypto is .Some(crypto) {
-        let aad: [u8; 24] = [0u8; 24]
-        let _ = std.slice.copy_bytes(mut aad, dgram[0u64..24u64])
-        s.decrypt_buf.clear()
-        if !crypto.open_into_bytes(s.cfg.local_conn_id, common.seq, 1u8, aad, dgram[24u64..24u64 + sym_len + tag_len], mut s.decrypt_buf) {
+        if s.repair_plain_buf.len() < sym_len { s.repair_plain_buf.resize_u8(wavey_rt.fec.MAX_SYMBOL_LEN, 0u8) }
+        if !crypto.open_into(s.cfg.local_conn_id, common.seq, 1u8, dgram[0u64..24u64], dgram[24u64..24u64 + sym_len + tag_len], mut s.repair_plain_buf.slice_mut(0u64, sym_len)) {
             return false
         }
     }
@@ -1222,7 +1335,7 @@ priv fn Session.on_coded_repair(mut s: Session, now_us: u64, common: wavey_rt.wi
     if encrypted {
         let _ = dec.on_repair_chunks(
             rh.win_base, rh.win_len, rh.seed,
-            s.decrypt_buf.view_of(),
+            s.repair_plain_buf.view_range(0u64, sym_len),
             s.rcv_slab.chunks.view_of(),
             { seq =>
                 let idx: u64 = seq.to_u64() & rcv_mask
@@ -1277,7 +1390,7 @@ priv fn Session.on_coded_repair(mut s: Session, now_us: u64, common: wavey_rt.wi
 
 @inline(always)
 priv fn Session.fec_keep_back(s: Session) -> u64 {
-    min_u64(s.cfg.fec_window.to_u64(), s.rcv_slots.len() >> 2u64)
+    min_u64(s.cfg.fec_window.to_u64(), s.ring_slots >> 2u64)
 }
 
 priv fn Session.hole_contains(s: Session, key: u64) -> bool {
@@ -1408,14 +1521,16 @@ priv fn Session.cache_belated_for_fec(mut s: Session, seq: u32, meta: wavey_rt.f
 }
 
 @overflow(wrap)
-priv fn Session.cache_belated_from_decrypt(mut s: Session, seq: u32, meta: wavey_rt.fec.SourceMeta, plen: u64, fec_rec: bool, rexmit: bool) -> bool {
+priv fn Session.cache_belated_already_in_slab(mut s: Session, seq: u32, meta: wavey_rt.fec.SourceMeta, plen: u64, fec_rec: bool, rexmit: bool) -> bool {
     let age: u64 = (s.rcv_start - seq).to_u64()
     if age == 0u64 || age > s.fec_keep_back() { return false }
     let idx: u64 = seq.to_u64() & s.rcv_mask
     let sl = s.rcv_slots[idx]
     if sl.occupied && !wavey_rt.fec.seq_lt(sl.seq, seq) { return false }
     let was_live: bool = sl.has_payload
-    s.rcv_slab.write(idx, s.decrypt_buf.view_of()[0u64..plen], was_live)
+    if !was_live {
+        s.rcv_slab.live[idx >> CHUNK_SHIFT] += 1u16
+    }
     s.rcv_slots[idx] = RcvSlot {
         occupied: true, has_payload: true, dropped: false, fec_recovered: fec_rec,
         fec_credit_pending: false, fec_loss_confirmed: false, retransmitted: rexmit,
@@ -1614,9 +1729,11 @@ priv fn Session.insert_rcv_packet(mut s: Session, now_us: u64, seq: u32, meta: w
 }
 
 @inline
-priv fn Session.insert_rcv_packet_from_decrypt(mut s: Session, now_us: u64, seq: u32, meta: wavey_rt.fec.SourceMeta, plen: u64, fec_rec: bool, rexmit: bool) -> bool {
+priv fn Session.insert_rcv_packet_already_in_slab(mut s: Session, now_us: u64, seq: u32, meta: wavey_rt.fec.SourceMeta, plen: u64, fec_rec: bool, rexmit: bool) -> bool {
     let .Some((idx, was_live)) = s.insert_rcv_meta_and_post(now_us, seq, meta, plen, fec_rec, rexmit) else { return false }
-    s.rcv_slab.write(idx, s.decrypt_buf.view_of()[0u64..plen], was_live)
+    if !was_live {
+        s.rcv_slab.live[idx >> CHUNK_SHIFT] += 1u16
+    }
     true
 }
 
@@ -1745,24 +1862,23 @@ priv fn Session.on_feedback(mut s: Session, now_us: u64, common: wavey_rt.wire.C
     let plen: u64 = common.payload_len.to_u64()
     let encrypted: bool = s.cfg.crypto is .Some(_)
     let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
-    if 16u64 + plen + tag_len > dgram.len { return false }
+    if 16u64 + plen + tag_len > dgram.len || plen > 640u64 { return false }
 
+    let fb_dec: [u8; 640] = [0u8; 640]
     if s.cfg.crypto is .Some(crypto) {
-        let aad: [u8; 16] = [0u8; 16]
-        let _ = std.slice.copy_bytes(mut aad, dgram[0u64..16u64])
-        s.decrypt_buf.clear()
-        if !crypto.open_into_bytes(s.cfg.local_conn_id, common.seq, 2u8, aad, dgram[16u64..16u64 + plen + tag_len], mut s.decrypt_buf) {
+        if !crypto.open_into(s.cfg.local_conn_id, common.seq, 2u8, dgram[0u64..16u64], dgram[16u64..16u64 + plen + tag_len], mut fb_dec[0u64..plen]) {
             return false
         }
     }
 
     let fb_opt: Option<wavey_rt.wire.FeedbackHead> = if encrypted {
-        wavey_rt.wire.decode_feedback_into(s.decrypt_buf.view_of()[0u64..plen], mut s.fb_naks_rx)
+        wavey_rt.wire.decode_feedback_into(fb_dec[0u64..plen], mut s.fb_naks_rx)
     } else {
         wavey_rt.wire.decode_feedback_into(dgram[16u64..16u64 + plen], mut s.fb_naks_rx)
     }
     let .Some(fb) = fb_opt else { return false }
     s.stats.feedback_recv += 1u64
+    if s.snd_slots.len() == 0u64 { return true }
 
     let echo_seq: u32 = fb.echo_ts_us
     let eslot = s.snd_slots[echo_seq.to_u64() & s.snd_mask]
@@ -2149,7 +2265,7 @@ priv fn Session.queue_feedback_packet(mut s: Session, now_us: u64) {
         }
     }
     let used: u64 = ((s.rcv_highest + 1u32) - s.rcv_start).to_u64()
-    let avail: u16 = min_u64(sat_sub_u64(s.rcv_slots.len(), used), 65535u64).to_u16()
+    let avail: u16 = min_u64(sat_sub_u64(s.ring_slots, used), 65535u64).to_u16()
     let buf = try { s.ctrl_spare.pop()? } catch { _ => Vec.with_capacity_u8(512u64) }
     let encrypted: bool = s.cfg.crypto is .Some(_)
     let tag_len: u64 = if encrypted { wavey_rt.crypto.AEAD_TAG_LEN } else { 0u64 }
