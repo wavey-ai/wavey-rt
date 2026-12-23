@@ -487,12 +487,12 @@ impl FecDecoder {
         Self {
             pivots: BTreeMap::new(),
             spare: Vec::new(),
-            merge_scratch: Vec::with_capacity(32),
-            missing_scratch: Vec::with_capacity(32),
+            merge_scratch: Vec::new(),
+            missing_scratch: Vec::new(),
             fast_buf: Vec::new(),
-            keys_scratch: Vec::with_capacity(32),
-            touched_scratch: Vec::with_capacity(16),
-            cascade_queue: Vec::with_capacity(16),
+            keys_scratch: Vec::new(),
+            touched_scratch: Vec::new(),
+            cascade_queue: Vec::new(),
             max_term_key: 0,
             unwrap_base_seq: 0,
             unwrap_base_u64: 0,
@@ -505,6 +505,23 @@ impl FecDecoder {
 
     /// Pre-warms scratch buffers so hot-path bursts allocate nothing.
     pub fn warm_up(&mut self) {
+        // `new` allocates nothing (a send-only session never decodes), so the
+        // scratch capacities it used to reserve are created here.
+        if self.merge_scratch.capacity() < 32 {
+            self.merge_scratch.reserve(32);
+        }
+        if self.missing_scratch.capacity() < 32 {
+            self.missing_scratch.reserve(32);
+        }
+        if self.keys_scratch.capacity() < 32 {
+            self.keys_scratch.reserve(32);
+        }
+        if self.touched_scratch.capacity() < 16 {
+            self.touched_scratch.reserve(16);
+        }
+        if self.cascade_queue.capacity() < 16 {
+            self.cascade_queue.reserve(16);
+        }
         if self.fast_buf.capacity() < MAX_SYMBOL_LEN {
             self.fast_buf.reserve(MAX_SYMBOL_LEN);
         }

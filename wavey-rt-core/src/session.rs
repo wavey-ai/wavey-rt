@@ -29,23 +29,38 @@ const CHUNK_SLOTS: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK_SLOTS - 1;
 const CHUNK_BYTES: usize = CHUNK_SLOTS * SLOT_STRIDE;
 
+/// Chunked payload slab for the receive ring.
+///
+/// `new` allocates nothing: the per-chunk tables are built by the first write
+/// (or `prealloc`), so a session that never receives media holds no slab state.
 struct SlabRing {
     chunks: Vec<Vec<u8>>,
     live: Vec<u16>,
     pool: Vec<Vec<u8>>,
+    n_chunks: usize,
 }
 
 impl SlabRing {
     fn new(slots: usize) -> Self {
-        let n_chunks = (slots >> CHUNK_SHIFT).max(1);
         Self {
-            chunks: vec![Vec::new(); n_chunks],
-            live: vec![0; n_chunks],
-            pool: Vec::with_capacity(64),
+            chunks: Vec::new(),
+            live: Vec::new(),
+            pool: Vec::new(),
+            n_chunks: (slots >> CHUNK_SHIFT).max(1),
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn init_tables(&mut self) {
+        self.chunks = vec![Vec::new(); self.n_chunks];
+        self.live = vec![0; self.n_chunks];
+    }
+
     fn prealloc(&mut self, max_chunks: usize) {
+        if self.chunks.is_empty() {
+            self.init_tables();
+        }
         let want = max_chunks.min(self.chunks.len());
         while self.pool.len() < want {
             self.pool.push(vec![0u8; CHUNK_BYTES]);
@@ -55,6 +70,9 @@ impl SlabRing {
     #[inline]
     fn prepare_slot_mut(&mut self, idx: usize, len: usize) -> &mut [u8] {
         let ci = idx >> CHUNK_SHIFT;
+        if self.chunks.is_empty() {
+            self.init_tables();
+        }
         if self.chunks[ci].is_empty() {
             self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
         }
@@ -70,6 +88,9 @@ impl SlabRing {
     #[inline]
     fn write(&mut self, idx: usize, data: &[u8], was_live: bool) {
         let ci = idx >> CHUNK_SHIFT;
+        if self.chunks.is_empty() {
+            self.init_tables();
+        }
         if self.chunks[ci].is_empty() {
             self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
         }
@@ -83,8 +104,11 @@ impl SlabRing {
     #[inline]
     fn release(&mut self, idx: usize) {
         let ci = idx >> CHUNK_SHIFT;
-        let rem = self.live[ci].saturating_sub(1);
-        self.live[ci] = rem;
+        let Some(live) = self.live.get_mut(ci) else {
+            return;
+        };
+        let rem = live.saturating_sub(1);
+        *live = rem;
         if rem == 0 && !self.chunks[ci].is_empty() {
             let buf = std::mem::take(&mut self.chunks[ci]);
             if self.pool.len() < 128 {
@@ -124,6 +148,11 @@ const TAIL_GRACE_US: u64 = 4_000;
 const MIN_RENAK_US: u64 = 4_000;
 /// Maximum pending proactive/reactive repairs queued.
 const MAX_PENDING_REPAIRS: usize = 512;
+/// Control buffers `warm_up` parks: one feedback burst is at most 4 datagrams.
+const WARM_CTRL_BUFS: usize = 4;
+/// Capacity of a control buffer: the largest feedback datagram
+/// (header + 28 fixed + 64 NAK ranges + AEAD tag), so it never regrows.
+const CTRL_BUF_CAP: usize = COMMON_HDR_LEN + 28 + MAX_FEEDBACK_NAKS * 8 + AEAD_TAG_LEN;
 
 /// Receiver packet release policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -859,10 +888,10 @@ impl Session {
             snd_first: 0,
             snd_next_new: 0,
             snd_next_seq: 0,
-            snd_rexmit: VecDeque::with_capacity(128),
-            snd_copies: VecDeque::with_capacity(128),
-            snd_reactive_repairs: VecDeque::with_capacity(32),
-            snd_proactive_repairs: VecDeque::with_capacity(64),
+            snd_rexmit: VecDeque::new(),
+            snd_copies: VecDeque::new(),
+            snd_reactive_repairs: VecDeque::new(),
+            snd_proactive_repairs: VecDeque::new(),
             fec_credit: 0,
             repair_seed: 1,
             repair_pkt_seq: 1,
@@ -888,14 +917,14 @@ impl Session {
             holes_due_iv: 0,
             holes_due_min_rtt: 0,
             holes_due_rw: 0,
-            nak_copies: VecDeque::with_capacity(128),
+            nak_copies: VecDeque::new(),
             expected_tail_seq: 0,
             tail_armed: false,
             tail_deadline_us: u64::MAX,
             fec_dec: FecDecoder::new(),
             last_proactive_repair_us: 0,
             proactive_repair_gap_us: 2_000,
-            eligible_scratch: Vec::with_capacity(64),
+            eligible_scratch: Vec::new(),
             rcv_unwrap_base_seq: 0,
             rcv_unwrap_base_u64: 1u64 << 32,
             next_fb_us: FEEDBACK_INTERVAL_US,
@@ -912,35 +941,85 @@ impl Session {
             clean_windows: 0,
             rcv_loss_ppm: 0,
             rcv_burst_fp8: 256,
-            pending_fec_losses: VecDeque::with_capacity(64),
+            pending_fec_losses: VecDeque::new(),
             observed_reorder_us: 0,
             recent_reorder_max_us: 0,
             last_reorder_decay_us: 0,
-            ctrl_queue: VecDeque::with_capacity(16),
-            ctrl_spare: Vec::with_capacity(16),
+            ctrl_queue: VecDeque::new(),
+            ctrl_spare: Vec::new(),
             last_rtt_sync_us: 0,
             rtt_sync_pending: false,
-            naks_scratch: Vec::with_capacity(MAX_FEEDBACK_NAKS),
-            fec_recovered_meta: Vec::with_capacity(16),
-            fec_recovered_slab: Vec::with_capacity(4 * MAX_PAYLOAD_LEN),
+            naks_scratch: Vec::new(),
+            fec_recovered_meta: Vec::new(),
+            fec_recovered_slab: Vec::new(),
         }
     }
 
-    /// Pre-warms lightweight control and FEC buffers without blocking the I/O
-    /// thread on huge per-slot `snd_ring`/`rcv_ring` allocations (ring slot
-    /// payload buffers allocate lazily on first use, cutting accept latency
-    /// from ~300 ms to <1 ms and halving unidirectional connection memory).
+    /// Pre-warms the few control-packet buffers both directions use.
+    ///
+    /// `Session::new` allocates nothing for either direction and this call adds
+    /// about 2.5 KiB, so a session costs the same whether it will send, receive
+    /// or both. Everything direction-specific (slot tables, payload chunks,
+    /// retransmit and repair queues, the FEC decoder's equation pool) is created
+    /// when that direction is first used. Callers that would rather pay up front
+    /// than on the first packet (benchmarks, latency-critical single streams)
+    /// call [`prealloc_tx`](Self::prealloc_tx) and/or
+    /// [`prealloc_rx`](Self::prealloc_rx).
     pub fn warm_up(&mut self) {
-        self.fec_dec.warm_up();
-        while self.ctrl_spare.len() < 16 {
-            self.ctrl_spare.push(Vec::with_capacity(512));
+        if self.ctrl_queue.capacity() < WARM_CTRL_BUFS {
+            self.ctrl_queue.reserve(WARM_CTRL_BUFS);
+        }
+        while self.ctrl_spare.len() < WARM_CTRL_BUFS {
+            self.ctrl_spare.push(Vec::with_capacity(CTRL_BUF_CAP));
         }
     }
 
     #[inline]
     fn ensure_snd_init(&mut self) {
         if !self.snd.is_init() {
-            self.snd.init(self.ring_slots);
+            self.init_snd();
+        }
+    }
+
+    /// First use of the send direction: slot tables plus small queues, so the
+    /// first NAK or repair of a stream does not allocate in the recovery path.
+    #[cold]
+    #[inline(never)]
+    fn init_snd(&mut self) {
+        self.snd.init(self.ring_slots);
+        self.reserve_snd_queues(16);
+    }
+
+    fn reserve_snd_queues(&mut self, n: usize) {
+        self.snd_rexmit.reserve(n);
+        self.snd_copies.reserve(n);
+        self.snd_reactive_repairs.reserve(n);
+        self.snd_proactive_repairs.reserve(n);
+        self.eligible_scratch.reserve(n);
+    }
+
+    /// Reserves the receive-only scratch (NAK queues, FEC recovery buffers and
+    /// the decoder's equation pool) that `Session::new` used to allocate for
+    /// every session. Idempotent; meant for the first use of the receive
+    /// direction so the loss-recovery path itself never allocates.
+    #[cold]
+    #[inline(never)]
+    fn reserve_rcv_scratch(&mut self) {
+        self.fec_dec.warm_up();
+        if self.nak_copies.capacity() < 128 {
+            self.nak_copies.reserve(128);
+        }
+        if self.pending_fec_losses.capacity() < 64 {
+            self.pending_fec_losses.reserve(64);
+        }
+        if self.naks_scratch.capacity() < MAX_FEEDBACK_NAKS {
+            self.naks_scratch.reserve(MAX_FEEDBACK_NAKS);
+        }
+        if self.fec_recovered_meta.capacity() < 16 {
+            self.fec_recovered_meta.reserve(16);
+        }
+        if self.fec_recovered_slab.capacity() < 4 * MAX_PAYLOAD_LEN {
+            self.fec_recovered_slab.reserve(4 * MAX_PAYLOAD_LEN);
         }
     }
 
@@ -951,12 +1030,19 @@ impl Session {
         }
     }
 
+    /// Creates the send direction's state now instead of at the first send:
+    /// slot tables, four parked payload chunks, and queues large enough for a
+    /// heavy NAK burst.
     pub fn prealloc_tx(&mut self) {
         self.ensure_snd_init();
+        self.reserve_snd_queues(128);
         self.snd.prealloc_data(4);
     }
 
+    /// Creates the receive direction's state now instead of at the first
+    /// received packet, including the FEC decoder's equation pool.
     pub fn prealloc_rx(&mut self) {
+        self.reserve_rcv_scratch();
         self.ensure_rcv_init();
         self.rcv_slab.prealloc(4);
     }

@@ -279,3 +279,55 @@ fn full_ring_refuses_then_reclaims_by_age() {
     assert_eq!(s.snd_first, 63);
     assert_eq!(live_storage(&s), (1, 1));
 }
+
+#[test]
+fn slab_ring_builds_its_tables_on_first_write_only() {
+    let mut slab = SlabRing::new(1024);
+    assert!(slab.chunks.is_empty() && slab.live.is_empty() && slab.pool.capacity() == 0);
+    // Releasing or clearing an untouched slab is a no-op.
+    slab.release(700);
+    slab.clear_all();
+    assert!(slab.chunks.is_empty());
+    slab.write(700, &[9, 8, 7], false);
+    assert_eq!(slab.chunks.len(), 16);
+    assert_eq!(slab.slice(700, 3), &[9, 8, 7]);
+    slab.prepare_slot_mut(701, 2).copy_from_slice(&[1, 2]);
+    slab.mark_live(701);
+    assert_eq!(slab.live[700 >> 6], 2);
+    slab.release(700);
+    assert!(!slab.chunks[700 >> 6].is_empty());
+    slab.release(701);
+    assert!(slab.chunks[700 >> 6].is_empty() && slab.pool.len() == 1);
+
+    // `prepare_slot_mut` and `prealloc` build the tables as well.
+    let mut b = SlabRing::new(64);
+    b.prepare_slot_mut(3, 4).fill(1);
+    assert_eq!(b.chunks.len(), 1);
+    let mut c = SlabRing::new(256);
+    c.prealloc(8);
+    assert_eq!((c.chunks.len(), c.pool.len()), (4, 4));
+}
+
+#[test]
+fn directions_are_built_on_first_use() {
+    let mut s = Session::new(clear_cfg(1024));
+    s.warm_up();
+    assert!(!s.snd.is_init());
+    assert_eq!(s.ctrl_spare.len(), WARM_CTRL_BUFS);
+    assert_eq!(s.snd_rexmit.capacity() + s.snd_proactive_repairs.capacity(), 0);
+    s.send_unit(0, 0, 0, 1, Priority::Ref, &[1; 10]).unwrap();
+    assert!(s.snd.is_init());
+    assert!(s.snd_rexmit.capacity() >= 16 && s.eligible_scratch.capacity() >= 16);
+
+    let mut t = Session::new(clear_cfg(1024));
+    t.prealloc_tx();
+    assert!(t.snd.is_init() && t.snd.data_pool.len() == 4);
+    assert!(t.snd_rexmit.capacity() >= 128 && t.snd_copies.capacity() >= 128);
+
+    // The eager receive option still warms the decoder pool and scratch.
+    let mut r = Session::new(clear_cfg(1024));
+    r.prealloc_rx();
+    assert!(r.naks_scratch.capacity() >= MAX_FEEDBACK_NAKS);
+    assert!(r.fec_recovered_slab.capacity() >= 4 * MAX_PAYLOAD_LEN);
+    assert!(!r.snd.is_init());
+}
