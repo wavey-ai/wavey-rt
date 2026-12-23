@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 580" width="1180" height="580">
+<defs><style>text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace; }</style><linearGradient id="accentFanout" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#22d3ee"/><stop offset="35%" stop-color="#34d399"/><stop offset="70%" stop-color="#fb923c"/><stop offset="100%" stop-color="#fbbf24"/></linearGradient><linearGradient id="heroBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1322"/><stop offset="100%" stop-color="#0b0f17"/></linearGradient></defs>
+<rect width="1180" height="580" rx="14" fill="url(#heroBg)" stroke="#243044" stroke-width="1.2"/>
+<rect x="1" y="1" width="1178" height="4" rx="2" fill="url(#accentFanout)"/>
+<text x="30" y="38" fill="#f8fafc" font-size="19.5" font-weight="800">Work-Stealing Under Extreme Skew (F4) &amp; Voluntary Context-Switch Overhead</text>
+<text x="30" y="58" fill="#94a3b8" font-size="11.2">Left: 2.67 Gbps skewed 15%-loss stress (viewers 0..127 @ 3× bitrate + 15% loss, 6 engines) · Right: voluntary context switches across all 8 scenarios (3-rep medians)</text>
+<rect x="26" y="76" width="562" height="466" rx="10" fill="#111827" stroke="#243044" stroke-width="1"/>
+<text x="44" y="104" fill="#f8fafc" font-size="13.5" font-weight="700">F4-512v-skew-15pct · 6-Engine Stress Breakdown</text>
+<text x="44" y="122" fill="#94a3b8" font-size="10.5">Contiguous static shards collapse; blood-uring-striped &amp; blood-pool hold 100.00% (3/3 reps)</text>
+<text x="44" y="154.0" fill="#f8fafc" font-size="11.5" font-weight="700">blood-uring (striped)</text>
+<rect x="212.0" y="141.0" width="116.0" height="17.0" rx="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1"/><text x="270.0" y="152.6" fill="#6ee7b7" font-size="8.8" font-weight="700" text-anchor="middle" class="mono">STATIC STRIPED</text>
+<rect x="44" y="162.0" width="78.8" height="18" rx="3" fill="#0891b2"/>
+<rect x="122.8" y="162.0" width="123.7" height="18" rx="3" fill="#22d3ee"/>
+<text x="253.4" y="175.0" fill="#22d3ee" font-size="11" font-weight="700" class="mono">12,652 ms</text>
+<text x="446" y="154.0" fill="#6ee7b7" font-size="10.5" font-weight="700" class="mono">100.00% dlv</text>
+<text x="446" y="169.0" fill="#94a3b8" font-size="10" class="mono">p99 42.8 ms</text>
+<text x="446" y="183.0" fill="#94a3b8" font-size="10" class="mono">skew 1.10×</text>
+<line x1="40" y1="192.0" x2="574" y2="192.0" stroke="#1e293b" stroke-width="1"/>
+<text x="44" y="214.0" fill="#f8fafc" font-size="11.5" font-weight="700">rust-mio (striped)</text>
+<rect x="212.0" y="201.0" width="116.0" height="17.0" rx="8.5" fill="#162033" stroke="#243044" stroke-width="1"/><text x="270.0" y="212.6" fill="#94a3b8" font-size="8.8" font-weight="700" text-anchor="middle" class="mono">STATIC STRIPED</text>
+<rect x="44" y="222.0" width="84.6" height="18" rx="3" fill="#c2410c"/>
+<rect x="128.6" y="222.0" width="137.3" height="18" rx="3" fill="#fb923c"/>
+<text x="273.0" y="235.0" fill="#fb923c" font-size="11" font-weight="700" class="mono">13,873 ms</text>
+<text x="446" y="214.0" fill="#6ee7b7" font-size="10.5" font-weight="700" class="mono">99.99% dlv</text>
+<text x="446" y="229.0" fill="#94a3b8" font-size="10" class="mono">p99 56.2 ms</text>
+<text x="446" y="243.0" fill="#94a3b8" font-size="10" class="mono">skew 1.09×</text>
+<line x1="40" y1="252.0" x2="574" y2="252.0" stroke="#1e293b" stroke-width="1"/>
+<text x="44" y="274.0" fill="#f8fafc" font-size="11.5" font-weight="700">blood-pool (PoolTasks)</text>
+<rect x="212.0" y="261.0" width="116.0" height="17.0" rx="8.5" fill="#064e3b" stroke="#10b981" stroke-width="1"/><text x="270.0" y="272.6" fill="#6ee7b7" font-size="8.8" font-weight="700" text-anchor="middle" class="mono">WORK-STEALING</text>
+<rect x="44" y="282.0" width="96.5" height="18" rx="3" fill="#059669"/>
+<rect x="140.5" y="282.0" width="173.5" height="18" rx="3" fill="#34d399"/>
+<text x="321.0" y="295.0" fill="#34d399" font-size="11" font-weight="700" class="mono">16,872 ms</text>
+<text x="446" y="274.0" fill="#6ee7b7" font-size="10.5" font-weight="700" class="mono">100.00% dlv</text>
+<text x="446" y="289.0" fill="#94a3b8" font-size="10" class="mono">p99 44.0 ms</text>
+<text x="446" y="303.0" fill="#94a3b8" font-size="10" class="mono">skew 1.38×</text>
+<line x1="40" y1="312.0" x2="574" y2="312.0" stroke="#1e293b" stroke-width="1"/>
+<text x="44" y="334.0" fill="#f8fafc" font-size="11.5" font-weight="700">rust-tokio (Tokio WS)*</text>
+<rect x="212.0" y="321.0" width="116.0" height="17.0" rx="8.5" fill="#162033" stroke="#243044" stroke-width="1"/><text x="270.0" y="332.6" fill="#94a3b8" font-size="8.8" font-weight="700" text-anchor="middle" class="mono">WORK-STEALING</text>
+<rect x="44" y="342.0" width="111.0" height="18" rx="3" fill="#b45309"/>
+<rect x="155.0" y="342.0" width="166.7" height="18" rx="3" fill="#fbbf24"/>
+<text x="328.7" y="355.0" fill="#fbbf24" font-size="11" font-weight="700" class="mono">17,356 ms</text>
+<text x="446" y="334.0" fill="#6ee7b7" font-size="10.5" font-weight="700" class="mono">99.99% dlv</text>
+<text x="446" y="349.0" fill="#94a3b8" font-size="10" class="mono">p99 58.9 ms</text>
+<text x="446" y="363.0" fill="#94a3b8" font-size="10" class="mono">skew 1.02×</text>
+<line x1="40" y1="372.0" x2="574" y2="372.0" stroke="#1e293b" stroke-width="1"/>
+<text x="44" y="394.0" fill="#f8fafc" font-size="11.5" font-weight="700">blood-uring (contig)</text>
+<rect x="212.0" y="381.0" width="116.0" height="17.0" rx="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1"/><text x="270.0" y="392.6" fill="#fca5a5" font-size="8.8" font-weight="700" text-anchor="middle" class="mono">CONTIG (CRACKS)</text>
+<rect x="44" y="402.0" width="93.7" height="18" rx="3" fill="#164e63"/>
+<rect x="137.7" y="402.0" width="148.8" height="18" rx="3" fill="#0e7490"/>
+<text x="293.5" y="415.0" fill="#67e8f9" font-size="11" font-weight="700" class="mono">15,154 ms</text>
+<text x="446" y="394.0" fill="#fca5a5" font-size="10.5" font-weight="700" class="mono">91.94% dlv</text>
+<text x="446" y="409.0" fill="#94a3b8" font-size="10" class="mono">p99 203.2 ms</text>
+<text x="446" y="423.0" fill="#fca5a5" font-size="10" class="mono">skew 4.86×</text>
+<line x1="40" y1="432.0" x2="574" y2="432.0" stroke="#1e293b" stroke-width="1"/>
+<text x="44" y="454.0" fill="#f8fafc" font-size="11.5" font-weight="700">rust-mio (contig)</text>
+<rect x="212.0" y="441.0" width="116.0" height="17.0" rx="8.5" fill="#450a0a" stroke="#ef4444" stroke-width="1"/><text x="270.0" y="452.6" fill="#fca5a5" font-size="8.8" font-weight="700" text-anchor="middle" class="mono">CONTIG (CRACKS)</text>
+<rect x="44" y="462.0" width="109.4" height="18" rx="3" fill="#7c2d12"/>
+<rect x="153.4" y="462.0" width="144.8" height="18" rx="3" fill="#9a3412"/>
+<text x="305.2" y="475.0" fill="#fdba74" font-size="11" font-weight="700" class="mono">15,888 ms</text>
+<text x="446" y="454.0" fill="#fca5a5" font-size="10.5" font-weight="700" class="mono">94.59% dlv</text>
+<text x="446" y="469.0" fill="#94a3b8" font-size="10" class="mono">p99 230.1 ms</text>
+<text x="446" y="483.0" fill="#fca5a5" font-size="10" class="mono">skew 4.39×</text>
+<text x="44" y="530" fill="#fcd34d" font-size="9.6">*rust-tokio held 99.99–100% on reps 1 &amp; 3 (17.0–17.4s) but collapsed rep 2 (70.6%, 35.2s CPU); blood-pool held 3/3 reps.</text>
+<rect x="602" y="76" width="552" height="466" rx="10" fill="#111827" stroke="#243044" stroke-width="1"/>
+<text x="620" y="104" fill="#f8fafc" font-size="13.5" font-weight="700">Voluntary Context Switches (3-Rep Medians)</text>
+<text x="620" y="122" fill="#94a3b8" font-size="10.5">blood-pool dual-Poll + PoolTasks cuts scheduler wakeups 3.5×–7.0× vs Rust</text>
+<line x1="718.0" y1="138" x2="718.0" y2="486.0" stroke="#1e293b" stroke-width="1"/>
+<text x="718.0" y="502.0" fill="#64748b" font-size="9.8" text-anchor="middle" class="mono">0k</text>
+<line x1="797.8" y1="138" x2="797.8" y2="486.0" stroke="#1e293b" stroke-width="1"/>
+<text x="797.8" y="502.0" fill="#64748b" font-size="9.8" text-anchor="middle" class="mono">100k</text>
+<line x1="877.5" y1="138" x2="877.5" y2="486.0" stroke="#1e293b" stroke-width="1"/>
+<text x="877.5" y="502.0" fill="#64748b" font-size="9.8" text-anchor="middle" class="mono">200k</text>
+<line x1="957.3" y1="138" x2="957.3" y2="486.0" stroke="#1e293b" stroke-width="1"/>
+<text x="957.3" y="502.0" fill="#64748b" font-size="9.8" text-anchor="middle" class="mono">300k</text>
+<line x1="1037.0" y1="138" x2="1037.0" y2="486.0" stroke="#1e293b" stroke-width="1"/>
+<text x="1037.0" y="502.0" fill="#64748b" font-size="9.8" text-anchor="middle" class="mono">400k</text>
+<text x="618" y="164.0" fill="#f8fafc" font-size="11" font-weight="700">F1 · 256v</text>
+<rect x="718.0" y="144.0" width="44.9" height="6.8" rx="2" fill="#34d399"/>
+<rect x="718.0" y="152.5" width="132.5" height="6.8" rx="2" fill="#fbbf24"/>
+<rect x="718.0" y="161.0" width="158.1" height="6.8" rx="2" fill="#22d3ee"/>
+<rect x="718.0" y="169.5" width="186.8" height="6.8" rx="2" fill="#fb923c"/>
+<text x="1061.0" y="157.0" fill="#34d399" font-size="10.2" font-weight="700" class="mono">56k</text>
+<text x="1061.0" y="170.0" fill="#64748b" font-size="9.4" class="mono">4.2× &lt; mio</text>
+<text x="618" y="208.0" fill="#f8fafc" font-size="11" font-weight="700">F2 · 512v</text>
+<rect x="718.0" y="188.0" width="50.0" height="6.8" rx="2" fill="#34d399"/>
+<rect x="718.0" y="196.5" width="202.1" height="6.8" rx="2" fill="#fbbf24"/>
+<rect x="718.0" y="205.0" width="233.4" height="6.8" rx="2" fill="#22d3ee"/>
+<rect x="718.0" y="213.5" width="259.8" height="6.8" rx="2" fill="#fb923c"/>
+<text x="1061.0" y="201.0" fill="#34d399" font-size="10.2" font-weight="700" class="mono">63k</text>
+<text x="1061.0" y="214.0" fill="#64748b" font-size="9.4" class="mono">5.2× &lt; mio</text>
+<text x="618" y="252.0" fill="#f8fafc" font-size="11" font-weight="700">F4 · Skew</text>
+<rect x="718.0" y="232.0" width="47.8" height="6.8" rx="2" fill="#34d399"/>
+<rect x="718.0" y="240.5" width="168.6" height="6.8" rx="2" fill="#fbbf24"/>
+<rect x="718.0" y="249.0" width="190.7" height="6.8" rx="2" fill="#22d3ee"/>
+<rect x="718.0" y="257.5" width="207.6" height="6.8" rx="2" fill="#fb923c"/>
+<text x="1061.0" y="245.0" fill="#34d399" font-size="10.2" font-weight="700" class="mono">60k</text>
+<text x="1061.0" y="258.0" fill="#64748b" font-size="9.4" class="mono">4.3× &lt; mio</text>
+<text x="618" y="296.0" fill="#f8fafc" font-size="11" font-weight="700">F5 · Churn</text>
+<rect x="718.0" y="276.0" width="44.9" height="6.8" rx="2" fill="#34d399"/>
+<rect x="718.0" y="284.5" width="175.6" height="6.8" rx="2" fill="#fbbf24"/>
+<rect x="718.0" y="293.0" width="201.7" height="6.8" rx="2" fill="#22d3ee"/>
+<rect x="718.0" y="301.5" width="233.1" height="6.8" rx="2" fill="#fb923c"/>
+<text x="1061.0" y="289.0" fill="#34d399" font-size="10.2" font-weight="700" class="mono">56k</text>
+<text x="1061.0" y="302.0" fill="#64748b" font-size="9.4" class="mono">5.2× &lt; mio</text>
+<text x="618" y="340.0" fill="#f8fafc" font-size="11" font-weight="700">F6 · 16c</text>
+<rect x="718.0" y="320.0" width="58.9" height="6.8" rx="2" fill="#34d399"/>
+<rect x="718.0" y="328.5" width="211.2" height="6.8" rx="2" fill="#fbbf24"/>
+<rect x="718.0" y="337.0" width="256.3" height="6.8" rx="2" fill="#22d3ee"/>
+<rect x="718.0" y="345.5" width="280.8" height="6.8" rx="2" fill="#fb923c"/>
+<text x="1061.0" y="333.0" fill="#34d399" font-size="10.2" font-weight="700" class="mono">74k</text>
+<text x="1061.0" y="346.0" fill="#64748b" font-size="9.4" class="mono">4.8× &lt; mio</text>
+<text x="618" y="384.0" fill="#f8fafc" font-size="11" font-weight="700">F3a · 1024v</text>
+<rect x="718.0" y="364.0" width="47.8" height="6.8" rx="2" fill="#34d399"/>
+<rect x="718.0" y="372.5" width="182.4" height="6.8" rx="2" fill="#fbbf24"/>
+<rect x="718.0" y="381.0" width="243.3" height="6.8" rx="2" fill="#22d3ee"/>
+<rect x="718.0" y="389.5" width="275.5" height="6.8" rx="2" fill="#fb923c"/>
+<text x="1061.0" y="377.0" fill="#34d399" font-size="10.2" font-weight="700" class="mono">60k</text>
+<text x="1061.0" y="390.0" fill="#64748b" font-size="9.4" class="mono">5.8× &lt; mio</text>
+<text x="618" y="428.0" fill="#f8fafc" font-size="11" font-weight="700">F3b · 1536v</text>
+<rect x="718.0" y="408.0" width="47.2" height="6.8" rx="2" fill="#34d399"/>
+<rect x="718.0" y="416.5" width="204.4" height="6.8" rx="2" fill="#fbbf24"/>
+<rect x="718.0" y="425.0" width="287.4" height="6.8" rx="2" fill="#22d3ee"/>
+<rect x="718.0" y="433.5" width="316.0" height="6.8" rx="2" fill="#fb923c"/>
+<text x="1061.0" y="421.0" fill="#34d399" font-size="10.2" font-weight="700" class="mono">59k</text>
+<text x="1061.0" y="434.0" fill="#64748b" font-size="9.4" class="mono">6.7× &lt; mio</text>
+<text x="618" y="472.0" fill="#f8fafc" font-size="11" font-weight="700">F3c · 2048v</text>
+<rect x="718.0" y="452.0" width="45.3" height="6.8" rx="2" fill="#34d399"/>
+<rect x="718.0" y="460.5" width="179.4" height="6.8" rx="2" fill="#fbbf24"/>
+<rect x="718.0" y="469.0" width="297.8" height="6.8" rx="2" fill="#22d3ee"/>
+<rect x="718.0" y="477.5" width="316.6" height="6.8" rx="2" fill="#fb923c"/>
+<text x="1061.0" y="465.0" fill="#34d399" font-size="10.2" font-weight="700" class="mono">57k</text>
+<text x="1061.0" y="478.0" fill="#64748b" font-size="9.4" class="mono">7.0× &lt; mio</text>
+<text x="620" y="532" fill="#94a3b8" font-size="9.8">Bar order top→bottom: <tspan fill="#34d399" font-weight="700">blood-pool</tspan> · <tspan fill="#fbbf24" font-weight="700">rust-tokio</tspan> · <tspan fill="#22d3ee" font-weight="700">blood-uring</tspan> · <tspan fill="#fb923c" font-weight="700">rust-mio</tspan></text>
+<text x="30" y="566" fill="#64748b" font-size="10">Source: wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/confirm-final-3rep.json (AMD EPYC 7713, Linux 7.3.6).</text>
+</svg>

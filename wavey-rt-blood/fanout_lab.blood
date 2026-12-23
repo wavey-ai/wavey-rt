@@ -61,6 +61,7 @@ priv struct ShardRes {
 priv struct ViewerChunk {
     lo: u64 = 0u64,
     hi: u64 = 0u64,
+    contrib_mask: u64 = 0u64,
     viewers: Vec<ViewerState>,
     rx_batch: std.os.UdpBatch,
     rx_buf: Vec<u8>,
@@ -245,22 +246,6 @@ priv fn parse_aud_groups(spec: str, contribs: u64, heavy_viewers: u64) -> Vec<Vi
     out
 }
 
-priv fn clone_batch(b: FanoutBatch) -> FanoutBatch {
-    let frags = Vec.with_capacity<FanoutFrag>(b.frags.len())
-    for i in 0u64..b.frags.len() {
-        let d = Vec.filled(b.frags[i].data.len(), 0u8)
-        let _ = std.slice.copy_bytes(mut d.view_of_mut(), b.frags[i].data.view_of())
-        frags.push(FanoutFrag {
-            frame_id: b.frags[i].frame_id,
-            frag_idx: b.frags[i].frag_idx,
-            frag_count: b.frags[i].frag_count,
-            prio_raw: b.frags[i].prio_raw,
-            data: move d,
-        })
-    }
-    FanoutBatch { contrib_id: b.contrib_id, frags: move frags }
-}
-
 @inline(always)
 priv fn is_churn_join(d: [u8]) -> bool {
     d.len >= CHURN_JOIN_LEN && d[0u64] == 87u8 && d[1u64] == 86u8 && d[2u64] == 74u8 && d[3u64] == 78u8
@@ -387,7 +372,7 @@ priv fn flush_viewer_fd_gso(
             let res = sess.poll_transmit(now_us, mut gbuf.slice_mut(0u64, DGRAM_CAP))
             let .Some((_, wlen)) = res else { break }
             let ok: bool = try {
-                let _ = std.sys.Net.send_to(fd, addr, gbuf.slice(0u64, wlen))?
+                let _ = std.sys.Net.send_to(fd, addr, gbuf.view_of()[0u64..wlen])?
                 true
             } catch { _ => false }
             if !ok { break }
@@ -404,7 +389,7 @@ priv fn flush_viewer_fd_gso(
     while rem > 0u64 {
         if pos + DGRAM_CAP > MAX_GSO_BYTES && batch_pkts > 0u64 {
             let gsz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
-            let ok: bool = try { std.os.send_to_gso(fd, addr, gbuf.slice(0u64, pos), gsz)? > 0u64 } catch { _ => false }
+            let ok: bool = try { std.os.send_to_gso(fd, addr, gbuf.view_of()[0u64..pos], gsz)? > 0u64 } catch { _ => false }
             if !ok { return (tot_pkts, tot_bytes) }
             tot_pkts += batch_pkts; tot_bytes += pos
             pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
@@ -419,22 +404,22 @@ priv fn flush_viewer_fd_gso(
             pos += wlen; batch_pkts += 1u64
         } else if wlen < seg_len {
             pos += wlen; batch_pkts += 1u64
-            let ok: bool = try { std.os.send_to_gso(fd, addr, gbuf.slice(0u64, pos), seg_len.to_u16())? > 0u64 } catch { _ => false }
+            let ok: bool = try { std.os.send_to_gso(fd, addr, gbuf.view_of()[0u64..pos], seg_len.to_u16())? > 0u64 } catch { _ => false }
             if !ok { return (tot_pkts, tot_bytes) }
             tot_pkts += batch_pkts; tot_bytes += pos
             pos = 0u64; seg_len = 0u64; batch_pkts = 0u64
         } else {
             let gsz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
-            let ok: bool = try { std.os.send_to_gso(fd, addr, gbuf.slice(0u64, pos), gsz)? > 0u64 } catch { _ => false }
+            let ok: bool = try { std.os.send_to_gso(fd, addr, gbuf.view_of()[0u64..pos], gsz)? > 0u64 } catch { _ => false }
             if !ok { return (tot_pkts, tot_bytes) }
             tot_pkts += batch_pkts; tot_bytes += pos
-            for j in 0u64..wlen { gbuf[j] = gbuf[pos + j] }
+            gbuf.copy_within(0u64, pos, wlen)
             seg_len = wlen; pos = wlen; batch_pkts = 1u64
         }
     }
     if batch_pkts > 0u64 {
         let gsz: u16 = if batch_pkts > 1u64 { seg_len.to_u16() } else { 0u16 }
-        let ok: bool = try { std.os.send_to_gso(fd, addr, gbuf.slice(0u64, pos), gsz)? > 0u64 } catch { _ => false }
+        let ok: bool = try { std.os.send_to_gso(fd, addr, gbuf.view_of()[0u64..pos], gsz)? > 0u64 } catch { _ => false }
         if ok { tot_pkts += batch_pkts; tot_bytes += pos }
     }
     (tot_pkts, tot_bytes)
@@ -474,66 +459,70 @@ priv fn uring_reap_fanout(
             if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 { arm_rx = false }
             if cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
                 let bid: u16 = (cqe.flags >> 16u32).to_u16()
-                let n: u64 = {
+                let churn_len: u64 = {
                     let pv: [u8] = ring.recvmsg_payload(bid, cqe.res.to_u32())
                     if pv.len > 0u64 && pv.len <= DGRAM_CAP {
-                        let _ = std.slice.copy_bytes(mut scratch.slice_mut(0u64, pv.len), pv)
-                        pv.len
+                        if is_churn_join(pv) {
+                            let _ = std.slice.copy_bytes(mut scratch.slice_mut(0u64, pv.len), pv)
+                            pv.len
+                        } else {
+                            if pv.len >= 24u64 {
+                                if wavey_rt.wire.CommonHeader.peek_conn_id(pv) is .Some(cid) {
+                                    if cid >= 10_000u32 {
+                                        let vid: u64 = (cid - 10_000u32).to_u64()
+                                        if vid < vid_to_local.len {
+                                            let li: i32 = vid_to_local[vid]
+                                            if li >= 0i32 {
+                                                let k: u64 = li.to_u64()
+                                                let _ = viewers[k].sess.on_datagram(now_us, pv)
+                                                viewers[k].dirty = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            0u64
+                        }
                     } else {
                         0u64
                     }
                 }
                 ring.recycle_buf(bid)
-                if n > 0u64 {
-                    if is_churn_join(scratch.slice(0u64, n)) {
-                        let vid: u64 = load_u32_le(scratch.slice(0u64, n), 4u64).to_u64()
-                        if vid < vid_to_local.len {
-                            let li: i32 = vid_to_local[vid]
-                            if li >= 0i32 {
-                                let k: u64 = li.to_u64()
-                                let ack_buf = if free_bufs.len() > 0u64 {
-                                    free_bufs.pop() ?? std.bytes.Bytes.from_vec(Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8))
-                                } else {
-                                    std.bytes.Bytes.from_vec(Vec.filled(CHURN_ACK_LEN, 0u8))
-                                }
-                                let sp = viewers[k].spec
-                                let ctr: u64 = viewers[k].seed_ctr
-                                viewers[k].seed_ctr += 1u64
-                                let ok = perform_churn_handshake(
-                                    scratch.slice(0u64, n),
-                                    sp,
-                                    ctr,
-                                    ring_slots,
-                                    fec_win,
-                                    mode,
-                                    fec,
-                                    encrypt,
-                                    mut viewers[k].sess,
-                                    mut ack_buf.slice_mut(0u64, CHURN_ACK_LEN),
-                                )
-                                if ok {
-                                    viewers[k].churn_hs += 1u64
-                                    match ring.push_send_to(nat, sp.addr, move ack_buf, 0u64, CHURN_ACK_LEN, 99u64) {
-                                        .Queued => { inflight += 1u32 },
-                                        .Full { buf: b } | .Empty { buf: b } => { free_bufs.push(move b) },
-                                    }
-                                } else {
-                                    free_bufs.push(move ack_buf)
-                                }
+                if churn_len > 0u64 {
+                    let sv: [u8] = scratch.view_of()[0u64..churn_len]
+                    let vid: u64 = load_u32_le(sv, 4u64).to_u64()
+                    if vid < vid_to_local.len {
+                        let li: i32 = vid_to_local[vid]
+                        if li >= 0i32 {
+                            let k: u64 = li.to_u64()
+                            let ack_buf = if free_bufs.len() > 0u64 {
+                                free_bufs.pop() ?? std.bytes.Bytes.from_vec(Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8))
+                            } else {
+                                std.bytes.Bytes.from_vec(Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8))
                             }
-                        }
-                    } else if n >= 24u64 {
-                        if wavey_rt.wire.CommonHeader.peek_conn_id(scratch.slice(0u64, n)) is .Some(cid) {
-                            if cid >= 10_000u32 {
-                                let vid: u64 = (cid - 10_000u32).to_u64()
-                                if vid < vid_to_local.len {
-                                    let li: i32 = vid_to_local[vid]
-                                    if li >= 0i32 {
-                                        let k: u64 = li.to_u64()
-                                        let _ = viewers[k].sess.on_datagram(now_us, scratch.slice(0u64, n))
-                                        viewers[k].dirty = true
-                                    }
+                            let sp = viewers[k].spec
+                            let ctr: u64 = viewers[k].seed_ctr
+                            viewers[k].seed_ctr += 1u64
+                            let ok = perform_churn_handshake(
+                                sv,
+                                sp,
+                                ctr,
+                                ring_slots,
+                                fec_win,
+                                mode,
+                                fec,
+                                encrypt,
+                                mut viewers[k].sess,
+                                mut ack_buf.slice_mut(0u64, CHURN_ACK_LEN),
+                            )
+                            if ok {
+                                viewers[k].churn_hs += 1u64
+                                match ring.push_send_to(nat, sp.addr, move ack_buf, 0u64, CHURN_ACK_LEN, 99u64) {
+                                    .Queued => { inflight += 1u32 },
+                                    .Full { buf: b } | .Empty { buf: b } => { free_bufs.push(move b) },
                                 }
+                            } else {
+                                free_bufs.push(move ack_buf)
                             }
                         }
                     }
@@ -669,7 +658,7 @@ priv fn flush_viewer_uring(
                 if free_bufs.len() == 0u64 { return }
             }
             buf = free_bufs.pop() ?? return
-            let _ = std.slice.copy_bytes(mut buf.slice_mut(0u64, wlen), scratch.slice(0u64, wlen))
+            let _ = std.slice.copy_bytes(mut buf.slice_mut(0u64, wlen), scratch.view_of()[0u64..wlen])
             seg_len = wlen; pos = wlen; batch_pkts = 1u64
         }
     }
@@ -687,14 +676,35 @@ priv fn flush_viewer_uring(
     }
 }
 
+priv fn drain_contrib_frags(mut sess: wavey_rt.session.Session, now_us: u64, mut frags: Vec<FanoutFrag>) -> u64 {
+    let cnt: u64 = 0u64
+    loop {
+        let dlv: Option<FanoutFrag> = sess.recv_packet_with(now_us, { pkt, data =>
+            let pdata = Vec.filled(data.len, 0u8)
+            let _ = std.slice.copy_bytes(mut pdata.view_of_mut(), data)
+            FanoutFrag {
+                frame_id: pkt.frame_id,
+                frag_idx: pkt.frag_idx,
+                frag_count: pkt.frag_count,
+                prio_raw: prio_to_u8(pkt.priority),
+                data: move pdata,
+            }
+        })
+        let .Some(frag) = dlv else { break }
+        cnt += 1u64
+        frags.push(move frag)
+    }
+    cnt
+}
+
 // =============================================================================
-// CONTRIBUTOR INGEST WORKER (SHARED BY BOTH `server-uring` AND `server-pool`)
+// MULTIPLEXED CONTRIBUTOR INGEST WORKER (PARITY WITH `rust-mio`: min(contribs, 4) Poll threads)
 // =============================================================================
 
-priv fn run_contrib_ingest_single(
+priv fn run_contrib_ingest_group(
     listen_ip: str,
     contrib_base: u64,
-    cid: u64,
+    cids: [u64],
     contrib_rtt: u64,
     contrib_lat: u64,
     fec_win: u16,
@@ -703,106 +713,138 @@ priv fn run_contrib_ingest_single(
     encrypt: bool,
     end_ns: u64,
     t0: u64,
-    shard_chs: [std.sync.Channel<FanoutBatch>],
+    shard_chs: [std.sync.Channel<std.sync.Shared<FanoutBatch>>],
     shard_wakes: [std.sys.UringWake],
     wake_armed: [std.sync.Atomic<u32>],
-    target_shards: [u64],
+    contrib_targets: [Vec<u64>],
 ) -> (u64, u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
-    let port: u64 = contrib_base + cid
-    let bind_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("$listen_ip:$port")?) } catch { _ => .None }
-    let .Some(bind_addr) = bind_opt else { return (0u64, 0u64) }
-    let sess = make_session((100u64 + cid).to_u32(), contrib_rtt, contrib_lat, 2048u64, fec_win, mode, fec, make_contrib_crypto(cid, false, encrypt), false, true)
+    let nc: u64 = cids.len
+    if nc == 0u64 { return (0u64, 0u64) }
+    let fds = Vec.with_capacity<std.os.Fd>(nc)
+    let sessions = Vec.with_capacity<wavey_rt.session.Session>(nc)
+    let peers = Vec.with_capacity<Option<std.sys.SocketAddr>>(nc)
     let in_pkts: u64 = 0u64
-    let peer_opt: Option<std.sys.SocketAddr> = .None
     let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
     let tx_buf = Vec.filled(DGRAM_CAP, 0u8)
+
     try {
-        let fd = std.sys.bind_udp(bind_addr)?
-        defer { std.sys.Net.close_quiet(move fd) }
-        std.sys.Net.set_nonblocking(fd, true)?
-        tune_udp_bufs(fd, 8_388_608i32)
         let poller = std.sys.Poll.open()?
         defer { let _ = try { std.sys.Poll.close(mut poller)?; () } catch { _ => () } }
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-        let events = Vec.with_capacity<std.sys.PollEvent>(8u64)
-        let next_fb_us: u64 = 2_000u64
 
-        loop {
-            let now_ns: u64 = std.perf.now_ns()
-            if now_ns >= end_ns { break }
-            let cur_us: u64 = (now_ns - t0) / 1000u64
-            let wait_us: u64 = if next_fb_us > cur_us { min_u64(next_fb_us - cur_us, 2_000u64) } else { 1_000u64 }
-            let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
-            let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-
-            let frags = Vec.new<FanoutFrag>()
-            let rlim: u64 = 0u64
-            while rlim < 64u64 {
-                let got_opt: Option<std.sys.DatagramInfo> = try {
-                    .Some(std.os.recv_from_slice(fd, mut rx_buf.view_of_mut())?)
-                } catch { _ => .None }
-                let .Some(info) = got_opt else { break }
-                let n: u64 = info.len
-                let peer = info.addr
-                if n == 0u64 { break }
-                rlim += 1u64
-                peer_opt = .Some(peer)
-                let _ = sess.on_datagram(now2_us, rx_buf.slice(0u64, n))
-                loop {
-                    let dlv: Option<FanoutFrag> = sess.recv_packet_with(now2_us, { pkt, data =>
-                        let pdata = Vec.filled(data.len, 0u8)
-                        let _ = std.slice.copy_bytes(mut pdata.view_of_mut(), data)
-                        FanoutFrag {
-                            frame_id: pkt.frame_id,
-                            frag_idx: pkt.frag_idx,
-                            frag_count: pkt.frag_count,
-                            prio_raw: prio_to_u8(pkt.priority),
-                            data: move pdata,
-                        }
-                    })
-                    let .Some(frag) = dlv else { break }
-                    in_pkts += 1u64
-                    frags.push(move frag)
-                }
+        for i in 0u64..nc {
+            let cid: u64 = cids[i]
+            let port: u64 = contrib_base + cid
+            let bind_addr = std.sys.SocketAddr.parse("$listen_ip:$port")?
+            let fd = std.sys.bind_udp(bind_addr)?
+            let reg_ok: bool = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                tune_udp_bufs(fd, 8_388_608i32)
+                std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
+                true
+            } catch { _ => false }
+            if !reg_ok {
+                std.sys.Net.close_quiet(move fd)
+                break
             }
-            if frags.len() > 0u64 {
-                let batch = FanoutBatch { contrib_id: cid, frags: move frags }
-                let nt: u64 = target_shards.len
-                for ti in 0u64..nt {
-                    let sidx: u64 = target_shards[ti]
-                    if ti + 1u64 == nt {
-                        let _ = shard_chs[sidx].try_send(move batch)
-                        if sidx < shard_wakes.len && sidx < wake_armed.len {
-                            if wake_armed[sidx].swap(0u32, std.sync.Ordering.SeqCst) != 0u32 {
-                                shard_wakes[sidx].signal()
+            fds.push(move fd)
+            sessions.push(make_session((100u64 + cid).to_u32(), contrib_rtt, contrib_lat, 2048u64, fec_win, mode, fec, make_contrib_crypto(cid, false, encrypt), false, true))
+            peers.push(.None)
+        }
+
+        if fds.len() == nc {
+            let fds_view: [std.os.Fd] = fds.view_of()
+            let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+            let next_fb_us: u64 = 2_000u64
+
+            loop {
+                let now_ns: u64 = std.perf.now_ns()
+                if now_ns >= end_ns { break }
+                let cur_us: u64 = (now_ns - t0) / 1000u64
+                let wait_us: u64 = if next_fb_us > cur_us { min_u64(next_fb_us - cur_us, 2_000u64) } else { 500u64 }
+                events.clear()
+                let n_ev: u64 = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000u64))? } catch { _ => 0u64 }
+                let now2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+
+                for ei in 0u64..n_ev {
+                    let i: u64 = events[ei].token.raw
+                    if i >= nc { continue }
+                    let cid: u64 = cids[i]
+                    let frags = Vec.new<FanoutFrag>()
+                    let rlim: u64 = 0u64
+                    while rlim < 24u64 {
+                        let got_opt: Option<std.sys.DatagramInfo> = try {
+                            .Some(std.os.recv_from_slice(fds_view[i], mut rx_buf.view_of_mut())?)
+                        } catch { _ => .None }
+                        let .Some(info) = got_opt else { break }
+                        let n: u64 = info.len
+                        if n == 0u64 { break }
+                        rlim += 1u64
+                        peers[i] = .Some(info.addr)
+                        let _ = sessions[i].on_datagram(now2_us, rx_buf.view_of()[0u64..n])
+                        in_pkts += drain_contrib_frags(mut sessions[i], now2_us, mut frags)
+                    }
+                    if frags.len() > 0u64 {
+                        let targets = contrib_targets[cid].view_of()
+                        let nt: u64 = targets.len
+                        if nt > 0u64 {
+                            let shared_b = std.sync.Shared.new<FanoutBatch>(FanoutBatch { contrib_id: cid, frags: move frags })
+                            for ti in 0u64..(nt - 1u64) {
+                                let sidx: u64 = targets[ti]
+                                let sh = shared_b.share()
+                                match shard_chs[sidx].try_send(move sh) {
+                                    .Ok(_) => (),
+                                    .Err(.Full { item: d }) | .Err(.Closed { item: d }) => std.sync.Shared.release<FanoutBatch>(move d),
+                                }
+                                if sidx < shard_wakes.len && sidx < wake_armed.len {
+                                    if wake_armed[sidx].swap(0u32, std.sync.Ordering.SeqCst) != 0u32 {
+                                        shard_wakes[sidx].signal()
+                                    }
+                                }
+                            }
+                            let last_sidx: u64 = targets[nt - 1u64]
+                            match shard_chs[last_sidx].try_send(move shared_b) {
+                                .Ok(_) => (),
+                                .Err(.Full { item: d }) | .Err(.Closed { item: d }) => std.sync.Shared.release<FanoutBatch>(move d),
+                            }
+                            if last_sidx < shard_wakes.len && last_sidx < wake_armed.len {
+                                if wake_armed[last_sidx].swap(0u32, std.sync.Ordering.SeqCst) != 0u32 {
+                                    shard_wakes[last_sidx].signal()
+                                }
                             }
                         }
-                        break
-                    } else {
-                        let cp = clone_batch(batch)
-                        let _ = shard_chs[sidx].try_send(move cp)
-                        if sidx < shard_wakes.len && sidx < wake_armed.len {
-                            if wake_armed[sidx].swap(0u32, std.sync.Ordering.SeqCst) != 0u32 {
-                                shard_wakes[sidx].signal()
+                    }
+                    if peers[i] is .Some(peer) {
+                        loop {
+                            let res = sessions[i].poll_transmit(now2_us, mut tx_buf.slice_mut(0u64, DGRAM_CAP))
+                            let .Some((_, wlen)) = res else { break }
+                            let _ = try { let _ = std.sys.Net.send_to(fds_view[i], peer, tx_buf.view_of()[0u64..wlen])?; () } catch { _ => break }
+                        }
+                    }
+                }
+
+                if now2_us >= next_fb_us {
+                    next_fb_us = now2_us + 2_000u64
+                    for i in 0u64..nc {
+                        if peers[i] is .Some(peer) {
+                            sessions[i].on_timer(now2_us)
+                            loop {
+                                let res = sessions[i].poll_transmit(now2_us, mut tx_buf.slice_mut(0u64, DGRAM_CAP))
+                                let .Some((_, wlen)) = res else { break }
+                                let _ = try { let _ = std.sys.Net.send_to(fds_view[i], peer, tx_buf.view_of()[0u64..wlen])?; () } catch { _ => break }
                             }
                         }
                     }
                 }
             }
-            if peer_opt is .Some(peer) {
-                if now2_us >= next_fb_us {
-                    next_fb_us = now2_us + 2_000u64
-                    sess.on_timer(now2_us)
-                }
-                loop {
-                    let res = sess.poll_transmit(now2_us, mut tx_buf.slice_mut(0u64, DGRAM_CAP))
-                    let .Some((_, wlen)) = res else { break }
-                    let _ = try { let _ = std.sys.Net.send_to(fd, peer, tx_buf.slice(0u64, wlen))?; () } catch { _ => break }
-                }
-            }
         }
     } catch { _ => () }
-    (in_pkts, sess.stats().pkts_fec_recovered)
+
+    let fec_rec: u64 = 0u64
+    for i in 0u64..sessions.len() {
+        fec_rec += sessions[i].stats().pkts_fec_recovered
+    }
+    std.Vec.drain_with(move fds) { move f => std.sys.Net.close_quiet(move f) }
+    (in_pkts, fec_rec)
 }
 
 // =============================================================================
@@ -822,7 +864,7 @@ priv fn run_uring_shard(
     use_gso: bool,
     end_ns: u64,
     t0: u64,
-    ch: std.sync.Channel<FanoutBatch>,
+    ch: std.sync.Channel<std.sync.Shared<FanoutBatch>>,
     shard_wakes: [std.sys.UringWake],
     wake_armed: [std.sync.Atomic<u32>],
 ) -> ShardRes needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
@@ -840,7 +882,7 @@ priv fn run_uring_shard(
         by_contrib[sp.contrib_id].push(k)
     }
 
-    let batches = Vec.with_capacity<FanoutBatch>(64u64)
+    let batches = Vec.with_capacity<std.sync.Shared<FanoutBatch>>(64u64)
     let scratch = Vec.filled(DGRAM_CAP, 0u8)
     try {
         let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
@@ -879,27 +921,31 @@ priv fn run_uring_shard(
                             arm_wake = ring.push_poll_wake(shard_wakes[shard_idx], 3u64)
                         }
 
-                        // Drain incoming contributor batches from shard channel
-                        batches.clear()
+                        // Drain zero-copy Shared<FanoutBatch> handles from shard channel
                         let got_b: u64 = ch.drain(mut batches)
                         for bi in 0u64..got_b {
-                            let cid: u64 = batches[bi].contrib_id
-                            let targets = by_contrib[cid].view_of()
-                            let nf: u64 = batches[bi].frags.len()
-                            for ti in 0u64..targets.len {
-                                let k: u64 = targets[ti]
-                                for fi in 0u64..nf {
-                                    let _ = viewers[k].sess.send_unit(
-                                        cur_us,
-                                        batches[bi].frags[fi].frame_id,
-                                        batches[bi].frags[fi].frag_idx,
-                                        batches[bi].frags[fi].frag_count,
-                                        prio_from_u8(batches[bi].frags[fi].prio_raw),
-                                        batches[bi].frags[fi].data.view_of(),
-                                    )
+                            batches[bi].with(|b: FanoutBatch| -> () {
+                                let cid: u64 = b.contrib_id
+                                let targets = by_contrib[cid].view_of()
+                                let nf: u64 = b.frags.len()
+                                for ti in 0u64..targets.len {
+                                    let k: u64 = targets[ti]
+                                    for fi in 0u64..nf {
+                                        let _ = viewers[k].sess.send_unit(
+                                            cur_us,
+                                            b.frags[fi].frame_id,
+                                            b.frags[fi].frag_idx,
+                                            b.frags[fi].frag_count,
+                                            prio_from_u8(b.frags[fi].prio_raw),
+                                            b.frags[fi].data.view_of(),
+                                        )
+                                    }
+                                    viewers[k].dirty = true
                                 }
-                                viewers[k].dirty = true
-                            }
+                            })
+                        }
+                        while batches.try_pop() is .Some(sb) {
+                            std.sync.Shared.release<FanoutBatch>(move sb)
                         }
 
                         let new_sends: u32 = 0u32
@@ -907,7 +953,7 @@ priv fn run_uring_shard(
                         if do_sweep { next_sweep_us = cur_us + 2_000u64 }
                         for k in 0u64..n {
                             if do_sweep { viewers[k].sess.on_timer(cur_us) }
-                            if viewers[k].dirty || do_sweep {
+                            if viewers[k].dirty || (do_sweep && viewers[k].sess.has_tx_work()) {
                                 viewers[k].dirty = false
                                 flush_viewer_uring(
                                     nat, mut ring, mut free_bufs, mut inflight, mut new_sends, mut arm_rx, mut arm_wake,
@@ -924,6 +970,8 @@ priv fn run_uring_shard(
                             arm_wake = ring.push_poll_wake(shard_wakes[shard_idx], 3u64)
                         }
                         if new_sends > 0u32 {
+                            let _ = ring.submit_and_wait(0u32)
+                        } else if ch.len() > 0u64 {
                             let _ = ring.submit_and_wait(0u32)
                         } else {
                             if shard_idx < wake_armed.len {
@@ -959,7 +1007,6 @@ priv fn run_uring_shard(
                 if now_ns >= end_ns { break }
                 let cur_us: u64 = (now_ns - t0) / 1000u64
 
-                // Drain incoming viewer feedback + CHURN_JOIN
                 let rlim: u64 = 0u64
                 while rlim < 64u64 {
                     let got_opt: Option<std.sys.DatagramInfo> = try { .Some(std.os.recv_from_slice(fd, mut rx_buf.view_of_mut())?) } catch { _ => .None }
@@ -967,25 +1014,26 @@ priv fn run_uring_shard(
                     let rl: u64 = info.len
                     if rl == 0u64 { break }
                     rlim += 1u64
-                    if is_churn_join(rx_buf.slice(0u64, rl)) {
-                        let vid: u64 = load_u32_le(rx_buf.slice(0u64, rl), 4u64).to_u64()
+                    let rpk: [u8] = rx_buf.view_of()[0u64..rl]
+                    if is_churn_join(rpk) {
+                        let vid: u64 = load_u32_le(rpk, 4u64).to_u64()
                         if vid < vid_to_local.len() && vid_to_local[vid] >= 0i32 {
                             let k: u64 = vid_to_local[vid].to_u64()
                             let sp = viewers[k].spec
                             let ctr: u64 = viewers[k].seed_ctr
                             viewers[k].seed_ctr += 1u64
-                            if perform_churn_handshake(rx_buf.slice(0u64, rl), sp, ctr, ring_slots, fec_win, mode, fec, encrypt, mut viewers[k].sess, mut ack_buf.view_of_mut()) {
+                            if perform_churn_handshake(rpk, sp, ctr, ring_slots, fec_win, mode, fec, encrypt, mut viewers[k].sess, mut ack_buf.view_of_mut()) {
                                 viewers[k].churn_hs += 1u64
                                 let _ = try { let _ = std.sys.Net.send_to(fd, sp.addr, ack_buf.view_of())?; () } catch { _ => () }
                             }
                         }
                     } else if rl >= 24u64 {
-                        if wavey_rt.wire.CommonHeader.peek_conn_id(rx_buf.slice(0u64, rl)) is .Some(cid) {
+                        if wavey_rt.wire.CommonHeader.peek_conn_id(rpk) is .Some(cid) {
                             if cid >= 10_000u32 {
                                 let vid: u64 = (cid - 10_000u32).to_u64()
                                 if vid < vid_to_local.len() && vid_to_local[vid] >= 0i32 {
                                     let k: u64 = vid_to_local[vid].to_u64()
-                                    let _ = viewers[k].sess.on_datagram(cur_us, rx_buf.slice(0u64, rl))
+                                    let _ = viewers[k].sess.on_datagram(cur_us, rpk)
                                     viewers[k].dirty = true
                                 }
                             }
@@ -993,26 +1041,30 @@ priv fn run_uring_shard(
                     }
                 }
 
-                batches.clear()
                 let got_b: u64 = ch.drain(mut batches)
                 for bi in 0u64..got_b {
-                    let cid: u64 = batches[bi].contrib_id
-                    let targets = by_contrib[cid].view_of()
-                    let nf: u64 = batches[bi].frags.len()
-                    for ti in 0u64..targets.len {
-                        let k: u64 = targets[ti]
-                        for fi in 0u64..nf {
-                            let _ = viewers[k].sess.send_unit(
-                                cur_us,
-                                batches[bi].frags[fi].frame_id,
-                                batches[bi].frags[fi].frag_idx,
-                                batches[bi].frags[fi].frag_count,
-                                prio_from_u8(batches[bi].frags[fi].prio_raw),
-                                batches[bi].frags[fi].data.view_of(),
-                            )
+                    batches[bi].with(|b: FanoutBatch| -> () {
+                        let cid: u64 = b.contrib_id
+                        let targets = by_contrib[cid].view_of()
+                        let nf: u64 = b.frags.len()
+                        for ti in 0u64..targets.len {
+                            let k: u64 = targets[ti]
+                            for fi in 0u64..nf {
+                                let _ = viewers[k].sess.send_unit(
+                                    cur_us,
+                                    b.frags[fi].frame_id,
+                                    b.frags[fi].frag_idx,
+                                    b.frags[fi].frag_count,
+                                    prio_from_u8(b.frags[fi].prio_raw),
+                                    b.frags[fi].data.view_of(),
+                                )
+                            }
+                            viewers[k].dirty = true
                         }
-                        viewers[k].dirty = true
-                    }
+                    })
+                }
+                while batches.try_pop() is .Some(sb) {
+                    std.sync.Shared.release<FanoutBatch>(move sb)
                 }
 
                 let do_sweep: bool = cur_us >= next_sweep_us
@@ -1020,7 +1072,7 @@ priv fn run_uring_shard(
                 let sent_any: bool = false
                 for k in 0u64..n {
                     if do_sweep { viewers[k].sess.on_timer(cur_us) }
-                    if viewers[k].dirty || do_sweep {
+                    if viewers[k].dirty || (do_sweep && viewers[k].sess.has_tx_work()) {
                         viewers[k].dirty = false
                         let addr = viewers[k].spec.addr
                         let (wp, wb) = flush_viewer_fd_gso(fd, addr, mut viewers[k].sess, cur_us, mut gbuf, use_gso, 64u64)
@@ -1031,29 +1083,36 @@ priv fn run_uring_shard(
                 }
                 if !sent_any && got_b == 0u64 && rlim == 0u64 {
                     if ch.recv_timeout(500_000u64) is .Ok(first_b) {
-                        let cid: u64 = first_b.contrib_id
-                        let targets = by_contrib[cid].view_of()
-                        let nf: u64 = first_b.frags.len()
                         let c2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-                        for ti in 0u64..targets.len {
-                            let k: u64 = targets[ti]
-                            for fi in 0u64..nf {
-                                let _ = viewers[k].sess.send_unit(
-                                    c2_us,
-                                    first_b.frags[fi].frame_id,
-                                    first_b.frags[fi].frag_idx,
-                                    first_b.frags[fi].frag_count,
-                                    prio_from_u8(first_b.frags[fi].prio_raw),
-                                    first_b.frags[fi].data.view_of(),
-                                )
+                        first_b.with(|b: FanoutBatch| -> () {
+                            let cid: u64 = b.contrib_id
+                            let targets = by_contrib[cid].view_of()
+                            let nf: u64 = b.frags.len()
+                            for ti in 0u64..targets.len {
+                                let k: u64 = targets[ti]
+                                for fi in 0u64..nf {
+                                    let _ = viewers[k].sess.send_unit(
+                                        c2_us,
+                                        b.frags[fi].frame_id,
+                                        b.frags[fi].frag_idx,
+                                        b.frags[fi].frag_count,
+                                        prio_from_u8(b.frags[fi].prio_raw),
+                                        b.frags[fi].data.view_of(),
+                                    )
+                                }
+                                viewers[k].dirty = true
                             }
-                            viewers[k].dirty = true
-                        }
+                        })
+                        std.sync.Shared.release<FanoutBatch>(move first_b)
                     }
                 }
             }
         }
     } catch { _ => () }
+
+    std.Vec.drain_with(move batches) { move sb =>
+        std.sync.Shared.release<FanoutBatch>(move sb)
+    }
 
     let res = ShardRes {}
     for k in 0u64..n {
@@ -1087,12 +1146,12 @@ priv fn run_server_uring(args: [str]) needs { std.os.Libc, std.sys.Net, std.sys.
     let all_specs = parse_aud_groups(aud_spec, contribs, heavy_viewers)
     let total_viewers: u64 = all_specs.len()
     let shard_specs = Vec.with_capacity<Vec<ViewerSpec>>(workers)
-    let shard_chs = Vec.with_capacity<std.sync.Channel<FanoutBatch>>(workers)
+    let shard_chs = Vec.with_capacity<std.sync.Channel<std.sync.Shared<FanoutBatch>>>(workers)
     let shard_wakes = Vec.with_capacity<std.sys.UringWake>(workers)
     let wake_armed = Vec.with_capacity<std.sync.Atomic<u32>>(workers)
     for _ in 0u64..workers {
         shard_specs.push(Vec.new<ViewerSpec>())
-        shard_chs.push(std.sync.Channel.new<FanoutBatch>(2048u64))
+        shard_chs.push(std.sync.Channel.new<std.sync.Shared<FanoutBatch>>(2048u64))
         wake_armed.push(std.sync.Atomic.new<u32>(0u32))
     }
     if std.os.linux() {
@@ -1125,10 +1184,18 @@ priv fn run_server_uring(args: [str]) needs { std.os.Libc, std.sys.Net, std.sys.
         contrib_targets.push(move ts)
     }
 
+    // Multiplex contributors onto 1-2 Poll threads (zero oversubscription on 8 cores!)
+    let rx_threads: u64 = if contribs >= 8u64 { 2u64 } else { 1u64 }
+    let rx_groups = Vec.with_capacity<Vec<u64>>(rx_threads)
+    for _ in 0u64..rx_threads { rx_groups.push(Vec.new<u64>()) }
+    for c in 0u64..contribs {
+        rx_groups[c % rx_threads].push(c)
+    }
+
     let m0 = read_proc_metrics()
     let t0: u64 = std.perf.now_ns()
     let end_ns: u64 = t0 + secs * 1_000_000_000u64
-    let total_tasks: u64 = workers + contribs
+    let total_tasks: u64 = workers + rx_threads
 
     let results = std.tasks.run_workers<ShardRes>(total_tasks) { idx =>
         if idx < workers {
@@ -1150,11 +1217,11 @@ priv fn run_server_uring(args: [str]) needs { std.os.Libc, std.sys.Net, std.sys.
                 wake_armed.view_of(),
             )
         } else {
-            let cid: u64 = idx - workers
-            let (ip, fr) = run_contrib_ingest_single(
+            let rt: u64 = idx - workers
+            let (ip, fr) = run_contrib_ingest_group(
                 listen_ip,
                 contrib_base,
-                cid,
+                rx_groups[rt].view_of(),
                 contrib_rtt,
                 contrib_lat,
                 fec_win,
@@ -1166,14 +1233,18 @@ priv fn run_server_uring(args: [str]) needs { std.os.Libc, std.sys.Net, std.sys.
                 shard_chs.view_of(),
                 shard_wakes.view_of(),
                 wake_armed.view_of(),
-                contrib_targets[cid].view_of(),
+                contrib_targets.view_of(),
             )
             ShardRes { in_pkts: ip, in_fec_rec: fr }
         }
     }
 
-    // Release linear channels, wakes, and atomics cleanly
-    std.Vec.drain_with(move shard_chs) { move ch => std.sync.Channel.release(move ch) }
+    // Release linear channels (draining any unconsumed Shared<FanoutBatch>), wakes, and atomics cleanly
+    std.Vec.drain_with(move shard_chs) { move ch =>
+        std.sync.Channel.close_drain<std.sync.Shared<FanoutBatch>>(move ch) { move sb =>
+            std.sync.Shared.release<FanoutBatch>(move sb)
+        }
+    }
     std.Vec.drain_with(move shard_wakes) { move wk => std.sys.UringWake.close(move wk) }
     std.Vec.drain_with(move wake_armed) { move a => let _ = std.sync.Atomic.into_inner<u32>(move a) }
 
@@ -1209,11 +1280,14 @@ priv fn run_server_uring(args: [str]) needs { std.os.Libc, std.sys.Net, std.sys.
 
 // =============================================================================
 // 2. BLOOD `PoolTasks` DYNAMIC WORK-STEALING FANOUT SERVER (`server-pool`)
+//    Unified Poll event reactor + zero-thread-hijack 8-core dynamic work-stealing!
 // =============================================================================
 
 priv fn process_pool_chunk(
     mut ch: ViewerChunk,
     fd: std.os.Fd,
+    has_rx: bool,
+    dirty_mask: u64,
     batches_view: [FanoutBatch],
     cnow_us: u64,
     do_sweep: bool,
@@ -1224,17 +1298,68 @@ priv fn process_pool_chunk(
     encrypt: bool,
     use_gso: bool,
 ) needs { std.os.Libc, std.sys.Net } {
+    let has_media: bool = (ch.contrib_mask & dirty_mask) != 0u64
+    if !has_rx && !has_media && !do_sweep { return }
+
     let lo: u64 = ch.lo
     let hi: u64 = ch.hi
     let clen: u64 = ch.viewers.len()
 
-    // 1. Drain this chunk's dedicated audience socket in parallel (zero contention, zero heap allocs!)
-    if std.os.linux() {
-        for _ in 0u64..4u64 {
-            let rn: u64 = try { ch.rx_batch.recv_from(fd)? } catch { _ => 0u64 }
-            if rn == 0u64 { break }
-            for i in 0u64..rn {
-                let pkt: [u8] = ch.rx_batch.packet(i)
+    // 1. Drain this chunk's dedicated audience socket ONLY when epoll signaled readable!
+    if has_rx {
+        if std.os.linux() {
+            for _ in 0u64..8u64 {
+                let rn: u64 = try { ch.rx_batch.recv_from(fd)? } catch { _ => 0u64 }
+                if rn == 0u64 { break }
+                for i in 0u64..rn {
+                    let pkt: [u8] = ch.rx_batch.packet(i)
+                    if is_churn_join(pkt) {
+                        let vid: u64 = load_u32_le(pkt, 4u64).to_u64()
+                        if vid >= lo && vid < hi {
+                            let k: u64 = vid - lo
+                            let sp = ch.viewers[k].spec
+                            let ctr: u64 = ch.viewers[k].seed_ctr
+                            ch.viewers[k].seed_ctr += 1u64
+                            if perform_churn_handshake(
+                                pkt,
+                                sp,
+                                ctr,
+                                ring_slots,
+                                fec_win,
+                                mode,
+                                fec,
+                                encrypt,
+                                mut ch.viewers[k].sess,
+                                mut ch.ack_buf.view_of_mut(),
+                            ) {
+                                ch.viewers[k].churn_hs += 1u64
+                                let _ = try { let _ = std.os.send_to_gso(fd, sp.addr, ch.ack_buf.view_of(), 0u16)?; () } catch { _ => () }
+                            }
+                        }
+                    } else if pkt.len >= 24u64 {
+                        if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
+                            if cid >= 10_000u32 {
+                                let vid: u64 = (cid - 10_000u32).to_u64()
+                                if vid >= lo && vid < hi {
+                                    let k: u64 = vid - lo
+                                    let _ = ch.viewers[k].sess.on_datagram(cnow_us, pkt)
+                                    ch.viewers[k].dirty = true
+                                }
+                            }
+                        }
+                    }
+                }
+                if rn < 32u64 { break }
+            }
+        } else {
+            let rlim: u64 = 0u64
+            while rlim < 64u64 {
+                let got_opt: Option<std.sys.DatagramInfo> = try { .Some(std.os.recv_from_slice(fd, mut ch.rx_buf.view_of_mut())?) } catch { _ => .None }
+                let .Some(info) = got_opt else { break }
+                let rl: u64 = info.len
+                if rl == 0u64 { break }
+                rlim += 1u64
+                let pkt: [u8] = ch.rx_buf.view_of()[0u64..rl]
                 if is_churn_join(pkt) {
                     let vid: u64 = load_u32_le(pkt, 4u64).to_u64()
                     if vid >= lo && vid < hi {
@@ -1255,10 +1380,10 @@ priv fn process_pool_chunk(
                             mut ch.ack_buf.view_of_mut(),
                         ) {
                             ch.viewers[k].churn_hs += 1u64
-                            let _ = try { let _ = std.os.send_to_gso(fd, sp.addr, ch.ack_buf.view_of(), 0u16)?; () } catch { _ => () }
+                            let _ = try { let _ = std.sys.Net.send_to(fd, sp.addr, ch.ack_buf.view_of())?; () } catch { _ => () }
                         }
                     }
-                } else if pkt.len >= 24u64 {
+                } else if rl >= 24u64 {
                     if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
                         if cid >= 10_000u32 {
                             let vid: u64 = (cid - 10_000u32).to_u64()
@@ -1271,81 +1396,39 @@ priv fn process_pool_chunk(
                     }
                 }
             }
-            if rn < 64u64 { break }
         }
-    } else {
-        let rlim: u64 = 0u64
-        while rlim < 64u64 {
-            let got_opt: Option<std.sys.DatagramInfo> = try { .Some(std.os.recv_from_slice(fd, mut ch.rx_buf.view_of_mut())?) } catch { _ => .None }
-            let .Some(info) = got_opt else { break }
-            let rl: u64 = info.len
-            if rl == 0u64 { break }
-            rlim += 1u64
-            let pkt: [u8] = ch.rx_buf.slice(0u64, rl)
-            if is_churn_join(pkt) {
-                let vid: u64 = load_u32_le(pkt, 4u64).to_u64()
-                if vid >= lo && vid < hi {
-                    let k: u64 = vid - lo
-                    let sp = ch.viewers[k].spec
-                    let ctr: u64 = ch.viewers[k].seed_ctr
-                    ch.viewers[k].seed_ctr += 1u64
-                    if perform_churn_handshake(
-                        pkt,
-                        sp,
-                        ctr,
-                        ring_slots,
-                        fec_win,
-                        mode,
-                        fec,
-                        encrypt,
-                        mut ch.viewers[k].sess,
-                        mut ch.ack_buf.view_of_mut(),
-                    ) {
-                        ch.viewers[k].churn_hs += 1u64
-                        let _ = try { let _ = std.sys.Net.send_to(fd, sp.addr, ch.ack_buf.view_of())?; () } catch { _ => () }
+    }
+
+    // 2. Enqueue newly arrived contributor batches ONLY if this chunk subscribes to any dirty contributor
+    if has_media {
+        for bi in 0u64..batches_view.len {
+            let cid: u64 = batches_view[bi].contrib_id
+            let cbit: u64 = if cid < 64u64 { 1u64 << cid } else { 0xffff_ffff_ffff_ffffu64 }
+            if (ch.contrib_mask & cbit) == 0u64 { continue }
+            let nf: u64 = batches_view[bi].frags.len()
+            for k in 0u64..clen {
+                if ch.viewers[k].spec.contrib_id == cid {
+                    for fi in 0u64..nf {
+                        let _ = ch.viewers[k].sess.send_unit(
+                            cnow_us,
+                            batches_view[bi].frags[fi].frame_id,
+                            batches_view[bi].frags[fi].frag_idx,
+                            batches_view[bi].frags[fi].frag_count,
+                            prio_from_u8(batches_view[bi].frags[fi].prio_raw),
+                            batches_view[bi].frags[fi].data.view_of(),
+                        )
                     }
-                }
-            } else if rl >= 24u64 {
-                if wavey_rt.wire.CommonHeader.peek_conn_id(pkt) is .Some(cid) {
-                    if cid >= 10_000u32 {
-                        let vid: u64 = (cid - 10_000u32).to_u64()
-                        if vid >= lo && vid < hi {
-                            let k: u64 = vid - lo
-                            let _ = ch.viewers[k].sess.on_datagram(cnow_us, pkt)
-                            ch.viewers[k].dirty = true
-                        }
-                    }
+                    ch.viewers[k].dirty = true
                 }
             }
         }
     }
 
-    // 2. Enqueue newly arrived contributor batches matching viewers in this chunk
-    for bi in 0u64..batches_view.len {
-        let cid: u64 = batches_view[bi].contrib_id
-        let nf: u64 = batches_view[bi].frags.len()
-        for k in 0u64..clen {
-            if ch.viewers[k].spec.contrib_id == cid {
-                for fi in 0u64..nf {
-                    let _ = ch.viewers[k].sess.send_unit(
-                        cnow_us,
-                        batches_view[bi].frags[fi].frame_id,
-                        batches_view[bi].frags[fi].frag_idx,
-                        batches_view[bi].frags[fi].frag_count,
-                        prio_from_u8(batches_view[bi].frags[fi].prio_raw),
-                        batches_view[bi].frags[fi].data.view_of(),
-                    )
-                }
-                ch.viewers[k].dirty = true
-            }
-        }
-    }
-
-    // 3. Flush dirty viewers (or periodic sweep) on this chunk's own fd with GSO
+    // 3. Flush dirty viewers (or sweep timers with pending TX work) on this chunk's own fd with GSO
     let max_pkts: u64 = if do_sweep { 32u64 } else { 64u64 }
     for k in 0u64..clen {
         if do_sweep { ch.viewers[k].sess.on_timer(cnow_us) }
-        if ch.viewers[k].dirty || do_sweep {
+        if ch.viewers[k].dirty || (do_sweep && ch.viewers[k].sess.has_tx_work()) {
             ch.viewers[k].dirty = false
             let addr = ch.viewers[k].spec.addr
             let (wp, wb) = flush_viewer_fd_gso(fd, addr, mut ch.viewers[k].sess, cnow_us, mut ch.gbuf, use_gso, max_pkts)
@@ -1353,124 +1436,6 @@ priv fn process_pool_chunk(
             ch.viewers[k].out_bytes += wb
         }
     }
-}
-
-priv fn run_pool_coordinator(
-    all_specs: [ViewerSpec],
-    contribs: u64,
-    chunk_size: u64,
-    ring_slots: u64,
-    fec_win: u16,
-    mode: wavey_rt.session.DeliveryMode,
-    fec: wavey_rt.session.FecMode,
-    encrypt: bool,
-    use_gso: bool,
-    end_ns: u64,
-    t0: u64,
-    ingest_ch: std.sync.Channel<FanoutBatch>,
-) -> ShardRes needs { std.os.Libc, std.sys.Net, std.tasks.Tasks } {
-    let total_v: u64 = all_specs.len
-    let num_chunks: u64 = if total_v == 0u64 { 0u64 } else { (total_v - 1u64) / chunk_size + 1u64 }
-    let chunks = Vec.with_capacity<ViewerChunk>(num_chunks)
-    let chunk_fds = Vec.with_capacity<std.os.Fd>(num_chunks)
-    let rx_cap: u64 = if std.os.linux() { 64u64 } else { 1u64 }
-    let rx_slot: u64 = if std.os.linux() { DGRAM_CAP } else { 16u64 }
-    for ci in 0u64..num_chunks {
-        let lo: u64 = ci * chunk_size
-        let hi: u64 = min_u64(lo + chunk_size, total_v)
-        let cv = Vec.with_capacity<ViewerState>(hi - lo)
-        for k in lo..hi {
-            let sp = all_specs[k]
-            let s = make_session((10_000u64 + sp.id).to_u32(), sp.rtt_ms, sp.lat_ms, ring_slots, fec_win, mode, fec, make_viewer_crypto(sp.id, true, encrypt), true, false)
-            cv.push(ViewerState { spec: sp, sess: move s })
-        }
-        let fd_ok: bool = try {
-            let cfd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
-            let nb_ok: bool = try { std.sys.Net.set_nonblocking(cfd, true)?; true } catch { _ => false }
-            if !nb_ok {
-                std.sys.Net.close_quiet(move cfd)
-                false
-            } else {
-                tune_udp_bufs(cfd, 2_097_152i32)
-                chunk_fds.push(move cfd)
-                true
-            }
-        } catch { _ => false }
-        if !fd_ok { break }
-        chunks.push(ViewerChunk {
-            lo: lo,
-            hi: hi,
-            viewers: move cv,
-            rx_batch: std.os.UdpBatch.new(rx_cap, rx_slot),
-            rx_buf: Vec.filled(DGRAM_CAP, 0u8),
-            gbuf: Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8),
-            ack_buf: Vec.filled(CHURN_ACK_LEN, 0u8),
-        })
-    }
-
-    if chunks.len() == chunk_fds.len() && chunks.len() > 0u64 {
-        let tick_batches = Vec.with_capacity<FanoutBatch>(128u64)
-        let next_sweep_us: u64 = 2_000u64
-        let fds_view: [std.os.Fd] = chunk_fds.view_of()
-
-        loop {
-            let now_ns: u64 = std.perf.now_ns()
-            if now_ns >= end_ns { break }
-            let cur_us: u64 = (now_ns - t0) / 1000u64
-
-            // 1. Drain newly arrived contributor batches from lock-free Channel
-            tick_batches.clear()
-            let got_b: u64 = ingest_ch.drain(mut tick_batches)
-
-            let do_sweep: bool = cur_us >= next_sweep_us
-            if do_sweep { next_sweep_us = cur_us + 2_000u64 }
-
-            if got_b == 0u64 && !do_sweep {
-                let wait_us: u64 = if next_sweep_us > cur_us { min_u64(next_sweep_us - cur_us, 1_000u64) } else { 200u64 }
-                if ingest_ch.recv_timeout(wait_us * 1_000u64) is .Ok(first_b) {
-                    tick_batches.push(move first_b)
-                    let _ = ingest_ch.drain(mut tick_batches)
-                }
-                let cur2_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-                if cur2_us >= next_sweep_us {
-                    do_sweep = true
-                    next_sweep_us = cur2_us + 2_000u64
-                }
-            }
-
-            // 2. Dynamic atomic work-stealing over dedicated-fd ViewerChunks across ALL PoolTasks cores!
-            let batches_view: [FanoutBatch] = tick_batches.view_of()
-            let cnow_us: u64 = (std.perf.now_ns() - t0) / 1000u64
-
-            std.tasks.par_for_chunks_mut(mut chunks.view_of_mut(), 1u64) { ci, mut cslice =>
-                process_pool_chunk(
-                    mut cslice[0u64],
-                    fds_view[ci],
-                    batches_view,
-                    cnow_us,
-                    do_sweep,
-                    ring_slots,
-                    fec_win,
-                    mode,
-                    fec,
-                    encrypt,
-                    use_gso,
-                )
-            }
-        }
-    }
-
-    std.Vec.drain_with(move chunk_fds) { move f => std.sys.Net.close_quiet(move f) }
-
-    let res = ShardRes {}
-    for ci in 0u64..chunks.len() {
-        for k in 0u64..chunks[ci].viewers.len() {
-            res.out_pkts += chunks[ci].viewers[k].out_pkts
-            res.out_bytes += chunks[ci].viewers[k].out_bytes
-            res.churn_hs += chunks[ci].viewers[k].churn_hs
-        }
-    }
-    res
 }
 
 priv fn run_server_pool(args: [str]) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
@@ -1494,59 +1459,225 @@ priv fn run_server_pool(args: [str]) needs { std.os.Libc, std.sys.Net, std.sys.P
 
     let all_specs = parse_aud_groups(aud_spec, contribs, heavy_viewers)
     let total_viewers: u64 = all_specs.len()
-    let ingest_chs = Vec.with_capacity<std.sync.Channel<FanoutBatch>>(1u64)
-    ingest_chs.push(std.sync.Channel.new<FanoutBatch>(4096u64))
-    let empty_wakes = Vec.new<std.sys.UringWake>()
-    let empty_armed = Vec.new<std.sync.Atomic<u32>>()
-    let single_target: [u64; 1] = [0u64]
+    let num_chunks: u64 = if total_viewers == 0u64 { 0u64 } else { (total_viewers - 1u64) / chunk_size + 1u64 }
 
     let m0 = read_proc_metrics()
     let t0: u64 = std.perf.now_ns()
     let end_ns: u64 = t0 + secs * 1_000_000_000u64
-    let total_tasks: u64 = 1u64 + contribs
 
-    let results = std.tasks.run_workers<ShardRes>(total_tasks) { idx =>
-        if idx == 0u64 {
-            run_pool_coordinator(
-                all_specs.view_of(),
-                contribs,
-                chunk_size,
-                ring_slots,
-                fec_win,
-                mode,
-                fec,
-                encrypt,
-                use_gso,
-                end_ns,
-                t0,
-                ingest_chs[0u64],
-            )
-        } else {
-            let cid: u64 = idx - 1u64
-            let (ip, fr) = run_contrib_ingest_single(
-                listen_ip,
-                contrib_base,
-                cid,
-                contrib_rtt,
-                contrib_lat,
-                fec_win,
-                mode,
-                fec,
-                encrypt,
-                end_ns,
-                t0,
-                ingest_chs.view_of(),
-                empty_wakes.view_of(),
-                empty_armed.view_of(),
-                single_target,
-            )
-            ShardRes { in_pkts: ip, in_fec_rec: fr }
+    let contrib_fds = Vec.with_capacity<std.os.Fd>(contribs)
+    let contrib_sess = Vec.with_capacity<wavey_rt.session.Session>(contribs)
+    let contrib_peers = Vec.with_capacity<Option<std.sys.SocketAddr>>(contribs)
+    let chunks = Vec.with_capacity<ViewerChunk>(num_chunks)
+    let chunk_fds = Vec.with_capacity<std.os.Fd>(num_chunks)
+    let in_p: u64 = 0u64
+    let rx_cap: u64 = if std.os.linux() { 32u64 } else { 1u64 }
+    let rx_slot: u64 = if std.os.linux() { DGRAM_CAP } else { 16u64 }
+
+    try {
+        let contrib_poll = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut contrib_poll)?; () } catch { _ => () } }
+        let chunk_poll = std.sys.Poll.open()?
+        defer { let _ = try { std.sys.Poll.close(mut chunk_poll)?; () } catch { _ => () } }
+
+        // Register all contributor UDP sockets (tokens 0..contribs-1) on blocking contrib_poll
+        for cid in 0u64..contribs {
+            let port: u64 = contrib_base + cid
+            let bind_addr = std.sys.SocketAddr.parse("$listen_ip:$port")?
+            let cfd = std.sys.bind_udp(bind_addr)?
+            let ok: bool = try {
+                std.sys.Net.set_nonblocking(cfd, true)?
+                tune_udp_bufs(cfd, 8_388_608i32)
+                std.sys.Poll.register_fd(mut contrib_poll, cfd.borrow(), std.sys.Token { raw: cid }, std.sys.Interest.of(.Readable))?
+                true
+            } catch { _ => false }
+            if !ok {
+                std.sys.Net.close_quiet(move cfd)
+                break
+            }
+            contrib_fds.push(move cfd)
+            contrib_sess.push(make_session((100u64 + cid).to_u32(), contrib_rtt, contrib_lat, 2048u64, fec_win, mode, fec, make_contrib_crypto(cid, false, encrypt), false, true))
+            contrib_peers.push(.None)
+        }
+
+        // Register all viewer-chunk UDP sockets (tokens 0..num_chunks-1) on non-blocking chunk_poll.
+        // Interleave first/second half of chunk blocks (0, H, 1, H+1, ...) so 8 cores smooth bursts
+        // across destination groups rather than hammering one host simultaneously, while keeping every
+        // chunk's [lo..hi) viewer range intact for dynamic work-stealing over skewed chunks.
+        let half_c: u64 = (num_chunks + 1u64) / 2u64
+        for ci in 0u64..num_chunks {
+            let block_idx: u64 = if (ci & 1u64) == 0u64 { ci >> 1u64 } else { half_c + (ci >> 1u64) }
+            let lo: u64 = block_idx * chunk_size
+            let hi: u64 = min_u64(lo + chunk_size, total_viewers)
+            let cv = Vec.with_capacity<ViewerState>(hi - lo)
+            let cmask: u64 = 0u64
+            for k in lo..hi {
+                let sp = all_specs[k]
+                let cbit: u64 = if sp.contrib_id < 64u64 { 1u64 << sp.contrib_id } else { 0xffff_ffff_ffff_ffffu64 }
+                cmask = cmask | cbit
+                let s = make_session((10_000u64 + sp.id).to_u32(), sp.rtt_ms, sp.lat_ms, ring_slots, fec_win, mode, fec, make_viewer_crypto(sp.id, true, encrypt), true, false)
+                cv.push(ViewerState { spec: sp, sess: move s })
+            }
+            let fd_ok: bool = try {
+                let vfd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+                let reg_ok: bool = try {
+                    std.sys.Net.set_nonblocking(vfd, true)?
+                    tune_udp_bufs(vfd, 2_097_152i32)
+                    std.sys.Poll.register_fd(mut chunk_poll, vfd.borrow(), std.sys.Token { raw: ci }, std.sys.Interest.of(.Readable))?
+                    true
+                } catch { _ => false }
+                if !reg_ok {
+                    std.sys.Net.close_quiet(move vfd)
+                    false
+                } else {
+                    chunk_fds.push(move vfd)
+                    true
+                }
+            } catch { _ => false }
+            if !fd_ok { break }
+            chunks.push(ViewerChunk {
+                lo: lo,
+                hi: hi,
+                contrib_mask: cmask,
+                viewers: move cv,
+                rx_batch: std.os.UdpBatch.new(rx_cap, rx_slot),
+                rx_buf: if std.os.linux() { Vec.new<u8>() } else { Vec.filled(DGRAM_CAP, 0u8) },
+                gbuf: Vec.filled(MAX_GSO_BYTES + DGRAM_CAP, 0u8),
+                ack_buf: Vec.filled(CHURN_ACK_LEN, 0u8),
+            })
+        }
+
+        if contrib_fds.len() == contribs && chunks.len() == chunk_fds.len() && chunks.len() > 0u64 {
+            let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+            let chunk_events = Vec.with_capacity<std.sys.PollEvent>(256u64)
+            let tick_batches = Vec.with_capacity<FanoutBatch>(64u64)
+            let chunk_rx_ready = Vec.filled(chunks.len(), 0u8)
+            let ready_chunks = Vec.with_capacity<u64>(chunks.len())
+            let rx_buf = Vec.filled(DGRAM_CAP, 0u8)
+            let tx_buf = Vec.filled(DGRAM_CAP, 0u8)
+            let cfds_view: [std.os.Fd] = contrib_fds.view_of()
+            let fds_view: [std.os.Fd] = chunk_fds.view_of()
+            let next_sweep_us: u64 = 2_000u64
+
+            loop {
+                let now_ns: u64 = std.perf.now_ns()
+                if now_ns >= end_ns { break }
+                let cur_us: u64 = (now_ns - t0) / 1000u64
+                let wait_us: u64 = if next_sweep_us > cur_us { min_u64(next_sweep_us - cur_us, 1_500u64) } else { 200u64 }
+
+                events.clear()
+                let n_ev: u64 = try { std.sys.Poll.wait(mut contrib_poll, mut events, .Some(wait_us * 1_000u64))? } catch { _ => 0u64 }
+                let cnow_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+
+                tick_batches.clear()
+                let dirty_mask: u64 = 0u64
+
+                for ei in 0u64..n_ev {
+                    let tok: u64 = events[ei].token.raw
+                    if tok >= contribs { continue }
+                    let frags = Vec.new<FanoutFrag>()
+                    let rlim: u64 = 0u64
+                    while rlim < 24u64 {
+                        let got_opt: Option<std.sys.DatagramInfo> = try {
+                            .Some(std.os.recv_from_slice(cfds_view[tok], mut rx_buf.view_of_mut())?)
+                        } catch { _ => .None }
+                        let .Some(info) = got_opt else { break }
+                        let n: u64 = info.len
+                        if n == 0u64 { break }
+                        rlim += 1u64
+                        contrib_peers[tok] = .Some(info.addr)
+                        let _ = contrib_sess[tok].on_datagram(cnow_us, rx_buf.view_of()[0u64..n])
+                        in_p += drain_contrib_frags(mut contrib_sess[tok], cnow_us, mut frags)
+                    }
+                    if frags.len() > 0u64 {
+                        tick_batches.push(FanoutBatch { contrib_id: tok, frags: move frags })
+                        let cbit: u64 = if tok < 64u64 { 1u64 << tok } else { 0xffff_ffff_ffff_ffffu64 }
+                        dirty_mask = dirty_mask | cbit
+                    }
+                    if contrib_peers[tok] is .Some(peer) {
+                        loop {
+                            let res = contrib_sess[tok].poll_transmit(cnow_us, mut tx_buf.slice_mut(0u64, DGRAM_CAP))
+                            let .Some((_, wlen)) = res else { break }
+                            let _ = try { let _ = std.sys.Net.send_to(cfds_view[tok], peer, tx_buf.view_of()[0u64..wlen])?; () } catch { _ => break }
+                        }
+                    }
+                }
+
+                let do_sweep: bool = cnow_us >= next_sweep_us
+                if do_sweep {
+                    next_sweep_us = cnow_us + 2_000u64
+                    for cid in 0u64..contribs {
+                        if contrib_peers[cid] is .Some(peer) {
+                            contrib_sess[cid].on_timer(cnow_us)
+                            loop {
+                                let res = contrib_sess[cid].poll_transmit(cnow_us, mut tx_buf.slice_mut(0u64, DGRAM_CAP))
+                                let .Some((_, wlen)) = res else { break }
+                                let _ = try { let _ = std.sys.Net.send_to(cfds_view[cid], peer, tx_buf.view_of()[0u64..wlen])?; () } catch { _ => break }
+                            }
+                        }
+                    }
+                }
+
+                // Non-blocking O(ready) check for viewer feedback / PQ churn joins (zero spurious ACK wakeups!)
+                if tick_batches.len() > 0u64 || do_sweep {
+                    chunk_events.clear()
+                    let n_cev: u64 = try { std.sys.Poll.wait(mut chunk_poll, mut chunk_events, .Some(0u64))? } catch { _ => 0u64 }
+                    for cei in 0u64..n_cev {
+                        let ci: u64 = chunk_events[cei].token.raw
+                        if ci < chunk_rx_ready.len() && chunk_rx_ready[ci] == 0u8 {
+                            chunk_rx_ready[ci] = 1u8
+                            ready_chunks.push(ci)
+                        }
+                    }
+                }
+
+                // Dynamic atomic work-stealing across ALL 8 FREE PoolTasks cores!
+                if tick_batches.len() > 0u64 || ready_chunks.len() > 0u64 || do_sweep {
+                    let batches_view: [FanoutBatch] = tick_batches.view_of()
+                    let rx_ready_view: [u8] = chunk_rx_ready.view_of()
+                    let dnow_us: u64 = (std.perf.now_ns() - t0) / 1000u64
+
+                    std.tasks.par_for_chunks_mut(mut chunks.view_of_mut(), 1u64) { ci, mut cslice =>
+                        process_pool_chunk(
+                            mut cslice[0u64],
+                            fds_view[ci],
+                            rx_ready_view[ci] != 0u8,
+                            dirty_mask,
+                            batches_view,
+                            dnow_us,
+                            do_sweep,
+                            ring_slots,
+                            fec_win,
+                            mode,
+                            fec,
+                            encrypt,
+                            use_gso,
+                        )
+                    }
+
+                    for ri in 0u64..ready_chunks.len() {
+                        chunk_rx_ready[ready_chunks[ri]] = 0u8
+                    }
+                    ready_chunks.clear()
+                }
+            }
+        }
+    } catch { _ => () }
+
+    let in_f: u64 = 0u64
+    for cid in 0u64..contrib_sess.len() {
+        in_f += contrib_sess[cid].stats().pkts_fec_recovered
+    }
+    let out_p: u64 = 0u64; let out_b: u64 = 0u64; let hs: u64 = 0u64
+    for ci in 0u64..chunks.len() {
+        for k in 0u64..chunks[ci].viewers.len() {
+            out_p += chunks[ci].viewers[k].out_pkts
+            out_b += chunks[ci].viewers[k].out_bytes
+            hs += chunks[ci].viewers[k].churn_hs
         }
     }
-
-    std.Vec.drain_with(move ingest_chs) { move ch => std.sync.Channel.release(move ch) }
-    std.Vec.drain_with(move empty_wakes) { move wk => std.sys.UringWake.close(move wk) }
-    std.Vec.drain_with(move empty_armed) { move a => let _ = std.sync.Atomic.into_inner<u32>(move a) }
+    std.Vec.drain_with(move contrib_fds) { move f => std.sys.Net.close_quiet(move f) }
+    std.Vec.drain_with(move chunk_fds) { move f => std.sys.Net.close_quiet(move f) }
 
     let wall_s: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
     let m1 = read_proc_metrics()
@@ -1561,14 +1692,6 @@ priv fn run_server_pool(args: [str]) needs { std.os.Libc, std.sys.Net, std.sys.P
         for i in 0u64..sampled.len() {
             if i > 0u64 { wcpu_str = "$wcpu_str,${sampled[i]}" } else { wcpu_str = "${sampled[i]}" }
         }
-    }
-    let in_p: u64 = 0u64; let in_f: u64 = 0u64; let out_p: u64 = 0u64; let out_b: u64 = 0u64; let hs: u64 = 0u64
-    for i in 0u64..results.len() {
-        in_p += results[i].in_pkts
-        in_f += results[i].in_fec_rec
-        out_p += results[i].out_pkts
-        out_b += results[i].out_bytes
-        hs += results[i].churn_hs
     }
     let mbps: f64 = (out_b.to_f64() * 8.0) / ((if wall_s > 0.001 { wall_s } else { 0.001 }) * 1_000_000.0)
     let user_ms: f64 = m1.user_ms - m0.user_ms
