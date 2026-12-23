@@ -17,6 +17,8 @@ description = "Sans-I/O broadcast-grade real-time video transport core (frame-na
 aes-gcm = "0.11"
 blake3 = "1"
 fips203 = "0.4"
+fips204 = "0.5"
+fips205 = "0.5"
 getrandom = "0.2"
 subtle = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }

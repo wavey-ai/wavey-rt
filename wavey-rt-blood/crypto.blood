@@ -1,9 +1,13 @@
 /// 1-RTT Post-Quantum Cryptography for `wavey-rt` in 100% safe Blood:
-/// - Hybrid Ephemeral X25519 + NIST FIPS 203 ML-KEM-768 (`wavey-ai/ml-kem-blood@v0.2.0`)
-///   + optional PSK mixed via BLAKE3 (`derive_key`)
-/// - Stateless IPv4 & IPv6 BLAKE3 Retry Cookies (`CookieKey`)
-/// - Single-pass hardware-accelerated AES-256-GCM (`std.crypto.AesGcmKey`, ARMv8 AES+PMULL / AES-NI)
-///   with wire-compatible nonces, per-path nonce separation, and zero-copy `seal_into` / `open_into`.
+/// - **Layer 1 (Confidentiality):** Hybrid Ephemeral X25519 + NIST FIPS 203 ML-KEM-768
+///   (`wavey-ai/ml-kem-blood@v0.2.0`) + optional PSK mixed via BLAKE3 (`derive_key`)
+/// - **Layer 2 (Handshake Authentication):** NIST FIPS 204 ML-DSA-65 (`wavey-ai/ml-dsa-blood@v0.1.0`)
+///   transcript signatures (`IdentityKeypair` / `IdentityPublicKey`)
+/// - **Layer 3 (Root-of-Trust Certification):** NIST FIPS 205 SLH-DSA-SHA2-128s
+///   (`wavey-ai/slh-dsa-blood@v0.1.0`) offline hash-based identity certificates (`RootCaKeypair` / `IdentityCert`)
+/// - **Stateless DoS Protection:** IPv4 & IPv6 BLAKE3 Retry Cookies (`CookieKey`)
+/// - **Data Plane:** Single-pass hardware-accelerated AES-256-GCM (`std.crypto.AesGcmKey`,
+///   ARMv8 AES+PMULL / AES-NI) with per-path nonce separation and zero-copy `seal_into` / `open_into`.
 ///
 /// Constant-time comparisons use `std.crypto.ct_eq_fixed`, all transient secret intermediates and
 /// keyed `Blake3` hashers are volatile-zeroed via `defer`, and every key-bearing type implements
@@ -14,6 +18,31 @@ pub const AEAD_TAG_LEN: u64 = 16u64
 pub const MLKEM768_EK_LEN: u64 = ml_kem.MLKEM768_EK_LEN
 pub const MLKEM768_DK_LEN: u64 = ml_kem.MLKEM768_DK_LEN
 pub const MLKEM768_CT_LEN: u64 = ml_kem.MLKEM768_CT_LEN
+pub const MLDSA65_PK_LEN: u64 = ml_dsa.MLDSA65_PK_LEN
+pub const MLDSA65_SK_LEN: u64 = ml_dsa.MLDSA65_SK_LEN
+pub const MLDSA65_SIG_LEN: u64 = ml_dsa.MLDSA65_SIG_LEN
+pub const SLH128S_PK_LEN: u64 = slh_dsa.SLH_128S_PK_LEN
+pub const SLH128S_SK_LEN: u64 = slh_dsa.SLH_128S_SK_LEN
+pub const SLH128S_SIG_LEN: u64 = slh_dsa.SLH_128S_SIG_LEN
+
+/// ML-DSA-65 context string for authenticated handshake transcripts ("wavey-rt-v1-handshake").
+priv const HANDSHAKE_SIG_CTX: [u8; 21] = [
+    119u8, 97u8, 118u8, 101u8, 121u8, 45u8, 114u8, 116u8, 45u8, 118u8, 49u8, 45u8,
+    104u8, 97u8, 110u8, 100u8, 115u8, 104u8, 97u8, 107u8, 101u8,
+]
+
+/// SLH-DSA-SHA2-128s context string for offline root-CA identity certs ("wavey-rt-v1-identity-cert").
+priv const IDENTITY_CERT_CTX: [u8; 25] = [
+    119u8, 97u8, 118u8, 101u8, 121u8, 45u8, 114u8, 116u8, 45u8, 118u8, 49u8, 45u8,
+    105u8, 100u8, 101u8, 110u8, 116u8, 105u8, 116u8, 121u8, 45u8, 99u8, 101u8, 114u8, 116u8,
+]
+
+/// Failure returned when post-quantum peer identity authentication fails during handshake.
+@derive(std.Eq, std.Show, Copy)
+pub enum AuthError {
+    /// The peer's ML-DSA-65 handshake signature did not verify against the expected identity key.
+    InvalidSignature,
+}
 
 /// Fills `out` from the OS CSPRNG (`std.sys.Random`) and wipes the temporary staging buffer
 /// across its full allocation before returning (see `anomalyco/blood#2429` for `bytes_into`).
@@ -559,4 +588,311 @@ pub fn SessionCrypto.open_into_bytes(
         | std.crypto.AeadError.InvalidNonceLength
         | std.crypto.AeadError.InputTooLong => false
     }
+}
+
+// ============================================================================
+// Layer 2: Post-Quantum Handshake Authentication (NIST FIPS 204 ML-DSA-65)
+// ============================================================================
+
+/// Computes the canonical 64-byte BLAKE3 handshake transcript binding both ephemeral keys
+/// and the ML-KEM-768 ciphertext. Wire-identical to `wavey-rt-core/src/crypto.rs`.
+priv fn handshake_transcript(
+    client_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    server_x25519: [u8; 32],
+    mlkem_ct: [u8; 1088],
+) -> [u8; 64] {
+    let h = std.hash.Blake3.derive_key("wavey-rt v1 ml-dsa-65 handshake transcript")
+    defer h.volatile_zero()
+    h.update(client_x25519)
+    h.update(client_mlkem_ek)
+    h.update(server_x25519)
+    h.update(mlkem_ct)
+    let out: [u8; 64] = [0u8; 64]
+    h.finish_into(mut out)
+    out
+}
+
+/// Public NIST FIPS 204 ML-DSA-65 peer/server identity verifying key (`1,952` bytes).
+pub struct IdentityPublicKey {
+    priv pk: [u8; 1952],
+}
+
+pub fn IdentityPublicKey.from_bytes(pk: [u8; 1952]) -> IdentityPublicKey {
+    IdentityPublicKey { pk: pk }
+}
+
+@inline(always)
+pub fn IdentityPublicKey.as_bytes(k: IdentityPublicKey) -> [u8; 1952] {
+    k.pk
+}
+
+/// Verifies an ML-DSA-65 handshake signature over the canonical 1-RTT hybrid transcript.
+pub fn IdentityPublicKey.verify_handshake(
+    k: IdentityPublicKey,
+    client_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    server_x25519: [u8; 32],
+    mlkem_ct: [u8; 1088],
+    sig: [u8; 3309],
+) -> bool {
+    let transcript = handshake_transcript(client_x25519, client_mlkem_ek, server_x25519, mlkem_ct)
+    ml_dsa.mldsa65_verify(k.pk, transcript, HANDSHAKE_SIG_CTX, sig)
+}
+
+/// Long-term NIST FIPS 204 ML-DSA-65 peer/server identity signing keypair.
+/// Wire-compatible with `wavey-rt-core/src/crypto.rs::IdentityKeypair`.
+pub struct IdentityKeypair {
+    priv pk: [u8; 1952],
+    priv sk: [u8; 4032],
+}
+
+impl std.Show for IdentityKeypair {
+    fn show(_x: Self, mut s: str) { s.push("IdentityKeypair(ML-DSA-65, <REDACTED>)") }
+}
+impl std.crypto.SecretStruct for IdentityKeypair {}
+impl std.crypto.Wipe for IdentityKeypair {
+    fn wipe_in_place(mut x: Self) { x.wipe() }
+    fn wipe_blank() -> Self { IdentityKeypair { pk: [0u8; 1952], sk: [0u8; 4032] } }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        let _ = std.slice.copy_bytes(mut dst.pk, src.pk)
+        let _ = std.slice.copy_bytes(mut dst.sk, src.sk)
+        src.wipe()
+    }
+}
+
+pub fn IdentityKeypair.generate() -> IdentityKeypair needs { std.sys.Random } fails { std.os.Errno } {
+    let pk: [u8; 1952] = [0u8; 1952]
+    let sk: [u8; 4032] = [0u8; 4032]
+    defer std.mem.volatile_zero(mut sk)
+    ml_dsa.mldsa65_keygen_into(mut pk, mut sk)?
+    IdentityKeypair { pk: pk, sk: sk }
+}
+
+pub fn IdentityKeypair.from_seed(xi: [u8; 32]) -> IdentityKeypair {
+    let pk: [u8; 1952] = [0u8; 1952]
+    let sk: [u8; 4032] = [0u8; 4032]
+    defer std.mem.volatile_zero(mut sk)
+    ml_dsa.mldsa65_keygen_from_seed_into(xi, mut pk, mut sk)
+    IdentityKeypair { pk: pk, sk: sk }
+}
+
+pub fn IdentityKeypair.wipe(mut id: IdentityKeypair) {
+    std.mem.volatile_zero(mut id.pk)
+    std.mem.volatile_zero(mut id.sk)
+}
+
+@inline(always)
+pub fn IdentityKeypair.public_bytes(id: IdentityKeypair) -> [u8; 1952] {
+    id.pk
+}
+
+@inline(always)
+pub fn IdentityKeypair.public_key(id: IdentityKeypair) -> IdentityPublicKey {
+    IdentityPublicKey { pk: id.pk }
+}
+
+/// Hedged (OS CSPRNG) ML-DSA-65 signature over the canonical 1-RTT hybrid handshake transcript.
+pub fn IdentityKeypair.sign_handshake(
+    id: IdentityKeypair,
+    client_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    server_x25519: [u8; 32],
+    mlkem_ct: [u8; 1088],
+    mut sig_out: [u8],
+) needs { std.sys.Random } fails { ml_dsa.MlDsaError, std.os.Errno }
+  requires sig_out.len == MLDSA65_SIG_LEN {
+    let transcript = handshake_transcript(client_x25519, client_mlkem_ek, server_x25519, mlkem_ct)
+    ml_dsa.mldsa65_sign_into(id.sk, transcript, HANDSHAKE_SIG_CTX, mut sig_out)?
+}
+
+/// Deterministic ML-DSA-65 signature over the canonical handshake transcript (zero heap allocs).
+pub fn IdentityKeypair.sign_handshake_deterministic(
+    id: IdentityKeypair,
+    client_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    server_x25519: [u8; 32],
+    mlkem_ct: [u8; 1088],
+    mut sig_out: [u8],
+) fails { ml_dsa.MlDsaError } requires sig_out.len == MLDSA65_SIG_LEN {
+    let transcript = handshake_transcript(client_x25519, client_mlkem_ek, server_x25519, mlkem_ct)
+    ml_dsa.mldsa65_sign_deterministic_into(id.sk, transcript, HANDSHAKE_SIG_CTX, mut sig_out)?
+}
+
+/// Server-side ML-DSA-65 authenticated 1-RTT hybrid X25519 + ML-KEM-768 encapsulation (OS CSPRNG).
+pub fn hybrid_encapsulate_authenticated(
+    server_id: IdentityKeypair,
+    client_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    psk: Option<[u8]>,
+    mut sig_out: [u8],
+) -> ([u8; 32], [u8; 1088], SessionCrypto)
+  needs { std.sys.Random }
+  fails { std.crypto.X25519Error, ml_kem.MlKemError, ml_dsa.MlDsaError, std.crypto.AeadError, std.os.Errno }
+  requires sig_out.len == MLDSA65_SIG_LEN {
+    let (server_x_pub, ct, crypto) = hybrid_encapsulate(client_x25519, client_mlkem_ek, psk)?
+    server_id.sign_handshake(client_x25519, client_mlkem_ek, server_x_pub, ct, mut sig_out)?
+    (server_x_pub, ct, move crypto)
+}
+
+/// Deterministic server-side ML-DSA-65 authenticated hybrid encapsulation (zero heap allocs / interop).
+pub fn hybrid_encapsulate_authenticated_from_seeds(
+    server_id: IdentityKeypair,
+    client_x25519: [u8; 32],
+    client_mlkem_ek: [u8; 1184],
+    server_x_secret: [u8; 32],
+    mlkem_m: [u8; 32],
+    psk: Option<[u8]>,
+    mut sig_out: [u8],
+) -> ([u8; 32], [u8; 1088], SessionCrypto)
+  fails { std.crypto.X25519Error, ml_kem.MlKemError, ml_dsa.MlDsaError, std.crypto.AeadError }
+  requires sig_out.len == MLDSA65_SIG_LEN {
+    let (server_x_pub, ct, crypto) = hybrid_encapsulate_from_seeds(client_x25519, client_mlkem_ek, server_x_secret, mlkem_m, psk)?
+    server_id.sign_handshake_deterministic(client_x25519, client_mlkem_ek, server_x_pub, ct, mut sig_out)?
+    (server_x_pub, ct, move crypto)
+}
+
+/// Client-side completion of an ML-DSA-65 authenticated 1-RTT hybrid handshake.
+/// Verifies `sig` against `expected_server_pk` over the canonical transcript BEFORE decapsulating.
+pub fn HybridKeypair.decapsulate_authenticated(
+    kp: HybridKeypair,
+    expected_server_pk: IdentityPublicKey,
+    server_x25519: [u8; 32],
+    mlkem_ct: [u8; 1088],
+    sig: [u8; 3309],
+    psk: Option<[u8]>,
+) -> SessionCrypto fails { AuthError, std.crypto.X25519Error, ml_kem.MlKemError, std.crypto.AeadError } {
+    if !expected_server_pk.verify_handshake(kp.x25519_public, kp.mlkem_ek, server_x25519, mlkem_ct, sig) {
+        fail AuthError.InvalidSignature
+    }
+    kp.decapsulate(server_x25519, mlkem_ct, psk)?
+}
+
+// ============================================================================
+// Layer 3: Offline Hash-Based Root-of-Trust Certification (FIPS 205 SLH-DSA-SHA2-128s)
+// ============================================================================
+
+priv fn cert_body_encode(subject_pk: [u8; 1952], not_before: u64, not_after: u64, mut out: [u8; 1968]) {
+    let _ = std.slice.copy_bytes(mut out[0u64..1952u64], subject_pk)
+    for i in 0u64..8u64 {
+        let sh: u64 = (7u64 - i) * 8u64
+        out[1952u64 + i] = ((not_before >> sh) & 255u64).to_u8()
+        out[1960u64 + i] = ((not_after >> sh) & 255u64).to_u8()
+    }
+}
+
+/// Offline-signed certificate binding a server's ML-DSA-65 identity key to a validity window
+/// under an SLH-DSA-SHA2-128s hash-based root of trust (zero lattice assumptions at the root).
+pub struct IdentityCert {
+    pub subject_pk: [u8; 1952],
+    pub not_before: u64,
+    pub not_after: u64,
+    pub sig: [u8; 7856],
+}
+
+pub fn IdentityCert.subject_key(cert: IdentityCert) -> IdentityPublicKey {
+    IdentityPublicKey { pk: cert.subject_pk }
+}
+
+pub fn IdentityCert.is_valid_at(cert: IdentityCert, now_unix_s: u64) -> bool {
+    now_unix_s >= cert.not_before && now_unix_s <= cert.not_after
+}
+
+/// Public NIST FIPS 205 SLH-DSA-SHA2-128s root CA verifying key (`32` bytes).
+pub struct RootCaPublicKey {
+    priv pk: [u8; 32],
+}
+
+pub fn RootCaPublicKey.from_bytes(pk: [u8; 32]) -> RootCaPublicKey {
+    RootCaPublicKey { pk: pk }
+}
+
+@inline(always)
+pub fn RootCaPublicKey.as_bytes(k: RootCaPublicKey) -> [u8; 32] {
+    k.pk
+}
+
+/// Verifies `cert`'s validity window (`not_before <= now_unix_s <= not_after`) and its
+/// `SLH-DSA-SHA2-128s` signature against this root CA public key (~74 us on Apple M4).
+pub fn RootCaPublicKey.verify_identity_cert(k: RootCaPublicKey, cert: IdentityCert, now_unix_s: u64) -> bool {
+    if !cert.is_valid_at(now_unix_s) { return false }
+    let body: [u8; 1968] = [0u8; 1968]
+    cert_body_encode(cert.subject_pk, cert.not_before, cert.not_after, mut body)
+    slh_dsa.slh_verify(slh_dsa.SlhParamSet.Sha2_128s, k.pk, body, IDENTITY_CERT_CTX, cert.sig)
+}
+
+/// Offline NIST FIPS 205 SLH-DSA-SHA2-128s root CA signing keypair (`32` B pk, `64` B sk).
+/// Wire-compatible with `wavey-rt-core/src/crypto.rs::RootCaKeypair`.
+pub struct RootCaKeypair {
+    priv pk: [u8; 32],
+    priv sk: [u8; 64],
+}
+
+impl std.Show for RootCaKeypair {
+    fn show(_x: Self, mut s: str) { s.push("RootCaKeypair(SLH-DSA-SHA2-128s, <REDACTED>)") }
+}
+impl std.crypto.SecretStruct for RootCaKeypair {}
+impl std.crypto.Wipe for RootCaKeypair {
+    fn wipe_in_place(mut x: Self) { x.wipe() }
+    fn wipe_blank() -> Self { RootCaKeypair { pk: [0u8; 32], sk: [0u8; 64] } }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        let _ = std.slice.copy_bytes(mut dst.pk, src.pk)
+        let _ = std.slice.copy_bytes(mut dst.sk, src.sk)
+        src.wipe()
+    }
+}
+
+pub fn RootCaKeypair.generate() -> RootCaKeypair needs { std.sys.Random } fails { slh_dsa.SlhDsaError, std.os.Errno } {
+    let pk: [u8; 32] = [0u8; 32]
+    let sk: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut sk)
+    slh_dsa.slh_keygen_into(slh_dsa.SlhParamSet.Sha2_128s, mut pk, mut sk)?
+    RootCaKeypair { pk: pk, sk: sk }
+}
+
+pub fn RootCaKeypair.from_seeds(sk_seed: [u8; 16], sk_prf: [u8; 16], pk_seed: [u8; 16]) -> RootCaKeypair fails { slh_dsa.SlhDsaError } {
+    let pk: [u8; 32] = [0u8; 32]
+    let sk: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut sk)
+    slh_dsa.slh_keygen_from_seed_into(slh_dsa.SlhParamSet.Sha2_128s, sk_seed, sk_prf, pk_seed, mut pk, mut sk)?
+    RootCaKeypair { pk: pk, sk: sk }
+}
+
+pub fn RootCaKeypair.wipe(mut ca: RootCaKeypair) {
+    std.mem.volatile_zero(mut ca.pk)
+    std.mem.volatile_zero(mut ca.sk)
+}
+
+@inline(always)
+pub fn RootCaKeypair.public_bytes(ca: RootCaKeypair) -> [u8; 32] { ca.pk }
+
+@inline(always)
+pub fn RootCaKeypair.public_key(ca: RootCaKeypair) -> RootCaPublicKey { RootCaPublicKey { pk: ca.pk } }
+
+/// Signs a server's ML-DSA-65 identity public key with hedged OS CSPRNG `SLH-DSA-SHA2-128s`.
+pub fn RootCaKeypair.certify_identity(
+    ca: RootCaKeypair,
+    subject_pk: IdentityPublicKey,
+    not_before: u64,
+    not_after: u64,
+) -> IdentityCert needs { std.sys.Random } fails { slh_dsa.SlhDsaError, std.os.Errno } {
+    let body: [u8; 1968] = [0u8; 1968]
+    cert_body_encode(subject_pk.pk, not_before, not_after, mut body)
+    let sig: [u8; 7856] = [0u8; 7856]
+    slh_dsa.slh_sign_into(slh_dsa.SlhParamSet.Sha2_128s, ca.sk, body, IDENTITY_CERT_CTX, mut sig)?
+    IdentityCert { subject_pk: subject_pk.pk, not_before: not_before, not_after: not_after, sig: sig }
+}
+
+/// Deterministic `SLH-DSA-SHA2-128s` identity certification (`opt_rand = PK.seed`, zero heap allocs).
+pub fn RootCaKeypair.certify_identity_deterministic(
+    ca: RootCaKeypair,
+    subject_pk: IdentityPublicKey,
+    not_before: u64,
+    not_after: u64,
+) -> IdentityCert fails { slh_dsa.SlhDsaError } {
+    let body: [u8; 1968] = [0u8; 1968]
+    cert_body_encode(subject_pk.pk, not_before, not_after, mut body)
+    let sig: [u8; 7856] = [0u8; 7856]
+    slh_dsa.slh_sign_deterministic_into(slh_dsa.SlhParamSet.Sha2_128s, ca.sk, body, IDENTITY_CERT_CTX, mut sig)?
+    IdentityCert { subject_pk: subject_pk.pk, not_before: not_before, not_after: not_after, sig: sig }
 }

@@ -346,3 +346,120 @@ test "ipv6 cookies, randomized OS CSPRNG handshakes, low-order/modulus rejection
         assert(wiped_dk_rejected)
     }
 }
+
+test "3-layer NIST PQC: ML-DSA-65 handshake auth, SLH-DSA-SHA2-128s root CA cert, and zero-alloc interop" {
+    provide { std.sys.Random.Live } {
+        // Layer 3: Offline SLH-DSA-SHA2-128s Root CA certifies ML-DSA-65 server identity key
+        let ca = wavey_rt.crypto.RootCaKeypair.from_seeds([0x11u8; 16], [0x22u8; 16], [0x33u8; 16])?
+        let ca_shown: str = ""
+        std.Show.show(ca, mut ca_shown)
+        assert(ca_shown == "RootCaKeypair(SLH-DSA-SHA2-128s, <REDACTED>)")
+        let ca_pk = ca.public_key()
+
+        let server_id = wavey_rt.crypto.IdentityKeypair.from_seed([0x77u8; 32])
+        let id_shown: str = ""
+        std.Show.show(server_id, mut id_shown)
+        assert(id_shown == "IdentityKeypair(ML-DSA-65, <REDACTED>)")
+
+        let cert = ca.certify_identity_deterministic(server_id.public_key(), 1_700_000_000u64, 1_900_000_000u64)?
+        assert(ca_pk.verify_identity_cert(cert, 1_800_000_000u64))
+        assert(!ca_pk.verify_identity_cert(cert, 1_699_999_999u64))
+        assert(!ca_pk.verify_identity_cert(cert, 1_900_000_001u64))
+        let bad_cert = wavey_rt.crypto.IdentityCert {
+            subject_pk: cert.subject_pk,
+            not_before: cert.not_before,
+            not_after: cert.not_after + 1u64,
+            sig: cert.sig,
+        }
+        assert(!ca_pk.verify_identity_cert(bad_cert, 1_800_000_000u64))
+
+        // Layer 2 + Layer 1: Authenticated 1-RTT hybrid X25519 + ML-KEM-768 + ML-DSA-65 handshake
+        let expected_server_pk = cert.subject_key()
+        let client = wavey_rt.crypto.HybridKeypair.generate()?
+        let client_x = client.x25519_public_bytes()
+        let client_ek = client.mlkem_ek_bytes()
+        let sig: [u8; 3309] = [0u8; 3309]
+        let (server_x, ct, server_c) = wavey_rt.crypto.hybrid_encapsulate_authenticated(
+            server_id, client_x, client_ek, .None, mut sig,
+        )?
+        let client_c = client.decapsulate_authenticated(expected_server_pk, server_x, ct, sig, .None)?
+
+        let aad: [u8; 24] = [0x21u8; 24]
+        let plain: [u8; 64] = [0x55u8; 64]
+        let sealed: [u8; 80] = [0u8; 80]
+        let opened: [u8; 64] = [0u8; 64]
+        assert(client_c.seal_into(10u32, 1u32, 0u8, aad, plain, mut sealed))
+        assert(server_c.open_into(10u32, 1u32, 0u8, aad, sealed, mut opened))
+        assert(std.bytes.eq(plain, opened))
+
+        // Wrong server identity or MITM key swap must fail closed with AuthError.InvalidSignature
+        let rogue_id = wavey_rt.crypto.IdentityKeypair.from_seed([0x88u8; 32])
+        let rogue_rejected: bool = try {
+            let _ = client.decapsulate_authenticated(rogue_id.public_key(), server_x, ct, sig, .None)?
+            false
+        } catch {
+            wavey_rt.crypto.AuthError.InvalidSignature => true,
+            std.crypto.X25519Error.LowOrderPoint => false,
+            ml_kem.MlKemError.InvalidEncapsulationKey
+            | ml_kem.MlKemError.InvalidDecapsulationKey
+            | ml_kem.MlKemError.InvalidCiphertext => false,
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => false,
+        }
+        assert(rogue_rejected)
+
+        let bad_sx: [u8; 32] = server_x
+        bad_sx[0u64] = bad_sx[0u64] ^ 1u8
+        let mitm_rejected: bool = try {
+            let _ = client.decapsulate_authenticated(expected_server_pk, bad_sx, ct, sig, .None)?
+            false
+        } catch {
+            wavey_rt.crypto.AuthError.InvalidSignature => true,
+            std.crypto.X25519Error.LowOrderPoint => false,
+            ml_kem.MlKemError.InvalidEncapsulationKey
+            | ml_kem.MlKemError.InvalidDecapsulationKey
+            | ml_kem.MlKemError.InvalidCiphertext => false,
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => false,
+        }
+        assert(mitm_rejected)
+
+        // Zero-allocation proof on deterministic authenticated handshake + cert verification
+        let det_client = wavey_rt.crypto.HybridKeypair.from_seeds([0x11u8; 32], [0x42u8; 32], [0x99u8; 32])
+        let d_sig: [u8; 3309] = [0u8; 3309]
+        let a0 = std.perf.heap_allocs()
+        assert(ca_pk.verify_identity_cert(cert, 1_800_000_000u64))
+        let (dsx, dct, ds_c) = wavey_rt.crypto.hybrid_encapsulate_authenticated_from_seeds(
+            server_id, det_client.x25519_public_bytes(), det_client.mlkem_ek_bytes(),
+            [0x22u8; 32], [0x5au8; 32], .None, mut d_sig,
+        )?
+        let dc_c = det_client.decapsulate_authenticated(expected_server_pk, dsx, dct, d_sig, .None)?
+        assert(std.perf.heap_allocs() == a0)
+        assert(dc_c.verify_hello(plain, ds_c.sign_hello(plain)))
+
+        // Byte-for-byte Rust <-> Blood 3-layer PQC cross-interop KAT assertions (matching wavey-rt-core/src/crypto.rs)
+        let kat_sig: [u8; 3309] = [0u8; 3309]
+        server_id.sign_handshake_deterministic([0x11u8; 32], [0x22u8; 1184], [0x33u8; 32], [0x44u8; 1088], mut kat_sig)?
+        let kat_sig_h = std.hash.blake3(kat_sig)
+        let cert_sig_h = std.hash.blake3(cert.sig)
+        let ca_pk_b = ca.public_bytes()
+        assert(kat_sig_h[0u64] == 0x94u8 && kat_sig_h[1u64] == 0x6cu8 && kat_sig_h[30u64] == 0xecu8 && kat_sig_h[31u64] == 0x9cu8)
+        assert(cert_sig_h[0u64] == 0xf2u8 && cert_sig_h[1u64] == 0xd8u8 && cert_sig_h[30u64] == 0x8bu8 && cert_sig_h[31u64] == 0x97u8)
+        assert(ca_pk_b[0u64] == 0x33u8 && ca_pk_b[1u64] == 0x33u8 && ca_pk_b[30u64] == 0x67u8 && ca_pk_b[31u64] == 0x19u8)
+
+        // Wipe long-term keys cleanly
+        server_id.wipe()
+        ca.wipe()
+        rogue_id.wipe()
+        client.wipe()
+        det_client.wipe()
+        server_c.wipe()
+        client_c.wipe()
+        ds_c.wipe()
+        dc_c.wipe()
+    }
+}

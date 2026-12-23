@@ -120,13 +120,31 @@ The sender derives its confirmation key from both configured directional keys, t
 The receiver verifies with the reverse ordering.
 The final fields carry latency, payload limit, capability bits and the sender's connection ID.
 
-Provision matching directional keys through `SessionConfig::crypto` before connecting.
-The engine confirms those keys. The application handles key exchange and rotation.
-X25519 and retry cookies are separate library helpers. The engine performs no address challenge.
-Clear sessions accept packets from configured path addresses.
-Encrypted sessions can update an address after authenticating media, repair or feedback traffic.
+Provision matching directional keys through `SessionConfig::crypto` before connecting, or
+establish them via the wire-compatible 3-layer NIST post-quantum `crypto` helpers (shared
+identically across Rust `wavey-rt-core` and pure Blood `wavey-rt-blood`):
 
-AES-128-GCM uses a 12-byte nonce containing destination connection ID, sequence, packet type, zero epoch, path ID and a zero byte.
+- **Layer 1 — Ephemeral Confidentiality:** Hybrid **X25519 + NIST FIPS 203 ML-KEM-768** + optional
+  PSK mixed via `BLAKE3::derive_key("wavey-rt v1 x25519+mlkem768 aes256")` (ClientHello 1,276 B,
+  ServerHello 1,180 B — both fit inside a 1,280 B IPv6 MTU).
+- **Layer 2 — Handshake Authentication:** **NIST FIPS 204 ML-DSA-65** (`IdentityKeypair` /
+  `IdentityPublicKey`, 1,952 B pk, 3,309 B sig) signs the 64-byte canonical BLAKE3 handshake
+  transcript (`"wavey-rt v1 ml-dsa-65 handshake transcript"` over
+  `client_x25519 || client_mlkem_ek || server_x25519 || mlkem_ct`, context
+  `"wavey-rt-v1-handshake"`), preventing active MITM attacks without shared PSKs.
+- **Layer 3 — Root-of-Trust Key Certification:** **NIST FIPS 205 SLH-DSA-SHA2-128s**
+  (`RootCaKeypair` / `RootCaPublicKey` / `IdentityCert`, 32 B root pk, 7,856 B sig) signs
+  `subject_ml_dsa65_pk[1952] || not_before_be[8] || not_after_be[8]` with context
+  `"wavey-rt-v1-identity-cert"`, anchoring peer identity keys to a conservative hash-based root
+  with zero lattice assumptions.
+- **Stateless Retry Cookies:** Keyed BLAKE3 over `[4|6, ip_bytes, port_be, client_pubkey, bucket_be]`
+  validated in constant time across the current and previous minute buckets.
+
+Clear sessions accept packets from configured path addresses. Encrypted sessions can update an
+address after authenticating media, repair or feedback traffic.
+
+**AES-256-GCM** (128-bit post-quantum symmetric security) uses a 12-byte nonce containing
+destination connection ID, sequence, packet type, zero epoch, path ID and a zero byte.
 The header supplies the associated data. Source retransmissions clear the retry flag for authentication.
 Use fresh keys for each session and rotate before any sequence counter wraps.
 Upgrade both endpoints together for immediate delivery, encrypted hellos and encrypted secondary paths.
