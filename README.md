@@ -10,7 +10,7 @@
   <a href="#quick-start">Quick Start</a>
 </p>
 
-> **Rust vs. Pure-Blood Lab Analysis ([Read Full Report &amp; Raw JSON](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md)):** Across 103 live dedicated-CPU Linode real-WAN runs (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM, up to **128 concurrent encrypted streams @ `530 Mbps`**), the zero-`unsafe`, zero-dependency Blood port on this branch achieved **100% bit-exact parity** and matched or beat tuned `unsafe` Rust on multi-core GSO & contended fanout (**64-audience `330M`**: `9,216/9,216`, Blood `tx=1,130 / rx=2,710 ms`, `p99=0.73 ms` vs Rust `1,240 / 2,750 ms`, `p99=1.14 ms`; **32-contrib dual-continent `5%` loss**: `6,144/6,144`, Blood `rx=6,670 ms` vs Rust `7,170 ms`), while highlighting where Rust still leads (audited crypto, non-GSO `sendmmsg`/`recvmmsg`, tighter tail jitter under heavy multi-stream loss, and lower high-concurrency peak RSS).
+> **Rust vs. Pure-Blood Lab Analysis ([Read Full Report &amp; Raw JSON](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md)):** Across **143 live dedicated-CPU Linode real-WAN runs** (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM, up to **128 concurrent encrypted streams @ `529 Mbps`**), our zero-`unsafe`, zero-dependency Blood port — paired with two **Hardware / Kernel I/O Fixes** in [`wavey-ai/blood`](https://github.com/wavey-ai/blood/tree/integration/wavey-rt-lab) ([`#1`](https://github.com/wavey-ai/blood/pull/1)/[`anomalyco/blood#1131`](https://github.com/anomalyco/blood/issues/1131) Linux 6.8 `io_uring` fix &amp; [`#2`](https://github.com/wavey-ai/blood/pull/2)/[`#1132`](https://github.com/anomalyco/blood/issues/1132) safe `std.os.UdpBatch` `sendmmsg`/`recvmmsg`) — cut its aggregate CPU gap vs. `unsafe` Rust nearly in half (**`+7.5% → +4.1%`** across all 18 paired WAN cases; non-GSO TX **`+40.3% → +3.3%`**), tied Rust **9–9 on RX CPU wins**, beat Rust overall on single-stream GSO (**`-3.2%`**) and 16-contributor No-GSO (**`-5.5%`**), and cut 32-contrib 5%-loss p99 jitter **6.7× (`7.95 → 1.19 ms`)**, while Rust still leads on audited crypto, multi-core GSO TX, and high-concurrency peak RSS.
 
 ---
 
@@ -273,24 +273,25 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 
 An experimental **100% pure, safe, zero-dependency Blood** port of `wavey-rt` lives on the [`blood`](https://github.com/wavey-ai/wavey-rt/tree/blood/wavey-rt-blood) branch (`wavey-rt-blood/`). It uses **zero external packages** and **zero `std.Unsafe`** (declaring only 5 libc socket symbols in `package.blood`) — relying solely on Blood `0.0.19` + `std` (`std.simd`, `std.crypto`, `std.hash` BLAKE3, `std.os`, `std.sys.Net`, `std.sys.Poll`, and `std.tasks.PoolTasks`).
 
-> **Full 4-iteration lab report, strengths/weaknesses breakdown, and all 5 raw JSON datasets:** [`wavey-rt-blood/LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md)
+> **Full 5-iteration lab report (stock `v0.0.19` vs. Hardware / Kernel I/O Fixes) and all 7 raw JSON datasets:** [`wavey-rt-blood/LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md)
 
-### Highlights: Dedicated-CPU Linode Real-WAN & High-Concurrency Contended Swarms (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM)
+### Highlights: Iteration 4 Hardware / Kernel I/O Fixes vs. `unsafe` Rust (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM)
 
-Both Rust (`-C target-cpu=native`, ThinLTO, `unsafe` AVX2 + `recvmmsg`/`sendmmsg` + GSO) and Blood (`--opt 3 --lto thin`, zero `unsafe` + GSO) were co-optimized across 4 fair iterations and tested interleaved on 4-vCPU dedicated AMD EPYC Linodes (`0.0%` steal):
+After stock Blood `v0.0.19` (Iter 3) exposed two kernel I/O gaps (Linux `6.8` `io_uring` `EINVAL` and missing safe `sendmmsg`/`recvmmsg`), we landed both **Hardware / Kernel I/O Fixes** on [`wavey-ai/blood@integration/wavey-rt-lab`](https://github.com/wavey-ai/blood/tree/integration/wavey-rt-lab) (PRs [`#1`](https://github.com/wavey-ai/blood/pull/1) & [`#2`](https://github.com/wavey-ai/blood/pull/2); upstream issues [`anomalyco/blood#1131`](https://github.com/anomalyco/blood/issues/1131) & [`#1132`](https://github.com/anomalyco/blood/issues/1132)) and re-ran all Suites 0–8 interleaved against tuned Rust (`-C target-cpu=native`, ThinLTO, `unsafe` AVX2 + `recvmmsg`/`sendmmsg` + GSO) on 4-vCPU dedicated AMD EPYC Linodes (`0.0%` steal):
 
-| Real-WAN / Contended Workload (AES-256-GCM) | Rust (`unsafe` AVX2 + `recvmmsg`) | **100% Safe Blood (0 `unsafe`, 0 deps)** | Outcome |
+| Real-WAN / Contended Workload (Iter 4, AES-256-GCM) | Rust (`unsafe` AVX2 + `recvmmsg`) | **100% Safe Blood (Patched HW/Kernel I/O, 0 `unsafe`, 0 deps)** | Outcome (Iter 3 → Iter 4) |
 |---|---|---|---|
-| **12-Case 4K `netsim` (>1.2M pkts, EPYC / M4)** | `1,274 / 727 ms` · M4 `466 / 272 ms` | **`1,256`** `/ 843 ms` · M4 **`429`** `/ 293 ms` | **100% bit-exact**; Blood faster wall on both CPUs |
-| **320 Mbps 4K Mezzanine (`UDP_SEGMENT` GSO)** | `144/144` · `tx=640 / rx=840 ms` · `11.9/9.9 MB` | `144/144` · `tx=660` / **`rx=810 ms`** · **`10.5/8.2 MB`** | Near-tie TX, Blood beats RX & RSS |
-| **16 Contributors · 160M · 3% Loss (4 cores, GSO)** | `3,072/3,072` · `p99=1.51 ms` · `930 / 1,770 ms` | `3,072/3,072` · **`p99=1.03 ms`** · `950 / 1,920 ms` | Blood tighter p99, within 2–8% CPU |
-| **Dual-Continent 32 Contrib → 1 Server · 320M · 5% Loss** | `6,144/6,144` · **`p99=2.22 ms`** · `2,280 / 7,170 ms` | `6,144/6,144` · `p99=7.95 ms` · `2,290` / **`6,670 ms`** | Tied TX (`+0.4%`), Blood **-7% RX CPU**; Rust `3.6×` tighter p99 |
-| **64 Audience (32 EU + 32 US) · 320M · GSO** | `9,216/9,216` · `p99=1.14 ms` · `1,240 / 2,750 ms` | **`9,216/9,216` · `p99=0.73 ms` · `1,130 / 2,710 ms`** | **Blood sweeps TX (`-9%`), RX, & p99** |
-| **64 Audience (32 EU + 32 US) · 320M · 5% Loss** | `12,288/12,288` · **`p99=1.83 ms`** · **`2,410 / 4,880 ms`** | `12,288/12,288` · `p99=3.45 ms` · `2,540 / 5,100 ms` | Blood within 4.5–5.4% CPU; Rust tighter p99 & `-14%` peak RSS |
-| **128 Audience (64 EU + 64 US) · 530M · GSO** | `18,432/18,432` · `p99=4.04 ms` · **`1,600 / 3,750 ms`** | `18,432/18,432` · **`p99=1.55 ms`** · `1,770 / 3,820 ms` | Blood **`2.6×` tighter p99** & within `1.8%` RX CPU |
-| **Cross-Interop (`Blood → 32×Rust` · 256M · 3% Loss)** | — | **`6,144/6,144` (`0` bad) · `p99=0.69 ms`** | Seamless wire & crypto interop across 2 continents |
+| **All 18 Paired Real-WAN Cases (Aggregate)** | Baseline (`17,430 TX / 29,460 RX`) | **`+6.5%` TX · `+1.7%` pure RX · `+4.1%` total** | Total gap cut **`+7.5% → +4.1%`**; **RX wins `9/18` (50/50)** |
+| **Non-GSO Single / Relay / 4-Fanout (`n=8`)** | Baseline (`5,430 TX / 4,000 RX`) | **`+3.3%` TX · `+8.7%` pure RX · `+8.5%` total** | TX gap cut **12× (`+40.3% → +3.3%`)**; total cut **3.4×** |
+| **Single-Stream `UDP_SEGMENT` GSO (`n=3`)** | Baseline (`1,540 TX / 1,590 RX`) | **`-1.3%` TX · `-5.0%` RX · `-3.2%` total** | **Blood beats Rust overall** (`320M`: `640/640` vs `700/790 ms`) |
+| **16 Contributors · 160M · 3% Loss · No-GSO (`7B`)** | `3,072/3,072` · `1,300 / 1,780 ms` | **`3,072/3,072` · `1,270 / 1,640 ms`** | **Blood sweeps TX & RX (`-5.5%` total)** |
+| **32 Audience · 256M · 3% Loss · GSO (`7C`)** | `6,144/6,144` · `p99=3.88 ms` · `1,360 / 2,990 ms` | `6,144/6,144` · **`p99=0.68 ms`** · `1,580 / 3,150 ms` | Blood **`5.7×` tighter p99**, `0` bad frames |
+| **Dual-Continent 32 Contrib → 1 Server · 320M · 5% (`8A`)** | `6,144/6,144` · **`p99=0.96 ms`** · `2,030 / 6,910 ms` | `6,144/6,144` · `p99=1.19 ms` · `2,190` / **`6,900 ms`** | Blood **p99 cut 6.7× (`7.95 → 1.19 ms`)** & beats RX CPU |
+| **64 Audience (32 EU + 32 US) · 320M · 5% (`8B`)** | `12,288/12,288` · **`p99=1.00 ms`** · **`2,280 / 4,460 ms`** | `12,288/12,288` · `p99=2.98 ms` · `2,550 / 4,670 ms` | Blood within 4.7% RX; Rust tighter p99 & `-14%` peak RSS |
+| **128 Audience (64 EU + 64 US) · 529M · GSO (`8C`)** | `18,432/18,432` · `p99=1.67 ms` · `1,600 / 3,710 ms` | **`18,432/18,432` · `p99=1.55 ms` · `1,750 / 3,700 ms`** | **Blood beats Rust on both p99 & RX CPU at 529 Mbps** |
+| **Cross-Interop (`Blood → 32×Rust` · 256M · 3% Loss)** | — | **`6,144/6,144` (`0` bad) · `p99=0.88 ms`** | Seamless wire & AES-256-GCM interop across 2 continents |
 
-- **Experimental status & production caveats:** Blood is `0.0.19` pre-alpha, and `std.crypto` / `std.hash` BLAKE3 are **unaudited (do not use in production)**. Without Linux `UDP_SEGMENT` GSO, safe Blood cannot invoke `sendmmsg`/`recvmmsg` (`+25–45%` single-stream non-GSO TX CPU), and Blood `v0.0.19`'s `std.sys.Uring.open` failed with `EINVAL` on Linux `6.8`. See [`wavey-rt-blood/LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md) for the full breakdown.
+- **Experimental status & production caveats:** Blood is `0.0.19` pre-alpha, and `std.crypto` / `std.hash` BLAKE3 are **unaudited (do not use in production)**. Building `wavey-rt-blood` on the `blood` branch currently uses `BLOOD_STD_STORE` sealed from [`wavey-ai/blood@integration/wavey-rt-lab`](https://github.com/wavey-ai/blood/tree/integration/wavey-rt-lab) until upstream merges `#1131` & `#1132`. See [`wavey-rt-blood/LAB-LOG.md`](https://github.com/wavey-ai/wavey-rt/blob/blood/wavey-rt-blood/LAB-LOG.md) for full details and build steps.
 
 ---
 
