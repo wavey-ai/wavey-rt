@@ -24,6 +24,10 @@
 
 ## 1. Rust vs. 100% Safe Blood: 12×5 Real-WAN Shootout (`120` Encrypted Runs)
 
+> **Bottom line on speed (222 dedicated-CPU real-WAN runs, `1 → 2,048` encrypted streams): Blood wins — `blood-uring` > `blood-pool` > `rust-mio` > `rust-tokio`.**
+> - **Fastest overall (CPU, throughput, density): `blood-uring`** — won **8 / 8** fanout scenarios up to `2,048` viewers (**`-8.51%`** vs `rust-mio`, **`-20.17%`** vs `rust-tokio`, **`-24.9%` / `-26.3%`** past the `4.3+ Gbps` NIC cliff), won the 12-case transport shootout **`10–0–2`** (**`-4.39%`** CPU vs Fair-Rust, `12/12` RX RSS wins), and posted the lowest RAM at `2,048` viewers (`459 MB` vs `465 MB` `rust-mio` / `496 MB` `rust-tokio`).
+> - **Fastest per-consumer wait & work-stealing: `blood-pool`** — lowest per-consumer added wait of all 4 engines (**`1.62 ms` `p50` / `4.97 ms` `p95` / `24.46 ms` `p99`** vs `rust-mio` `1.93 / 7.37 / 29.75 ms` and `rust-tokio` `2.64 / 7.72 / 31.09 ms`), beat `rust-tokio` **8 / 8 (`-15.50%` CPU)** and beat `rust-mio` **6 / 8 (`-3.16%` CPU)** — taking **#1 overall** CPU on `16c→512v` (`F6`) and `2,048v` (`F3c`), with **`3.5–7.0×` fewer context switches** and `100%` delivery on `3/3` skewed `F4` reps where `rust-tokio` collapsed on rep 2.
+
 Across **12 encrypted real-WAN workloads** (`AES-256-GCM`, up to **128 concurrent streams @ `512 Mbps`**) run as **5 balanced alternating pairs per workload** (**60 pairs = 120 runs** in one unbroken session on 3 dedicated bare-CPU AMD EPYC Arch Linux `7.3.6` Linodes across **London ↔ Frankfurt ↔ Newark**, `0.0%` CPU steal), **100% safe, zero-dependency Blood** (`wavey-rt-blood` + [`wavey-ai/blood@perf/wavey-rt-beat-rust`](https://github.com/wavey-ai/blood/tree/perf/wavey-rt-beat-rust)) beat **Fair-Rust** (upgraded with every shared memory/scheduler optimization including `SlabRing::prealloc(4)` and compiled natively per CPU with `RUSTFLAGS="-C target-cpu=native"`):
 
 <p align="center">
