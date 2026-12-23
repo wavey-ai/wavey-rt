@@ -1,26 +1,39 @@
-# `wavey-rt-blood` (Experimental Pure-Blood Port)
+# `wavey-rt-blood` (Parallel Pure-Blood Implementation on `main`)
 
-Zero-dependency, 100% safe [Blood](https://github.com/anomalyco/blood) (`0.0.19`) rewrite of `wavey-rt`:
-- **Zero external packages, zero C libraries, zero `std.Unsafe`** (`763 KB` native macOS arm64 binary linking only `libSystem.B.dylib`).
-- **Safe SIMD GF(2^8):** `gf256.blood` uses `std.simd.u8x16.swizzle` (64B-unrolled 4-way fused `mul_copy_4_slab` / `mul_add_4_slab`, compiling to ARM64 NEON `tbl` + `eor3.16b` with zero inner-loop bounds checks).
+Zero-dependency, 100% safe [Blood](https://github.com/anomalyco/blood) (`0.0.19`) parallel implementation of `wavey-rt` living side-by-side with the production Rust workspace on `main`:
+
+- **Zero external packages, zero C libraries, zero `std.Unsafe`** (declaring only 5 libc socket symbols in `package.blood`).
+- **Safe SIMD GF(2^8):** `gf256.blood` uses 4-way single-pass 256-bit AVX2 `u8x32` / 128-bit NEON `u8x16` swizzles (`mul_copy_4_slab` / `mul_add_4_slab`, 13 live YMM registers on x86-64, zero inner-loop bounds checks).
 - **Sliding-Window RLNC FEC:** `fec.blood` implements `FecEncoder` + `FecDecoder` (O(1) 0-loss / 1-loss fast paths + sparse banded Gaussian elimination & late-ARQ domino cascade).
-- **Sans-I/O `Session` & Crypto:** `wire.blood`, `crypto.blood` (X25519 + BLAKE3 KDF/cookies + hardware AES-256-GCM fused `seal_into`), `rtt.blood`, `pacer.blood`, `path.blood`, `session.blood` (flat 64B-aligned SoA ring slabs).
-- **Non-blocking UDP Engine:** `engine.blood` (`std.sys.Net` + `std.sys.Poll` `kqueue`/`epoll`, linear `std.os.Fd` ownership).
+- **Sans-I/O `Session` & Crypto:** `wire.blood`, `crypto.blood` (X25519 + BLAKE3 KDF/cookies + fused `AesGcmKey.seal_into`/`open_into`), `rtt.blood`, `pacer.blood`, `path.blood`, `session.blood` (lazy per-direction `SlabRing::prealloc(4)` chunk pools).
+- **Pure `io_uring` Linux WAN Harness & Non-blocking UDP Engine:** `engine.blood` (`std.sys.Net` + `std.sys.Poll`) and `wan_lab.blood` (`std.sys.Uring.open_dgram`, zero-copy `buf_view`, inline `UDP_SEGMENT` GSO, `push_send_range`, `push_send_to`, `push_recvmsg_mshot`).
 
-> **Pre-alpha notice:** Blood `0.0.19` and its `std.crypto` / `std.hash` BLAKE3 modules are early pre-alpha and unaudited — for lab benchmarking and research only, not production use.
+> **Pre-alpha notice:** Blood `0.0.19` and its `std.crypto` / `std.hash` BLAKE3 modules are early pre-alpha and **unaudited — do not use in production**. Use the Rust workspace (`wavey-rt-core`, `wavey-rt-mio`, `wavey-rt`) for production deployments. Our standalone pure-Blood FIPS 203 ML-KEM-768 library (running on stock `blood 0.0.19`) is published at [`wavey-ai/ml-kem-blood`](https://github.com/wavey-ai/ml-kem-blood).
+
+## Reports & Verbatim Evidence Logs
+
+- **Final 12×5 (120-run) Real-WAN Shootout vs. Fair-Rust (Iters 5–10):** [`lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md`](lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) (10–0–2 workload medians, `-4.39%` aggregate CPU, `12/12` RX RSS wins up to `-60.8%` TX RSS, `4/4` encrypted WAN cross-interop)
+- **Earlier Iterations 0–4 Lab Analysis (Stock `0.0.19` → HW/Kernel I/O Fixes):** [`LAB-LOG.md`](LAB-LOG.md)
+- **Raw JSON & Text Evidence:** [`lab-results/`](lab-results/) and [`lab-results/beat-rust-2026-12-23/`](lab-results/beat-rust-2026-12-23/)
 
 ## Quick start
 
-```sh
-# Install Blood toolchain (~/.blood/bin/blood)
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
-export PATH="$HOME/.blood/bin:$PATH"
+Building `wavey-rt-blood` with the full `io_uring` + `UdpBatch` + `open_into` stdlib features requires sealing `BLOOD_STD_STORE` from [`wavey-ai/blood@perf/wavey-rt-beat-rust`](https://github.com/wavey-ai/blood/tree/perf/wavey-rt-beat-rust):
 
-# Run all 9 native tests (GF256, RLNC burst + domino cascade, crypto, 10% loss Session, 127.0.0.1 4K encrypted UDP loopback)
+```sh
+# Seal std-store from wavey-ai/blood@perf/wavey-rt-beat-rust
+(cd /path/to/blood && blood build --std-store /tmp/wavey-std-store)
+export BLOOD_STD_STORE=/tmp/wavey-std-store
+
+# Run all 10 native tests (GF256, RLNC burst + domino cascade, crypto, 10% loss Session, 127.0.0.1 4K encrypted UDP loopback)
 cd wavey-rt-blood
 blood test --engine native
 
-# Build and run the full benchmark suite (GF256, RLNC, clear/AES-256-GCM Session, UDP loopback, 8x PoolTasks)
-blood build wavey_rt.main --opt 3 --lto thin -o /tmp/wavey-rt-blood
+# Run the 12-case 4K sans-I/O netsim parity benchmark
+blood build wavey_rt.netsim_main --release --opt 3 --lto thin -o /tmp/wavey-rt-blood-netsim
+/tmp/wavey-rt-blood-netsim
+
+# Run the local benchmark suite (GF256, RLNC, clear/AES-256-GCM Session, UDP loopback, 8x PoolTasks)
+blood build wavey_rt.main --release --opt 3 --lto thin -o /tmp/wavey-rt-blood
 /tmp/wavey-rt-blood
 ```

@@ -1,7 +1,9 @@
-# `wavey-rt`: Rust vs. 100% Pure, Safe Blood — Real-WAN & High-Concurrency Lab Analysis
+# `wavey-rt`: Rust vs. 100% Pure, Safe Blood — Real-WAN & High-Concurrency Lab Analysis (Iterations 0–4)
+
+> **Continuation (Iterations 5–10 & Final 12×5 Shootout):** Both Rust and pure-Blood implementations are now merged side-by-side on `main`. See **[`lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md`](lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md)** for the follow-up **120-run interleaved shootout vs. Fair-Rust** (`10–0–2` workload medians, `-4.39%` aggregate CPU, `12/12` RX peak RSS wins up to `-60.8%` TX RSS, `2.36×` ML-KEM-768, `4/4` encrypted WAN cross-interop). The full historical Iterations 0–4 decision log below is preserved verbatim.
 
 **Date:** 2026-12-23  
-**Branch:** [`blood`](https://github.com/wavey-ai/wavey-rt/tree/blood)  
+**Branch:** Merged into `main` (originally [`blood`](https://github.com/wavey-ai/wavey-rt/tree/blood))  
 **Patched Blood Stdlib Integration Branch:** [`wavey-ai/blood@integration/wavey-rt-lab`](https://github.com/wavey-ai/blood/tree/integration/wavey-rt-lab) (Hardware / Kernel I/O PRs [`wavey-ai/blood#1`](https://github.com/wavey-ai/blood/pull/1) & [`#2`](https://github.com/wavey-ai/blood/pull/2); upstream bug reports [`anomalyco/blood#1131`](https://github.com/anomalyco/blood/issues/1131) & [`#1132`](https://github.com/anomalyco/blood/issues/1132))  
 **Testbed:** 3× dedicated bare-CPU Linode AMD EPYC (`g6-dedicated-4`, 4 vCPU / 8 GB RAM, Ubuntu 24.04 Linux `6.8.0-155-generic`, `0.0%` CPU steal) across **London (`gb-lon`) ↔ Frankfurt (`eu-central`, `~12.8 ms` RTT) ↔ Newark (`us-east`, `~65–71 ms` RTT)** — **143 live real-WAN runs** (103 in Iterations 0–3 + 40 in Iteration 4) + 5 full 12-case 4K `netsim` sweeps, total cloud cost **`$0.97`** (`$0.65` for Iters 0–3 + `$0.32` for Iter 4).  
 **Raw Evidence:** [`wavey-rt-blood/lab-results/`](lab-results/) (7 raw JSON files; zero synthetic edits, zero HTML).

@@ -1,20 +1,101 @@
 <p align="center">
-  <img src="docs/charts/hero-scorecard.svg" alt="wavey-rt Real Linode Global Benchmark Scorecard" width="100%" />
+  <img src="docs/charts/rust-vs-blood-hero.svg" alt="wavey-rt Parallel Rust and 100% Safe Blood Real-WAN Scorecard" width="100%" />
 </p>
 
 <p align="center">
-  <a href="wavey-rt-blood/LAB-LOG.md"><strong>NEW: Rust vs. 100% Safe Blood Real-WAN &amp; 128-Stream Contended Lab Analysis</strong></a> ·
-  <a href="https://wavey.baby/rt-lab/"><strong>Watch the Live 4K Atlantic Comparison &amp; 0%–50% Loss Stress Test</strong></a> ·
-  <a href="benchmarks/2026-12-21-webrtc-rtmp-linode/">WebRTC &amp; RTMP Lossy Lab CSV</a> ·
-  <a href="benchmarks/2026-12-16-global-linode/">Global 4-Region Mesh CSVs</a> ·
-  <a href="#quick-start">Quick Start</a>
+  <a href="wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md"><strong>Rust vs. Blood Final 12×5 Shootout</strong></a> ·
+  <a href="wavey-rt-blood/LAB-LOG.md"><strong>Engineering Decision Log (Iters 0–10)</strong></a> ·
+  <a href="https://wavey.baby/rt-lab/"><strong>Live 4K Atlantic Lab Demo</strong></a> ·
+  <a href="#protocol-benchmarks-wavey-rt-vs-webrtc-rtmp-srt-rist--raptorq">Protocol Matrix</a> ·
+  <a href="#quick-start">Quick Start (Rust &amp; Blood)</a>
 </p>
-
-> **Rust vs. Pure-Blood Lab Analysis ([Read Full Report &amp; Raw JSON](wavey-rt-blood/LAB-LOG.md)):** Across **143 live dedicated-CPU Linode real-WAN runs** (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM, up to **128 concurrent encrypted streams @ `529 Mbps`**), our zero-`unsafe`, zero-dependency Blood port — paired with two **Hardware / Kernel I/O Fixes** in [`wavey-ai/blood@dev`](https://github.com/wavey-ai/blood) ([`#1131`](https://github.com/anomalyco/blood/issues/1131) Ubuntu 24.04 `6.8.0-155-generic` `io_uring` fallback &amp; [`#1132`](https://github.com/anomalyco/blood/issues/1132) safe `std.os.UdpBatch` `sendmmsg`/`recvmmsg`) — cut non-GSO sender CPU overhead vs. `unsafe` Rust from **`+40.3% → +3.3%`** across all 8 non-GSO workloads (every case improving by 13–66 percentage points; non-GSO total `+28.5% → +8.5%`) and brought all-18 paired WAN CPU to **`+4.1%`** (`+1.7%` pure RX; see single-run noise notes in the report), while Rust still leads on audited crypto, multi-core GSO TX, and high-concurrency peak RSS.
 
 ---
 
-**`wavey-rt`** is a pure-Rust real-time media transport. Across dedicated bare-CPU transatlantic Linode tests (`London ↔ Newark`, `71 ms` RTT, `0.0%` CPU steal), `wavey-rt` beats **SRT (`libsrt` & `srt-rs`)**, **RIST (`librist` & `rist-rs`)**, **server-served WebRTC (`LiveKit v1.14.1` SFU)**, **RTMP (`MediaMTX v1.22.1` over TCP Cubic & BBR)**, and **RaptorQ block FEC** at every tested packet-loss level from **`0%` to `35%+`** across latency, frame delivery, freezes, and CPU:
+**`wavey-rt`** is a real-time 4K/8K media and ultra-low-latency audio transport maintained as **two wire-compatible, parallel implementations on `main`**:
+
+| Implementation | Directory | Safety & Dependencies | Status | Headline Strengths |
+|---|---|---|---|---|
+| **Rust (`wavey-rt`)** | [`wavey-rt-core/`](wavey-rt-core/), [`wavey-rt-mio/`](wavey-rt-mio/), [`wavey-rt/`](wavey-rt/) | `unsafe` NEON/AVX2/SSSE3 SIMD + `mio` / `sendmmsg` / `recvmmsg` / `UDP_SEGMENT` GSO | **Production** | Audited ecosystem crypto, tighter tight-loss single-stream jitter `p99` (`0.51–0.75 ms`), beats WebRTC SFU, RTMP, C `libsrt`, C `librist`, and RaptorQ from `0%` to `35%+` loss. |
+| **Pure Blood (`wavey-rt-blood`)** | [`wavey-rt-blood/`](wavey-rt-blood/) | **Zero `std.Unsafe`**, **zero third-party packages** (`std` only, pure `io_uring` datapath) | **Pre-alpha / Research** *(unaudited crypto)* | Beats Fair-Rust on **10–0–2** real-WAN workload medians (**`-4.39%`** aggregate CPU, `p = 1.24e-6`), sweeps **12/12** RX peak RSS (up to **`-60.8%`** TX RSS at 128 streams), **`2.36×`** faster ML-KEM-768, **`1.16×`** faster AES-256-GCM, **`100%`** wire & encrypted cross-interop with Rust. |
+
+---
+
+## 1. Rust vs. 100% Safe Blood: 12×5 Real-WAN Shootout (`120` Encrypted Runs)
+
+Across **12 encrypted real-WAN workloads** (`AES-256-GCM`, up to **128 concurrent streams @ `512 Mbps`**) run as **5 balanced alternating pairs per workload** (**60 pairs = 120 runs** in one unbroken session on 3 dedicated bare-CPU AMD EPYC Arch Linux `7.3.6` Linodes across **London ↔ Frankfurt ↔ Newark**, `0.0%` CPU steal), **100% safe, zero-dependency Blood** (`wavey-rt-blood` + [`wavey-ai/blood@perf/wavey-rt-beat-rust`](https://github.com/wavey-ai/blood/tree/perf/wavey-rt-beat-rust)) beat **Fair-Rust** (upgraded with every shared memory/scheduler optimization including `SlabRing::prealloc(4)` and compiled natively per CPU with `RUSTFLAGS="-C target-cpu=native"`):
+
+<p align="center">
+  <img src="docs/charts/rust-vs-blood-cpu.svg" alt="Real-WAN CPU efficiency comparison between 100% safe Blood and Fair-Rust across all 12 workloads" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/charts/rust-vs-blood-latency-rss.svg" alt="Real-WAN jitter p99 latency trade-offs and Peak VmHWM RSS memory scaling from 1 to 128 streams" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/charts/rust-vs-blood-crypto-netsim.svg" alt="Standalone AES-256-GCM, FIPS 203 ML-KEM-768, and 12-case 4K sans-I/O netsim benchmarks" width="100%" />
+</p>
+
+### Key Takeaways & Honest Caveats
+
+- **CPU (`10–0–2` workload medians, `48–11–1` paired wins, `p = 1.24 × 10⁻⁶`):** Blood's pure single-syscall `io_uring` datapath (`Uring.open_dgram` + zero-copy `buf_view` + inline `UDP_SEGMENT` `cmsghdr` + `IORING_OP_SEND` + `recvmsg_mshot`) plus 4-way single-pass AVX2 `gf256` and fused `AesGcmKey.seal_into`/`open_into` cut aggregate 12-workload CPU by **`-4.39%`** (`16,540` vs `17,300 ms`; `-3.00%` TX, `-4.96%` RX) with six clean **`5–0–0`** sweeps.
+- **Peak Memory (`12/12` RX RSS & `11/12` TX RSS wins, strict Linux `VmHWM`):** Even after matching Rust's `SlabRing::prealloc(4)`, Blood's lazy per-direction slot pools cut peak RSS by **`-60.8%` TX** (`47.7` vs `121.6 MB`) and **`-50.1%` RX** (`35.6` vs `71.2 MB`) at 128 concurrent streams, and **`-19.4%`** on the 2-hop relay (`9.1` vs `11.3 MB`).
+- **Latency Jitter `p99` Trade-Off (Where Fair-Rust Still Leads):** On tight-loss single-stream workloads (`EU-Loss5-Tight-NoGSO`, `USUK-Loss5`, `EU-Clean-160M-GSO`), **Fair-Rust** keeps tighter median `p99` (`0.51–0.75 ms` vs Blood `1.35–4.14 ms`), whereas Blood has lower median `p99` on `EU-Clean-160M-NoGSO` (`1.54` vs `3.50 ms`), `EU-Clean-320M-GSO` (`1.91` vs `2.70 ms`), and `Relay2Hop` (`80.77` vs `82.78 ms`).
+- **Delivery & Wire Cross-Interop:** Across **`443,040` encrypted frames** (`221,520` per engine), Blood delivered **`99.987%`** (`29` bad frames) vs Fair-Rust **`99.977%`** (`51` bad frames) with **`0` bad payload stamps** on both. All **4/4 real-WAN encrypted cross-interop checks** (`Blood → Rust` and `Rust → Blood` on Atlantic 5%-loss and 16-contributor 3%-loss GSO) delivered **`100%` frames (`0` bad)**.
+- **Production Boundary:** Blood `0.0.19` and its `std.crypto` (AES-256-GCM, X25519, BLAKE3, FIPS 203 ML-KEM-768) are **pre-alpha and unaudited** — use the **Rust** crates for production. Our standalone pure-Blood FIPS 203 ML-KEM-768 package extracted from this work is also published separately on stock `blood 0.0.19` at **[`wavey-ai/ml-kem-blood`](https://github.com/wavey-ai/ml-kem-blood)**.
+
+<details>
+<summary><strong>Full 12-Workload Real-WAN Table &amp; 4× Cross-Interop Matrix (Verbatim 120-Run Data)</strong></summary>
+
+| Workload (5× Interleaved Pairs, AES-256-GCM) | Blood TOT med (min–max) | Fair-Rust TOT med (min–max) | Δ TOT | Pairs (W-L-T) | Δ TX | Δ RX | Blood TX / RX RSS | Rust TX / RX RSS | Δ RX RSS (Δ TX RSS) | Med p99 (B / R) | Bad (B / R) |
+|---|---:|---:|---:|:---:|---:|---:|---:|---:|---:|---:|:---:|
+| `EU-Clean-160M-NoGSO` | **620** (610–630) | 660 (630–680) | **-6.1%** | **5-0-0** | -2.0% | -18.8% | 6.9 / 5.2 MB | 7.4 / 6.1 MB | **-15.9%** (-5.8%) | **1.54** / 3.50 ms | 0 / 0 |
+| `EU-Loss5-Tight-NoGSO` | **490** (450–510) | 500 (480–510) | **-2.0%** | 4-1-0 | +0.0% | +0.0% | 6.2 / 5.5 MB | 6.8 / 6.4 MB | **-14.5%** (-8.0%) | 1.38 / **0.59** ms | 17 / 28 |
+| `USUK-Loss5-1.5x-NoGSO` | **560** (550–580) | 590 (590–610) | **-5.1%** | **5-0-0** | -2.7% | -9.1% | 7.4 / 6.4 MB | 7.9 / 7.3 MB | **-13.6%** (-6.2%) | 1.80 / **0.62** ms | 0 / 1 |
+| `Relay2Hop-80M-2pct` | **950** (930–970) | 950 (920–980) | **+0.0%** | 3-2-0 | +0.0% | -1.7% | 6.0 / 6.1 MB\* | 6.6 / 7.1 MB\* | **-13.5%** (-9.2%) | **80.77** / 82.78 ms | 0 / 0 |
+| `EU-Clean-160M-GSO` | **460** (440–490) | 500 (470–510) | **-8.0%** | 4-1-0 | -5.7% | -6.7% | 7.2 / 5.2 MB | 7.4 / 6.0 MB | **-13.2%** (-2.7%) | 4.14 / **0.61** ms | 0 / 0 |
+| `EU-Clean-320M-GSO` | **650** (590–680) | 650 (640–710) | **+0.0%** | 3-2-0 | +4.4% | -19.0% | 8.8 / 5.4 MB | 9.2 / 6.1 MB | **-12.6%** (-3.7%) | **1.91** / 2.70 ms | 9 / 1 |
+| `USUK-Loss5-GSO-RxIfb` | **460** (440–470) | 490 (470–510) | **-6.1%** | **5-0-0** | -3.7% | -9.1% | 7.6 / 6.4 MB | 8.0 / 7.3 MB | **-13.1%** (-4.6%) | 1.35 / **0.51** ms | 1 / 0 |
+| `16Contrib-160M-3%-GSO` | **1330** (1300–1430) | 1420 (1390–1450) | **-6.3%** | **5-0-0** | -3.4% | -7.2% | 20.9 / 20.0 MB | 20.1 / 21.5 MB | **-6.8%** (+3.8%) | 1.05 / **0.72** ms | 1 / 15 |
+| `16Contrib-160M-3%-NoGSO` | **1620** (1550–1670) | 1630 (1470–1670) | **-0.6%** | 2-2-1 | +6.4% | -4.8% | 20.2 / 19.8 MB | 20.2 / 21.4 MB | **-7.6%** (-0.1%) | 0.80 / **0.76** ms | 0 / 4 |
+| `DualCont-32Contrib-320M-5%` | **3020** (2970–3220) | 3100 (3010–3200) | **-2.6%** | 2-3-0 | -7.0% | +2.6% | 21.4 / 33.4 MB | 21.7 / 42.5 MB | **-21.6%** (-1.3%) | 1.46 / **0.75** ms | 1 / 0 |
+| `Stress-64Aud-320M-5%-GSO` | **3900** (3790–3920) | 4030 (3920–4230) | **-3.2%** | **5-0-0** | -5.1% | -1.5% | 38.8 / 25.8 MB | 69.9 / 39.6 MB | **-34.9%** (-44.5%) | 3.24 / **2.87** ms | 0 / 2 |
+| `Stress-128Aud-512M-GSO` | **2480** (2430–2590) | 2780 (2690–3000) | **-10.8%** | **5-0-0** | -5.9% | -13.0% | 47.7 / 35.6 MB | 121.6 / 71.2 MB | **-50.1%** (-60.8%) | 3.05 / **2.26** ms | 0 / 0 |
+| **Aggregate (Sum of Medians)** | **16,540 ms** | **17,300 ms** | **-4.39%** | **48-11-1** | **-3.00%** | **-4.96%** | — | — | **12/12 RX wins** | — | **29 / 51** |
+
+\*`Relay2Hop-80M-2pct` middle relay node (`fra-mid`) median Peak RSS: **Blood `9.1 MB` vs Fair-Rust `11.3 MB` (`-19.4%`)**.
+
+| Real-WAN Cross-Interop (`interop-final.json`) | Direction | Frames OK | Bad Frames | Bad Stamps | Jitter p99 |
+|---|---|---:|---:|---:|---:|
+| `USUK-Loss5-80M-GSO` (`lon → new`, 5% loss) | `Blood → Fair-Rust` | `144 / 144` | `0` | `0` | `0.36 ms` |
+| `USUK-Loss5-80M-GSO` (`lon → new`, 5% loss) | `Fair-Rust → Blood` | `144 / 144` | `0` | `0` | `0.67 ms` |
+| `16Contrib-160M-3%-GSO` (`lon → fra`, 3% loss) | `Blood → Fair-Rust` | `2,304 / 2,304` | `0` | `0` | `2.19 ms` |
+| `16Contrib-160M-3%-GSO` (`lon → fra`, 3% loss) | `Fair-Rust → Blood` | `2,304 / 2,304` | `0` | `0` | `0.61 ms` |
+
+</details>
+
+### Decision Logs & Verbatim Evidence Archive (All Retained on `main`)
+
+Every experiment — including reverted regressions and raw per-run JSON/text logs (Markdown, JSON, CSV, and plain text only; zero HTML) — is preserved directly on `main`:
+
+| Artifact | Scope |
+|---|---|
+| [`wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md`](wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) | **Final 12×5 (120-run) shootout**, Iterations 5–10 engineering decisions, reverted experiments, crypto & `netsim` tables, cross-interop verification. |
+| [`wavey-rt-blood/lab-results/beat-rust-2026-12-23/`](wavey-rt-blood/lab-results/beat-rust-2026-12-23/) | Verbatim raw JSONs for Iterations 5–10 + `shootout-final-12case-5rep-vs-fair-rust.json` + `interop-final.json` + EPYC 7713 crypto/`netsim` logs. |
+| [`wavey-rt-blood/LAB-LOG.md`](wavey-rt-blood/LAB-LOG.md) & [`wavey-rt-blood/lab-results/`](wavey-rt-blood/lab-results/) | **Iterations 0–4 decision log** (stock `0.0.19` baseline → slabs/AVX2 → chunk pools/GSO → 128-stream stress → HW/Kernel I/O fixes) + 7 raw JSON datasets. |
+| [`docs/real-world-tests/evidence/`](docs/real-world-tests/evidence/) | Rust transport review (`2026-12-16`), optimization log (`2026-12-20`), and 81-case WebRTC/RTMP comparison (`2026-12-21`). |
+| [`benchmarks/`](benchmarks/) | Dedicated 4-continent Linode global mesh CSVs (`2026-12-16`) & WebRTC/RTMP lossy lab CSVs (`2026-12-21`). |
+
+---
+
+## Protocol Benchmarks: `wavey-rt` vs. WebRTC, RTMP, SRT, RIST & RaptorQ
+
+<p align="center">
+  <img src="docs/charts/hero-scorecard.svg" alt="wavey-rt Real Linode Global Benchmark Scorecard" width="100%" />
+</p>
+
+Across dedicated bare-CPU transatlantic Linode tests (`London ↔ Newark`, `71 ms` RTT, `0.0%` CPU steal), `wavey-rt` beats **SRT (`libsrt` & `srt-rs`)**, **RIST (`librist` & `rist-rs`)**, **server-served WebRTC (`LiveKit v1.14.1` SFU)**, **RTMP (`MediaMTX v1.22.1` over TCP Cubic & BBR)**, and **RaptorQ block FEC** at every tested packet-loss level from **`0%` to `35%+`** across latency, frame delivery, freezes, and CPU:
 - **Lossy live streaming & broadcast 4K/8K ingest** (immediate unbuffered delivery or fixed TSBPD playout pacing)
 - **Multi-hop intercontinental 4K mesh relays** (zero-copy packet-level cut-through forwarding)
 - **Ultra-low-latency studio & live audio** (`1 ms Opus Custom`, `2.5 ms Opus`, and `48 kHz 24-bit` lossless PCM)
@@ -64,7 +145,7 @@ As a concrete example, **Needletail** previously paired **SRT / RIST** at contri
 
 ## The 4-Continent Real Hardware Testbed
 
-Every chart and table in this README comes **100% from dedicated bare-CPU Linode AMD EPYC 7713 instances** (`0.0%` CPU steal, `chrony` NTP offset `< 0.33 ms`, zero simulated numbers) running real unmodified `152.1 Mbit/s` 4K (`lori4k`), `324 Mbit/s` 4K (`2160p320`), `1 ms Opus`, `2.5 ms Opus`, and `48 kHz 24-bit PCM`.
+Every chart and table below comes **100% from dedicated bare-CPU Linode AMD EPYC 7713 instances** (`0.0%` CPU steal, `chrony` NTP offset `< 0.33 ms`, zero simulated numbers) running real unmodified `152.1 Mbit/s` 4K (`lori4k`), `324 Mbit/s` 4K (`2160p320`), `1 ms Opus`, `2.5 ms Opus`, and `48 kHz 24-bit PCM`.
 
 <p align="center">
   <img src="docs/charts/global-mesh-map.svg" alt="Real 4-continent Linode intercontinental testbed map" width="100%" />
@@ -72,7 +153,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 1. Broadcast 4K Ingest: Tight 1.5× RTT Cliff & Jitter Storm
+## 2. Broadcast 4K Ingest: Tight 1.5× RTT Cliff & Jitter Storm
 
 <p align="center">
   <img src="docs/charts/usuk-tight-cliff.svg" alt="Tight 1.5x RTT 5% packet loss cliff and Set E jitter storm" width="100%" />
@@ -83,7 +164,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 - **Immune to jitter storms (`31×` lower overhead):** Under `±5 ms` normal jitter at `161 Mbit/s` (Set E, `1%` loss), `wavey-rt`'s adaptive reorder detector holds NAKs just long enough for reordered packets to arrive—keeping overhead at **`1.71%`** (`0.088` TX cores) while C `libsrt` panics into **`52.89%`** overhead (`0.236` TX cores) and C `librist` burns **`26.20%`** while still losing `10 / 360` frames.
 
 <details>
-<summary><strong>Full 4K Tight-Cliff & Jitter Measurements (Real Linode Data)</strong></summary>
+<summary><strong>Full 4K Tight-Cliff &amp; Jitter Measurements (Real Linode Data)</strong></summary>
 
 | Scenario | Protocol | Lost / 360 | p50 (ms) | p99 (ms) | Repair Ovh | TX Cores | RX Cores |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -108,7 +189,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 2. Extreme-Loss Survival: `0% → 50%` Bidirectional Atlantic Stress (`5 Protocols`)
+## 3. Extreme-Loss Survival: `0% → 50%` Bidirectional Atlantic Stress (`5 Protocols`)
 
 <p align="center">
   <img src="docs/charts/high-loss-survival.svg" alt="0 to 50 percent bidirectional Atlantic 4K packet loss survival curve across 5 protocols" width="100%" />
@@ -151,7 +232,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 3. 4K CPU Efficiency: Encrypted `wavey-rt` Beats Unencrypted Rivals
+## 4. 4K CPU Efficiency: Encrypted `wavey-rt` Beats Unencrypted Rivals
 
 <p align="center">
   <img src="docs/charts/cpu-efficiency-4k.svg" alt="4K video stacked TX + RX CPU cost comparison" width="100%" />
@@ -162,7 +243,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 - **Speed-of-light clean Atlantic delivery:** In Immediate Mesh mode across London → Newark (`35 ms` one-way fiber propagation), `wavey-rt` delivers `152 Mbit/s` 4K at **`p50 39.9 ms` / `p99 45.6 ms`** with **`0.07%` overhead** (healing real WAN drops) and **`0.029` RX cores**—beating RaptorQ (`42.4 / 52.7 ms`, `3.09%` overhead, `0.055` RX cores) on latency, bandwidth, AND CPU simultaneously.
 
 <details>
-<summary><strong>Full 152M & 324M 4K Throughput & CPU Measurements</strong></summary>
+<summary><strong>Full 152M &amp; 324M 4K Throughput &amp; CPU Measurements</strong></summary>
 
 | Scenario | Protocol | Lost / 360 | p50 (ms) | p99 (ms) | Repair Ovh | TX Cores | RX Cores |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -186,7 +267,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 4. Two-Hop Intercontinental Cut-Through 4K Relay (`London → Newark → Tokyo`)
+## 5. Two-Hop Intercontinental Cut-Through 4K Relay (`London → Newark → Tokyo`)
 
 <p align="center">
   <img src="docs/charts/two-hop-4k-relay.svg" alt="2-hop intercontinental cut-through 4K relay London to Newark to Tokyo" width="100%" />
@@ -212,7 +293,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 5. Global 4-Region Mesh Audio: `1 ms Opus Custom`, `2.5 ms Opus`, and `24-bit PCM`
+## 6. Global 4-Region Mesh Audio: `1 ms Opus Custom`, `2.5 ms Opus`, and `24-bit PCM`
 
 <p align="center">
   <img src="docs/charts/global-mesh-audio.svg" alt="Global 4-region mesh audio overhead, burst loss, and CPU comparison" width="100%" />
@@ -250,7 +331,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
 
 ---
 
-## 6. Lossy Networks: `wavey-rt` vs Traditional Server-Served WebRTC (LiveKit SFU) & RTMP
+## 7. Lossy Networks: `wavey-rt` vs. Server-Served WebRTC (LiveKit SFU) & RTMP
 
 <p align="center">
   <img src="docs/charts/webrtc-rtmp-loss-survival.svg" alt="wavey-rt vs Traditional WebRTC (LiveKit SFU) and RTMP frame delivery under lossy transatlantic networks" width="100%" />
@@ -260,7 +341,7 @@ Every chart and table in this README comes **100% from dedicated bare-CPU Linode
   <img src="docs/charts/webrtc-rtmp-latency-stalls.svg" alt="Glass-to-glass p99 latency and maximum freeze duration under packet loss on 4K 25 Mbit/s" width="100%" />
 </p>
 
-**Fresh dedicated Linode lab (`lon-srv` London → `new-rx` Newark, `71.0 ms` RTT, `0.0%` CPU steal, NTP `< 0.5 ms`, Dec 2026):**
+**Dedicated Linode lab (`lon-srv` London → `new-rx` Newark, `71.0 ms` RTT, `0.0%` CPU steal, NTP `< 0.5 ms`, Dec 2026):**
 - **4K live streaming (`2160p25` · 26.5 Mbit/s):** All transports deliver `375 / 375` (`100.0%`) at `0%` loss. Under packet loss, **`wavey-rt` (Immediate)** holds **`375 / 375` (`100.0%`, `0` freezes, `p50 35–37 ms`, `p99 38–76 ms`)** all the way from **`0%` to `30%`** bidirectional loss, plus `2%` GE burst-4 and `±5 ms` jitter (`0.02–0.04` server cores). **LiveKit WebRTC SFU** (`v1.14.1`, RTCP NACK/RTX + `-g 8` PLI recovery) drops to `79.2%` at `1%` loss (`11` freezes), `55.2%` at `5%` loss (`28` freezes), `19.5%` at `10%` loss (`1.68 s` max stall), and `0%` at `20%+`. **RTMP (MediaMTX `v1.22.1`, TCP Cubic)** collapses to `9.9%` (`p99 15.6 s`) at `1%` loss and `0%` at `2%+` (TCP BBR avoids complete disconnect but still suffers `p99 666 ms` / `9` freezes at `5%` and `p99 1.28 s` / `23` freezes at `15%`).
 - **Standard 1080p (`1080p6` · 6.3 Mbit/s):** Even at everyday streaming rates, RTMP (Cubic) drops to `9.3%` at `1%` loss and `0%` at `2%+`. LiveKit WebRTC holds `99.5–100%` through `10%` loss at `p99 436–597 ms` (`6–7` freezes) before falling to `84.8%` (`17` freezes) at `20%` loss. **`wavey-rt`** holds **`375 / 375` (`p99 35–76 ms`, `0` freezes)** through `10%` and **`374 / 375` (`99.7%`, `p99 99 ms`, `0` freezes)** at `20%`.
 - **Broadcast 4K (`2160p100` · 104.4 Mbit/s):** At `1%` loss, LiveKit WebRTC drops to `3 / 375` (`0.8%`) and RTMP (Cubic) to `0 / 375`, while **`wavey-rt`** delivers **`375 / 375` (`100.0%`, `0` freezes)** at `1%`, `5%`, `10%`, and `20%` loss (`61,247` dropped packets healed at `p50 38.8 ms`, `p99 74.4 ms`, `0.11 / 0.05` CPU cores).
@@ -269,39 +350,14 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 
 ---
 
-## 7. Experimental Pure-Blood Port (`blood` branch): Real-WAN & Contended Load vs. Rust
+## Repository Layout (Parallel Rust + Pure Blood on `main`)
 
-An experimental **100% pure, safe, zero-dependency Blood** port of `wavey-rt` lives on the [`blood`](https://github.com/wavey-ai/wavey-rt/tree/blood/wavey-rt-blood) branch (`wavey-rt-blood/`). It uses **zero external packages** and **zero `std.Unsafe`** (declaring only 5 libc socket symbols in `package.blood`) — relying solely on Blood `0.0.19` + `std` (`std.simd`, `std.crypto`, `std.hash` BLAKE3, `std.os`, `std.sys.Net`, `std.sys.Poll`, and `std.tasks.PoolTasks`).
-
-> **Full 5-iteration lab report (stock `v0.0.19` vs. Hardware / Kernel I/O Fixes) and all 7 raw JSON datasets:** [`wavey-rt-blood/LAB-LOG.md`](wavey-rt-blood/LAB-LOG.md)
-
-### Highlights: Iteration 4 Hardware / Kernel I/O Fixes vs. `unsafe` Rust (`London ↔ Frankfurt ↔ Newark`, AES-256-GCM)
-
-After stock Blood `v0.0.19` (Iter 3) exposed two kernel I/O gaps (Ubuntu 24.04 `6.8.0-155-generic` `io_uring` `EINVAL` and missing safe `sendmmsg`/`recvmmsg`), we landed both **Hardware / Kernel I/O Fixes** on [`wavey-ai/blood@dev`](https://github.com/wavey-ai/blood) ([4-file diff vs upstream](https://github.com/anomalyco/blood/compare/dev...wavey-ai:blood:dev); upstream issues [`anomalyco/blood#1131`](https://github.com/anomalyco/blood/issues/1131) & [`#1132`](https://github.com/anomalyco/blood/issues/1132)) and re-ran all Suites 0–8 interleaved against tuned Rust (`-C target-cpu=native`, ThinLTO, `unsafe` AVX2 + `recvmmsg`/`sendmmsg` + GSO) on 4-vCPU dedicated AMD EPYC Linodes (`0.0%` steal). *(Single-run note: only the 8/8 monotonic non-GSO TX drop `+40.3% → +3.3%` is unambiguously above ~4.7% session-to-session run noise; multi-core GSO moved `+1.6% → +4.4%` — see [`LAB-LOG.md`](wavey-rt-blood/LAB-LOG.md).)*
-
-| Real-WAN / Contended Workload (Iter 4, AES-256-GCM) | Rust (`unsafe` AVX2 + `recvmmsg`) | **100% Safe Blood (Patched HW/Kernel I/O, 0 `unsafe`, 0 deps)** | Outcome (Iter 3 → Iter 4) |
-|---|---|---|---|
-| **Non-GSO Single / Relay / 4-Fanout (`n=8`)** | Baseline (`5,430 TX / 4,000 RX`) | **`+3.3%` TX · `+8.7%` pure RX · `+8.5%` total** | **Solid signal:** 8/8 cases improved 13–66 pts (`+40.3% → +3.3%` TX) |
-| **All 18 Paired Real-WAN Cases (Aggregate)** | Baseline (`17,430 TX / 29,460 RX`) | **`+6.5%` TX · `+1.7%` pure RX · `+4.1%` total** | `+7.5% → +4.1%` (`-3.4` pts, within ~4.7% single-run session noise) |
-| **Single-Stream `UDP_SEGMENT` GSO (`n=3`)** | Baseline (`1,540 TX / 1,590 RX`) | `-1.3%` TX · `-5.0%` RX · `-3.2%` total | Driven by 1 of 3 cases (`320M`: 1 dropped frame, `13.49 ms` p99) |
-| **16 Contributors · 160M · 3% Loss · No-GSO (`7B`)** | `3,072/3,072` · `1,300 / 1,780 ms` | **`3,072/3,072` · `1,270 / 1,640 ms`** | Single run (`-5.5%` total) |
-| **32 Audience · 256M · 3% Loss · GSO (`7C`)** | `6,144/6,144` · `p99=3.88 ms` · `1,360 / 2,990 ms` | `6,144/6,144` · **`p99=0.68 ms`** · `1,580 / 3,150 ms` | `0` bad frames; multi-core GSO TX `+10.9%` across S7+S8 |
-| **Dual-Continent 32 Contrib → 1 Server · 320M · 5% (`8A`)** | `6,144/6,144` · **`p99=0.96 ms`** · `2,030 / 6,910 ms` | `6,144/6,144` · `p99=1.19 ms` · `2,190` / `6,900 ms` | Single run (both Blood `7.95→1.19` & Rust `2.22→0.96 ms` shifted) |
-| **64 Audience (32 EU + 32 US) · 320M · 5% (`8B`)** | `12,288/12,288` · **`p99=1.00 ms`** · **`2,280 / 4,460 ms`** | `12,288/12,288` · `p99=2.98 ms` · `2,550 / 4,670 ms` | Blood within 4.7% RX; Rust tighter p99 & `-14%` peak RSS |
-| **128 Audience (64 EU + 64 US) · 529M · GSO (`8C`)** | `18,432/18,432` · `p99=1.67 ms` · `1,600 / 3,710 ms` | `18,432/18,432` · `p99=1.55 ms` · `1,750 / 3,700 ms` | `0` bad frames @ 529 Mbps; Rust `-16%` peak RSS (`180.9` vs `214.3 MB`) |
-| **Cross-Interop (`Blood → 32×Rust` · 256M · 3% Loss)** | — | **`6,144/6,144` (`0` bad) · `p99=0.88 ms`** | Seamless wire & AES-256-GCM interop across 2 continents |
-
-- **Experimental status & production caveats:** Blood is `0.0.19` pre-alpha, and `std.crypto` / `std.hash` BLAKE3 are **unaudited (do not use in production)**. Building `wavey-rt-blood` on the `blood` branch currently uses `BLOOD_STD_STORE` sealed from [`wavey-ai/blood@integration/wavey-rt-lab`](https://github.com/wavey-ai/blood/tree/integration/wavey-rt-lab) until upstream merges `#1131` & `#1132`. See [`wavey-rt-blood/LAB-LOG.md`](wavey-rt-blood/LAB-LOG.md) for full details and build steps.
-
----
-
-## Crate Layout & Presets
-
-| Crate | Role |
-|---|---|
-| `wavey-rt-core` | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD (`208 Gbit/s/core`), sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + AES-128-GCM session crypto. |
-| `wavey-rt-mio` | Non-blocking Mio UDP `Engine` with Feistel-masked O(1) connection slab, 1-RTT `ClientHello`/`ServerHello` handshake, Linux `recvmmsg(64)`/`sendmmsg(64)` batching, and zero-blocking accept path. |
-| `wavey-rt` | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
+| Directory | Language | Role |
+|---|---|---|
+| [`wavey-rt-core/`](wavey-rt-core/) | **Rust** | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD, sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + AES-GCM session crypto, `SlabRing::prealloc(4)`, and `netsim_bench`. |
+| [`wavey-rt-mio/`](wavey-rt-mio/) | **Rust** | Non-blocking Mio UDP `Engine` with Feistel-masked O(1) connection slab, 1-RTT handshake, Linux `recvmmsg(64)`/`sendmmsg(64)`/`UDP_SEGMENT` GSO batching, and `wan_bench` multi-core WAN harness. |
+| [`wavey-rt/`](wavey-rt/) | **Rust** | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
+| [`wavey-rt-blood/`](wavey-rt-blood/) | **Blood** | Complete parallel **100% safe, zero-dependency** port (`wire`, `gf256` 4-way AVX2/NEON safe SIMD, `fec`, `rtt`, `pacer`, `path`, `crypto`, `session`, `engine`, `netsim_lab`, `wan_lab` pure `io_uring` datapath) + all decision logs (`LAB-LOG.md`, `BEAT-RUST-REPORT.md`) and verbatim raw lab artifacts. |
 
 ```rust
 use wavey_rt::{SessionConfig, mesh::MediaLane};
@@ -318,28 +374,41 @@ let audio = MediaLane::AudioOpus1ms.session_config(30); // Zero-quantum, W=32 RL
 
 ---
 
-## Quick start
+## Quick Start
 
-See the [transport review and measurements](docs/real-world-tests/evidence/2026-12-16-review.md)
-for the local tests and upgrade notes. The older WAN charts describe earlier builds.
+### Rust (Production)
 
-Use separate audio and video sessions when audio must pass queued video.
-Call `poll_deadline` with the earliest engine timeout to preserve short pacing intervals on Linux.
-Use `Engine` for two-way media. The send-only `Runtime` handles feedback and discards incoming media.
-
-Both peers need matching payload limits, delivery modes, FEC support and encryption settings.
-Provision directional keys before calling `connect` or `set_listen_config` for encrypted sessions.
-The [protocol notes](docs/PROTOCOL.md) describe the hello format and key handling.
+See the [transport review and measurements](docs/real-world-tests/evidence/2026-12-16-review.md) and [protocol notes](docs/PROTOCOL.md) for deployment details, handshake framing, and key handling.
 
 ```bash
 # Run all unit, SIMD, netsim, loopback, and global-mesh tests
 cargo test --release --workspace
 
+# Run the 12-case 4K sans-I/O netsim parity benchmark
+RUSTFLAGS="-C target-cpu=native" cargo run --release -p wavey-rt-core --example netsim_bench
+
 # Stream live 4K MPEG-TS over wavey-rt (receiver -> transmitter)
 cargo run --release --example live_ts -- rx --listen 0.0.0.0:9200 --latency-ms 105 --out recovered.ts
 cargo run --release --example live_ts -- tx --dest <RX_IP>:9200 --ts clip.ts --idx clip.ts.idx --latency-ms 105
+```
 
-# Regenerate all 9 SVG graphics and CSVs from real Linode lab artifacts
+### Pure Blood (`wavey-rt-blood/`, Experimental / Research)
+
+The full `io_uring` + `UdpBatch` + `open_into` WAN build uses `BLOOD_STD_STORE` sealed from [`wavey-ai/blood@perf/wavey-rt-beat-rust`](https://github.com/wavey-ai/blood/tree/perf/wavey-rt-beat-rust) (see [`wavey-rt-blood/README.md`](wavey-rt-blood/README.md) for build steps):
+
+```bash
+cd wavey-rt-blood
+blood test --engine native
+blood build wavey_rt.netsim_main --release --opt 3 --lto thin -o /tmp/wavey-rt-blood-netsim && /tmp/wavey-rt-blood-netsim
+```
+
+### Regenerating All README Charts from Verbatim Lab Data
+
+```bash
+# Regenerate the 4 Rust vs. Blood SVG charts from wavey-rt-blood/lab-results/beat-rust-2026-12-23/
+python3 scripts/generate_rust_vs_blood_charts.py
+
+# Regenerate the 9 protocol comparison SVG graphics and CSVs
 python3 scripts/generate_charts_and_benchmarks.py
 ```
 
