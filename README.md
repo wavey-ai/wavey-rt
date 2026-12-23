@@ -266,6 +266,29 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 
 ---
 
+## 7. Experimental Pure-Blood Port (`blood` branch): Apple M4 Head-to-Head vs Rust
+
+An experimental **100% pure-Blood** port of `wavey-rt` lives on the [`blood`](https://github.com/wavey-ai/wavey-rt/tree/blood/wavey-rt-blood) branch (`wavey-rt-blood/`). It uses **zero external packages**, **zero C libraries** (links only `/usr/lib/libSystem.B.dylib`, `763 KB` release binary), and **zero `std.Unsafe`** — relying solely on Blood `0.0.19` + `std` (`std.simd.u8x16.swizzle`, `std.crypto`, `std.hash` BLAKE3, `std.sys.Net`, `std.sys.Poll`, and `std.tasks.PoolTasks`).
+
+### 5-Round Interleaved Apple M4 Benchmark (Native CPU, ThinLTO, 1,316 B Video Packets)
+
+Both binaries were built for Apple M4 (`RUSTFLAGS="-C target-cpu=native"` release with `lto = "thin"` vs Blood `--opt 3 --lto thin --pgo`), warmed up, and executed interleaved 5× back-to-back:
+
+| Workload (1,316 B video packets, Apple M4) | Rust (`unsafe` NEON) median (best) | **100% Safe Blood (PGO+LTO) median (best)** | Delta |
+|---|---:|---:|---:|
+| **GF(256) SIMD `mul_add`** | `27.2 ns/pkt` · `387.4 Gbit/s` (`26.7 ns`) | **`26.9 ns/pkt` · `391.2 Gbit/s`** (`26.0 ns` / `405.4 Gbit/s`) | **1.01× faster** (0 `unsafe`) |
+| **RLNC `encode_repair` (`W=32`)** | **`0.94 µs/sym`** · `224.2 Gbit/s` (`0.92 µs`) | `0.965 µs/sym` · `218.3 Gbit/s` (`0.935 µs` / `225.3 Gbit/s`) | ~2.6% behind (tie at peak) |
+| **RLNC `decode` 1-loss (`W=32`)** | **`0.96 µs/pkt`** (`0.96 µs`) | `1.038 µs/pkt` (`0.977 µs`) | ~8% behind (~2% at peak) |
+| **Session TX+RX (`clear`, 100k pkts)** | `143.8 ns/pkt` · `73.2 Gbit/s` (`138.0 ns`) | **`106.9 ns/pkt` · `98.5 Gbit/s`** (`99.7 ns` / **`105.6 Gbit/s`**) | **1.35× faster (+35%)** |
+| **Session TX+RX (`AES-256-GCM`, 100k pkts)** | `643.1 ns/pkt` · `16.4 Gbit/s` (`624.2 ns`) | **`554.7 ns/pkt` · `19.0 Gbit/s`** (`524.6 ns` / **`20.1 Gbit/s`**) | **1.16× faster (+16%)** |
+
+- **Real `127.0.0.1` `kqueue` UDP loopback (10,000 × 1,316 B):** `1.58–1.98 Gbit/s` clear / `1.59–1.85 Gbit/s` AES-256-GCM (macOS loopback syscalls dominate ~6 µs, making encryption essentially free on the wire).
+- **Multithreaded `std.tasks.PoolTasks` (8 concurrent AES-256-GCM sessions, `w=10`):** **`95.0 Gbit/s` median (`104.2 Gbit/s` peak)** aggregate encrypted throughput (`400,000` packets).
+- **Why the Blood prototype pulled ahead on `Session`:** (1) flat 64B-aligned SoA ring slabs (`snd_slab` / `rcv_slab`, 1 allocation total instead of 32,768 per-slot `Vec<u8>` heap pointers), (2) single-pass fused TX `seal_into` straight from `snd_slab` into the wire buffer without a separate `copy_from_slice` pass, and (3) zero inner-loop bounds checks + Apple M4 `eor3.16b` generated from safe `std.simd.u8x16.swizzle`. *(We plan to backport the flat-slab and fused-seal wins to Rust as well for fair multi-server WAN lab tests.)*
+- **Experimental status & caveats:** Blood is `0.0.19` pre-alpha, and Blood's own docs explicitly warn that `std.crypto` and `std.hash` BLAKE3 are **early pre-alpha and unaudited (do not use in production)**. The `blood` branch does not yet include the 1-RTT ML-KEM-768 handshake CLI (`live_ts`/`h264_bench`) or Linux `io_uring`/`recvmmsg` batching.
+
+---
+
 ## Crate Layout & Presets
 
 | Crate | Role |
