@@ -30,12 +30,14 @@
 //!   on macOS, same as `raw` elsewhere); `instant` is the `std::time::Instant`
 //!   pair this harness used before; `off` takes no per-call reads at all, so
 //!   `wall` is free of timer overhead and `proto` prints as 0.
-//! - `NETSIM_WIRE=fifo|heap`: in-flight packet queue. `fifo` (default) is a
-//!   FIFO over a recycled fixed-stride arena that the sessions write datagrams
-//!   straight into; `heap` is the original `BinaryHeap` with one `Vec`
-//!   allocation and copy per datagram, which is what `netsim_lab.blood` still
-//!   does. Both deliver exactly the same packets at the same simulated times
-//!   (see `fifo_wire_matches_heap_wire`).
+//! - `NETSIM_WIRE=heap|fifo`: in-flight packet queue. `heap` (default) is the
+//!   original `BinaryHeap` with one `Vec` allocation and copy per datagram,
+//!   which is what `netsim_lab.blood` does (`WireHeap`, `Vec.with_capacity_u8`
+//!   + `push_bytes` per datagram). `fifo` is a FIFO over a recycled
+//!   fixed-stride arena that the sessions write datagrams straight into: less
+//!   simulator work, so a lower `wall`, but not comparable with Blood (below).
+//!   Both deliver exactly the same packets at the same simulated times (see
+//!   `fifo_wire_matches_heap_wire`).
 //! - `NETSIM_CHECK=1|0`: `0` skips the full-payload compare of every delivered
 //!   packet (headers, ordering and the 8-byte stamp are still checked).
 //! - `NETSIM_RX_WARM=0|1`: `1` reads one byte of every cache line of a datagram
@@ -46,13 +48,18 @@
 //!
 //! # Comparing with the Blood harness
 //!
-//! Only `NETSIM_WIRE=heap` (with the default clock) is like for like with
-//! `netsim_lab.blood` as it stands, for both figures. With the default `fifo`
-//! wire `wall` is lower because the simulator does less work, and `proto` reads
-//! a few percent higher: popping the heap used to overlap, outside the timed
-//! region, the first cache misses on the cold datagram that `on_datagram` now
-//! waits for inside it. `proto` is that sensitive to what the harness executes
-//! just before a clock read, in either language.
+//! The plain run (no `NETSIM_*` variable set) is the one that is like for like
+//! with `netsim_lab.blood` as it stands, for both figures: the same clock
+//! primitive around the same regions, and the same simulator work per datagram
+//! (a heap push and pop, an allocation and a copy). Every other mode measures
+//! something Blood's harness does not, so its figures must not be put beside
+//! Blood's. In particular with `NETSIM_WIRE=fifo`, `wall` is lower because the
+//! simulator does less work, and `proto` reads a few percent higher: popping
+//! the heap overlaps, outside the timed region, the first cache misses on the
+//! cold datagram that `on_datagram` otherwise waits for inside it. `proto` is
+//! that sensitive to what the harness executes just before a clock read, in
+//! either language. `fifo` becomes the right default only once
+//! `netsim_lab.blood` has the same queue.
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::time::Instant;
@@ -1028,11 +1035,13 @@ pub struct Opts {
 }
 
 impl Default for Opts {
+    /// The mode that is like for like with `netsim_lab.blood`: Blood's clock
+    /// primitive and Blood's wire queue (see the module docs).
     fn default() -> Self {
         Self {
             repeat: 1,
             clock: ClockKind::Raw,
-            wire: WireKind::Fifo,
+            wire: WireKind::Heap,
             check_payload: true,
             rx_warm: false,
         }
@@ -1063,7 +1072,7 @@ impl Opts {
             o.wire = match v.trim() {
                 "fifo" => WireKind::Fifo,
                 "heap" => WireKind::Heap,
-                _ => return Err(format!("NETSIM_WIRE={v}: expected fifo|heap")),
+                _ => return Err(format!("NETSIM_WIRE={v}: expected heap|fifo")),
             };
         }
         if let Some(v) = var("NETSIM_CHECK") {
@@ -1506,6 +1515,21 @@ mod tests {
         }
     }
 
+    /// The plain run must be the mode `netsim_lab.blood` runs in: its clock
+    /// primitive, and its wire (a heap, with an allocation and a copy per
+    /// datagram), because the plain command is the one documented beside
+    /// Blood's and its `TOTAL` line is the published cross-language figure.
+    #[test]
+    fn plain_run_is_the_mode_netsim_lab_blood_runs_in() {
+        let plain = Opts::parse(|_| None).unwrap();
+        assert_eq!(plain, Opts::default());
+        assert_eq!(plain.repeat, 1);
+        assert_eq!(plain.clock, ClockKind::Raw);
+        assert_eq!(plain.wire, WireKind::Heap);
+        assert!(plain.check_payload);
+        assert!(!plain.rx_warm);
+    }
+
     #[test]
     fn opts_parse_defaults_values_and_errors() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
@@ -1522,14 +1546,14 @@ mod tests {
             Opts {
                 repeat: 1,
                 clock: ClockKind::Raw,
-                wire: WireKind::Fifo,
+                wire: WireKind::Heap,
                 check_payload: true,
                 rx_warm: false
             }
         );
         assert_eq!(
             Opts::default().describe(),
-            "clock=raw wire=fifo check=1 rx_warm=0"
+            "clock=raw wire=heap check=1 rx_warm=0"
         );
         let o = Opts::parse(env(&[
             ("NETSIM_REPEAT", "7"),
@@ -1557,6 +1581,11 @@ mod tests {
         ] {
             let got = Opts::parse(|name| (name == "NETSIM_CLOCK").then(|| v.to_string())).unwrap();
             assert_eq!(got.clock, k);
+        }
+        for (v, k) in [("heap", WireKind::Heap), ("fifo", WireKind::Fifo)] {
+            let got = Opts::parse(|name| (name == "NETSIM_WIRE").then(|| v.to_string())).unwrap();
+            assert_eq!(got.wire, k);
+            assert_eq!(got.describe(), format!("clock=raw wire={v} check=1 rx_warm=0"));
         }
         for bad in [
             &[("NETSIM_REPEAT", "0")],
@@ -1631,7 +1660,7 @@ mod tests {
         }
         assert!(repeated[8].starts_with("TOTAL 12-case 4K netsim (rust): wall="));
         assert!(repeated[9]
-            .starts_with("REPEAT x3 (clock=raw wire=fifo check=1 rx_warm=0): wall min="));
+            .starts_with("REPEAT x3 (clock=raw wire=heap check=1 rx_warm=0): wall min="));
         assert!(repeated[9].contains(" | proto min=") && repeated[9].contains(" median="));
     }
 }
