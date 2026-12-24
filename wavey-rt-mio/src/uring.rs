@@ -41,6 +41,16 @@
 //!   one submit: payloads, addresses and `msghdr`/`iovec`/`cmsg` slots live
 //!   in a fixed arena and a fixed slot pool that are reused after each
 //!   submit. Nothing is allocated per send.
+//! * **GSO refused**: a train the kernel will not send as GSO (`EMSGSIZE`
+//!   for a path MTU below the segment size, `EINVAL`, `EIO`) is queued
+//!   again as plain datagrams before its submit returns, while its bytes
+//!   are still in the arena. A connected socket, or any socket when the
+//!   cause is the device or the kernel, then splits its trains up front
+//!   and probes GSO again after 64 trains, 128, ...
+//!   ([`Event::GsoDisabled`]); on an unconnected socket a refusal that
+//!   belongs to one destination stays with that train
+//!   ([`Event::GsoRefused`]), so one viewer behind a small MTU does not
+//!   cost a shard's other viewers their GSO.
 //! * **Wait**: `IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG` with a
 //!   `timespec`; no timeout SQE, no timer slack. `IORING_FEAT_MIN_TIMEOUT`
 //!   (`min_wait_usec`) is deliberately not used: it delayed single wake-ups
@@ -161,6 +171,7 @@ mod sys;
 compile_error!("wavey-rt-mio::uring writes little-endian kernel structs");
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io;
 use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -204,10 +215,27 @@ fn ud(kind: u64, idx: usize, gen: u8, aux: u32) -> u64 {
 
 // TxSock.flags
 const TX_ACTIVE: u8 = 1 << 0;
+/// Trains are split into plain datagrams when queued.
 const TX_GSO_OFF: u8 = 1 << 1;
-const TX_GSO_OK: u8 = 1 << 2;
-const TX_PROBATION: u8 = 1 << 3;
-const TX_PROB_FAILED: u8 = 1 << 4;
+/// Off by `Ring::set_gso`: never probed.
+const TX_GSO_PINNED: u8 = 1 << 2;
+/// A probe train (GSO on a socket that has it off) is in the current batch.
+const TX_PROBE: u8 = 1 << 3;
+/// ... and the kernel refused it for a reason that is the socket's.
+const TX_PROBE_REFUSED: u8 = 1 << 4;
+/// ... or it failed for another reason, which says nothing about GSO.
+const TX_PROBE_UNSURE: u8 = 1 << 5;
+
+/// Trains a socket splits after the kernel refused GSO on it before it
+/// tries one as GSO again; doubles with every refused probe.
+const REPROBE_FIRST: u16 = 64;
+/// Most doublings: a probe every 32,768 trains.
+const REPROBE_MAX_BACKOFF: u8 = 9;
+/// Sockets probing in one batch (the others wait for the next).
+const PROBING_CAP: usize = 64;
+/// Destinations of refused trains remembered for [`Event::GsoRefused`]
+/// until the events are taken (later ones carry `addr: None`).
+const REFUSED_ADDR_CAP: usize = 64;
 
 // RxSock.state
 const RX_FREE: u8 = 0;
@@ -451,17 +479,44 @@ pub enum Event<'a> {
         /// Bytes of the datagram or train that failed.
         bytes: u32,
     },
-    /// The kernel refused a GSO send on this socket (no checksum offload,
-    /// segment larger than the path MTU, ...). From now on the ring splits
-    /// this socket's trains into plain datagrams. `resent` says whether the
-    /// refused train itself was re-queued as plain datagrams (it is unless
-    /// the submission queue had no room, in which case it is lost and
-    /// `resent` is false).
+    /// The kernel refused a GSO train for a reason that holds for the whole
+    /// socket: any refusal on a connected socket (a segment larger than
+    /// the path MTU, `SO_NO_CHECK`), no checksum offload on the device, a
+    /// kernel without `UDP_SEGMENT`. The ring now splits this socket's
+    /// trains into plain datagrams when they are queued, and tries one as
+    /// GSO again after 64 trains, then 128, ... (see [`Ring::set_gso`]).
+    /// `resent` says whether the refused train itself was queued again as
+    /// plain datagrams; it is, unless the kernel would take no more
+    /// submissions at that moment (completion queue backlog), in which
+    /// case the train is lost and `resent` is false. Reported once per refused
+    /// train of the batch that met the refusal; refused probes later on
+    /// are silent.
     GsoDisabled {
         sock: SockId,
         token: u64,
         errno: i32,
         resent: bool,
+    },
+    /// The kernel refused one GSO train to `addr` on an unconnected socket
+    /// for a reason that belongs to that destination: `EMSGSIZE` (a
+    /// segment does not fit the path MTU) or `EINVAL` (the same on older
+    /// kernels, or no valid destination at all). The socket keeps sending
+    /// GSO trains to its other destinations. `resent` as for
+    /// [`Event::GsoDisabled`]; the plain datagrams are fragmented by the
+    /// kernel if they must be, or fail by themselves as
+    /// [`Event::SendError`]. The ring keeps no per-destination state: a
+    /// caller that sees this should stop asking for trains to `addr`
+    /// (every one costs a refused send and a second `io_uring_enter`).
+    GsoRefused {
+        sock: SockId,
+        token: u64,
+        /// The train's destination (`None` when more than 64 such events
+        /// were waiting to be taken).
+        addr: Option<SocketAddr>,
+        errno: i32,
+        resent: bool,
+        /// Bytes of the train.
+        bytes: u32,
     },
     /// Receiving on this socket stopped with an error other than buffer
     /// exhaustion. `rearmed` is true when the ring re-arms it by itself
@@ -502,6 +557,11 @@ pub struct Stats {
     pub wakes: u64,
     /// Sockets switched to plain sends after a refused GSO train.
     pub gso_fallbacks: u64,
+    /// GSO trains the kernel refused and the ring handled (re-sent as
+    /// plain datagrams where it could), failed probes included.
+    pub gso_refused: u64,
+    /// Sockets switched back to GSO by a successful probe.
+    pub gso_restored: u64,
 }
 
 /// What [`probe`] found.
@@ -694,6 +754,22 @@ struct TxSock {
     fd: i32,
     gen: u8,
     flags: u8,
+    /// While GSO is off: refused probes so far (see `REPROBE_FIRST`).
+    backoff: u8,
+    /// While GSO is off: trains still to split before the next probe.
+    countdown: u16,
+}
+
+impl TxSock {
+    const fn new(fd: i32, gen: u8, flags: u8) -> TxSock {
+        TxSock {
+            fd,
+            gen,
+            flags,
+            backoff: 0,
+            countdown: 0,
+        }
+    }
 }
 
 /// Stable storage for one `IORING_OP_SENDMSG` until its submit returns.
@@ -722,12 +798,12 @@ struct TxState {
     socks: Box<[TxSock]>,
     /// `IOSQE_FIXED_FILE` or 0.
     file_flag: u8,
-    /// Sockets with a first GSO send in the current batch.
-    probation: Vec<u16>,
+    /// A `SENDMSG` train was queued since the last `Ring::gso_scan`.
+    gso_queued: bool,
+    /// Sockets with a probe train in the current batch.
+    probing: Vec<u16>,
     sends: u64,
 }
-
-const PROBATION_CAP: usize = 64;
 
 impl TxState {
     #[inline]
@@ -829,7 +905,7 @@ impl TxState {
         addr: usize,
         alen: u32,
     ) {
-        if s.flags & TX_GSO_OFF != 0 {
+        if s.flags & TX_GSO_OFF != 0 && !self.gso_probe(idx) {
             let mut o = 0;
             while o < len {
                 let n = seg.min(len - o);
@@ -865,10 +941,7 @@ impl TxState {
             ptr::addr_of_mut!((*slot).cmsg).write([18, level_type, seg as u64]);
             slot
         };
-        if s.flags & (TX_GSO_OK | TX_PROBATION) == 0 && self.probation.len() < PROBATION_CAP {
-            self.socks[idx].flags |= TX_PROBATION;
-            self.probation.push(idx as u16);
-        }
+        self.gso_queued = true;
         self.push_sqe(Sqe {
             opcode: sys::OP_SENDMSG,
             flags: self.file_flag | sys::IOSQE_CQE_SKIP_SUCCESS,
@@ -886,6 +959,25 @@ impl TxState {
             pad2: 0,
         });
         self.sends += 1;
+    }
+
+    /// For a socket that has GSO off: is this train the one that tries GSO
+    /// again? At most one per socket and batch.
+    fn gso_probe(&mut self, idx: usize) -> bool {
+        let t = &mut self.socks[idx];
+        if t.flags & (TX_GSO_PINNED | TX_PROBE) != 0 {
+            return false;
+        }
+        if t.countdown > 0 {
+            t.countdown -= 1;
+            return false;
+        }
+        if self.probing.len() == PROBING_CAP {
+            return false;
+        }
+        t.flags |= TX_PROBE;
+        self.probing.push(idx as u16);
+        true
     }
 
     fn reserve(
@@ -1123,8 +1215,9 @@ struct RxState {
     socks: Box<[RxSock]>,
     /// Sockets whose multishot receive must be (re-)armed.
     rearm: Vec<u16>,
-    /// Sockets whose GSO state goes back to "unknown".
-    demote: Vec<u16>,
+    /// Destinations of the refused trains in the queue, oldest first (one
+    /// per `K_GSO_RESENT` completion flagged `RESENT_HAS_ADDR`).
+    refused_addrs: VecDeque<SocketAddr>,
     wake: Option<Arc<WakeShared>>,
     wake_armed: bool,
     /// Multishot requests the kernel holds (receives + wake poll).
@@ -1363,6 +1456,13 @@ impl Completions<'_> {
                     });
                 }
                 K_SEND | K_SEND_GSO | K_GSO_RESENT => {
+                    // Taken even when the event is not delivered, to keep
+                    // the addresses in step with their completions.
+                    let addr = if kind == K_GSO_RESENT && flags & RESENT_HAS_ADDR != 0 {
+                        rx.refused_addrs.pop_front()
+                    } else {
+                        None
+                    };
                     let Some(s) = rx.socks.get(idx).copied() else {
                         continue;
                     };
@@ -1372,23 +1472,27 @@ impl Completions<'_> {
                     let sock = SockId::new(idx, gen);
                     if kind == K_GSO_RESENT {
                         // `flags` was rewritten by `Ring::gso_scan`.
-                        return Some(Event::GsoDisabled {
-                            sock,
-                            token: s.token,
-                            errno: -res,
-                            resent: flags != 0,
+                        let resent = flags & RESENT_OK != 0;
+                        return Some(if flags & RESENT_SOCKET_OFF != 0 {
+                            Event::GsoDisabled {
+                                sock,
+                                token: s.token,
+                                errno: -res,
+                                resent,
+                            }
+                        } else {
+                            Event::GsoRefused {
+                                sock,
+                                token: s.token,
+                                addr,
+                                errno: -res,
+                                resent,
+                                bytes: aux >> 16,
+                            }
                         });
                     }
                     rx.send_errors += 1;
-                    let bytes = if kind == K_SEND_GSO {
-                        if gso_refused(-res) {
-                            rx.demote.push(idx as u16);
-                            rx.hk = true;
-                        }
-                        aux >> 16
-                    } else {
-                        aux
-                    };
+                    let bytes = if kind == K_SEND_GSO { aux >> 16 } else { aux };
                     return Some(Event::SendError {
                         sock,
                         token: s.token,
@@ -1425,12 +1529,37 @@ impl Drop for Completions<'_> {
     }
 }
 
+// `cqe.flags` of a `K_GSO_RESENT` completion (written by `Ring::gso_scan`).
+/// The train was queued again as plain datagrams.
+const RESENT_OK: u32 = 1 << 0;
+/// The socket was switched to plain sends (else: this train only).
+const RESENT_SOCKET_OFF: u32 = 1 << 1;
+/// The train's destination is in `RxState::refused_addrs`.
+const RESENT_HAS_ADDR: u32 = 1 << 2;
+
+/// What the errno of a failed GSO train says, if it can be about GSO at
+/// all. Anything else (`EAGAIN`, `ECONNREFUSED`, ...) fails plain datagrams
+/// the same way and is reported as a send error.
+#[derive(Clone, Copy, PartialEq)]
+enum Refusal {
+    /// About the socket or the kernel: `EIO` (the device has no checksum
+    /// offload), `EOPNOTSUPP` / `ENOPROTOOPT` (no `UDP_SEGMENT` here).
+    Socket,
+    /// About this train on this path: `EMSGSIZE` (a segment does not fit
+    /// the route's MTU; plain datagrams are fragmented instead) or `EINVAL`
+    /// (the same from older kernels; also `SO_NO_CHECK` on the socket, or
+    /// a destination that plain datagrams cannot reach either). For a
+    /// connected socket the path is the socket.
+    Path,
+}
+
 #[inline]
-fn gso_refused(errno: i32) -> bool {
-    matches!(
-        errno,
-        libc::EIO | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOPROTOOPT
-    )
+fn gso_refusal(errno: i32) -> Option<Refusal> {
+    match errno {
+        libc::EMSGSIZE | libc::EINVAL => Some(Refusal::Path),
+        libc::EIO | libc::EOPNOTSUPP | libc::ENOPROTOOPT => Some(Refusal::Socket),
+        _ => None,
+    }
 }
 
 /// Writes `addr` as a `sockaddr_in` / `sockaddr_in6` and returns its length.
@@ -1548,14 +1677,22 @@ pub struct Ring {
     closing: Vec<Closing>,
     free_socks: Vec<u16>,
     next_sock: u32,
-    /// CQ tail before the last enter that carried a first GSO send: the
-    /// completions of that batch start here.
+    /// A batch with GSO trains is being submitted: `gso_scan` runs when
+    /// the kernel has taken all of it.
+    scan_armed: bool,
+    /// The kernel held overflowed completions while that batch was being
+    /// submitted: completions of older batches may be among the new ones.
+    scan_tainted: bool,
+    /// CQ tail before the first enter of that batch: its completions start
+    /// here.
     scan_from: u32,
     enters: u64,
     other_syscalls: u64,
     sqes_consumed: u64,
     arms: u64,
     gso_fallbacks: u64,
+    gso_refused: u64,
+    gso_restored: u64,
     /// `msghdr` template for multishot `RECVMSG` (read by the kernel when
     /// the SQE is submitted; kept for the ring's lifetime).
     recvmsg_hdr: Box<libc::msghdr>,
@@ -1798,17 +1935,10 @@ impl Ring {
             slots: slots_map.ptr().cast(),
             slots_cap,
             slots_used: 0,
-            socks: vec![
-                TxSock {
-                    fd: -1,
-                    gen: 0,
-                    flags: 0,
-                };
-                max_socks
-            ]
-            .into_boxed_slice(),
+            socks: vec![TxSock::new(-1, 0, 0); max_socks].into_boxed_slice(),
             file_flag: if fixed_files { sys::IOSQE_FIXED_FILE } else { 0 },
-            probation: Vec::with_capacity(PROBATION_CAP),
+            gso_queued: false,
+            probing: Vec::with_capacity(PROBING_CAP),
             sends: 0,
         };
         let mut rx = RxState {
@@ -1842,7 +1972,7 @@ impl Ring {
             ]
             .into_boxed_slice(),
             rearm: Vec::with_capacity(max_socks),
-            demote: Vec::with_capacity(max_socks),
+            refused_addrs: VecDeque::with_capacity(REFUSED_ADDR_CAP),
             wake: None,
             wake_armed: false,
             multishots: 0,
@@ -1881,12 +2011,16 @@ impl Ring {
             closing: Vec::with_capacity(max_socks),
             free_socks: Vec::with_capacity(max_socks),
             next_sock: 0,
+            scan_armed: false,
+            scan_tainted: false,
             scan_from: 0,
             enters: 0,
             other_syscalls,
             sqes_consumed: 0,
             arms: 0,
             gso_fallbacks: 0,
+            gso_refused: 0,
+            gso_restored: 0,
             recvmsg_hdr,
             _ring_map: ring_map,
             _sqes_map: sqes_map,
@@ -2001,11 +2135,7 @@ impl Ring {
             }
         };
         let gen = self.tx.socks[idx].gen;
-        self.tx.socks[idx] = TxSock {
-            fd,
-            gen,
-            flags: TX_ACTIVE,
-        };
+        self.tx.socks[idx] = TxSock::new(fd, gen, TX_ACTIVE);
         self.rx.socks[idx] = RxSock {
             token,
             gen,
@@ -2148,11 +2278,7 @@ impl Ring {
                 want: WANT_NONE,
                 arm: ARM_IDLE,
             };
-            self.tx.socks[idx] = TxSock {
-                fd: -1,
-                gen,
-                flags: 0,
-            };
+            self.tx.socks[idx] = TxSock::new(-1, gen, 0);
             self.free_socks.push(idx as u16);
             self.closing.swap_remove(i);
         }
@@ -2248,8 +2374,9 @@ impl Ring {
     /// Queues `bytes` as a GSO train: back-to-back datagrams of `segment`
     /// bytes (the last may be shorter) sent by one `IORING_OP_SENDMSG` with
     /// an inline `UDP_SEGMENT` control message. `addr` is `None` for a
-    /// connected socket. If the kernel refuses GSO on this socket the ring
-    /// falls back to plain datagrams (see [`Event::GsoDisabled`]).
+    /// connected socket. A train the kernel refuses as GSO is sent again as
+    /// plain datagrams in the same submit (see [`Event::GsoDisabled`] and
+    /// [`Event::GsoRefused`]).
     #[inline]
     pub fn push_send_gso(
         &mut self,
@@ -2361,9 +2488,15 @@ impl Ring {
             // release store publishes them to the kernel.
             unsafe { (*self.sq_ktail).store(self.tx.sq_tail, Ordering::Release) };
         }
-        if !self.tx.probation.is_empty() {
-            // SAFETY: `cq_ktail` points into the ring mapping.
-            self.scan_from = unsafe { (*self.rx.cq_ktail).load(Ordering::Acquire) };
+        if self.tx.gso_queued {
+            if !self.scan_armed {
+                self.scan_armed = true;
+                // SAFETY: `cq_ktail` points into the ring mapping.
+                self.scan_from = unsafe { (*self.rx.cq_ktail).load(Ordering::Acquire) };
+            }
+            // SAFETY: `sq_kflags` points into the ring mapping.
+            let kflags = unsafe { (*self.sq_kflags).load(Ordering::Relaxed) };
+            self.scan_tainted |= kflags & sys::SQ_CQ_OVERFLOW != 0;
         }
         self.enters += 1;
         let mut flags = self.enter_flags | sys::ENTER_GETEVENTS;
@@ -2414,7 +2547,7 @@ impl Ring {
             }
         }
         if self.tx.sq_pending() == 0 {
-            if !self.tx.probation.is_empty() {
+            if self.scan_armed {
                 self.gso_scan();
                 let pending = self.tx.sq_pending();
                 if pending != 0 {
@@ -2437,47 +2570,58 @@ impl Ring {
         Ok(())
     }
 
-    /// Looks at the completions of the submit that just returned for GSO
-    /// trains the kernel refused, while their bytes are still in the arena:
-    /// switches those sockets to plain sends and re-queues the trains.
-    /// Runs only for batches holding a socket's first GSO send.
+    /// Looks at the completions of the batch the kernel has just taken for
+    /// GSO trains it refused, while their bytes are still in the arena:
+    /// queues each again as plain datagrams, switches the socket to plain
+    /// sends when the refusal is the socket's, and settles the batch's
+    /// probes. Runs after every batch that held a train; costs one pass
+    /// over the completions that batch produced (none, normally).
     fn gso_scan(&mut self) {
+        self.scan_armed = false;
+        self.tx.gso_queued = false;
+        let trusted = !std::mem::take(&mut self.scan_tainted);
         self.rx.refresh_tail();
         let tail = self.rx.cq_tail;
-        // Only completions posted by the enter that just returned: every
-        // send of that batch completed inside it, so a failed train found
-        // here still has its slot and bytes in place. (Older completions
-        // may name slots that have been reused.)
+        // Only completions posted while this batch was submitted: every
+        // send of it completed inside those enters, so a failed train found
+        // here still has its slot and bytes in place. Older completions
+        // may name slots that have been reused; they start below
+        // `scan_from`, or were held back by the kernel (overflow), and
+        // then the batch is not trusted and nothing is re-sent: those
+        // trains are reported as send errors.
         let mut pos = self.scan_from;
-        if pos.wrapping_sub(self.rx.cq_head) > tail.wrapping_sub(self.rx.cq_head) {
+        if !trusted {
             pos = tail;
+        } else if (self.rx.cq_head.wrapping_sub(pos) as i32) > 0 {
+            // The caller has taken some already.
+            pos = self.rx.cq_head;
         }
         while pos != tail {
-            // SAFETY: `pos` is in `cq_head..cq_tail`: a CQE the kernel has
-            // published and will not rewrite until our head passes it. We
-            // are the only reader, so rewriting it in place is ours to do.
-            let cqe = unsafe { &mut *self.rx.cqes.add((pos & self.rx.cq_mask) as usize) };
+            let at = (pos & self.rx.cq_mask) as usize;
             pos = pos.wrapping_add(1);
-            if cqe.user_data >> 56 != K_SEND_GSO || cqe.res >= 0 {
+            // SAFETY: `at` is in `cq_head..cq_tail`: a CQE the kernel has
+            // published and will not rewrite until our head passes it.
+            let Cqe { user_data, res, .. } = unsafe { *self.rx.cqes.add(at) };
+            if user_data >> 56 != K_SEND_GSO || res >= 0 {
                 continue;
             }
-            let gen = (cqe.user_data >> 48) as u8;
-            let idx = ((cqe.user_data >> 32) & 0xffff) as usize;
-            let slot_idx = cqe.user_data as u32 & 0xffff;
+            let gen = (user_data >> 48) as u8;
+            let idx = ((user_data >> 32) & 0xffff) as usize;
+            let slot_idx = user_data as u32 & 0xffff;
             let Some(s) = self.tx.socks.get(idx).copied() else {
                 continue;
             };
-            if s.gen != gen || s.flags & TX_ACTIVE == 0 {
+            if s.gen != gen || s.fd < 0 {
                 continue;
             }
-            if !gso_refused(-cqe.res) {
-                self.tx.socks[idx].flags |= TX_PROB_FAILED;
+            let refusal = gso_refusal(-res);
+            let probe = s.flags & TX_PROBE != 0;
+            if probe && refusal.is_none() {
+                self.tx.socks[idx].flags |= TX_PROBE_UNSURE;
+            }
+            let Some(refusal) = refusal else {
                 continue;
-            }
-            if s.flags & TX_GSO_OFF == 0 {
-                self.gso_fallbacks += 1;
-            }
-            self.tx.socks[idx].flags = (s.flags | TX_GSO_OFF) & !TX_GSO_OK;
+            };
             if slot_idx >= self.tx.slots_used {
                 continue;
             }
@@ -2495,14 +2639,42 @@ impl Ring {
                 )
             };
             let arena = self.tx.arena as usize;
-            let segs = if seg == 0 { usize::MAX } else { len.div_ceil(seg) };
-            let resent = segs <= self.tx.sq_free() as usize
-                && base >= arena
-                && base + len <= arena + self.tx.arena_cap;
+            // The slot must be this completion's (same length, inside the
+            // arena): what is queued below is what the slot describes.
+            if seg == 0
+                || len as u32 & 0xffff != (user_data as u32) >> 16
+                || base < arena
+                || base + len > arena + self.tx.arena_cap
+            {
+                continue;
+            }
+            self.gso_refused += 1;
+            let named = name != 0;
+            let socket_wide = refusal == Refusal::Socket || !named;
+            if probe {
+                self.tx.socks[idx].flags |= if socket_wide {
+                    TX_PROBE_REFUSED
+                } else {
+                    TX_PROBE_UNSURE
+                };
+            } else if socket_wide && s.flags & TX_GSO_OFF == 0 {
+                self.gso_fallbacks += 1;
+                let t = &mut self.tx.socks[idx];
+                t.flags |= TX_GSO_OFF;
+                t.backoff = 0;
+                t.countdown = REPROBE_FIRST;
+            }
+            // Plain re-sends. The queue is empty when the scan starts; if
+            // earlier re-sends have filled it, they go out first.
+            let segs = len.div_ceil(seg);
+            if segs > self.tx.sq_free() as usize {
+                let pending = self.tx.sq_pending();
+                let _ = self.enter(pending, 0, None);
+            }
+            let resent = segs <= self.tx.sq_free() as usize;
             if resent {
                 let off = base - arena;
-                let addr = if name == 0 { NO_ADDR } else { name - arena };
-                let s = self.tx.socks[idx];
+                let addr = if named { name - arena } else { NO_ADDR };
                 let mut o = 0;
                 while o < len {
                     let n = seg.min(len - o);
@@ -2510,18 +2682,49 @@ impl Ring {
                     o += n;
                 }
             }
-            // Becomes `Event::GsoDisabled` when reaped.
-            cqe.user_data = (cqe.user_data & !(0xff << 56)) | (K_GSO_RESENT << 56);
-            cqe.flags = resent as u32;
-        }
-        for i in 0..self.tx.probation.len() {
-            let s = &mut self.tx.socks[self.tx.probation[i] as usize];
-            if s.flags & (TX_GSO_OFF | TX_PROB_FAILED) == 0 {
-                s.flags |= TX_GSO_OK;
+            // SAFETY: as above; we are the queue's only reader, so the
+            // entry is ours to rewrite until our head passes it.
+            let cqe = unsafe { &mut *self.rx.cqes.add(at) };
+            if probe && resent {
+                // A probe that changed nothing and lost nothing: no event.
+                cqe.user_data = ud(K_INTERNAL, 0, 0, 3);
+                continue;
             }
-            s.flags &= !(TX_PROBATION | TX_PROB_FAILED);
+            if !probe || !socket_wide {
+                // Becomes `Event::GsoDisabled` / `Event::GsoRefused`. (A
+                // refused probe that could not be re-sent stays a send
+                // error.)
+                let mut flags = resent as u32 * RESENT_OK;
+                if socket_wide {
+                    flags |= RESENT_SOCKET_OFF;
+                } else if self.rx.refused_addrs.len() < REFUSED_ADDR_CAP {
+                    // SAFETY: `name` is the 28-byte address slot `reserve`
+                    // wrote in front of the train, inside the arena.
+                    if let Some(a) = unsafe { decode_addr(name as *const u8, namelen) } {
+                        self.rx.refused_addrs.push_back(a);
+                        flags |= RESENT_HAS_ADDR;
+                    }
+                }
+                cqe.user_data = (user_data & !(0xff << 56)) | (K_GSO_RESENT << 56);
+                cqe.flags = flags;
+            }
         }
-        self.tx.probation.clear();
+        for i in 0..self.tx.probing.len() {
+            let t = &mut self.tx.socks[self.tx.probing[i] as usize];
+            if t.flags & TX_PROBE_REFUSED != 0 {
+                t.backoff = (t.backoff + 1).min(REPROBE_MAX_BACKOFF);
+                t.countdown = REPROBE_FIRST << t.backoff;
+            } else if t.flags & TX_PROBE_UNSURE != 0 {
+                t.countdown = REPROBE_FIRST;
+            } else if t.flags & TX_GSO_OFF != 0 {
+                // The probe train went out as GSO.
+                t.flags &= !TX_GSO_OFF;
+                t.backoff = 0;
+                self.gso_restored += 1;
+            }
+            t.flags &= !(TX_PROBE | TX_PROBE_REFUSED | TX_PROBE_UNSURE);
+        }
+        self.tx.probing.clear();
     }
 
     /// Enables the ring and binds it to the calling thread.
@@ -2606,9 +2809,6 @@ impl Ring {
     /// Returns `Ok(false)` when it ran out of SQ entries.
     fn queue_housekeeping(&mut self) -> io::Result<bool> {
         self.release_closed();
-        while let Some(idx) = self.rx.demote.pop() {
-            self.tx.socks[idx as usize].flags &= !TX_GSO_OK;
-        }
         // Legacy buffers: one PROVIDE_BUFFERS per run of consecutive ids.
         while let Some(&first) = self.rx.legacy_pending.first() {
             if self.tx.sq_free() == 0 {
@@ -2788,8 +2988,28 @@ impl Ring {
         self.tx.sq_free() as usize
     }
 
-    /// Whether `sock` still sends GSO trains as one kernel send (`false`
-    /// after [`Event::GsoDisabled`]).
+    /// Switches GSO for `sock` by hand. `false`: trains are split into
+    /// plain datagrams when queued and the ring never probes (for a socket
+    /// the caller knows cannot do GSO, e.g. one with `SO_NO_CHECK`).
+    /// `true`: the next train goes out as GSO again, whatever happened
+    /// before (after a route change, say, instead of waiting for the
+    /// ring's own probe).
+    pub fn set_gso(&mut self, sock: SockId, enabled: bool) -> io::Result<()> {
+        self.check(sock)?;
+        let t = &mut self.tx.socks[sock.index()];
+        if enabled {
+            t.flags &= !(TX_GSO_OFF | TX_GSO_PINNED);
+            t.backoff = 0;
+            t.countdown = 0;
+        } else {
+            t.flags |= TX_GSO_OFF | TX_GSO_PINNED;
+        }
+        Ok(())
+    }
+
+    /// Whether `sock` sends GSO trains as one kernel send (`false` after
+    /// [`Event::GsoDisabled`] until a probe succeeds, and after
+    /// `set_gso(sock, false)`).
     pub fn gso_enabled(&self, sock: SockId) -> bool {
         self.tx
             .sock(sock)
@@ -2841,6 +3061,8 @@ impl Ring {
             arms: self.arms,
             wakes: self.rx.wakes,
             gso_fallbacks: self.gso_fallbacks,
+            gso_refused: self.gso_refused,
+            gso_restored: self.gso_restored,
         }
     }
 
@@ -2869,7 +3091,9 @@ impl Ring {
             pos = pos.wrapping_add(1);
         }
         self.tx.sq_tail = self.tx.sq_head;
-        self.tx.probation.clear();
+        self.tx.probing.clear();
+        self.tx.gso_queued = false;
+        self.scan_armed = false;
         for _ in 0..16 {
             if self.rx.multishots == 0 {
                 return true;
