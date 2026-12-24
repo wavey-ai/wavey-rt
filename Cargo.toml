@@ -21,6 +21,10 @@ categories = ["network-programming", "multimedia::video", "multimedia::audio"]
 debug = 1
 lto = "thin"
 
+# Unoptimised, the crypto and FEC tests of this crate take many times as long.
+# Debug assertions and overflow checks stay on.
+[profile.dev.package.wavey-rt-core]
+opt-level = 2
 [profile.dev.package.aes]
 opt-level = 3
 [profile.dev.package.aes-gcm]
