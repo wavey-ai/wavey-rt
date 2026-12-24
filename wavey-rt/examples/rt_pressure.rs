@@ -16,6 +16,7 @@
 //!
 //! ```text
 //! tc qdisc add dev lo root tbf rate 400mbit burst 1mb limit 256mb
+//! rt_pressure fan sndbuf_kb=208
 //! ```
 //!
 //! The file uses only the `Runtime` API of the commit before the runtime
@@ -61,6 +62,29 @@ fn force_rcvbuf(sock: &socket2::Socket, bytes: i32) {
 
 #[cfg(not(target_os = "linux"))]
 fn force_rcvbuf(_sock: &socket2::Socket, _bytes: i32) {}
+
+/// `sndbuf_kb=N` (Linux): shrinks the send buffer of the runtime's socket,
+/// found by its address. Where `net.core.wmem_max` grants the 32 MiB the
+/// runtime asks for, a token bucket alone never fills it.
+#[cfg(target_os = "linux")]
+fn limit_send_buffer(addr: SocketAddr) {
+    let kb = arg("sndbuf_kb", 0) as usize;
+    if kb == 0 {
+        return;
+    }
+    for fd in 3..1_024 {
+        // SAFETY: borrowed for the calls below only; they fail on a
+        // descriptor that is not an open socket.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let sock = socket2::SockRef::from(&fd);
+        if sock.local_addr().ok().and_then(|a| a.as_socket()) == Some(addr) {
+            let _ = sock.set_send_buffer_size(kb * 1024);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn limit_send_buffer(_addr: SocketAddr) {}
 
 struct Sink {
     addr: SocketAddr,
@@ -223,6 +247,7 @@ fn stat(v: &mut Vec<u64>) -> (f64, f64, f64, f64) {
 fn setup(sessions: u64, frames: usize, epoch: Instant) -> (Sink, Runtime, Vec<u32>) {
     let sink = Sink::start(epoch, sessions as usize, frames);
     let rt = Runtime::bind("127.0.0.1:0".parse().unwrap(), 1).unwrap();
+    limit_send_buffer(rt.shard_addr(0).unwrap());
     let mut ids = Vec::new();
     for i in 0..sessions {
         ids.push(rt.add_session(0, sink.addr, video_cfg(i as u32 + 1)));

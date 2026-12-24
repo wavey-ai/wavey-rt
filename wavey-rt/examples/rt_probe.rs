@@ -41,6 +41,24 @@ fn pct(v: &mut [u64], p: f64) -> u64 {
     v[((v.len() as f64 * p) as usize).min(v.len() - 1)]
 }
 
+/// Linux: SO_RCVBUFFORCE (needs CAP_NET_ADMIN), past net.core.rmem_max. A
+/// sink that drops the first datagrams of a frame reports the time of a
+/// later one, or of a tail repair some 80 ms on: before believing a time,
+/// check that `sink_datagrams` equals `engine_sent` in the output.
+#[cfg(target_os = "linux")]
+fn force_rcvbuf(sock: &socket2::Socket, bytes: i32) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
+    }
+    // SAFETY: `val` points at an i32 that outlives the call and `len` is
+    // its size; the descriptor is open. SOL_SOCKET = 1, SO_RCVBUFFORCE = 33.
+    let _ = unsafe { setsockopt(sock.as_raw_fd(), 1, 33, &bytes, 4) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn force_rcvbuf(_sock: &socket2::Socket, _bytes: i32) {}
+
 /// A loopback socket with a large receive buffer and a thread that spins
 /// on it, recording when the first datagram of each `(conn, frame)` arrived
 /// (nanoseconds since `epoch`, 0 = not seen).
@@ -62,6 +80,7 @@ impl Sink {
         )
         .unwrap();
         let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+        force_rcvbuf(&sock, 512 * 1024 * 1024);
         sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
             .unwrap();
         let sock: UdpSocket = sock.into();
@@ -254,10 +273,12 @@ fn run_bcast() {
     let epoch = Instant::now();
     let sink = Sink::start(epoch, sessions as usize, frames as usize);
     let rt = Runtime::bind("127.0.0.1:0".parse().unwrap(), shards).unwrap();
+    let mut ids = Vec::new();
     for i in 0..sessions {
         let mut cfg = video_cfg(i as u32 + 1);
         cfg.ring_slots = 1024;
-        rt.add_session(i as usize % shards, sink.addr, cfg);
+        let shard = i as usize % shards;
+        ids.push((shard, rt.add_session(shard, sink.addr, cfg)));
     }
     thread::sleep(Duration::from_millis(50));
     let frame: Arc<[u8]> = vec![9u8; len as usize].into();
@@ -302,9 +323,11 @@ fn run_bcast() {
     println!("probe=bcast-rt commands={} wakes={} parks={} turns={} slices={}", s.commands, s.wakes, s.parks, s.turns, s.broadcast_slices); // new-api
     let io = rt.engine_stats(0).unwrap(); // new-api
     println!("probe=bcast-io send_syscalls={} send_packets={} gso_segments={} recv_syscalls={} engine_turns={}", io.send_syscalls, io.send_packets, io.gso_segments, io.recv_syscalls, io.turns); // new-api
+    let sent: u64 = ids.iter().map(|&(s, id)| rt.session_stats(s, id).map_or(0, |st| st.wire_sent)).sum(); // new-api
     rt.shutdown();
     let got = sink.finish();
-    println!("probe=bcast-sink datagrams={got}");
+    println!("probe=bcast-sink sink_datagrams={got}");
+    println!("probe=bcast-sent engine_sent={sent}"); // new-api
 }
 
 /// Client SDK end to end: `Sender` to `Listener` on loopback, from
