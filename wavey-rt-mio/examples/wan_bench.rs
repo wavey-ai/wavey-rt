@@ -782,6 +782,22 @@ fn limited<'a>(
     }
 }
 
+/// Queues frame `fid` on a sender that the loop visits only when it is due.
+///
+/// A loop that visits every session on every wake calls `poll_transmit` on
+/// idle ones too, and that call is what lets the pacer forget a timeline
+/// that has run out. A gated loop makes the same call here, just before the
+/// next frame, so the first burst of the frame is paced exactly as before
+/// (without it the session would carry one quantum of burst credit over).
+#[inline]
+fn send_frame_gated(s: &mut Session, now_us: u64, fid: u32, prio: Priority, frame: &[u8]) {
+    if !s.has_tx_work() {
+        let mut none = [0u8; 0];
+        let _ = s.poll_transmit(now_us, &mut none);
+    }
+    let _ = s.send_frame(now_us, fid, prio, frame);
+}
+
 // ---------------------------------------------------------------------------
 // Receive-side frame accounting
 // ---------------------------------------------------------------------------
@@ -897,6 +913,13 @@ fn tx_loop<I: Io>(
     for s in socks {
         io.add(s, true);
     }
+    let n = sessions.len();
+    // With one session every wake is for it. With several, a session is
+    // visited only when a datagram or a frame arrived for it or its own
+    // timer is due.
+    let gate = n > 1;
+    let mut dirty = vec![true; n];
+    let mut due = vec![0u64; n];
     let mut carry = Carry::new();
     let mut next_fid = 0u32;
     let t0 = Instant::now();
@@ -911,6 +934,7 @@ fn tx_loop<I: Io>(
         io.drain(now, false, 256, |_, tok, _, dgram| {
             if dgram.len() >= COMMON_HDR_LEN {
                 sessions[tok].on_datagram(now_us, dgram);
+                dirty[tok] = true;
             }
         });
 
@@ -923,8 +947,13 @@ fn tx_loop<I: Io>(
                 Priority::Ref
             };
             stamp(frame_payload, next_fid);
-            for s in sessions.iter_mut() {
-                let _ = s.send_frame(now_us, next_fid, prio, frame_payload);
+            for (k, s) in sessions.iter_mut().enumerate() {
+                if gate {
+                    send_frame_gated(s, now_us, next_fid, prio, frame_payload);
+                } else {
+                    let _ = s.send_frame(now_us, next_fid, prio, frame_payload);
+                }
+                dirty[k] = true;
             }
             next_fid += 1;
         }
@@ -934,6 +963,11 @@ fn tx_loop<I: Io>(
             earliest = earliest.min((next_fid as u64) * plan.frame_interval_us);
         }
         for (k, s) in sessions.iter_mut().enumerate() {
+            if gate && !dirty[k] && now_us < due[k] {
+                earliest = earliest.min(due[k]);
+                continue;
+            }
+            dirty[k] = false;
             s.on_timer(now_us);
             if plan.gso {
                 flush_trains(io, k, &mut carry, limited(s, now_us, 256));
@@ -941,9 +975,13 @@ fn tx_loop<I: Io>(
                 flush_dgrams(io, k, None, limited(s, now_us, 256));
                 io.kick();
             }
-            if let Some(t) = s.next_timeout_us(now_us) {
+            let t = s.next_timeout_us(now_us);
+            due[k] = t.unwrap_or(u64::MAX);
+            if let Some(t) = t {
                 earliest = earliest.min(t);
             }
+            // A refused send left datagrams behind: look again next turn.
+            dirty[k] = io.blocked();
         }
 
         let now2_us = us_since(Instant::now(), t0);
@@ -1118,15 +1156,16 @@ fn rx_loop<I: Io>(
         let cur_us = us_since(Instant::now(), t0);
         rx.on_timer(cur_us);
 
-        while let Some(ok) = rx.recv_packet_with(cur_us, |m, data| log.note(&m, data, cur_us)) {
-            delivered_pkts += 1;
-            if !ok {
+        delivered_pkts += rx.recv_batch_with(cur_us, usize::MAX, |m, data| {
+            if !log.note(&m, data, cur_us) {
                 bad_stamps += 1;
             }
-        }
+        }) as u64;
 
-        flush_dgrams(io, tok, run.to, limited(rx, cur_us, 64));
-        io.kick();
+        if rx.has_tx_work() {
+            flush_dgrams(io, tok, run.to, limited(rx, cur_us, 64));
+            io.kick();
+        }
 
         let wait_us = rx
             .next_timeout_us(cur_us)
@@ -1278,24 +1317,21 @@ fn relay_loop<I: Io>(
         // remove that copy here: a unit only exists as a borrow of the
         // receive slab, so it would first have to be copied into a shared
         // buffer, and with a single next hop nothing shares it.
-        while in_sess
-            .recv_packet_with(cur_us, |m, data| {
-                let _ = out_sess.send_unit(
-                    cur_us,
-                    m.frame_id,
-                    m.frag_idx,
-                    m.frag_count,
-                    m.priority,
-                    data,
-                );
-            })
-            .is_some()
-        {
-            forwarded += 1;
-        }
+        forwarded += in_sess.recv_batch_with(cur_us, usize::MAX, |m, data| {
+            let _ = out_sess.send_unit(
+                cur_us,
+                m.frame_id,
+                m.frag_idx,
+                m.frag_count,
+                m.priority,
+                data,
+            );
+        }) as u64;
 
-        flush_dgrams(io, tok_in, run.to_in, limited(in_sess, cur_us, 64));
-        io.kick();
+        if in_sess.has_tx_work() {
+            flush_dgrams(io, tok_in, run.to_in, limited(in_sess, cur_us, 64));
+            io.kick();
+        }
         if run.gso {
             flush_trains(io, tok_out, &mut carry, limited(out_sess, cur_us, 256));
         } else {
@@ -1418,9 +1454,13 @@ struct GroupSpec {
     lat_ms: u64,
 }
 
-/// One destination group of a swarm sender thread.
+/// One destination group of a swarm sender thread: its sessions and, per
+/// session, whether something happened to it since its last visit and when
+/// its own timer is next due.
 struct TxGroup {
     sessions: Vec<Session>,
+    dirty: Vec<bool>,
+    due: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1465,7 +1505,9 @@ fn swarm_tx_loop<I: Io>(
                         let idx = ((cid - 1) >> 1) as usize;
                         let g = &mut groups[tok];
                         if idx >= conn_offset && idx - conn_offset < g.sessions.len() {
-                            g.sessions[idx - conn_offset].on_datagram(now_us, dgram);
+                            let k = idx - conn_offset;
+                            g.sessions[k].on_datagram(now_us, dgram);
+                            g.dirty[k] = true;
                         }
                     }
                 }
@@ -1482,8 +1524,9 @@ fn swarm_tx_loop<I: Io>(
             };
             stamp(frame_payload, next_fid);
             for g in groups.iter_mut() {
-                for s in g.sessions.iter_mut() {
-                    let _ = s.send_frame(now_us, next_fid, prio, frame_payload);
+                for (k, s) in g.sessions.iter_mut().enumerate() {
+                    send_frame_gated(s, now_us, next_fid, prio, frame_payload);
+                    g.dirty[k] = true;
                 }
             }
             next_fid += 1;
@@ -1495,9 +1538,16 @@ fn swarm_tx_loop<I: Io>(
         }
         for (gi, g) in groups.iter_mut().enumerate() {
             {
-                // Walks the group's sessions: runs each one's timers and
-                // yields up to 64 of its datagrams.
-                let sessions = &mut g.sessions;
+                // Walks the group's sessions that are due (a datagram or a
+                // frame arrived for them, or their timer ran out), runs
+                // each one's timers and yields up to 64 of its datagrams.
+                // The rest are not touched: on a quiet turn that is nearly
+                // all of them.
+                let TxGroup {
+                    sessions,
+                    dirty,
+                    due,
+                } = g;
                 let earliest = &mut earliest;
                 let mut k = 0usize;
                 let mut rem = 0usize;
@@ -1505,9 +1555,14 @@ fn swarm_tx_loop<I: Io>(
                 let produce = |out: &mut [u8]| -> Option<usize> {
                     loop {
                         if !open {
+                            while k < sessions.len() && !dirty[k] && now_us < due[k] {
+                                *earliest = (*earliest).min(due[k]);
+                                k += 1;
+                            }
                             if k == sessions.len() {
                                 return None;
                             }
+                            dirty[k] = false;
                             sessions[k].on_timer(now_us);
                             rem = 64;
                             open = true;
@@ -1518,7 +1573,9 @@ fn swarm_tx_loop<I: Io>(
                                 return Some(w);
                             }
                         }
-                        if let Some(t) = sessions[k].next_timeout_us(now_us) {
+                        let t = sessions[k].next_timeout_us(now_us);
+                        due[k] = t.unwrap_or(u64::MAX);
+                        if let Some(t) = t {
                             *earliest = (*earliest).min(t);
                         }
                         open = false;
@@ -1535,8 +1592,9 @@ fn swarm_tx_loop<I: Io>(
                 }
             }
             if io.blocked() {
-                // A refused send ended the walk early: the sessions it did
-                // not reach are looked at next turn.
+                // A refused send ended the walk early: every session is
+                // looked at again next turn.
+                g.dirty.fill(true);
                 earliest = earliest.min(now_us);
             }
         }
@@ -1644,7 +1702,11 @@ fn run_swarm_tx(args: &[String]) -> String {
                         if g.rtt_ms > 0 { s.seed_rtt_us(g.rtt_ms * 1_000); }
                         gs.push(s);
                     }
-                    tx_groups.push(TxGroup { sessions: gs });
+                    tx_groups.push(TxGroup {
+                        dirty: vec![true; per_w],
+                        due: vec![0; per_w],
+                        sessions: gs,
+                    });
                 }
 
                 let mut io = PollIo::new();
@@ -1772,13 +1834,15 @@ fn swarm_rx_loop<I: Io>(
             let rx = &mut sessions[k];
             rx.on_timer(cur_us);
             let log = &mut logs[k];
-            while let Some(ok) = rx.recv_packet_with(cur_us, |m, data| log.note(&m, data, cur_us)) {
-                if !ok {
+            rx.recv_batch_with(cur_us, usize::MAX, |m, data| {
+                if !log.note(&m, data, cur_us) {
                     bad_stamps += 1;
                 }
+            });
+            if rx.has_tx_work() {
+                flush_dgrams(io, tok, Some(peer), limited(rx, cur_us, 32));
+                io.kick();
             }
-            flush_dgrams(io, tok, Some(peer), limited(rx, cur_us, 32));
-            io.kick();
             let next_d = rx.next_timeout_us(cur_us).unwrap_or(cur_us + 2_000);
             due_us[k] = next_d;
             earliest = earliest.min(next_d);
