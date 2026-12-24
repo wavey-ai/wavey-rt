@@ -147,8 +147,6 @@ pub(super) unsafe trait Backend {
 
     /// FIPS 197 `SubWord`: the AES S-box on each byte of `w`.
     unsafe fn sub_word(w: u32) -> u32;
-    /// 64 x 64 -> 128-bit carry-less multiplication.
-    unsafe fn clmul64(a: u64, b: u64) -> u128;
     /// Writes table entry `i` from the limbs of `phi(H^(8 - i)) * y`.
     fn store_power(k: &mut KeyData, i: usize, hi: u64, lo: u64);
 
@@ -206,42 +204,6 @@ pub(super) unsafe trait Backend {
 // Key setup
 // ---------------------------------------------------------------------------
 
-/// `a * b * y^-128 (mod P)` on `(high, low)` limb pairs.
-///
-/// # Safety
-///
-/// The CPU must support backend `B` (see [`Backend`]).
-#[inline(always)]
-unsafe fn mont_mul<B: Backend>(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
-    // SAFETY: the caller guarantees the backend's CPU features; `clmul64`
-    // takes plain integers.
-    let (ll, hh, m1, m2) = unsafe {
-        (
-            B::clmul64(a.1, b.1),
-            B::clmul64(a.0, b.0),
-            B::clmul64(a.0, b.1),
-            B::clmul64(a.1, b.0),
-        )
-    };
-    let mid = m1 ^ m2;
-    // T = hh * 2^128 ^ mid * 2^64 ^ ll, as limbs t3..t0.
-    let t0 = ll as u64;
-    let mut t1 = (ll >> 64) as u64 ^ mid as u64;
-    let mut t2 = hh as u64 ^ (mid >> 64) as u64;
-    let mut t3 = (hh >> 64) as u64;
-    // Montgomery: adding t0 * P cancels limb 0 (P = 2^128 + POLY * 2^64 + 1),
-    // then the same for the new limb 1. The result is limbs 3 and 2.
-    // SAFETY: as above.
-    let v = unsafe { B::clmul64(t0, POLY) };
-    t1 ^= v as u64;
-    t2 ^= (v >> 64) as u64 ^ t0;
-    // SAFETY: as above.
-    let w = unsafe { B::clmul64(t1, POLY) };
-    t2 ^= w as u64;
-    t3 ^= (w >> 64) as u64 ^ t1;
-    (t3, t2)
-}
-
 /// Expands `key` into the round keys and the GHASH key powers.
 ///
 /// # Safety
@@ -298,22 +260,39 @@ pub(super) unsafe fn key_setup<B: Backend>(key: &[u8; 32]) -> KeyData {
     hi ^= carry & POLY;
     lo ^= carry & 1;
 
-    let h1 = (hi, lo);
-    let mut power = h1;
-    B::store_power(&mut k, CHUNK_BLOCKS - 1, power.0, power.1);
-    for i in (0..CHUNK_BLOCKS - 1).rev() {
-        // SAFETY: the caller guarantees the backend's CPU features.
-        power = unsafe { mont_mul::<B>(power, h1) };
-        B::store_power(&mut k, i, power.0, power.1);
+    // The table's last entry is `phi(H) * y`. Multiplying a table entry by it
+    // and reducing gives the next power in the same form:
+    // `(phi(H^j) * y) * (phi(H) * y) * y^-128 = phi(H^j) * phi(H) * y^-127 * y
+    // = phi(H^(j+1)) * y`. The products use the same two primitives as GHASH
+    // itself, on a register that holds the entry in GHASH-domain layout.
+    B::store_power(&mut k, CHUNK_BLOCKS - 1, hi, lo);
+    let mut power = [0u8; 16];
+    power[..8].copy_from_slice(&hi.to_be_bytes());
+    power[8..].copy_from_slice(&lo.to_be_bytes());
+    // SAFETY: the caller guarantees the backend's CPU features; the loads and
+    // stores are the 16 bytes of `power`; table index 7 is in range.
+    unsafe {
+        let mut x = B::x_to_ghash(B::x_load(power.as_ptr()));
+        for i in (0..CHUNK_BLOCKS - 1).rev() {
+            let mut acc = [B::x_zero(); 3];
+            B::x_mul_acc(&mut acc, x, &k, CHUNK_BLOCKS - 1);
+            x = B::x_reduce(&acc);
+            B::x_store(power.as_mut_ptr(), B::x_from_ghash(x));
+            hi = u64::from_be_bytes([
+                power[0], power[1], power[2], power[3], power[4], power[5], power[6], power[7],
+            ]);
+            lo = u64::from_be_bytes([
+                power[8], power[9], power[10], power[11], power[12], power[13], power[14],
+                power[15],
+            ]);
+            B::store_power(&mut k, i, hi, lo);
+        }
     }
-    // The limb copies are plain integers on this frame; overwrite them.
+    // The copies of the powers on this frame are plain integers and bytes;
+    // overwrite them.
+    power.zeroize();
     hi.zeroize();
     lo.zeroize();
-    let (mut a, mut b) = (h1, power);
-    a.0.zeroize();
-    a.1.zeroize();
-    b.0.zeroize();
-    b.1.zeroize();
     k
 }
 

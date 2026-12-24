@@ -29,8 +29,12 @@
 use super::gcm::{self, Backend, KeyData, POLY};
 use core::arch::aarch64::*;
 
+/// Two `u64` lanes at the alignment of a vector register.
+#[repr(C, align(16))]
+struct Lanes([u64; 2]);
+
 /// The reduction constant as a vector: `POLY` in lane 0.
-static POLY_V: [u64; 2] = [POLY, 0];
+static POLY_V: Lanes = Lanes([POLY, 0]);
 
 /// Loads two `u64` lanes from `p` as a vector that stays a vector.
 ///
@@ -45,14 +49,21 @@ static POLY_V: [u64; 2] = [POLY, 0];
 ///
 /// # Safety
 ///
-/// `p` must point to 16 readable bytes aligned for `u64`.
+/// `p` must point to 16 readable bytes at a 16-byte aligned address (a
+/// volatile read needs the alignment of the type it reads, here a vector).
 #[inline(always)]
 unsafe fn load_lanes(p: *const [u64; 2]) -> poly64x2_t {
-    // SAFETY: the caller guarantees a readable, aligned `[u64; 2]`;
-    // `uint64x2_t` has the same size and layout, and a volatile read of
-    // plain data has no other requirement.
+    // SAFETY: the caller guarantees a readable `[u64; 2]` aligned to 16
+    // bytes; `uint64x2_t` is 16 bytes of plain data with that alignment.
     unsafe { vreinterpretq_p64_u64(core::ptr::read_volatile(p.cast::<uint64x2_t>())) }
 }
+
+// `load_lanes` needs every table entry at a 16-byte aligned address.
+const _: () = {
+    assert!(core::mem::align_of::<KeyData>() == 16);
+    assert!(core::mem::offset_of!(KeyData, h) % 16 == 0);
+    assert!(core::mem::offset_of!(KeyData, hsw) % 16 == 0);
+};
 
 /// NEON backend; `EOR3` selects the three-way XOR instruction.
 pub(super) struct Neon<const EOR3: bool>;
@@ -101,12 +112,6 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
             let s = vaeseq_u8(v, vdupq_n_u8(0));
             vgetq_lane_u32::<0>(vreinterpretq_u32_u8(s))
         }
-    }
-
-    #[inline(always)]
-    unsafe fn clmul64(a: u64, b: u64) -> u128 {
-        // SAFETY: register-only.
-        unsafe { vmull_p64(a, b) }
     }
 
     #[inline(always)]
@@ -169,8 +174,10 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
     #[inline(always)]
     unsafe fn x_mul_acc(acc: &mut [uint8x16_t; 3], x: uint8x16_t, k: &KeyData, i: usize) {
         // SAFETY: the two loads read one `[u64; 2]` table entry each (index
-        // checked by the slice access; `KeyData` is 16-byte aligned); the rest
-        // is register-only.
+        // checked by the slice access). Every entry is 16-byte aligned:
+        // `KeyData` is `repr(C, align(16))` and `h` and `hsw` start at
+        // offsets 240 and 368 (checked at compile time below). The rest is
+        // register-only.
         unsafe {
             let x = vreinterpretq_p64_u8(x);
             let h = load_lanes(&k.h[i]);
@@ -188,14 +195,17 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
 
     #[inline(always)]
     unsafe fn x_reduce(acc: &[uint8x16_t; 3]) -> uint8x16_t {
-        // SAFETY: one load of the static `POLY_V`; the rest is register-only.
+        // SAFETY: one load of the static `POLY_V` (16-byte aligned by its
+        // type); the rest is register-only.
         unsafe {
             let zero = vdupq_n_u8(0);
-            let poly = load_lanes(&POLY_V);
+            let poly = load_lanes(&POLY_V.0);
             // T = hi * 2^128 ^ mid * 2^64 ^ lo.
             let lo = veorq_u8(acc[0], vextq_u8::<8>(zero, acc[1]));
             let hi = veorq_u8(acc[2], vextq_u8::<8>(acc[1], zero));
-            // Montgomery reduction, two folds by POLY (see `gcm::mont_mul`):
+            // Montgomery reduction: add `t0 * P` to cancel limb 0, then the
+            // same for the new limb 1 (`P = 2^128 + POLY * 2^64 + 1`); what is
+            // left is limbs 3 and 2. As two folds by POLY:
             //   v = t0 * POLY;  x = [t1 ^ v.lo, t0 ^ v.hi]
             //   w = x.lane0 * POLY;  result = hi ^ [x.lane1, x.lane0] ^ w
             let v = vmull_p64(

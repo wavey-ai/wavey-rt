@@ -41,7 +41,9 @@ unsafe fn bswap128() -> __m128i {
     unsafe { _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) }
 }
 
-/// 128-bit backend: AES-NI, PCLMULQDQ, SSSE3 (`PSHUFB`), SSE4.1 (`PEXTRQ`).
+/// 128-bit backend: AES-NI, PCLMULQDQ, SSSE3 (`PSHUFB`). SSE4.1, which every
+/// CPU with AES-NI has, is enabled too so that the compiler may use it to move
+/// integers in and out of vector registers.
 pub(super) struct Sse;
 
 // SAFETY: every method uses only SSE2, SSSE3, SSE4.1, AES-NI and PCLMULQDQ
@@ -65,20 +67,6 @@ unsafe impl Backend for Sse {
         unsafe {
             let s = _mm_aesenclast_si128(_mm_set1_epi32(w as i32), _mm_setzero_si128());
             _mm_cvtsi128_si32(s) as u32
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn clmul64(a: u64, b: u64) -> u128 {
-        // SAFETY: register-only.
-        unsafe {
-            let r = _mm_clmulepi64_si128::<0x00>(
-                _mm_cvtsi64_si128(a as i64),
-                _mm_cvtsi64_si128(b as i64),
-            );
-            let lo = _mm_cvtsi128_si64(r) as u64;
-            let hi = _mm_extract_epi64::<1>(r) as u64;
-            (u128::from(hi) << 64) | u128::from(lo)
         }
     }
 
@@ -162,7 +150,9 @@ unsafe impl Backend for Sse {
             // T = hi * 2^128 ^ mid * 2^64 ^ lo.
             let lo = _mm_xor_si128(acc[0], _mm_slli_si128::<8>(acc[1]));
             let hi = _mm_xor_si128(acc[2], _mm_srli_si128::<8>(acc[1]));
-            // Montgomery reduction, two folds by POLY (see `gcm::mont_mul`):
+            // Montgomery reduction: add `t0 * P` to cancel limb 0, then the
+            // same for the new limb 1 (`P = 2^128 + POLY * 2^64 + 1`); what is
+            // left is limbs 3 and 2. As two folds by POLY:
             //   v = t0 * POLY;  x = [t1 ^ v.lo, t0 ^ v.hi]
             //   w = x.low * POLY;  result = hi ^ swap(x) ^ w
             let poly = _mm_set_epi64x(0, POLY as i64);
@@ -298,12 +288,6 @@ unsafe impl<const VPCLMUL: bool> Backend for Vaes256<VPCLMUL> {
     unsafe fn sub_word(w: u32) -> u32 {
         // SAFETY: forwarded contract.
         unsafe { Sse::sub_word(w) }
-    }
-
-    #[inline(always)]
-    unsafe fn clmul64(a: u64, b: u64) -> u128 {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::clmul64(a, b) }
     }
 
     #[inline(always)]
