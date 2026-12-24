@@ -752,6 +752,61 @@ fn hello_from_source_port_zero_keeps_the_listener_ok() {
     assert!(results.iter().all(Result::is_ok), "{results:?}");
 }
 
+/// Destinations that fail for reasons of their own (port 0: EINVAL for a
+/// plain datagram too) are not GSO rejections: nine of them must not use
+/// up the engine's deny list and turn trains off for healthy peers.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn failing_destinations_do_not_turn_gso_off() {
+    let poll = Poll::new().unwrap();
+    let mut a = Engine::bind(poll.registry(), Token(1), ANY.parse().unwrap(), false).unwrap();
+    assert!(a.io_stats().gso_active, "kernel lacks UDP_SEGMENT");
+    let frame = vec![3u8; 6_000];
+    for k in 1..=9u8 {
+        let bad: SocketAddr = format!("127.0.0.{k}:0").parse().unwrap();
+        let id = a.add_session(bad, session_cfg(), None);
+        a.send_frame(Instant::now(), id, 0, Priority::Ref, &frame)
+            .expect("queued");
+        for _ in 0..4 {
+            let _ = a.service(Instant::now());
+        }
+        let st = a.io_stats();
+        println!(
+            "after bad dst {k}: rejects={} active={} dropped={:?}",
+            st.gso_rejects,
+            st.gso_active,
+            a.stats(id).map(|s| s.wire_dropped)
+        );
+        assert_eq!(st.gso_rejects, 0, "a failing destination is not a GSO rejection");
+        assert!(st.gso_active);
+        assert!(a.stats(id).unwrap().wire_dropped >= 5, "the frame's datagrams are dropped");
+    }
+    // A healthy destination still gets trains.
+    let sink = std::net::UdpSocket::bind(ANY).unwrap();
+    sink.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let good = a.add_session(sink.local_addr().unwrap(), session_cfg(), None);
+    let before = a.io_stats();
+    a.send_frame(Instant::now(), good, 0, Priority::Ref, &frame)
+        .expect("queued");
+    a.service(Instant::now()).unwrap();
+    let st = a.io_stats();
+    println!(
+        "healthy dst: sent={} trains={} active={}",
+        st.send_packets - before.send_packets,
+        st.gso_trains - before.gso_trains,
+        st.gso_active
+    );
+    assert!(st.gso_trains > before.gso_trains, "{st:?}");
+    let mut got = 0;
+    while sink.recv(&mut [0u8; 2048]).is_ok() {
+        got += 1;
+        if got == 5 {
+            break;
+        }
+    }
+    assert_eq!(got, 5);
+}
+
 /// Three callers on one listener, each sending the same frames.
 fn fan_in() -> (Poll, Engine, Engine, Vec<u32>) {
     let poll = Poll::new().unwrap();

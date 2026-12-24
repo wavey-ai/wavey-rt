@@ -912,8 +912,12 @@ pub struct EngineConfig {
     pub reuse_port: bool,
     /// Send runs of equal-size datagrams to one peer as UDP GSO trains
     /// (Linux 4.18+, one `UDP_SEGMENT` control message per train, no socket
-    /// option changes). Ignored where the kernel lacks it. A path that
-    /// rejects a train falls back to plain datagrams by itself.
+    /// option changes). Ignored where the kernel lacks it. A host whose
+    /// path refuses a train but takes the same datagrams singly gets plain
+    /// datagrams for the next minute, then a train is tried again; more
+    /// than eight such hosts at a time turn trains off for the whole
+    /// socket for that minute. A destination that fails for a plain
+    /// datagram as well is not counted against GSO.
     pub gso: bool,
     /// Most new sessions a listener sets up per [`Engine::service`] call.
     /// Further ClientHellos wait in a bounded queue and are taken up on the
@@ -980,9 +984,12 @@ pub struct EngineStats {
     pub gso_trains: u64,
     /// Datagrams that left inside a GSO train.
     pub gso_segments: u64,
-    /// Trains the kernel refused; each was resent as plain datagrams.
+    /// Trains the kernel refused for a destination that then took the same
+    /// datagrams singly (each was resent that way in the same send).
     pub gso_rejects: u64,
-    /// True while the engine still builds GSO trains.
+    /// True while the engine builds GSO trains: false where the kernel
+    /// lacks them, when turned off, and for a minute after more hosts
+    /// refused trains than the engine tracks one by one.
     pub gso_active: bool,
     /// Listener sessions created from a ClientHello.
     pub hello_accepted: u64,
@@ -2490,7 +2497,7 @@ impl Engine {
         let entries = &mut self.slots;
         let result = self.outbox.flush(
             now,
-            |packets| self.sender.submit(&self.sock, packets),
+            |packets| self.sender.submit(&self.sock, packets, now),
             |p, sent| {
                 let Some(e) = entries.get_mut(p.owner) else {
                     return;
