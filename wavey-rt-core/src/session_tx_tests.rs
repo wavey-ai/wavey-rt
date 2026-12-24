@@ -331,3 +331,242 @@ fn directions_are_built_on_first_use() {
     assert!(r.fec_recovered_slab.capacity() >= 4 * MAX_PAYLOAD_LEN);
     assert!(!r.snd.is_init());
 }
+
+// ---------------------------------------------------------------------------
+// Shared-payload slots
+// ---------------------------------------------------------------------------
+
+fn payload_bytes(d: &[u8]) -> &[u8] {
+    &d[MEDIA_HDR_LEN..]
+}
+
+#[test]
+fn a_shared_frame_takes_one_handle_and_no_payload_chunk() {
+    let mut s = Session::new(clear_cfg(1024));
+    let bytes: Vec<u8> = (0..10 * 1316 + 5).map(|i| (i % 253) as u8).collect();
+    let h = SharedPayload::from_vec(bytes.clone());
+    assert_eq!(s.send_frame_shared(7, 1, Priority::Idr, &h), Some(11));
+    assert_eq!(h.handle_count(), 2, "one clone for 11 fragments");
+    assert_eq!(s.snd.runs.len(), 1);
+    assert_eq!(live_storage(&s), (1, 0), "slot block only, no payload chunk");
+    let pkts = drain(&mut s, 7);
+    assert_eq!(pkts.len(), 11);
+    for (i, p) in pkts.iter().enumerate() {
+        let lo = i * 1316;
+        assert_eq!(payload_bytes(p), &bytes[lo..(lo + 1316).min(bytes.len())]);
+    }
+    // Partial ACK keeps the handle; the full ACK releases it.
+    let mut fb = feedback(1, 100, 10, 9, &[]);
+    assert!(s.on_datagram(100, &mut fb));
+    assert_eq!(h.handle_count(), 2);
+    let mut fb = feedback(2, 200, 11, 10, &[]);
+    assert!(s.on_datagram(200, &mut fb));
+    assert_eq!(h.handle_count(), 1);
+    assert!(s.snd.runs.is_empty());
+    assert_eq!(live_storage(&s), (0, 0));
+}
+
+#[test]
+fn back_to_back_units_share_one_run_and_others_open_their_own() {
+    let mut s = Session::new(clear_cfg(1024));
+    let batch = SharedPayload::from_vec((0..6000u32).map(|i| i as u8).collect());
+    let unit = |s: &mut Session, r: Range<usize>| {
+        s.try_send_unit_shared(0, 0, 0, 1, Priority::Ref, &batch, r).unwrap()
+    };
+    // Three full units and a short tail, back to back: one run.
+    unit(&mut s, 0..1000);
+    unit(&mut s, 1000..2000);
+    unit(&mut s, 2000..3000);
+    unit(&mut s, 3000..3400);
+    assert_eq!((s.snd.runs.len(), batch.handle_count()), (1, 2));
+    // The short unit closed the run: the next contiguous unit opens another.
+    unit(&mut s, 3400..4400);
+    assert_eq!(s.snd.runs.len(), 2);
+    // A gap, a longer unit, and a rewind each open a run.
+    unit(&mut s, 4500..5500);
+    assert_eq!(s.snd.runs.len(), 3);
+    unit(&mut s, 0..1200);
+    assert_eq!(s.snd.runs.len(), 4);
+    unit(&mut s, 1200..2400);
+    assert_eq!(s.snd.runs.len(), 4, "continues the 1200-byte run");
+    // A different handle to the same bytes is a different run.
+    let other = SharedPayload::from_vec(batch.as_slice().to_vec());
+    s.try_send_unit_shared(0, 0, 0, 1, Priority::Ref, &other, 2400..3600)
+        .unwrap();
+    assert_eq!(s.snd.runs.len(), 5);
+    // A copied unit in between breaks continuity too.
+    s.try_send_unit(0, 0, 0, 1, Priority::Ref, &[0xAA; 64]).unwrap();
+    s.try_send_unit_shared(0, 0, 0, 1, Priority::Ref, &other, 3600..4800)
+        .unwrap();
+    assert_eq!(s.snd.runs.len(), 6);
+    // Zero-length units are legal and coalesce among themselves.
+    unit(&mut s, 10..10);
+    unit(&mut s, 10..10);
+    assert_eq!(s.snd.runs.len(), 7);
+
+    let want: Vec<Range<usize>> = vec![
+        0..1000,
+        1000..2000,
+        2000..3000,
+        3000..3400,
+        3400..4400,
+        4500..5500,
+        0..1200,
+        1200..2400,
+        2400..3600,
+    ];
+    let pkts = drain(&mut s, 0);
+    assert_eq!(pkts.len(), 13);
+    for (p, r) in pkts.iter().zip(&want) {
+        assert_eq!(payload_bytes(p), &batch.as_slice()[r.clone()]);
+    }
+    assert_eq!(payload_bytes(&pkts[9]), &[0xAA; 64]);
+    assert_eq!(payload_bytes(&pkts[10]), &batch.as_slice()[3600..4800]);
+    assert!(payload_bytes(&pkts[11]).is_empty() && payload_bytes(&pkts[12]).is_empty());
+
+    let mut fb = feedback(1, 50, 13, 12, &[]);
+    assert!(s.on_datagram(50, &mut fb));
+    assert_eq!((batch.handle_count(), other.handle_count()), (1, 1));
+}
+
+#[test]
+fn run_tags_wrap_without_mixing_up_buffers() {
+    let mut s = Session::new(clear_cfg(256));
+    s.ensure_snd_init();
+    // Park the cyclic tag just below its wrap point.
+    s.snd.run_front_tag = (RUN_TAGS - 3) as u16;
+    let mut now = 10u64;
+    let mut acked = 0u32;
+    let mut live: VecDeque<(SharedPayload, Vec<u8>)> = VecDeque::new();
+    for f in 0..40u32 {
+        let bytes: Vec<u8> = (0..2 * 1316 + 9).map(|i| (i as u32 ^ (f * 131)) as u8).collect();
+        let h = SharedPayload::from_vec(bytes.clone());
+        assert_eq!(s.send_frame_shared(now, f, Priority::Ref, &h), Some(3));
+        live.push_back((h, bytes));
+        let pkts = drain(&mut s, now);
+        let (_, newest) = live.back().unwrap();
+        // (An RTT-sync probe may precede the media, so look at the last one.)
+        assert_eq!(payload_bytes(pkts.last().unwrap()), &newest[2632..]);
+        // Keep four frames unacknowledged so several runs are live at the wrap.
+        if live.len() > 4 {
+            acked += 3;
+            let mut fb = feedback(f + 1, now, acked, acked.wrapping_sub(1), &[]);
+            assert!(s.on_datagram(now, &mut fb));
+            let (h, _) = live.pop_front().unwrap();
+            assert_eq!(h.handle_count(), 1);
+        }
+        // Every live frame is still retransmitted from its own buffer.
+        for (k, (h, bytes)) in live.iter().enumerate() {
+            assert_eq!(h.handle_count(), 2);
+            let seq = acked + k as u32 * 3 + 1;
+            let mut buf = [0u8; MAX_DATAGRAM_LEN];
+            let (_, n) = s.emit_source(now, seq, true, Priority::Ref, &mut buf).unwrap();
+            assert_eq!(payload_bytes(&buf[..n]), &bytes[1316..2632]);
+        }
+        now += 1_000;
+    }
+    assert!((s.snd.run_front_tag as u32) < 64, "tag wrapped: {}", s.snd.run_front_tag);
+}
+
+#[test]
+fn shared_sends_fall_back_to_copying_when_the_run_table_is_full() {
+    let mut s = Session::new(clear_cfg(131_072));
+    let mut handles = Vec::new();
+    // One distinct handle per unit: every unit opens a run.
+    for i in 0..MAX_SHARED_RUNS as u32 {
+        let h = SharedPayload::from_vec(vec![i as u8; 3]);
+        s.try_send_unit_shared(0, i, 0, 1, Priority::Ref, &h, 0..3).unwrap();
+        handles.push(h);
+    }
+    assert_eq!(s.snd.runs.len(), MAX_SHARED_RUNS);
+    let extra = SharedPayload::from_vec(vec![0xC3; 2000]);
+    let seq = s
+        .try_send_unit_shared(0, 9, 0, 1, Priority::Ref, &extra, 100..400)
+        .unwrap();
+    assert_eq!(s.send_frame_shared(0, 10, Priority::Ref, &extra), Some(2));
+    assert_eq!(extra.handle_count(), 1, "copied, not referenced");
+    assert_eq!(s.snd.runs.len(), MAX_SHARED_RUNS);
+    let slot = *s.snd.get(seq as usize).unwrap();
+    assert_eq!(slot.run, 0);
+    assert_eq!(s.snd.payload_of(seq as usize, slot.run, seq, 300).unwrap(), &[0xC3; 300]);
+    // The last shared unit and the copied ones all read back correctly.
+    let last = MAX_SHARED_RUNS as u32 - 1;
+    let slot = *s.snd.get(last as usize).unwrap();
+    assert_eq!(
+        s.snd.payload_of(last as usize, slot.run, last, 3).unwrap(),
+        &[last as u8; 3]
+    );
+    drop(s);
+    assert!(handles.iter().all(|h| h.handle_count() == 1));
+}
+
+#[test]
+fn copied_and_shared_slots_share_a_span_and_release_together() {
+    let mut s = Session::new(clear_cfg(64));
+    let h = SharedPayload::from_vec(vec![0x11; 700]);
+    let mut seq = 0u32;
+    // 300 packets through a 64-slot ring, alternating APIs every packet.
+    for round in 0..100u32 {
+        s.try_send_unit(round as u64, round, 0, 1, Priority::Ref, &[round as u8; 90])
+            .unwrap();
+        s.try_send_unit_shared(round as u64, round, 0, 1, Priority::Ref, &h, 100..300)
+            .unwrap();
+        s.send_frame(round as u64, round, Priority::Ref, &[0x77; 50]).unwrap();
+        let pkts = drain(&mut s, round as u64);
+        assert_eq!(payload_bytes(&pkts[0]), &[round as u8; 90]);
+        assert_eq!(payload_bytes(&pkts[1]), &[0x11; 200]);
+        assert_eq!(payload_bytes(&pkts[2]), &[0x77; 50]);
+        // While anything in a span is live it holds one block and one chunk.
+        let (blocks, data) = live_storage(&s);
+        assert!(blocks >= 1 && data >= 1 && blocks <= 2 && data <= 2);
+        assert_eq!(h.handle_count(), 2);
+        seq += 3;
+        let mut fb = feedback(round + 1, round as u64, seq, seq - 1, &[]);
+        assert!(s.on_datagram(round as u64, &mut fb));
+        assert_eq!(live_storage(&s), (0, 0));
+        assert_eq!(h.handle_count(), 1);
+        drain(&mut s, round as u64);
+    }
+}
+
+#[test]
+fn coded_repairs_read_shared_and_copied_sources_alike() {
+    // The same five packets queued three ways give the same repair symbol.
+    let data: Vec<u8> = (0..5 * 200).map(|i| (i * 7) as u8).collect();
+    let mut symbols = Vec::new();
+    for mode in 0..3 {
+        let mut s = Session::new(SessionConfig {
+            max_payload: 200,
+            ..clear_cfg(64)
+        });
+        let h = SharedPayload::from_vec(data.clone());
+        match mode {
+            0 => assert_eq!(s.send_frame(5, 3, Priority::Ref, &data), Some(5)),
+            1 => assert_eq!(s.send_frame_shared(5, 3, Priority::Ref, &h), Some(5)),
+            _ => {
+                for i in 0..5u16 {
+                    let r = i as usize * 200..(i as usize + 1) * 200;
+                    if i % 2 == 0 {
+                        s.try_send_unit_shared(5, 3, i, 5, Priority::Ref, &h, r).unwrap();
+                    } else {
+                        s.try_send_unit(5, 3, i, 5, Priority::Ref, &data[r]).unwrap();
+                    }
+                }
+            }
+        }
+        drain(&mut s, 5);
+        let job = PendingRepair {
+            due_us: 6,
+            win_base: 0,
+            win_len: 5,
+            seed: 99,
+            reactive: true,
+            priority: Priority::Ref,
+        };
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        let (_, n) = s.emit_repair(6, job, &mut buf).unwrap();
+        symbols.push(buf[..n].to_vec());
+    }
+    assert_eq!(symbols[0], symbols[1]);
+    assert_eq!(symbols[0], symbols[2]);
+}

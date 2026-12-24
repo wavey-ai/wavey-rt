@@ -9,6 +9,7 @@
 use crate::crypto::{SessionCrypto, AEAD_TAG_LEN};
 use crate::fec::{encode_repair, seq_lt, FecDecoder, SourceMeta, MAX_PAYLOAD_LEN, MAX_SYMBOL_LEN};
 use crate::pacer::{Pacer, DEFAULT_QUANTUM_US};
+use crate::payload::SharedPayload;
 use crate::path::{PathManager, PathPolicy};
 use crate::rtt::{PlayoutClock, RttEstimator};
 use crate::wire::{
@@ -16,6 +17,7 @@ use crate::wire::{
     DEFAULT_MTU_PAYLOAD, MAX_FEEDBACK_NAKS, MEDIA_HDR_LEN,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 
 /// Default ring buffer slots (power of 2; holds ~680 ms at 160 Mbit/s or ~1.35 s at 80 Mbit/s).
 pub const DEFAULT_RING_SLOTS: usize = 16_384;
@@ -387,7 +389,9 @@ pub struct SessionStats {
 
 /// One sender ring slot: 32 bytes, two per cache line (was 48).
 ///
-/// Occupancy is not stored here: it is one bit per slot in [`SndRing::occ`], so
+/// The payload bytes live either in the session's private chunk (`run == 0`,
+/// the copying API) or in a caller-owned [`SharedPayload`] described by a
+/// [`SharedRun`] (`run != 0`). Occupancy is not stored here: it is one bit per slot in [`SndRing::occ`], so
 /// a cumulative ACK clears whole 64-slot words without touching the slots.
 /// The fields the wire needs that used to be stored twice are derived:
 /// `payload_len == len()`, `timestamp_us == origin_us as u32`, and the old
@@ -404,6 +408,9 @@ struct SndSlot {
     /// `data_len << 4 | priority << 2 | rexmit_queued << 1 | rexmitted`
     /// (`data_len <= MAX_PAYLOAD_LEN = 1456` fits the 12 high bits).
     bits: u16,
+    /// `0`: payload is in the private chunk. Otherwise `1 +` the cyclic tag of
+    /// the [`SharedRun`] that holds it (see [`SndRing::run_pos`]).
+    run: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<SndSlot>() == 32);
@@ -418,6 +425,7 @@ impl SndSlot {
         frag_idx: 0,
         frag_count: 0,
         bits: 0,
+        run: 0,
     };
     const REXMITTED: u16 = 1;
     const REXMIT_QUEUED: u16 = 2;
@@ -441,6 +449,7 @@ impl SndSlot {
             frag_idx,
             frag_count,
             bits: ((len as u16) << 4) | ((priority as u16) << 2),
+            run: 0,
         }
     }
 
@@ -498,12 +507,34 @@ const SND_BLOCK_POOL_MAX: usize = 8;
 /// Recycled payload chunks kept per session (92 KiB each; same cap as `SlabRing`).
 const SND_DATA_POOL_MAX: usize = 128;
 
+/// Cyclic tag space for shared runs: a slot stores `tag + 1` in 16 bits.
+const RUN_TAGS: u32 = u16::MAX as u32;
+/// Most shared runs a session references at once. Beyond this (only reachable
+/// with a ring of more than 65,536 slots filled one buffer per packet) shared
+/// sends fall back to copying into the private chunk.
+const MAX_SHARED_RUNS: usize = RUN_TAGS as usize - 1;
+
+/// A run of consecutive sequence numbers whose payloads sit back to back in one
+/// shared buffer: packet `first_seq + i` starts at `base + i * stride`. Every
+/// packet but the last is exactly `stride` bytes, so a whole frame (or a batch
+/// of equal-sized units) costs one handle clone, not one per packet.
+struct SharedRun {
+    buf: SharedPayload,
+    base: usize,
+    stride: u32,
+    first_seq: u32,
+    last_seq: u32,
+    /// Every packet so far is exactly `stride` long (another may be appended).
+    full: bool,
+}
+
 /// Storage for one 64-slot span of the send ring. Both halves are absent while
 /// no slot of the span is occupied.
 #[derive(Default)]
 struct SndChunk {
     slots: Option<Box<SlotBlock>>,
-    /// Private payload bytes (`SLOT_STRIDE` per slot).
+    /// Private payload bytes (`SLOT_STRIDE` per slot); absent while every
+    /// occupied slot of the span references a shared buffer.
     data: Option<Box<DataChunk>>,
 }
 
@@ -520,8 +551,14 @@ struct SndRing {
     /// One bit per slot; `occ[c] != 0` implies `chunks[c].slots.is_some()`.
     occ: Vec<u64>,
     chunks: Vec<SndChunk>,
+    // Boxed on purpose: blocks move between the table and the pool by pointer.
+    #[allow(clippy::vec_box)]
     block_pool: Vec<Box<SlotBlock>>,
     data_pool: Vec<Box<DataChunk>>,
+    /// Shared buffers referenced by live slots, in sequence order.
+    runs: VecDeque<SharedRun>,
+    /// Cyclic tag (`0..RUN_TAGS`) of `runs.front()`.
+    run_front_tag: u16,
 }
 
 impl SndRing {
@@ -531,6 +568,8 @@ impl SndRing {
             chunks: Vec::new(),
             block_pool: Vec::new(),
             data_pool: Vec::new(),
+            runs: VecDeque::new(),
+            run_front_tag: 0,
         }
     }
 
@@ -618,12 +657,132 @@ impl SndRing {
         self.occ[ci] |= 1u64 << si;
     }
 
+    /// Stores `slot` at `idx`; its payload stays in the shared run it names.
+    #[inline]
+    fn put_shared(&mut self, idx: usize, slot: SndSlot) {
+        let ci = idx >> CHUNK_SHIFT;
+        let si = idx & CHUNK_MASK;
+        let block_pool = &mut self.block_pool;
+        let block = self.chunks[ci]
+            .slots
+            .get_or_insert_with(|| block_pool.pop().unwrap_or_else(Self::new_block));
+        block[si] = slot;
+        self.occ[ci] |= 1u64 << si;
+    }
+
     /// The private payload bytes of the occupied slot at `idx`.
     #[inline]
     fn payload(&self, idx: usize, len: usize) -> Option<&[u8]> {
         let data = self.chunks.get(idx >> CHUNK_SHIFT)?.data.as_deref()?;
         let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
         data.get(off..off + len)
+    }
+
+    /// The payload of the occupied slot at `idx`, wherever it lives. `run`,
+    /// `seq` and `len` are that slot's fields.
+    #[inline]
+    fn payload_of(&self, idx: usize, run: u16, seq: u32, len: usize) -> Option<&[u8]> {
+        if run == 0 {
+            self.payload(idx, len)
+        } else {
+            self.shared_payload(run, seq, len)
+        }
+    }
+
+    /// Position in `runs` of the run a slot's `run` field (`tag + 1`) names.
+    #[inline]
+    fn run_pos(&self, run: u16) -> usize {
+        let tag = run as u32 - 1;
+        let front = self.run_front_tag as u32;
+        (if tag >= front {
+            tag - front
+        } else {
+            tag + RUN_TAGS - front
+        }) as usize
+    }
+
+    #[inline]
+    fn shared_payload(&self, run: u16, seq: u32, len: usize) -> Option<&[u8]> {
+        let r = self.runs.get(self.run_pos(run))?;
+        let n = seq.wrapping_sub(r.first_seq);
+        if n > r.last_seq.wrapping_sub(r.first_seq) {
+            return None;
+        }
+        let off = r.base + n as usize * r.stride as usize;
+        r.buf.as_slice().get(off..off + len)
+    }
+
+    /// The slot `run` value for a run pushed at the back of `runs` now.
+    #[inline]
+    fn back_run_field(&self, pos: usize) -> u16 {
+        ((self.run_front_tag as u32 + pos as u32) % RUN_TAGS) as u16 + 1
+    }
+
+    /// Opens a run for `count >= 1` packets starting at `first_seq`, laid out
+    /// `stride` bytes apart from `base` in `buf`. `None` when the run table is
+    /// full (the caller then copies instead).
+    #[inline]
+    fn open_run(
+        &mut self,
+        buf: &SharedPayload,
+        base: usize,
+        stride: usize,
+        first_seq: u32,
+        count: u32,
+        full: bool,
+    ) -> Option<u16> {
+        if self.runs.len() >= MAX_SHARED_RUNS {
+            return None;
+        }
+        let field = self.back_run_field(self.runs.len());
+        self.runs.push_back(SharedRun {
+            buf: buf.clone(),
+            base,
+            stride: stride as u32,
+            first_seq,
+            last_seq: first_seq.wrapping_add(count - 1),
+            full,
+        });
+        Some(field)
+    }
+
+    /// The run for one unit at `seq` holding `buf[start..start + len]`:
+    /// extends the newest run when the unit continues it (same handle, next
+    /// sequence, next offset, no longer than the stride), else opens a run.
+    #[inline]
+    fn run_for_unit(
+        &mut self,
+        seq: u32,
+        buf: &SharedPayload,
+        start: usize,
+        len: usize,
+    ) -> Option<u16> {
+        if let Some(back) = self.runs.back_mut() {
+            let n = seq.wrapping_sub(back.first_seq) as usize;
+            if back.full
+                && back.last_seq.wrapping_add(1) == seq
+                && len <= back.stride as usize
+                && start == back.base + n * back.stride as usize
+                && SharedPayload::ptr_eq(&back.buf, buf)
+            {
+                back.last_seq = seq;
+                back.full = len == back.stride as usize;
+                return Some(self.back_run_field(self.runs.len() - 1));
+            }
+        }
+        self.open_run(buf, start, len, seq, 1, true)
+    }
+
+    /// Drops the handles of runs wholly below the ring floor `snd_first`.
+    #[inline]
+    fn release_runs(&mut self, snd_first: u32) {
+        while let Some(front) = self.runs.front() {
+            if !seq_lt(front.last_seq, snd_first) {
+                break;
+            }
+            self.runs.pop_front();
+            self.run_front_tag = ((self.run_front_tag as u32 + 1) % RUN_TAGS) as u16;
+        }
     }
 
     /// Returns a span's storage to the pools once its last slot is released.
@@ -1213,6 +1372,160 @@ impl Session {
         Ok(seq)
     }
 
+    /// Queues a complete frame whose bytes stay in `payload`: nothing is copied
+    /// into this session. Fragmentation, sequence numbers and every datagram
+    /// this session later emits (first transmission, retransmits, coded
+    /// repairs, path duplicates) are byte-identical to
+    /// [`send_frame`](Self::send_frame) with the same bytes.
+    ///
+    /// The session keeps one clone of the handle until every fragment has been
+    /// acknowledged or reclaimed, so the same `payload` can be handed to any
+    /// number of sessions (see [`SharedPayload`] for sessions on several
+    /// threads). Returns the number of fragments queued, or `None` if the send
+    /// buffer lacks space or the frame exceeds 65535 fragments.
+    pub fn send_frame_shared(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        priority: Priority,
+        payload: &SharedPayload,
+    ) -> Option<usize> {
+        self.send_frame_shared_range(now_us, frame_id, priority, payload, 0..payload.len())
+    }
+
+    /// [`send_frame_shared`](Self::send_frame_shared) for a frame that is the
+    /// byte `range` of a larger shared buffer (for example one frame of an
+    /// ingest batch). `None` also when `range` is not inside the buffer.
+    pub fn send_frame_shared_range(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        priority: Priority,
+        payload: &SharedPayload,
+        range: Range<usize>,
+    ) -> Option<usize> {
+        let total = payload.as_slice().get(range.clone())?.len();
+        self.ensure_snd_init();
+        let mtu = self.cfg.max_payload;
+        let frag_count = total.max(1).div_ceil(mtu);
+        if frag_count > u16::MAX as usize {
+            return None;
+        }
+        let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
+        if used + frag_count >= self.ring_slots {
+            self.reclaim_expired_send(now_us);
+            let used2 = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
+            if used2 + frag_count >= self.ring_slots {
+                return None;
+            }
+        }
+        let last_len = total - (frag_count - 1) * mtu;
+        let Some(run) = self.snd.open_run(
+            payload,
+            range.start,
+            mtu,
+            self.snd_next_seq,
+            frag_count as u32,
+            last_len == mtu,
+        ) else {
+            return self.send_frame(now_us, frame_id, priority, &payload.as_slice()[range]);
+        };
+        for frag_idx in 0..frag_count {
+            let len = if frag_idx + 1 == frag_count { last_len } else { mtu };
+            let seq = self.snd_next_seq;
+            self.snd_next_seq = seq.wrapping_add(1);
+            let mut slot = SndSlot::fresh(
+                seq,
+                now_us,
+                frame_id,
+                frag_idx as u16,
+                frag_count as u16,
+                len,
+                priority,
+            );
+            slot.run = run;
+            self.snd.put_shared((seq as usize) & self.snd_mask, slot);
+        }
+        Some(frag_count)
+    }
+
+    /// [`try_send_unit_shared`](Self::try_send_unit_shared) returning `None`
+    /// on any error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_unit_shared(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        priority: Priority,
+        payload: &SharedPayload,
+        range: Range<usize>,
+    ) -> Option<u32> {
+        self.try_send_unit_shared(
+            now_us, frame_id, frag_idx, frag_count, priority, payload, range,
+        )
+        .ok()
+    }
+
+    /// Queues exactly one fragment whose bytes are `payload[range]`, without
+    /// copying them. The datagrams emitted are byte-identical to
+    /// [`try_send_unit`](Self::try_send_unit) with the same bytes.
+    ///
+    /// Consecutive units that sit back to back in one buffer (each as long as
+    /// the first, except the last) share a single clone of the handle, so a
+    /// relay that packs an ingest batch into one buffer pays one reference
+    /// count per frame per session, not one per packet. Units that do not
+    /// continue the previous one simply take their own clone.
+    ///
+    /// Errors: [`SendError::InvalidFragment`] also when `range` is not inside
+    /// the buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_send_unit_shared(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        priority: Priority,
+        payload: &SharedPayload,
+        range: Range<usize>,
+    ) -> Result<u32, SendError> {
+        self.ensure_snd_init();
+        let Some(len) = payload.as_slice().get(range.clone()).map(<[u8]>::len) else {
+            return Err(SendError::InvalidFragment);
+        };
+        if len > self.cfg.max_payload {
+            return Err(SendError::TooLarge);
+        }
+        if frag_idx >= frag_count {
+            return Err(SendError::InvalidFragment);
+        }
+        let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
+        if used + 1 >= self.ring_slots {
+            self.reclaim_expired_send(now_us);
+            if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.ring_slots {
+                return Err(SendError::Full);
+            }
+        }
+        let seq = self.snd_next_seq;
+        let Some(run) = self.snd.run_for_unit(seq, payload, range.start, len) else {
+            return self.try_send_unit(
+                now_us,
+                frame_id,
+                frag_idx,
+                frag_count,
+                priority,
+                &payload.as_slice()[range],
+            );
+        };
+        self.snd_next_seq = seq.wrapping_add(1);
+        let mut slot = SndSlot::fresh(seq, now_us, frame_id, frag_idx, frag_count, len, priority);
+        slot.run = run;
+        self.snd.put_shared((seq as usize) & self.snd_mask, slot);
+        Ok(seq)
+    }
+
     fn reclaim_expired_send(&mut self, now_us: u64) {
         if !self.snd.is_init() {
             return;
@@ -1227,6 +1540,7 @@ impl Session {
             }
             self.snd_first = self.snd_first.wrapping_add(1);
         }
+        self.snd.release_runs(self.snd_first);
     }
 
     /// Computes target proactive FEC rate in parts-per-million (`0..=1_600_000`).
@@ -1633,6 +1947,7 @@ impl Session {
             return None;
         }
         let plen = slot.len();
+        let run = slot.run;
         let tag_len = if self.cfg.crypto.is_some() {
             AEAD_TAG_LEN
         } else {
@@ -1670,7 +1985,7 @@ impl Session {
             frag_count: meta.frag_count,
         };
         hdr.encode(out)?;
-        let plain = self.snd.payload(idx, plen)?;
+        let plain = self.snd.payload_of(idx, run, seq, plen)?;
 
         if let Some(crypto) = &self.cfg.crypto {
             let mut aad = [0u8; MEDIA_HDR_LEN];
@@ -1788,7 +2103,7 @@ impl Session {
                 let idx = (seq as usize) & snd_mask;
                 let s = snd.get(idx)?;
                 if s.seq == seq {
-                    Some((s.meta(), snd.payload(idx, s.len())?))
+                    Some((s.meta(), snd.payload_of(idx, s.run, seq, s.len())?))
                 } else {
                     None
                 }
@@ -2747,6 +3062,7 @@ impl Session {
             self.snd
                 .clear_range(self.snd_first as usize, acked as usize, self.snd_mask);
             self.snd_first = self.snd_first.wrapping_add(acked);
+            self.snd.release_runs(self.snd_first);
         }
         if self.snd_first == self.snd_next_new {
             self.snd_tail_open = false;

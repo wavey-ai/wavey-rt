@@ -14,6 +14,7 @@ pub mod fec;
 pub mod gf256;
 pub mod pacer;
 pub mod path;
+pub mod payload;
 pub mod rtt;
 pub mod session;
 pub mod wire;
@@ -26,6 +27,7 @@ pub use crypto::{
 };
 pub use fec::{FecDecoder, SourceMeta};
 pub use path::{PathManager, PathPolicy};
+pub use payload::SharedPayload;
 pub use session::{
     DeliveredPacket, DeliveryMode, FecMode, OptimizeFor, SendError, Session, SessionConfig,
     SessionStats,
