@@ -748,6 +748,10 @@ fn hello_from_source_port_zero_keeps_the_listener_ok() {
     }
     let accepted = lst.pop_accepted();
     println!("hello from port 0: service results={results:?} accepted={accepted:?}");
+    if lst.io_stats().recv_packets == 0 {
+        println!("skipped: this host does not deliver a datagram from source port 0");
+        return;
+    }
     assert!(accepted.is_some(), "the hello was read and accepted");
     assert!(results.iter().all(Result::is_ok), "{results:?}");
 }

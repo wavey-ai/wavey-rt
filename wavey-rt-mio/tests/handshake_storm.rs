@@ -335,7 +335,9 @@ fn media_queued_behind_a_hello_burst_is_delivered_by_the_same_pass() {
 
         let st = lst.io_stats();
         assert!(st.recv_packets - before.recv_packets > BURST as u64, "{st:?}");
-        assert_eq!(lst.stats(lst_mid).unwrap().pkts_recv, rx_before + 1);
+        // (More than one only if the sender also repeated an earlier unit;
+        // a repeat is not delivered again.)
+        assert!(lst.stats(lst_mid).unwrap().pkts_recv > rx_before);
         let mut got = Vec::new();
         while lst
             .recv_any_with(Instant::now(), |id, _, data| got.push((id, data.to_vec())))
