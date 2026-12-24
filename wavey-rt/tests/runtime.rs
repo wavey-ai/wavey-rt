@@ -1,0 +1,643 @@
+//! `wavey_rt::Runtime` over loopback: shards on one port, shared-payload
+//! sends and broadcasts, coalesced wake-ups, listening, placement.
+//!
+//! Nothing here asserts a tight time: deadlines are tens of seconds and
+//! only decide when a stalled run is declared failed.
+
+use mio::{Events, Poll, Token};
+use std::collections::HashMap;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use wavey_rt::{
+    FecMode, FrameReassembler, Priority, ReassembledObject, Runtime, RuntimeConfig, SessionConfig,
+    SessionCrypto,
+};
+use wavey_rt_mio::Engine;
+
+const GENEROUS: Duration = Duration::from_secs(40);
+
+fn local() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+/// A receiving engine driven by the test thread, with every session's
+/// frames reassembled and kept in arrival order.
+struct Edge {
+    poll: Poll,
+    events: Events,
+    eng: Engine,
+    reasm: FrameReassembler,
+    frames: HashMap<u32, Vec<ReassembledObject>>,
+}
+
+impl Edge {
+    fn new() -> Self {
+        let poll = Poll::new().unwrap();
+        let eng = Engine::bind(poll.registry(), Token(1), local(), false).unwrap();
+        Self {
+            poll,
+            events: Events::with_capacity(256),
+            eng,
+            reasm: FrameReassembler::new(4096),
+            frames: HashMap::new(),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.eng.local_addr()
+    }
+
+    /// One service pass, delivery of everything ready, and a short wait.
+    fn pump(&mut self) {
+        let now = Instant::now();
+        let _ = self.eng.service(now);
+        let (reasm, frames) = (&mut self.reasm, &mut self.frames);
+        while self.eng.drain_ready(now, 64, usize::MAX, |cid, meta, data| {
+            if let Some(obj) = reasm.push(meta, data) {
+                frames.entry(cid).or_default().push(obj);
+            }
+        }) != 0
+        {}
+        let _ = self.poll.poll(&mut self.events, Some(Duration::from_millis(1)));
+    }
+
+    fn pump_until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + GENEROUS;
+        while !done(self) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            self.pump();
+        }
+    }
+
+    fn count(&self, cid: u32) -> usize {
+        self.frames.get(&cid).map_or(0, Vec::len)
+    }
+}
+
+fn pattern(session: u32, frame: u32, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u32).wrapping_mul(31).wrapping_add(session * 7 + frame * 13) as u8)
+        .collect()
+}
+
+/// Pure ARQ with a long playout budget: a lost datagram is recovered only
+/// if the receiver's NAK reaches the session that sent it.
+fn arq(peer_conn_id: u32) -> SessionConfig {
+    SessionConfig {
+        peer_conn_id,
+        latency_us: 1_500_000,
+        fec_mode: FecMode::Off,
+        ring_slots: 2_048,
+        ..SessionConfig::default()
+    }
+}
+
+/// Forwards runtime -> edge, dropping every `drop_every`-th datagram, and
+/// edge -> runtime untouched. Returns the proxy's address.
+fn lossy_proxy(
+    runtime: SocketAddr,
+    edge: SocketAddr,
+    drop_every: u64,
+    stop: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+) -> (SocketAddr, thread::JoinHandle<()>) {
+    let sock = UdpSocket::bind(local()).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let addr = sock.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let mut seen = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if from == edge {
+                let _ = sock.send_to(&buf[..n], runtime);
+            } else {
+                seen += 1;
+                if seen % drop_every == 0 {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let _ = sock.send_to(&buf[..n], edge);
+                }
+            }
+        }
+    });
+    (addr, handle)
+}
+
+/// Four shards on ONE port, sixteen sessions spread over them, one datagram
+/// in nine lost on the way out and no FEC: every frame of every session
+/// must still arrive, which takes each session's NAKs reaching the shard
+/// that owns the session. The kernel does that steering on Linux; elsewhere
+/// (macOS) the shard that reads a datagram forwards it to its owner.
+///
+/// Before the shards shared a `ShardGroup` this could not pass: with a
+/// fixed port the kernel handed each datagram to whichever socket it liked
+/// (on macOS: all of them to one), the other shards' sessions never saw an
+/// ACK or a NAK and retransmitted nothing.
+#[test]
+fn four_shards_on_one_port_recover_loss_on_every_session() {
+    const SESSIONS: u32 = 16;
+    const FRAMES: u32 = 12;
+    const LEN: usize = 8_000;
+
+    let rt = Runtime::bind(local(), 4).unwrap();
+    assert_eq!(rt.shard_count(), 4);
+    let rt_addr = rt.local_addr();
+    for shard in 0..4 {
+        assert_eq!(rt.shard_addr(shard), Some(rt_addr), "one port for all shards");
+    }
+
+    let mut edge = Edge::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicU64::new(0));
+    let (proxy, proxy_thread) =
+        lossy_proxy(rt_addr, edge.addr(), 9, stop.clone(), dropped.clone());
+
+    // (shard, runtime-side id, edge-side id)
+    let mut sessions = Vec::new();
+    for i in 0..SESSIONS {
+        let edge_id = 1_000 + i;
+        let (shard, id) = match i % 3 {
+            // The caller names the shard.
+            0 => {
+                let shard = (i as usize / 3) % 4;
+                (shard, rt.add_session(shard, proxy, arq(edge_id)))
+            }
+            // The runtime picks the least-loaded shard.
+            1 => rt.add_session_balanced(proxy, arq(edge_id)).unwrap(),
+            // The caller names the connection id; its owner follows from it.
+            _ => {
+                let id = 0x00C0_FFEE + i * 7;
+                let shard = rt.add_session_with_id(id, proxy, arq(edge_id)).unwrap();
+                assert_eq!(shard, rt.shard_of(id));
+                (shard, id)
+            }
+        };
+        assert_eq!(rt.shard_of(id), shard, "id {id:#x} is steered to its shard");
+        edge.eng.add_session(proxy, arq(id), Some(edge_id));
+        sessions.push((shard, id, edge_id));
+    }
+    let used: std::collections::HashSet<usize> = sessions.iter().map(|s| s.0).collect();
+    assert_eq!(used.len(), 4, "sessions on every shard");
+
+    for frame in 0..FRAMES {
+        for (i, &(shard, id, _)) in sessions.iter().enumerate() {
+            assert!(rt.try_send_frame(
+                shard,
+                id,
+                frame,
+                Priority::Ref,
+                pattern(i as u32, frame, LEN)
+            ));
+        }
+        for _ in 0..5 {
+            edge.pump();
+        }
+    }
+
+    edge.pump_until("every frame on every session", |e| {
+        sessions.iter().all(|s| e.count(s.2) >= FRAMES as usize)
+    });
+    assert!(dropped.load(Ordering::Relaxed) > 50, "the proxy dropped datagrams");
+
+    let mut rexmit = 0;
+    let (mut forwarded, mut received) = (0, 0);
+    for (i, &(shard, id, edge_id)) in sessions.iter().enumerate() {
+        let got = &edge.frames[&edge_id];
+        assert_eq!(got.len(), FRAMES as usize, "session {i}");
+        for (frame, obj) in got.iter().enumerate() {
+            assert_eq!(obj.frame_id, frame as u32, "session {i} order");
+            assert_eq!(
+                obj.payload,
+                pattern(i as u32, frame as u32, LEN),
+                "session {i} frame {frame}"
+            );
+        }
+        let stats = rt.session_stats(shard, id).expect("session exists");
+        assert!(
+            stats.feedback_recv > 0,
+            "session {i} on shard {shard} never heard from its peer"
+        );
+        rexmit += stats.pkts_rexmit;
+    }
+    assert!(rexmit > 0, "losses were repaired by retransmission");
+    for shard in 0..4 {
+        let io = rt.engine_stats(shard).unwrap();
+        forwarded += io.shard_forwarded;
+        received += io.shard_received;
+        assert_eq!(io.shard_dropped, 0);
+    }
+    if rt.kernel_steering() {
+        // Linux: each datagram went straight to its owner's socket.
+        assert_eq!(forwarded, 0, "the kernel steered every datagram");
+    } else {
+        // One socket gets everything and hands three quarters over.
+        assert!(forwarded > 0 && forwarded == received);
+    }
+    // A caller-chosen id that belongs to another shard cannot be forced
+    // onto the wrong one: the runtime always routes it to its owner.
+    let foreign = (1..5).map(|k| 0x0BAD_0000 + k).find(|id| rt.shard_of(*id) == 3).unwrap();
+    assert_eq!(rt.add_session_with_id(foreign, proxy, arq(1)).unwrap(), 3);
+
+    stop.store(true, Ordering::Relaxed);
+    proxy_thread.join().unwrap();
+    rt.shutdown();
+}
+
+fn keyed(peer_conn_id: u32) -> SessionConfig {
+    SessionConfig {
+        peer_conn_id,
+        latency_us: 300_000,
+        ring_slots: 2_048,
+        crypto: None,
+        ..SessionConfig::default()
+    }
+}
+
+/// Runtime sessions paired with sessions of `edge`, each direction keyed.
+fn pair(rt: &Runtime, edge: &mut Edge, n: u32, shards: usize) -> Vec<(usize, u32, u32)> {
+    (0..n)
+        .map(|i| {
+            let edge_id = 5_000 + i;
+            let shard = i as usize % shards;
+            let mut cfg = keyed(edge_id);
+            cfg.crypto = Some(SessionCrypto::from_keys([3; 32], [4; 32]));
+            let id = rt.add_session(shard, edge.addr(), cfg);
+            let mut back = keyed(id);
+            back.crypto = Some(SessionCrypto::from_keys([4; 32], [3; 32]));
+            edge.eng.add_session(rt.local_addr(), back, Some(edge_id));
+            (shard, id, edge_id)
+        })
+        .collect()
+}
+
+/// A broadcast reaches every session of every shard from one shared
+/// buffer, spread over several loop passes, and frames keep the order they
+/// were submitted in on every session: a frame sent to one session right
+/// behind a broadcast is delivered after it, although the broadcast has
+/// not reached that session yet when the frame is taken from the queue.
+#[test]
+fn broadcast_shares_one_buffer_and_keeps_frame_order() {
+    const SESSIONS: u32 = 96;
+    let rt = Runtime::bind(local(), 2).unwrap();
+    let mut edge = Edge::new();
+    let sessions = pair(&rt, &mut edge, SESSIONS, 2);
+
+    let big: Arc<[u8]> = pattern(1, 1, 30_000).into();
+    let small: Arc<[u8]> = pattern(2, 2, 200).into();
+    // The last session of each shard is the furthest from the cursor.
+    let tail: Vec<_> = sessions.iter().rev().take(2).copied().collect();
+
+    assert_eq!(rt.try_broadcast_frame(0, Priority::Idr, big.clone()), 2);
+    for &(shard, id, _) in &tail {
+        assert!(rt.try_send_frame(shard, id, 1, Priority::Ref, pattern(9, 9, 5_000)));
+        assert!(rt.try_send_frame(shard, id, 2, Priority::Audio, pattern(8, 8, 90)));
+    }
+    assert_eq!(rt.try_broadcast_frame(3, Priority::Audio, small.clone()), 2);
+
+    edge.pump_until("the broadcasts on every session", |e| {
+        sessions.iter().all(|s| {
+            let want = if tail.contains(s) { 4 } else { 2 };
+            e.count(s.2) >= want
+        })
+    });
+    // Nothing more arrives (no frame twice).
+    for _ in 0..50 {
+        edge.pump();
+    }
+    for s in &sessions {
+        let got = &edge.frames[&s.2];
+        let ids: Vec<u32> = got.iter().map(|o| o.frame_id).collect();
+        if tail.contains(s) {
+            assert_eq!(ids, [0, 1, 2, 3], "submission order on session {:#x}", s.1);
+            assert_eq!(got[1].payload, pattern(9, 9, 5_000));
+            assert_eq!(got[2].payload, pattern(8, 8, 90));
+        } else {
+            assert_eq!(ids, [0, 3]);
+        }
+        assert_eq!(got[0].payload[..], big[..]);
+        assert_eq!(got.last().unwrap().payload[..], small[..]);
+    }
+
+    let stats = rt.stats();
+    assert_eq!(stats.sessions, u64::from(SESSIONS));
+    assert_eq!(stats.rejected_frames, 0);
+    // 48 sessions x 23 datagrams per shard is more than one slice of work.
+    assert!(
+        stats.broadcast_slices >= 6,
+        "the broadcast was queued in {} slices",
+        stats.broadcast_slices
+    );
+    drop(rt);
+    // The sessions held the only other references to the frames.
+    assert_eq!(Arc::strong_count(&big), 1);
+    assert_eq!(Arc::strong_count(&small), 1);
+}
+
+/// A sink that notes when the first datagram of each frame arrived.
+fn frame_sink(frames: usize) -> (SocketAddr, Arc<Vec<AtomicU64>>, Arc<AtomicBool>, thread::JoinHandle<()>, Instant) {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+    sock.bind(&local().into()).unwrap();
+    let sock: UdpSocket = sock.into();
+    sock.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let addr = sock.local_addr().unwrap();
+    let seen: Arc<Vec<AtomicU64>> = Arc::new((0..frames).map(|_| AtomicU64::new(0)).collect());
+    let stop = Arc::new(AtomicBool::new(false));
+    let epoch = Instant::now();
+    let (t_seen, t_stop) = (seen.clone(), stop.clone());
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !t_stop.load(Ordering::Relaxed) {
+            let Ok(n) = sock.recv(&mut buf) else {
+                continue;
+            };
+            // SourceData (type 0 in bits 3..6 of byte 0) carries its frame
+            // id in bytes 16..20.
+            if n < 24 || (buf[0] >> 3) & 7 != 0 {
+                continue;
+            }
+            let frame = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+            if let Some(cell) = t_seen.get(frame) {
+                if cell.load(Ordering::Relaxed) == 0 {
+                    cell.store(epoch.elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    (addr, seen, stop, handle, epoch)
+}
+
+/// Eight threads push 10,000 frames at one shard, pausing at random so the
+/// shard goes to sleep thousands of times in between. A wake-up lost in
+/// the race between "shard decides to sleep" and "producer queues a frame"
+/// would leave that frame in the queue: every frame must have been taken
+/// by the shard, and those the sink saw must have reached the wire well
+/// within the bound. Sleeps cost at most one waker system call each.
+#[test]
+fn eight_producers_lose_no_wake_up_and_wake_at_most_once_per_sleep() {
+    const THREADS: u64 = 8;
+    const PER: u64 = 1_250;
+    const TOTAL: u64 = THREADS * PER;
+    let (sink, seen, stop, sink_thread, epoch) = frame_sink(TOTAL as usize);
+    let rt = Arc::new(Runtime::bind(local(), 1).unwrap());
+    let mut cfg = SessionConfig::mesh_audio(50_000);
+    cfg.max_bw_bps = 0;
+    cfg.ring_slots = 16_384;
+    let id = rt.add_session(0, sink, cfg);
+    let sent_at: Arc<Vec<AtomicU64>> = Arc::new((0..TOTAL).map(|_| AtomicU64::new(0)).collect());
+
+    let producers: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let (rt, sent_at) = (rt.clone(), sent_at.clone());
+            thread::spawn(move || {
+                let mut rng = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t + 1);
+                for i in 0..PER {
+                    let frame = t * PER + i;
+                    loop {
+                        sent_at[frame as usize]
+                            .store(epoch.elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
+                        if rt.try_send_frame(0, id, frame as u32, Priority::Audio, vec![frame as u8; 80]) {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    match rng % 8 {
+                        0 => thread::sleep(Duration::from_micros(rng % 400)),
+                        1..=3 => thread::yield_now(),
+                        _ => {}
+                    }
+                }
+            })
+        })
+        .collect();
+    for p in producers {
+        p.join().unwrap();
+    }
+
+    // Read through atomics only: asking the shard would wake it and hide
+    // a lost wake-up. One extra command: the add_session above.
+    let deadline = Instant::now() + GENEROUS;
+    while rt.stats().commands < TOTAL + 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the shard took {} of {} commands and then slept: a wake-up was lost",
+            rt.stats().commands,
+            TOTAL + 1
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let stats = rt.stats();
+    assert_eq!(stats.commands, TOTAL + 1);
+    assert_eq!(stats.rejected_frames, 0);
+    assert!(stats.parks > 0, "the shard never slept: nothing was tested");
+    assert!(
+        stats.wakes <= stats.parks,
+        "{} waker writes for {} sleeps",
+        stats.wakes,
+        stats.parks
+    );
+    assert!(
+        stats.wakes < TOTAL,
+        "{} waker writes for {TOTAL} sends: not coalesced",
+        stats.wakes
+    );
+
+    // Give the last datagrams time to cross loopback, then look at the
+    // delays. Loopback may drop under load, so absent frames only count
+    // if there are many.
+    thread::sleep(Duration::from_millis(300));
+    let wire = rt.session_stats(0, id).unwrap();
+    assert_eq!(wire.pkts_sent, TOTAL);
+    let (mut seen_frames, mut worst) = (0u64, 0u64);
+    for f in 0..TOTAL as usize {
+        let at = seen[f].load(Ordering::Relaxed);
+        if at != 0 {
+            seen_frames += 1;
+            worst = worst.max(at.saturating_sub(sent_at[f].load(Ordering::Relaxed)));
+        }
+    }
+    assert!(seen_frames > TOTAL / 2, "the sink saw {seen_frames} frames");
+    assert!(
+        worst < GENEROUS.as_micros() as u64 / 4,
+        "a frame took {worst} us from send() to the wire"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    sink_thread.join().unwrap();
+}
+
+/// A listening runtime: callers connect with the 1-RTT handshake, are
+/// spread over the shards by their own connection id, have their key
+/// exchange run on the handshake worker, and receive broadcasts.
+#[test]
+fn listening_runtime_accepts_on_all_shards_through_the_handshake_worker() {
+    const CALLERS: usize = 24;
+    let template = SessionConfig {
+        latency_us: 300_000,
+        ring_slots: 1_024,
+        ..SessionConfig::default()
+    };
+    let mut config = RuntimeConfig::shards(4);
+    config.listen = Some(template.clone());
+    let rt = Runtime::bind_with(local(), config).unwrap();
+    assert!(rt.socket_tuning(0).unwrap().requested_buffer > 0);
+    assert!(rt.socket_tuning(4).is_none());
+
+    let mut edge = Edge::new();
+    let now = Instant::now();
+    let callers: Vec<u32> = (0..CALLERS)
+        .map(|_| edge.eng.connect(now, rt.local_addr(), template.clone()))
+        .collect();
+    edge.pump_until("every caller connected", |e| {
+        callers.iter().all(|&c| e.eng.is_connected(c))
+    });
+
+    let mut accepted = Vec::new();
+    while accepted.len() < CALLERS {
+        let (shard, id) = rt
+            .accept_timeout(GENEROUS)
+            .expect("an accepted connection is reported");
+        assert_eq!(rt.shard_of(id), shard);
+        accepted.push((shard, id));
+    }
+    assert!(rt.try_accept().is_none());
+    let shards_used: std::collections::HashSet<usize> = accepted.iter().map(|a| a.0).collect();
+    assert!(shards_used.len() >= 2, "callers landed on {shards_used:?}");
+
+    let (mut offloaded, mut hellos) = (0, 0);
+    for shard in 0..4 {
+        let io = rt.engine_stats(shard).unwrap();
+        offloaded += io.hello_offloaded;
+        hellos += io.hello_accepted;
+    }
+    assert_eq!(hellos, CALLERS as u64);
+    assert_eq!(
+        offloaded, CALLERS as u64,
+        "every key exchange ran on the worker, none on an I/O thread"
+    );
+
+    let frame: Arc<[u8]> = pattern(4, 4, 20_000).into();
+    assert_eq!(rt.try_broadcast_frame(7, Priority::Idr, frame.clone()), 4);
+    edge.pump_until("the broadcast on every caller", |e| {
+        callers.iter().all(|&c| e.count(c) >= 1)
+    });
+    for c in &callers {
+        assert_eq!(edge.frames[c][0].payload[..], frame[..]);
+    }
+    assert_eq!(rt.stats().sessions, CALLERS as u64);
+    assert_eq!(rt.stats().accept_overflow, 0);
+
+    // Without the worker the same handshakes run on the I/O threads.
+    let mut inline = RuntimeConfig::shards(1);
+    inline.listen = Some(template.clone());
+    inline.handshake_worker = false;
+    inline.accept_backlog = 1;
+    let rt2 = Runtime::bind_with(local(), inline).unwrap();
+    let more: Vec<u32> = (0..3)
+        .map(|_| edge.eng.connect(Instant::now(), rt2.local_addr(), template.clone()))
+        .collect();
+    edge.pump_until("callers of the second runtime", |e| {
+        more.iter().all(|&c| e.eng.is_connected(c))
+    });
+    let deadline = Instant::now() + GENEROUS;
+    while rt2.stats().sessions < 3 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let io = rt2.engine_stats(0).unwrap();
+    assert_eq!((io.hello_accepted, io.hello_offloaded), (3, 0));
+    // A backlog of one: the first is reported, the others only counted
+    // (they are live sessions all the same).
+    assert!(rt2.accept_timeout(GENEROUS).is_some());
+    assert!(rt2.try_accept().is_none());
+    assert_eq!(rt2.stats().accept_overflow, 2);
+}
+
+/// Sessions the runtime places itself go to the shard with the fewest.
+#[test]
+fn balanced_placement_fills_the_emptiest_shard() {
+    let rt = Runtime::bind(local(), 4).unwrap();
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let cfg = || SessionConfig {
+        ring_slots: 64,
+        ..SessionConfig::mesh_audio(30_000)
+    };
+    // Skew: five sessions on shard 0, one on shard 2.
+    for _ in 0..5 {
+        rt.add_session(0, peer, cfg());
+    }
+    rt.add_session(2, peer, cfg());
+    let mut load = [5usize, 0, 1, 0];
+    for _ in 0..14 {
+        let (shard, id) = rt.add_session_balanced(peer, cfg()).unwrap();
+        assert_eq!(rt.shard_of(id), shard);
+        assert_eq!(
+            load[shard],
+            *load.iter().min().unwrap(),
+            "shard {shard} was not the emptiest of {load:?}"
+        );
+        load[shard] += 1;
+    }
+    assert_eq!(load, [5, 5, 5, 5]);
+    assert_eq!(rt.stats().sessions, 20);
+    assert!(rt.try_add_session(7, peer, cfg()).is_ok(), "index wraps as before");
+}
+
+/// Pinning is off unless asked for; when asked for, each shard runs on its
+/// core where the platform can do it, and the runtime works either way.
+#[test]
+fn shards_can_be_pinned_to_cores() {
+    let (sink, seen, stop, sink_thread, _epoch) = frame_sink(4);
+    assert_eq!(Runtime::bind(local(), 2).unwrap().stats().pinned_shards, 0);
+
+    let cores = wavey_rt::affinity::current_thread_cores();
+    let mut config = RuntimeConfig::shards(2);
+    config.pin_cores = cores.clone().unwrap_or_else(|| vec![0]);
+    let rt = Runtime::bind_with(local(), config).unwrap();
+    let id = rt.add_session(1, sink, SessionConfig::mesh_audio(30_000));
+    assert!(rt.try_send_frame(1, id, 3, Priority::Audio, vec![1; 100]));
+    let deadline = Instant::now() + GENEROUS;
+    while seen[3].load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline, "a pinned shard sent nothing");
+        thread::sleep(Duration::from_millis(1));
+    }
+    match cores {
+        Some(_) => {
+            // Each thread pins itself as it starts.
+            while rt.stats().pinned_shards != 2 {
+                assert!(Instant::now() < deadline, "Linux: both shards pin");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        None => assert_eq!(rt.stats().pinned_shards, 0, "no affinity call here"),
+    }
+    stop.store(true, Ordering::Relaxed);
+    sink_thread.join().unwrap();
+}
+
+/// The handles are shareable between threads on every platform.
+#[test]
+fn handles_are_send_and_sync() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Runtime>();
+    send_sync::<RuntimeConfig>();
+    send_sync::<wavey_rt::RuntimeStats>();
+    send_sync::<wavey_rt::MeshRelay>();
+    send_sync::<FrameReassembler>();
+}

@@ -1,18 +1,46 @@
 //! Sharded, send-only broadcaster. Each shard processes peer feedback and
 //! discards reverse media. Use Engine for applications that need both directions.
+//!
+//! # Threads and hand-off
+//!
+//! A [`Runtime`] runs one I/O thread per shard. Application threads talk to
+//! a shard through a bounded command queue and never share session state
+//! with it:
+//!
+//! * a send costs one queue push; the shard's poll waker is written only
+//!   when the shard is actually asleep (at most one system call per sleep,
+//!   however many threads send);
+//! * frame bytes are never copied between threads or between sessions: a
+//!   `Vec<u8>` is moved into the shard, an `Arc<[u8]>` broadcast is shared
+//!   by every session of every shard;
+//! * a broadcast is spread over loop passes, so the first sessions'
+//!   datagrams are on the wire while later sessions are still being queued,
+//!   and feedback, timers and other commands are served in between.
+//!
+//! With more than one shard all shards share one UDP port
+//! ([`wavey_rt_mio::ShardGroup`]): every datagram a peer sends back reaches
+//! the shard that owns its session, steered by the kernel on Linux and
+//! forwarded between the shards elsewhere.
 
+pub mod affinity;
 pub mod client;
+mod mailbox;
 pub mod mesh;
+mod wake;
 
 pub use client::{ClientConfig, Listener, Receiver, Sender};
 pub use mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 pub use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, OptimizeFor, Priority, SendError, SessionConfig,
-    SessionCrypto, SessionStats,
+    SessionCrypto, SessionStats, SharedPayload,
 };
-pub use wavey_rt_mio::{poll_deadline, Engine};
+pub use wavey_rt_mio::{
+    poll_deadline, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
+};
 
-use mio::{Events, Poll, Token, Waker};
+use mailbox::{Mailbox, Refused};
+use mio::{Poll, Token, Waker};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -22,6 +50,8 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use wake::{CachePadded, WakeGate};
+use wavey_rt_mio::{HandshakeWorker, ShardGroup, Waiter};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -29,12 +59,126 @@ const SOCK_TOKEN: Token = Token(1);
 const MAX_COMMANDS: usize = 256;
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const COMMANDS_PER_TURN: usize = 64;
+/// Datagrams' worth of sessions a broadcast queues per loop pass (four
+/// `sendmmsg` batches): the pass then sends them, serves timers, feedback
+/// and new commands, and only then takes the next slice.
+const BROADCAST_SLICE: usize = 256;
+/// Frames at least this long are queued by reference; shorter ones are
+/// copied into the session's slab, which is cheaper than keeping a
+/// reference-counted buffer alive for a datagram or two.
+pub(crate) const SHARE_MIN_BYTES: usize = 2 * 1024;
 
+/// Warns once per process when the OS granted a small receive buffer.
+pub(crate) fn check_socket_tuning(what: &str, tuning: &SocketTuning) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if tuning.recv_buffer_is_small() {
+        WARNED.call_once(|| {
+            eprintln!(
+                "wavey-rt: {what}: UDP receive buffer is {} bytes of the {} requested; \
+                 bursts will be dropped when the I/O thread stalls \
+                 (on Linux raise net.core.rmem_max)",
+                tuning.recv_buffer, tuning.requested_buffer
+            );
+        });
+    }
+}
+
+/// Options for [`Runtime::bind_with`].
+///
+/// Build one with `RuntimeConfig::default()` (or [`RuntimeConfig::shards`])
+/// and change the fields you need; new options are added here without
+/// breaking callers.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct RuntimeConfig {
+    /// Number of I/O threads (at least 1, at most 64). All of them share
+    /// the one bound address.
+    pub shards: usize,
+    /// Socket and datapath options of every shard's engine.
+    pub engine: EngineConfig,
+    /// Accept incoming 1-RTT connections with this session template (the
+    /// same on every shard). Accepted sessions join the broadcast set and
+    /// are reported by [`Runtime::try_accept`]. `None` (default): sessions
+    /// are only created by `add_session`.
+    pub listen: Option<SessionConfig>,
+    /// With `listen`: run the key exchange of incoming connections on a
+    /// worker thread shared by all shards instead of on the I/O threads
+    /// (default true). Messages on the wire are the same either way.
+    pub handshake_worker: bool,
+    /// Threads of that worker (default 1).
+    pub handshake_threads: usize,
+    /// Accepted connections [`Runtime::try_accept`] holds for the
+    /// application before further ones go unreported (they still receive
+    /// broadcasts and are counted in [`RuntimeStats::accept_overflow`]).
+    /// Default 1,024.
+    pub accept_backlog: usize,
+    /// Pin shard `i` to CPU `pin_cores[i % len]` (Linux `sched_setaffinity`;
+    /// ignored elsewhere). Default empty: the scheduler places the threads.
+    /// Pin only to cores the process does not load otherwise.
+    pub pin_cores: Vec<usize>,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            shards: 1,
+            engine: EngineConfig::default(),
+            listen: None,
+            handshake_worker: true,
+            handshake_threads: 1,
+            accept_backlog: 1_024,
+            pin_cores: Vec::new(),
+        }
+    }
+}
+
+impl RuntimeConfig {
+    /// The default configuration with `n` shards.
+    pub fn shards(n: usize) -> Self {
+        Self {
+            shards: n,
+            ..Self::default()
+        }
+    }
+}
+
+/// Counters of a [`Runtime`], summed over its shards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RuntimeStats {
+    /// Commands the shards took from their queues.
+    pub commands: u64,
+    /// Poll-waker system calls made by sending threads. At most one per
+    /// sleep of a shard (`wakes <= parks`); none for a send that finds its
+    /// shard awake.
+    pub wakes: u64,
+    /// Times a shard set out to sleep in its poll (including the few times
+    /// a command that arrived at that very moment called the sleep off).
+    pub parks: u64,
+    /// Loop passes of the shards.
+    pub turns: u64,
+    /// Loop passes that queued a slice of a broadcast.
+    pub broadcast_slices: u64,
+    /// Sessions the shards hold.
+    pub sessions: u64,
+    /// Requests refused before fan-out (see [`Runtime::rejected_commands`]).
+    pub rejected_commands: u64,
+    /// Frames refused by the transport (see [`Runtime::rejected_frames`]).
+    pub rejected_frames: u64,
+    /// Socket errors [`Engine::service`] reported (a refused destination, a
+    /// receive error); the shard carries on.
+    pub service_errors: u64,
+    /// Accepted connections not reported because the accept queue was full.
+    pub accept_overflow: u64,
+    /// Shards whose thread is pinned to a core.
+    pub pinned_shards: u64,
+}
+
+/// Written by application threads (and `queued_bytes` by the shard).
 #[derive(Default)]
 struct Counters {
     queued_bytes: AtomicUsize,
     rejected_commands: AtomicU64,
-    rejected_frames: AtomicU64,
 }
 
 impl Counters {
@@ -55,11 +199,53 @@ impl Counters {
     }
 }
 
+/// Written by the shard thread only; read by anyone.
+#[derive(Default)]
+struct IoCounters {
+    rejected_frames: AtomicU64,
+    commands: AtomicU64,
+    parks: AtomicU64,
+    turns: AtomicU64,
+    broadcast_slices: AtomicU64,
+    sessions: AtomicU64,
+    service_errors: AtomicU64,
+    accept_overflow: AtomicU64,
+    pinned: AtomicBool,
+}
+
+impl IoCounters {
+    /// Single writer: a plain load and store, no locked instruction.
+    #[inline]
+    fn bump(counter: &AtomicU64, by: u64) {
+        counter.store(counter.load(Ordering::Relaxed) + by, Ordering::Relaxed);
+    }
+}
+
+/// What a shard thread and the handles to it share. The producers' words,
+/// the shard's words and the sleep flag each have cache lines of their own.
+struct ShardShared {
+    gate: WakeGate,
+    stop: AtomicBool,
+    counters: CachePadded<Counters>,
+    io: CachePadded<IoCounters>,
+}
+
+enum Query {
+    Session(u32),
+    Engine,
+}
+
+enum QueryReply {
+    Session(Option<SessionStats>),
+    Engine(Box<EngineStats>),
+}
+
 enum ShardCmd {
     AddSession {
         peer: SocketAddr,
         cfg: Box<SessionConfig>,
-        local_id_out: SyncSender<u32>,
+        conn_id: Option<u32>,
+        reply: SyncSender<Result<u32, ShardMismatch>>,
     },
     SendFrame {
         conn_id: u32,
@@ -72,12 +258,16 @@ enum ShardCmd {
         priority: Priority,
         payload: Arc<[u8]>,
     },
+    Query {
+        what: Query,
+        reply: SyncSender<QueryReply>,
+    },
 }
 
 impl ShardCmd {
     fn bytes(&self) -> usize {
         match self {
-            Self::AddSession { .. } => 0,
+            Self::AddSession { .. } | Self::Query { .. } => 0,
             Self::SendFrame { payload, .. } => payload.capacity(),
             Self::BroadcastFrame { payload, .. } => payload.len(),
         }
@@ -86,20 +276,21 @@ impl ShardCmd {
 
 struct ShardHandle {
     cmds: SyncSender<ShardCmd>,
-    counters: Arc<Counters>,
-    waker: Arc<Waker>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<ShardShared>,
     local_addr: SocketAddr,
+    tuning: SocketTuning,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ShardHandle {
+    /// Queues a media command, or refuses it at once when the queue or the
+    /// byte budget is full. Never blocks.
     fn enqueue(&self, cmd: ShardCmd) -> bool {
         let n = cmd.bytes();
-        let c = &self.counters;
+        let c = &self.shared.counters;
         if c.reserve(n) {
             if self.cmds.try_send(cmd).is_ok() {
-                let _ = self.waker.wake();
+                self.shared.gate.notify();
                 return true;
             }
             c.queued_bytes.fetch_sub(n, Ordering::Relaxed);
@@ -107,70 +298,227 @@ impl ShardHandle {
         c.rejected_commands.fetch_add(1, Ordering::Relaxed);
         false
     }
+
+    /// Queues a control command behind everything already queued, waiting
+    /// for room if the queue is full. Fails when the shard has stopped.
+    fn control(&self, cmd: ShardCmd) -> io::Result<()> {
+        self.cmds.send(cmd).map_err(|_| stopped())?;
+        self.shared.gate.notify();
+        Ok(())
+    }
+}
+
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "wavey-rt shard stopped")
 }
 
 /// Multi-shard non-blocking `wavey-rt` Runtime.
+///
+/// `Runtime` is `Send + Sync`: share it between sending threads behind an
+/// `Arc`.
 pub struct Runtime {
     shards: Vec<ShardHandle>,
+    group: Option<ShardGroup>,
+    accepted: Option<Arc<Mailbox<(usize, u32)>>>,
 }
 
 impl Runtime {
     /// Spawns `n_shards` independent non-blocking I/O shards bound to
-    /// `bind_addr` (using `SO_REUSEPORT` when `n_shards > 1`).
+    /// `bind_addr`. With more than one shard they share that one address
+    /// (`SO_REUSEPORT`, port 0 picks one free port for all of them) and
+    /// every peer datagram is delivered to the shard that owns its session.
     pub fn bind(bind_addr: SocketAddr, n_shards: usize) -> io::Result<Self> {
-        let n = n_shards.max(1);
-        let reuse_port = n > 1;
-        let mut shards = Vec::with_capacity(n);
+        Self::bind_with(bind_addr, RuntimeConfig::shards(n_shards))
+    }
 
-        for i in 0..n {
+    /// [`bind`](Self::bind) with explicit [`RuntimeConfig`] options.
+    pub fn bind_with(bind_addr: SocketAddr, config: RuntimeConfig) -> io::Result<Self> {
+        let n = config.shards.max(1);
+        let group = if n > 1 {
+            Some(ShardGroup::bind(bind_addr, n, &config.engine)?)
+        } else {
+            None
+        };
+        let worker = match &config.listen {
+            Some(_) if config.handshake_worker => Some(HandshakeWorker::spawn(
+                config.handshake_threads.max(1),
+                1_024,
+            )?),
+            _ => None,
+        };
+        let accepted = config
+            .listen
+            .as_ref()
+            .map(|_| Arc::new(Mailbox::new(config.accept_backlog.max(1), usize::MAX)));
+        // Dropping `rt` on an error below stops the shards already running.
+        let mut rt = Self {
+            shards: Vec::with_capacity(n),
+            group,
+            accepted,
+        };
+
+        for index in 0..n {
             let poll = Poll::new()?;
             let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
-            let engine = Engine::bind(poll.registry(), SOCK_TOKEN, bind_addr, reuse_port)?;
+            let mut engine = match &rt.group {
+                Some(g) => g.engine(index, poll.registry(), SOCK_TOKEN, Arc::clone(&waker))?,
+                None => Engine::bind_with(poll.registry(), SOCK_TOKEN, bind_addr, &config.engine)?,
+            };
+            if let Some(template) = &config.listen {
+                engine.set_listen_config(template.clone());
+            }
+            if let Some(worker) = &worker {
+                engine.set_handshake_worker(worker, Arc::clone(&waker));
+            }
             let local_addr = engine.local_addr();
+            let tuning = engine.socket_tuning();
+            check_socket_tuning("runtime shard", &tuning);
+
             let (cmds, rx) = sync_channel(MAX_COMMANDS);
-            let counters = Arc::new(Counters::default());
-            let stop = Arc::new(AtomicBool::new(false));
-
-            let stats = Arc::clone(&counters);
-            let t_stop = Arc::clone(&stop);
+            let shared = Arc::new(ShardShared {
+                gate: WakeGate::new(waker),
+                stop: AtomicBool::new(false),
+                counters: CachePadded(Counters::default()),
+                io: CachePadded(IoCounters::default()),
+            });
+            let shard = Shard {
+                index,
+                poll,
+                waiter: Waiter::new(256),
+                engine,
+                cmds: rx,
+                stash: None,
+                shared: Arc::clone(&shared),
+                sessions: Vec::new(),
+                positions: HashMap::new(),
+                broadcasts: VecDeque::new(),
+                accepted: rt.accepted.clone(),
+                unreported: VecDeque::new(),
+            };
+            let pin = match config.pin_cores.len() {
+                0 => None,
+                len => Some(config.pin_cores[index % len]),
+            };
             let handle = thread::Builder::new()
-                .name(format!("wavey-rt-shard-{i}"))
-                .spawn(move || shard_loop(poll, engine, rx, stats, t_stop))?;
-
-            shards.push(ShardHandle {
+                .name(format!("wavey-rt-shard-{index}"))
+                .spawn(move || {
+                    if let Some(core) = pin {
+                        let pinned = affinity::pin_current_thread(core).unwrap_or(false);
+                        shard.shared.io.pinned.store(pinned, Ordering::Relaxed);
+                    }
+                    shard_loop(shard);
+                })?;
+            rt.shards.push(ShardHandle {
                 cmds,
-                counters,
-                waker,
-                stop,
+                shared,
                 local_addr,
+                tuning,
                 thread: Some(handle),
             });
         }
-
-        Ok(Self { shards })
+        Ok(rt)
     }
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
 
+    /// The address shard `shard` is bound to (the same for every shard).
     pub fn shard_addr(&self, shard: usize) -> Option<SocketAddr> {
         self.shards.get(shard).map(|s| s.local_addr)
     }
 
+    /// The address the runtime is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.shards[0].local_addr
+    }
+
+    /// The shard that receives the datagrams peers address to `conn_id`,
+    /// that is the shard a session with this local id lives on.
+    pub fn shard_of(&self, conn_id: u32) -> usize {
+        self.group.as_ref().map_or(0, |g| g.shard_of(conn_id))
+    }
+
+    /// True when the kernel delivers each peer datagram to its shard
+    /// (Linux); false when the shards forward among themselves, and for a
+    /// single shard.
+    pub fn kernel_steering(&self) -> bool {
+        self.group.as_ref().is_some_and(ShardGroup::kernel_steering)
+    }
+
+    /// The socket buffer sizes and options the OS granted shard `shard`.
+    pub fn socket_tuning(&self, shard: usize) -> Option<SocketTuning> {
+        self.shards.get(shard).map(|s| s.tuning)
+    }
+
     /// Adds a session to shard `shard_idx` and returns its assigned `conn_id`.
+    ///
+    /// Blocks until the shard has created the session; panics if the shard
+    /// has stopped (see [`try_add_session`](Self::try_add_session)).
     pub fn add_session(&self, shard_idx: usize, peer: SocketAddr, cfg: SessionConfig) -> u32 {
-        let s = &self.shards[shard_idx % self.shards.len()];
-        let (reply, id) = sync_channel(1);
-        s.cmds
-            .send(ShardCmd::AddSession {
-                peer,
-                cfg: Box::new(cfg),
-                local_id_out: reply,
-            })
-            .expect("shard stopped");
-        let _ = s.waker.wake();
-        id.recv().expect("shard stopped")
+        self.try_add_session(shard_idx, peer, cfg)
+            .expect("shard stopped")
+    }
+
+    /// [`add_session`](Self::add_session) that reports a stopped shard as
+    /// an error instead of panicking.
+    pub fn try_add_session(
+        &self,
+        shard_idx: usize,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+    ) -> io::Result<u32> {
+        let shard_idx = shard_idx % self.shards.len();
+        self.add_on(shard_idx, peer, cfg, None)
+    }
+
+    /// Adds a session on the shard that holds the fewest sessions and
+    /// returns `(shard, conn_id)`. The id comes from that shard's part of
+    /// the id space, so the peer's feedback is steered to it.
+    pub fn add_session_balanced(
+        &self,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+    ) -> io::Result<(usize, u32)> {
+        let shard = (0..self.shards.len())
+            .min_by_key(|&i| self.shards[i].shared.io.sessions.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        Ok((shard, self.add_on(shard, peer, cfg, None)?))
+    }
+
+    /// Adds a session whose local connection id the caller chose (a static
+    /// pairing), on the shard that owns that id, and returns the shard.
+    /// With several shards the owner is [`shard_of(conn_id)`](Self::shard_of):
+    /// no other shard would ever see the peer's datagrams.
+    pub fn add_session_with_id(
+        &self,
+        conn_id: u32,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+    ) -> io::Result<usize> {
+        let shard = self.shard_of(conn_id);
+        self.add_on(shard, peer, cfg, Some(conn_id))?;
+        Ok(shard)
+    }
+
+    fn add_on(
+        &self,
+        shard: usize,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+        conn_id: Option<u32>,
+    ) -> io::Result<u32> {
+        let (reply, answer) = sync_channel(1);
+        self.shards[shard].control(ShardCmd::AddSession {
+            peer,
+            cfg: Box::new(cfg),
+            conn_id,
+            reply,
+        })?;
+        answer
+            .recv()
+            .map_err(|_| stopped())?
+            .map_err(|mismatch| io::Error::new(io::ErrorKind::InvalidInput, mismatch))
     }
 
     /// Submit a frame. Use try_send_frame to check for immediate rejection.
@@ -187,6 +535,9 @@ impl Runtime {
 
     /// Returns false if the shard queue rejected this request. The session
     /// can still reject an accepted frame later. See rejected_frames().
+    ///
+    /// Never blocks and copies nothing: the `Vec` moves to the shard, whose
+    /// session sends from it in place.
     pub fn try_send_frame(
         &self,
         shard_idx: usize,
@@ -209,6 +560,10 @@ impl Runtime {
     }
 
     /// Share a payload across shards. Returns the number of accepting shards.
+    ///
+    /// Every session that exists on a shard when the shard takes the
+    /// broadcast from its queue sends the frame, from the one shared
+    /// buffer; frames reach each session in the order they were submitted.
     pub fn try_broadcast_frame(
         &self,
         frame_id: u32,
@@ -227,11 +582,22 @@ impl Runtime {
             .count()
     }
 
+    /// The next connection a listening runtime accepted, as
+    /// `(shard, conn_id)`, if one is waiting (see [`RuntimeConfig::listen`]).
+    pub fn try_accept(&self) -> Option<(usize, u32)> {
+        self.accepted.as_ref()?.try_pop()
+    }
+
+    /// Waits up to `timeout` for a listening runtime to accept a connection.
+    pub fn accept_timeout(&self, timeout: Duration) -> Option<(usize, u32)> {
+        self.accepted.as_ref()?.pop_wait(Some(timeout)).ok()
+    }
+
     /// Requests refused before fan-out, counted once per affected shard.
     pub fn rejected_commands(&self) -> u64 {
         self.shards
             .iter()
-            .map(|s| s.counters.rejected_commands.load(Ordering::Relaxed))
+            .map(|s| s.shared.counters.rejected_commands.load(Ordering::Relaxed))
             .sum()
     }
 
@@ -239,8 +605,55 @@ impl Runtime {
     pub fn rejected_frames(&self) -> u64 {
         self.shards
             .iter()
-            .map(|s| s.counters.rejected_frames.load(Ordering::Relaxed))
+            .map(|s| s.shared.io.rejected_frames.load(Ordering::Relaxed))
             .sum()
+    }
+
+    /// Counters of the runtime, read without disturbing the shards.
+    pub fn stats(&self) -> RuntimeStats {
+        let mut out = RuntimeStats::default();
+        for s in &self.shards {
+            let io = &s.shared.io;
+            out.commands += io.commands.load(Ordering::Relaxed);
+            out.wakes += s.shared.gate.wakes();
+            out.parks += io.parks.load(Ordering::Relaxed);
+            out.turns += io.turns.load(Ordering::Relaxed);
+            out.broadcast_slices += io.broadcast_slices.load(Ordering::Relaxed);
+            out.sessions += io.sessions.load(Ordering::Relaxed);
+            out.rejected_frames += io.rejected_frames.load(Ordering::Relaxed);
+            out.service_errors += io.service_errors.load(Ordering::Relaxed);
+            out.accept_overflow += io.accept_overflow.load(Ordering::Relaxed);
+            out.pinned_shards += u64::from(io.pinned.load(Ordering::Relaxed));
+            out.rejected_commands += s.shared.counters.rejected_commands.load(Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// Transport statistics of one session, as its shard sees them now.
+    /// Waits for the shard to answer (behind the commands already queued).
+    pub fn session_stats(&self, shard_idx: usize, conn_id: u32) -> Option<SessionStats> {
+        match self.query(shard_idx, Query::Session(conn_id))? {
+            QueryReply::Session(stats) => stats,
+            QueryReply::Engine(_) => None,
+        }
+    }
+
+    /// I/O counters of one shard's engine (system calls, GSO, handshakes,
+    /// datagrams forwarded between shards). Waits for the shard to answer.
+    pub fn engine_stats(&self, shard_idx: usize) -> Option<EngineStats> {
+        match self.query(shard_idx, Query::Engine)? {
+            QueryReply::Engine(stats) => Some(*stats),
+            QueryReply::Session(_) => None,
+        }
+    }
+
+    fn query(&self, shard_idx: usize, what: Query) -> Option<QueryReply> {
+        let (reply, answer) = sync_channel(1);
+        self.shards
+            .get(shard_idx)?
+            .control(ShardCmd::Query { what, reply })
+            .ok()?;
+        answer.recv().ok()
     }
 
     /// Stop all shards and join their threads.
@@ -252,86 +665,295 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         for s in &self.shards {
-            s.stop.store(true, Ordering::SeqCst);
-            let _ = s.waker.wake();
+            s.shared.stop.store(true, Ordering::SeqCst);
+            s.shared.gate.wake_now();
         }
         for s in &mut self.shards {
             if let Some(h) = s.thread.take() {
                 let _ = h.join();
             }
         }
+        if let Some(q) = &self.accepted {
+            q.close();
+        }
     }
 }
 
-fn shard_loop(
-    mut poll: Poll,
-    mut engine: Engine,
+/// A broadcast that is part-way through a shard's sessions.
+struct Broadcast {
+    frame_id: u32,
+    priority: Priority,
+    /// This shard's own handle to the frame: the sessions' reference
+    /// counting stays on this thread.
+    payload: SharedPayload,
+    /// Next position in `Shard::sessions` to queue the frame on.
+    cursor: usize,
+    /// Sessions that existed when the broadcast was taken from the queue.
+    end: usize,
+    /// Positions at or after `cursor` that already have the frame because
+    /// a later command for that session had to queue behind it.
+    early: Vec<u32>,
+}
+
+/// Everything one shard thread owns.
+struct Shard {
+    index: usize,
+    poll: Poll,
+    waiter: Waiter,
+    engine: Engine,
     cmds: MpscReceiver<ShardCmd>,
-    counters: Arc<Counters>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut events = Events::with_capacity(256);
-    let mut active_ids: Vec<u32> = Vec::new();
-    while !stop.load(Ordering::Acquire) {
-        let mut processed = 0;
-        for cmd in cmds.try_iter().take(COMMANDS_PER_TURN) {
-            processed += 1;
-            let bytes = cmd.bytes();
-            if bytes != 0 {
-                counters.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            }
-            let now = Instant::now();
-            match cmd {
-                ShardCmd::AddSession {
-                    peer,
-                    cfg,
-                    local_id_out,
-                } => {
-                    let cid = engine.add_session(peer, *cfg, None);
-                    active_ids.push(cid);
-                    let _ = local_id_out.send(cid);
-                }
-                ShardCmd::SendFrame {
-                    conn_id,
-                    frame_id,
-                    priority,
-                    payload,
-                } => {
-                    if engine
-                        .send_frame(now, conn_id, frame_id, priority, &payload)
-                        .is_none()
-                    {
-                        counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                ShardCmd::BroadcastFrame {
-                    frame_id,
-                    priority,
-                    payload,
-                } => {
-                    for &cid in &active_ids {
-                        if engine
-                            .send_frame(now, cid, frame_id, priority, &payload)
-                            .is_none()
-                        {
-                            counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
+    /// A command taken by the look at the queue that precedes a sleep.
+    stash: Option<ShardCmd>,
+    shared: Arc<ShardShared>,
+    /// Local connection ids in the order the sessions were created.
+    sessions: Vec<u32>,
+    /// Position of each id in `sessions`; read only while a broadcast is
+    /// in progress.
+    positions: HashMap<u32, u32>,
+    broadcasts: VecDeque<Broadcast>,
+    accepted: Option<Arc<Mailbox<(usize, u32)>>>,
+    /// Accepted connections not yet in the application's queue.
+    unreported: VecDeque<u32>,
+}
+
+/// The loop of a shard thread. Each pass: take a bounded batch of commands,
+/// queue a bounded slice of any broadcast in progress, let the engine
+/// receive, run timers and send, then sleep until the next deadline, a
+/// datagram or a command. `Shard::wait` is the only place that blocks, and
+/// this function with `Shard::wait` is all there is to the loop: an engine
+/// with its own wait (io_uring) replaces `service` + `wait` here.
+fn shard_loop(mut shard: Shard) {
+    while !shard.shared.stop.load(Ordering::Acquire) {
+        let mut more = shard.run_commands();
+        // While the kernel refuses datagrams (send buffer full) nothing
+        // more is queued behind them and the shard waits for the socket.
+        let blocked = shard.engine.send_blocked();
+        if !blocked {
+            more |= shard.run_broadcast_slice();
         }
-        let _ = engine.service(Instant::now());
+        let now = Instant::now();
+        if shard.engine.service(now).is_err() {
+            IoCounters::bump(&shard.shared.io.service_errors, 1);
+        }
         // Reverse traffic still needs ACKs. Retire it before asking for a
         // deadline so an unread packet cannot keep the shard awake.
+        while shard.engine.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
+        more |= shard.report_accepted();
+        IoCounters::bump(&shard.shared.io.turns, 1);
+        let timeout = if more && !blocked {
+            Some(Duration::ZERO)
+        } else {
+            shard.engine.next_timeout(Instant::now())
+        };
+        shard.wait(timeout);
+    }
+}
+
+impl Shard {
+    /// Ends a pass. With a zero `timeout` there is work to come straight
+    /// back to: no system call here, the engine reads its socket on the
+    /// next pass as it sends. Otherwise the shard sleeps until a datagram,
+    /// a wake-up or `timeout` (`None`: no limit) and tells the engine what
+    /// the poller saw. Before it sleeps the wake gate is armed and the
+    /// command queue looked at once more (see `wake`): a command found
+    /// there is kept for the next pass and the sleep is called off.
+    fn wait(&mut self, timeout: Option<Duration>) {
+        if timeout != Some(Duration::ZERO) {
+            self.shared.gate.arm();
+            IoCounters::bump(&self.shared.io.parks, 1);
+            if self.stash.is_none() {
+                self.stash = self.cmds.try_recv().ok();
+            }
+            if self.stash.is_none() {
+                let _ = self.waiter.wait(&mut self.poll, timeout);
+                self.shared.gate.disarm();
+                self.engine.observe(&self.waiter);
+                return;
+            }
+            self.shared.gate.disarm();
+        }
+        // Not polling: readiness is not known, so let the engine look.
+        self.engine.note_readable();
+    }
+
+    /// Takes up to `COMMANDS_PER_TURN` commands. True when the batch was
+    /// full, so more may be waiting.
+    fn run_commands(&mut self) -> bool {
+        let mut taken = 0;
+        while taken < COMMANDS_PER_TURN {
+            let Some(cmd) = self.stash.take().or_else(|| self.cmds.try_recv().ok()) else {
+                break;
+            };
+            taken += 1;
+            let bytes = cmd.bytes();
+            if bytes != 0 {
+                self.shared
+                    .counters
+                    .queued_bytes
+                    .fetch_sub(bytes, Ordering::Relaxed);
+            }
+            self.run(cmd);
+        }
+        if taken != 0 {
+            IoCounters::bump(&self.shared.io.commands, taken as u64);
+        }
+        taken == COMMANDS_PER_TURN
+    }
+
+    fn run(&mut self, cmd: ShardCmd) {
         let now = Instant::now();
-        while engine.recv_any_with(now, |_, _, _| ()).is_some() {}
-        if processed < COMMANDS_PER_TURN {
-            let wait = engine
-                .next_timeout(Instant::now())
-                .unwrap_or(Duration::from_secs(1));
-            if !wait.is_zero() {
-                let _ = poll_deadline(&mut poll, &mut events, wait);
+        match cmd {
+            ShardCmd::AddSession {
+                peer,
+                cfg,
+                conn_id,
+                reply,
+            } => {
+                let added = self.engine.try_add_session(peer, *cfg, conn_id);
+                if let Ok(cid) = added {
+                    self.adopt(cid);
+                }
+                let _ = reply.send(added);
+            }
+            ShardCmd::SendFrame {
+                conn_id,
+                frame_id,
+                priority,
+                payload,
+            } => {
+                if !self.broadcasts.is_empty() {
+                    self.catch_up(conn_id, now);
+                }
+                let queued = if payload.len() >= SHARE_MIN_BYTES {
+                    // The Vec moves into the handle: no copy here either.
+                    let shared = SharedPayload::from_vec(payload);
+                    self.engine
+                        .send_frame_shared(now, conn_id, frame_id, priority, &shared)
+                } else {
+                    self.engine
+                        .send_frame(now, conn_id, frame_id, priority, &payload)
+                };
+                if queued.is_none() {
+                    IoCounters::bump(&self.shared.io.rejected_frames, 1);
+                }
+            }
+            ShardCmd::BroadcastFrame {
+                frame_id,
+                priority,
+                payload,
+            } => {
+                if !self.sessions.is_empty() {
+                    self.broadcasts.push_back(Broadcast {
+                        frame_id,
+                        priority,
+                        payload: SharedPayload::from_arc(payload),
+                        cursor: 0,
+                        end: self.sessions.len(),
+                        early: Vec::new(),
+                    });
+                }
+            }
+            ShardCmd::Query { what, reply } => {
+                let _ = reply.send(match what {
+                    Query::Session(conn_id) => QueryReply::Session(self.engine.stats(conn_id)),
+                    Query::Engine => QueryReply::Engine(Box::new(self.engine.io_stats())),
+                });
             }
         }
+    }
+
+    /// A session joins the broadcast set.
+    fn adopt(&mut self, conn_id: u32) {
+        self.positions.insert(conn_id, self.sessions.len() as u32);
+        self.sessions.push(conn_id);
+        IoCounters::bump(&self.shared.io.sessions, 1);
+    }
+
+    /// Queues the broadcasts in progress on `conn_id` ahead of their
+    /// cursors, so a frame submitted after them is sent after them.
+    fn catch_up(&mut self, conn_id: u32, now: Instant) {
+        let Some(&pos) = self.positions.get(&conn_id) else {
+            return;
+        };
+        for b in &mut self.broadcasts {
+            if (pos as usize) < b.cursor || (pos as usize) >= b.end || b.early.contains(&pos) {
+                continue;
+            }
+            b.early.push(pos);
+            if self
+                .engine
+                .send_frame_shared(now, conn_id, b.frame_id, b.priority, &b.payload)
+                .is_none()
+            {
+                IoCounters::bump(&self.shared.io.rejected_frames, 1);
+            }
+        }
+    }
+
+    /// Queues the broadcasts in progress on the next sessions, about
+    /// `BROADCAST_SLICE` datagrams' worth. True while sessions remain.
+    fn run_broadcast_slice(&mut self) -> bool {
+        if self.broadcasts.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut budget = BROADCAST_SLICE;
+        let mut rejected = 0u64;
+        while budget != 0 {
+            let Some(b) = self.broadcasts.front_mut() else {
+                break;
+            };
+            while b.cursor < b.end && budget != 0 {
+                let pos = b.cursor;
+                b.cursor += 1;
+                if !b.early.is_empty() && b.early.contains(&(pos as u32)) {
+                    continue;
+                }
+                let cid = self.sessions[pos];
+                let cost = match self
+                    .engine
+                    .send_frame_shared(now, cid, b.frame_id, b.priority, &b.payload)
+                {
+                    Some(fragments) => fragments.max(1),
+                    None => {
+                        rejected += 1;
+                        1
+                    }
+                };
+                budget = budget.saturating_sub(cost);
+            }
+            if b.cursor >= b.end {
+                self.broadcasts.pop_front();
+            }
+        }
+        if rejected != 0 {
+            IoCounters::bump(&self.shared.io.rejected_frames, rejected);
+        }
+        IoCounters::bump(&self.shared.io.broadcast_slices, 1);
+        !self.broadcasts.is_empty()
+    }
+
+    /// Adds connections the engine accepted to the broadcast set and hands
+    /// them to the application's queue without blocking. True when the
+    /// queue's lock was busy and a connection is still to be handed over.
+    fn report_accepted(&mut self) -> bool {
+        while let Some(cid) = self.engine.pop_accepted() {
+            self.adopt(cid);
+            if self.accepted.is_some() {
+                self.unreported.push_back(cid);
+            }
+        }
+        let Some(queue) = &self.accepted else {
+            return false;
+        };
+        while let Some(&cid) = self.unreported.front() {
+            match queue.push_or_refuse((self.index, cid)) {
+                Ok(()) => {}
+                Err(Refused::Full(_)) => IoCounters::bump(&self.shared.io.accept_overflow, 1),
+                Err(Refused::Busy(_)) => return true,
+            }
+            self.unreported.pop_front();
+        }
+        false
     }
 }
