@@ -710,11 +710,21 @@ impl SndRing {
         Box::new([SndSlot::EMPTY; CHUNK_SLOTS])
     }
 
-    /// Parks up to `max_chunks` payload chunks so the first sends do not allocate.
-    fn prealloc_data(&mut self, max_chunks: usize) {
-        let want = max_chunks.min(self.chunks.len());
-        while self.data_pool.len() < want {
+    /// Parks up to `max_chunks` payload chunks and the slot blocks a full
+    /// block pool holds, so the first sends do not allocate. Both pool
+    /// vectors get their final capacity here: taking storage back from a
+    /// released span must not allocate either.
+    fn prealloc(&mut self, max_chunks: usize) {
+        let spans = self.chunks.len();
+        self.data_pool
+            .reserve(spans.min(SND_DATA_POOL_MAX).saturating_sub(self.data_pool.len()));
+        while self.data_pool.len() < max_chunks.min(spans) {
             self.data_pool.push(Self::new_data_chunk());
+        }
+        self.block_pool
+            .reserve(SND_BLOCK_POOL_MAX.saturating_sub(self.block_pool.len()));
+        while self.block_pool.len() < SND_BLOCK_POOL_MAX.min(spans) {
+            self.block_pool.push(Self::new_block());
         }
     }
 
@@ -1344,12 +1354,15 @@ impl Session {
     }
 
     /// Creates the send direction's state now instead of at the first send:
-    /// slot tables, four parked payload chunks, and queues large enough for a
-    /// heavy NAK burst.
+    /// slot tables, four parked payload chunks (256 packets) with eight
+    /// parked slot blocks (512 packets, 16 KiB), and queues large enough for
+    /// a heavy NAK burst. A window of up to 193 packets then costs no
+    /// allocation from the first frame on; beyond four spans each further
+    /// span takes one payload chunk (once: released spans are recycled).
     pub fn prealloc_tx(&mut self) {
         self.ensure_snd_init();
         self.reserve_snd_queues(128);
-        self.snd.prealloc_data(4);
+        self.snd.prealloc(4);
     }
 
     /// Creates the receive direction's state now instead of at the first

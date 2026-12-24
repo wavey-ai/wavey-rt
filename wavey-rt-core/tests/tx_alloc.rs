@@ -312,3 +312,49 @@ fn a_receiver_that_only_warmed_up_does_not_allocate_its_recovery_scratch_under_l
          prealloc_rx: {pre_calls} calls / {pre_bytes} B"
     );
 }
+
+#[test]
+fn the_first_frames_after_prealloc_tx_do_not_allocate() {
+    // A caller preallocates to keep the allocator off its first packets.
+    // A 190-fragment frame touches at most four 64-slot spans wherever it
+    // starts, so the four payload chunks prealloc_tx parks are enough; the
+    // 2 KiB slot blocks for those spans, and room in the pools to take both
+    // back, must be parked too. Counted from the very first frame.
+    let mut s = Session::new(SessionConfig {
+        fec_mode: FecMode::FixedPpm(100_000),
+        ..cfg(4096)
+    });
+    s.warm_up();
+    s.prealloc_tx();
+    s.seed_rtt_us(20_000);
+    let frame = vec![3u8; 190 * 1316];
+    let mut out = [0u8; MAX_DATAGRAM_LEN];
+    let mut fb = [0u8; 256];
+    let (mut now, mut sent, mut packets) = (1_000u64, 0u32, 0u32);
+    let (_, calls, bytes) = counted(|| {
+        for f in 0..40u32 {
+            if f > 0 {
+                let n = feedback(&mut fb, f, now, sent, &[]);
+                assert!(s.on_datagram(now, &mut fb[..n]));
+            }
+            s.on_timer(now);
+            sent = sent.wrapping_add(s.send_frame(now, f, Priority::Ref, &frame).unwrap() as u32);
+            let mut t = now;
+            loop {
+                while s.poll_transmit(t, &mut out).is_some() {
+                    packets += 1;
+                }
+                match s.next_timeout_us(t) {
+                    Some(nx) if nx > t && nx < now + 30_000 => {
+                        t = nx;
+                        s.on_timer(t);
+                    }
+                    _ => break,
+                }
+            }
+            now += 33_333;
+        }
+    });
+    assert!(packets >= 40 * 190 && s.stats().repairs_proactive_sent > 0);
+    assert_eq!(calls, 0, "{calls} allocator calls ({bytes} B) in the first 40 frames");
+}
