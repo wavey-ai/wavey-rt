@@ -1,12 +1,13 @@
-//! `Ring::submit_and_wait_until` keeps its deadline whatever is sent with
-//! the wait. Where the probe says io_uring is unavailable (Docker's default
+//! What a loop turn can rely on: `Ring::submit_and_wait_until` keeps its
+//! deadline whatever is sent with the wait, and `Ring::failed_sends` names
+//! the sockets that refused before their completions are taken. Where the probe says io_uring is unavailable (Docker's default
 //! seccomp profile, `kernel.io_uring_disabled`) the tests print `SKIP`.
 #![cfg(target_os = "linux")]
 
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use wavey_rt_mio::uring::{self, Config, Ring, SockId};
+use wavey_rt_mio::uring::{self, Config, Event, Ring, SockId};
 
 const DGRAM: usize = 1200;
 
@@ -113,4 +114,52 @@ fn an_arrival_ends_the_wait_before_the_deadline() {
         let mut cq = ring.completions();
         while cq.next().is_some() {}
     }
+}
+
+/// Sends to a port nobody listens on are refused (the ICMP answer to one
+/// fails the next). The look says so and takes nothing.
+#[test]
+fn failed_sends_are_seen_without_being_taken() {
+    let Some(mut ring) = ring() else { return };
+    let gone = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+    dead.connect(gone.local_addr().unwrap()).unwrap();
+    drop(gone);
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let live = UdpSocket::bind("127.0.0.1:0").unwrap();
+    live.connect(peer.local_addr().unwrap()).unwrap();
+    let live = ring.register_socket(&live, 40).unwrap();
+    let dead = ring.register_socket(&dead, 41).unwrap();
+
+    let look = |ring: &mut Ring| {
+        let mut seen = Vec::new();
+        ring.failed_sends(|token, errno| seen.push((token, errno)));
+        seen
+    };
+    queue(&mut ring, live, 8);
+    ring.submit().unwrap();
+    assert_eq!(look(&mut ring), []);
+
+    let give_up = Instant::now() + Duration::from_secs(10);
+    while look(&mut ring).is_empty() && Instant::now() < give_up {
+        queue(&mut ring, live, 1);
+        queue(&mut ring, dead, 2);
+        ring.submit().unwrap();
+    }
+    let seen = look(&mut ring);
+    assert!(!seen.is_empty(), "no send was refused");
+    assert!(seen.iter().all(|&s| s == (41, libc::ECONNREFUSED)), "{seen:?}");
+    assert_eq!(look(&mut ring), seen, "looking changes nothing");
+
+    let mut taken = Vec::new();
+    let mut cq = ring.completions();
+    while let Some(ev) = cq.next() {
+        match ev {
+            Event::SendError { token, errno, .. } => taken.push((token, errno)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    drop(cq);
+    assert_eq!(taken, seen, "every one is still delivered");
+    assert_eq!(look(&mut ring), []);
 }

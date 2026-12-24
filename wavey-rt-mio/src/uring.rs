@@ -3217,6 +3217,41 @@ impl Ring {
 
     // ---- introspection ----------------------------------------------------
 
+    /// Calls `f(token, errno)` for every failed send among the completions
+    /// that wait in the ring, without taking any: [`Ring::completions`]
+    /// still delivers them all. After a submit in the middle of a turn this
+    /// tells a loop that a socket has begun to refuse, so that it can keep
+    /// its next datagrams instead of queueing them into the same refusal.
+    /// (A train that was sent again as plain datagrams did not fail.) Costs
+    /// one look at each completion that is waiting; none, normally.
+    pub fn failed_sends(&mut self, mut f: impl FnMut(u64, i32)) {
+        let waiting = self.rx.refresh_tail();
+        for i in 0..waiting {
+            let at = (self.rx.cq_head.wrapping_add(i) & self.rx.cq_mask) as usize;
+            // SAFETY: `at` is in `cq_head..cq_tail`: a completion the kernel
+            // has published and will not rewrite until our head passes it.
+            let Cqe {
+                user_data,
+                res,
+                flags,
+            } = unsafe { *self.rx.cqes.add(at) };
+            let failed = match user_data >> 56 {
+                K_SEND | K_SEND_GSO => res < 0,
+                K_GSO_RESENT => flags & RESENT_OK == 0,
+                _ => false,
+            };
+            if !failed {
+                continue;
+            }
+            let (gen, idx) = ((user_data >> 48) as u8, (user_data >> 32) & 0xffff);
+            if let Some(s) = self.rx.socks.get(idx as usize) {
+                if s.gen as u8 == gen && s.state != RX_FREE {
+                    f(s.token, -res);
+                }
+            }
+        }
+    }
+
     /// SQEs queued and not yet submitted.
     #[inline]
     pub fn pending_sqes(&self) -> usize {

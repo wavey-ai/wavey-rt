@@ -243,8 +243,10 @@ trait Io {
     /// `(len, segment)`: `len` bytes, as a GSO train of `segment`-byte
     /// datagrams (the last may be shorter) when `segment != 0` and
     /// `len > segment`, else as one datagram; `len == 0` sends nothing.
-    /// Trains need `cap > DGRAM_CAP`. Returns `false` when the kernel
-    /// refuses sends for now.
+    /// Trains need `cap > DGRAM_CAP`. Returns `false` when the socket
+    /// refuses sends for now ([`Io::blocked`]): that `fill` may not have been
+    /// called, and no later one is before the next `wait`, so what has not
+    /// been produced yet stays where it is.
     fn send_with<F>(&mut self, tok: usize, to: Option<SocketAddr>, cap: usize, fill: F) -> bool
     where
         F: FnOnce(&mut [u8]) -> (usize, usize);
@@ -259,8 +261,9 @@ trait Io {
     /// socket has stopped receiving): a loop that went on would only spin.
     fn wait(&mut self, timeout: Duration) -> io::Result<()>;
 
-    /// A send was refused since the last `wait`.
-    fn blocked(&self) -> bool;
+    /// A send on socket `tok` was refused since the last `wait`. Always so
+    /// after a `send_with` that returned `false`.
+    fn blocked(&self, tok: usize) -> bool;
 
     fn counters(&self) -> IoCounters;
 }
@@ -477,6 +480,8 @@ struct PollSock {
     /// The kernel may hold datagrams for this socket: set by a readiness
     /// report (and at registration), cleared by a read that came back short.
     ready: bool,
+    /// The kernel refused a send in this turn.
+    blocked: bool,
 }
 
 /// The portable datapath: `mio` readiness plus `recvmmsg` / `sendmmsg` /
@@ -503,7 +508,6 @@ struct PollIo {
     /// Train buffer on Linux (taken on the first train), the one datagram
     /// buffer elsewhere.
     scratch: Vec<u8>,
-    blocked: bool,
     c: IoCounters,
 }
 
@@ -524,7 +528,6 @@ impl PollIo {
             } else {
                 vec![0u8; DGRAM_CAP]
             },
-            blocked: false,
             c: IoCounters::default(),
         }
     }
@@ -540,7 +543,7 @@ impl PollIo {
         self.c.wire_pkts += ok as u64;
         self.c.wire_bytes += bytes;
         if ok < n {
-            self.blocked = true;
+            self.socks[self.tx_tok].blocked = true;
             self.c.send_errors += (n - ok) as u64;
         }
     }
@@ -563,6 +566,7 @@ impl Io for PollIo {
             sock,
             connected,
             ready: true,
+            blocked: false,
         });
         tok
     }
@@ -640,12 +644,15 @@ impl Io for PollIo {
             if cap > DGRAM_CAP {
                 // A train: built in the scratch buffer, sent at once.
                 self.flush_batch();
+                if self.socks[tok].blocked {
+                    return false;
+                }
                 if self.scratch.len() < cap {
                     self.scratch.resize(cap, 0);
                 }
                 let (len, seg) = fill(&mut self.scratch[..cap]);
                 if len == 0 {
-                    return !self.blocked;
+                    return true;
                 }
                 let pkts = if seg != 0 && len > seg {
                     len.div_ceil(seg)
@@ -657,13 +664,16 @@ impl Io for PollIo {
                     self.c.wire_pkts += pkts as u64;
                     self.c.wire_bytes += len as u64;
                 } else {
-                    self.blocked = true;
+                    self.socks[tok].blocked = true;
                     self.c.send_errors += 1;
                 }
-                return !self.blocked;
+                return !self.socks[tok].blocked;
             }
             if self.tx.count != 0 && (self.tx.count == BATCH || self.tx_tok != tok) {
                 self.flush_batch();
+            }
+            if self.socks[tok].blocked {
+                return false;
             }
             self.tx_tok = tok;
             let i = self.tx.count;
@@ -671,14 +681,17 @@ impl Io for PollIo {
             if len != 0 {
                 self.tx.commit(len, to);
             }
-            !self.blocked
+            true
         }
         #[cfg(not(target_os = "linux"))]
         {
+            if self.socks[tok].blocked {
+                return false;
+            }
             let cap = cap.min(self.scratch.len());
             let (len, _) = fill(&mut self.scratch[..cap]);
             if len == 0 {
-                return !self.blocked;
+                return true;
             }
             let s = &self.socks[tok].sock;
             let res = match to {
@@ -691,11 +704,11 @@ impl Io for PollIo {
                     self.c.wire_bytes += len as u64;
                 }
                 Err(_) => {
-                    self.blocked = true;
+                    self.socks[tok].blocked = true;
                     self.c.send_errors += 1;
                 }
             }
-            !self.blocked
+            !self.socks[tok].blocked
         }
     }
 
@@ -707,14 +720,14 @@ impl Io for PollIo {
 
     fn wait(&mut self, timeout: Duration) -> io::Result<()> {
         self.kick();
-        self.blocked = false;
         // Datagrams left in the kernel by a capped read raise no new edge:
         // look, do not sleep.
-        let timeout = if self.socks.iter().any(|s| s.ready) {
-            Duration::ZERO
-        } else {
-            timeout
-        };
+        let mut look = false;
+        for s in &mut self.socks {
+            s.blocked = false;
+            look |= s.ready;
+        }
+        let timeout = if look { Duration::ZERO } else { timeout };
         self.waiter.wait(&mut self.poll, Some(timeout))?;
         for r in self.waiter.iter() {
             if r.readable {
@@ -727,8 +740,8 @@ impl Io for PollIo {
     }
 
     #[inline]
-    fn blocked(&self) -> bool {
-        self.blocked
+    fn blocked(&self, tok: usize) -> bool {
+        self.socks[tok].blocked
     }
 
     fn counters(&self) -> IoCounters {
@@ -757,7 +770,8 @@ struct UringIo {
     /// Datagrams queued since the last submit.
     unsub: usize,
     kicked: bool,
-    blocked: bool,
+    /// Per socket: a send was refused in this turn.
+    blocked: Vec<bool>,
     log: UringLog,
 }
 
@@ -832,68 +846,33 @@ impl UringIo {
             socks: Vec::new(),
             unsub: 0,
             kicked: false,
-            blocked: false,
+            blocked: Vec::new(),
             log: UringLog::default(),
         })
     }
 
+    /// Submits in the middle of a turn, and marks the sockets that have
+    /// begun to refuse: a refusal is a completion that is only taken by the
+    /// next `drain`, and until then more of the burst would be built into it.
     fn submit_now(&mut self) {
-        if let Err(e) = self.ring.submit() {
-            self.log.failed.get_or_insert(e);
+        match self.ring.submit() {
+            Ok(0) => {}
+            Ok(_) => {
+                let blocked = &mut self.blocked;
+                self.ring.failed_sends(|tok, _| blocked[tok as usize] = true);
+            }
+            Err(e) => {
+                self.log.failed.get_or_insert(e);
+                self.blocked.fill(true);
+            }
         }
         self.unsub = 0;
         self.kicked = false;
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Io for UringIo {
-    const NAME: &'static str = "uring";
-
-    fn add(&mut self, sock: mio::net::UdpSocket, connected: bool) -> usize {
-        let tok = self.ids.len();
-        let id = self
-            .ring
-            .register_socket(&sock, tok as u64)
-            .expect("uring: register socket");
-        if connected {
-            self.ring.arm_recv(id).expect("uring: arm recv");
-        } else {
-            self.ring.arm_recv_from(id).expect("uring: arm recvmsg");
-        }
-        self.ids.push(id);
-        self.socks.push(sock);
-        tok
-    }
-
-    fn drain<F>(&mut self, now: Instant, _restamp: bool, max: usize, mut f: F)
-    where
-        F: FnMut(Instant, usize, Option<SocketAddr>, &mut [u8]),
-    {
-        use wavey_rt_mio::uring::Event;
-        // Every completion here was posted by the `io_uring_enter` that
-        // ended before `now` was read, so `now` is not earlier than any
-        // arrival: no further clock read.
-        let mut cq = self.ring.completions();
-        let mut n = 0usize;
-        while n < max {
-            match cq.next() {
-                Some(Event::Recv {
-                    token, addr, data, ..
-                }) => {
-                    f(now, token as usize, addr, data);
-                    n += 1;
-                }
-                Some(ev) => {
-                    self.blocked |= matches!(ev, Event::SendError { .. });
-                    self.log.note(&ev);
-                }
-                None => break,
-            }
-        }
-    }
-
-    fn send_with<F>(&mut self, tok: usize, to: Option<SocketAddr>, cap: usize, fill: F) -> bool
+    /// Reserves room for one send, submitting what is queued if there is
+    /// none, and lets `fill` write it. `false`: nothing was queued.
+    fn queue<F>(&mut self, tok: usize, to: Option<SocketAddr>, cap: usize, fill: F) -> bool
     where
         F: FnOnce(&mut [u8]) -> (usize, usize),
     {
@@ -908,6 +887,9 @@ impl Io for UringIo {
         // Back-pressure (arena, submission queue or slots full) clears with
         // a submit; the second attempt then starts from an empty arena.
         for _ in 0..3 {
+            if self.blocked[tok] {
+                return false;
+            }
             let res = if train {
                 self.ring.reserve(id, to, cap)
             } else {
@@ -931,8 +913,7 @@ impl Io for UringIo {
                         buf.commit(len)
                     };
                     if queued.is_err() {
-                        self.log.c.send_errors += 1;
-                        return false;
+                        break;
                     }
                     let log = &mut self.log;
                     log.max_dgram = log.max_dgram.max(if pkts > 1 { seg } else { len });
@@ -947,6 +928,62 @@ impl Io for UringIo {
         }
         self.log.c.send_errors += 1;
         false
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Io for UringIo {
+    const NAME: &'static str = "uring";
+
+    fn add(&mut self, sock: mio::net::UdpSocket, connected: bool) -> usize {
+        let tok = self.ids.len();
+        let id = self
+            .ring
+            .register_socket(&sock, tok as u64)
+            .expect("uring: register socket");
+        if connected {
+            self.ring.arm_recv(id).expect("uring: arm recv");
+        } else {
+            self.ring.arm_recv_from(id).expect("uring: arm recvmsg");
+        }
+        self.ids.push(id);
+        self.blocked.push(false);
+        self.socks.push(sock);
+        tok
+    }
+
+    fn drain<F>(&mut self, now: Instant, _restamp: bool, max: usize, mut f: F)
+    where
+        F: FnMut(Instant, usize, Option<SocketAddr>, &mut [u8]),
+    {
+        use wavey_rt_mio::uring::Event;
+        // Every completion here was posted by the `io_uring_enter` that
+        // ended before `now` was read, so `now` is not earlier than any
+        // arrival: no further clock read.
+        let mut cq = self.ring.completions();
+        let mut n = 0usize;
+        while n < max {
+            match cq.next() {
+                Some(Event::Recv {
+                    token, addr, data, ..
+                }) => {
+                    f(now, token as usize, addr, data);
+                    n += 1;
+                }
+                Some(ev) => self.log.note(&ev),
+                None => break,
+            }
+        }
+    }
+
+    fn send_with<F>(&mut self, tok: usize, to: Option<SocketAddr>, cap: usize, fill: F) -> bool
+    where
+        F: FnOnce(&mut [u8]) -> (usize, usize),
+    {
+        let queued = self.queue(tok, to, cap, fill);
+        // Whatever the reason, and whether or not a completion will tell.
+        self.blocked[tok] |= !queued;
+        queued
     }
 
     #[inline]
@@ -965,13 +1002,13 @@ impl Io for UringIo {
         self.ring.submit_and_wait(1, Some(timeout))?;
         self.unsub = 0;
         self.kicked = false;
-        self.blocked = false;
+        self.blocked.fill(false);
         Ok(())
     }
 
     #[inline]
-    fn blocked(&self) -> bool {
-        self.blocked
+    fn blocked(&self, tok: usize) -> bool {
+        self.blocked[tok]
     }
 
     fn counters(&self) -> IoCounters {
@@ -1067,7 +1104,8 @@ macro_rules! with_io {
 }
 
 /// A datagram that did not fit the train it was produced for (it is longer
-/// than that train's segment size) and opens the next one.
+/// than that train's segment size) and opens the next one. One per socket:
+/// when the socket refuses in between, it waits here for the next turn.
 struct Carry {
     len: usize,
     buf: Box<[u8; MAX_DATAGRAM_LEN]>,
@@ -1093,7 +1131,6 @@ fn flush_trains<I: Io>(
     carry: &mut Carry,
     mut produce: impl FnMut(&mut [u8]) -> Option<usize>,
 ) {
-    carry.len = 0;
     let mut more = true;
     while more {
         let ok = io.send_with(tok, None, MAX_GSO_BYTES, |buf| {
@@ -1345,7 +1382,7 @@ fn tx_loop<I: Io>(
     // timer is due.
     let gated = n > 1;
     let mut gate = Gate::new(n);
-    let mut carry = Carry::new();
+    let mut carry: Vec<Carry> = (0..n).map(|_| Carry::new()).collect();
     let mut next_fid = 0u32;
     let t0 = Instant::now();
 
@@ -1392,15 +1429,16 @@ fn tx_loop<I: Io>(
                 continue;
             }
             if plan.gso {
-                flush_trains(io, k, &mut carry, limited(s, now_us, 256));
+                flush_trains(io, k, &mut carry[k], limited(s, now_us, 256));
             } else {
                 flush_dgrams(io, k, None, limited(s, now_us, 256));
                 io.kick();
             }
             earliest = earliest.min(gate.close(k, s, now_us));
-            // A refused send left datagrams behind: look again next turn.
-            if io.blocked() {
+            if io.blocked(k) {
+                // A refused send left datagrams behind: look again at once.
                 gate.touch(k);
+                earliest = earliest.min(now_us);
             }
         }
 
@@ -1778,6 +1816,9 @@ fn relay_loop<I: Io>(
         if let Some(t) = out_sess.next_timeout_us(cur_us) {
             earliest = earliest.min(t);
         }
+        if io.blocked(tok_out) {
+            earliest = cur_us;
+        }
         io.wait(Duration::from_micros(earliest.saturating_sub(cur_us)))?;
     }
     Ok(forwarded)
@@ -1915,7 +1956,7 @@ fn swarm_tx_loop<I: Io>(
     for s in socks {
         io.add(s, true);
     }
-    let mut carry = Carry::new();
+    let mut carry: Vec<Carry> = groups.iter().map(|_| Carry::new()).collect();
     let mut next_fid = 0u32;
     let t0 = Instant::now();
 
@@ -2002,14 +2043,14 @@ fn swarm_tx_loop<I: Io>(
                 };
                 if plan.gso {
                     // Cross-stream GSO trains.
-                    flush_trains(io, gi, &mut carry, produce);
+                    flush_trains(io, gi, &mut carry[gi], produce);
                 } else {
                     // Cross-stream connected sendmmsg(64) batching!
                     flush_dgrams(io, gi, None, produce);
                     io.kick();
                 }
             }
-            if io.blocked() {
+            if io.blocked(gi) {
                 // A refused send ended the walk early: every session is
                 // looked at again next turn.
                 g.gate.dirty.fill(true);
@@ -2425,8 +2466,17 @@ mod tests {
         /// `(token, bytes, segment)` per send.
         sent: Vec<(usize, Vec<u8>, usize)>,
         kicks: usize,
-        /// Refuse every send after this many.
+        /// Refuse every send after this many (its datagrams are lost).
         refuse_after: Option<usize>,
+        /// Take no more sends after this many: nothing is filled or lost.
+        closed_after: Option<usize>,
+        /// Take no sends in this turn (1 is the first).
+        refuse_turn: Option<usize>,
+        /// Turn of each send, and how long each wait asked for.
+        sent_at: Vec<usize>,
+        slept: Vec<Duration>,
+        /// Really wait.
+        sleep: bool,
         blocked: bool,
         waits: usize,
         /// The wait that fails (and every one after it).
@@ -2447,6 +2497,12 @@ mod tests {
         where
             F: FnOnce(&mut [u8]) -> (usize, usize),
         {
+            if self.refuse_turn == Some(self.waits + 1)
+                || self.closed_after.is_some_and(|n| self.sent.len() >= n)
+            {
+                self.blocked = true;
+                return false;
+            }
             let mut buf = vec![0u8; cap];
             let (len, seg) = fill(&mut buf);
             if len != 0 {
@@ -2455,6 +2511,7 @@ mod tests {
                 } else {
                     buf.truncate(len);
                     self.sent.push((tok, buf, seg));
+                    self.sent_at.push(self.waits + 1);
                 }
             }
             !self.blocked
@@ -2462,15 +2519,19 @@ mod tests {
         fn kick(&mut self) {
             self.kicks += 1;
         }
-        fn wait(&mut self, _timeout: Duration) -> io::Result<()> {
+        fn wait(&mut self, timeout: Duration) -> io::Result<()> {
             self.blocked = false;
+            self.slept.push(timeout);
+            if self.sleep {
+                std::thread::sleep(timeout);
+            }
             self.waits += 1;
             if self.fail_at.is_some_and(|n| self.waits >= n) {
                 return Err(io::Error::other("broken wait"));
             }
             Ok(())
         }
-        fn blocked(&self) -> bool {
+        fn blocked(&self, _tok: usize) -> bool {
             self.blocked
         }
         fn counters(&self) -> IoCounters {
@@ -2570,7 +2631,7 @@ mod tests {
         };
         flush_trains(&mut io, 0, &mut Carry::new(), scripted(&lens));
         assert_eq!(io.sent.len(), 2);
-        assert!(io.blocked());
+        assert!(io.blocked(0));
 
         let mut io = MockIo {
             refuse_after: Some(5),
@@ -2579,6 +2640,169 @@ mod tests {
         flush_dgrams(&mut io, 1, None, scripted(&lens));
         assert_eq!(io.sent.len(), 5);
         assert!(io.sent.iter().all(|(tok, b, seg)| *tok == 1 && b.len() == 1356 && *seg == 0));
+    }
+
+    /// The datagram that waits for the next train survives a refusal: it
+    /// was taken from its session already.
+    #[test]
+    fn a_refused_train_keeps_the_datagram_that_opens_it() {
+        // 60 ends its train because 1356 is longer; that one is refused.
+        let mut io = MockIo {
+            closed_after: Some(1),
+            ..MockIo::default()
+        };
+        let mut carry = Carry::new();
+        flush_trains(&mut io, 0, &mut carry, scripted(&[60, 1356]));
+        assert_eq!(wire_lens(&io.sent), [60]);
+        assert!(io.blocked(0));
+        io.wait(Duration::ZERO).unwrap();
+        io.closed_after = None;
+        flush_trains(&mut io, 0, &mut carry, scripted(&[1000]));
+        assert_eq!(wire_lens(&io.sent), [60, 1356, 1000]);
+        assert_eq!(wire_marks(&io.sent), [0, 1, 0]);
+    }
+
+    /// A send that is refused before its datagram is taken from the session
+    /// (no completion will ever tell) is tried again in the next turn, not
+    /// when the session is next due.
+    #[test]
+    fn a_refused_session_is_visited_again_in_the_next_turn() {
+        for gso in [false, true] {
+            let mut frame = vec![1u8; 3 * MTU];
+            let plan = TxPlan {
+                fps: 24,
+                total_frames: 1,
+                frame_interval_us: 41_666,
+                end_us: 20_000,
+                gso,
+            };
+            let refusing = || MockIo {
+                refuse_turn: Some(1),
+                sleep: true,
+                ..MockIo::default()
+            };
+            let check = |io: &MockIo| {
+                assert!(io.sent.is_empty() || io.sent_at[0] == 2, "gso={gso}: {:?}", io.sent_at);
+                assert!(wire_lens(&io.sent).len() >= 6, "gso={gso}: both frames left");
+                assert_eq!(io.slept[0], Duration::ZERO, "gso={gso}: no sleep after a refusal");
+            };
+            let paced = |cid| {
+                Session::new(SessionConfig {
+                    local_conn_id: cid,
+                    peer_conn_id: cid ^ 3,
+                    ring_slots: 64,
+                    max_bw_bps: 125_000_000,
+                    ..SessionConfig::default()
+                })
+            };
+            let mut io = refusing();
+            let mut two = [paced(1), paced(5)];
+            tx_loop(&mut io, vec![], &mut two, &mut frame, &plan).unwrap();
+            check(&io);
+            let mut io = refusing();
+            let mut groups = [TxGroup {
+                sessions: vec![paced(1), paced(5)],
+                gate: Gate::new(2),
+            }];
+            swarm_tx_loop(&mut io, vec![], &mut groups, &mut frame, &plan, 0).unwrap();
+            check(&io);
+        }
+    }
+
+    /// A socket whose peer is gone, and that peer's address.
+    fn dead_end() -> mio::net::UdpSocket {
+        let (a, b) = pair();
+        drop(b);
+        a
+    }
+
+    /// Once the kernel refuses a socket's sends, the rest of a burst stays
+    /// in its session for that turn, and other sockets go on sending.
+    fn stops_at_a_refusal<I: Io>(mut io: I) {
+        let dead = io.add(dead_end(), true);
+        let (a, b) = pair();
+        let live = io.add(a, true);
+        let mut stopped = false;
+        // The refusal is the ICMP answer to an earlier datagram: at once on
+        // loopback, but nothing here depends on it.
+        for _ in 0..200 {
+            for trains in [false, true] {
+                let errors = io.counters().send_errors;
+                let mut polled = 0usize;
+                let produce = |out: &mut [u8]| {
+                    out[..100].fill(3);
+                    polled += 1;
+                    (polled <= 1000).then_some(100)
+                };
+                if trains {
+                    flush_trains(&mut io, dead, &mut Carry::new(), produce);
+                } else {
+                    flush_dgrams(&mut io, dead, None, produce);
+                }
+                let stops = polled < 1000;
+                if stops {
+                    assert!(io.blocked(dead));
+                    assert!(!io.send_with(dead, None, DGRAM_CAP, |_| panic!("polled again")));
+                    assert!(!io.blocked(live));
+                    assert!(io.send_with(live, None, DGRAM_CAP, |b| {
+                        b[..4].copy_from_slice(b"live");
+                        (4, 0)
+                    }));
+                }
+                io.wait(Duration::ZERO).unwrap();
+                assert!(!io.blocked(dead), "a new turn tries again");
+                io.drain(Instant::now(), false, 4096, |_, _, _, _| {});
+                if stops {
+                    // Lost to the refusal: at most the batch that met it.
+                    let lost = io.counters().send_errors - errors;
+                    assert!((1..=MAX_GSO_SEGS as u64).contains(&lost), "{lost} lost");
+                    stopped = true;
+                }
+            }
+            if stopped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stopped, "every burst was taken whole");
+        assert!(io.counters().send_errors > 0);
+        let mut buf = [0u8; 16];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match b.recv(&mut buf) {
+                Ok(n) => break assert_eq!(&buf[..n], b"live"),
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refusing_socket_stops_its_burst_on_epoll() {
+        stops_at_a_refusal(PollIo::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refusing_socket_stops_its_burst_on_uring() {
+        if let Some(io) = uring_io() {
+            stops_at_a_refusal(io);
+        }
+    }
+
+    /// Every `false` from the ring's `send_with` marks the socket, also one
+    /// that no completion will explain (here: more than the arena holds).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_send_the_ring_cannot_take_marks_the_socket() {
+        let Some(mut io) = uring_io() else { return };
+        let (a, _b) = pair();
+        let tok = io.add(a, true);
+        assert!(!io.send_with(tok, None, 1 << 20, |_| panic!("no room to fill")));
+        assert!(io.blocked(tok));
+        io.wait(Duration::ZERO).unwrap();
+        assert!(!io.blocked(tok));
     }
 
     #[test]
