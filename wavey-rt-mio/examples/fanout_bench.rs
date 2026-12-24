@@ -1185,9 +1185,10 @@ struct ServerOpts {
     /// they overflow the viewer sockets); on a busy machine frames were
     /// lost at both sizes. Turn it on together with a real pacing rate.
     continue_capped: bool,
-    /// `--join-workers N` (default 1): threads that do the key exchange
-    /// and build the new session for a viewer that re-keys (WVJN). `0`
-    /// does it in the shard loop, as it was.
+    /// `--join-workers N` (default: one per shard, at most
+    /// [`MAX_DEFAULT_JOIN_WORKERS`]): threads that do the key exchange for
+    /// a viewer that re-keys (WVJN). They sleep while nobody does. `0` does
+    /// it in the shard loop, as it was.
     join_workers: usize,
     /// `--uring-sock shared|connected` (server-uring; default `shared`):
     /// one unconnected socket per shard that names the viewer in every
@@ -1219,6 +1220,11 @@ struct ServerOpts {
     no_uring: bool,
 }
 
+/// A key exchange takes about 0.12 ms on the lab's CPU, so four threads
+/// clear a mass join of 1,024 viewers in some 30 ms, well inside the 80 ms
+/// after which a viewer asks again.
+const MAX_DEFAULT_JOIN_WORKERS: usize = 4;
+
 /// `--shard-mode` when the option is not given.
 const DEFAULT_SHARD_MODE: &str = "striped";
 
@@ -1247,7 +1253,8 @@ struct ShardOut {
     /// Sends the kernel refused.
     send_errors: u64,
     /// Re-key requests dropped because the join workers' queue was full
-    /// (the viewer asks again after 80 ms).
+    /// (the viewer asks again after 80 ms). It has a slot per viewer, so
+    /// anything but 0 is a bug.
     joins_refused: u64,
     /// server-uring: submits in the middle of a turn: trains handed to
     /// the kernel as soon as they were built (`--uring-batch-kb`).
@@ -1268,7 +1275,7 @@ struct ShardCtx {
     rx: mpsc::Receiver<Arc<FanoutBatch>>,
     wake: Arc<ShardWake>,
     /// To the join workers (`None`: key exchanges run in the shard loop).
-    join_tx: Option<mpsc::SyncSender<JoinMsg>>,
+    join_tx: Option<JoinTx>,
     /// Finished key exchanges for this shard's viewers.
     done_rx: mpsc::Receiver<JoinDone>,
     opts: Arc<ServerOpts>,
@@ -1416,44 +1423,46 @@ impl ShardState {
     }
 
     /// A CHURN_JOIN (WVJN) from viewer `k`. The key exchange (X25519 and
-    /// ML-KEM-768, 55-150 µs) and the new session's memory are the join
-    /// worker's job, so the viewers of this shard do not wait behind them;
-    /// the old session keeps serving the viewer until the new one is
-    /// installed. A repeat of a request that is still with the worker buys
-    /// no second key exchange, and a full queue drops the request (the
-    /// viewer repeats it after 80 ms). Without workers the exchange runs
-    /// here, as it used to, and is installed in the same turn.
-    fn request_join(&mut self, w: usize, k: usize, d: &[u8], join_tx: Option<&mpsc::SyncSender<JoinMsg>>, o: &ServerOpts) {
+    /// ML-KEM-768, 55-150 µs) is the join workers' job, so the viewers of
+    /// this shard do not wait behind it; the old session keeps serving the
+    /// viewer until the new one is installed. A repeat of a request that is
+    /// still with the workers buys no second key exchange. The queue has a
+    /// slot per viewer and a viewer has one request in it at most, so all of
+    /// them may ask at once. Without workers the exchange runs here, as it
+    /// used to, and is installed in the same turn.
+    fn request_join(&mut self, w: usize, k: usize, d: &[u8], join_tx: Option<&JoinTx>, o: &ServerOpts) {
         if self.join_pending[k] {
             return;
         }
         let job = JoinJob {
             shard: w,
             k,
-            spec: self.specs[k].clone(),
+            viewer_id: self.specs[k].id,
             client_x: d[8..40].try_into().unwrap(),
             client_ek: d[40..40 + MLKEM768_EK_LEN].try_into().unwrap(),
         };
         match join_tx {
-            Some(tx) => match tx.try_send(JoinMsg::Job(job)) {
+            Some(tx) => match tx.try_send(Box::new(job)) {
                 Ok(()) => self.join_pending[k] = true,
                 Err(_) => self.out.joins_refused += 1,
             },
-            None => self.joins_done.push(do_join(&job, o)),
+            None => self.joins_done.push(do_join(&job, o.encrypt)),
         }
     }
 
-    /// Puts a finished key exchange in place: the viewer's session is
-    /// replaced by the new one and the old one goes back to a worker to be
-    /// freed there. Returns the viewer and the WVJA to send it.
-    fn install_join(&mut self, d: JoinDone, join_tx: Option<&mpsc::SyncSender<JoinMsg>>) -> Option<(usize, [u8; CHURN_ACK_LEN])> {
+    /// Puts a finished key exchange in place: a new session with the new
+    /// keys replaces the viewer's old one. Returns the viewer and the WVJA
+    /// to send it.
+    ///
+    /// The session is built and the old one freed here, not by the worker:
+    /// together that is about 3 µs, and the memory of the session freed at
+    /// one join is what the next one is built in. Sessions built by one
+    /// thread and freed by another would leave the shard's own memory unused
+    /// (measured: 71 MB against 42 MB with 1,024 viewers re-keying).
+    fn install_join(&mut self, d: JoinDone, o: &ServerOpts) -> Option<(usize, Box<[u8; CHURN_ACK_LEN]>)> {
         self.join_pending[d.k] = false;
-        let (sess, ack) = d.res?;
-        let old = std::mem::replace(&mut self.sessions[d.k], sess);
-        if let Some(tx) = join_tx {
-            // A full queue hands the session back, and it is dropped here.
-            let _ = tx.try_send(JoinMsg::Retire(old));
-        }
+        let (crypto, ack) = d.res?;
+        self.sessions[d.k] = make_viewer_session(&self.specs[d.k], o.ring_slots, o.fec_win, o.mode, o.fec, crypto);
         self.out.handshakes += 1;
         Some((d.k, ack))
     }
@@ -1640,8 +1649,8 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
             st.joins_done.push(d);
         }
         while let Some(d) = st.joins_done.pop() {
-            if let Some((k, ack)) = st.install_join(d, cx.join_tx.as_ref()) {
-                let _ = flusher.send_datagram(socks[k].as_raw_fd(), &ack);
+            if let Some((k, ack)) = st.install_join(d, o) {
+                let _ = flusher.send_datagram(socks[k].as_raw_fd(), &ack[..]);
             }
         }
 
@@ -2055,8 +2064,8 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
             st.joins_done.push(d);
         }
         while let Some(d) = st.joins_done.pop() {
-            if let Some((k, ack)) = st.install_join(d, cx.join_tx.as_ref()) {
-                rf.send_datagram(&mut ring, socks.ids[k], socks.addrs[k], &ack);
+            if let Some((k, ack)) = st.install_join(d, o) {
+                rf.send_datagram(&mut ring, socks.ids[k], socks.addrs[k], &ack[..]);
             }
         }
 
@@ -2115,61 +2124,65 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
 struct JoinJob {
     shard: usize,
     k: usize,
-    spec: ViewerSpec,
+    viewer_id: usize,
     client_x: [u8; 32],
     client_ek: [u8; MLKEM768_EK_LEN],
 }
 
-/// Work for the join workers. Passed by value: the shard allocates nothing
-/// to send it.
-#[allow(clippy::large_enum_variant)]
-enum JoinMsg {
-    Job(JoinJob),
-    /// A replaced session, to be freed off the I/O thread.
-    Retire(Session),
-}
+/// A shard's way to the join workers.
+type JoinTx = mpsc::SyncSender<Box<JoinJob>>;
 
-/// A finished key exchange: the viewer's new session and the WVJA that
-/// tells the viewer, or `None` if the request was not a valid key.
+/// A finished key exchange: the keys of the viewer's new session (`None`
+/// inside: the run is not encrypted) and the WVJA that tells the viewer, or
+/// no result if the request was not a valid key.
 struct JoinDone {
     k: usize,
-    res: Option<(Session, [u8; CHURN_ACK_LEN])>,
+    res: Option<(Option<SessionCrypto>, Box<[u8; CHURN_ACK_LEN]>)>,
 }
 
-/// The server side of a re-key: encapsulate to the viewer's keys, build
-/// the session that will use the new secret, and the reply. Same messages
-/// on the wire as `handle_churn_join_server`.
-fn do_join(job: &JoinJob, o: &ServerOpts) -> JoinDone {
+/// The server side of a re-key: encapsulate to the viewer's keys and write
+/// the reply. Same messages on the wire as `handle_churn_join_server`.
+fn do_join(job: &JoinJob, encrypt: bool) -> JoinDone {
     let Some((srv_x, ct, new_crypto)) = hybrid_encapsulate(&job.client_x, &job.client_ek, None) else {
         return JoinDone { k: job.k, res: None };
     };
-    let crypto = if o.encrypt { Some(new_crypto) } else { None };
-    let sess = make_viewer_session(&job.spec, o.ring_slots, o.fec_win, o.mode, o.fec, crypto);
-    let mut ack = [0u8; CHURN_ACK_LEN];
+    let mut ack = Box::new([0u8; CHURN_ACK_LEN]);
     ack[0..4].copy_from_slice(&CHURN_ACK_MAGIC);
-    ack[4..8].copy_from_slice(&(job.spec.id as u32).to_le_bytes());
+    ack[4..8].copy_from_slice(&(job.viewer_id as u32).to_le_bytes());
     ack[8..40].copy_from_slice(&srv_x);
     ack[40..40 + MLKEM768_CT_LEN].copy_from_slice(&ct);
-    JoinDone { k: job.k, res: Some((sess, ack)) }
+    JoinDone { k: job.k, res: Some((encrypt.then_some(new_crypto), ack)) }
 }
 
-/// A join worker: key exchanges and session construction for viewers that
-/// re-key, and the freeing of the sessions they replace, off the shard
-/// threads. Ends when every shard has gone.
-fn run_join_worker(rx: &Mutex<mpsc::Receiver<JoinMsg>>, o: &ServerOpts, done_txs: &[mpsc::SyncSender<JoinDone>], wakes: &[Arc<ShardWake>]) {
+/// The join workers' side of the queues.
+struct JoinPool {
+    jobs: Mutex<mpsc::Receiver<Box<JoinJob>>>,
+    done_txs: Vec<mpsc::SyncSender<JoinDone>>,
+}
+
+/// The queues between the shards (each with its number of viewers) and the
+/// join workers: one for the requests, with a slot for every viewer, and one
+/// per shard for the results.
+fn join_queues(shard_sizes: &[usize]) -> (JoinTx, JoinPool, Vec<mpsc::Receiver<JoinDone>>) {
+    let (tx, jobs) = mpsc::sync_channel(shard_sizes.iter().sum::<usize>().max(1));
+    let (done_txs, done_rxs) = shard_sizes.iter().map(|&n| mpsc::sync_channel(n.max(1))).unzip();
+    (tx, JoinPool { jobs: Mutex::new(jobs), done_txs }, done_rxs)
+}
+
+/// A join worker: key exchanges for viewers that re-key, off the shard
+/// threads. Ends when every shard has gone; what is still queued when the
+/// run stops is not worked off.
+fn run_join_worker(pool: &JoinPool, encrypt: bool, wakes: &[Arc<ShardWake>], stop: &AtomicBool) {
     loop {
-        let msg = rx.lock().unwrap().recv();
-        match msg {
-            Ok(JoinMsg::Job(job)) => {
-                let done = do_join(&job, o);
-                // Never full: one request per viewer is in flight at most
-                // and the channel has room for every viewer of the shard.
-                if done_txs[job.shard].send(done).is_ok() {
-                    wakes[job.shard].notify();
-                }
-            }
-            Ok(JoinMsg::Retire(sess)) => drop(sess),
-            Err(_) => break,
+        let job = pool.jobs.lock().unwrap().recv();
+        let Ok(job) = job else { break };
+        if stop.load(Ordering::Relaxed) {
+            continue;
+        }
+        // Never full: one request per viewer is in flight at most and the
+        // channel has room for every viewer of the shard.
+        if pool.done_txs[job.shard].send(do_join(&job, encrypt)).is_ok() {
+            wakes[job.shard].notify();
         }
     }
 }
@@ -2425,12 +2438,13 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
     let heavy_viewers = arg_u64(args, "--heavy-viewers", 0) as usize;
     let aud_spec = arg_str(args, "--aud-groups", "127.0.0.1:20480:128:20:80");
     let _churn_per_group = arg_u64(args, "--churn-per-group", 0) as usize;
+    let workers = arg_u64(args, "--workers", 8).max(1) as usize;
     let o = ServerOpts {
         listen_ip: arg_str(args, "--listen-ip", "0.0.0.0"),
         contrib_base: arg_u64(args, "--contrib-base", 19000) as u16,
         contribs,
         shard_mode: arg_str(args, "--shard-mode", default_shard_mode),
-        workers: arg_u64(args, "--workers", 8).max(1) as usize,
+        workers,
         secs: arg_u64(args, "--secs", 11),
         contrib_rtt: arg_u64(args, "--contrib-rtt-ms", 15),
         contrib_lat: arg_u64(args, "--contrib-lat-ms", 50),
@@ -2441,7 +2455,7 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         encrypt: arg_u64(args, "--encrypt", 1) != 0,
         use_gso: arg_u64(args, "--gso", 1) != 0,
         continue_capped: arg_u64(args, "--continue-capped", 0) != 0,
-        join_workers: arg_u64(args, "--join-workers", 1) as usize,
+        join_workers: arg_u64(args, "--join-workers", workers.min(MAX_DEFAULT_JOIN_WORKERS) as u64) as usize,
         uring_shared_sock: match arg_str(args, "--uring-sock", "shared").as_str() {
             "shared" => true,
             "connected" => false,
@@ -2537,22 +2551,14 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
     let end_us = o.secs * 1_000_000;
     let stop = Arc::new(AtomicBool::new(false));
 
-    // Join workers: one queue in, one channel back per shard.
-    let (join_tx, join_rx) = mpsc::sync_channel::<JoinMsg>(256);
-    let join_rx = Mutex::new(join_rx);
+    let shard_sizes: Vec<usize> = shard_viewers.iter().map(Vec::len).collect();
+    let (join_tx, join_pool, mut done_rxs) = join_queues(&shard_sizes);
     let join_tx = (o.join_workers > 0).then_some(join_tx);
-    let mut done_txs = Vec::with_capacity(workers);
-    let mut done_rxs = Vec::with_capacity(workers);
-    for sv in &shard_viewers {
-        let (tx, rx) = mpsc::sync_channel::<JoinDone>(sv.len() + 1);
-        done_txs.push(tx);
-        done_rxs.push(rx);
-    }
 
     let (outs, ins): (Vec<ShardOut>, Vec<IngestOut>) = std::thread::scope(|sc| {
         for _ in 0..o.join_workers {
-            let (o, join_rx, done_txs, wakes) = (&*o, &join_rx, &done_txs[..], &links.wakes[..]);
-            sc.spawn(move || run_join_worker(join_rx, o, done_txs, wakes));
+            let (pool, encrypt, wakes, stop) = (&join_pool, o.encrypt, &links.wakes[..], &*stop);
+            sc.spawn(move || run_join_worker(pool, encrypt, wakes, stop));
         }
 
         // Spawn W fanout shards
@@ -3104,11 +3110,12 @@ mod tests {
     }
 
     /// Re-keying viewers get their new session whether the key exchange
-    /// runs on a join worker (the default), on two, or in the shard loop.
+    /// runs on join workers (by default one per shard, four at most), on a
+    /// single one, or in the shard loop.
     #[test]
     fn server_mio_rekeys_churning_viewers_and_keeps_the_steady_ones() {
         let lab = Lab { viewers: 16, churn: 8, secs: 3, ..Lab::default() };
-        for (extra, workers) in [("", 1.0), ("--join-workers 0", 0.0), ("--join-workers 2", 2.0)] {
+        for (extra, workers) in [("", 2.0), ("--join-workers 0", 0.0), ("--join-workers 1", 1.0)] {
             let out = run_lab(&lab, run_server_mio, extra);
             assert_delivered(&out, &lab);
             assert_eq!(jnum(&out.server, "join_workers"), workers, "{}", out.server);
@@ -3127,16 +3134,46 @@ mod tests {
         d
     }
 
+    /// The viewer's side of a finished re-key, as aud-rx does it: the
+    /// session that uses the keys the WVJA carries.
+    fn viewer_session_from(vid: u32, kp: &HybridKeypair, ack: &[u8]) -> Session {
+        assert_eq!(ack.len(), CHURN_ACK_LEN);
+        assert_eq!(ack[0..4], CHURN_ACK_MAGIC);
+        assert_eq!(u32::from_le_bytes(ack[4..8].try_into().unwrap()), vid);
+        let srv_x: [u8; 32] = ack[8..40].try_into().unwrap();
+        let ct: [u8; MLKEM768_CT_LEN] = ack[40..40 + MLKEM768_CT_LEN].try_into().unwrap();
+        let crypto = kp.decapsulate(&srv_x, &ct, None).expect("decapsulate");
+        make_session(10_000 + vid, 2, 80, 1024, 48, DeliveryMode::Immediate, FecMode::Adaptive, Some(crypto), false, true)
+    }
+
+    /// How many of `n` units sent by `server` its `viewer` can read.
+    fn units_read(server: &mut Session, viewer: &mut Session, from_us: u64, n: u32) -> u32 {
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        let mut read = 0;
+        for i in 0..n {
+            let now = from_us + i as u64 * 100;
+            let payload = vec![i as u8; 900];
+            server.try_send_unit(now, i, 0, 1, Priority::Idr, &payload).unwrap();
+            while let Some((_, len)) = server.poll_transmit(now, &mut buf) {
+                viewer.on_datagram(now, &mut buf[..len]);
+            }
+            while let Some(ok) = viewer.recv_packet_with(now, |pkt, data| data == vec![pkt.frame_id as u8; 900]) {
+                read += u32::from(ok);
+            }
+        }
+        read
+    }
+
     /// runtime-fanout-6: the shard hands a re-key to the worker queue
     /// once, ignores its repeats while it is there, counts what a full
-    /// queue refuses, and on the result swaps the session in and passes
-    /// the old one back to be freed. The viewer ends up with the keys the
-    /// WVJA carries: what the new session sends, the viewer's side reads.
+    /// queue refuses, and on the result swaps the session. The viewer ends
+    /// up with the keys the WVJA carries: what the new session sends, the
+    /// viewer's side reads.
     #[test]
     fn a_rekey_goes_to_the_join_queue_once_and_installs_a_working_session() {
         let (o, viewers) = parse_server_opts(&argv("--contribs 2 --aud-groups 127.0.0.1:30000:6:2:80".into()), "striped");
         let mut st = ShardState::new(viewers, &o);
-        let (tx, rx) = mpsc::sync_channel::<JoinMsg>(1);
+        let (tx, rx): (JoinTx, _) = mpsc::sync_channel(1);
         let kp = HybridKeypair::generate();
         let d = join_datagram(3, &kp);
         assert!(is_churn_join(&d));
@@ -3147,33 +3184,18 @@ mod tests {
         st.request_join(0, 3, &d, Some(&tx), &o); // the viewer's repeat
         assert_eq!(st.out.joins_refused, 0, "a repeat is ignored, not queued");
         st.request_join(0, 4, &join_datagram(4, &HybridKeypair::generate()), Some(&tx), &o);
-        assert_eq!(st.out.joins_refused, 1, "the queue holds one");
+        assert_eq!(st.out.joins_refused, 1, "this queue holds one");
         assert!(!st.join_pending[4], "a refused request may be repeated");
 
-        let Ok(JoinMsg::Job(job)) = rx.try_recv() else { panic!("one job queued") };
+        let job = rx.try_recv().expect("one job queued");
         assert!(rx.try_recv().is_err(), "and only one");
-        assert_eq!((job.shard, job.k, job.spec.id), (0, 3, 3));
-        let done = do_join(&job, &o);
-        let (k, ack) = st.install_join(done, Some(&tx)).expect("a valid key");
+        assert_eq!((job.shard, job.k, job.viewer_id), (0, 3, 3));
+        let (k, ack) = st.install_join(do_join(&job, o.encrypt), &o).expect("a valid key");
         assert_eq!(k, 3);
         assert!(!st.join_pending[3]);
         assert_eq!(st.out.handshakes, 1);
-        assert!(matches!(rx.try_recv(), Ok(JoinMsg::Retire(_))), "the old session goes back to the worker");
-
-        // The viewer's side of the exchange, as aud-rx does it.
-        assert_eq!(ack[0..4], CHURN_ACK_MAGIC);
-        assert_eq!(u32::from_le_bytes(ack[4..8].try_into().unwrap()), 3);
-        let srv_x: [u8; 32] = ack[8..40].try_into().unwrap();
-        let ct: [u8; MLKEM768_CT_LEN] = ack[40..40 + MLKEM768_CT_LEN].try_into().unwrap();
-        let viewer_crypto = kp.decapsulate(&srv_x, &ct, None).expect("decapsulate");
-        let mut viewer = make_session(10_003, 2, 80, 1024, 48, DeliveryMode::Immediate, FecMode::Adaptive, Some(viewer_crypto), false, true);
-        let payload = vec![0xa5u8; 900];
-        st.sessions[3].try_send_unit(1_000, 7, 0, 1, Priority::Idr, &payload).unwrap();
-        let mut buf = [0u8; MAX_DATAGRAM_LEN];
-        let (_, n) = st.sessions[3].poll_transmit(1_000, &mut buf).expect("a datagram");
-        viewer.on_datagram(1_200, &mut buf[..n]);
-        let got = viewer.recv_packet_with(1_200, |pkt, data| (pkt.frame_id, data.to_vec()));
-        assert_eq!(got, Some((7, payload)));
+        let mut viewer = viewer_session_from(3, &kp, &ack[..]);
+        assert_eq!(units_read(&mut st.sessions[3], &mut viewer, 1_000, 20), 20);
 
         // A request that is not a valid key leaves the session alone and
         // lets the viewer try again.
@@ -3182,49 +3204,96 @@ mod tests {
         st.request_join(0, 5, &bad, None, &o); // no workers: done in place
         let done = st.joins_done.pop().expect("done in place");
         assert!(done.res.is_none());
-        assert!(st.install_join(done, None).is_none());
+        assert!(st.install_join(done, &o).is_none());
         assert!(!st.join_pending[5]);
         assert_eq!(st.out.handshakes, 1);
     }
 
-    /// The join worker answers every job, wakes the shard it belongs to
-    /// and ends when the shards have gone.
+    /// The workers and the wake-ups of `n` shards, as `run_fanout_server`
+    /// wires them.
+    fn epoll_wakes(n: usize) -> (Vec<Poll>, Vec<Arc<ShardWake>>) {
+        let polls: Vec<Poll> = (0..n).map(|_| Poll::new().unwrap()).collect();
+        let wakes = polls.iter().map(|p| Arc::new(ShardWake::new(WakeHandle::Mio(Arc::new(Waker::new(p.registry(), WAKE_TOKEN).unwrap()))))).collect();
+        (polls, wakes)
+    }
+
+    /// The join worker answers every job, wakes the shard it belongs to,
+    /// lets go of what is queued when the run stops, and ends when the
+    /// shards have gone.
     #[test]
-    fn a_join_worker_returns_the_session_and_wakes_the_shard() {
-        let (o, viewers) = parse_server_opts(&argv("--contribs 1 --aud-groups 127.0.0.1:30000:4:2:80".into()), "striped");
-        let poll = Poll::new().unwrap();
-        let wakes = vec![Arc::new(ShardWake::new(WakeHandle::Mio(Arc::new(Waker::new(poll.registry(), WAKE_TOKEN).unwrap()))))];
-        let (tx, rx) = mpsc::sync_channel::<JoinMsg>(8);
-        let rx = Mutex::new(rx);
-        let (done_tx, done_rx) = mpsc::sync_channel::<JoinDone>(8);
-        let done_txs = vec![done_tx];
+    fn a_join_worker_returns_the_keys_and_wakes_the_shard() {
+        let (_polls, wakes) = epoll_wakes(1);
+        let (tx, pool, done_rxs) = join_queues(&[8]);
+        let stop = AtomicBool::new(false);
         std::thread::scope(|sc| {
-            let worker = sc.spawn(|| run_join_worker(&rx, &o, &done_txs, &wakes));
+            let worker = sc.spawn(|| run_join_worker(&pool, true, &wakes, &stop));
             wakes[0].arm();
-            for k in 0..3 {
+            let ask = |k: usize| {
                 let kp = HybridKeypair::generate();
-                let job = JoinJob {
-                    shard: 0,
-                    k,
-                    spec: viewers[k].clone(),
-                    client_x: kp.x25519_public_bytes(),
-                    client_ek: kp.mlkem_ek_bytes(),
-                };
-                tx.send(JoinMsg::Job(job)).unwrap();
-            }
+                let job = JoinJob { shard: 0, k, viewer_id: k, client_x: kp.x25519_public_bytes(), client_ek: kp.mlkem_ek_bytes() };
+                tx.send(Box::new(job)).unwrap();
+            };
+            (0..3).for_each(ask);
             let mut ks: Vec<usize> = (0..3)
                 .map(|_| {
-                    let d = done_rx.recv_timeout(Duration::from_secs(20)).expect("an answer");
+                    let d = done_rxs[0].recv_timeout(Duration::from_secs(20)).expect("an answer");
                     assert!(d.res.is_some());
                     d.k
                 })
                 .collect();
             ks.sort_unstable();
             assert_eq!(ks, vec![0, 1, 2]);
+            stop.store(true, Ordering::Relaxed);
+            (3..8).for_each(ask);
             drop(tx);
             worker.join().unwrap();
+            assert!(done_rxs[0].try_recv().is_err(), "no key exchange after the end of the run");
         });
         assert_eq!(wakes[0].writes.load(Ordering::Relaxed), 1, "armed once, woken once");
+    }
+
+    /// A mass join: every one of 1,024 viewers on 8 shards asks for new keys
+    /// in the same instant, through the server's own queues and its default
+    /// workers. None is refused (each refusal costs a viewer its 80 ms
+    /// retry), each gets one key exchange, and each can read its new session.
+    #[test]
+    fn every_viewer_may_rekey_at_once_and_none_is_refused() {
+        let (o, viewers) = parse_server_opts(&argv("--contribs 8 --workers 8 --aud-groups 127.0.0.1:10000:1024:2:80".into()), DEFAULT_SHARD_MODE);
+        assert_eq!(o.join_workers, 4, "the default grows with the shards, up to four");
+        let mut shards: Vec<ShardState> = assign_shards(&viewers, o.workers, &o.shard_mode).into_iter().map(|sv| ShardState::new(sv, &o)).collect();
+        let sizes: Vec<usize> = shards.iter().map(|st| st.specs.len()).collect();
+        let kps: Vec<HybridKeypair> = viewers.iter().map(|_| HybridKeypair::generate()).collect();
+        let (_polls, wakes) = epoll_wakes(o.workers);
+        let (tx, pool, done_rxs) = join_queues(&sizes);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            for _ in 0..o.join_workers {
+                sc.spawn(|| run_join_worker(&pool, o.encrypt, &wakes, &stop));
+            }
+            for (w, (st, done_rx)) in shards.iter_mut().zip(done_rxs).enumerate() {
+                let (tx, kps, o) = (tx.clone(), &kps, &o);
+                sc.spawn(move || {
+                    let n = st.specs.len();
+                    for k in 0..n {
+                        let vid = st.specs[k].id;
+                        st.request_join(w, k, &join_datagram(vid as u32, &kps[vid]), Some(&tx), o);
+                    }
+                    assert_eq!(st.out.joins_refused, 0, "shard {w}");
+                    for i in 0..n {
+                        let d = done_rx.recv_timeout(Duration::from_secs(60)).expect("an answer to every request");
+                        let (k, ack) = st.install_join(d, o).expect("a valid key");
+                        if i % 16 == 0 {
+                            let vid = st.specs[k].id;
+                            let mut viewer = viewer_session_from(vid as u32, &kps[vid], &ack[..]);
+                            assert_eq!(units_read(&mut st.sessions[k], &mut viewer, 1_000, 3), 3, "viewer {vid}");
+                        }
+                    }
+                    assert!(done_rx.try_recv().is_err(), "one exchange per viewer");
+                    assert_eq!(st.out.handshakes, n as u64);
+                });
+            }
+            drop(tx);
+        });
     }
 
     /// What `Session::poll_transmit` and `on_timer` emit over `ms`
