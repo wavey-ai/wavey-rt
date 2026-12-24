@@ -1,12 +1,15 @@
 //! SIMD-accelerated arithmetic over `GF(2^8)` (primitive polynomial `0x11D`:
 //! `x^8 + x^4 + x^3 + x^2 + 1`, generator `0x02`).
 //!
-//! One generic kernel (`dst (= | ^=) sum_j c_j * src_j`, up to four sources
+//! One generic kernel (`dst (= | ^=) sum_j c_j * src_j`, up to eight sources
 //! per pass over `dst`) is instantiated for every instruction set:
 //! - aarch64 NEON: split-nibble `tbl` lookups, 32 bytes per iteration, four
 //!   sources in one pass;
 //! - x86 SSSE3 / AVX2: split-nibble `pshufb` / `vpshufb`, 32 / 64 bytes per
 //!   iteration, four sources in one pass;
+//! - x86 GFNI: one `vgf2p8affineqb` per source vector against a
+//!   per-coefficient 8x8 bit matrix (256-bit, or 512-bit with masked tails),
+//!   eight sources in one pass;
 //! - a branchless split-nibble scalar fallback everywhere else.
 //!
 //! The implementation ([`Level`]) is detected once and cached. The window
@@ -107,6 +110,41 @@ fn nib(c: u8) -> &'static [u8; 32] {
     &NIB.0[c as usize]
 }
 
+/// `GF2P8AFFINEQB` matrices: `GF_AFFINE[c]` is the 8x8 bit matrix over GF(2)
+/// of the linear map `x -> c * x` in `GF(2^8)/0x11D`.
+///
+/// `GF2P8MULB` cannot be used for this field: it hard-codes the AES polynomial
+/// `0x11B`. The affine instruction computes output bit `i` as
+/// `parity(matrix.byte[7 - i] & x)`, so byte `7 - i` of the qword holds, for
+/// each input bit `j`, bit `i` of `c * 2^j`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+const fn build_affine() -> [u64; 256] {
+    let mut m = [0u64; 256];
+    let mut c = 0usize;
+    while c < 256 {
+        let mut q = 0u64;
+        let mut i = 0;
+        while i < 8 {
+            let mut row = 0u8;
+            let mut j = 0;
+            while j < 8 {
+                if (mul(c as u8, 1u8 << j) >> i) & 1 != 0 {
+                    row |= 1 << j;
+                }
+                j += 1;
+            }
+            q |= (row as u64) << (8 * (7 - i));
+            i += 1;
+        }
+        m[c] = q;
+        c += 1;
+    }
+    m
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+static GF_AFFINE: [u64; 256] = build_affine();
+
 // ---------------------------------------------------------------------------
 // Implementation levels and one-time runtime detection
 // ---------------------------------------------------------------------------
@@ -125,11 +163,22 @@ pub enum Level {
     Ssse3 = 3,
     /// x86 AVX2 `vpshufb` kernels, 32 bytes per vector.
     Avx2 = 4,
+    /// x86 GFNI `vgf2p8affineqb` on 256-bit vectors (AVX2 encoding).
+    Gfni = 5,
+    /// x86 GFNI on 512-bit vectors with masked tails (AVX-512F/BW/VL).
+    Gfni512 = 6,
 }
 
 impl Level {
     /// Every level, slowest first.
-    pub const ALL: [Level; 4] = [Level::Scalar, Level::Neon, Level::Ssse3, Level::Avx2];
+    pub const ALL: [Level; 6] = [
+        Level::Scalar,
+        Level::Neon,
+        Level::Ssse3,
+        Level::Avx2,
+        Level::Gfni,
+        Level::Gfni512,
+    ];
 
     /// Lower-case name, as accepted by [`Level::from_name`] and the
     /// `WAVEY_RT_GF256` environment variable.
@@ -139,6 +188,8 @@ impl Level {
             Level::Neon => "neon",
             Level::Ssse3 => "ssse3",
             Level::Avx2 => "avx2",
+            Level::Gfni => "gfni",
+            Level::Gfni512 => "gfni512",
         }
     }
 
@@ -156,6 +207,19 @@ impl Level {
             Level::Ssse3 => std::arch::is_x86_feature_detected!("ssse3"),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Level::Avx2 => std::arch::is_x86_feature_detected!("avx2"),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Level::Gfni => {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("gfni")
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Level::Gfni512 => {
+                std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                    && std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("gfni")
+            }
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -167,6 +231,8 @@ impl Level {
             2 => Level::Neon,
             3 => Level::Ssse3,
             4 => Level::Avx2,
+            5 => Level::Gfni,
+            6 => Level::Gfni512,
             _ => Level::Scalar,
         }
     }
@@ -179,8 +245,13 @@ pub fn supported_levels() -> impl Iterator<Item = Level> {
 
 /// The level chosen for this CPU when nothing overrides it: the fastest
 /// supported one that also passes [`self_test`].
+///
+/// `Gfni512` is never chosen automatically. It could not be executed, let
+/// alone measured, on any machine available during development, and 512-bit
+/// vectors can cost clock frequency on some Intel parts; it is opt-in through
+/// [`set_level`] or `WAVEY_RT_GF256=gfni512`.
 pub fn detect() -> Level {
-    [Level::Avx2, Level::Ssse3, Level::Neon]
+    [Level::Gfni, Level::Avx2, Level::Ssse3, Level::Neon]
         .into_iter()
         .find(|&l| l.is_supported() && self_test(l))
         .unwrap_or(Level::Scalar)
@@ -353,11 +424,13 @@ fn mul_assign_scalar(dst: &mut [u8], coeff: u8) {
 trait Backend {
     /// A vector of `WIDTH` bytes.
     type V: Copy;
-    /// Per-coefficient multiplier state (the two nibble tables).
+    /// Per-coefficient multiplier state (nibble tables or an affine matrix).
     type K: Copy;
     const WIDTH: usize;
     /// Sources fused per pass over `dst` (bounded by the register file).
     const BATCH: usize;
+    /// Whether [`Backend::xor3`] is a single instruction.
+    const XOR3: bool = false;
 
     unsafe fn konst(c: u8) -> Self::K;
     unsafe fn load(p: *const u8) -> Self::V;
@@ -367,6 +440,10 @@ trait Backend {
     unsafe fn and(a: Self::V, b: Self::V) -> Self::V;
     /// `c * v` in every byte lane.
     unsafe fn mul(k: Self::K, v: Self::V) -> Self::V;
+    #[inline(always)]
+    unsafe fn xor3(a: Self::V, b: Self::V, c: Self::V) -> Self::V {
+        Self::xor(a, Self::xor(b, c))
+    }
     /// Finishes bytes `i..len` (fewer than `2 * WIDTH`) of [`kern`].
     unsafe fn tail<const N: usize, const COPY: bool>(
         dst: *mut u8,
@@ -387,6 +464,15 @@ unsafe fn fold<B: Backend, const N: usize>(
     off: usize,
 ) -> B::V {
     let mut j = 0;
+    // Pair sources only where a true three-input XOR exists.
+    while B::XOR3 && j + 2 <= N {
+        d = B::xor3(
+            d,
+            B::mul(k[j], B::load(s[j].add(off))),
+            B::mul(k[j + 1], B::load(s[j + 1].add(off))),
+        );
+        j += 2;
+    }
     while j < N {
         d = B::xor(d, B::mul(k[j], B::load(s[j].add(off))));
         j += 1;
@@ -406,6 +492,19 @@ unsafe fn fold2<B: Backend, const N: usize>(
 ) -> (B::V, B::V) {
     let w = B::WIDTH;
     let mut j = 0;
+    while B::XOR3 && j + 2 <= N {
+        d0 = B::xor3(
+            d0,
+            B::mul(k[j], B::load(s[j].add(off))),
+            B::mul(k[j + 1], B::load(s[j + 1].add(off))),
+        );
+        d1 = B::xor3(
+            d1,
+            B::mul(k[j], B::load(s[j].add(off + w))),
+            B::mul(k[j + 1], B::load(s[j + 1].add(off + w))),
+        );
+        j += 2;
+    }
     while j < N {
         d0 = B::xor(d0, B::mul(k[j], B::load(s[j].add(off))));
         d1 = B::xor(d1, B::mul(k[j], B::load(s[j].add(off + w))));
@@ -589,7 +688,12 @@ trait KernelSet {
     );
 }
 
-/// Largest [`KernelSet::BATCH`].
+/// Largest [`KernelSet::BATCH`]: eight with GFNI, four with table kernels
+/// (the window driver's staging arrays are sized by it, so targets without
+/// GFNI keep them small).
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+const MAX_BATCH: usize = 8;
+#[cfg(not(any(test, target_arch = "x86", target_arch = "x86_64")))]
 const MAX_BATCH: usize = 4;
 
 /// Runs the `cnt`-way kernel over the first `cnt` batch entries, all advanced
@@ -630,6 +734,10 @@ unsafe fn flush<S: KernelSet, const COPY: bool>(
         2 => go::<S, 2, COPY>(dst, bs, bc, off, len),
         3 if S::BATCH >= 3 => go::<S, 3, COPY>(dst, bs, bc, off, len),
         4 if S::BATCH >= 4 => go::<S, 4, COPY>(dst, bs, bc, off, len),
+        5 if S::BATCH >= 8 => go::<S, 5, COPY>(dst, bs, bc, off, len),
+        6 if S::BATCH >= 8 => go::<S, 6, COPY>(dst, bs, bc, off, len),
+        7 if S::BATCH >= 8 => go::<S, 7, COPY>(dst, bs, bc, off, len),
+        8 if S::BATCH >= 8 => go::<S, 8, COPY>(dst, bs, bc, off, len),
         _ => debug_assert!(false, "batch of {cnt} exceeds BATCH"),
     }
 }
@@ -665,7 +773,8 @@ unsafe fn flush_full<S: KernelSet, const COPY: bool>(
     }
     match S::BATCH {
         2 => go::<S, 2, COPY>(dst, bs, bc, len),
-        _ => go::<S, 4, COPY>(dst, bs, bc, len),
+        4 => go::<S, 4, COPY>(dst, bs, bc, len),
+        _ => go::<S, 8, COPY>(dst, bs, bc, len),
     }
 }
 
@@ -1035,7 +1144,7 @@ mod arm {
 vector_level!(neon, "neon", arm::Neon, arm::Neon);
 
 // ---------------------------------------------------------------------------
-// x86: SSSE3 and AVX2
+// x86: SSSE3, AVX2, GFNI (256-bit) and GFNI (512-bit)
 // ---------------------------------------------------------------------------
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1049,6 +1158,8 @@ mod x86 {
     /// Four sources need eight table registers plus mask, accumulators and
     /// temporaries: 16 vector registers on x86-64, only 8 on 32-bit x86.
     const TABLE_BATCH: usize = if cfg!(target_arch = "x86_64") { 4 } else { 2 };
+    /// One matrix register per source.
+    const AFFINE_BATCH: usize = if cfg!(target_arch = "x86_64") { 8 } else { 4 };
 
     /// Split-nibble `pshufb` lookups on 16-byte vectors.
     pub(super) struct Ssse3;
@@ -1170,12 +1281,200 @@ mod x86 {
             tail128::<Ssse3, N, COPY>(dst, s, &k128, c, i, len)
         }
     }
+
+    /// `gf2p8affineqb` on 16-byte vectors (prefix and tails of the GFNI levels).
+    pub(super) struct Gfni128;
+    impl Backend for Gfni128 {
+        type V = __m128i;
+        type K = __m128i;
+        const WIDTH: usize = 16;
+        const BATCH: usize = AFFINE_BATCH;
+
+        #[inline(always)]
+        unsafe fn konst(c: u8) -> Self::K {
+            _mm_set1_epi64x(GF_AFFINE[c as usize] as i64)
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const u8) -> Self::V {
+            _mm_loadu_si128(p as *const __m128i)
+        }
+        #[inline(always)]
+        unsafe fn store(p: *mut u8, v: Self::V) {
+            _mm_storeu_si128(p as *mut __m128i, v)
+        }
+        #[inline(always)]
+        unsafe fn zero() -> Self::V {
+            _mm_setzero_si128()
+        }
+        #[inline(always)]
+        unsafe fn xor(a: Self::V, b: Self::V) -> Self::V {
+            _mm_xor_si128(a, b)
+        }
+        #[inline(always)]
+        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
+            _mm_and_si128(a, b)
+        }
+        #[inline(always)]
+        unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
+            _mm_gf2p8affine_epi64_epi8::<0>(v, k)
+        }
+        #[inline(always)]
+        unsafe fn tail<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            c: &[u8; N],
+            i: usize,
+            len: usize,
+        ) {
+            tail128::<Self, N, COPY>(dst, s, k, c, i, len)
+        }
+    }
+
+    /// `vgf2p8affineqb` on 32-byte vectors: one instruction per source vector.
+    pub(super) struct Gfni256;
+    impl Backend for Gfni256 {
+        type V = __m256i;
+        type K = __m256i;
+        const WIDTH: usize = 32;
+        const BATCH: usize = AFFINE_BATCH;
+
+        #[inline(always)]
+        unsafe fn konst(c: u8) -> Self::K {
+            _mm256_set1_epi64x(GF_AFFINE[c as usize] as i64)
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const u8) -> Self::V {
+            _mm256_loadu_si256(p as *const __m256i)
+        }
+        #[inline(always)]
+        unsafe fn store(p: *mut u8, v: Self::V) {
+            _mm256_storeu_si256(p as *mut __m256i, v)
+        }
+        #[inline(always)]
+        unsafe fn zero() -> Self::V {
+            _mm256_setzero_si256()
+        }
+        #[inline(always)]
+        unsafe fn xor(a: Self::V, b: Self::V) -> Self::V {
+            _mm256_xor_si256(a, b)
+        }
+        #[inline(always)]
+        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
+            _mm256_and_si256(a, b)
+        }
+        #[inline(always)]
+        unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
+            _mm256_gf2p8affine_epi64_epi8::<0>(v, k)
+        }
+        #[inline(always)]
+        unsafe fn tail<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            c: &[u8; N],
+            i: usize,
+            len: usize,
+        ) {
+            let mut k128 = [_mm_setzero_si128(); N];
+            let mut j = 0;
+            while j < N {
+                k128[j] = _mm256_castsi256_si128(k[j]);
+                j += 1;
+            }
+            tail128::<Gfni128, N, COPY>(dst, s, &k128, c, i, len)
+        }
+    }
+
+    /// `vgf2p8affineqb` on 64-byte vectors, three-input XOR (`vpternlogq`)
+    /// and a single masked vector for any tail.
+    pub(super) struct Gfni512;
+    impl Backend for Gfni512 {
+        type V = __m512i;
+        type K = __m512i;
+        const WIDTH: usize = 64;
+        const BATCH: usize = AFFINE_BATCH;
+        const XOR3: bool = true;
+
+        #[inline(always)]
+        unsafe fn konst(c: u8) -> Self::K {
+            _mm512_set1_epi64(GF_AFFINE[c as usize] as i64)
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const u8) -> Self::V {
+            _mm512_loadu_si512(p as *const _)
+        }
+        #[inline(always)]
+        unsafe fn store(p: *mut u8, v: Self::V) {
+            _mm512_storeu_si512(p as *mut _, v)
+        }
+        #[inline(always)]
+        unsafe fn zero() -> Self::V {
+            _mm512_setzero_si512()
+        }
+        #[inline(always)]
+        unsafe fn xor(a: Self::V, b: Self::V) -> Self::V {
+            _mm512_xor_si512(a, b)
+        }
+        #[inline(always)]
+        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
+            _mm512_and_si512(a, b)
+        }
+        #[inline(always)]
+        unsafe fn xor3(a: Self::V, b: Self::V, c: Self::V) -> Self::V {
+            _mm512_ternarylogic_epi64::<0x96>(a, b, c)
+        }
+        #[inline(always)]
+        unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
+            _mm512_gf2p8affine_epi64_epi8::<0>(v, k)
+        }
+        #[inline(always)]
+        unsafe fn tail<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            _c: &[u8; N],
+            i: usize,
+            len: usize,
+        ) {
+            let r = len - i;
+            if r == 0 {
+                return;
+            }
+            // `kern` leaves fewer than 64 bytes. Masked loads and stores
+            // neither read nor write (nor fault on) the masked-off bytes
+            // past `len`. Reading the source before the store also keeps the
+            // in-place form correct.
+            let m: __mmask64 = (1u64 << r) - 1;
+            let mut d = if COPY {
+                _mm512_setzero_si512()
+            } else {
+                _mm512_maskz_loadu_epi8(m, dst.add(i) as *const i8)
+            };
+            let mut j = 0;
+            while j < N {
+                let v = _mm512_maskz_loadu_epi8(m, s[j].add(i) as *const i8);
+                d = _mm512_xor_si512(d, _mm512_gf2p8affine_epi64_epi8::<0>(v, k[j]));
+                j += 1;
+            }
+            _mm512_mask_storeu_epi8(dst.add(i) as *mut i8, m, d);
+        }
+    }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 vector_level!(ssse3, "ssse3", x86::Ssse3, x86::Ssse3);
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 vector_level!(avx2, "avx2", x86::Avx2, x86::Ssse3);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+vector_level!(gfni, "avx2,gfni", x86::Gfni256, x86::Gfni128);
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+vector_level!(
+    gfni512,
+    "avx512f,avx512bw,avx512vl,avx2,gfni",
+    x86::Gfni512,
+    x86::Gfni128
+);
 
 /// Calls `$f` of the module implementing `$lv`.
 macro_rules! dispatch {
@@ -1187,6 +1486,10 @@ macro_rules! dispatch {
             Level::Ssse3 => ssse3::$f $(::<$($g),*>)? ($($a),*),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Level::Avx2 => avx2::$f $(::<$($g),*>)? ($($a),*),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Level::Gfni => gfni::$f $(::<$($g),*>)? ($($a),*),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Level::Gfni512 => gfni512::$f $(::<$($g),*>)? ($($a),*),
             _ => scalar::$f $(::<$($g),*>)? ($($a),*),
         }
     };
@@ -1389,7 +1692,7 @@ pub fn mul_copy_4(
 /// Each source contributes its first `dst.len()` bytes (all of it if it is
 /// shorter); `srcs` and `coeffs` are paired up to the shorter of the two.
 /// The implementation is chosen once per call, and sources are fused several
-/// at a time per pass over `dst`.
+/// at a time per pass over `dst` (four with table kernels, eight with GFNI).
 #[inline]
 pub fn mul_sum_add(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
     // SAFETY: `level()` is supported by this CPU.
@@ -1520,7 +1823,7 @@ mod tests {
     }
 
     /// Reference built on the log/exp tables only (independent of the nibble
-    /// tables and every kernel).
+    /// tables, the affine matrices and every kernel).
     fn ref_add(dst: &mut [u8], src: &[u8], c: u8) {
         for (d, &s) in dst.iter_mut().zip(src) {
             *d ^= mul(s, c);
@@ -1640,6 +1943,202 @@ mod tests {
                     mul(c, x)
                 );
             }
+        }
+    }
+
+    /// Bit-exact software model of one byte of `GF2P8AFFINEQB` (imm8 = 0), as
+    /// specified in the Intel SDM: `out.bit[i] = parity(A.byte[7 - i] & x)`.
+    fn gf2p8affine_model(x: u8, a: u64) -> u8 {
+        let mut out = 0u8;
+        for i in 0..8 {
+            let row = (a >> (8 * (7 - i))) as u8;
+            out |= (((row & x).count_ones() & 1) as u8) << i;
+        }
+        out
+    }
+
+    #[test]
+    fn affine_matrices_match_mul() {
+        for c in 0..=255u8 {
+            for x in 0..=255u8 {
+                assert_eq!(
+                    gf2p8affine_model(x, GF_AFFINE[c as usize]),
+                    mul(c, x),
+                    "c={c} x={x}"
+                );
+            }
+        }
+    }
+
+    /// Software stand-in for the GFNI backends: the same affine matrices,
+    /// vector width, batch size and tail strategy, with every "instruction"
+    /// modelled bit-exactly in portable code. QEMU cannot emulate GFNI or
+    /// AVX-512, so this is what exercises the eight-source kernels, the
+    /// `BATCH = 8` window paths and the masked-tail logic on machines without
+    /// those instructions.
+    struct Model<const W: usize>;
+    impl<const W: usize> Backend for Model<W> {
+        type V = [u8; W];
+        type K = u64;
+        const WIDTH: usize = W;
+        const BATCH: usize = 8;
+        const XOR3: bool = W == 64;
+
+        unsafe fn konst(c: u8) -> u64 {
+            GF_AFFINE[c as usize]
+        }
+        unsafe fn load(p: *const u8) -> [u8; W] {
+            std::ptr::read_unaligned(p as *const [u8; W])
+        }
+        unsafe fn store(p: *mut u8, v: [u8; W]) {
+            std::ptr::write_unaligned(p as *mut [u8; W], v)
+        }
+        unsafe fn zero() -> [u8; W] {
+            [0; W]
+        }
+        unsafe fn xor(a: [u8; W], b: [u8; W]) -> [u8; W] {
+            std::array::from_fn(|i| a[i] ^ b[i])
+        }
+        unsafe fn and(a: [u8; W], b: [u8; W]) -> [u8; W] {
+            std::array::from_fn(|i| a[i] & b[i])
+        }
+        unsafe fn mul(k: u64, v: [u8; W]) -> [u8; W] {
+            std::array::from_fn(|i| gf2p8affine_model(v[i], k))
+        }
+        unsafe fn tail<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[u64; N],
+            c: &[u8; N],
+            i: usize,
+            len: usize,
+        ) {
+            if W == 64 {
+                // Model of the AVX-512 masked tail: read every source byte in
+                // range (and nothing else), then write.
+                let r = len - i;
+                let mut d = [0u8; 64];
+                for (b, slot) in d.iter_mut().enumerate().take(r) {
+                    if !COPY {
+                        *slot = *dst.add(i + b);
+                    }
+                    for j in 0..N {
+                        *slot ^= gf2p8affine_model(*s[j].add(i + b), k[j]);
+                    }
+                }
+                for (b, v) in d.iter().enumerate().take(r) {
+                    *dst.add(i + b) = *v;
+                }
+            } else {
+                tail128::<Model<16>, N, COPY>(dst, s, k, c, i, len)
+            }
+        }
+    }
+    struct ModelKs<const W: usize>;
+    impl<const W: usize> KernelSet for ModelKs<W> {
+        const BATCH: usize = 8;
+        unsafe fn k<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: [*const u8; N],
+            c: [u8; N],
+            len: usize,
+        ) {
+            kern::<Model<W>, N, COPY>(dst, s, c, len)
+        }
+        unsafe fn k_inline<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: [*const u8; N],
+            c: [u8; N],
+            len: usize,
+        ) {
+            kern::<Model<W>, N, COPY>(dst, s, c, len)
+        }
+    }
+
+    fn check_model_window<const W: usize>(base: &[u8], srcs: &[&[u8]], coeffs: &[u8], what: &str) {
+        for copy in [false, true] {
+            let mut want = base.to_vec();
+            ref_window(&mut want, srcs, coeffs, copy);
+            let mut g = Guarded::new(base);
+            // SAFETY: the model backend is portable code.
+            unsafe {
+                if copy {
+                    window::<ModelKs<W>, true>(g.dst(), srcs, coeffs);
+                } else {
+                    window::<ModelKs<W>, false>(g.dst(), srcs, coeffs);
+                }
+            }
+            g.check(&want, &format!("model W={W} {what} copy={copy}"));
+        }
+    }
+
+    #[test]
+    fn gfni_model_backends_match_reference() {
+        let mut rng = Rng(0x0F0F_1234_ABCD_9876);
+        let pool: Vec<Vec<u8>> = (0..24).map(|_| rng.bytes(700)).collect();
+        let base = rng.bytes(700);
+        // Uniform windows: every source count 0..=20 (so every batch size and
+        // remainder up to eight) at every length up to 200 (every tail).
+        for n in 0..=20usize {
+            for len in (0..=200).chain([255, 256, 257, 564, 700]) {
+                if n > 9 && len > 70 && len % 7 != 0 {
+                    continue;
+                }
+                let srcs: Vec<&[u8]> = pool[..n].iter().map(|p| &p[..len]).collect();
+                let coeffs: Vec<u8> = (0..n).map(|_| (rng.next() >> 9) as u8).collect();
+                let what = format!("n={n} len={len}");
+                check_model_window::<32>(&base[..len], &srcs, &coeffs, &what);
+                check_model_window::<64>(&base[..len], &srcs, &coeffs, &what);
+            }
+        }
+        // Ragged windows (staircase with batches of eight).
+        for round in 0..300 {
+            let n = rng.below(25);
+            let len = rng.below(701);
+            let srcs: Vec<&[u8]> = (0..n)
+                .map(|k| {
+                    let l = match rng.below(4) {
+                        0 => rng.below(len + 1),
+                        1 => rng.below(701),
+                        _ => len,
+                    };
+                    &pool[k][..l]
+                })
+                .collect();
+            let coeffs: Vec<u8> = (0..n).map(|_| (rng.next() >> 9) as u8).collect();
+            let what = format!("ragged round={round} n={n} len={len}");
+            check_model_window::<32>(&base[..len], &srcs, &coeffs, &what);
+            check_model_window::<64>(&base[..len], &srcs, &coeffs, &what);
+        }
+        // All coefficients: single source, in place, and the 16-byte prefix.
+        for c in 0..=255u8 {
+            for len in [0usize, 5, 16, 31, 45, 64, 100, 131] {
+                let mut want = pool[0][..len].to_vec();
+                for b in want.iter_mut() {
+                    *b = mul(*b, c);
+                }
+                for wide in [false, true] {
+                    let mut g = Guarded::new(&pool[0][..len]);
+                    let p = g.dst().as_mut_ptr();
+                    // SAFETY: portable model; in-place is the allowed aliasing form.
+                    unsafe {
+                        if wide {
+                            kern::<Model<64>, 1, true>(p, [p as *const u8], [c], len);
+                        } else {
+                            kern::<Model<32>, 1, true>(p, [p as *const u8], [c], len);
+                        }
+                    }
+                    g.check(&want, &format!("model in-place wide={wide} c={c} len={len}"));
+                }
+            }
+            let block: [u8; 16] = pool[1][..16].try_into().unwrap();
+            let init: [u8; 16] = pool[2][..16].try_into().unwrap();
+            let mut want = init;
+            ref_add(&mut want, &block, c);
+            let mut got = init;
+            // SAFETY: portable model.
+            unsafe { prefix_sum::<Model<16>, _>(&mut got, std::iter::once((c, block))) };
+            assert_eq!(got, want, "model prefix c={c}");
         }
     }
 
