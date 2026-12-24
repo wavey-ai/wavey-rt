@@ -2261,8 +2261,9 @@ impl Session {
     /// packets that turn this `true`), and note that an idle `poll_transmit`
     /// also resets the pacer's timeline: a caller that skips it on a
     /// rate-limited session lets the next packet inherit up to one quantum of
-    /// burst credit. `true` does not promise a datagram now; pacing and due
-    /// times still apply.
+    /// burst credit, unless it calls [`note_tx_idle`](Self::note_tx_idle).
+    /// `true` does not promise a datagram now; pacing and due times still
+    /// apply.
     #[inline]
     pub fn has_tx_work(&self) -> bool {
         !self.ctrl_queue.is_empty()
@@ -2273,6 +2274,22 @@ impl Session {
             || !self.snd_proactive_repairs.is_empty()
             || self.snd_next_new != self.snd_next_seq
             || self.snd_tail_open
+    }
+
+    /// Tells the pacer that the session had nothing to send at `idle_us`:
+    /// what an idle [`poll_transmit`](Self::poll_transmit) at that time does,
+    /// for loops that skip sessions with nothing due.
+    ///
+    /// Without it, the packets after a gap start with the burst credit of the
+    /// packets before it (up to one quantum more than from a session that is
+    /// polled on every turn). `idle_us` may lie in the past: a loop that
+    /// visits a session when [`next_timeout_us`](Self::next_timeout_us) comes
+    /// or something happens to it, calls this first on each visit with the
+    /// last moment before both. It never delays a packet: a timeline that
+    /// still runs at `idle_us` is kept.
+    #[inline]
+    pub fn note_tx_idle(&mut self, idle_us: u64) {
+        self.pacer.on_idle(idle_us);
     }
 
     /// Produces the next datagram ready to transmit at `now_us` into `out`,
@@ -4430,5 +4447,61 @@ mod tests {
         assert!(s.emit_repair(101, job, &mut buf).is_none());
         s.snd_first = 3;
         assert!(s.emit_repair(102, job, &mut buf).is_none());
+    }
+
+    /// A caller that skips the idle polls and reports the idle time instead
+    /// gets the schedule of one that polls all the time; one that does
+    /// neither starts the next frame with a quantum of old credit.
+    #[test]
+    fn note_tx_idle_stands_in_for_an_idle_poll() {
+        let run = |idle_poll: bool, note: bool| {
+            let mut s = Session::new(SessionConfig {
+                latency_us: 1_000,
+                max_bw_bps: 62_500_000,
+                pacer_quantum_us: 350,
+                fec_mode: FecMode::Off,
+                ..SessionConfig::default()
+            });
+            s.seed_rtt_us(13_000);
+            let mut out = [0u8; MAX_DATAGRAM_LEN];
+            let mut sent = Vec::new();
+            let mut drain = |s: &mut Session, now: u64| {
+                while let Some((_, n)) = s.poll_transmit(now, &mut out) {
+                    sent.push((now, n));
+                }
+            };
+            for frame in 0..3u32 {
+                let t0 = u64::from(frame) * 40_000 + 7;
+                if note {
+                    s.note_tx_idle(t0 - 1);
+                }
+                s.send_frame(t0, frame, Priority::Ref, &[1; 40 * 1316]);
+                // Three quanta: polled until the last packet, not beyond.
+                for step in 0..3 {
+                    drain(&mut s, t0 + step * 350);
+                }
+                // Nobody answers: the tail stays open.
+                assert!(s.has_tx_work());
+                if idle_poll {
+                    drain(&mut s, t0 + 20_000);
+                }
+            }
+            assert_eq!(sent.len(), 3 * 40);
+            sent
+        };
+        let polled = run(true, false);
+        assert_eq!(run(false, true), polled);
+        assert_ne!(run(false, false), polled);
+
+        // A timeline that still runs is kept: no packet leaves earlier for it.
+        let mut p = Pacer::new(62_500_000, 350);
+        for _ in 0..40 {
+            p.on_sent(10, 1384);
+        }
+        let next = p.next_send_us(10);
+        let mut s = Session::new(SessionConfig::default());
+        s.pacer = p;
+        s.note_tx_idle(next - 1);
+        assert_eq!(s.pacer.next_send_us(10), next);
     }
 }

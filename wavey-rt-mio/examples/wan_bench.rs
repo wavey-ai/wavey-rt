@@ -1081,20 +1081,55 @@ fn limited<'a>(
     }
 }
 
-/// Queues frame `fid` on a sender that the loop visits only when it is due.
-///
-/// A loop that visits every session on every wake calls `poll_transmit` on
-/// idle ones too, and that call is what lets the pacer forget a timeline
-/// that has run out. A gated loop makes the same call here, just before the
-/// next frame, so the first burst of the frame is paced exactly as before
-/// (without it the session would carry one quantum of burst credit over).
-#[inline]
-fn send_frame_gated(s: &mut Session, now_us: u64, fid: u32, prio: Priority, frame: &[u8]) {
-    if !s.has_tx_work() {
-        let mut none = [0u8; 0];
-        let _ = s.poll_transmit(now_us, &mut none);
+/// Which sessions of a sender loop need a visit: those something happened to
+/// (a datagram, a frame, a refused send) and those whose own next timeout has
+/// come. The others have, by their own account, nothing to do.
+struct Gate {
+    dirty: Vec<bool>,
+    due: Vec<u64>,
+}
+
+impl Gate {
+    fn new(n: usize) -> Self {
+        Self {
+            dirty: vec![true; n],
+            due: vec![0; n],
+        }
     }
-    let _ = s.send_frame(now_us, fid, prio, frame);
+
+    /// Something happened to session `k`: visit it in this turn (or, during
+    /// the visits, in the next).
+    #[inline]
+    fn touch(&mut self, k: usize) {
+        self.dirty[k] = true;
+    }
+
+    /// Starts the visit of session `k` (timers run, ready to be polled), or
+    /// returns `false` when it needs none before `due[k]`.
+    ///
+    /// A loop that polls every session on every wake lets the pacer forget a
+    /// timeline that has run out by doing so. This one tells it on the next
+    /// visit instead, up to the moment before the session's timeout came or
+    /// this turn began, so what is sent now is paced as if it had been
+    /// polled all along.
+    #[inline]
+    fn open(&mut self, k: usize, s: &mut Session, now_us: u64) -> bool {
+        if !self.dirty[k] && now_us < self.due[k] {
+            return false;
+        }
+        self.dirty[k] = false;
+        s.note_tx_idle(now_us.min(self.due[k].saturating_sub(1)));
+        s.on_timer(now_us);
+        true
+    }
+
+    /// Ends the visit: the session has been polled dry (or to its limit).
+    /// Returns when it is due next.
+    #[inline]
+    fn close(&mut self, k: usize, s: &Session, now_us: u64) -> u64 {
+        self.due[k] = s.next_timeout_us(now_us).unwrap_or(u64::MAX);
+        self.due[k]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,9 +1251,8 @@ fn tx_loop<I: Io>(
     // With one session every wake is for it. With several, a session is
     // visited only when a datagram or a frame arrived for it or its own
     // timer is due.
-    let gate = n > 1;
-    let mut dirty = vec![true; n];
-    let mut due = vec![0u64; n];
+    let gated = n > 1;
+    let mut gate = Gate::new(n);
     let mut carry = Carry::new();
     let mut next_fid = 0u32;
     let t0 = Instant::now();
@@ -1233,7 +1267,7 @@ fn tx_loop<I: Io>(
         io.drain(now, false, 256, |_, tok, _, dgram| {
             if dgram.len() >= COMMON_HDR_LEN {
                 sessions[tok].on_datagram(now_us, dgram);
-                dirty[tok] = true;
+                gate.touch(tok);
             }
         });
 
@@ -1247,12 +1281,8 @@ fn tx_loop<I: Io>(
             };
             stamp(frame_payload, next_fid);
             for (k, s) in sessions.iter_mut().enumerate() {
-                if gate {
-                    send_frame_gated(s, now_us, next_fid, prio, frame_payload);
-                } else {
-                    let _ = s.send_frame(now_us, next_fid, prio, frame_payload);
-                }
-                dirty[k] = true;
+                let _ = s.send_frame(now_us, next_fid, prio, frame_payload);
+                gate.touch(k);
             }
             next_fid += 1;
         }
@@ -1262,25 +1292,24 @@ fn tx_loop<I: Io>(
             earliest = earliest.min((next_fid as u64) * plan.frame_interval_us);
         }
         for (k, s) in sessions.iter_mut().enumerate() {
-            if gate && !dirty[k] && now_us < due[k] {
-                earliest = earliest.min(due[k]);
+            if !gated {
+                gate.touch(k);
+            }
+            if !gate.open(k, s, now_us) {
+                earliest = earliest.min(gate.due[k]);
                 continue;
             }
-            dirty[k] = false;
-            s.on_timer(now_us);
             if plan.gso {
                 flush_trains(io, k, &mut carry, limited(s, now_us, 256));
             } else {
                 flush_dgrams(io, k, None, limited(s, now_us, 256));
                 io.kick();
             }
-            let t = s.next_timeout_us(now_us);
-            due[k] = t.unwrap_or(u64::MAX);
-            if let Some(t) = t {
-                earliest = earliest.min(t);
-            }
+            earliest = earliest.min(gate.close(k, s, now_us));
             // A refused send left datagrams behind: look again next turn.
-            dirty[k] = io.blocked();
+            if io.blocked() {
+                gate.touch(k);
+            }
         }
 
         let now2_us = us_since(Instant::now(), t0);
@@ -1758,13 +1787,11 @@ struct GroupSpec {
     lat_ms: u64,
 }
 
-/// One destination group of a swarm sender thread: its sessions and, per
-/// session, whether something happened to it since its last visit and when
-/// its own timer is next due.
+/// One destination group of a swarm sender thread: its sessions and which of
+/// them need a visit.
 struct TxGroup {
     sessions: Vec<Session>,
-    dirty: Vec<bool>,
-    due: Vec<u64>,
+    gate: Gate,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1811,7 +1838,7 @@ fn swarm_tx_loop<I: Io>(
                         if idx >= conn_offset && idx - conn_offset < g.sessions.len() {
                             let k = idx - conn_offset;
                             g.sessions[k].on_datagram(now_us, dgram);
-                            g.dirty[k] = true;
+                            g.gate.touch(k);
                         }
                     }
                 }
@@ -1829,8 +1856,8 @@ fn swarm_tx_loop<I: Io>(
             stamp(frame_payload, next_fid);
             for g in groups.iter_mut() {
                 for (k, s) in g.sessions.iter_mut().enumerate() {
-                    send_frame_gated(s, now_us, next_fid, prio, frame_payload);
-                    g.dirty[k] = true;
+                    let _ = s.send_frame(now_us, next_fid, prio, frame_payload);
+                    g.gate.touch(k);
                 }
             }
             next_fid += 1;
@@ -1847,11 +1874,7 @@ fn swarm_tx_loop<I: Io>(
                 // each one's timers and yields up to 64 of its datagrams.
                 // The rest are not touched: on a quiet turn that is nearly
                 // all of them.
-                let TxGroup {
-                    sessions,
-                    dirty,
-                    due,
-                } = g;
+                let TxGroup { sessions, gate } = g;
                 let earliest = &mut earliest;
                 let mut k = 0usize;
                 let mut rem = 0usize;
@@ -1859,15 +1882,13 @@ fn swarm_tx_loop<I: Io>(
                 let produce = |out: &mut [u8]| -> Option<usize> {
                     loop {
                         if !open {
-                            while k < sessions.len() && !dirty[k] && now_us < due[k] {
-                                *earliest = (*earliest).min(due[k]);
+                            while k < sessions.len() && !gate.open(k, &mut sessions[k], now_us) {
+                                *earliest = (*earliest).min(gate.due[k]);
                                 k += 1;
                             }
                             if k == sessions.len() {
                                 return None;
                             }
-                            dirty[k] = false;
-                            sessions[k].on_timer(now_us);
                             rem = 64;
                             open = true;
                         }
@@ -1877,11 +1898,7 @@ fn swarm_tx_loop<I: Io>(
                                 return Some(w);
                             }
                         }
-                        let t = sessions[k].next_timeout_us(now_us);
-                        due[k] = t.unwrap_or(u64::MAX);
-                        if let Some(t) = t {
-                            *earliest = (*earliest).min(t);
-                        }
+                        *earliest = (*earliest).min(gate.close(k, &sessions[k], now_us));
                         open = false;
                         k += 1;
                     }
@@ -1898,7 +1915,7 @@ fn swarm_tx_loop<I: Io>(
             if io.blocked() {
                 // A refused send ended the walk early: every session is
                 // looked at again next turn.
-                g.dirty.fill(true);
+                g.gate.dirty.fill(true);
                 earliest = earliest.min(now_us);
             }
         }
@@ -2008,8 +2025,7 @@ fn run_swarm_tx(args: &[String]) -> String {
                         gs.push(s);
                     }
                     tx_groups.push(TxGroup {
-                        dirty: vec![true; per_w],
-                        due: vec![0; per_w],
+                        gate: Gate::new(per_w),
                         sessions: gs,
                     });
                 }
@@ -2470,6 +2486,67 @@ mod tests {
         assert_eq!(io.sent.len(), 4);
         flush_dgrams(&mut io, 0, None, limited(&mut s, 0, 64));
         assert!(io.sent.len() >= 10, "the rest follows: {}", io.sent.len());
+    }
+
+    /// When each datagram of a paced sender leaves (µs, length): frames of
+    /// 40 packets every 40 ms to a peer that never answers, so the tail
+    /// stays open between frames. `every_wake`: polled at least every
+    /// millisecond, as a loop without a gate does; else visited through
+    /// [`Gate`].
+    fn schedule(every_wake: bool, tail_probes: bool) -> Vec<(u64, usize)> {
+        let mut s = Session::new(SessionConfig {
+            local_conn_id: 1,
+            peer_conn_id: 2,
+            max_bw_bps: 62_500_000,
+            pacer_quantum_us: 350,
+            // Tail probes need a latency budget above the round trip.
+            latency_us: if tail_probes { 200_000 } else { 1_000 },
+            fec_mode: FecMode::Off,
+            ..SessionConfig::default()
+        });
+        s.seed_rtt_us(13_000);
+        let frame = [7u8; 40 * MTU];
+        // A frame's burst (0.9 ms) ends before the next extra poll, so those
+        // polls find an idle session.
+        let frame_at = |fid: u32| u64::from(fid) * 40_000 + 50;
+        let mut gate = Gate::new(1);
+        let mut out = [0u8; MAX_DATAGRAM_LEN];
+        let mut sent = Vec::new();
+        let (mut now, mut fid) = (0u64, 0u32);
+        while now < 400_000 {
+            if now >= frame_at(fid) {
+                s.send_frame(now, fid, Priority::Ref, &frame).unwrap();
+                gate.touch(0);
+                fid += 1;
+            }
+            if every_wake {
+                gate.touch(0);
+            }
+            if gate.open(0, &mut s, now) {
+                while let Some((_, w)) = s.poll_transmit(now, &mut out) {
+                    sent.push((now, w));
+                }
+                gate.close(0, &s, now);
+            }
+            let mut next = gate.due[0].min(frame_at(fid));
+            if every_wake {
+                next = next.min((now / 1_000 + 1) * 1_000);
+            }
+            now = next.max(now + 1);
+        }
+        sent
+    }
+
+    /// A session that is visited only when it is due sends the same
+    /// datagrams at the same time as one that is polled on every wake, also
+    /// when its last packets are still unanswered as the next frame starts.
+    #[test]
+    fn gating_does_not_change_the_pacing() {
+        for tail_probes in [false, true] {
+            let (all, gated) = (schedule(true, tail_probes), schedule(false, tail_probes));
+            assert!(all.len() >= 400, "{}", all.len());
+            assert_eq!(all, gated, "tail_probes={tail_probes}");
+        }
     }
 
     fn pair() -> (mio::net::UdpSocket, mio::net::UdpSocket) {
