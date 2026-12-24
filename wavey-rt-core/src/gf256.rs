@@ -456,13 +456,22 @@ trait Backend {
     unsafe fn store(p: *mut u8, v: Self::V);
     unsafe fn zero() -> Self::V;
     unsafe fn xor(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn and(a: Self::V, b: Self::V) -> Self::V;
     /// `c * v` in every byte lane.
     unsafe fn mul(k: Self::K, v: Self::V) -> Self::V;
     #[inline(always)]
     unsafe fn xor3(a: Self::V, b: Self::V, c: Self::V) -> Self::V {
         Self::xor(a, Self::xor(b, c))
     }
+    /// What [`Backend::pre`] hands to [`Backend::tail`].
+    type Pre: Copy;
+    /// Runs before [`kern`]'s loops, while `dst` is still untouched: the
+    /// part of the tail that must not read bytes the loops have just stored.
+    unsafe fn pre<const N: usize, const COPY: bool>(
+        dst: *mut u8,
+        s: &[*const u8; N],
+        k: &[Self::K; N],
+        len: usize,
+    ) -> Self::Pre;
     /// Finishes bytes `i..len` (fewer than `2 * WIDTH`) of [`kern`].
     unsafe fn tail<const N: usize, const COPY: bool>(
         dst: *mut u8,
@@ -471,6 +480,7 @@ trait Backend {
         c: &[u8; N],
         i: usize,
         len: usize,
+        pre: Self::Pre,
     );
 }
 
@@ -559,6 +569,7 @@ unsafe fn kern<B: Backend, const N: usize, const COPY: bool>(
         k[j] = B::konst(c[j]);
         j += 1;
     }
+    let pre = B::pre::<N, COPY>(dst, &s, &k, len);
     let w = B::WIDTH;
     let mut i = 0usize;
     // A single source leaves the 16-byte backends short of work per
@@ -604,31 +615,49 @@ unsafe fn kern<B: Backend, const N: usize, const COPY: bool>(
         B::store(dst.add(i), fold::<B, N>(d, &s, &k, i));
         i += w;
     }
-    B::tail::<N, COPY>(dst, &s, &k, &c, i, len);
+    B::tail::<N, COPY>(dst, &s, &k, &c, i, len, pre);
 }
 
-/// Sliding mask for [`tail128`]: 16 bytes loaded at offset `r` are `16 - r`
-/// zero bytes followed by `r` bytes of `0xFF`.
-static TAIL_MASK: [u8; 32] = {
-    let mut m = [0u8; 32];
-    let mut i = 16;
-    while i < 32 {
-        m[i] = 0xFF;
-        i += 1;
-    }
-    m
-};
-
 /// Remainders of at least this many bytes are finished with one overlapping
-/// vector instead of a byte loop. Shorter ones (the 4 bytes left by a
-/// 1316-byte MPEG-TS payload) stay scalar, which measured faster on Apple M4.
+/// vector instead of a byte loop. Shorter ones (the 4 bytes left by 1316-
+/// and 564-byte MPEG-TS payloads) stay on the byte loop: with the vector
+/// they measured 0.985-0.994x at 1316 B and 0.96-0.98x at 564 B on Apple M4.
 const TAIL_VEC_MIN: usize = 8;
 
-/// Finishes bytes `i..len` for a 16-byte backend: whole vectors, then either
-/// one vector overlapping the bytes already done or a scalar loop.
+/// The last 16 bytes of the result, for lengths that end in a vector tail
+/// (`len % 16 >= TAIL_VEC_MIN`): computed here, before the loops store
+/// anything, and written by [`tail128`] after them.
+///
+/// Doing it first keeps the load of `dst[len - 16..]` clear of the loop's
+/// last store, which it would partly overlap (a store-forwarding stall), and
+/// makes one rule cover all three forms: the overlapped bytes get the value
+/// the loop also gives them, whether that is `old ^ products`, the products
+/// alone, or `c * old` in place.
 ///
 /// # Safety
 /// As [`kern`], with `B::WIDTH == 16`.
+#[inline(always)]
+unsafe fn pre128<B: Backend, const N: usize, const COPY: bool>(
+    dst: *mut u8,
+    s: &[*const u8; N],
+    k: &[B::K; N],
+    len: usize,
+) -> B::V {
+    if len % 16 >= TAIL_VEC_MIN && len >= 16 {
+        let off = len - 16;
+        let d = if COPY { B::zero() } else { B::load(dst.add(off)) };
+        fold::<B, N>(d, s, k, off)
+    } else {
+        B::zero()
+    }
+}
+
+/// Finishes bytes `i..len` for a 16-byte backend: whole vectors, then either
+/// the overlapping vector prepared by [`pre128`] or a byte loop.
+///
+/// # Safety
+/// As [`kern`], with `B::WIDTH == 16`, `i % 16 == 0` and `pre` from
+/// [`pre128`] for the same arguments.
 #[inline(always)]
 unsafe fn tail128<B: Backend, const N: usize, const COPY: bool>(
     dst: *mut u8,
@@ -637,34 +666,20 @@ unsafe fn tail128<B: Backend, const N: usize, const COPY: bool>(
     c: &[u8; N],
     mut i: usize,
     len: usize,
+    pre: B::V,
 ) {
     while i + 16 <= len {
         let d = if COPY { B::zero() } else { B::load(dst.add(i)) };
         B::store(dst.add(i), fold::<B, N>(d, s, k, i));
         i += 16;
     }
+    // `i` is a multiple of 16, so this is `len % 16`, as in `pre128`.
     let r = len - i;
     if r == 0 {
         return;
     }
     if r >= TAIL_VEC_MIN && len >= 16 {
-        // The last 16 bytes: `16 - r` of them are already final, `r` are not.
-        let off = len - 16;
-        let keep = B::load(TAIL_MASK.as_ptr().add(r));
-        let p = fold::<B, N>(B::zero(), s, k, off);
-        let out = if !COPY {
-            // Add only the `r` new product bytes.
-            B::xor(B::load(dst.add(off)), B::and(p, keep))
-        } else if N == 1 && std::ptr::eq(s[0], dst) {
-            // In-place multiply: the head of this vector was already
-            // multiplied, so `p` is wrong there; keep the stored bytes.
-            let v = B::load(dst.add(off));
-            B::xor(v, B::and(B::xor(v, p), keep))
-        } else {
-            // Recomputing the full sum of the overlapped bytes is idempotent.
-            p
-        };
-        B::store(dst.add(off), out);
+        B::store(dst.add(len - 16), pre);
         return;
     }
     // Byte loop: every source's product is folded into one write per byte.
@@ -1159,15 +1174,21 @@ mod arm {
             veorq_u8(a, b)
         }
         #[inline(always)]
-        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
-            vandq_u8(a, b)
-        }
-        #[inline(always)]
         unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
             veorq_u8(
                 vqtbl1q_u8(k.0, vandq_u8(v, vdupq_n_u8(0x0F))),
                 vqtbl1q_u8(k.1, vshrq_n_u8(v, 4)),
             )
+        }
+        type Pre = Self::V;
+        #[inline(always)]
+        unsafe fn pre<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            len: usize,
+        ) -> Self::Pre {
+            pre128::<Self, N, COPY>(dst, s, k, len)
         }
         #[inline(always)]
         unsafe fn tail<const N: usize, const COPY: bool>(
@@ -1177,8 +1198,9 @@ mod arm {
             c: &[u8; N],
             i: usize,
             len: usize,
+            pre: Self::Pre,
         ) {
-            tail128::<Self, N, COPY>(dst, s, k, c, i, len)
+            tail128::<Self, N, COPY>(dst, s, k, c, i, len, pre)
         }
     }
 
@@ -1443,16 +1465,22 @@ mod x86 {
             _mm_xor_si128(a, b)
         }
         #[inline(always)]
-        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
-            _mm_and_si128(a, b)
-        }
-        #[inline(always)]
         unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
             let mask = _mm_set1_epi8(0x0F);
             _mm_xor_si128(
                 _mm_shuffle_epi8(k.0, _mm_and_si128(v, mask)),
                 _mm_shuffle_epi8(k.1, _mm_and_si128(_mm_srli_epi16(v, 4), mask)),
             )
+        }
+        type Pre = Self::V;
+        #[inline(always)]
+        unsafe fn pre<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            len: usize,
+        ) -> Self::Pre {
+            pre128::<Self, N, COPY>(dst, s, k, len)
         }
         #[inline(always)]
         unsafe fn tail<const N: usize, const COPY: bool>(
@@ -1462,8 +1490,9 @@ mod x86 {
             c: &[u8; N],
             i: usize,
             len: usize,
+            pre: Self::Pre,
         ) {
-            tail128::<Self, N, COPY>(dst, s, k, c, i, len)
+            tail128::<Self, N, COPY>(dst, s, k, c, i, len, pre)
         }
     }
 
@@ -1501,16 +1530,22 @@ mod x86 {
             _mm256_xor_si256(a, b)
         }
         #[inline(always)]
-        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
-            _mm256_and_si256(a, b)
-        }
-        #[inline(always)]
         unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
             let mask = _mm256_set1_epi8(0x0F);
             _mm256_xor_si256(
                 _mm256_shuffle_epi8(k.0, _mm256_and_si256(v, mask)),
                 _mm256_shuffle_epi8(k.1, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask)),
             )
+        }
+        type Pre = __m128i;
+        #[inline(always)]
+        unsafe fn pre<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            len: usize,
+        ) -> Self::Pre {
+            pre128::<Ssse3, N, COPY>(dst, s, &Self::halves(k), len)
         }
         #[inline(always)]
         unsafe fn tail<const N: usize, const COPY: bool>(
@@ -1520,14 +1555,24 @@ mod x86 {
             c: &[u8; N],
             i: usize,
             len: usize,
+            pre: Self::Pre,
         ) {
+            tail128::<Ssse3, N, COPY>(dst, s, &Self::halves(k), c, i, len, pre)
+        }
+    }
+    impl Avx2 {
+        /// The low halves of the broadcast tables: the SSSE3 tables.
+        #[inline(always)]
+        unsafe fn halves<const N: usize>(
+            k: &[(__m256i, __m256i); N],
+        ) -> [(__m128i, __m128i); N] {
             let mut k128 = [(_mm_setzero_si128(), _mm_setzero_si128()); N];
             let mut j = 0;
             while j < N {
                 k128[j] = (_mm256_castsi256_si128(k[j].0), _mm256_castsi256_si128(k[j].1));
                 j += 1;
             }
-            tail128::<Ssse3, N, COPY>(dst, s, &k128, c, i, len)
+            k128
         }
     }
 
@@ -1560,12 +1605,18 @@ mod x86 {
             _mm_xor_si128(a, b)
         }
         #[inline(always)]
-        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
-            _mm_and_si128(a, b)
-        }
-        #[inline(always)]
         unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
             _mm_gf2p8affine_epi64_epi8::<0>(v, k)
+        }
+        type Pre = Self::V;
+        #[inline(always)]
+        unsafe fn pre<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            len: usize,
+        ) -> Self::Pre {
+            pre128::<Self, N, COPY>(dst, s, k, len)
         }
         #[inline(always)]
         unsafe fn tail<const N: usize, const COPY: bool>(
@@ -1575,8 +1626,9 @@ mod x86 {
             c: &[u8; N],
             i: usize,
             len: usize,
+            pre: Self::Pre,
         ) {
-            tail128::<Self, N, COPY>(dst, s, k, c, i, len)
+            tail128::<Self, N, COPY>(dst, s, k, c, i, len, pre)
         }
     }
 
@@ -1609,12 +1661,18 @@ mod x86 {
             _mm256_xor_si256(a, b)
         }
         #[inline(always)]
-        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
-            _mm256_and_si256(a, b)
-        }
-        #[inline(always)]
         unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
             _mm256_gf2p8affine_epi64_epi8::<0>(v, k)
+        }
+        type Pre = __m128i;
+        #[inline(always)]
+        unsafe fn pre<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            len: usize,
+        ) -> Self::Pre {
+            pre128::<Gfni128, N, COPY>(dst, s, &Self::halves(k), len)
         }
         #[inline(always)]
         unsafe fn tail<const N: usize, const COPY: bool>(
@@ -1624,14 +1682,22 @@ mod x86 {
             c: &[u8; N],
             i: usize,
             len: usize,
+            pre: Self::Pre,
         ) {
+            tail128::<Gfni128, N, COPY>(dst, s, &Self::halves(k), c, i, len, pre)
+        }
+    }
+    impl Gfni256 {
+        /// The low halves of the broadcast matrices.
+        #[inline(always)]
+        unsafe fn halves<const N: usize>(k: &[__m256i; N]) -> [__m128i; N] {
             let mut k128 = [_mm_setzero_si128(); N];
             let mut j = 0;
             while j < N {
                 k128[j] = _mm256_castsi256_si128(k[j]);
                 j += 1;
             }
-            tail128::<Gfni128, N, COPY>(dst, s, &k128, c, i, len)
+            k128
         }
     }
 
@@ -1666,16 +1732,22 @@ mod x86 {
             _mm512_xor_si512(a, b)
         }
         #[inline(always)]
-        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
-            _mm512_and_si512(a, b)
-        }
-        #[inline(always)]
         unsafe fn xor3(a: Self::V, b: Self::V, c: Self::V) -> Self::V {
             _mm512_ternarylogic_epi64::<0x96>(a, b, c)
         }
         #[inline(always)]
         unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
             _mm512_gf2p8affine_epi64_epi8::<0>(v, k)
+        }
+        // The masked tail reads only bytes the loops never touch.
+        type Pre = ();
+        #[inline(always)]
+        unsafe fn pre<const N: usize, const COPY: bool>(
+            _dst: *mut u8,
+            _s: &[*const u8; N],
+            _k: &[Self::K; N],
+            _len: usize,
+        ) {
         }
         #[inline(always)]
         unsafe fn tail<const N: usize, const COPY: bool>(
@@ -1685,6 +1757,7 @@ mod x86 {
             _c: &[u8; N],
             i: usize,
             len: usize,
+            _pre: (),
         ) {
             let r = len - i;
             if r == 0 {
@@ -2250,11 +2323,21 @@ mod tests {
         unsafe fn xor(a: [u8; W], b: [u8; W]) -> [u8; W] {
             std::array::from_fn(|i| a[i] ^ b[i])
         }
-        unsafe fn and(a: [u8; W], b: [u8; W]) -> [u8; W] {
-            std::array::from_fn(|i| a[i] & b[i])
-        }
         unsafe fn mul(k: u64, v: [u8; W]) -> [u8; W] {
             std::array::from_fn(|i| gf2p8affine_model(v[i], k))
+        }
+        type Pre = [u8; 16];
+        unsafe fn pre<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[u64; N],
+            len: usize,
+        ) -> [u8; 16] {
+            if W == 64 {
+                [0; 16]
+            } else {
+                pre128::<Model<16>, N, COPY>(dst, s, k, len)
+            }
         }
         unsafe fn tail<const N: usize, const COPY: bool>(
             dst: *mut u8,
@@ -2263,6 +2346,7 @@ mod tests {
             c: &[u8; N],
             i: usize,
             len: usize,
+            pre: [u8; 16],
         ) {
             if W == 64 {
                 // Model of the AVX-512 masked tail: read every source byte in
@@ -2281,7 +2365,7 @@ mod tests {
                     *dst.add(i + b) = *v;
                 }
             } else {
-                tail128::<Model<16>, N, COPY>(dst, s, k, c, i, len)
+                tail128::<Model<16>, N, COPY>(dst, s, k, c, i, len, pre)
             }
         }
     }
