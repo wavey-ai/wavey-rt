@@ -18,7 +18,7 @@
 #![cfg(target_os = "linux")]
 
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -43,6 +43,26 @@ impl Drop for Qdisc {
     fn drop(&mut self) {
         tc(&["qdisc", "del", "dev", "lo", "root"]);
     }
+}
+
+/// Gives the socket of this process that is bound to `addr` a send buffer
+/// of `bytes`. The runtime asks for 32 MiB: where the operator's
+/// `net.core.wmem_max` grants that, the whole broadcast fits and the socket
+/// never fills, so the test would depend on the host's settings.
+fn limit_send_buffer(addr: SocketAddr, bytes: usize) {
+    let mut found = 0;
+    for fd in 3..1_024 {
+        // SAFETY: the descriptor is only borrowed for the calls below, by
+        // the only test of this process; one that is not open or not a
+        // socket makes them fail, and nothing closes descriptors meanwhile.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let sock = socket2::SockRef::from(&fd);
+        if sock.local_addr().ok().and_then(|a| a.as_socket()) == Some(addr) {
+            sock.set_send_buffer_size(bytes).unwrap();
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1, "sockets bound to {addr}");
 }
 
 /// 250 sessions x 60 KB through 400 Mbit/s take about 0.3 s, and the
@@ -122,6 +142,8 @@ fn a_blocked_socket_does_not_stall_a_broadcast() {
     });
 
     let rt = Runtime::bind("127.0.0.1:0".parse().unwrap(), 1).unwrap();
+    // What a stock kernel grants (the kernel doubles the figure).
+    limit_send_buffer(rt.local_addr(), 212_992);
     for i in 0..SESSIONS {
         let mut cfg = SessionConfig::broadcast_video(80_000);
         cfg.max_bw_bps = 4_000_000_000;
