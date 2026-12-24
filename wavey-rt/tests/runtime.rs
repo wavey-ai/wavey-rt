@@ -537,76 +537,115 @@ fn a_small_broadcast_behind_a_large_one_does_not_wait_for_it() {
     assert_eq!(rt.stats().rejected_frames, 0);
 }
 
-/// A thousand 60 KB broadcasts a second for a hundred viewers is far more
-/// than one shard fans out. What it cannot send in time it must refuse or
-/// drop, visibly, instead of queueing it: the backlog stays within its
-/// limit, no viewer gets a frame later than the start deadline plus the
-/// time of the few fan-outs in progress, and the shard is quiet soon after
-/// the application stops. Before the bound every frame was accepted and
-/// sent, the last ones tens of seconds late.
+/// The application submits four broadcasts for every one the shard gets
+/// done with, whatever the speed of the machine. What the shard cannot
+/// send in time it must refuse or drop, visibly, instead of queueing it:
+/// the backlog stays within its limit, no viewer gets a frame later than
+/// the start deadline plus the fan-outs in progress, every viewer misses
+/// the same frames, and the shard is quiet soon after the application
+/// stops. Before the bound every frame was accepted and sent, the last
+/// ones tens of seconds late.
 #[test]
 fn broadcasts_faster_than_the_fan_out_are_refused_or_dropped_not_delayed() {
-    const VIEWERS: usize = 100;
-    const FRAMES: usize = 1_000;
+    const VIEWERS: usize = 40;
+    const FRAMES: usize = 400;
     const LEN: usize = 60_000;
-    const WAIT: Duration = Duration::from_millis(200);
-    let mut sink = viewer_sink(FRAMES + 1, VIEWERS, Note::Time);
-    let mut config = RuntimeConfig::shards(1);
-    config.broadcast_max_wait = WAIT;
-    let backlog = config.broadcast_backlog as u64;
-    let rt = Runtime::bind_with(local(), config).unwrap();
-    for i in 0..VIEWERS {
-        rt.add_session(0, sink.addr, viewer(i as u32 + 1));
-    }
+    let mut sink = viewer_sink(FRAMES, VIEWERS, Note::Time);
+    let start = |max_wait: Duration| {
+        let mut config = RuntimeConfig::shards(1);
+        config.broadcast_max_wait = max_wait;
+        let backlog = config.broadcast_backlog as u64;
+        let rt = Runtime::bind_with(local(), config).unwrap();
+        let ids: Vec<u32> = (0..VIEWERS)
+            .map(|i| {
+                let mut cfg = viewer(i as u32 + 1);
+                // Room for every frame of the test: the sink acknowledges
+                // nothing, and a session whose ring is full refuses frames
+                // at next to no cost, which would hide the overload.
+                cfg.ring_slots = 32_768;
+                rt.add_session(0, sink.addr, cfg)
+            })
+            .collect();
+        (rt, ids, backlog)
+    };
     let frame: Arc<[u8]> = pattern(3, 3, LEN).into();
     let wait_for = |what: &str, done: &dyn Fn() -> bool| {
         let deadline = Instant::now() + GENEROUS;
         while !done() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_micros(200));
         }
     };
 
-    // One broadcast alone: how long a fan-out takes on this machine now.
-    let began = Instant::now();
-    assert_eq!(rt.try_broadcast_frame(FRAMES as u32, Priority::Ref, frame.clone()), 1);
-    wait_for("the first broadcast", &|| rt.stats().pending_broadcasts == 0);
-    let single = began.elapsed();
+    // Broadcasts one at a time: how long a fan-out takes here and now, and
+    // how many packets of it a viewer is sent.
+    const ALONE: usize = 4;
+    let (rt, ids, _) = start(Duration::MAX);
+    let mut alone: Vec<Duration> = (0..ALONE)
+        .map(|f| {
+            let began = Instant::now();
+            // Frame ids the sink does not note.
+            let id = (FRAMES + f) as u32;
+            assert_eq!(rt.try_broadcast_frame(id, Priority::Ref, frame.clone()), 1);
+            wait_for("a broadcast on its own", &|| rt.stats().pending_broadcasts == 0);
+            began.elapsed()
+        })
+        .collect();
+    alone.sort_unstable();
+    let (fastest, slowest) = (alone[0], alone[ALONE - 1]);
+    let sent = |rt: &Runtime, id: u32| rt.session_stats(0, id).unwrap().pkts_sent;
+    wait_for("the packets of the lone broadcasts", &|| {
+        let n = sent(&rt, ids[0]);
+        n >= (ALONE * LEN / 1_400) as u64
+            && n % ALONE as u64 == 0
+            && ids.iter().all(|&id| sent(&rt, id) == n)
+    });
+    let per_frame = sent(&rt, ids[0]) / ALONE as u64;
+    drop(rt);
 
+    // A full backlog takes 64 fan-outs; a frame may wait for about eight.
+    let max_wait = fastest * 8;
+    let (rt, ids, backlog) = start(max_wait);
     let mut submitted_at = vec![0u64; FRAMES];
     let (mut accepted, mut peak_pending) = (0u64, 0u64);
-    let start = Instant::now();
     for f in 0..FRAMES {
+        wait_for("the shard to get on", &|| {
+            let done = accepted - rt.stats().pending_broadcasts;
+            f as u64 <= backlog + 8 + 4 * done
+        });
         submitted_at[f] = sink.micros();
         accepted += rt.try_broadcast_frame(f as u32, Priority::Ref, frame.clone()) as u64;
         peak_pending = peak_pending.max(rt.stats().pending_broadcasts);
-        let next = start + Duration::from_millis(f as u64 + 1);
-        thread::sleep(next.saturating_duration_since(Instant::now()));
     }
     let stopped = Instant::now();
     wait_for("the shard to finish", &|| rt.stats().pending_broadcasts == 0);
     let drained = stopped.elapsed();
-    thread::sleep(Duration::from_millis(300));
-    sink.finish();
 
     let stats = rt.stats();
     let refused = FRAMES as u64 - accepted;
+    let sent_frames = accepted - stats.dropped_broadcasts;
     assert_eq!(stats.rejected_commands, refused);
+    assert_eq!(stats.rejected_frames, 0, "a session's ring was full");
     assert!(peak_pending <= backlog, "{peak_pending} broadcasts pending");
     assert!(
         refused + stats.dropped_broadcasts > FRAMES as u64 / 2,
-        "{refused} refused and {} dropped of {FRAMES}: the shard was not overloaded \
-         (one fan-out took {single:?})",
+        "{refused} refused and {} dropped of {FRAMES}, submitted four times as fast as the \
+         shard got on (one fan-out took {fastest:?} to {slowest:?})",
         stats.dropped_broadcasts
     );
+    // Whatever was not refused or dropped went to every viewer, whole.
+    wait_for("every viewer to be sent the same frames", &|| {
+        ids.iter().all(|&id| sent(&rt, id) == sent_frames * per_frame)
+    });
 
-    // A frame is started within WAIT of its submission or not at all, and
-    // then shares the shard with the few that started before it.
-    let bound = WAIT + 8 * single + Duration::from_secs(1);
-    let (mut worst, mut delivered) = (0u64, 0usize);
+    // A frame is started within `max_wait` of its submission or not at
+    // all, and then shares the shard with the few that started before it.
+    thread::sleep(Duration::from_millis(100));
+    sink.finish();
+    let bound = max_wait + 8 * slowest + Duration::from_secs(2);
+    let (mut worst, mut seen) = (0u64, 0u64);
     for f in 0..FRAMES {
-        let reached = sink.reached(f);
-        delivered += usize::from(reached != 0);
+        seen += u64::from(sink.reached(f) != 0);
         for v in 0..VIEWERS {
             let at = sink.at(f, v);
             if at != 0 {
@@ -616,14 +655,15 @@ fn broadcasts_faster_than_the_fan_out_are_refused_or_dropped_not_delayed() {
     }
     let worst = Duration::from_micros(worst);
     eprintln!(
-        "one fan-out {single:?}; {FRAMES} submitted, {refused} refused, {} dropped, \
-         {delivered} seen; worst lag {worst:?}, quiet after {drained:?}, bound {bound:?}",
+        "one fan-out {fastest:?} to {slowest:?}; {FRAMES} submitted, {refused} refused, \
+         {} dropped, {sent_frames} sent, {seen} seen; worst lag {worst:?}, quiet after \
+         {drained:?}, bound {bound:?}",
         stats.dropped_broadcasts
     );
-    assert!(delivered > 0, "nothing was delivered at all");
+    // The sink's own socket may drop what the runtime sent.
+    assert!(0 < seen && seen <= sent_frames, "{seen} of {sent_frames} frames seen");
     assert!(worst <= bound, "a viewer got a frame {worst:?} late (bound {bound:?})");
     assert!(drained <= bound, "the shard went on sending for {drained:?}");
-    assert_eq!(accepted - stats.dropped_broadcasts, delivered as u64);
 }
 
 /// Eight threads push 10,000 frames at one shard, pausing at random so the
