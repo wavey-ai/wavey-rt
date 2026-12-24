@@ -10,6 +10,13 @@
 //!
 //! Sessions are set up with the real 1-RTT post-quantum handshake, so media is
 //! AES-256-GCM sealed exactly as in production.
+//!
+//! One process, the loop an application runs, on either backend:
+//!
+//! ```text
+//! engine_io_probe loop io=epoll|uring sessions=64 secs=5 [loop=service] [immediate=1]
+//! engine_io_probe first io=epoll|uring frames=2000
+//! ```
 
 use mio::{Events, Poll, Token};
 use std::net::SocketAddr;
@@ -776,6 +783,390 @@ fn run_shards(args: &Args) {
     );
 }
 
+/// `io=epoll|uring|auto` (default auto): the backend of the engines the
+/// `loop` and `first` modes build.
+fn io_backend(args: &Args) -> wavey_rt_mio::IoBackend {
+    match args.get("io", String::from("auto")).as_str() {
+        "epoll" => wavey_rt_mio::IoBackend::Epoll,
+        "uring" => wavey_rt_mio::IoBackend::Uring,
+        _ => wavey_rt_mio::IoBackend::Auto,
+    }
+}
+
+/// Of the calling thread: context switches (voluntary, involuntary) and
+/// the kernel's share of its CPU time in microseconds.
+#[cfg(target_os = "linux")]
+fn thread_switches() -> (i64, i64, u64) {
+    // SAFETY: getrusage fills the zeroed struct we hand it.
+    let ru = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &mut ru);
+        ru
+    };
+    let sys_us = ru.ru_stime.tv_sec as u64 * 1_000_000 + ru.ru_stime.tv_usec as u64;
+    (ru.ru_nvcsw as i64, ru.ru_nivcsw as i64, sys_us)
+}
+
+/// (No per-thread figures outside Linux.)
+#[cfg(not(target_os = "linux"))]
+fn thread_switches() -> (i64, i64, u64) {
+    (0, 0, 0)
+}
+
+/// Peak resident set of the process, in KiB.
+#[cfg(unix)]
+fn max_rss_kb() -> u64 {
+    // SAFETY: getrusage fills the zeroed struct we hand it.
+    let ru = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut ru);
+        ru
+    };
+    // Linux reports KiB, macOS bytes.
+    ru.ru_maxrss as u64 / if cfg!(target_os = "macos") { 1024 } else { 1 }
+}
+
+#[cfg(not(unix))]
+fn max_rss_kb() -> u64 {
+    0
+}
+
+/// What one side of the `loop` mode measured over the timed part.
+struct Side {
+    cpu_us: u64,
+    sys_us: u64,
+    vcsw: i64,
+    ivcsw: i64,
+    st: wavey_rt_mio::EngineStats,
+}
+
+impl Side {
+    /// `poll`: the caller's own poll in the `service` loop, whose waits
+    /// the engine does not count.
+    fn start(eng: &Engine, poll: &Option<(Poll, Waiter)>) -> Self {
+        let (vcsw, ivcsw, sys_us) = thread_switches();
+        let mut st = eng.io_stats();
+        if let Some((_, waiter)) = poll {
+            st.wait_syscalls += waiter.stats().syscalls;
+        }
+        Self {
+            cpu_us: thread_cpu_us(),
+            sys_us,
+            vcsw,
+            ivcsw,
+            st,
+        }
+    }
+    /// `name: turns=.. sys=.. sys/turn=.. cpu_ms=.. kernel_ms=.. ns/dgram=.. vcsw=.. ivcsw=..`
+    fn line(&self, name: &str, eng: &Engine, poll: &Option<(Poll, Waiter)>) -> String {
+        let now = Self::start(eng, poll);
+        let (a, b) = (&self.st, &now.st);
+        let sys = (b.uring_enters + b.recv_syscalls + b.send_syscalls + b.wait_syscalls)
+            - (a.uring_enters + a.recv_syscalls + a.send_syscalls + a.wait_syscalls);
+        let turns = b.turns - a.turns;
+        let dgrams = (b.recv_packets + b.send_packets) - (a.recv_packets + a.send_packets);
+        let cpu = now.cpu_us - self.cpu_us;
+        format!(
+            "{name}: turns={turns} sys={sys} sys/turn={:.2} dgrams={dgrams} cpu_ms={:.1} kernel_ms={:.1} ns/dgram={:.0} vcsw={} ivcsw={}",
+            sys as f64 / turns.max(1) as f64,
+            cpu as f64 / 1e3,
+            (now.sys_us - self.sys_us) as f64 / 1e3,
+            cpu as f64 * 1e3 / dgrams.max(1) as f64,
+            now.vcsw - self.vcsw,
+            now.ivcsw - self.ivcsw,
+        )
+    }
+}
+
+/// Nanoseconds since the first call in this process.
+fn mono_ns() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// The loop an application runs, both ends in one process: a sender
+/// thread and a receiver thread, each with its own engine built by
+/// `Engine::open` and driven by `Engine::turn` (`loop=turn`, default), or
+/// built by `Engine::bind_with` and driven by `Waiter` + `service`
+/// (`loop=service`, the loop before `turn` existed).
+///
+/// `sessions` callers join with the real post-quantum handshake (media is
+/// AES-256-GCM sealed), then each sends `fps` frames of `frame` bytes a
+/// second for `secs` seconds. Every fragment starts with its send time and
+/// is checked byte for byte; the line reports delivery, bad fragments,
+/// per-thread system calls per turn, CPU per datagram, context switches,
+/// and the latency from `send_frame` to delivery (which includes the
+/// playout delay of `latency_ms` unless `immediate=1`).
+fn run_loop(args: &Args) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    let io = io_backend(args);
+    let sessions: usize = args.get("sessions", 64);
+    let secs: f64 = args.get("secs", 5.0);
+    let fps: u64 = args.get("fps", 50);
+    let frame: usize = args.get("frame", 6_000usize).max(16);
+    let own = args.get("loop", String::from("turn")) != "service";
+    let mut scfg = session_cfg(args);
+    if args.get("immediate", 0u8) != 0 {
+        scfg.delivery_mode = wavey_rt_core::DeliveryMode::Immediate;
+    }
+    let mut ecfg = engine_cfg(args);
+    ecfg.io = io;
+    ecfg.handshakes_per_turn = u32::MAX;
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let build = |ecfg: &EngineConfig| -> (Engine, Option<Poll>) {
+        if own {
+            (Engine::open(any, ecfg).expect("engine"), None)
+        } else {
+            let poll = Poll::new().unwrap();
+            let eng = Engine::bind_with(poll.registry(), Token(1), any, ecfg).expect("engine");
+            (eng, Some(poll))
+        }
+    };
+    /// One wait and its pass, by either loop.
+    fn step(eng: &mut Engine, poll: &mut Option<(Poll, Waiter)>, until: Instant) {
+        let now = Instant::now();
+        match poll.as_mut() {
+            None => {
+                let _ = eng.turn(now, Some(until));
+            }
+            Some((poll, waiter)) => {
+                let _ = eng.service(now);
+                let wait = eng
+                    .next_timeout(Instant::now())
+                    .unwrap_or(Duration::from_millis(50))
+                    .min(until.saturating_duration_since(Instant::now()));
+                let _ = waiter.wait(poll, Some(wait));
+                eng.observe(waiter);
+                let _ = eng.service(Instant::now());
+            }
+        }
+    }
+
+    let (mut rx, rx_poll) = build(&ecfg);
+    rx.set_listen_config(scfg.clone());
+    let backend = rx.io_backend();
+    let dst = rx.local_addr();
+    let stop = Arc::new(AtomicBool::new(false));
+    let timed = Arc::new(AtomicBool::new(false));
+    let delivered = Arc::new(AtomicU64::new(0));
+    let rx_thread = {
+        let (stop, timed, delivered) = (stop.clone(), timed.clone(), delivered.clone());
+        std::thread::spawn(move || {
+            let mut poll = rx_poll.map(|p| (p, Waiter::new(64)));
+            let (mut bad, mut frags) = (0u64, 0u64);
+            let mut lat: Vec<u32> = Vec::with_capacity(1 << 20);
+            let mut side: Option<Side> = None;
+            while !stop.load(Ordering::Relaxed) {
+                if side.is_none() && timed.load(Ordering::Relaxed) {
+                    side = Some(Side::start(&rx, &poll));
+                }
+                step(&mut rx, &mut poll, Instant::now() + Duration::from_millis(20));
+                while rx.pop_accepted().is_some() {}
+                let now = Instant::now();
+                loop {
+                    let got_ns = mono_ns();
+                    let n = rx.drain_ready(now, 64, usize::MAX, |_, meta, data| {
+                        frags += 1;
+                        // Send time, then a pattern keyed by frame and offset.
+                        let sent = u64::from_le_bytes(data[..8].try_into().unwrap());
+                        if meta.frag_idx == 0 {
+                            lat.push((got_ns.saturating_sub(sent) / 1_000) as u32);
+                        }
+                        let key = (meta.frame_id as u8).wrapping_mul(31).wrapping_add(meta.frag_idx as u8);
+                        if data[8..].iter().enumerate().any(|(i, &b)| b != key.wrapping_add(i as u8)) {
+                            bad += 1;
+                        }
+                    });
+                    if n == 0 {
+                        break;
+                    }
+                }
+                delivered.store(frags, Ordering::Relaxed);
+            }
+            let line = side.map(|s| s.line("rx", &rx, &poll)).unwrap_or_default();
+            (frags, bad, lat, line, rx.io_stats())
+        })
+    };
+
+    let (mut tx, tx_poll) = build(&ecfg);
+    let mut poll = tx_poll.map(|p| (p, Waiter::new(64)));
+    let ids: Vec<u32> = (0..sessions)
+        .map(|_| tx.connect(Instant::now(), dst, scfg.clone()))
+        .collect();
+    let join_end = Instant::now() + Duration::from_secs(20);
+    while !ids.iter().all(|&id| tx.is_connected(id)) {
+        assert!(Instant::now() < join_end, "handshakes timed out");
+        step(&mut tx, &mut poll, Instant::now() + Duration::from_millis(2));
+    }
+    assert!(ids.iter().all(|&id| tx.is_encrypted(id)), "sessions are sealed");
+    // Settle, then time.
+    let settle = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < settle {
+        step(&mut tx, &mut poll, settle);
+    }
+    timed.store(true, Ordering::Relaxed);
+    let side = Side::start(&tx, &poll);
+    let tick = Duration::from_nanos(1_000_000_000 / fps.max(1));
+    let payload_len = scfg.max_payload;
+    let mut buf = vec![0u8; frame];
+    let start = Instant::now();
+    let end = start + Duration::from_secs_f64(secs);
+    let (mut fid, mut want, mut rejected) = (0u32, 0u64, 0u64);
+    let mut next = start;
+    while next < end {
+        for &id in &ids {
+            // Each fragment starts with the send time and carries the
+            // pattern its receiver expects for (frame, fragment).
+            let sent = mono_ns().to_le_bytes();
+            for (k, chunk) in buf.chunks_mut(payload_len).enumerate() {
+                let key = (fid as u8).wrapping_mul(31).wrapping_add(k as u8);
+                let head = chunk.len().min(8);
+                chunk[..head].copy_from_slice(&sent[..head]);
+                for (i, b) in chunk.iter_mut().skip(8).enumerate() {
+                    *b = key.wrapping_add(i as u8);
+                }
+            }
+            match tx.send_frame(Instant::now(), id, fid, Priority::Ref, &buf) {
+                Some(n) => want += n as u64,
+                None => rejected += 1,
+            }
+        }
+        fid += 1;
+        next += tick;
+        loop {
+            step(&mut tx, &mut poll, next);
+            if Instant::now() >= next {
+                break;
+            }
+        }
+    }
+    let tx_line = side.line("tx", &tx, &poll);
+    // Let the tail arrive (retransmissions under loss take a few RTTs).
+    let drain_end = Instant::now() + Duration::from_secs(5);
+    while delivered.load(Ordering::Relaxed) < want && Instant::now() < drain_end {
+        step(&mut tx, &mut poll, Instant::now() + Duration::from_millis(2));
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (frags, bad, mut lat, rx_line, rx_st) = rx_thread.join().unwrap();
+    lat.sort_unstable();
+    let pct = |p: f64| lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1))).copied().unwrap_or(0);
+    let dropped: u64 = ids.iter().map(|&id| tx.stats(id).map_or(0, |s| s.wire_dropped)).sum();
+    println!(
+        "LOOP io={backend:?} loop={} sessions={sessions} secs={secs} fps={fps} frame={frame} sent_frags={want} delivered={frags} bad={bad} rejected={rejected} wire_dropped={dropped} lat_us p50={} p99={} max={} | {tx_line} | {rx_line} | rx_dgrams={} tx_trains={} maxrss_kb={}",
+        if own { "turn" } else { "service" },
+        pct(0.50),
+        pct(0.99),
+        lat.last().copied().unwrap_or(0),
+        rx_st.recv_packets,
+        tx.io_stats().gso_trains,
+        max_rss_kb(),
+    );
+    if args.get("verbose", 0u8) != 0 {
+        println!("tx {:?}\nrx {rx_st:?}", tx.io_stats());
+    }
+}
+
+/// Time from `Engine::send_frame` to the frame's first datagram being
+/// readable on the receiving socket: a plain UDP socket whose thread spins
+/// on a non-blocking `recv`, so no wake-up is in the figure. One session
+/// with a pre-shared key (sealed media, no handshake); `frames` frames of
+/// `frame` bytes, `gap_us` apart; `loop=turn|service` and `io=` as in the
+/// `loop` mode.
+fn run_first(args: &Args) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    let frames: u32 = args.get("frames", 2_000);
+    let frame: usize = args.get("frame", 6_000);
+    let gap = Duration::from_micros(args.get("gap_us", 500u64));
+    let own = args.get("loop", String::from("turn")) != "service";
+    let mut ecfg = engine_cfg(args);
+    ecfg.io = io_backend(args);
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let sink = std::net::UdpSocket::bind(any).unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let dst = sink.local_addr().unwrap();
+    // Send time of the frame in flight (0: none), written before send_frame.
+    let sent_at = Arc::new(AtomicU64::new(0));
+    // Datagrams the sink has read.
+    let seen = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sink_thread = {
+        let (sent_at, seen, stop) = (sent_at.clone(), seen.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut lat: Vec<u32> = Vec::new();
+            let mut buf = [0u8; 2048];
+            while !stop.load(Ordering::Relaxed) {
+                if sink.recv(&mut buf).is_ok() {
+                    let t = mono_ns();
+                    seen.fetch_add(1, Ordering::Release);
+                    let t0 = sent_at.swap(0, Ordering::AcqRel);
+                    if t0 != 0 {
+                        lat.push((t - t0) as u32);
+                    }
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            lat
+        })
+    };
+    let poll = Poll::new().unwrap();
+    let mut eng = if own {
+        Engine::open(any, &ecfg).expect("engine")
+    } else {
+        Engine::bind_with(poll.registry(), Token(1), any, &ecfg).expect("engine")
+    };
+    let mut scfg = session_cfg(args);
+    scfg.peer_conn_id = 0x4000_0001;
+    scfg.crypto = Some(wavey_rt_core::SessionCrypto::from_keys([7; 32], [9; 32]));
+    let id = eng.add_session(dst, scfg, None);
+    let payload = vec![0x5au8; frame];
+    let st0 = eng.io_stats();
+    for fid in 0..frames {
+        // The previous frame's datagrams are out and the sink has read
+        // them all (so none of them is taken for this frame's first).
+        let out = eng.io_stats().send_packets - st0.send_packets;
+        let patience = Instant::now() + Duration::from_millis(50);
+        while seen.load(Ordering::Acquire) < out && Instant::now() < patience {
+            std::hint::spin_loop();
+        }
+        let quiet = Instant::now() + gap;
+        while Instant::now() < quiet {
+            std::hint::spin_loop();
+        }
+        sent_at.store(mono_ns(), Ordering::Release);
+        let now = Instant::now();
+        let _ = eng.send_frame(now, id, fid, Priority::Ref, &payload);
+        if own {
+            let _ = eng.turn(now, Some(now));
+        } else {
+            let _ = eng.service(now);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    stop.store(true, Ordering::Relaxed);
+    let mut lat = sink_thread.join().unwrap();
+    lat.sort_unstable();
+    let pct = |p: f64| lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1))).copied().unwrap_or(0);
+    let st = eng.io_stats();
+    println!(
+        "FIRST io={:?} loop={} frames={} frame={frame} first_dgram_ns min={} p50={} p90={} p99={} sys_per_frame={:.2} dgrams={}",
+        eng.io_backend(),
+        if own { "turn" } else { "service" },
+        lat.len(),
+        lat.first().copied().unwrap_or(0),
+        pct(0.50),
+        pct(0.90),
+        pct(0.99),
+        ((st.uring_enters + st.send_syscalls + st.recv_syscalls + st.wait_syscalls)
+            - (st0.uring_enters + st0.send_syscalls + st0.recv_syscalls + st0.wait_syscalls))
+            as f64
+            / frames.max(1) as f64,
+        st.send_packets - st0.send_packets,
+    );
+}
+
 fn main() {
     let (mode, args) = Args::parse();
     match mode.as_str() {
@@ -787,6 +1178,8 @@ fn main() {
         "shards" => run_shards(&args),
         "deliver" => run_deliver(&args),
         "timers" => run_timers(&args),
-        _ => eprintln!("usage: engine_io_probe rx|tx|turns key=value ..."),
+        "loop" => run_loop(&args),
+        "first" => run_first(&args),
+        _ => eprintln!("usage: engine_io_probe rx|tx|turns|loop|first key=value ..."),
     }
 }
