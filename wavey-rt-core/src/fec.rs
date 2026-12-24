@@ -31,6 +31,11 @@ pub const MAX_PAYLOAD_LEN: usize = 1456;
 pub const MAX_SYMBOL_LEN: usize = META_PREFIX_LEN + MAX_PAYLOAD_LEN;
 /// Maximum active pivot equations kept in the decoder (caps worst-case work).
 const MAX_PIVOTS: usize = 256;
+/// Spare equations [`FecDecoder::warm_up`] allocates ahead of the first burst.
+/// Larger bursts grow the pool on demand and keep what they grew.
+const WARM_EQUATIONS: usize = 2;
+/// Initial capacity of the decoder's small scratch vectors.
+const SCRATCH_CAP: usize = 32;
 
 /// Metadata recovered alongside a source packet's payload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,15 +59,20 @@ impl SourceMeta {
         out[14] = self.flags;
     }
 
+    /// [`encode_prefix`](Self::encode_prefix) plus one zero pad byte, built
+    /// as two big-endian words so it reaches a vector register without a
+    /// byte-wise round trip through the stack.
     #[inline]
     pub fn encode_prefix_16(&self) -> [u8; 16] {
+        let hi = ((self.payload_len as u64) << 48)
+            | ((self.frame_id as u64) << 16)
+            | self.frag_idx as u64;
+        let lo = ((self.frag_count as u64) << 48)
+            | ((self.timestamp_us as u64) << 16)
+            | ((self.flags as u64) << 8);
         let mut out = [0u8; 16];
-        out[0..2].copy_from_slice(&self.payload_len.to_be_bytes());
-        out[2..6].copy_from_slice(&self.frame_id.to_be_bytes());
-        out[6..8].copy_from_slice(&self.frag_idx.to_be_bytes());
-        out[8..10].copy_from_slice(&self.frag_count.to_be_bytes());
-        out[10..14].copy_from_slice(&self.timestamp_us.to_be_bytes());
-        out[14] = self.flags;
+        out[..8].copy_from_slice(&hi.to_be_bytes());
+        out[8..].copy_from_slice(&lo.to_be_bytes());
         out
     }
 
@@ -103,6 +113,17 @@ pub fn seq_lt(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
 
+/// Views the initialised prefix of a `MaybeUninit` array as plain values.
+///
+/// # Safety
+/// Every element of `s` must have been written.
+#[inline(always)]
+unsafe fn assume_init<T>(s: &[MaybeUninit<T>]) -> &[T] {
+    // SAFETY: `MaybeUninit<T>` has the layout of `T`; the caller guarantees
+    // initialisation.
+    &*(s as *const [MaybeUninit<T>] as *const [T])
+}
+
 /// Encodes one sliding-window RLNC repair symbol covering `win_base..win_base+win_len`
 /// directly into `out` without allocating. Returns the exact written symbol
 /// length (`META_PREFIX_LEN + max_payload_len`), or `None` if any source is missing
@@ -122,196 +143,49 @@ where
         return None;
     }
     // Single pass: collect all source references and validate window bounds.
-    let mut srcs = [const { MaybeUninit::<(SourceMeta, &'a [u8])>::uninit() }; MAX_WINDOW];
+    let mut metas = [const { MaybeUninit::<SourceMeta>::uninit() }; MAX_WINDOW];
+    let mut pays = [const { MaybeUninit::<&'a [u8]>::uninit() }; MAX_WINDOW];
+    let mut coeffs = [const { MaybeUninit::<u8>::uninit() }; MAX_WINDOW];
     let mut max_pay = 0usize;
-    for (i, slot) in srcs[..w].iter_mut().enumerate() {
+    for i in 0..w {
         let (meta, pay) = get_src(win_base.wrapping_add(i as u32))?;
         let plen = meta.payload_len as usize;
         if plen > MAX_PAYLOAD_LEN || plen > pay.len() {
             return None;
         }
         max_pay = max_pay.max(plen);
-        slot.write((meta, &pay[..plen]));
+        metas[i].write(meta);
+        pays[i].write(&pay[..plen]);
+        coeffs[i].write(coeff_for(seed, i as u16));
     }
     let sym_len = META_PREFIX_LEN + max_pay;
     if out.len() < sym_len {
         return None;
     }
-    let sym = &mut out[..sym_len];
-    let pay_out = &mut sym[META_PREFIX_LEN..];
+    // SAFETY: the loop above wrote the first `w` elements of all three arrays.
+    let (metas, pays, coeffs) = unsafe {
+        (
+            assume_init(&metas[..w]),
+            assume_init(&pays[..w]),
+            assume_init(&coeffs[..w]),
+        )
+    };
+    let (pref_out, pay_out) = out[..sym_len].split_at_mut(META_PREFIX_LEN);
 
+    // One kernel dispatch for the metadata prefixes and one for the payloads.
     let mut pref_acc = [0u8; 16];
-    let mut i = 0usize;
-    if w >= 4 {
-        // SAFETY: Every element in `srcs[..w]` was written in the loop above.
-        let (m0, p0) = unsafe { srcs[0].assume_init() };
-        let (m1, p1) = unsafe { srcs[1].assume_init() };
-        let (m2, p2) = unsafe { srcs[2].assume_init() };
-        let (m3, p3) = unsafe { srcs[3].assume_init() };
-        let (c0, c1, c2, c3) = (
-            coeff_for(seed, 0),
-            coeff_for(seed, 1),
-            coeff_for(seed, 2),
-            coeff_for(seed, 3),
-        );
-        gf256::mul_add_16(&mut pref_acc, &m0.encode_prefix_16(), c0);
-        gf256::mul_add_16(&mut pref_acc, &m1.encode_prefix_16(), c1);
-        gf256::mul_add_16(&mut pref_acc, &m2.encode_prefix_16(), c2);
-        gf256::mul_add_16(&mut pref_acc, &m3.encode_prefix_16(), c3);
-        let min_l = p0.len().min(p1.len()).min(p2.len()).min(p3.len());
-        gf256::mul_copy_4(&mut pay_out[..min_l], p0, c0, p1, c1, p2, c2, p3, c3);
-        if min_l < max_pay {
-            pay_out[min_l..].fill(0);
-            for (p, c) in [(p0, c0), (p1, c1), (p2, c2), (p3, c3)] {
-                if p.len() > min_l {
-                    gf256::mul_add(&mut pay_out[min_l..p.len()], &p[min_l..], c);
-                }
-            }
-        }
-        i = 4;
-        while i + 4 <= w {
-            let (m0, p0) = unsafe { srcs[i].assume_init() };
-            let (m1, p1) = unsafe { srcs[i + 1].assume_init() };
-            let (m2, p2) = unsafe { srcs[i + 2].assume_init() };
-            let (m3, p3) = unsafe { srcs[i + 3].assume_init() };
-            let (c0, c1, c2, c3) = (
-                coeff_for(seed, i as u16),
-                coeff_for(seed, (i + 1) as u16),
-                coeff_for(seed, (i + 2) as u16),
-                coeff_for(seed, (i + 3) as u16),
-            );
-            gf256::mul_add_16(&mut pref_acc, &m0.encode_prefix_16(), c0);
-            gf256::mul_add_16(&mut pref_acc, &m1.encode_prefix_16(), c1);
-            gf256::mul_add_16(&mut pref_acc, &m2.encode_prefix_16(), c2);
-            gf256::mul_add_16(&mut pref_acc, &m3.encode_prefix_16(), c3);
-            let min_l = p0.len().min(p1.len()).min(p2.len()).min(p3.len());
-            gf256::mul_add_4(&mut pay_out[..min_l], p0, c0, p1, c1, p2, c2, p3, c3);
-            if (p0.len() | p1.len() | p2.len() | p3.len()) != min_l {
-                for (p, c) in [(p0, c0), (p1, c1), (p2, c2), (p3, c3)] {
-                    if p.len() > min_l {
-                        gf256::mul_add(&mut pay_out[min_l..p.len()], &p[min_l..], c);
-                    }
-                }
-            }
-            i += 4;
-        }
-    }
-    while i < w {
-        // SAFETY: Every element in `srcs[..w]` was written in the loop above.
-        let (meta, pay) = unsafe { srcs[i].assume_init() };
-        let coeff = coeff_for(seed, i as u16);
-        let prefix = meta.encode_prefix_16();
-        gf256::mul_add_16(&mut pref_acc, &prefix, coeff);
-        if i == 0 {
-            gf256::mul_copy(&mut pay_out[..pay.len()], pay, coeff);
-            if pay.len() < max_pay {
-                pay_out[pay.len()..].fill(0);
-            }
-        } else {
-            gf256::mul_add(&mut pay_out[..pay.len()], pay, coeff);
-        }
-        i += 1;
-    }
-    sym[..META_PREFIX_LEN].copy_from_slice(&pref_acc[..META_PREFIX_LEN]);
+    gf256::mul_add_16_sum(
+        &mut pref_acc,
+        coeffs
+            .iter()
+            .zip(metas)
+            .map(|(&c, m)| (c, m.encode_prefix_16())),
+    );
+    pref_out.copy_from_slice(&pref_acc[..META_PREFIX_LEN]);
+    // The longest source spans all of `pay_out`, so this writes every byte;
+    // shorter fragments count as zero-padded.
+    gf256::mul_sum_copy(pay_out, pays, coeffs);
     Some(sym_len)
-}
-
-/// Fused 4-way scaled subtraction of all present window sources into `pay_dst`
-/// (`pay_dst[j] ^= sum_k gf_mul(src_k[j], gf_mul(c_k, scale))`) capped at `pay_dst.len()`.
-///
-/// # Safety
-/// Every element of `present` must have been initialized.
-#[inline]
-unsafe fn xor_present_payload_scaled(
-    pay_dst: &mut [u8],
-    seed: u16,
-    scale: u8,
-    present: &[MaybeUninit<(u16, SourceMeta, &[u8])>],
-) {
-    let lim = pay_dst.len();
-    let n = present.len();
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let (i0, _, p0) = present[i].assume_init();
-        let (i1, _, p1) = present[i + 1].assume_init();
-        let (i2, _, p2) = present[i + 2].assume_init();
-        let (i3, _, p3) = present[i + 3].assume_init();
-        let (c0, c1, c2, c3) = (
-            gf256::mul(coeff_for(seed, i0), scale),
-            gf256::mul(coeff_for(seed, i1), scale),
-            gf256::mul(coeff_for(seed, i2), scale),
-            gf256::mul(coeff_for(seed, i3), scale),
-        );
-        let l0 = p0.len().min(lim);
-        let l1 = p1.len().min(lim);
-        let l2 = p2.len().min(lim);
-        let l3 = p3.len().min(lim);
-        let min_l = l0.min(l1).min(l2).min(l3);
-        gf256::mul_add_4(&mut pay_dst[..min_l], p0, c0, p1, c1, p2, c2, p3, c3);
-        if (l0 | l1 | l2 | l3) != min_l {
-            for (p, l, c) in [(p0, l0, c0), (p1, l1, c1), (p2, l2, c2), (p3, l3, c3)] {
-                if l > min_l {
-                    gf256::mul_add(&mut pay_dst[min_l..l], &p[min_l..l], c);
-                }
-            }
-        }
-        i += 4;
-    }
-    while i < n {
-        let (idx, _, pay) = present[i].assume_init();
-        let l = pay.len().min(lim);
-        let c = gf256::mul(coeff_for(seed, idx), scale);
-        gf256::mul_add(&mut pay_dst[..l], &pay[..l], c);
-        i += 1;
-    }
-}
-
-/// Fused 4-way subtraction of all present window sources from `(pref_acc, pay_dst)`.
-///
-/// # Safety
-/// Every element of `present` must have been initialized.
-#[inline]
-unsafe fn xor_present_sources(
-    pref_acc: &mut [u8; 16],
-    pay_dst: &mut [u8],
-    seed: u16,
-    present: &[MaybeUninit<(u16, SourceMeta, &[u8])>],
-) {
-    let n = present.len();
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let (i0, m0, p0) = present[i].assume_init();
-        let (i1, m1, p1) = present[i + 1].assume_init();
-        let (i2, m2, p2) = present[i + 2].assume_init();
-        let (i3, m3, p3) = present[i + 3].assume_init();
-        let (c0, c1, c2, c3) = (
-            coeff_for(seed, i0),
-            coeff_for(seed, i1),
-            coeff_for(seed, i2),
-            coeff_for(seed, i3),
-        );
-        gf256::mul_add_16(pref_acc, &m0.encode_prefix_16(), c0);
-        gf256::mul_add_16(pref_acc, &m1.encode_prefix_16(), c1);
-        gf256::mul_add_16(pref_acc, &m2.encode_prefix_16(), c2);
-        gf256::mul_add_16(pref_acc, &m3.encode_prefix_16(), c3);
-        let min_l = p0.len().min(p1.len()).min(p2.len()).min(p3.len());
-        gf256::mul_add_4(&mut pay_dst[..min_l], p0, c0, p1, c1, p2, c2, p3, c3);
-        if (p0.len() | p1.len() | p2.len() | p3.len()) != min_l {
-            for (p, c) in [(p0, c0), (p1, c1), (p2, c2), (p3, c3)] {
-                if p.len() > min_l {
-                    gf256::mul_add(&mut pay_dst[min_l..p.len()], &p[min_l..], c);
-                }
-            }
-        }
-        i += 4;
-    }
-    while i < n {
-        let (idx, meta, pay) = present[i].assume_init();
-        let c = coeff_for(seed, idx);
-        gf256::mul_add_16(pref_acc, &meta.encode_prefix_16(), c);
-        gf256::mul_add(&mut pay_dst[..pay.len()], pay, c);
-        i += 1;
-    }
 }
 
 /// One active sparse row in the Gaussian elimination table.
@@ -483,16 +357,28 @@ impl Default for FecDecoder {
 }
 
 impl FecDecoder {
+    /// Creates an empty decoder. Allocates nothing: every buffer is created
+    /// the first time the path that needs it runs (or by [`warm_up`](Self::warm_up)),
+    /// so send-only sessions and receivers on clean links never pay for
+    /// decoder state.
+    ///
+    /// Also resolves the GF(256) kernel level ([`gf256::level`]) if nothing
+    /// in the process has yet. That one-time detection and self-test would
+    /// otherwise run inside the first repair a sender encodes or the first
+    /// loss a receiver recovers; every session builds a decoder, so it runs
+    /// when the first session is created instead. Afterwards this is one
+    /// atomic load.
     pub fn new() -> Self {
+        let _ = gf256::level();
         Self {
             pivots: BTreeMap::new(),
             spare: Vec::new(),
-            merge_scratch: Vec::with_capacity(32),
-            missing_scratch: Vec::with_capacity(32),
+            merge_scratch: Vec::new(),
+            missing_scratch: Vec::new(),
             fast_buf: Vec::new(),
-            keys_scratch: Vec::with_capacity(32),
-            touched_scratch: Vec::with_capacity(16),
-            cascade_queue: Vec::with_capacity(16),
+            keys_scratch: Vec::new(),
+            touched_scratch: Vec::new(),
+            cascade_queue: Vec::new(),
             max_term_key: 0,
             unwrap_base_seq: 0,
             unwrap_base_u64: 0,
@@ -503,14 +389,53 @@ impl FecDecoder {
         }
     }
 
-    /// Pre-warms scratch buffers so hot-path bursts allocate nothing.
+    /// Pre-warms the buffers of the common recovery paths so they allocate
+    /// nothing on the hot path: the single-loss buffer, the scratch vectors
+    /// and [`WARM_EQUATIONS`] spare equations (about 7 KiB in all, where this
+    /// used to pin 16 equations, about 30 KiB, per session). Deeper bursts
+    /// allocate their extra equations once and recycle them afterwards.
+    ///
+    /// Only worth calling for a session that receives media.
     pub fn warm_up(&mut self) {
         if self.fast_buf.capacity() < MAX_SYMBOL_LEN {
             self.fast_buf.reserve(MAX_SYMBOL_LEN);
         }
-        while self.spare.len() < 16 {
+        self.reserve_burst_scratch();
+        if self.missing_scratch.capacity() == 0 {
+            self.missing_scratch.reserve(SCRATCH_CAP);
+        }
+        while self.spare.len() < WARM_EQUATIONS {
             self.spare.push(Equation::new());
         }
+    }
+
+    /// Gives the burst-path scratch vectors their working capacity in one
+    /// step (instead of letting each grow by doubling during the first burst).
+    #[inline]
+    fn reserve_burst_scratch(&mut self) {
+        if self.merge_scratch.capacity() == 0 {
+            self.merge_scratch.reserve(SCRATCH_CAP);
+            self.keys_scratch.reserve(SCRATCH_CAP);
+            self.touched_scratch.reserve(SCRATCH_CAP / 2);
+            self.cascade_queue.reserve(SCRATCH_CAP / 2);
+        }
+    }
+
+    /// Heap bytes currently reserved by the decoder's reusable buffers
+    /// (spare and pending equations, scratch vectors, single-loss buffer).
+    pub fn heap_bytes(&self) -> usize {
+        let eq = |e: &Equation| {
+            e.terms.capacity() * std::mem::size_of::<(u32, u8)>() + e.data.capacity()
+        };
+        let slot = std::mem::size_of::<Equation>();
+        self.spare.iter().map(eq).sum::<usize>()
+            + self.pivots.values().map(|e| eq(e) + slot).sum::<usize>()
+            + (self.spare.capacity() + self.touched_scratch.capacity() + self.cascade_queue.capacity())
+                * slot
+            + (self.merge_scratch.capacity() + self.missing_scratch.capacity())
+                * std::mem::size_of::<(u32, u8)>()
+            + self.keys_scratch.capacity() * std::mem::size_of::<u64>()
+            + self.fast_buf.capacity()
     }
 
     /// Active pivot equation count.
@@ -670,7 +595,7 @@ impl FecDecoder {
         symbol: &[u8],
         mut get_src: G,
         mut is_expired: E,
-        mut on_recovered: R,
+        on_recovered: R,
     ) -> usize
     where
         G: FnMut(u32) -> Option<(SourceMeta, &'a [u8])>,
@@ -707,6 +632,9 @@ impl FecDecoder {
                 // combination cannot be reduced cleanly.
                 return 0;
             }
+            if self.missing_scratch.capacity() == 0 {
+                self.missing_scratch.reserve(SCRATCH_CAP);
+            }
             self.missing_scratch.push((seq, coeff_for(seed, i as u16)));
         }
 
@@ -715,18 +643,68 @@ impl FecDecoder {
             self.redundant_repairs += 1;
             return 0;
         }
+        if self.missing_scratch.len() > 1 && self.pivots.len() >= MAX_PIVOTS {
+            return 0;
+        }
+        // SAFETY: the classification loop wrote `present[..present_len]`.
+        let present = unsafe { assume_init(&present[..present_len]) };
+        self.reduce_and_solve(seed, symbol, present, on_recovered)
+    }
+
+    /// Second half of [`on_repair`](Self::on_repair), for a repair that covers
+    /// at least one missing packet: subtracts the present sources from the
+    /// symbol and recovers (one missing) or stores the equation (several).
+    ///
+    /// Kept out of line so the classification pass, which is all that most
+    /// repairs on a clean link ever run, stays small.
+    ///
+    /// `present` lists the window's present sources in window order (index in
+    /// the window, metadata, payload); `self.missing_scratch` holds the
+    /// missing ones.
+    #[inline(never)]
+    fn reduce_and_solve<'p, R>(
+        &mut self,
+        seed: u16,
+        symbol: &'p [u8],
+        present: &[(u16, SourceMeta, &'p [u8])],
+        mut on_recovered: R,
+    ) -> usize
+    where
+        R: FnMut(u32, SourceMeta, &[u8]),
+    {
+        let present_len = present.len();
+        let max_sym_pay = symbol.len() - META_PREFIX_LEN;
+
+        // Derive each present source's coefficient once (never on the
+        // redundant-repair exit) and lay payloads and coefficients out as the
+        // two parallel lists the window kernels take. Slot 0 of both is kept
+        // for the repair symbol itself, so the single-loss path can hand
+        // `symbol + present sources` to one write-only kernel pass.
+        let mut coeffs = [const { MaybeUninit::<u8>::uninit() }; MAX_WINDOW + 1];
+        let mut pays = [const { MaybeUninit::<&[u8]>::uninit() }; MAX_WINDOW + 1];
+        for (k, &(idx, _, pay)) in present.iter().enumerate() {
+            coeffs[k + 1].write(coeff_for(seed, idx));
+            pays[k + 1].write(pay);
+        }
+        let mut pref_acc = [0u8; 16];
+        pref_acc[..META_PREFIX_LEN].copy_from_slice(&symbol[..META_PREFIX_LEN]);
+        {
+            // SAFETY: written by the loop just above.
+            let coeffs = unsafe { assume_init(&coeffs[1..=present_len]) };
+            gf256::mul_add_16_sum(
+                &mut pref_acc,
+                coeffs
+                    .iter()
+                    .zip(present)
+                    .map(|(&c, (_, m, _))| (c, m.encode_prefix_16())),
+            );
+        }
 
         // Fast path #2: exactly 1 missing packet -> instant single-pass O(1) recovery!
-        // Decode 15-byte SourceMeta first and fuse `inv_c` into the initial `mul_copy`
-        // and source coefficients so we skip the entire second 1,316 B `mul_assign` pass!
+        // Decode 15-byte SourceMeta first and fuse `inv_c` into the symbol and
+        // source coefficients so the whole payload is one write-only pass.
         if self.missing_scratch.len() == 1 {
             let (miss_seq, miss_coeff) = self.missing_scratch[0];
-            let mut pref_acc = [0u8; 16];
-            pref_acc[..META_PREFIX_LEN].copy_from_slice(&symbol[..META_PREFIX_LEN]);
-            for item in &present[..present_len] {
-                let (idx, m, _) = unsafe { item.assume_init() };
-                gf256::mul_add_16(&mut pref_acc, &m.encode_prefix_16(), coeff_for(seed, idx));
-            }
             let inv = gf256::inv(miss_coeff);
             gf256::mul_assign(&mut pref_acc, inv);
             let Some(meta) = SourceMeta::decode_prefix(&pref_acc) else {
@@ -739,53 +717,53 @@ impl FecDecoder {
             {
                 return 0;
             }
-            self.fast_buf.resize(plen, 0);
-            gf256::mul_copy(
-                &mut self.fast_buf[..plen],
-                &symbol[META_PREFIX_LEN..META_PREFIX_LEN + plen],
-                inv,
-            );
-            // SAFETY: Every element in `present[..present_len]` was written above.
-            unsafe {
-                xor_present_payload_scaled(
-                    &mut self.fast_buf[..plen],
-                    seed,
-                    inv,
-                    &present[..present_len],
-                );
+            // payload = inv * symbol + sum_k (inv * c_k) * source_k, each
+            // source cut to `plen` by the kernel.
+            coeffs[0].write(inv);
+            pays[0].write(&symbol[META_PREFIX_LEN..META_PREFIX_LEN + plen]);
+            for c in &mut coeffs[1..=present_len] {
+                // SAFETY: written above.
+                let scaled = gf256::mul(unsafe { c.assume_init() }, inv);
+                c.write(scaled);
             }
+            // SAFETY: slot 0 of both was written just now, slots
+            // `1..=present_len` above.
+            let (pays, coeffs) = unsafe {
+                (
+                    assume_init(&pays[..=present_len]),
+                    assume_init(&coeffs[..=present_len]),
+                )
+            };
+            self.fast_buf.resize(plen, 0);
+            gf256::mul_sum_copy(&mut self.fast_buf[..plen], pays, coeffs);
             self.recovered_fast += 1;
             if self.pivots.is_empty() {
                 on_recovered(miss_seq, meta, &self.fast_buf[..plen]);
                 return 1;
             }
-            let mut eq = self.take_eq();
-            eq.data.extend_from_slice(&self.fast_buf[..plen]);
-            on_recovered(miss_seq, meta, &eq.data[..plen]);
-            let total = 1 + self.on_source_received(miss_seq, meta, &eq.data[..plen], on_recovered);
-            self.recycle(eq);
+            // Pending equations may now cascade: lend the buffer out instead
+            // of copying the payload into an equation.
+            let buf = std::mem::take(&mut self.fast_buf);
+            on_recovered(miss_seq, meta, &buf[..plen]);
+            let total = 1 + self.on_source_received(miss_seq, meta, &buf[..plen], on_recovered);
+            self.fast_buf = buf;
             return total;
         }
 
         // General burst path (k >= 2 missing): build reduced equation and solve.
-        if self.pivots.len() >= MAX_PIVOTS {
-            return 0;
-        }
+        self.reserve_burst_scratch();
         let mut eq = self.take_eq();
         eq.terms.extend_from_slice(&self.missing_scratch);
         eq.data.extend_from_slice(symbol);
-        let mut pref_acc = [0u8; 16];
-        pref_acc[..META_PREFIX_LEN].copy_from_slice(&symbol[..META_PREFIX_LEN]);
-        // SAFETY: Every element in `present[..present_len]` was written above.
-        unsafe {
-            xor_present_sources(
-                &mut pref_acc,
-                &mut eq.data[META_PREFIX_LEN..],
-                seed,
-                &present[..present_len],
-            );
-        }
         eq.data[..META_PREFIX_LEN].copy_from_slice(&pref_acc[..META_PREFIX_LEN]);
+        // SAFETY: slots `1..=present_len` of both were written above.
+        let (pays, coeffs) = unsafe {
+            (
+                assume_init(&pays[1..=present_len]),
+                assume_init(&coeffs[1..=present_len]),
+            )
+        };
+        gf256::mul_sum_add(&mut eq.data[META_PREFIX_LEN..], pays, coeffs);
         self.insert_and_cascade(eq, &mut on_recovered)
     }
 
@@ -1031,6 +1009,293 @@ mod tests {
             assert_eq!(*m, pkts[i].1);
             assert_eq!(*p, pkts[i].2);
         }
+    }
+
+    /// Reference repair symbol from the scalar field multiply alone.
+    fn ref_symbol(pkts: &[(SourceMeta, Vec<u8>)], seed: u16) -> Vec<u8> {
+        let max_pay = pkts.iter().map(|(_, p)| p.len()).max().unwrap();
+        let mut sym = vec![0u8; META_PREFIX_LEN + max_pay];
+        for (i, (m, p)) in pkts.iter().enumerate() {
+            let c = coeff_for(seed, i as u16);
+            let mut prefix = [0u8; META_PREFIX_LEN];
+            m.encode_prefix(&mut prefix);
+            for (d, s) in sym[..META_PREFIX_LEN].iter_mut().zip(prefix) {
+                *d ^= gf256::mul(s, c);
+            }
+            for (d, s) in sym[META_PREFIX_LEN..].iter_mut().zip(p) {
+                *d ^= gf256::mul(*s, c);
+            }
+        }
+        sym
+    }
+
+    /// Windows of `w` packets with pseudo-random lengths (some full size,
+    /// some short, some empty) and metadata.
+    fn random_window(w: usize, salt: u64) -> Vec<(SourceMeta, Vec<u8>)> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        (0..w)
+            .map(|i| {
+                let len = match next() % 6 {
+                    0 => (next() % 1457) as usize,
+                    1 => (next() % 40) as usize,
+                    2 if salt % 3 == 0 => 0,
+                    _ if salt % 2 == 0 => 1316,
+                    _ => 1456,
+                };
+                let meta = SourceMeta {
+                    payload_len: len as u16,
+                    frame_id: next() as u32,
+                    frag_idx: i as u16,
+                    frag_count: w as u16,
+                    timestamp_us: next() as u32,
+                    flags: next() as u8,
+                };
+                (meta, (0..len).map(|_| (next() >> 17) as u8).collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prefix_16_is_prefix_15_plus_zero() {
+        for salt in 0..64u64 {
+            for (m, _) in random_window(8, salt) {
+                let mut p15 = [0u8; META_PREFIX_LEN];
+                m.encode_prefix(&mut p15);
+                let p16 = m.encode_prefix_16();
+                assert_eq!(&p16[..META_PREFIX_LEN], &p15);
+                assert_eq!(p16[15], 0);
+                assert_eq!(SourceMeta::decode_prefix(&p16), Some(m));
+            }
+        }
+    }
+
+    /// Encode, single-loss decode and burst decode agree with the scalar
+    /// reference on every GF(256) level this CPU supports, for ragged windows
+    /// of every size class.
+    #[test]
+    fn encode_and_decode_match_reference_on_every_level() {
+        let active = gf256::level();
+        for lv in gf256::supported_levels() {
+            assert!(gf256::set_level(lv));
+            for (round, w) in [1usize, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 48, 64, 255, 256]
+                .into_iter()
+                .enumerate()
+            {
+                let pkts = random_window(w, round as u64);
+                let get = |seq: u32| {
+                    pkts.get(seq.wrapping_sub(7_000) as usize)
+                        .map(|(m, p)| (*m, p.as_slice()))
+                };
+                let seed = 100 + round as u16;
+                let mut sym = [0xEEu8; MAX_SYMBOL_LEN + 1];
+                let n = encode_repair(7_000, w as u16, seed, get, &mut sym[..MAX_SYMBOL_LEN])
+                    .unwrap();
+                let want = ref_symbol(&pkts, seed);
+                assert_eq!(&sym[..n], &want[..], "encode level={lv:?} w={w}");
+                assert!(sym[n..].iter().all(|&b| b == 0xEE), "encode overran");
+
+                // Single loss at the first, a middle and the last position.
+                for lost in [0, w / 2, w - 1] {
+                    let mut dec = FecDecoder::new();
+                    let mut got = Vec::new();
+                    let r = dec.on_repair(
+                        7_000,
+                        w as u16,
+                        seed,
+                        &sym[..n],
+                        |seq| if seq == 7_000 + lost as u32 { None } else { get(seq) },
+                        |_| false,
+                        |seq, meta, pay| got.push((seq, meta, pay.to_vec())),
+                    );
+                    assert_eq!(r, 1, "1-loss level={lv:?} w={w} lost={lost}");
+                    assert_eq!(got[0].0, 7_000 + lost as u32);
+                    assert_eq!(got[0].1, pkts[lost].0);
+                    assert_eq!(got[0].2, pkts[lost].1, "1-loss level={lv:?} w={w} lost={lost}");
+                }
+
+                // Burst of up to five consecutive losses, one repair each.
+                let k = w.min(5);
+                if k >= 2 {
+                    let first = (w - k) / 2;
+                    let mut dec = FecDecoder::new();
+                    let mut got = std::collections::BTreeMap::new();
+                    let mut total = 0;
+                    for extra in 0..(k as u16 + 4) {
+                        let s2 = seed.wrapping_mul(31).wrapping_add(extra);
+                        let n2 =
+                            encode_repair(7_000, w as u16, s2, get, &mut sym[..MAX_SYMBOL_LEN])
+                                .unwrap();
+                        total += dec.on_repair(
+                            7_000,
+                            w as u16,
+                            s2,
+                            &sym[..n2],
+                            |seq| {
+                                let i = seq.wrapping_sub(7_000) as usize;
+                                if (first..first + k).contains(&i) {
+                                    None
+                                } else {
+                                    get(seq)
+                                }
+                            },
+                            |_| false,
+                            |seq, meta, pay| {
+                                got.insert(seq, (meta, pay.to_vec()));
+                            },
+                        );
+                        if total == k {
+                            break;
+                        }
+                    }
+                    assert_eq!(total, k, "burst level={lv:?} w={w}");
+                    for i in first..first + k {
+                        let (m, p) = &got[&(7_000 + i as u32)];
+                        assert_eq!(*m, pkts[i].0);
+                        assert_eq!(*p, pkts[i].1, "burst level={lv:?} w={w} i={i}");
+                    }
+                }
+            }
+        }
+        assert!(gf256::set_level(active));
+    }
+
+    /// A single-loss repair that arrives while burst equations are pending
+    /// lends its buffer to the cascade (no copy into an equation) and the
+    /// decoder stays reusable afterwards.
+    #[test]
+    fn single_loss_with_pending_equations_cascades() {
+        let pkts = make_pkts(16);
+        let get = |seq: u32| pkts.get((seq - 100) as usize).map(|(_, m, p)| (*m, p.as_slice()));
+        let mut sym = [0u8; MAX_SYMBOL_LEN];
+        let mut dec = FecDecoder::new();
+        let mut got = std::collections::BTreeMap::new();
+
+        // Window 100..116 with 104 and 105 missing, one repair: one pending equation.
+        let n = encode_repair(100, 16, 5, get, &mut sym).unwrap();
+        let r = dec.on_repair(
+            100,
+            16,
+            5,
+            &sym[..n],
+            |seq| if seq == 104 || seq == 105 { None } else { get(seq) },
+            |_| false,
+            |_, _, _| panic!("nothing is solvable yet"),
+        );
+        assert_eq!(r, 0);
+        assert_eq!(dec.active_pivots(), 1);
+
+        // Window 100..105 covers only 104 of the two: single-loss fast path,
+        // which then solves 105 through the pending equation.
+        let n = encode_repair(100, 5, 9, get, &mut sym).unwrap();
+        let r = dec.on_repair(
+            100,
+            5,
+            9,
+            &sym[..n],
+            |seq| if seq == 104 || seq == 105 { None } else { get(seq) },
+            |_| false,
+            |seq, meta, pay| {
+                got.insert(seq, (meta, pay.to_vec()));
+            },
+        );
+        assert_eq!(r, 2);
+        assert_eq!(dec.recovered_fast, 1);
+        assert_eq!(dec.recovered_matrix, 1);
+        assert_eq!(dec.active_pivots(), 0);
+        for seq in [104u32, 105] {
+            let (m, p) = &got[&seq];
+            assert_eq!(*m, pkts[(seq - 100) as usize].1);
+            assert_eq!(*p, pkts[(seq - 100) as usize].2);
+        }
+
+        // The lent buffer came back: the next single loss reuses it.
+        let cap = dec.heap_bytes();
+        let n = encode_repair(100, 16, 11, get, &mut sym).unwrap();
+        let r = dec.on_repair(
+            100,
+            16,
+            11,
+            &sym[..n],
+            |seq| if seq == 110 { None } else { get(seq) },
+            |_| false,
+            |seq, meta, pay| {
+                assert_eq!((seq, meta), (110, pkts[10].1));
+                assert_eq!(pay, pkts[10].2);
+            },
+        );
+        assert_eq!(r, 1);
+        assert_eq!(dec.heap_bytes(), cap);
+    }
+
+    /// The decoder's buffers are created by use, not by construction.
+    #[test]
+    fn decoder_buffers_are_lazy() {
+        let pkts = make_pkts(16);
+        let get = |seq: u32| pkts.get((seq - 100) as usize).map(|(_, m, p)| (*m, p.as_slice()));
+        let mut sym = [0u8; MAX_SYMBOL_LEN];
+        let n = encode_repair(100, 16, 3, get, &mut sym).unwrap();
+
+        // A new decoder owns no heap memory, and redundant repairs keep it so.
+        let mut dec = FecDecoder::new();
+        assert_eq!(dec.heap_bytes(), 0);
+        assert_eq!(dec.on_repair(100, 16, 3, &sym[..n], get, |_| false, |_, _, _| {}), 0);
+        assert_eq!(dec.redundant_repairs, 1);
+        assert_eq!(dec.heap_bytes(), 0);
+
+        // A single loss allocates the recovery buffer and nothing else big.
+        let r = dec.on_repair(
+            100,
+            16,
+            3,
+            &sym[..n],
+            |seq| if seq == 103 { None } else { get(seq) },
+            |_| false,
+            |_, _, pay| assert_eq!(pay, pkts[3].2),
+        );
+        assert_eq!(r, 1);
+        assert!(dec.heap_bytes() >= 1316 && dec.heap_bytes() < 2048, "{}", dec.heap_bytes());
+
+        // warm_up pre-allocates a small pool, far below the old 27 KiB.
+        let mut warm = FecDecoder::new();
+        warm.warm_up();
+        let warmed = warm.heap_bytes();
+        assert!((MAX_SYMBOL_LEN * (1 + WARM_EQUATIONS)..8 * 1024).contains(&warmed), "{warmed}");
+        // A burst within the warm pool allocates nothing more ...
+        let burst = |dec: &mut FecDecoder, k: u32| {
+            let mut sym = [0u8; MAX_SYMBOL_LEN];
+            let mut total = 0;
+            for seed in 20..40u16 {
+                let n = encode_repair(100, 16, seed, get, &mut sym).unwrap();
+                total += dec.on_repair(
+                    100,
+                    16,
+                    seed,
+                    &sym[..n],
+                    |seq| if (104..104 + k).contains(&seq) { None } else { get(seq) },
+                    |_| false,
+                    |_, _, _| {},
+                );
+                if total == k as usize {
+                    break;
+                }
+            }
+            assert_eq!(total, k as usize);
+            assert_eq!(dec.active_pivots(), 0);
+        };
+        burst(&mut warm, 2);
+        assert_eq!(warm.heap_bytes(), warmed);
+        // ... and a deeper one grows the pool once, then reuses it.
+        burst(&mut warm, 6);
+        let grown = warm.heap_bytes();
+        assert!(grown > warmed);
+        burst(&mut warm, 6);
+        assert_eq!(warm.heap_bytes(), grown);
     }
 
     #[test]
