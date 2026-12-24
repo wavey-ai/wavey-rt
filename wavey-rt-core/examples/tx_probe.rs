@@ -5,6 +5,8 @@
 //! cargo run --release -p wavey-rt-core --example tx_probe -- steady   # RSS of long-lived acknowledged senders
 //! cargo run --release -p wavey-rt-core --example tx_probe -- nofb     # RSS of senders whose receiver is silent
 //! cargo run --release -p wavey-rt-core --example tx_probe -- hot      # send_frame / poll_transmit / feedback ns
+//! cargo run --release -p wavey-rt-core --example tx_probe -- pacer    # pacer arithmetic per sent packet
+//! cargo run --release -p wavey-rt-core --example tx_probe -- nak      # cost and allocations of NAK-bearing feedback
 //! ```
 //!
 //! RSS is read with `ps -o rss=` (macOS and Linux), so run it on a quiet
@@ -288,6 +290,117 @@ fn hot(enc: bool, fec: FecMode, label: &str) {
     );
 }
 
+/// The pacer calls made for every sent packet (`can_send`, `on_sent`) and at
+/// every wait (`next_send_us`, `earliest_send_us`).
+fn pacer_probe() {
+    use wavey_rt_core::pacer::Pacer;
+    for (label, rate, quantum) in [
+        ("1 Gbit/s, 350 us quantum ", 125_000_000u64, 350u64),
+        ("4 Gbit/s, 2 ms quantum   ", 500_000_000, 2_000),
+        ("4 Mbit/s, 350 us quantum ", 500_000, 350),
+    ] {
+        let mut best = f64::MAX;
+        let mut sum = 0u64;
+        for _ in 0..5 {
+            let mut p = Pacer::new(std::hint::black_box(rate), std::hint::black_box(quantum));
+            let (mut now, mut sent) = (0u64, 0u64);
+            let t = Instant::now();
+            for i in 0..4_000_000usize {
+                if p.can_send(now) {
+                    p.on_sent(now, 1_340 + (i & 15));
+                    sent += 1;
+                } else {
+                    sum = sum.wrapping_add(p.earliest_send_us(now));
+                    now = p.next_send_us(now);
+                }
+            }
+            best = best.min(t.elapsed().as_nanos() as f64 / sent as f64);
+            sum = sum.wrapping_add(sent).wrapping_add(now);
+        }
+        println!("pacer {label}: {best:6.2} ns per sent packet (checksum {sum})");
+    }
+}
+
+/// Feedback that carries NAK ranges: an ordinary one (two short ranges inside
+/// the window) and the largest one a peer can send (64 ranges of 2048
+/// sequences, none of them in the window).
+fn nak_probe() {
+    let mut s = Session::new(cfg(8_192, None, FecMode::Adaptive));
+    s.warm_up();
+    s.prealloc_tx();
+    s.seed_rtt_us(30_000);
+    let frame = vec![7u8; 64 * 1316];
+    let mut out = [0u8; MAX_DATAGRAM_LEN];
+    let mut fb = [0u8; COMMON_HDR_LEN + 28 + 64 * 8];
+    let mut now = 1_000u64;
+    let mut base = 0u32;
+    let (mut t_small, mut t_big, mut n) = (0u128, 0u128, 0u64);
+    let (mut a_small, mut a_big) = (0usize, 0usize);
+    let far: Vec<(u32, u32)> = (0..64u32)
+        .map(|i| (0x4000_0000 + i * 4096, 0x4000_0000 + i * 4096 + 2047))
+        .collect();
+    for f in 0..4_000u32 {
+        s.on_timer(now);
+        s.send_frame(now, f, Priority::Ref, &frame).unwrap();
+        while s.poll_transmit(now, &mut out).is_some() {}
+        now += 20_000;
+        for (which, naks) in [
+            (0, &[(base + 5, base + 5), (base + 20, base + 22)][..]),
+            (1, &far[..]),
+        ] {
+            let blen = Feedback::encode_parts(
+                base,
+                base.wrapping_sub(1),
+                0,
+                0,
+                20_000,
+                256,
+                1000,
+                naks,
+                &mut fb[COMMON_HDR_LEN..],
+            )
+            .unwrap();
+            CommonHeader {
+                pkt_type: PacketType::Feedback,
+                flags: 0,
+                path_id: 0,
+                payload_len: blen as u16,
+                conn_id: 7,
+                seq: f * 2 + which + 1,
+                timestamp_us: now as u32,
+            }
+            .encode(&mut fb);
+            let a = snap();
+            let t = Instant::now();
+            assert!(s.on_datagram(now, &mut fb[..COMMON_HDR_LEN + blen]));
+            let e = t.elapsed().as_nanos();
+            let calls = snap().1 - a.1;
+            if f >= 100 {
+                if which == 0 {
+                    t_small += e;
+                    a_small += calls;
+                } else {
+                    t_big += e;
+                    a_big += calls;
+                }
+            }
+        }
+        if f >= 100 {
+            n += 1;
+        }
+        while s.poll_transmit(now, &mut out).is_some() {}
+        now += 21_000;
+        base = base.wrapping_add(64);
+    }
+    println!(
+        "nak feedback: 2 ranges in window {:7.1} ns, {:.2} allocs each | 64 x 2048 out of window {:9.1} ns, {:.2} allocs each (n={n})",
+        t_small as f64 / n as f64,
+        a_small as f64 / n as f64,
+        t_big as f64 / n as f64,
+        a_big as f64 / n as f64,
+    );
+}
+
 fn main() {
     let what = std::env::args().nth(1).unwrap_or_default();
     match what.as_str() {
@@ -312,6 +425,12 @@ fn main() {
                 hot(false, FecMode::FixedPpm(100_000), "clear/fec-10pct");
             }
         }
-        _ => eprintln!("usage: tx_probe init|steady|nofb|hot"),
+        "pacer" => pacer_probe(),
+        "nak" => {
+            for _ in 0..5 {
+                nak_probe();
+            }
+        }
+        _ => eprintln!("usage: tx_probe init|steady|nofb|hot|pacer|nak"),
     }
 }
