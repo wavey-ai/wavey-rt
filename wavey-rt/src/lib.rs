@@ -26,6 +26,7 @@ pub mod affinity;
 pub mod client;
 mod mailbox;
 pub mod mesh;
+mod stats_cell;
 mod wake;
 
 pub use client::{ClientConfig, Listener, Receiver, Sender};
