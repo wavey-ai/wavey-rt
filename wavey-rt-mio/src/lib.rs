@@ -1813,12 +1813,25 @@ impl Engine {
             return false;
         };
         let now = self.now_us(Instant::now());
-        self.slots[i]
+        let e = &mut self.slots[i];
+        let added = e
             .session
             .as_mut()
             .unwrap()
             .paths_mut()
-            .add_or_update(path_id, peer, now)
+            .add_or_update(path_id, peer, now);
+        if added && path_id == 0 && e.peer != peer {
+            // Path 0 was given a new address by hand: the slot's copy (the
+            // receive check reads it) and the ClientHello index follow, as
+            // they do when the peer itself moves.
+            let (old, peer_id, listener) = (e.peer, e.peer_id, !e.is_caller);
+            e.peer = peer;
+            if listener {
+                self.unindex_listener(i, old, peer_id);
+                self.index_listener(i);
+            }
+        }
+        added
     }
 
     /// Removes a session and recycles its slab slot.
@@ -2545,7 +2558,16 @@ impl Engine {
                 return;
             }
             let s = e.session.as_mut().unwrap();
-            let known = s.paths_mut().peer_of(common.path_id) == Some(from);
+            // `e.peer` is path 0's address (kept equal to the path table's
+            // entry here and in `add_path`), so the usual datagram is
+            // checked against the slot that is already in the cache and
+            // the path table is searched once, by `on_rx` below, instead
+            // of twice.
+            let known = if common.path_id == 0 {
+                e.peer == from
+            } else {
+                s.paths_mut().peer_of(common.path_id) == Some(from)
+            };
             if !known
                 && (s.config().crypto.is_none()
                     || !matches!(
@@ -3294,5 +3316,159 @@ mod server_pqc_tests {
             assert!(matches!(pqc_state(&lst), ServerPqc::Never));
             assert_eq!(lst.io_stats().hello_reanswered, round - 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod rx_cost_probe {
+    use super::*;
+
+    /// The receive check for path 0 reads the slot's copy of the peer
+    /// address. It must agree with the session's path table whoever moved
+    /// path 0: the peer (an accepted datagram from a new address) or the
+    /// application (`add_path`). Other paths are checked in the table.
+    #[test]
+    fn path_zero_check_follows_the_peer_address() {
+        let poll = mio::Poll::new().unwrap();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut rx = Engine::bind(poll.registry(), Token(1), any, false).unwrap();
+        let addr = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let (a, b, c, stranger) = (addr(9), addr(10), addr(11), addr(12));
+        let cfg = SessionConfig {
+            delivery_mode: wavey_rt_core::DeliveryMode::Immediate,
+            fec_mode: FecMode::Off,
+            ..SessionConfig::default()
+        };
+        let mut c_rx = cfg.clone();
+        c_rx.peer_conn_id = 0x4000_0001;
+        let rx_id = rx.add_session(a, c_rx, None);
+        let mut c_tx = cfg;
+        c_tx.local_conn_id = 0x4000_0001;
+        c_tx.peer_conn_id = rx_id;
+        let mut tx = Session::new(c_tx);
+        tx.paths_mut().add_or_update(0, any, 0);
+        let mut fid = 0u32;
+        let mut wire = [0u8; MAX_DATAGRAM_LEN];
+        // One fresh cleartext datagram on `path` from `from`; true when
+        // the session took it.
+        let mut offer = |rx: &mut Engine, path: u8, from: SocketAddr| -> bool {
+            let now_us = rx.now_us(Instant::now()) + u64::from(fid) * 1_000;
+            tx.send_unit(now_us, fid, 0, 1, Priority::Ref, &[7u8; 64])
+                .expect("unit queued");
+            fid += 1;
+            let n = tx.poll_transmit(now_us, &mut wire).expect("a datagram").1;
+            wire[1] = path;
+            let before = rx.stats(rx_id).unwrap().pkts_recv;
+            rx.handle_local_dgram(now_us, from, &mut wire[..n]);
+            rx.stats(rx_id).unwrap().pkts_recv == before + 1
+        };
+        assert!(offer(&mut rx, 0, a), "the session's own peer");
+        assert!(!offer(&mut rx, 0, stranger), "cleartext from an unknown address");
+        assert!(!offer(&mut rx, 1, c), "a path that was never added");
+
+        // The application moves path 0: the old address stops matching.
+        assert!(rx.add_path(rx_id, 0, b));
+        assert!(offer(&mut rx, 0, b));
+        assert!(!offer(&mut rx, 0, a));
+        let slot = rx.slot_of(rx_id).unwrap();
+        assert_eq!(rx.slots[slot].peer, b);
+        let table = rx.slots[slot].session.as_mut().unwrap().paths_mut();
+        assert_eq!((table.paths().len(), table.peer_of(0)), (1, Some(b)));
+        // The ClientHello index followed the move.
+        assert!(rx.hello_index.contains_key(&(b, 0x4000_0001)));
+        assert!(!rx.hello_index.contains_key(&(a, 0x4000_0001)));
+
+        // A second path is looked up in the table and leaves path 0 alone.
+        assert!(rx.add_path(rx_id, 1, c));
+        assert!(offer(&mut rx, 1, c));
+        assert!(!offer(&mut rx, 1, b));
+        assert!(offer(&mut rx, 0, b));
+        assert!(!offer(&mut rx, 0, c));
+        assert_eq!(rx.slots[slot].peer, b);
+    }
+
+    /// Timing probe, not a pass/fail test: nanoseconds the engine spends
+    /// on one received media datagram (`handle_local_dgram`: header decode,
+    /// session lookup, path check, session receive, path touch, schedule)
+    /// with `RX_COST_SESSIONS` sessions taking turns, so each datagram
+    /// meets a session whose state has left the cache.
+    ///
+    /// `cargo test --release -p wavey-rt-mio --lib rx_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing probe"]
+    fn rx_cost_per_datagram() {
+        let n: usize = std::env::var("RX_COST_SESSIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1024);
+        // Fewer rounds than the senders' ring has slots: nothing here
+        // acknowledges what they send.
+        let rounds = (400_000 / n).clamp(40, 200);
+        let poll = mio::Poll::new().unwrap();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut rx = Engine::bind(poll.registry(), Token(1), any, false).unwrap();
+        let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let cfg = SessionConfig {
+            ring_slots: 256,
+            delivery_mode: wavey_rt_core::DeliveryMode::Immediate,
+            fec_mode: FecMode::Off,
+            ..SessionConfig::default()
+        };
+        // One sending session per receiving one, driven by hand.
+        let mut pairs: Vec<(Session, u32)> = (0..n)
+            .map(|k| {
+                let tx_id = 0x4000_0000 + k as u32;
+                let mut c = cfg.clone();
+                c.peer_conn_id = tx_id;
+                let rx_id = rx.add_session(from, c, None);
+                let mut c = cfg.clone();
+                c.local_conn_id = tx_id;
+                c.peer_conn_id = rx_id;
+                let mut s = Session::new(c);
+                s.paths_mut().add_or_update(0, any, 0);
+                (s, rx_id)
+            })
+            .collect();
+        let unit = [0x42u8; 100];
+        let mut wire = vec![[0u8; MAX_DATAGRAM_LEN]; n];
+        let mut lens = vec![0usize; n];
+        let mut per_round: Vec<f64> = Vec::with_capacity(rounds);
+        // A clock of its own, one millisecond a round, so pacing never
+        // holds a unit back however fast the rounds go by.
+        let start_us = rx.now_us(Instant::now()) + 1_000_000;
+        for round in 0..rounds {
+            let now_us = start_us + round as u64 * 1_000;
+            let now = rx.epoch + Duration::from_micros(now_us);
+            for (k, (s, _)) in pairs.iter_mut().enumerate() {
+                s.send_unit(now_us, round as u32, 0, 1, Priority::Ref, &unit)
+                    .expect("unit queued");
+                lens[k] = s.poll_transmit(now_us, &mut wire[k]).expect("a datagram").1;
+            }
+            let t = Instant::now();
+            for k in 0..n {
+                rx.handle_local_dgram(now_us, from, &mut wire[k][..lens[k]]);
+            }
+            let ns = t.elapsed().as_nanos();
+            // Outside the timed part: give every session the turn its
+            // datagram asked for (that is what lists it as ready), then
+            // take the media so the rings never fill.
+            rx.collect_due(u64::MAX);
+            while let Some(i) = rx.work.pop_front() {
+                rx.refresh(i, now_us);
+            }
+            let got = rx.drain_ready(now, 64, usize::MAX, |_, _, _| ());
+            assert_eq!(got, n, "round {round}: every datagram is delivered");
+            if round >= 5 {
+                per_round.push(ns as f64 / n as f64);
+            }
+        }
+        per_round.sort_by(f64::total_cmp);
+        println!(
+            "RXCOST sessions={n} rounds={} ns_per_dgram min={:.1} p10={:.1} median={:.1}",
+            per_round.len(),
+            per_round[0],
+            per_round[per_round.len() / 10],
+            per_round[per_round.len() / 2]
+        );
     }
 }
