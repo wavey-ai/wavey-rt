@@ -85,7 +85,10 @@ impl Slot for RcvSlot {
     }
     #[inline]
     fn present(&self, seq: u32) -> bool {
-        self[4] & (OCCUPIED | HAS_PAYLOAD) == (OCCUPIED | HAS_PAYLOAD) && self[0] == seq
+        // The payload bit is only ever set together with the occupied bit
+        // (`store`) and nothing clears the occupied bit, so one bit test is
+        // enough: the same cost as `holds`.
+        self[4] & HAS_PAYLOAD != 0 && self[0] == seq
     }
     #[inline]
     fn has_payload(&self) -> bool {
@@ -252,6 +255,21 @@ mod tests {
         assert!(!s.fec_credit_pending() && !s.fec_loss_confirmed());
         s.set_fec_loss_confirmed();
         assert!(s.fec_loss_confirmed());
+
+        // `present` tests the payload bit alone, which is sound because no
+        // state has a payload without being occupied.
+        for step in 0..6 {
+            match step {
+                0 => s.store(41, meta, false, true),
+                1 => s.set_fec_credit_pending(),
+                2 => s.confirm_fec_loss(),
+                3 => s.clear_fec_credit(),
+                4 => s.set_fec_loss_confirmed(),
+                _ => s.store(41, meta, true, false),
+            }
+            assert!(s.has_payload() && s.occupied() && s.present(41) && !s.present(42));
+        }
+        s.set_fec_loss_confirmed();
 
         s.clear_payload();
         assert!(s.occupied() && !s.has_payload() && s.holds(41));
