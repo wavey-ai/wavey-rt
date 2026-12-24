@@ -64,12 +64,12 @@ fn forged_source_data_does_not_create_receive_ring() {
     let last = forged.len() - 1;
     forged[last] ^= 0x55;
     assert!(!rx.on_datagram(5_000, &mut forged));
-    assert!(rx.rcv_ring.is_empty());
+    assert!(!rx.rcv.is_init());
     assert!(!rx.rcv_init);
 
     let mut ok = genuine.clone();
     assert!(rx.on_datagram(5_000, &mut ok));
-    assert_eq!(rx.rcv_ring.len(), rx.ring_slots);
+    assert!(rx.rcv.is_init());
     assert!(rx.rcv_init);
     assert_eq!(rx.stats().pkts_recv, 1);
     // The first packet went through the copy path; the second decrypts
@@ -90,7 +90,7 @@ fn forged_source_data_does_not_create_receive_ring() {
 }
 
 #[test]
-fn new_receive_ring_is_all_empty_slots() {
+fn new_receive_store_holds_no_slots() {
     let (_, mut rx) = pair(
         SessionConfig {
             ring_slots: 4_096,
@@ -98,21 +98,19 @@ fn new_receive_ring_is_all_empty_slots() {
         },
         false,
     );
-    assert!(rx.rcv_ring.is_empty());
+    assert!(!rx.rcv.is_init());
     rx.prealloc_rx();
-    assert_eq!(rx.rcv_ring.len(), 4_096);
-    assert!(rx
-        .rcv_ring
-        .iter()
-        .all(|s| !s.occupied() && !s.has_payload() && s.seq() == 0));
-    // The FEC credit side table is reserved with it, and not written.
-    assert!(rx.rcv_fec_detected_us.capacity() >= 4_096);
-    assert!(rx.rcv_fec_detected_us.is_empty());
+    assert!(rx.rcv.is_init());
+    // Storage for 256 packets is set aside, none of it in use.
+    assert_eq!(rx.rcv.in_use(), (0, 0));
+    assert_eq!(rx.rcv.parked(), (5, 256usize.div_ceil(12) + 1));
+    assert!((0..5_000).all(|seq| rx.rcv.slot(seq).is_none() && !rx.rcv.present(seq)));
+    assert!(rx.credits.is_empty() && rx.credits.capacity() >= PREALLOC_CREDITS);
 }
 
 /// FEC fills a never-NAKed hole (loss credited), then the original turns up:
 /// the credit is undone and the measured reorder delay comes from the hole's
-/// detection time, which lives in the lazily created side table.
+/// detection time, which the credit remembers.
 #[test]
 fn reordered_original_after_fec_recovery_undoes_loss_credit() {
     let cfg = SessionConfig {
@@ -139,7 +137,7 @@ fn reordered_original_after_fec_recovery_undoes_loss_credit() {
         })
         .unwrap();
     let held_seq = pkts[held_at].1;
-    let idx = (held_seq as usize) & rx.rcv_mask;
+    let idx = rx.rcv_index(held_seq);
 
     let mut now = 100_000u64;
     let mut detected_at = None;
@@ -159,15 +157,16 @@ fn reordered_original_after_fec_recovery_undoes_loss_credit() {
     }
     let detected_at = detected_at.expect("gap seen");
     assert_eq!(rx.stats().pkts_fec_recovered, 1, "FEC recovered the held packet");
-    let slot = rx.rcv_ring[idx];
-    assert!(slot.holds(held_seq) && slot.fec_recovered());
-    assert!(slot.fec_loss_confirmed() && !slot.fec_credit_pending());
-    // Created by this recovery: room for the whole ring, written up to the
-    // credited index only.
-    assert!(rx.rcv_fec_detected_us.capacity() >= rx.rcv_ring.len());
-    assert_eq!(rx.rcv_fec_detected_us.len(), idx + 1);
-    assert_eq!(rx.rcv_fec_detected_us[idx], detected_at);
-    assert!(rx.rcv_fec_detected_us[..idx].iter().all(|&t| t == 0));
+    assert!(rx.rcv.get(held_seq).unwrap().fec_recovered());
+    assert_eq!(rx.credits.len(), 1);
+    assert_eq!(
+        rx.credits.get(idx),
+        Some(Credit {
+            detected_us: detected_at,
+            seq: held_seq,
+            confirmed: true,
+        })
+    );
     assert_eq!(rx.observed_reorder_us, 0);
     let lost_before = rx.win_net_lost;
 
@@ -177,21 +176,20 @@ fn reordered_original_after_fec_recovery_undoes_loss_credit() {
     assert_eq!(rx.observed_reorder_us, 3_000);
     assert_eq!(rx.win_net_lost, lost_before - 1);
     assert_eq!(rx.win_false_lost, 1);
-    let slot = rx.rcv_ring[idx];
-    assert!(slot.holds(held_seq) && slot.fec_recovered());
-    assert!(!slot.fec_loss_confirmed() && !slot.fec_credit_pending());
+    assert!(rx.rcv.get(held_seq).unwrap().fec_recovered());
+    assert!(rx.credits.is_empty());
     assert_eq!(rx.stats().pkts_dup, 1);
 }
 
 /// The receive direction takes its memory on first use; `prealloc_rx` is the
-/// opt-in that takes it up front (ring, slab chunks, FEC decoder rows, FEC
-/// credit table, hole table, NAK-copy queue, feedback buffers). The
+/// opt-in that takes it up front (block table, slots and pages, FEC decoder
+/// rows, FEC credit table, hole table, NAK-copy queue, feedback buffers). The
 /// allocator-call count under loss is checked in `tests/rx_prealloc.rs`.
 #[test]
 fn receive_side_memory_is_taken_by_use_or_by_prealloc_rx() {
     let (_, mut rx) = pair(SessionConfig::default(), false);
-    assert!(rx.rcv_ring.is_empty());
-    assert!(rx.rcv_fec_detected_us.is_empty());
+    assert!(!rx.rcv.is_init());
+    assert_eq!(rx.credits.capacity(), 0);
     assert!(rx.holes.is_empty());
     assert_eq!(rx.holes.capacity(), 0);
     // `warm_up` makes four control buffers; `prealloc_rx` keeps them and
@@ -199,17 +197,19 @@ fn receive_side_memory_is_taken_by_use_or_by_prealloc_rx() {
     rx.warm_up();
     let warm = rx.ctrl_spare.len();
     rx.prealloc_rx();
-    assert_eq!(rx.rcv_ring.len(), DEFAULT_RING_SLOTS);
-    assert!(rx.rcv_fec_detected_us.capacity() >= DEFAULT_RING_SLOTS);
-    assert!(rx.rcv_fec_detected_us.is_empty());
+    let parked = rx.rcv.parked();
+    assert!(rx.rcv.is_init() && parked.0 >= 5 && parked.1 >= 23);
+    assert!(rx.credits.capacity() >= PREALLOC_CREDITS);
     assert!(rx.holes.capacity() >= PREALLOC_HOLES);
     assert!(rx.nak_copies.capacity() >= 256);
     assert_eq!((warm, rx.ctrl_spare.len()), (WARM_CTRL_BUFS, 8));
     assert_eq!(MAX_FEEDBACK_DGRAM_LEN, 572);
-    // Idempotent: a second call keeps the ring.
-    rx.rcv_ring[7].store(7, SourceMeta::default(), false, false);
+    // Idempotent: a second call keeps what is stored, and counts it.
+    rx.rcv.store(7, SourceMeta::default(), &[], false, false);
     rx.prealloc_rx();
-    assert!(rx.rcv_ring[7].holds(7));
+    assert!(rx.rcv.present(7));
+    assert_eq!(rx.rcv.in_use(), (1, 1));
+    assert_eq!(rx.rcv.parked(), (parked.0 - 1, parked.1 - 1));
 
     // Without `warm_up` it provides the feedback buffers itself.
     let (_, mut rx) = pair(SessionConfig::default(), false);
@@ -307,7 +307,7 @@ fn sack_bitmap_matches_full_window_scan() {
         let mut want = 0u64;
         for bit in 0..64u32 {
             let seq = rx.rcv_contig.wrapping_add(1 + bit);
-            if rx.rcv_ring[(seq as usize) & rx.rcv_mask].holds(seq) {
+            if rx.rcv.slot(seq).is_some_and(|s| s.occupied() && s.seq() == seq) {
                 want |= 1 << bit;
             }
         }
@@ -424,7 +424,7 @@ fn batch_delivery_equals_per_packet_delivery() {
                 assert_eq!(got_a, got_b, "{mode:?} at packet {i}");
                 assert_eq!(a.next_timeout_us(t), b.next_timeout_us(t));
                 assert_eq!((a.rcv_start, a.rcv_contig, a.buffered), (b.rcv_start, b.rcv_contig, b.buffered));
-                assert_eq!(a.rcv_reclaim_seq, b.rcv_reclaim_seq);
+                assert_eq!((a.rcv.floor(), a.rcv.in_use()), (b.rcv.floor(), b.rcv.in_use()));
                 let (sa, sb) = (a.stats(), b.stats());
                 assert_eq!((sa.pkts_dropped, sa.pkts_recv), (sb.pkts_dropped, sb.pkts_recv));
                 drain(&mut a, t);
@@ -454,8 +454,7 @@ fn batch_delivery_respects_tsbpd_release_time() {
         rx.on_datagram(10_000, &mut d.clone());
     }
     let release = |rx: &Session, seq: u32| {
-        let s = &rx.rcv_ring[(seq as usize) & rx.rcv_mask];
-        assert!(s.holds(seq));
+        let s = rx.rcv.get(seq).unwrap();
         rx.playout.delivery_time_us(s.timestamp_us()) as u64
     };
     let due = release(&rx, 0);
@@ -516,8 +515,7 @@ fn drain_media(rx: &mut Session, now: u64) -> Vec<(u32, Vec<u8>)> {
 
 /// A receiver that delivered sequences 0..=9, was then pulled 2^31 ahead by
 /// one stray datagram and came back to sequence 4: `rcv_start == 4`, nothing
-/// buffered, and the ring slots of 5..=9 still carry their old (delivered)
-/// sequence numbers without a payload.
+/// buffered, and nothing left of the delivered 5..=9.
 fn receiver_retired_back_to_4() -> Session {
     let cfg = SessionConfig {
         fec_mode: FecMode::Off,
@@ -548,8 +546,7 @@ fn receiver_retired_back_to_4() -> Session {
     assert!(rx.on_datagram(4_000_000, &mut source_dgram(4, 4_000_000, 0x44, 100)));
     assert_eq!(rx.rcv_start, 4);
     for seq in 5..10u32 {
-        let s = &rx.rcv_ring[seq as usize];
-        assert!(s.holds(seq) && !s.has_payload(), "slot {seq} is stale");
+        assert!(!rx.rcv.present(seq), "slot {seq} is stale");
     }
     rx
 }
@@ -631,9 +628,11 @@ fn sequence_wrap_onto_a_never_rewritten_slot_is_not_delivered_again() {
         }
         seq = seq.wrapping_add(64);
     }
-    // Back at sequence 5 after a full wrap: its slot still says "5".
+    // Back at sequence 5 after a full wrap: its slot still says "5", but the
+    // payload went when 5 fell out of use the first time.
     assert_eq!(rx.rcv_start, 5);
-    assert!(rx.rcv_ring[5].holds(5) && !rx.rcv_ring[5].has_payload());
+    assert!(rx.rcv.slot(5).is_some_and(|s| s.occupied() && s.seq() == 5));
+    assert!(!rx.rcv.present(5));
     assert!(drain_media(&mut rx, now + 1_000_000).is_empty());
     assert_eq!(delivered, 6 + (1u64 << 32) / 64);
     assert_eq!((rx.rcv_start, rx.buffered, rx.stats().pkts_dup), (5, 0, 0));
@@ -647,20 +646,16 @@ fn sequence_wrap_onto_a_never_rewritten_slot_is_not_delivered_again() {
 fn sack_after_backward_retire_reports_only_stored_packets() {
     let mut rx = receiver_retired_back_to_4();
     drain(&mut rx, 4_000_000);
-    // Leftovers of 5..=9 lie above rcv_highest (4).
+    // The delivered 5..=9 lie above rcv_highest (4).
     assert_eq!((rx.rcv_contig, rx.rcv_highest), (5, 4));
     rx.queue_feedback_packet(4_000_000, &[]);
     let fb = pop_feedback(&mut rx, 4_000_000).1.unwrap();
     assert_eq!((fb.ack_seq, fb.sack_bits), (5, 0));
 
-    // 7 arrives: 5 and 6 are missing, and the leftovers of 6 (below
-    // rcv_highest) and 8, 9 (above it) are still in the ring.
+    // 7 arrives: 5 and 6 are missing again, 8 and 9 were delivered once.
     assert!(rx.on_datagram(4_000_100, &mut source_dgram(7, 4_000_000, 0x77, 100)));
     drain(&mut rx, 4_000_100);
     assert_eq!((rx.rcv_contig, rx.rcv_highest), (5, 7));
-    for seq in [6u32, 8, 9] {
-        assert!(rx.rcv_ring[seq as usize].holds(seq), "leftover {seq}");
-    }
     rx.queue_feedback_packet(4_000_100, &[]);
     let fb = pop_feedback(&mut rx, 4_000_100).1.unwrap();
     // Bit 0 is sequence 6, bit 1 is sequence 7.
@@ -670,19 +665,19 @@ fn sack_after_backward_retire_reports_only_stored_packets() {
     let mut full = 0u64;
     for bit in 0..64u32 {
         let seq = rx.rcv_contig.wrapping_add(1 + bit);
-        if rx.rcv_ring[(seq as usize) & rx.rcv_mask].present(seq) {
+        if rx.rcv.present(seq) {
             full |= 1 << bit;
         }
     }
     assert_eq!(fb.sack_bits, full);
 }
 
-/// The FEC credit table takes capacity for the whole ring once and is only
-/// written up to the highest ring index credited: later credits, above or
-/// below, neither move it nor shrink it. The receiver joins midstream so the
-/// first credit lands deep in the ring.
+/// Loss credits take memory by use: one entry per credited packet, wherever
+/// in the ring it lies, none allocated on the way (room is taken with the
+/// receive store). The receiver joins midstream so the credits land deep in
+/// the ring.
 #[test]
-fn fec_credit_table_grows_by_use_without_moving() {
+fn fec_credits_are_kept_by_ring_index() {
     const OFF: u32 = 9_000;
     let cfg = SessionConfig {
         fec_mode: FecMode::FixedPpm(500_000),
@@ -694,13 +689,10 @@ fn fec_credit_table_grows_by_use_without_moving() {
     for prealloc in [false, true] {
         let (mut tx, mut rx) = pair(cfg.clone(), false);
         assert!(rx.start_receiver_at(OFF));
+        assert_eq!(rx.credits.capacity(), 0);
         if prealloc {
             rx.prealloc_rx();
-            assert!(rx.rcv_fec_detected_us.capacity() >= rx.ring_slots);
-        } else {
-            assert_eq!(rx.rcv_fec_detected_us.capacity(), 0);
         }
-        let reserved = rx.rcv_fec_detected_us.as_ptr();
         // Shift every sequence number by OFF, as a sender that started
         // earlier would have them.
         let pkts: Vec<(PacketType, u32, Vec<u8>)> = emit(&mut tx, 12, 8)
@@ -713,43 +705,77 @@ fn fec_credit_table_grows_by_use_without_moving() {
             })
             .collect();
         // Two losses, each healed by the repair that follows it.
-        let lost = [OFF + 53, OFF + 21];
+        let lost = [OFF + 21, OFF + 53];
         let mut now = 100_000u64;
-        let mut credited: Vec<(usize, usize, *const u64)> = Vec::new();
+        let mut room = None;
         for (ty, seq, d) in &pkts {
             if *ty == PacketType::SourceData && lost.contains(seq) {
                 continue;
             }
             now += 100;
-            let before = rx.stats().pkts_fec_recovered;
             rx.on_datagram(now, &mut d.clone());
-            if rx.stats().pkts_fec_recovered > before {
-                let t = &rx.rcv_fec_detected_us;
-                credited.push((t.len(), t.capacity(), t.as_ptr()));
-            }
+            let cap = *room.get_or_insert(rx.credits.capacity());
+            assert!(cap >= if prealloc { PREALLOC_CREDITS } else { WARM_CREDITS });
+            assert_eq!(rx.credits.capacity(), cap);
         }
         assert_eq!(rx.stats().pkts_fec_recovered, 2);
-        // Lower index first (sequence order), then the higher one.
-        let (lo, hi) = ((OFF + 21) as usize, (OFF + 53) as usize);
-        assert_eq!(credited[0].0, lo + 1);
-        assert_eq!(credited[1].0, hi + 1);
-        let t = &rx.rcv_fec_detected_us;
-        assert!(t[lo] > 100_000 && t[hi] > t[lo]);
-        assert!(t.iter().enumerate().all(|(i, &v)| v == 0 || i == lo || i == hi));
-        // One allocation, sized for the ring, never moved.
-        assert!(credited.iter().all(|c| c.1 >= rx.ring_slots && c.2 == credited[0].2));
-        if prealloc {
-            assert_eq!(credited[0].2, reserved);
-        }
+        assert_eq!(rx.credits.len(), 2);
+        let mut last = 100_000;
         for seq in lost {
-            let s = rx.rcv_ring[seq as usize & rx.rcv_mask];
-            assert!(s.present(seq) && s.fec_recovered() && s.fec_loss_confirmed());
+            assert!(rx.rcv.get(seq).unwrap().fec_recovered());
+            let c = rx.credits.get(rx.rcv_index(seq)).unwrap();
+            assert!(c.seq == seq && c.confirmed && c.detected_us > last);
+            last = c.detected_us;
         }
-        // The originals turn up late: both credits are undone from the table.
+        // The originals turn up late: both credits are undone.
         for (_, _, d) in pkts.iter().filter(|p| p.0 == PacketType::SourceData && lost.contains(&p.1)) {
             rx.on_datagram(now + 2_000, &mut d.clone());
         }
         assert_eq!(rx.win_false_lost, 2);
+        assert!(rx.credits.is_empty());
         assert!(rx.observed_reorder_us >= 2_000);
+    }
+}
+
+/// A credit outlives the packet's storage, and ends when another packet is
+/// stored at its ring index: the original arriving after that undoes nothing.
+#[test]
+fn fec_credit_ends_with_the_next_packet_at_its_index() {
+    let cfg = SessionConfig {
+        fec_mode: FecMode::Off,
+        max_bw_bps: 0,
+        latency_us: 1_000,
+        ring_slots: 256,
+        delivery_mode: DeliveryMode::Immediate,
+        ..SessionConfig::default()
+    };
+    for lap in [false, true] {
+        let (_, mut rx) = pair(cfg.clone(), false);
+        let mut now = 10_000u64;
+        let upto = if lap { 256 + 3 } else { 255 };
+        for seq in 0..=upto {
+            now += 100;
+            assert!(rx.on_datagram(now, &mut source_dgram(seq, now as u32, 1, 50)));
+            drain_media(&mut rx, now);
+            if seq == 3 {
+                rx.credits.set(
+                    3,
+                    Credit {
+                        detected_us: now,
+                        seq: 3,
+                        confirmed: true,
+                    },
+                );
+                rx.lossy = true;
+                rx.win_net_lost += 1;
+            }
+        }
+        assert!(!rx.rcv.present(3) || rx.rcv.floor() > 3);
+        assert_eq!(rx.credits.len(), usize::from(!lap));
+        let (lost, false_lost) = (rx.win_net_lost, rx.win_false_lost);
+        rx.on_datagram(now + 10, &mut source_dgram(3, 10_400, 1, 50));
+        let undone = u32::from(!lap);
+        assert_eq!(rx.win_false_lost, false_lost + undone);
+        assert_eq!(rx.win_net_lost, lost - undone as i32);
     }
 }

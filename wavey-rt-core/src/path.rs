@@ -32,17 +32,61 @@ pub enum PathPolicy {
     FullDuplicate,
 }
 
+/// What a received datagram reads and writes comes first, on one cache line.
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct PathState {
-    pub id: u8,
     pub peer: SocketAddr,
-    pub rtt: RttEstimator,
-    pub loss_ppm: u32,
     pub last_rx_us: u64,
+    pub packets_rx: u64,
+    pub id: u8,
+    pub active: bool,
+    pub loss_ppm: u32,
     pub last_tx_us: u64,
     pub packets_tx: u64,
-    pub packets_rx: u64,
-    pub active: bool,
+    pub rtt: RttEstimator,
+}
+
+const _: () = assert!(std::mem::offset_of!(PathState, last_tx_us) + 8 <= 64);
+
+/// The paths of a session. Nearly every session has one, which is held in
+/// place: finding it costs no pointer and no cache line of its own.
+#[derive(Clone, Debug)]
+enum PathTable {
+    Empty,
+    One(PathState),
+    Many(Vec<PathState>),
+}
+
+impl PathTable {
+    #[inline]
+    fn as_slice(&self) -> &[PathState] {
+        match self {
+            Self::Empty => &[],
+            Self::One(p) => std::slice::from_ref(p),
+            Self::Many(v) => v,
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [PathState] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(p) => std::slice::from_mut(p),
+            Self::Many(v) => v,
+        }
+    }
+
+    fn push(&mut self, path: PathState) {
+        *self = match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Self::One(path),
+            Self::One(first) => Self::Many(vec![first, path]),
+            Self::Many(mut v) => {
+                v.push(path);
+                Self::Many(v)
+            }
+        };
+    }
 }
 
 impl PathState {
@@ -72,8 +116,9 @@ impl PathState {
 
 /// Manages the set of active WAN paths for a session.
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct PathManager {
-    paths: Vec<PathState>,
+    table: PathTable,
     policy: PathPolicy,
     rr_cursor: usize,
     /// Path timeout (µs) before marking a path degraded/inactive.
@@ -83,11 +128,16 @@ pub struct PathManager {
 impl PathManager {
     pub fn new(policy: PathPolicy) -> Self {
         Self {
-            paths: Vec::with_capacity(2),
+            table: PathTable::Empty,
             policy,
             rr_cursor: 0,
             idle_timeout_us: 3_000_000,
         }
+    }
+
+    #[inline]
+    fn find_mut(&mut self, id: u8) -> Option<&mut PathState> {
+        self.table.as_mut_slice().iter_mut().find(|p| p.id == id)
     }
 
     #[inline]
@@ -102,23 +152,24 @@ impl PathManager {
 
     /// Registers a path with explicit `id` (or updates its peer address).
     pub fn add_or_update(&mut self, id: u8, peer: SocketAddr, now_us: u64) -> bool {
-        if let Some(p) = self.paths.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = self.find_mut(id) {
             p.peer = peer;
             p.active = true;
             p.last_rx_us = now_us;
             return true;
         }
-        if self.paths.len() >= MAX_PATHS {
+        if self.paths().len() >= MAX_PATHS {
             return false;
         }
-        self.paths.push(PathState::new(id, peer, now_us));
+        self.table.push(PathState::new(id, peer, now_us));
         true
     }
 
     /// Handles incoming traffic on `path_id` from `from` (automatic NAT
     /// migration when the peer's IP/port changes for a valid `conn_id`).
+    #[inline]
     pub fn on_rx(&mut self, path_id: u8, from: SocketAddr, now_us: u64) {
-        if let Some(p) = self.paths.iter_mut().find(|p| p.id == path_id) {
+        if let Some(p) = self.find_mut(path_id) {
             if p.peer != from {
                 p.peer = from;
             }
@@ -131,40 +182,42 @@ impl PathManager {
     }
 
     pub fn update_rtt(&mut self, path_id: u8, rtt_us: u64) {
-        if let Some(p) = self.paths.iter_mut().find(|p| p.id == path_id) {
+        if let Some(p) = self.find_mut(path_id) {
             p.rtt.update(rtt_us);
         }
     }
 
     pub fn update_loss(&mut self, path_id: u8, loss_ppm: u32) {
-        if let Some(p) = self.paths.iter_mut().find(|p| p.id == path_id) {
+        if let Some(p) = self.find_mut(path_id) {
             p.loss_ppm = loss_ppm;
         }
     }
 
     pub(crate) fn sent_duplicate(&mut self, id: u8, now_us: u64) {
-        if let Some(p) = self.paths.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = self.find_mut(id) {
             p.packets_tx += 1;
             p.last_tx_us = now_us;
         }
     }
 
+    #[inline]
     pub fn peer_of(&self, path_id: u8) -> Option<SocketAddr> {
-        self.paths.iter().find(|p| p.id == path_id).map(|p| p.peer)
+        self.paths().iter().find(|p| p.id == path_id).map(|p| p.peer)
     }
 
+    #[inline]
     pub fn paths(&self) -> &[PathState] {
-        &self.paths
+        self.table.as_slice()
     }
 
     /// Chooses the primary (and optional duplicate backup) path IDs for a
     /// packet of `priority` at `now_us`.
     pub fn select_paths(&mut self, priority: Priority, now_us: u64) -> (u8, Option<u8>) {
-        if self.paths.is_empty() {
+        let paths = self.table.as_mut_slice();
+        if paths.is_empty() {
             return (0, None);
         }
-        if self.paths.len() == 1 {
-            let p = &mut self.paths[0];
+        if let [p] = paths {
             p.last_tx_us = now_us;
             p.packets_tx += 1;
             return (p.id, None);
@@ -173,7 +226,7 @@ impl PathManager {
         // Find best two active paths by score.
         let mut best = (usize::MAX, u64::MAX);
         let mut second = (usize::MAX, u64::MAX);
-        for (i, p) in self.paths.iter().enumerate() {
+        for (i, p) in paths.iter().enumerate() {
             let alive = p.active && now_us.saturating_sub(p.last_rx_us) <= self.idle_timeout_us;
             let sc = if alive {
                 p.score()
@@ -202,11 +255,11 @@ impl PathManager {
                     (b_idx, s_idx)
                 } else {
                     // Stripe across healthy paths whose score is within 2x of best.
-                    let n = self.paths.len();
+                    let n = paths.len();
                     let mut picked = b_idx;
                     for step in 0..n {
                         let idx = (self.rr_cursor + step) % n;
-                        let p = &self.paths[idx];
+                        let p = &paths[idx];
                         let alive =
                             p.active && now_us.saturating_sub(p.last_rx_us) <= self.idle_timeout_us;
                         if alive && p.score() <= best.1.saturating_mul(2).max(20_000) {
@@ -220,16 +273,16 @@ impl PathManager {
             }
         };
 
-        let p0 = self.paths[chosen.0].id;
-        self.paths[chosen.0].last_tx_us = now_us;
-        self.paths[chosen.0].packets_tx += 1;
+        let p0 = paths[chosen.0].id;
+        paths[chosen.0].last_tx_us = now_us;
+        paths[chosen.0].packets_tx += 1;
         let p1 = chosen
             .1
             .filter(|&i| {
-                self.paths[i].active
-                    && now_us.saturating_sub(self.paths[i].last_rx_us) <= self.idle_timeout_us
+                paths[i].active
+                    && now_us.saturating_sub(paths[i].last_rx_us) <= self.idle_timeout_us
             })
-            .map(|idx| self.paths[idx].id);
+            .map(|idx| paths[idx].id);
         (p0, p1)
     }
 }
