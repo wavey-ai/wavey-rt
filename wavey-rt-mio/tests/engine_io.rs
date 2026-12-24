@@ -374,3 +374,223 @@ fn gated_loop_reads_every_datagram() {
         assert_eq!(eng.io_stats().recv_packets, before);
     }
 }
+
+fn listener(poll: &Poll) -> Engine {
+    let mut eng = Engine::bind(poll.registry(), RX_TOKEN, ANY.parse().unwrap(), false).unwrap();
+    eng.set_listen_config(session_cfg());
+    eng
+}
+
+/// A real post-quantum ClientHello, captured from a caller engine that was
+/// pointed at a plain socket.
+fn captured_hello() -> Vec<u8> {
+    let fake = std::net::UdpSocket::bind(ANY).unwrap();
+    fake.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let poll = Poll::new().unwrap();
+    let mut caller = Engine::bind(poll.registry(), TX_TOKEN, ANY.parse().unwrap(), false).unwrap();
+    caller.connect(Instant::now(), fake.local_addr().unwrap(), session_cfg());
+    let mut buf = [0u8; 2048];
+    let n = fake.recv(&mut buf).expect("the first hello leaves inside connect()");
+    buf[..n].to_vec()
+}
+
+fn recv_all(sock: &std::net::UdpSocket) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 2048];
+    sock.set_nonblocking(true).unwrap();
+    while let Ok(n) = sock.recv(&mut buf) {
+        out.push(buf[..n].to_vec());
+    }
+    out
+}
+
+fn service_for(eng: &mut Engine, ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        eng.service(Instant::now()).unwrap();
+        std::thread::sleep(Duration::from_micros(500));
+    }
+}
+
+#[test]
+fn lookups_resolve_feistel_and_override_ids_and_miss_after_removal() {
+    let poll = Poll::new().unwrap();
+    let mut eng = Engine::bind(poll.registry(), RX_TOKEN, ANY.parse().unwrap(), false).unwrap();
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let auto: Vec<u32> = (0..300)
+        .map(|_| eng.add_session(peer, session_cfg(), None))
+        .collect();
+    let fixed = eng.add_session(peer, session_cfg(), Some(0x0BAD_CAFE));
+    assert_eq!(fixed, 0x0BAD_CAFE);
+    assert!(auto.iter().all(|&id| eng.is_connected(id)));
+    assert!(eng.is_connected(fixed));
+    assert!(eng.stats(fixed).is_some());
+    // Unknown ids miss, with and without overrides present.
+    for id in [0u32, 1, 0x0BAD_CAFF, 0x7FFF_FFFF, u32::MAX] {
+        if !auto.contains(&id) {
+            assert!(!eng.is_connected(id), "{id:#x}");
+        }
+    }
+    // Two sessions given one id: the lowest slot answers, then the other.
+    let twin_a = eng.add_session(peer, session_cfg(), Some(0x0D0D_0D0D));
+    let twin_b = eng.add_session(peer, session_cfg(), Some(0x0D0D_0D0D));
+    assert_eq!(twin_a, twin_b);
+    assert!(eng.remove_session(twin_a));
+    assert!(eng.is_connected(twin_b), "the second twin takes over");
+    assert!(eng.remove_session(twin_b));
+    assert!(!eng.is_connected(twin_b));
+    assert!(!eng.remove_session(twin_b));
+    // Removed ids miss; the recycled slot gets a fresh id.
+    assert!(eng.remove_session(fixed));
+    assert!(!eng.is_connected(fixed));
+    assert!(eng.remove_session(auto[7]));
+    assert!(!eng.is_connected(auto[7]));
+    let again = eng.add_session(peer, session_cfg(), None);
+    assert_ne!(again, auto[7]);
+    assert!(eng.is_connected(again) && !eng.is_connected(auto[7]));
+    // An override equal to a live automatic id never shadows it.
+    assert!(eng.is_connected(auto[3]));
+}
+
+#[test]
+fn retransmitted_hello_is_answered_once_accepted_and_again_after_removal() {
+    let poll = Poll::new().unwrap();
+    let mut eng = listener(&poll);
+    // Unrelated sessions, some sharing one (peer, peer id) key.
+    let other: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    for k in 0..200u32 {
+        let mut cfg = session_cfg();
+        cfg.peer_conn_id = 1 + k % 50;
+        eng.add_session(other, cfg, None);
+    }
+    let hello = captured_hello();
+    let client = std::net::UdpSocket::bind(ANY).unwrap();
+    for _ in 0..5 {
+        client.send_to(&hello, eng.local_addr()).unwrap();
+        service_for(&mut eng, 10);
+    }
+    let first = eng.pop_accepted().expect("accepted");
+    assert!(eng.pop_accepted().is_none(), "five hellos, one session");
+    let replies = recv_all(&client);
+    assert_eq!(replies.len(), 5, "every hello is answered");
+    assert!(replies.iter().all(|r| r == &replies[0]), "idempotent ServerHello");
+
+    // After removal the same hello is a new session with a new id.
+    assert!(eng.remove_session(first));
+    client.send_to(&hello, eng.local_addr()).unwrap();
+    service_for(&mut eng, 10);
+    let second = eng.pop_accepted().expect("accepted again");
+    assert_ne!(first, second);
+    assert!(eng.is_connected(second) && !eng.is_connected(first));
+    let reply = recv_all(&client);
+    assert_eq!(reply.len(), 1);
+    assert_ne!(reply[0], replies[0], "fresh keys for the new session");
+}
+
+#[test]
+fn single_listener_accepts_one_upstream_until_it_is_removed() {
+    let poll = Poll::new().unwrap();
+    let mut eng = Engine::bind(poll.registry(), RX_TOKEN, ANY.parse().unwrap(), false).unwrap();
+    eng.set_single_listener(session_cfg());
+    let (a, b) = (captured_hello(), captured_hello());
+    let ca = std::net::UdpSocket::bind(ANY).unwrap();
+    let cb = std::net::UdpSocket::bind(ANY).unwrap();
+    ca.send_to(&a, eng.local_addr()).unwrap();
+    service_for(&mut eng, 10);
+    cb.send_to(&b, eng.local_addr()).unwrap();
+    ca.send_to(&a, eng.local_addr()).unwrap();
+    service_for(&mut eng, 10);
+    let first = eng.pop_accepted().expect("first upstream");
+    assert!(eng.pop_accepted().is_none());
+    assert_eq!(recv_all(&ca).len(), 2, "the upstream's retransmit is answered");
+    assert_eq!(recv_all(&cb).len(), 0, "a second upstream is ignored");
+    assert!(eng.remove_session(first));
+    cb.send_to(&b, eng.local_addr()).unwrap();
+    service_for(&mut eng, 10);
+    assert!(eng.pop_accepted().is_some(), "replacement after removal");
+    assert_eq!(recv_all(&cb).len(), 1);
+}
+
+/// The listener's view of a caller moves to a new source address (NAT
+/// rebinding). A hello retransmitted from the new address must find the
+/// existing session, not create a second one.
+#[test]
+fn hello_after_path_migration_finds_the_session() {
+    let mut poll = Poll::new().unwrap();
+    let mut events = Events::with_capacity(16);
+    let mut lst = listener(&poll);
+    let mut caller = Engine::bind(poll.registry(), TX_TOKEN, ANY.parse().unwrap(), false).unwrap();
+    // The caller talks to `near`; a relay re-sends its datagrams to the
+    // listener from `far_a`, later from `far_b`, and carries replies back.
+    let near = std::net::UdpSocket::bind(ANY).unwrap();
+    let far_a = std::net::UdpSocket::bind(ANY).unwrap();
+    let far_b = std::net::UdpSocket::bind(ANY).unwrap();
+    for s in [&near, &far_a, &far_b] {
+        s.set_nonblocking(true).unwrap();
+    }
+    let lst_addr = lst.local_addr();
+    let caller_addr = caller.local_addr();
+    let mut hello = Vec::new();
+    let mut buf = [0u8; 2048];
+    let mut relay = |use_b: bool, hello: &mut Vec<u8>| {
+        while let Ok(n) = near.recv(&mut buf) {
+            if hello.is_empty() {
+                *hello = buf[..n].to_vec();
+            }
+            let out = if use_b { &far_b } else { &far_a };
+            out.send_to(&buf[..n], lst_addr).unwrap();
+        }
+        for back in [&far_a, &far_b] {
+            while let Ok(n) = back.recv(&mut buf) {
+                near.send_to(&buf[..n], caller_addr).unwrap();
+            }
+        }
+    };
+    let id = caller.connect(Instant::now(), near.local_addr().unwrap(), session_cfg());
+    let mut accepted = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(caller.is_connected(id) && accepted.is_some()) {
+        assert!(Instant::now() < deadline, "handshake through the relay");
+        let now = Instant::now();
+        caller.service(now).unwrap();
+        relay(false, &mut hello);
+        lst.service(now).unwrap();
+        accepted = accepted.or_else(|| lst.pop_accepted());
+        let _ = poll.poll(&mut events, Some(Duration::from_millis(1)));
+    }
+    let accepted = accepted.unwrap();
+    assert!(lst.is_encrypted(accepted));
+
+    // Media now reaches the listener from far_b: path 0 migrates.
+    let payload = vec![0x42u8; 4_000];
+    let mut got = 0usize;
+    let mut fid = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while got < 8 {
+        assert!(Instant::now() < deadline, "media through the new path");
+        let now = Instant::now();
+        if fid < 4 {
+            caller.send_frame(now, id, fid, Priority::Ref, &payload).unwrap();
+            fid += 1;
+        }
+        caller.service(now).unwrap();
+        relay(true, &mut hello);
+        lst.service(now).unwrap();
+        while lst.recv_any_with(now, |_, _, _| ()).is_some() {
+            got += 1;
+        }
+        let _ = poll.poll(&mut events, Some(Duration::from_millis(1)));
+    }
+
+    // The retransmitted hello arrives from the new address.
+    recv_all(&far_b);
+    far_b.send_to(&hello, lst_addr).unwrap();
+    service_for(&mut lst, 10);
+    assert!(lst.pop_accepted().is_none(), "no duplicate session after rebinding");
+    let replies = recv_all(&far_b);
+    assert!(
+        replies.iter().any(|r| r.len() > 1_000),
+        "the existing session's ServerHello is resent to the new address"
+    );
+    assert!(lst.is_connected(accepted));
+}

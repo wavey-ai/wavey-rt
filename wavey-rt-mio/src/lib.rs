@@ -17,7 +17,7 @@ pub use batch::{Ready, WaitStats, Waiter};
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::{hash_map::RandomState, BTreeSet, VecDeque};
+use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
@@ -167,6 +167,14 @@ pub struct Engine {
     single_listener: bool,
     slots: Vec<SlotEntry>,
     free: Vec<u32>,
+    /// Sessions created with `override_local_id`: their ids do not decode
+    /// to a slot, so they are looked up here. Empty in production.
+    overrides: HashMap<u32, u32>,
+    /// Listener-side sessions by `(peer address, peer conn id)`: finds the
+    /// session a retransmitted ClientHello belongs to without a scan.
+    hello_index: HashMap<(SocketAddr, u32), HelloSlot>,
+    /// Live sessions that are not callers (accepted or `add_session`).
+    listener_sessions: usize,
     accepted: VecDeque<u32>,
     ready: VecDeque<usize>,
     deadlines: BTreeSet<(u64, usize)>,
@@ -184,6 +192,15 @@ pub struct Engine {
     rx_gated: bool,
     turns: u64,
     rx_batch: Option<Box<batch::RecvBatch>>,
+}
+
+/// Value of `Engine::hello_index`: the lowest slot with this key, and how
+/// many live sessions share the key (more than one only for static
+/// pairings that reuse a peer address and peer id).
+#[derive(Clone, Copy)]
+struct HelloSlot {
+    slot: u32,
+    count: u32,
 }
 
 /// Outbox owner of datagrams that belong to no session slot (handshakes).
@@ -432,6 +449,9 @@ impl Engine {
             single_listener: false,
             slots: Vec::with_capacity(64),
             free: Vec::new(),
+            overrides: HashMap::new(),
+            hello_index: HashMap::new(),
+            listener_sessions: 0,
             accepted: VecDeque::new(),
             ready: VecDeque::new(),
             deadlines: BTreeSet::new(),
@@ -595,7 +615,63 @@ impl Engine {
         entry.connected = true;
         entry.is_caller = false;
         entry.session = Some(sess);
+        if conn_id != auto_id {
+            // Lowest slot wins when two sessions were given the same id.
+            let at = self.overrides.entry(conn_id).or_insert(slot_idx as u32);
+            *at = (*at).min(slot_idx as u32);
+        }
+        self.index_listener(slot_idx);
         conn_id
+    }
+
+    /// Records a live non-caller session in the ClientHello index.
+    fn index_listener(&mut self, idx: usize) {
+        self.listener_sessions += 1;
+        let e = &self.slots[idx];
+        // A hello with peer id 0 is rejected before any lookup.
+        if e.peer_id != 0 {
+            let at = self
+                .hello_index
+                .entry((e.peer, e.peer_id))
+                .or_insert(HelloSlot {
+                    slot: idx as u32,
+                    count: 0,
+                });
+            at.count += 1;
+            at.slot = at.slot.min(idx as u32);
+        }
+    }
+
+    /// Removes slot `idx`, indexed under `(peer, peer_id)`, from the
+    /// ClientHello index. The slot's session must still be in place.
+    fn unindex_listener(&mut self, idx: usize, peer: SocketAddr, peer_id: u32) {
+        self.listener_sessions -= 1;
+        if peer_id == 0 {
+            return;
+        }
+        let key = (peer, peer_id);
+        let Some(at) = self.hello_index.get_mut(&key) else {
+            return;
+        };
+        at.count -= 1;
+        if at.count == 0 {
+            self.hello_index.remove(&key);
+        } else if at.slot == idx as u32 {
+            // Rare: several sessions share the key and the indexed one goes.
+            let next = self.slots.iter().enumerate().position(|(i, e)| {
+                i != idx
+                    && !e.is_caller
+                    && e.session.is_some()
+                    && e.peer == peer
+                    && e.peer_id == peer_id
+            });
+            match next {
+                Some(i) => self.hello_index.get_mut(&key).unwrap().slot = i as u32,
+                None => {
+                    self.hello_index.remove(&key);
+                }
+            }
+        }
     }
 
     fn alloc_slot(&mut self, peer: SocketAddr) -> (usize, u32) {
@@ -648,9 +724,13 @@ impl Engine {
                 return Some(idx);
             }
         }
-        self.slots
-            .iter()
-            .position(|e| e.session.is_some() && e.local_id == conn_id)
+        if self.overrides.is_empty() {
+            // Unknown id (stray, stale or misrouted datagram): O(1) miss.
+            return None;
+        }
+        let idx = *self.overrides.get(&conn_id)? as usize;
+        let e = self.slots.get(idx)?;
+        (e.session.is_some() && e.local_id == conn_id).then_some(idx)
     }
 
     pub fn is_connected(&self, conn_id: u32) -> bool {
@@ -728,8 +808,30 @@ impl Engine {
             self.ready.retain(|&i| i != idx);
             self.work.retain(|&i| i != idx);
             self.outbox.cancel(idx);
+            let (peer, peer_id, is_caller) = {
+                let e = &self.slots[idx];
+                (e.peer, e.peer_id, e.is_caller)
+            };
+            if !is_caller {
+                self.unindex_listener(idx, peer, peer_id);
+            }
             self.slots[idx].queued = false;
             self.slots[idx].session = None;
+            if self.overrides.get(&conn_id) == Some(&(idx as u32)) {
+                // Another session given the same id takes over, lowest first.
+                match self
+                    .slots
+                    .iter()
+                    .position(|e| e.session.is_some() && e.local_id == conn_id)
+                {
+                    Some(i) => {
+                        self.overrides.insert(conn_id, i as u32);
+                    }
+                    None => {
+                        self.overrides.remove(&conn_id);
+                    }
+                }
+            }
             self.free.push(idx as u32);
             return true;
         }
@@ -928,7 +1030,9 @@ impl Engine {
             }
             match kind {
                 HandshakeKind::ClientHello => {
-                    let Some(mut cfg) = self.listen_cfg.clone() else {
+                    // Validate against the template in place; it is cloned
+                    // only for a hello that creates a session.
+                    let Some(cfg) = self.listen_cfg.as_ref() else {
                         return;
                     };
                     if common.conn_id != 0 {
@@ -939,22 +1043,18 @@ impl Engine {
                         if data.len() != HELLO_LEN + MLKEM768_EK_LEN
                             || common.payload_len as usize
                                 != HANDSHAKE_PAYLOAD_LEN + MLKEM768_EK_LEN
-                            || !matches_pqc_params(&cfg, &hs)
+                            || !matches_pqc_params(cfg, &hs)
                         {
                             return;
                         }
                     } else if data.len() != HELLO_LEN
                         || common.payload_len as usize != HANDSHAKE_PAYLOAD_LEN
-                        || !matches_hello(&cfg, &hs, data)
+                        || !matches_hello(cfg, &hs, data)
                     {
                         return;
                     }
-                    if let Some(e) = self.slots.iter().find(|e| {
-                        !e.is_caller
-                            && e.session.is_some()
-                            && e.peer == from
-                            && e.peer_id == hs.peer_conn_id
-                    }) {
+                    if let Some(at) = self.hello_index.get(&(from, hs.peer_conn_id)) {
+                        let e = &self.slots[at.slot as usize];
                         let existing_cfg = e.session.as_ref().unwrap().config();
                         if let Some((srv_x, ct)) = e.server_pqc.as_ref() {
                             let buf =
@@ -970,14 +1070,10 @@ impl Engine {
                         }
                         return;
                     }
-                    if self.single_listener
-                        && self
-                            .slots
-                            .iter()
-                            .any(|e| !e.is_caller && e.session.is_some())
-                    {
+                    if self.single_listener && self.listener_sessions != 0 {
                         return;
                     }
+                    let mut cfg = cfg.clone();
                     let pqc_res = if is_pqc {
                         let ek: &[u8; MLKEM768_EK_LEN] = data
                             [HELLO_LEN..HELLO_LEN + MLKEM768_EK_LEN]
@@ -1017,6 +1113,7 @@ impl Engine {
                     e.is_caller = false;
                     e.server_pqc = server_pqc;
                     e.session = Some(sess);
+                    self.index_listener(idx);
                     self.accepted.push_back(id);
                 }
                 HandshakeKind::ServerHello => {
@@ -1090,8 +1187,15 @@ impl Engine {
             }
             if s.on_datagram(now_us, data) {
                 s.paths_mut().on_rx(common.path_id, from, now_us);
-                if common.path_id == 0 {
+                if common.path_id == 0 && e.peer != from {
+                    // Path 0 moved (NAT rebinding): re-key the hello index
+                    // so a retransmitted hello still finds this session.
+                    let (old, peer_id, listener) = (e.peer, e.peer_id, !e.is_caller);
                     e.peer = from;
+                    if listener {
+                        self.unindex_listener(idx, old, peer_id);
+                        self.index_listener(idx);
+                    }
                 }
                 self.schedule(idx, Some(0));
             }

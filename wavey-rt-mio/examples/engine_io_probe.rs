@@ -331,12 +331,99 @@ fn run_turns(args: &Args) {
     );
 }
 
+/// Demux cost: known and unknown connection ids, worst single `add_session`,
+/// and a stray datagram through the whole receive path.
+fn run_lookup(args: &Args) {
+    use std::hint::black_box;
+    let n: usize = args.get("sessions", 2_048);
+    let poll = Poll::new().unwrap();
+    let mut eng = Engine::bind_with(
+        poll.registry(),
+        Token(1),
+        "127.0.0.1:0".parse().unwrap(),
+        &engine_cfg(args),
+    )
+    .unwrap();
+    let cfg = SessionConfig {
+        ring_slots: 1_024,
+        ..SessionConfig::default()
+    };
+    let mut ids = Vec::with_capacity(n);
+    let mut worst = Duration::ZERO;
+    let t_all = Instant::now();
+    for k in 0..n {
+        let peer: SocketAddr = format!("127.0.0.1:{}", 1_024 + (k % 60_000)).parse().unwrap();
+        let mut c = cfg.clone();
+        c.peer_conn_id = 1 + k as u32;
+        let t = Instant::now();
+        ids.push(eng.add_session(peer, c, None));
+        worst = worst.max(t.elapsed());
+    }
+    let add_avg = t_all.elapsed() / n as u32;
+    let rounds = (2_000_000 / n).max(4);
+    let t = Instant::now();
+    let mut acc = 0usize;
+    for _ in 0..rounds {
+        for &id in &ids {
+            acc += eng.is_connected(black_box(id)) as usize;
+        }
+    }
+    let hit = t.elapsed().as_nanos() as f64 / (rounds * n) as f64;
+    let m = 20_000usize;
+    let mut x = 0x9E37_79B9u32;
+    let t = Instant::now();
+    for _ in 0..m {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        acc += eng.is_connected(black_box(x | 0x4000_0000)) as usize;
+    }
+    let miss = t.elapsed().as_nanos() as f64 / m as f64;
+    println!(
+        "LOOKUP sessions={n} add_avg={add_avg:?} add_worst={worst:?} hit_ns={hit:.1} miss_ns={miss:.0} (acc={acc})"
+    );
+
+    // A retransmitted ClientHello for an accepted session: capture a real
+    // hello, let the listener accept it once, then replay it.
+    eng.set_listen_config(SessionConfig::default());
+    let fake = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let cpoll = Poll::new().unwrap();
+    let mut client = Engine::bind(
+        cpoll.registry(),
+        Token(2),
+        "127.0.0.1:0".parse().unwrap(),
+        false,
+    )
+    .unwrap();
+    client.connect(Instant::now(), fake.local_addr().unwrap(), SessionConfig::default());
+    let mut hello = [0u8; 2048];
+    let len = fake.recv(&mut hello).unwrap();
+    let dst = eng.local_addr();
+    fake.set_nonblocking(true).unwrap();
+    let m = 2_000u32;
+    let mut spent = Duration::ZERO;
+    for _ in 0..m {
+        fake.send_to(&hello[..len], dst).unwrap();
+        let t = Instant::now();
+        let _ = eng.service(Instant::now());
+        spent += t.elapsed();
+        while fake.recv(&mut [0u8; 2048]).is_ok() {}
+    }
+    let mut accepted = 0;
+    while eng.pop_accepted().is_some() {
+        accepted += 1;
+    }
+    println!(
+        "HELLO-RETRANSMIT sessions={n} service_ns={:.0} accepted={accepted}",
+        spent.as_nanos() as f64 / f64::from(m)
+    );
+}
+
 fn main() {
     let (mode, args) = Args::parse();
     match mode.as_str() {
         "rx" => run_rx(&args),
         "tx" => run_tx(&args),
         "turns" => run_turns(&args),
+        "lookup" => run_lookup(&args),
         _ => eprintln!("usage: engine_io_probe rx|tx|turns key=value ..."),
     }
 }
