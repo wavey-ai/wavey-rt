@@ -463,8 +463,10 @@ pub struct Session {
     /// Active missing sequence holes keyed by unwrapped monotonic seq.
     holes: HoleTab,
     /// Detection time of the hole each FEC-recovered slot filled, by ring
-    /// index; read only while that slot carries an FEC loss credit. Created
-    /// on the first such recovery, or by `prealloc_rx`.
+    /// index; read only while that slot carries an FEC loss credit. Capacity
+    /// for the whole ring is taken once (by the first such recovery or by
+    /// `prealloc_rx`) and the length grows to the highest index credited, so
+    /// memory that is never used is never written.
     rcv_fec_detected_us: Vec<u64>,
     holes_max_key: u64,
     holes_min_due_us: u64,
@@ -651,6 +653,17 @@ impl Session {
         }
     }
 
+    /// Capacity for one FEC credit entry per ring slot, taken once and never
+    /// zero-filled: the table's length only covers indices that were written.
+    #[inline]
+    fn reserve_fec_detected(&mut self) {
+        let slots = self.rcv_ring.len();
+        let tab = &mut self.rcv_fec_detected_us;
+        if tab.capacity() < slots {
+            tab.reserve_exact(slots - tab.len());
+        }
+    }
+
     pub fn prealloc_tx(&mut self) {
         self.ensure_snd_init();
         self.snd_slab.prealloc(4);
@@ -661,8 +674,9 @@ impl Session {
     /// packets), the FEC decoder's rows, the FEC loss-credit table, room for
     /// 64 simultaneous holes, the NAK-copy queue and, unless
     /// [`warm_up`](Self::warm_up) already made control buffers, eight
-    /// feedback buffers. The ring, the chunks and the credit table are
-    /// zeroed, untouched memory: they cost address space until used.
+    /// feedback buffers. The credit table is reserved, not written, so it
+    /// costs address space until used; the ring and the chunks are zeroed
+    /// memory, which is untouched where the allocator hands out fresh pages.
     /// Optional: without it the same memory is taken on first use.
     ///
     /// What can still allocate on the receive path afterwards: a payload
@@ -676,9 +690,7 @@ impl Session {
         self.ensure_rcv_init();
         self.rcv_slab.prealloc(4);
         self.fec_dec.warm_up();
-        if self.rcv_fec_detected_us.is_empty() {
-            self.rcv_fec_detected_us = vec![0u64; self.rcv_ring.len()];
-        }
+        self.reserve_fec_detected();
         self.holes.reserve(PREALLOC_HOLES);
         // `emit_feedback` stops queueing copies at 256.
         self.nak_copies
@@ -2037,8 +2049,9 @@ impl Session {
                 if let Some(h) = self.take_hole(key) {
                     if fec_recovered {
                         if h.naks_sent == 0 && !h.is_outage {
-                            if self.rcv_fec_detected_us.is_empty() {
-                                self.rcv_fec_detected_us = vec![0u64; self.rcv_ring.len()];
+                            if self.rcv_fec_detected_us.len() <= idx {
+                                self.reserve_fec_detected();
+                                self.rcv_fec_detected_us.resize(idx + 1, 0);
                             }
                             self.rcv_fec_detected_us[idx] = h.detected_us;
                             let s = &mut self.rcv_ring[idx];
