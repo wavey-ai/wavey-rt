@@ -13,9 +13,17 @@
 //! Next NAK times depend on RTT-derived parameters ([`DueKeys`]); when those
 //! change the heap is rebuilt from the deque.
 //!
-//! Every answer equals what a full scan of the holes in key order gives
-//! (checked against a scan model in the tests below), so NAK contents and
-//! timer wake-ups are unchanged.
+//! A hole that is past help (a retransmission requested now would arrive
+//! after playout) is dropped from the heap when a query meets it, since it
+//! stays past help at every later time. Time is not required to move forward,
+//! though: `dropped_at` remembers the latest query time at which that
+//! happened, and a query for an earlier time rebuilds the heap (or scans)
+//! instead of trusting it. Callers with an ordered clock never take that
+//! path.
+//!
+//! Every answer equals what a full scan of the holes in key order gives, for
+//! any sequence of query times (checked against a scan model in the tests
+//! below), so NAK contents and timer wake-ups are unchanged.
 
 use super::MIN_RENAK_US;
 use std::cmp::Reverse;
@@ -106,6 +114,10 @@ pub(super) struct HoleTab {
     due: BinaryHeap<Reverse<(u64, u64)>>,
     due_keys: DueKeys,
     due_built: bool,
+    /// Latest query time at which a hole was dropped from `due` as past help
+    /// (0: none since the last rebuild). The heap is complete only for
+    /// queries at this time or later.
+    dropped_at: u64,
     /// Scratch for [`take_due`](Self::take_due).
     cand: Vec<(u64, usize)>,
 }
@@ -118,6 +130,7 @@ impl HoleTab {
             due: BinaryHeap::new(),
             due_keys: DueKeys::default(),
             due_built: false,
+            dropped_at: 0,
             cand: Vec::new(),
         }
     }
@@ -135,6 +148,7 @@ impl HoleTab {
     pub fn clear(&mut self) {
         self.v.clear();
         self.due.clear();
+        self.dropped_at = 0;
     }
 
     #[inline]
@@ -250,10 +264,17 @@ impl HoleTab {
         }
     }
 
-    /// Makes the heap describe the current holes under `k`.
-    fn ensure_index(&mut self, k: &DueKeys) {
+    /// Makes the heap describe the current holes under `k` for a query at
+    /// `now_us`.
+    fn ensure_index(&mut self, now_us: u64, k: &DueKeys) {
         // Stale entries are bounded: rebuild once they outnumber live ones.
-        if self.due_built && self.due_keys == *k && self.due.len() <= 2 * self.v.len() + 64 {
+        // A query for a time before `dropped_at` needs the holes dropped as
+        // past help back.
+        if self.due_built
+            && self.due_keys == *k
+            && now_us >= self.dropped_at
+            && self.due.len() <= 2 * self.v.len() + 64
+        {
             return;
         }
         let mut entries = std::mem::take(&mut self.due).into_vec();
@@ -267,6 +288,7 @@ impl HoleTab {
         self.due = BinaryHeap::from(entries);
         self.due_keys = *k;
         self.due_built = true;
+        self.dropped_at = 0;
     }
 
     /// [`min_due_at`](Self::min_due_at) by scanning every hole.
@@ -285,15 +307,15 @@ impl HoleTab {
     /// `now_us` (`u64::MAX` if none): the same value as scanning every hole
     /// with [`DueKeys::eligible_at`].
     pub fn min_due_at(&mut self, now_us: u64, k: &DueKeys) -> u64 {
-        self.ensure_index(k);
+        self.ensure_index(now_us, k);
         while let Some(&Reverse((due, key))) = self.due.peek() {
             match self.live(due, key) {
-                // Hopeless holes stay hopeless under the same keys: drop them.
                 Some(i) if due > now_us || !k.hopeless_at(&self.v[i].1, now_us) => return due,
-                _ => {
-                    self.due.pop();
-                }
+                // Past help now, and at every later time under these keys.
+                Some(_) => self.dropped_at = now_us,
+                None => {}
             }
+            self.due.pop();
         }
         u64::MAX
     }
@@ -303,7 +325,7 @@ impl HoleTab {
     /// case: every change to the table leaves a live top), and scans
     /// otherwise.
     pub fn peek_min_due(&self, now_us: u64, k: &DueKeys) -> u64 {
-        if self.due_built && self.due_keys == *k {
+        if self.due_built && self.due_keys == *k && now_us >= self.dropped_at {
             match self.due.peek() {
                 None => return u64::MAX,
                 Some(&Reverse((due, key))) => {
@@ -324,7 +346,7 @@ impl HoleTab {
     /// hand the list back through [`finish_due`](Self::finish_due) before any
     /// other change to the table.
     pub fn take_due(&mut self, now_us: u64, k: &DueKeys) -> Vec<(u64, usize)> {
-        self.ensure_index(k);
+        self.ensure_index(now_us, k);
         let mut cand = std::mem::take(&mut self.cand);
         cand.clear();
         while let Some(&Reverse((due, key))) = self.due.peek() {
@@ -336,6 +358,7 @@ impl HoleTab {
                 continue;
             };
             if k.hopeless_at(&self.v[i].1, now_us) {
+                self.dropped_at = now_us;
                 continue;
             }
             cand.push((key, i));
@@ -514,10 +537,32 @@ mod tests {
 
     #[test]
     fn matches_full_scan_model_under_random_operations() {
-        // NAK passes that hit the packet cap, and the largest table seen.
+        let (capped, largest) = random_operations(0xD00D_0000, false);
+        assert!(
+            capped > 100 && largest > 200,
+            "coverage: capped {capped}, largest {largest}"
+        );
+    }
+
+    /// The same with a caller whose clock reads are not ordered: a third of
+    /// the timer and feedback calls carry a time up to 40 ms before the
+    /// latest one. A hole that was past help at the later time can still be
+    /// worth a NAK at the earlier one; a scan of every hole sees that.
+    #[test]
+    fn matches_full_scan_model_when_time_steps_back() {
+        let (capped, largest) = random_operations(0xBACC_0000, true);
+        assert!(
+            capped > 100 && largest > 200,
+            "coverage: capped {capped}, largest {largest}"
+        );
+    }
+
+    /// Returns the number of NAK passes that hit the packet cap and the
+    /// largest table seen.
+    fn random_operations(seed_base: u64, time_steps_back: bool) -> (u32, usize) {
         let (mut capped, mut largest) = (0u32, 0usize);
         for seed in 0..40u64 {
-            let mut rng = Rng(0xD00D_0000 + seed);
+            let mut rng = Rng(seed_base + seed);
             let mut t = HoleTab::new();
             let mut m = Model::default();
             let mut k = keys(&mut rng);
@@ -528,6 +573,13 @@ mod tests {
             for step in 0..6_000 {
                 now += rng.below(3_000);
                 largest = largest.max(t.len());
+                let call_time = |rng: &mut Rng| {
+                    if time_steps_back && rng.below(3) == 0 {
+                        now - rng.below(40_000)
+                    } else {
+                        now
+                    }
+                };
                 // Alternate growth and drain so the table gets large and
                 // stale heap entries pile up, then empties again.
                 let grow = (step / 750) % 2 == 0;
@@ -588,20 +640,23 @@ mod tests {
                     }
                     // Timer: is a NAK due, and when is the next one?
                     75..=86 => {
-                        let want = m.min_due(now, &k);
-                        assert_eq!(t.peek_min_due(now, &k), want, "peek seed {seed}");
-                        assert_eq!(t.min_due_at(now, &k), want, "seed {seed}");
-                        assert_eq!(t.peek_min_due(now, &k), want, "peek after refresh");
+                        let at = call_time(&mut rng);
+                        let want = m.min_due(at, &k);
+                        assert_eq!(t.peek_min_due(at, &k), want, "peek seed {seed}");
+                        assert_eq!(t.min_due_at(at, &k), want, "seed {seed}");
+                        assert_eq!(t.peek_min_due(at, &k), want, "peek after refresh");
                     }
                     // Feedback with NAKs.
                     87..=96 => {
-                        let want = m.nak_pass(now, &k, packets, per);
-                        let got = tab_nak_pass(&mut t, now, &k, packets, per);
+                        let at = call_time(&mut rng);
+                        let want = m.nak_pass(at, &k, packets, per);
+                        let got = tab_nak_pass(&mut t, at, &k, packets, per);
                         assert_eq!(got, want, "seed {seed}");
                         if got.len() == packets && got[packets - 1].len() == per {
                             capped += 1;
                         }
-                        assert_eq!(t.min_due_at(now, &k), m.min_due(now, &k));
+                        assert_eq!(t.min_due_at(at, &k), m.min_due(at, &k));
+                        assert_eq!(t.peek_min_due(now, &k), m.min_due(now, &k));
                     }
                     // RTT estimate moved.
                     97..=98 => k = keys(&mut rng),
@@ -624,10 +679,7 @@ mod tests {
             }
             assert_same(&t, &m);
         }
-        assert!(
-            capped > 100 && largest > 200,
-            "coverage: capped {capped}, largest {largest}"
-        );
+        (capped, largest)
     }
 
     #[test]
