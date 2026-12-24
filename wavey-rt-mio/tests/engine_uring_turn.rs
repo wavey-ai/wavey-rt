@@ -637,6 +637,46 @@ fn a_long_pass_does_not_push_the_deadline_back() {
     }
 }
 
+/// A pass that takes longer than the latency budget (many sessions, a
+/// preempted thread) still sends all it has sealed: the budget counts the
+/// time a datagram waits for a full socket, and nothing has waited here.
+#[test]
+fn a_pass_longer_than_the_latency_budget_sheds_nothing() {
+    // Not a whole number of batches (64 datagrams): the pass must end with
+    // some staged that only the turn's own submit sends.
+    const SESSIONS: u32 = 390;
+    for io in backends() {
+        let sink = std::net::UdpSocket::bind(ANY).unwrap();
+        let mut eng = open(io);
+        let ids: Vec<u32> = (0..SESSIONS)
+            .map(|k| {
+                let cfg = SessionConfig {
+                    peer_conn_id: 0x4000_0001 + k,
+                    crypto: Some(wavey_rt_core::SessionCrypto::from_keys([1; 32], [2; 32])),
+                    max_bw_bps: 0,
+                    latency_us: 200,
+                    ..session_cfg()
+                };
+                eng.add_session(sink.local_addr().unwrap(), cfg, None)
+            })
+            .collect();
+        for frame in 0..5u32 {
+            let now = Instant::now();
+            for &id in &ids {
+                eng.send_frame(now, id, frame, Priority::Ref, &[7; 6000])
+                    .expect("frame queued");
+            }
+            let now = Instant::now();
+            eng.turn(now, Some(now)).unwrap();
+            let shed: u64 = ids.iter().map(|&id| eng.stats(id).unwrap().wire_dropped).sum();
+            if cfg!(target_os = "linux") {
+                assert_eq!(shed, 0, "{io:?}, frame {frame}, turn of {:?}", now.elapsed());
+            }
+        }
+        assert!(eng.io_stats().send_packets >= u64::from(SESSIONS) * 5, "{io:?}");
+    }
+}
+
 /// Many sessions to one host whose path refuses GSO trains (a tunnel, a
 /// small MTU) cost only that host its trains, on either backend. Needs
 /// `ip` and `CAP_NET_ADMIN` to give a loopback address a small MTU.
