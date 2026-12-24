@@ -402,3 +402,119 @@ fn duplicate_hellos_in_one_burst_create_one_session() {
     assert!(fake.recv(&mut buf).is_ok());
     assert_eq!(lst.io_stats().hello_accepted, 1);
 }
+
+/// Retransmitted hellos of sessions that already exist are answered from
+/// the session's cached reply, with the handshake work after the turn's
+/// media: one ServerHello per session and turn however many copies came,
+/// at most 64 per turn in all (one batched send), the rest left to the
+/// callers' 50 ms retry.
+#[test]
+fn duplicate_hellos_get_one_reply_per_session_and_a_bounded_number_per_turn() {
+    let poll = Poll::new().unwrap();
+    let mut lst =
+        Engine::bind(poll.registry(), LISTENER, ANY.parse().unwrap(), false).unwrap();
+    lst.set_listen_config(session_cfg());
+    // 72 callers: more than one turn answers, and few enough that their
+    // datagrams fit a default-size socket buffer in one burst.
+    const N: usize = 72;
+    let hellos = capture_hellos(N);
+    let client = std::net::UdpSocket::bind(ANY).unwrap();
+    client.set_nonblocking(true).unwrap();
+    let dst = lst.local_addr();
+    let replies = |client: &std::net::UdpSocket| {
+        std::thread::sleep(Duration::from_millis(20));
+        let mut ids = Vec::new();
+        let mut buf = [0u8; 2048];
+        while let Ok(n) = client.recv(&mut buf) {
+            assert!(n > 8);
+            ids.push(u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]));
+        }
+        ids
+    };
+    for h in &hellos {
+        client.send_to(h, dst).unwrap();
+    }
+    drain_handshakes(&mut lst, 8);
+    assert_eq!(lst.io_stats().hello_accepted, N as u64);
+    // Each ServerHello names its caller: the order of the first answers.
+    let order = replies(&client);
+    assert_eq!(order.len(), N);
+
+    // Five copies each of three sessions' hellos, read in one pass.
+    for _ in 0..5 {
+        for h in &hellos[..3] {
+            client.send_to(h, dst).unwrap();
+        }
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let before = lst.io_stats();
+    lst.service(Instant::now()).unwrap();
+    let st = lst.io_stats();
+    assert_eq!(st.recv_packets - before.recv_packets, 15);
+    let mut got = replies(&client);
+    got.sort_unstable();
+    let mut want = order[..3].to_vec();
+    want.sort_unstable();
+    assert_eq!(got, want, "one reply per session, not one per copy");
+    assert_eq!(st.hello_reanswered - before.hello_reanswered, 3);
+    assert_eq!(st.hello_reply_dropped, 0);
+    assert_eq!(st.hello_accepted, N as u64);
+
+    // Every caller retransmits at once: 64 answers in this pass.
+    for h in &hellos {
+        client.send_to(h, dst).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let before = lst.io_stats();
+    lst.service(Instant::now()).unwrap();
+    let st = lst.io_stats();
+    assert_eq!(st.recv_packets - before.recv_packets, N as u64);
+    assert_eq!(st.hello_reanswered - before.hello_reanswered, 64);
+    assert_eq!(st.hello_reply_dropped - before.hello_reply_dropped, N as u64 - 64);
+    assert_eq!(st.send_packets - before.send_packets, 64);
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(st.send_syscalls - before.send_syscalls, 1, "one sendmmsg");
+    }
+    assert_eq!(replies(&client), order[..64], "the first 64 to arrive, in order");
+    // Nothing is owed after the pass; the others retry and are answered.
+    assert_ne!(lst.next_timeout(Instant::now()), Some(Duration::ZERO));
+    for h in &hellos[64..] {
+        client.send_to(h, dst).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    lst.service(Instant::now()).unwrap();
+    assert_eq!(replies(&client), order[64..]);
+    assert_eq!(lst.io_stats().hello_accepted, N as u64, "no session was made twice");
+}
+
+/// A turn that accepts more sessions than the outbox holds sends its
+/// ServerHellos in batches, not one system call each.
+#[test]
+fn accept_burst_sends_its_replies_in_batches() {
+    let poll = Poll::new().unwrap();
+    let mut cfg = EngineConfig::default();
+    cfg.handshakes_per_turn = u32::MAX;
+    cfg.handshake_budget_us = u32::MAX;
+    let mut lst = Engine::bind_with(poll.registry(), LISTENER, ANY.parse().unwrap(), &cfg).unwrap();
+    lst.set_listen_config(session_cfg());
+    let hellos = capture_hellos(80);
+    let client = std::net::UdpSocket::bind(ANY).unwrap();
+    for h in &hellos {
+        client.send_to(h, lst.local_addr()).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    lst.service(Instant::now()).unwrap();
+    let st = lst.io_stats();
+    assert_eq!(st.hello_accepted, 80);
+    assert_eq!(st.send_packets, 80);
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(st.send_syscalls, 2, "64 + 16: {st:?}");
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    client.set_nonblocking(true).unwrap();
+    let mut replies = 0;
+    while client.recv(&mut [0u8; 2048]).is_ok() {
+        replies += 1;
+    }
+    assert_eq!(replies, 80);
+}

@@ -146,6 +146,11 @@ struct SlotEntry {
     is_caller: bool,
     last_hs_us: u64,
     hs_sent_ts32: u32,
+    /// Listener side: the timestamp of the newest retransmitted ClientHello
+    /// this turn read for the session; its ServerHello echoes it.
+    hs_reply_ts32: u32,
+    /// An entry for this slot is in `Engine::hello_replies`.
+    hs_reply_due: bool,
     /// Ephemeral caller hybrid X25519 + ML-KEM-768 keypair (dropped once handshake finishes).
     hybrid_kp: Option<Box<HybridKeypair>>,
     /// Cached server `(x25519_pub, mlkem768_ct)` for idempotent ServerHello replies.
@@ -178,6 +183,8 @@ impl SlotEntry {
             is_caller: false,
             last_hs_us: 0,
             hs_sent_ts32: 0,
+            hs_reply_ts32: 0,
+            hs_reply_due: false,
             hybrid_kp: None,
             server_pqc: None,
             session: None,
@@ -196,6 +203,7 @@ impl SlotEntry {
         self.peer = peer;
         self.hybrid_kp = None;
         self.server_pqc = None;
+        self.hs_reply_due = false;
         self.sent = 0;
         self.dropped = 0;
         self.rejected = 0;
@@ -234,6 +242,10 @@ pub struct Engine {
     hello_fifo: VecDeque<HelloKey>,
     /// Worker results taken from the inbox, not yet installed.
     hello_done: VecDeque<HelloDone>,
+    /// Sessions whose caller retransmitted its ClientHello this turn, with
+    /// the address to answer: one entry per session, at most
+    /// `HELLO_REPLIES_PER_TURN`. Emptied by every `service` call.
+    hello_replies: Vec<(u32, SocketAddr)>,
     hello_worker: Option<(HandshakeWorker, Arc<HelloInbox>)>,
     /// The worker's inbox was busy this turn: come straight back.
     hello_poll_again: bool,
@@ -281,6 +293,10 @@ struct HelloStats {
     offloaded: u64,
     dropped: u64,
     rejected: u64,
+    reanswered: u64,
+    reply_dropped: u64,
+    slice_max: Duration,
+    one_max: Duration,
 }
 
 /// Value of `Engine::hello_index`: the lowest slot with this key, and how
@@ -887,6 +903,12 @@ fn open_socket(
 /// when its caller retries (the pool is gone or far behind).
 const HELLO_WORKER_PATIENCE_US: u64 = 1_000_000;
 
+/// Most sessions whose retransmitted ClientHello one `service` call
+/// answers: one outbox, so one batched send. Each answer is a copy of the
+/// session's cached ServerHello (no key exchange); a caller left out is
+/// answered when it retries 50 ms later.
+const HELLO_REPLIES_PER_TURN: usize = batch::BATCH;
+
 /// The same auto traits on every target (see `batch` for the socket types).
 const _: fn() = || {
     fn send_and_sync<T: Send + Sync>() {}
@@ -1004,6 +1026,20 @@ pub struct EngineStats {
     pub hello_rejected: u64,
     /// ClientHellos waiting right now (queued or with the worker).
     pub hello_pending: u64,
+    /// ServerHellos sent again for a retransmitted ClientHello of a session
+    /// that already exists (one per session and turn, however many copies
+    /// of the hello that turn read).
+    pub hello_reanswered: u64,
+    /// Such retransmitted ClientHellos left unanswered because the turn had
+    /// already answered 64 sessions; the caller's next retry is answered.
+    pub hello_reply_dropped: u64,
+    /// Longest handshake phase of one `service` call, in microseconds of
+    /// wall clock (key exchanges and session set-up; time the thread was
+    /// descheduled counts). At most [`EngineConfig::handshake_budget_us`]
+    /// plus one handshake, that is `hello_one_max_us`.
+    pub hello_slice_max_us: u64,
+    /// Longest single handshake within such a phase (same clock).
+    pub hello_one_max_us: u64,
     /// Datagrams this engine read for another shard of its [`ShardGroup`]
     /// and handed over (zero while the kernel steers correctly).
     pub shard_forwarded: u64,
@@ -1190,6 +1226,7 @@ impl Engine {
             hello_pending: HashMap::new(),
             hello_fifo: VecDeque::new(),
             hello_done: VecDeque::new(),
+            hello_replies: Vec::new(),
             hello_worker: None,
             hello_poll_again: false,
             hello_per_turn: config.handshakes_per_turn.max(1),
@@ -1304,6 +1341,10 @@ impl Engine {
             hello_dropped: self.hello_stats.dropped,
             hello_rejected: self.hello_stats.rejected,
             hello_pending: self.hello_pending.len() as u64,
+            hello_reanswered: self.hello_stats.reanswered,
+            hello_reply_dropped: self.hello_stats.reply_dropped,
+            hello_slice_max_us: self.hello_stats.slice_max.as_micros() as u64,
+            hello_one_max_us: self.hello_stats.one_max.as_micros() as u64,
             shard_forwarded: self.shard.as_ref().map_or(0, |l| l.forwarded),
             shard_received: self.shard.as_ref().map_or(0, |l| l.received),
             shard_dropped: self.shard.as_ref().map_or(0, |l| l.dropped),
@@ -1716,6 +1757,10 @@ impl Engine {
                 self.unindex_listener(idx, peer, peer_id);
             }
             self.slots[idx].queued = false;
+            if std::mem::take(&mut self.slots[idx].hs_reply_due) {
+                // Only when a pass ended early with an answer still owed.
+                self.hello_replies.retain(|&(i, _)| i as usize != idx);
+            }
             self.slots[idx].session = None;
             if self.overrides.get(&conn_id) == Some(&(idx as u32)) {
                 // Another session given the same id takes over, lowest first.
@@ -1894,14 +1939,18 @@ impl Engine {
 
     /// Queues a handshake datagram behind the media already staged, so it
     /// leaves in the same `sendmmsg` as the rest of this turn's output.
+    /// Best effort, like every handshake send: the peer retries.
     fn queue_hello(&mut self, now: u64, dst: SocketAddr, bytes: &[u8]) {
         if self.outbox.full() {
-            // No room this turn: send it directly rather than delay it.
-            self.sender.stats.syscalls += 1;
-            if self.sock.send_to(bytes, dst).is_ok() {
-                self.sender.stats.packets += 1;
+            // Make room with one batched send of what is queued, rather
+            // than a system call for this datagram alone.
+            if !self.blocked {
+                let _ = self.flush_pending(now);
             }
-            return;
+            if self.outbox.full() {
+                // The socket is blocked: a direct send would be refused too.
+                return;
+            }
         }
         let p = self.outbox.slot();
         p.bytes[..bytes.len()].copy_from_slice(bytes);
@@ -2108,11 +2157,50 @@ impl Engine {
         self.hello_stats.accepted += 1;
     }
 
-    /// Handshake work for this turn, after the turn's media: worker results
-    /// first (cheap), then queued hellos, until the count or time budget is
-    /// spent. Whatever remains makes `next_timeout` return zero.
+    /// Answers the retransmitted ClientHellos this turn read for sessions
+    /// that exist: a copy of each session's ServerHello, no key exchange.
+    /// Bounded by `HELLO_REPLIES_PER_TURN`.
+    fn send_hello_replies(&mut self, now_us: u64) {
+        let mut due = std::mem::take(&mut self.hello_replies);
+        for &(idx, to) in &due {
+            let e = &mut self.slots[idx as usize];
+            if !std::mem::take(&mut e.hs_reply_due) {
+                continue;
+            }
+            let Some(sess) = e.session.as_ref() else {
+                continue;
+            };
+            let (cfg, ts) = (sess.config(), e.hs_reply_ts32);
+            if let Some((srv_x, ct)) = e.server_pqc.as_ref() {
+                let buf = server_hello_pqc(cfg, ts, srv_x, ct);
+                self.queue_hello(now_us, to, &buf);
+            } else {
+                let buf = hello(cfg, HandshakeKind::ServerHello, ts);
+                self.queue_hello(now_us, to, &buf);
+            }
+            self.hello_stats.reanswered += 1;
+        }
+        due.clear();
+        self.hello_replies = due;
+    }
+
+    /// Handshake work for this turn, after the turn's media: answers to
+    /// retransmitted hellos (copies, bounded by count), then worker results
+    /// (cheap) and queued hellos, until the count or time budget is spent.
+    /// Whatever remains makes `next_timeout` return zero.
+    ///
+    /// The clock is read once after each handshake, and that reading is
+    /// both the end of the handshake and the "time spent" the next one is
+    /// admitted on. So for every turn: phase length = time spent when the
+    /// last handshake was admitted (under the budget, or zero for the
+    /// first) + that handshake's length. `hello_slice_max_us <=
+    /// handshake_budget_us + hello_one_max_us` therefore holds exactly,
+    /// whatever the scheduler does to the thread.
     fn run_handshakes(&mut self, now_us: u64) {
         self.hello_poll_again = false;
+        if !self.hello_replies.is_empty() {
+            self.send_hello_replies(now_us);
+        }
         if let Some((_, inbox)) = self.hello_worker.as_ref() {
             if inbox.ready.swap(false, Ordering::AcqRel) {
                 // Never wait for a worker that is mid-push: look again on
@@ -2132,9 +2220,10 @@ impl Engine {
         }
         let started = Instant::now();
         let budget = Duration::from_micros(self.hello_budget_us.into());
+        let mut spent = Duration::ZERO;
         let mut n = 0u32;
         loop {
-            if n >= self.hello_per_turn || (n != 0 && started.elapsed() >= budget) {
+            if n >= self.hello_per_turn || (n != 0 && spent >= budget) {
                 self.hello_stats.deferred +=
                     u64::from(!(self.hello_done.is_empty() && self.hello_fifo.is_empty()));
                 break;
@@ -2162,21 +2251,27 @@ impl Engine {
                     continue;
                 };
                 let pqc = match p.ek.as_deref() {
-                    Some(ek) => match hybrid_encapsulate(&p.client_x, ek, None) {
-                        Some((srv_x, ct, crypto)) => Some((srv_x, Box::new(ct), crypto)),
-                        None => {
-                            self.hello_stats.rejected += 1;
-                            n += 1;
-                            continue;
-                        }
-                    },
-                    None => None,
+                    Some(ek) => hybrid_encapsulate(&p.client_x, ek, None)
+                        .map(|(srv_x, ct, crypto)| Some((srv_x, Box::new(ct), crypto))),
+                    None => Some(None),
                 };
-                self.accept_hello(now_us, key, p.latency_us, p.echo_ts32, pqc);
+                match pqc {
+                    Some(pqc) => self.accept_hello(now_us, key, p.latency_us, p.echo_ts32, pqc),
+                    None => self.hello_stats.rejected += 1,
+                }
             } else {
                 break;
             }
             n += 1;
+            let now = started.elapsed();
+            let one = now.saturating_sub(spent);
+            if one > self.hello_stats.one_max {
+                self.hello_stats.one_max = one;
+            }
+            spent = now;
+        }
+        if spent > self.hello_stats.slice_max {
+            self.hello_stats.slice_max = spent;
         }
         if self.hello_fifo.is_empty() && self.hello_fifo.capacity() > 256 {
             // Give the storm's queue memory back.
@@ -2279,19 +2374,22 @@ impl Engine {
                         return;
                     }
                     if let Some(at) = self.hello_index.get(&(from, hs.peer_conn_id)) {
-                        let e = &self.slots[at.slot as usize];
-                        let existing_cfg = e.session.as_ref().unwrap().config();
-                        if let Some((srv_x, ct)) = e.server_pqc.as_ref() {
-                            let buf =
-                                server_hello_pqc(existing_cfg, common.timestamp_us, srv_x, ct);
-                            self.queue_hello(now_us, from, &buf);
-                        } else {
-                            let buf = hello(
-                                existing_cfg,
-                                HandshakeKind::ServerHello,
-                                common.timestamp_us,
-                            );
-                            self.queue_hello(now_us, from, &buf);
+                        // A retransmit for a session that exists. Nothing
+                        // is built here, inside the receive drain: the
+                        // session is noted as owing its caller a
+                        // ServerHello, which `run_handshakes` sends after
+                        // this turn's media. Further copies in the same
+                        // turn only refresh the timestamp to echo.
+                        let idx = at.slot;
+                        let e = &mut self.slots[idx as usize];
+                        e.hs_reply_ts32 = common.timestamp_us;
+                        if !e.hs_reply_due {
+                            if self.hello_replies.len() < HELLO_REPLIES_PER_TURN {
+                                e.hs_reply_due = true;
+                                self.hello_replies.push((idx, from));
+                            } else {
+                                self.hello_stats.reply_dropped += 1;
+                            }
                         }
                         return;
                     }
@@ -2566,6 +2664,7 @@ impl Engine {
             || self.hello_poll_again
             || !self.hello_fifo.is_empty()
             || !self.hello_done.is_empty()
+            || !self.hello_replies.is_empty()
         {
             return Some(Duration::ZERO);
         }
