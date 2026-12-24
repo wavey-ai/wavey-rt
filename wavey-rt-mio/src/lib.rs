@@ -773,8 +773,9 @@ pub struct SocketTuning {
     /// Send buffer the OS granted, likewise.
     pub send_buffer: usize,
     /// What the engine asked for ([`DEFAULT_UDP_BUF_BYTES`]). On Linux the
-    /// grant is capped by `net.core.rmem_max` / `wmem_max` unless the
-    /// process has `CAP_NET_ADMIN`.
+    /// receive grant is capped by `net.core.rmem_max` unless the process
+    /// has `CAP_NET_ADMIN`; the send grant is capped by `wmem_max` unless
+    /// it also set [`EngineConfig::force_send_buffer`].
     pub requested_buffer: usize,
     /// `SO_BUSY_POLL` in microseconds (0: off or not supported).
     pub busy_poll_us: u32,
@@ -811,12 +812,17 @@ fn open_socket(
             let _ = s2.set_reuse_port(true);
         }
     }
-    // With CAP_NET_ADMIN, Linux grants the full size whatever rmem_max and
-    // wmem_max say; otherwise the ladder below applies.
+    // With CAP_NET_ADMIN, Linux grants the full receive size whatever
+    // rmem_max says (and the send size past wmem_max, only if the
+    // configuration asks for it); otherwise the ladder below applies.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let (rcv_forced, snd_forced) = {
         use std::os::fd::AsRawFd;
-        batch::force_buffer_sizes(s2.as_raw_fd(), DEFAULT_UDP_BUF_BYTES)
+        batch::force_buffer_sizes(
+            s2.as_raw_fd(),
+            DEFAULT_UDP_BUF_BYTES,
+            config.force_send_buffer,
+        )
     };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let (rcv_forced, snd_forced) = (false, false);
@@ -960,6 +966,16 @@ pub struct EngineConfig {
     /// owning engine (`SO_ATTACH_REUSEPORT_CBPF`). Default true; false
     /// keeps the engines' own forwarding only (for tests and comparison).
     pub shard_kernel_steering: bool,
+    /// With `CAP_NET_ADMIN` on Linux, raise the send buffer past
+    /// `net.core.wmem_max` to [`DEFAULT_UDP_BUF_BYTES`] as well
+    /// (`SO_SNDBUFFORCE`). Default false: the send buffer then stays within
+    /// `wmem_max`, the operator's limit. A send buffer of tens of megabytes
+    /// almost never reports "would block", so on a slow or shaped egress
+    /// the kernel queues media that is already late instead of pushing back
+    /// on the engine (which sheds what has waited its latency budget, 100
+    /// ms at most). The receive buffer is always raised where allowed: its
+    /// job is to absorb bursts while the loop is busy.
+    pub force_send_buffer: bool,
     /// Linux `SO_BUSY_POLL` in microseconds: an empty receive call polls
     /// the network device queue itself for up to this long instead of
     /// waiting for the interrupt. Lower receive latency for more CPU, on a
@@ -980,6 +996,7 @@ impl Default for EngineConfig {
             handshake_budget_us: 250,
             handshake_queue: 1_024,
             shard_kernel_steering: true,
+            force_send_buffer: false,
             busy_poll_us: 0,
             tos: None,
         }

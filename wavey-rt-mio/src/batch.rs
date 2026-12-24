@@ -473,15 +473,16 @@ fn set_socket_int(fd: std::os::fd::RawFd, name: libc::c_int, value: libc::c_int)
     }
 }
 
-/// Sets `SO_RCVBUF` and `SO_SNDBUF` to `bytes` past the `rmem_max` /
-/// `wmem_max` limits (`SO_RCVBUFFORCE` / `SO_SNDBUFFORCE`), which needs
-/// `CAP_NET_ADMIN`. Returns which of the two (receive, send) took effect.
+/// Sets `SO_RCVBUF` and, when `send` is set, `SO_SNDBUF` to `bytes` past
+/// the `rmem_max` / `wmem_max` limits (`SO_RCVBUFFORCE` /
+/// `SO_SNDBUFFORCE`), which needs `CAP_NET_ADMIN`. Returns which of the
+/// two (receive, send) took effect.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn force_buffer_sizes(fd: std::os::fd::RawFd, bytes: usize) -> (bool, bool) {
+pub fn force_buffer_sizes(fd: std::os::fd::RawFd, bytes: usize, send: bool) -> (bool, bool) {
     let bytes = bytes.min(libc::c_int::MAX as usize / 2) as libc::c_int;
     (
         set_socket_int(fd, libc::SO_RCVBUFFORCE, bytes).is_ok(),
-        set_socket_int(fd, libc::SO_SNDBUFFORCE, bytes).is_ok(),
+        send && set_socket_int(fd, libc::SO_SNDBUFFORCE, bytes).is_ok(),
     )
 }
 

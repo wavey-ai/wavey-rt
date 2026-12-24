@@ -1001,12 +1001,63 @@ fn privileged_socket_options_apply_when_allowed() {
     let eng = Engine::bind_with(poll.registry(), Token(1), ANY.parse().unwrap(), &cfg).unwrap();
     let t = eng.socket_tuning();
     println!("may_force={may_force} may_busy_poll={may_busy_poll} {t:?}");
+    // What a plain SO_SNDBUF request for the same size is granted here:
+    // the request clamped to net.core.wmem_max (the sysctl itself cannot
+    // be read inside a container's network namespace).
+    let unforced_send = {
+        let plain = std::net::UdpSocket::bind(ANY).unwrap();
+        let want = t.requested_buffer as libc::c_int;
+        let mut got: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: both option values are live `c_int`s of the length passed.
+        unsafe {
+            assert_eq!(
+                libc::setsockopt(
+                    plain.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw const want).cast(),
+                    len,
+                ),
+                0
+            );
+            assert_eq!(
+                libc::getsockopt(
+                    plain.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw mut got).cast(),
+                    &raw mut len,
+                ),
+                0
+            );
+        }
+        got as usize / 2
+    };
+    println!("unforced send buffer here: {unforced_send}");
     if may_force {
         assert_eq!(t.recv_buffer, t.requested_buffer);
-        assert_eq!(t.send_buffer, t.requested_buffer);
         assert!(!t.recv_buffer_is_small());
+        // The send buffer stays within the operator's wmem_max unless the
+        // configuration asks for more: a send buffer of tens of megabytes
+        // would queue late media in the kernel instead of pushing back.
+        assert_eq!(t.send_buffer, unforced_send, "{t:?}");
+        let mut big = cfg.clone();
+        big.force_send_buffer = true;
+        let forced =
+            Engine::bind_with(poll.registry(), Token(5), ANY.parse().unwrap(), &big).unwrap();
+        let f = forced.socket_tuning();
+        println!("force_send_buffer: {f:?}");
+        assert_eq!(f.send_buffer, f.requested_buffer);
+        assert_eq!(f.recv_buffer, f.requested_buffer);
     } else {
         assert!(t.recv_buffer > 0 && t.send_buffer > 0);
+        // Asking without the privilege changes nothing.
+        let mut big = cfg.clone();
+        big.force_send_buffer = true;
+        let same =
+            Engine::bind_with(poll.registry(), Token(5), ANY.parse().unwrap(), &big).unwrap();
+        assert_eq!(same.socket_tuning(), t);
     }
     assert_eq!(t.busy_poll_us, if may_busy_poll { 50 } else { 0 });
     // Every shard of a group gets the same treatment.
