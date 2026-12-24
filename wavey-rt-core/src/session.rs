@@ -142,6 +142,9 @@ impl SlabRing {
 pub const MAX_DATAGRAM_LEN: usize = MEDIA_HDR_LEN + MAX_SYMBOL_LEN + AEAD_TAG_LEN;
 /// Full feedback cadence (µs).
 const FEEDBACK_INTERVAL_US: u64 = 10_000;
+/// An RTT echo for a packet last transmitted this long ago (µs) or longer is
+/// not a sample.
+const ECHO_MAX_RTT_US: u64 = 10_000_000;
 /// Fast feedback every N packets received.
 const FAST_FEEDBACK_PKTS: u32 = 64;
 /// Frame tail grace period before declaring trailing fragments missing (µs).
@@ -526,6 +529,102 @@ struct SharedRun {
     last_seq: u32,
     /// Every packet so far is exactly `stride` long (another may be appended).
     full: bool,
+}
+
+/// Last transmission times of packets that age reclaim released while an RTT
+/// echo could still name them (see `Session::reclaim_send_by_age`).
+///
+/// Stored as runs of consecutive sequence numbers that left at the same
+/// instant, 16 bytes a run: a burst flushed in one call is one entry. Empty,
+/// and never allocated, unless a peer has stayed silent past the keep time.
+struct EchoMemo {
+    /// `(first_seq, packets, tx_us)`, ascending in sequence.
+    runs: VecDeque<(u32, u32, u64)>,
+}
+
+impl EchoMemo {
+    const fn new() -> Self {
+        Self {
+            runs: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Packets remembered.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.runs.iter().map(|r| r.1 as usize).sum()
+    }
+
+    /// Records that `seq` last left at `tx_us`. Sequence numbers arrive in
+    /// ascending order. Nothing `span` or more sequence numbers older than
+    /// `seq` is kept: the ring could not have held both.
+    fn push(&mut self, seq: u32, tx_us: u64, span: u32) {
+        while let Some(&mut (first, ref mut n, _)) = self.runs.front_mut() {
+            let behind = seq.wrapping_sub(first);
+            if behind < span {
+                break;
+            }
+            // Keep the part of the run that is still within `span` of `seq`.
+            let drop = (behind - span + 1).min(*n);
+            if drop < *n {
+                *n -= drop;
+                self.runs.front_mut().unwrap().0 = first.wrapping_add(drop);
+                break;
+            }
+            self.runs.pop_front();
+        }
+        match self.runs.back_mut() {
+            Some((first, n, tx)) if *tx == tx_us && first.wrapping_add(*n) == seq => *n += 1,
+            _ => self.runs.push_back((seq, 1, tx_us)),
+        }
+    }
+
+    /// When `seq` last left, if it is remembered.
+    fn tx_us(&self, seq: u32) -> Option<u64> {
+        let front = self.runs.front()?.0;
+        let off = seq.wrapping_sub(front);
+        // The last run that starts at or before `seq`.
+        let after = self.runs.partition_point(|r| r.0.wrapping_sub(front) <= off);
+        let &(first, n, tx_us) = self.runs.get(after.checked_sub(1)?)?;
+        (seq.wrapping_sub(first) < n).then_some(tx_us)
+    }
+
+    /// Forgets every packet below `floor` (they have been acknowledged).
+    fn drop_below(&mut self, floor: u32) {
+        while let Some(&(first, n, _)) = self.runs.front() {
+            if !seq_lt(first, floor) {
+                break;
+            }
+            let acked = floor.wrapping_sub(first);
+            if acked < n {
+                let front = self.runs.front_mut().unwrap();
+                front.0 = floor;
+                front.1 = n - acked;
+                break;
+            }
+            self.runs.pop_front();
+        }
+    }
+
+    /// Forgets packets that left `max_age_us` or longer before `now_us`.
+    fn expire(&mut self, now_us: u64, max_age_us: u64) {
+        while self
+            .runs
+            .front()
+            .is_some_and(|r| now_us.saturating_sub(r.2) >= max_age_us)
+        {
+            self.runs.pop_front();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.runs.clear();
+    }
 }
 
 /// Storage for one 64-slot span of the send ring. Both halves are absent while
@@ -950,6 +1049,13 @@ pub struct Session {
     /// Earliest time the oldest sent packet can age out of the ring without
     /// an acknowledgement; see `reclaim_send_by_age`.
     snd_reclaim_at_us: u64,
+    /// Sequence numbers just below `snd_first` that age reclaim released and
+    /// that ring-full reclaim alone would still hold: they still count
+    /// against the ring's capacity. Zero unless the peer has been silent for
+    /// longer than the keep time; see `reclaim_send_by_age`.
+    snd_aged: u32,
+    /// When those packets last left, for RTT echoes that may still name them.
+    snd_echo_memo: EchoMemo,
     /// Direct ARQ retransmit queue `(due_us, seq, priority)`.
     snd_rexmit: VecDeque<(u64, u32, Priority)>,
     /// Last-chance copy queue `(due_us, seq, priority)`.
@@ -1076,6 +1182,8 @@ impl Session {
             snd_next_new: 0,
             snd_next_seq: 0,
             snd_reclaim_at_us: 0,
+            snd_aged: 0,
+            snd_echo_memo: EchoMemo::new(),
             snd_rexmit: VecDeque::new(),
             snd_copies: VecDeque::new(),
             snd_reactive_repairs: VecDeque::new(),
@@ -1317,7 +1425,7 @@ impl Session {
         if frag_count > u16::MAX as usize {
             return None;
         }
-        let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
+        let used = self.snd_used();
         if used + frag_count >= self.ring_slots {
             // Reclaim any packets older than 2x latency before refusing.
             self.reclaim_expired_send(now_us);
@@ -1384,7 +1492,7 @@ impl Session {
         if frag_idx >= frag_count {
             return Err(SendError::InvalidFragment);
         }
-        let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
+        let used = self.snd_used();
         if used + 1 >= self.ring_slots {
             self.reclaim_expired_send(now_us);
             if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.ring_slots {
@@ -1449,7 +1557,7 @@ impl Session {
         if frag_count > u16::MAX as usize {
             return None;
         }
-        let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
+        let used = self.snd_used();
         if used + frag_count >= self.ring_slots {
             self.reclaim_expired_send(now_us);
             let used2 = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
@@ -1542,7 +1650,7 @@ impl Session {
         if frag_idx >= frag_count {
             return Err(SendError::InvalidFragment);
         }
-        let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
+        let used = self.snd_used();
         if used + 1 >= self.ring_slots {
             self.reclaim_expired_send(now_us);
             if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.ring_slots {
@@ -1582,6 +1690,76 @@ impl Session {
             self.snd_first = self.snd_first.wrapping_add(1);
         }
         self.snd.release_runs(self.snd_first);
+        // Whatever age reclaim released earlier is older than all of that:
+        // this pass releases those packets too, and their echoes with them.
+        self.snd_aged = 0;
+        self.snd_echo_memo.clear();
+    }
+
+    /// Slots in use as the ring-full test counts them: everything from the
+    /// floor to the newest queued packet, plus what age reclaim has already
+    /// released but ring-full reclaim alone would still hold. Counting those
+    /// keeps the ring filling, and `reclaim_expired_send` running, at exactly
+    /// the calls where they would without age reclaim.
+    #[inline]
+    fn snd_used(&self) -> usize {
+        self.snd_next_seq
+            .wrapping_sub(self.snd_first)
+            .wrapping_add(self.snd_aged) as usize
+    }
+
+    /// The last transmission time of `seq` if age reclaim released it while an
+    /// RTT echo could still name it.
+    #[cold]
+    #[inline(never)]
+    fn released_echo_tx_us(&self, seq: u32) -> Option<u64> {
+        self.snd_echo_memo.tx_us(seq)
+    }
+
+    /// Applies a cumulative ACK to the packets age reclaim released
+    /// (`snd_aged != 0`): the floor they are counted from moves as
+    /// `snd_first` does on an ACK, to `ack_seq` but not past the first
+    /// unsent packet, and what it passes is forgotten.
+    #[cold]
+    #[inline(never)]
+    fn ack_aged(&mut self, ack_seq: u32) {
+        let floor = self.snd_first.wrapping_sub(self.snd_aged);
+        if seq_lt(floor, ack_seq) {
+            let acked = ack_seq
+                .wrapping_sub(floor)
+                .min(self.snd_next_new.wrapping_sub(floor));
+            self.snd_aged = self.snd_aged.saturating_sub(acked);
+            self.snd_echo_memo.drop_below(floor.wrapping_add(acked));
+        }
+    }
+
+    /// How many of the `in_window` sent packets, counted from `snd_first`, the
+    /// sender itself can no longer transmit: no queued retransmission, copy or
+    /// coded repair reads them, and no tail-loss probe is armed for the newest.
+    fn snd_unqueued_prefix(&self, in_window: u32) -> u32 {
+        let first = self.snd_first;
+        let mut free = in_window;
+        for &(_, seq, _) in self.snd_rexmit.iter().chain(self.snd_copies.iter()) {
+            free = free.min(seq.wrapping_sub(first));
+        }
+        for r in self
+            .snd_reactive_repairs
+            .iter()
+            .chain(self.snd_proactive_repairs.iter())
+        {
+            let below = first.wrapping_sub(r.win_base);
+            if below == 0 || seq_lt(first, r.win_base) {
+                free = free.min(r.win_base.wrapping_sub(first));
+            } else if below < u32::from(r.win_len) {
+                // Starts below the floor and reaches past it: `emit_repair`
+                // trims the window to the floor and reads from there.
+                free = 0;
+            }
+        }
+        if free == in_window && in_window != 0 && self.snd_tail_probe_due_us().is_some() {
+            free = in_window - 1;
+        }
+        free
     }
 
     /// Releases sent packets that have aged past any use, without waiting for
@@ -1589,15 +1767,40 @@ impl Session {
     /// dead viewer, or a one-way link) pins the whole ring: its slabs, and
     /// every shared buffer its slots reference.
     ///
-    /// A packet is kept for the longest of: the ring-full bound
-    /// (`max(2 x latency, 500 ms)`), the NAK lateness limit (beyond which
-    /// `on_feedback` refuses to retransmit it), and the time its ACK and RTT
-    /// echo may still be in flight (`2 x srtt + 4 x rttvar + 50 ms`, or 3 s
-    /// while RTT is unmeasured, so a first echo on a slow link still finds
-    /// its slot). Such a packet can no longer be retransmitted, repaired or
-    /// probed, so a stream whose feedback flows sees no difference. Streams
-    /// with no latency bound (`latency_us == 0`) are left to the ring-full
-    /// path, because their FEC window is not age-bounded.
+    /// Age is counted from a packet's last transmission (first send,
+    /// retransmission, or the NAK that queued one), not from when it was
+    /// queued: a sender whose queue delay exceeds the keep time would
+    /// otherwise release every packet just after first sending it, before its
+    /// repair and its RTT echo. A packet is kept for the longest of: the
+    /// ring-full bound (`max(2 x latency, 500 ms)`), the NAK lateness limit
+    /// (beyond which `on_feedback` refuses to retransmit it), and the time its
+    /// ACK and RTT echo may still be in flight (`2 x srtt + 4 x rttvar + 50 ms`,
+    /// or 3 s while RTT is unmeasured, so a first echo on a slow link still
+    /// finds its slot). It is also kept, whatever its age, while anything the
+    /// sender has queued or armed can still transmit it: a retransmission, a
+    /// last-chance copy, a coded repair whose window covers it, or the
+    /// tail-loss probe (see `snd_unqueued_prefix`); a slow pacer delays those,
+    /// and they must find their packets when their turn comes.
+    ///
+    /// What is released is storage only (slot blocks, payload chunks, shared
+    /// buffer handles); nothing a peer can observe moves:
+    /// - Capacity. Released packets still count against the ring
+    ///   (`snd_aged`), so it fills, refuses and runs ring-full reclaim at
+    ///   exactly the calls where it would without age reclaim.
+    /// - RTT echoes. An echo may name a packet up to `ECHO_MAX_RTT_US` after
+    ///   it left, so the transmit times of released packets stay in
+    ///   `snd_echo_memo` (16 bytes a burst) until the packet is acknowledged,
+    ///   ring-full reclaim passes it, or it is too old to give a sample.
+    /// - NAKs. One for a packet this old is refused as late either way.
+    ///
+    /// Two things can still tell the difference, both needing a peer that
+    /// left a packet unacknowledged past its keep time and then returned: a
+    /// NAK for it after the RTT estimate has grown past the keep time (the
+    /// lateness limit grows with it), and a tail-loss probe that had lapsed
+    /// and is re-armed by a much smaller RTT estimate. Both would retransmit
+    /// a packet whose deadline passed long before.
+    /// Streams with no latency bound (`latency_us == 0`) are left to the
+    /// ring-full path, because their FEC window is not age-bounded.
     ///
     /// Callers gate on `now_us >= snd_reclaim_at_us`, one compare, so this
     /// runs about once per `keep` on a healthy stream.
@@ -1608,10 +1811,14 @@ impl Session {
         const MIN_KEEP_US: u64 = 500_000;
         /// Echo allowance before the first RTT sample.
         const UNMEASURED_KEEP_US: u64 = 3_000_000;
+        /// Next look while something queued still holds the oldest packet.
+        const QUEUED_RECHECK_US: u64 = 20_000;
         if self.cfg.latency_us == 0 {
             self.snd_reclaim_at_us = u64::MAX;
             return;
         }
+        // Echoes this old give no sample.
+        self.snd_echo_memo.expire(now_us, ECHO_MAX_RTT_US);
         if !self.snd.is_init() || self.snd_first == self.snd_next_new {
             // Nothing sent is waiting: whatever is sent next is younger than
             // the floor until `now + floor`.
@@ -1633,19 +1840,32 @@ impl Session {
             .max(MIN_KEEP_US)
             .max(late_limit)
             .max(echo);
+        let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
+        let free = self.snd_unqueued_prefix(in_window);
         let mut next = now_us + MIN_KEEP_US;
-        while self.snd_first != self.snd_next_new {
+        let mut released = 0u32;
+        while released < in_window {
             let idx = (self.snd_first as usize) & self.snd_mask;
-            match self.snd.get(idx) {
-                Some(slot) if now_us.saturating_sub(slot.origin_us) <= keep_us => {
-                    next = slot.origin_us.saturating_add(keep_us).saturating_add(1);
+            if let Some(slot) = self.snd.get(idx) {
+                let sent_us = slot.origin_us.max(slot.last_tx_us);
+                if now_us.saturating_sub(sent_us) <= keep_us {
+                    next = sent_us.saturating_add(keep_us).saturating_add(1);
                     break;
                 }
-                Some(_) => self.snd.clear(idx),
-                None => {}
+                if released == free {
+                    next = now_us + QUEUED_RECHECK_US;
+                    break;
+                }
+                if !slot.rexmitted() && slot.last_tx_us > 0 {
+                    let span = self.ring_slots as u32;
+                    self.snd_echo_memo.push(slot.seq, slot.last_tx_us, span);
+                }
+                self.snd.clear(idx);
             }
             self.snd_first = self.snd_first.wrapping_add(1);
+            released += 1;
         }
+        self.snd_aged += released;
         self.snd.release_runs(self.snd_first);
         self.snd_reclaim_at_us = next;
     }
@@ -3164,19 +3384,24 @@ impl Session {
         // Karn-clean wire RTT measurement using the sender's exact wire
         // departure timestamp for the echoed non-retransmitted sequence!
         let echo_seq = fb.echo_ts_us;
-        if let Some(slot) = self.snd.get((echo_seq as usize) & self.snd_mask) {
-            if slot.seq == echo_seq && !slot.rexmitted() && slot.last_tx_us > 0 {
-                let raw_rtt = now_us.saturating_sub(slot.last_tx_us);
-                if raw_rtt < 10_000_000 {
-                    let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
-                    if sample >= 50 {
-                        self.rtt.update(sample);
-                        self.paths.update_rtt(common.path_id, sample);
-                        if self.last_rtt_sync_us == 0
-                            || now_us.saturating_sub(self.last_rtt_sync_us) >= 200_000
-                        {
-                            self.queue_rtt_sync(now_us);
-                        }
+        let echo_tx_us = match self.snd.get((echo_seq as usize) & self.snd_mask) {
+            Some(slot) if slot.seq == echo_seq && !slot.rexmitted() => slot.last_tx_us,
+            Some(_) => 0,
+            // Not in the ring: released by age, if the peer was silent that long.
+            None if self.snd_echo_memo.is_empty() => 0,
+            None => self.released_echo_tx_us(echo_seq).unwrap_or(0),
+        };
+        if echo_tx_us > 0 {
+            let raw_rtt = now_us.saturating_sub(echo_tx_us);
+            if raw_rtt < ECHO_MAX_RTT_US {
+                let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
+                if sample >= 50 {
+                    self.rtt.update(sample);
+                    self.paths.update_rtt(common.path_id, sample);
+                    if self.last_rtt_sync_us == 0
+                        || now_us.saturating_sub(self.last_rtt_sync_us) >= 200_000
+                    {
+                        self.queue_rtt_sync(now_us);
                     }
                 }
             }
@@ -3189,6 +3414,9 @@ impl Session {
         // The floor stops at the first unsent sequence, so the acknowledged
         // span is `min(ack_seq, snd_next_new) - snd_first` slots, released a
         // 64-slot occupancy word at a time.
+        if self.snd_aged != 0 {
+            self.ack_aged(fb.ack_seq);
+        }
         if self.snd.is_init() && seq_lt(self.snd_first, fb.ack_seq) {
             let acked = fb
                 .ack_seq
