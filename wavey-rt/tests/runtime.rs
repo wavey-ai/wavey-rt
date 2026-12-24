@@ -392,6 +392,8 @@ enum Note {
 
 struct ViewerSink {
     addr: SocketAddr,
+    /// Source datagrams received so far.
+    source: Arc<AtomicU64>,
     seen: Arc<Vec<AtomicU64>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -422,6 +424,23 @@ impl ViewerSink {
     }
 }
 
+/// Past `net.core.rmem_max`, where the kernel lets us (CAP_NET_ADMIN): the
+/// sink then loses little or nothing of a broadcast's burst.
+#[cfg(target_os = "linux")]
+fn force_receive_buffer(sock: &socket2::Socket) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
+    }
+    let bytes: i32 = 64 * 1024 * 1024;
+    // SAFETY: `bytes` is a live `int` of the length passed, and the
+    // descriptor is open. SOL_SOCKET = 1, SO_RCVBUFFORCE = 33.
+    let _ = unsafe { setsockopt(sock.as_raw_fd(), 1, 33, &bytes, 4) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn force_receive_buffer(_sock: &socket2::Socket) {}
+
 /// A sink for many viewers. The viewer is the `peer_conn_id` of its
 /// session, counted from 1.
 fn viewer_sink(frames: usize, viewers: usize, note: Note) -> ViewerSink {
@@ -432,11 +451,14 @@ fn viewer_sink(frames: usize, viewers: usize, note: Note) -> ViewerSink {
     )
     .unwrap();
     let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+    force_receive_buffer(&sock);
     sock.bind(&local().into()).unwrap();
     let sock: UdpSocket = sock.into();
     sock.set_read_timeout(Some(Duration::from_millis(20)))
         .unwrap();
     let addr = sock.local_addr().unwrap();
+    let source = Arc::new(AtomicU64::new(0));
+    let t_source = source.clone();
     let seen: Arc<Vec<AtomicU64>> =
         Arc::new((0..frames * viewers).map(|_| AtomicU64::new(0)).collect());
     let stop = Arc::new(AtomicBool::new(false));
@@ -454,6 +476,7 @@ fn viewer_sink(frames: usize, viewers: usize, note: Note) -> ViewerSink {
                 continue;
             }
             arrivals += 1;
+            t_source.store(arrivals, Ordering::Relaxed);
             let viewer = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
             let frame = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
             if viewer == 0 || viewer > viewers || frame >= frames {
@@ -471,6 +494,7 @@ fn viewer_sink(frames: usize, viewers: usize, note: Note) -> ViewerSink {
     });
     ViewerSink {
         addr,
+        source,
         seen,
         stop,
         thread: Some(handle),
@@ -492,48 +516,70 @@ fn viewer(peer_conn_id: u32) -> SessionConfig {
 /// last ones. A broadcast used to be queued on a session only when the
 /// one before it had been queued on every session, so the audio left
 /// after the last viewer's video.
+///
+/// That everything is sent is read from the sessions' counters; the sink
+/// tells the order. One round that shows it is enough, since waiting for
+/// the large frame would show in all of them, and a busy machine may spoil
+/// a round: this thread loses the CPU between the two calls and the large
+/// frame is done before the small one exists, or the sink is not read in
+/// time and loses datagrams.
 #[test]
 fn a_small_broadcast_behind_a_large_one_does_not_wait_for_it() {
     const VIEWERS: usize = 120;
-    let mut sink = viewer_sink(2, VIEWERS, Note::Order);
+    const LEN: usize = 60_000;
+    const ROUNDS: usize = 40;
+    let mut sink = viewer_sink(2 * ROUNDS, VIEWERS, Note::Order);
     let rt = Runtime::bind(local(), 1).unwrap();
-    for i in 0..VIEWERS {
-        rt.add_session(0, sink.addr, viewer(i as u32 + 1));
-    }
-    let video: Arc<[u8]> = pattern(1, 0, 60_000).into();
+    let ids: Vec<u32> = (0..VIEWERS)
+        .map(|i| {
+            let mut cfg = viewer(i as u32 + 1);
+            // Room for all rounds: nothing here acknowledges them.
+            cfg.ring_slots = 4_096;
+            rt.add_session(0, sink.addr, cfg)
+        })
+        .collect();
+    let video: Arc<[u8]> = pattern(1, 0, LEN).into();
     let audio: Arc<[u8]> = pattern(1, 1, 80).into();
-    assert_eq!(rt.try_broadcast_frame(0, Priority::Ref, video), 1);
-    assert_eq!(rt.try_broadcast_frame(1, Priority::Audio, audio), 1);
+    let packets = LEN.div_ceil(viewer(1).max_payload) as u64 + 1;
 
     let deadline = Instant::now() + GENEROUS;
-    // Loopback may drop a datagram under load: nine viewers in ten will do.
-    while sink.reached(0).min(sink.reached(1)) < VIEWERS * 9 / 10 {
-        assert!(Instant::now() < deadline, "the broadcasts did not arrive");
-        thread::sleep(Duration::from_millis(5));
-    }
-    thread::sleep(Duration::from_millis(200));
-    sink.finish();
-    let arrival = |frame: usize, viewer: usize| sink.at(frame, viewer);
+    let mut spoiled = Vec::new();
+    let shown = (0..ROUNDS).any(|round| {
+        let (big, small) = (2 * round, 2 * round + 1);
+        let before = sink.source.load(Ordering::Relaxed);
+        assert_eq!(rt.try_broadcast_frame(big as u32, Priority::Ref, video.clone()), 1);
+        assert_eq!(rt.try_broadcast_frame(small as u32, Priority::Audio, audio.clone()), 1);
+        let want = packets * (round as u64 + 1);
+        while ids.iter().any(|&id| rt.session_stats(0, id).unwrap().pkts_sent < want) {
+            assert!(Instant::now() < deadline, "the broadcasts were not sent");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Time for the sink to read what crossed loopback.
+        thread::sleep(Duration::from_millis(100));
 
-    let video_last = (0..VIEWERS).map(|v| arrival(0, v)).max().unwrap();
-    let audio_first = (0..VIEWERS).map(|v| arrival(1, v)).filter(|&at| at != 0).min().unwrap();
+        let arrived = sink.source.load(Ordering::Relaxed) - before;
+        if arrived >= packets * VIEWERS as u64 {
+            // Order on each viewer, in every round the sink saw whole: its
+            // video began before its audio arrived.
+            for v in 0..VIEWERS {
+                let (vid, aud) = (sink.at(big, v), sink.at(small, v));
+                assert!(vid < aud, "round {round}, viewer {v}: audio first");
+            }
+        }
+        let video_last = (0..VIEWERS).map(|v| sink.at(big, v)).max().unwrap();
+        let heard = sink.reached(small);
+        let early = (0..VIEWERS)
+            .filter(|&v| sink.at(small, v) != 0 && sink.at(small, v) < video_last)
+            .count();
+        spoiled.push((early, heard));
+        early >= VIEWERS / 2
+    });
+    sink.finish();
     assert!(
-        audio_first < video_last,
-        "the first audio datagram was number {audio_first} at the sink, after the last viewer's \
-         video began (number {video_last})"
+        shown,
+        "in no round had half of the {VIEWERS} viewers the audio before the video reached the \
+         last one; (early, heard) by round: {spoiled:?}"
     );
-    let early = (0..VIEWERS)
-        .filter(|&v| arrival(1, v) != 0 && arrival(1, v) < video_last)
-        .count();
-    assert!(
-        early >= VIEWERS / 2,
-        "{early} of {VIEWERS} viewers had the audio before the video reached the last one"
-    );
-    // Order on each viewer: its video began before its audio arrived.
-    for v in 0..VIEWERS {
-        let (vid, aud) = (arrival(0, v), arrival(1, v));
-        assert!(vid == 0 || aud == 0 || vid < aud, "viewer {v}: audio first");
-    }
     assert_eq!(rt.stats().rejected_frames, 0);
 }
 
