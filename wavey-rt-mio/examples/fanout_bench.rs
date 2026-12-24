@@ -1198,6 +1198,7 @@ struct ShardOut {
 struct ShardCtx {
     viewers: Vec<ViewerSpec>,
     rx: mpsc::Receiver<Arc<FanoutBatch>>,
+    wake: Arc<ShardWake>,
     opts: Arc<ServerOpts>,
     stop: Arc<AtomicBool>,
     t0: Instant,
@@ -1478,8 +1479,17 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
         if now_us >= cx.end_us || cx.stop.load(Ordering::Relaxed) {
             break;
         }
-        let wait_us = st.wait_us(now_us, next_sweep_us);
+        let mut wait_us = st.wait_us(now_us, next_sweep_us);
+        if wait_us > 0 {
+            // About to sleep: say so, then look once more (see ShardWake).
+            cx.wake.arm();
+            if let Ok(b) = cx.rx.try_recv() {
+                st.pend.push(b);
+                wait_us = 0;
+            }
+        }
         let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
+        cx.wake.disarm();
         let mut cur_us = t0.elapsed().as_micros() as u64;
         st.begin_turn(cur_us);
 
@@ -1565,6 +1575,239 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
     out
 }
 
+/// How a shard thread is woken from another thread.
+enum WakeHandle {
+    Mio(Arc<Waker>),
+}
+
+/// A shard's wake-up, shared with the threads that feed it.
+///
+/// A producer wakes a shard only when the shard has said it is about to
+/// sleep: `notify` after queueing work is one atomic swap while the shard
+/// is running (it will look at its queue before it sleeps anyway) and one
+/// eventfd write otherwise, so N batches queued during one turn of the
+/// shard cost at most one wake-up, and none of them waits: a shard that is
+/// awake takes them in the turn it is in or the one that follows at once.
+///
+/// The shard side must `arm`, then look at its queues once more, and only
+/// then sleep. Both sides use `SeqCst`, so either the producer sees the
+/// armed flag or the shard sees the queued work.
+///
+/// Aligned to its own cache lines: the flag is written by the shard on
+/// every sleep and read by every producer.
+#[repr(align(128))]
+struct ShardWake {
+    armed: AtomicBool,
+    handle: WakeHandle,
+    /// Wake-ups that reached the kernel.
+    writes: AtomicU64,
+}
+
+impl ShardWake {
+    fn new(handle: WakeHandle) -> Self {
+        Self { armed: AtomicBool::new(false), handle, writes: AtomicU64::new(0) }
+    }
+
+    /// Producer: work was queued for the shard.
+    #[inline]
+    fn notify(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.force();
+        }
+    }
+
+    /// Wakes the shard whatever it is doing (end of the run).
+    fn force(&self) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        match &self.handle {
+            WakeHandle::Mio(w) => {
+                let _ = w.wake();
+            }
+        }
+    }
+
+    /// Shard: about to sleep. Look at the queues again after this.
+    #[inline]
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Shard: awake.
+    #[inline]
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What the ingest threads need to hand a batch to the shards.
+struct FanoutLinks {
+    txs: Vec<mpsc::SyncSender<Arc<FanoutBatch>>>,
+    wakes: Vec<Arc<ShardWake>>,
+    contrib_to_shards: Vec<Vec<usize>>,
+}
+
+/// What an ingest thread reports when it ends.
+#[derive(Default)]
+struct IngestOut {
+    in_pkts: u64,
+    fec_rec: u64,
+    /// Batches a shard's full channel refused (each counted once per shard).
+    dropped_batches: u64,
+    turns: u64,
+}
+
+/// Fragments per batch: a contributor's burst is handed on in pieces of
+/// this size, so the head of a large frame is on its way to the viewers
+/// while the rest is still being delivered.
+const INGEST_BATCH_MAX: usize = 64;
+/// Longest sleep of an ingest thread with nothing due (µs).
+const INGEST_MAX_SLEEP_US: u64 = 50_000;
+
+/// The contributor sessions of one ingest thread.
+struct Ingest<'a> {
+    cids: Vec<usize>,
+    socks: Vec<mio::net::UdpSocket>,
+    sessions: Vec<Session>,
+    peers: Vec<Option<SocketAddr>>,
+    served_at: Vec<u64>,
+    builder: BatchBuilder,
+    tx_buf: [u8; MAX_DATAGRAM_LEN],
+    links: &'a FanoutLinks,
+    out: IngestOut,
+}
+
+impl Ingest<'_> {
+    /// Timers, delivery to the shards and feedback for contributor slot
+    /// `i`. Returns whether anything was delivered or sent.
+    fn serve(&mut self, i: usize, cur_us: u64) -> bool {
+        let Some(peer) = self.peers[i] else {
+            return false;
+        };
+        let mut progressed = false;
+        self.served_at[i] = self.out.turns;
+        let sess = &mut self.sessions[i];
+        sess.on_timer(cur_us);
+        // Everything deliverable now, also what a timer just released
+        // (an expired hole): a deadline that is "now" is always served.
+        loop {
+            let builder = &mut self.builder;
+            let got = sess.recv_batch_with(cur_us, INGEST_BATCH_MAX, |pkt, data| builder.push(pkt, data));
+            if let Some(batch) = self.builder.take(self.cids[i]) {
+                self.out.in_pkts += got as u64;
+                progressed = true;
+                for &w in &self.links.contrib_to_shards[self.cids[i]] {
+                    if self.links.txs[w].try_send(Arc::clone(&batch)).is_err() {
+                        self.out.dropped_batches += 1;
+                    }
+                    self.links.wakes[w].notify();
+                }
+            }
+            if got < INGEST_BATCH_MAX {
+                break;
+            }
+        }
+        while let Some((_, wlen)) = sess.poll_transmit(cur_us, &mut self.tx_buf) {
+            let _ = self.socks[i].send_to(&self.tx_buf[..wlen], peer);
+            progressed = true;
+        }
+        progressed
+    }
+}
+
+/// One contributor ingest thread: receives, decrypts and reorders the
+/// contributors `c % rx_threads == rt`, hands their fragments to the shards
+/// and answers with feedback.
+///
+/// It sleeps until a datagram arrives or the earliest session deadline (a
+/// feedback or NAK that is due, a hole to give up on), not on a fixed
+/// tick: a tick woke each thread 1,000 times a second for about 25 batches.
+fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks, stop: &AtomicBool, t0: Instant, end_us: u64) -> IngestOut {
+    let cids: Vec<usize> = (0..o.contribs).filter(|c| c % rx_threads == rt).collect();
+    let n = cids.len();
+    let mut poll = Poll::new().expect("ingest poll");
+    let mut socks = Vec::with_capacity(n);
+    let mut sessions = Vec::with_capacity(n);
+    for (i, &c) in cids.iter().enumerate() {
+        let addr: SocketAddr = format!("{}:{}", o.listen_ip, o.contrib_base + c as u16).parse().unwrap();
+        let std_s = bind_std_udp(addr, SOCK_BUF_CONTRIB);
+        let mut mio_s = mio::net::UdpSocket::from_std(std_s);
+        poll.registry().register(&mut mio_s, Token(i), MioInterest::READABLE).unwrap();
+        socks.push(mio_s);
+        let crypto = make_contrib_crypto(c, false, o.encrypt);
+        sessions.push(make_session((100 + c) as u32, o.contrib_rtt, o.contrib_lat, 2048, o.fec_win, o.mode, o.fec, crypto, false, true));
+    }
+    let mut ing = Ingest {
+        cids,
+        socks,
+        sessions,
+        peers: vec![None; n],
+        served_at: vec![0; n],
+        builder: BatchBuilder::new(),
+        tx_buf: [0u8; MAX_DATAGRAM_LEN],
+        links,
+        out: IngestOut::default(),
+    };
+    let mut waiter = Waiter::new(64);
+    let mut rx_buf = [0u8; MAX_DATAGRAM_LEN];
+    // The last turn neither received, delivered nor sent anything.
+    let mut idle = false;
+
+    loop {
+        let now_us = t0.elapsed().as_micros() as u64;
+        if now_us >= end_us {
+            stop.store(true, Ordering::Relaxed);
+            for wk in &links.wakes {
+                wk.force();
+            }
+            break;
+        }
+        let mut due = end_us.min(now_us + INGEST_MAX_SLEEP_US);
+        for i in 0..n {
+            if ing.peers[i].is_some() {
+                if let Some(d) = ing.sessions[i].next_timeout_us(now_us) {
+                    due = due.min(d);
+                }
+            }
+        }
+        let mut wait_us = due.saturating_sub(now_us);
+        if wait_us == 0 && idle {
+            // A deadline of "now" that the last turn could do nothing
+            // about: do not spin on it.
+            wait_us = 1_000;
+        }
+        let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
+        ing.out.turns += 1;
+        let cur_us = t0.elapsed().as_micros() as u64;
+        let mut progressed = false;
+
+        // A contributor that sent something is served before the next
+        // socket is read: its fragments do not wait for the others'.
+        for ev in waiter.iter() {
+            let i = ev.token.0;
+            loop {
+                match ing.socks[i].recv_from(&mut rx_buf) {
+                    Ok((len, peer)) if len > 0 => {
+                        ing.peers[i] = Some(peer);
+                        ing.sessions[i].on_datagram(cur_us, &mut rx_buf[..len]);
+                        progressed = true;
+                    }
+                    _ => break,
+                }
+            }
+            progressed |= ing.serve(i, cur_us);
+        }
+        // Timers of the others.
+        for i in 0..n {
+            if ing.served_at[i] != ing.out.turns {
+                progressed |= ing.serve(i, cur_us);
+            }
+        }
+        idle = !progressed;
+    }
+    ing.out.fec_rec = ing.sessions.iter().map(|s| s.stats().pkts_fec_recovered).sum();
+    ing.out
+}
+
 fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, Vec<ViewerSpec>) {
     let contribs = arg_u64(args, "--contribs", 4) as usize;
     let heavy_viewers = arg_u64(args, "--heavy-viewers", 0) as usize;
@@ -1612,22 +1855,24 @@ fn run_server_mio(args: &[String]) -> String {
     let mut shard_viewers = assign_shards(&viewers, workers, &o.shard_mode);
 
     // Create bounded channels + mio Wakers for each fanout shard
-    let mut shard_txs = Vec::with_capacity(workers);
     let mut shard_rxs = Vec::with_capacity(workers);
     let mut shard_polls = Vec::with_capacity(workers);
-    let mut shard_wakers = Vec::with_capacity(workers);
-    let mut contrib_to_shards: Vec<Vec<usize>> = (0..o.contribs).map(|_| Vec::new()).collect();
+    let mut links = FanoutLinks {
+        txs: Vec::with_capacity(workers),
+        wakes: Vec::with_capacity(workers),
+        contrib_to_shards: (0..o.contribs).map(|_| Vec::new()).collect(),
+    };
     for w in 0..workers {
         let p = Poll::new().expect("shard poll");
         let wk = Arc::new(Waker::new(p.registry(), WAKE_TOKEN).expect("waker"));
         let (tx, rx) = mpsc::sync_channel::<Arc<FanoutBatch>>(2048);
         shard_polls.push(p);
-        shard_wakers.push(wk);
-        shard_txs.push(tx);
+        links.wakes.push(Arc::new(ShardWake::new(WakeHandle::Mio(wk))));
+        links.txs.push(tx);
         shard_rxs.push(rx);
         for c in 0..o.contribs {
             if shard_viewers[w].iter().any(|v| v.contrib_id == c) {
-                contrib_to_shards[c].push(w);
+                links.contrib_to_shards[c].push(w);
             }
         }
     }
@@ -1636,16 +1881,15 @@ fn run_server_mio(args: &[String]) -> String {
     let t0 = Instant::now();
     let end_us = o.secs * 1_000_000;
     let stop = Arc::new(AtomicBool::new(false));
-    let in_pkts = Arc::new(AtomicU64::new(0));
-    let in_fec_rec = Arc::new(AtomicU64::new(0));
 
-    let outs: Vec<ShardOut> = std::thread::scope(|sc| {
+    let (outs, ins): (Vec<ShardOut>, Vec<IngestOut>) = std::thread::scope(|sc| {
         // Spawn W fanout shards
         let mut shard_handles = Vec::with_capacity(workers);
         for (w, (poll, rx)) in shard_polls.drain(..).zip(shard_rxs.drain(..)).enumerate() {
             let cx = ShardCtx {
                 viewers: std::mem::take(&mut shard_viewers[w]),
                 rx,
+                wake: Arc::clone(&links.wakes[w]),
                 opts: Arc::clone(&o),
                 stop: Arc::clone(&stop),
                 t0,
@@ -1654,103 +1898,18 @@ fn run_server_mio(args: &[String]) -> String {
             shard_handles.push(sc.spawn(move || shard_mio(cx, poll)));
         }
 
-        // Spawn contributor RX ingest threads (2 threads or min(contribs, 4))
-        let contribs = o.contribs;
-        let rx_threads = contribs.min(4).max(1);
+        // Spawn contributor RX ingest threads (min(contribs, 4))
+        let rx_threads = o.contribs.min(4).max(1);
+        let mut ingest_handles = Vec::with_capacity(rx_threads);
         for rt in 0..rx_threads {
-            let listen_ip = o.listen_ip.clone();
-            let o = Arc::clone(&o);
-            let shard_txs = shard_txs.clone();
-            let shard_wakers = shard_wakers.clone();
-            let contrib_to_shards = contrib_to_shards.clone();
-            let in_pkts = Arc::clone(&in_pkts);
-            let in_fec_rec = Arc::clone(&in_fec_rec);
-            let stop = Arc::clone(&stop);
-            sc.spawn(move || {
-                let mut cids = Vec::new();
-                for c in 0..contribs {
-                    if c % rx_threads == rt {
-                        cids.push(c);
-                    }
-                }
-                let mut poll = Poll::new().expect("ingest poll");
-                let mut events = Events::with_capacity(64);
-                let mut socks = Vec::with_capacity(cids.len());
-                let mut sessions = Vec::with_capacity(cids.len());
-                let mut peers: Vec<Option<SocketAddr>> = vec![None; cids.len()];
-                for (i, &c) in cids.iter().enumerate() {
-                    let addr: SocketAddr = format!("{listen_ip}:{}", o.contrib_base + c as u16).parse().unwrap();
-                    let std_s = bind_std_udp(addr, SOCK_BUF_CONTRIB);
-                    let mut mio_s = mio::net::UdpSocket::from_std(std_s);
-                    poll.registry().register(&mut mio_s, Token(i), MioInterest::READABLE).unwrap();
-                    socks.push(mio_s);
-                    let crypto = make_contrib_crypto(c, false, o.encrypt);
-                    sessions.push(make_session((100 + c) as u32, o.contrib_rtt, o.contrib_lat, 2048, o.fec_win, o.mode, o.fec, crypto, false, true));
-                }
-                let mut rx_buf = [0u8; MAX_DATAGRAM_LEN];
-                let mut tx_buf = [0u8; MAX_DATAGRAM_LEN];
-                let mut local_in = 0u64;
-                let mut next_fb_us = 2_000u64;
-                let mut builder = BatchBuilder::new();
-
-                loop {
-                    let now_us = t0.elapsed().as_micros() as u64;
-                    if now_us >= end_us {
-                        stop.store(true, Ordering::Relaxed);
-                        for wk in &shard_wakers {
-                            let _ = wk.wake();
-                        }
-                        break;
-                    }
-                    let wait_us = next_fb_us.saturating_sub(now_us).min(1_000);
-                    let _ = poll_deadline(&mut poll, &mut events, Duration::from_micros(wait_us));
-                    let cur_us = t0.elapsed().as_micros() as u64;
-
-                    for ev in events.iter() {
-                        let i = ev.token().0;
-                        let c = cids[i];
-                        loop {
-                            match socks[i].recv_from(&mut rx_buf) {
-                                Ok((len, peer)) if len > 0 => {
-                                    peers[i] = Some(peer);
-                                    sessions[i].on_datagram(cur_us, &mut rx_buf[..len]);
-                                    local_in += sessions[i].recv_batch_with(cur_us, usize::MAX, |pkt, data| builder.push(pkt, data)) as u64;
-                                }
-                                _ => break,
-                            }
-                        }
-                        if let Some(batch) = builder.take(c) {
-                            for &w in &contrib_to_shards[c] {
-                                let _ = shard_txs[w].try_send(Arc::clone(&batch));
-                                let _ = shard_wakers[w].wake();
-                            }
-                        }
-                        if let Some(peer) = peers[i] {
-                            while let Some((_, wlen)) = sessions[i].poll_transmit(cur_us, &mut tx_buf) {
-                                let _ = socks[i].send_to(&tx_buf[..wlen], peer);
-                            }
-                        }
-                    }
-
-                    if cur_us >= next_fb_us {
-                        next_fb_us = cur_us + 2_000;
-                        for i in 0..cids.len() {
-                            if let Some(peer) = peers[i] {
-                                sessions[i].on_timer(cur_us);
-                                while let Some((_, wlen)) = sessions[i].poll_transmit(cur_us, &mut tx_buf) {
-                                    let _ = socks[i].send_to(&tx_buf[..wlen], peer);
-                                }
-                            }
-                        }
-                    }
-                }
-                let fec_r: u64 = sessions.iter().map(|s| s.stats().pkts_fec_recovered).sum();
-                in_pkts.fetch_add(local_in, Ordering::Relaxed);
-                in_fec_rec.fetch_add(fec_r, Ordering::Relaxed);
-            });
+            let (o, links, stop) = (&*o, &links, &*stop);
+            ingest_handles.push(sc.spawn(move || run_ingest(rt, rx_threads, o, links, stop, t0, end_us)));
         }
 
-        shard_handles.into_iter().map(|h| h.join().expect("shard thread")).collect()
+        (
+            shard_handles.into_iter().map(|h| h.join().expect("shard thread")).collect(),
+            ingest_handles.into_iter().map(|h| h.join().expect("ingest thread")).collect(),
+        )
     });
 
     let wall_s = t0.elapsed().as_secs_f64();
@@ -1767,17 +1926,20 @@ fn run_server_mio(args: &[String]) -> String {
         tot.send_errors += so.send_errors;
         wcpus_json.push(format!("{:.1}", so.cpu_ms));
     }
+    let in_pkts: u64 = ins.iter().map(|i| i.in_pkts).sum();
+    let in_fec_rec: u64 = ins.iter().map(|i| i.fec_rec).sum();
+    let dropped_batches: u64 = ins.iter().map(|i| i.dropped_batches).sum();
+    let ingest_turns: u64 = ins.iter().map(|i| i.turns).sum();
+    let wakes: u64 = links.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).sum();
     let mbps = (tot.wire_bytes as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
     // The first fields are the line the lab has always parsed; the counters
     // after `per_worker_cpu_ms` are additions.
     format!(
-        "{{\"impl\":\"rust-mio\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{},\"in_fec_rec\":{},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{}}}",
+        "{{\"impl\":\"rust-mio\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes}}}",
         o.shard_mode,
         o.contribs,
         o.workers,
         usize::from(o.use_gso),
-        in_pkts.load(Ordering::Relaxed),
-        in_fec_rec.load(Ordering::Relaxed),
         tot.wire_pkts,
         tot.handshakes,
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
@@ -2483,6 +2645,82 @@ mod tests {
             assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
             assert!(jnum(&out.server, "turns") > 0.0 && jnum(&out.server, "syscalls") > 0.0, "{}", out.server);
         }
+    }
+
+    /// runtime-fanout-5: producers wake a shard only when it has said it
+    /// is going to sleep, and then once, however many of them queue work.
+    #[test]
+    fn a_shard_is_woken_once_per_sleep_and_not_at_all_while_awake() {
+        let mut poll = Poll::new().unwrap();
+        let mut events = Events::with_capacity(8);
+        let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN).unwrap());
+        let wake = Arc::new(ShardWake::new(WakeHandle::Mio(waker)));
+        let woken = |poll: &mut Poll, events: &mut Events| {
+            poll.poll(events, Some(Duration::from_millis(50))).unwrap();
+            events.iter().any(|e| e.token() == WAKE_TOKEN)
+        };
+
+        // Awake (never armed): queueing work costs no wake-up.
+        for _ in 0..100 {
+            wake.notify();
+        }
+        assert_eq!(wake.writes.load(Ordering::Relaxed), 0);
+        assert!(!woken(&mut poll, &mut events));
+
+        // Armed: eight producers racing to notify wake it exactly once.
+        wake.arm();
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                let wake = Arc::clone(&wake);
+                sc.spawn(move || {
+                    for _ in 0..1_000 {
+                        wake.notify();
+                    }
+                });
+            }
+        });
+        assert_eq!(wake.writes.load(Ordering::Relaxed), 1);
+        assert!(woken(&mut poll, &mut events));
+        assert!(!woken(&mut poll, &mut events), "one wake-up, not two");
+
+        // Awake again: nothing; armed again: one more.
+        wake.disarm();
+        wake.notify();
+        assert_eq!(wake.writes.load(Ordering::Relaxed), 1);
+        wake.arm();
+        wake.notify();
+        wake.notify();
+        assert_eq!(wake.writes.load(Ordering::Relaxed), 2);
+        assert!(woken(&mut poll, &mut events));
+
+        // The end-of-run wake does not depend on the flag.
+        wake.disarm();
+        wake.force();
+        assert_eq!(wake.writes.load(Ordering::Relaxed), 3);
+        assert!(woken(&mut poll, &mut events));
+    }
+
+    /// runtime-fanout-5: ingest sleeps until something is due. A fixed
+    /// 1 ms tick would give 1,000 turns per thread per second; the stream
+    /// here needs a few dozen datagram wake-ups and the feedback timers.
+    /// Nothing is dropped on the way to the shards, and every batch finds
+    /// its shard awake or wakes it.
+    #[test]
+    fn ingest_wakes_for_work_not_on_a_tick() {
+        let lab = Lab { secs: 3, ..Lab::default() };
+        let out = run_lab(&lab, run_server_mio, "");
+        assert_delivered(&out, &lab);
+        let threads = lab.contribs.min(4) as f64;
+        let server_secs = (lab.secs + 2) as f64;
+        let turns = jnum(&out.server, "ingest_turns");
+        assert!(turns > 0.0, "{}", out.server);
+        assert!(turns < 500.0 * threads * server_secs, "{turns} ingest turns: {}", out.server);
+        assert_eq!(jnum(&out.server, "dropped_batches"), 0.0, "{}", out.server);
+        // At most one wake-up per batch per shard (2 fragments a frame
+        // here, so a batch per frame at the very most), plus the last one.
+        let batches = (lab.contribs as u64 * lab.fps * lab.secs) as f64;
+        let wakes = jnum(&out.server, "shard_wakes");
+        assert!(wakes > 0.0 && wakes <= 2.0 * batches * lab.shards as f64 + 16.0, "{wakes} wakes for {batches} frames: {}", out.server);
     }
 
     #[test]
