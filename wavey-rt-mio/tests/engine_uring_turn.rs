@@ -27,6 +27,16 @@ fn session_cfg() -> SessionConfig {
     }
 }
 
+/// For tests that count every datagram: a budget no pause of a busy machine
+/// uses up. (Without FEC a fragment that waits longer than the budget is
+/// given up, by design; delivery is immediate, so nothing gets slower.)
+fn patient_cfg() -> SessionConfig {
+    SessionConfig {
+        latency_us: 5_000_000,
+        ..session_cfg()
+    }
+}
+
 /// The backends to run a test on.
 fn backends() -> Vec<IoBackend> {
     #[cfg(target_os = "linux")]
@@ -73,11 +83,15 @@ fn turn_until(eng: &mut Engine, what: &str, mut done: impl FnMut(&mut Engine, Tu
 /// A caller and a listener, each with its own wait, joined by the real
 /// handshake on one thread (each turn is bounded by its deadline).
 fn pair(io: IoBackend) -> (Engine, u32, Engine, u32) {
+    pair_with(io, &session_cfg())
+}
+
+fn pair_with(io: IoBackend, cfg: &SessionConfig) -> (Engine, u32, Engine, u32) {
     let mut rx = open(io);
-    rx.set_listen_config(session_cfg());
+    rx.set_listen_config(cfg.clone());
     let mut tx = open(io);
     // The first hello leaves inside connect(), before any turn.
-    let tx_id = tx.connect(Instant::now(), rx.local_addr(), session_cfg());
+    let tx_id = tx.connect(Instant::now(), rx.local_addr(), cfg.clone());
     let mut rx_id = None;
     let end = Instant::now() + Duration::from_secs(5);
     while !(tx.is_connected(tx_id) && rx_id.is_some()) {
@@ -140,7 +154,7 @@ fn auto_picks_the_ring_only_for_engines_that_wait_by_themselves() {
 #[test]
 fn frames_cross_a_pair_of_turn_loops() {
     for io in backends() {
-        let (mut tx, tx_id, mut rx, rx_id) = pair(io);
+        let (mut tx, tx_id, mut rx, rx_id) = pair_with(io, &patient_cfg());
         let payload: Vec<u8> = (0..20_000).map(|i| (i * 31 + 7) as u8).collect();
         // 12 frames of 16 fragments: inside the 256-packet send window.
         let frames = 12u32;
@@ -731,7 +745,7 @@ fn engine_timers_run_inside_a_turn() {
 fn two_threads_exchange_media_with_turn_loops() {
     for io in backends() {
         let mut rx = open(io);
-        rx.set_listen_config(session_cfg());
+        rx.set_listen_config(patient_cfg());
         let dst = rx.local_addr();
         let stop = Arc::new(AtomicBool::new(false));
         let delivered = Arc::new(AtomicU64::new(0));
@@ -762,7 +776,7 @@ fn two_threads_exchange_media_with_turn_loops() {
         const UNITS: u32 = 200;
         let mut tx = open(io);
         let ids: Vec<u32> = (0..SESSIONS)
-            .map(|_| tx.connect(Instant::now(), dst, session_cfg()))
+            .map(|_| tx.connect(Instant::now(), dst, patient_cfg()))
             .collect();
         turn_until(&mut tx, "handshakes", |tx, _| {
             ids.iter().all(|&id| tx.is_connected(id))
@@ -882,7 +896,7 @@ fn shards_that_wait_by_themselves_serve_one_port() {
                 let mut eng = group.open_engine(index).unwrap();
                 assert_eq!(eng.io_backend(), io);
                 assert_eq!(eng.shard(), Some((index, 2)));
-                eng.set_listen_config(session_cfg());
+                eng.set_listen_config(patient_cfg());
                 wakers.push(eng.waker().unwrap());
                 let (stop, delivered) = (stop.clone(), delivered.clone());
                 threads.push(std::thread::spawn(move || {
@@ -907,7 +921,7 @@ fn shards_that_wait_by_themselves_serve_one_port() {
             const SESSIONS: usize = 16;
             let mut tx = open(io);
             let ids: Vec<u32> = (0..SESSIONS)
-                .map(|_| tx.connect(Instant::now(), dst, session_cfg()))
+                .map(|_| tx.connect(Instant::now(), dst, patient_cfg()))
                 .collect();
             turn_until(&mut tx, "handshakes", |tx, _| {
                 ids.iter().all(|&id| tx.is_connected(id))
