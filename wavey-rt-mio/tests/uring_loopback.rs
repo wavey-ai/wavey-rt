@@ -689,6 +689,90 @@ fn send_backpressure_is_explicit() {
     assert!(ring.completions().next().is_none());
 }
 
+/// Send slots are for GSO trains only: with the pool used up, plain
+/// datagrams still queue (no flush forced on them), and so do the trains
+/// of a socket that splits them anyway. The same for the submission
+/// queue: a plain datagram needs one entry, whatever the socket's GSO
+/// state.
+#[test]
+fn plain_sends_need_no_send_slot() {
+    let cfg = Config {
+        sq_entries: 128,
+        send_slots: 2,
+        ..Config::default()
+    };
+    let Some(mut ring) = ring_with(&cfg) else {
+        return;
+    };
+    let (a, b) = pair();
+    let u = udp();
+    let peer = udp();
+    let peer_addr = peer.local_addr().unwrap();
+    let id = ring.register_socket(&a, 1).unwrap();
+    let iu = ring.register_socket(&u, 2).unwrap();
+    let t = train(3, 100, 100, 0x5a);
+    ring.push_send_gso(id, None, &t, 100).unwrap();
+    ring.push_send_gso(id, None, &t, 100).unwrap();
+    // The pool is empty now.
+    assert_eq!(
+        ring.push_send_gso(id, None, &t, 100),
+        Err(PushError::SlotsFull)
+    );
+    assert_eq!(
+        ring.reserve(id, None, 300).err(),
+        Some(PushError::SlotsFull),
+        "a reservation that may become a train holds a slot"
+    );
+    // None of these needs one.
+    ring.push_send(id, b"plain").unwrap();
+    ring.push_send_to(iu, peer_addr, b"plain to").unwrap();
+    ring.push_send_gso(id, None, b"one segment", 100).unwrap();
+    let mut buf = ring.reserve_datagram(id, None, 64).unwrap();
+    buf[..8].copy_from_slice(b"in place");
+    buf.commit(8).unwrap();
+    let (mut _cq, mut tx) = ring.split();
+    let mut buf = tx.reserve_datagram(iu, Some(peer_addr), 64).unwrap();
+    buf[..5].copy_from_slice(b"split");
+    buf.commit(5).unwrap();
+    drop(_cq);
+    // A one-datagram reservation cannot become a train.
+    let buf = ring.reserve_datagram(id, None, 300).unwrap();
+    assert_eq!(buf.commit_gso(300, 100), Err(PushError::InvalidGso));
+    ring.reserve_datagram(id, None, 300)
+        .unwrap()
+        .commit_gso(80, 100)
+        .unwrap(); // one segment: a plain datagram
+    // A socket with GSO switched off splits its trains: no slot either.
+    ring.set_gso(iu, false).unwrap();
+    ring.push_send_gso(iu, Some(peer_addr), &t, 100).unwrap();
+    assert_eq!(ring.pending_sqes(), 2 + 6 + 3);
+    // ... and its plain datagrams take one queue entry each, to the last.
+    while ring.sq_free() > 0 {
+        ring.push_send_to(iu, peer_addr, b"fill").unwrap();
+    }
+    assert_eq!(ring.push_send(id, b"x"), Err(PushError::SqFull));
+    let fills = 128 - 11;
+    ring.submit().unwrap();
+    assert!(ring.completions().next().is_none());
+
+    assert_train(&recv_n(&b, 3), &t, 100);
+    assert_train(&recv_n(&b, 3), &t, 100);
+    let got = recv_n(&b, 4);
+    assert_eq!(got[0], b"plain");
+    assert_eq!(got[1], b"one segment");
+    assert_eq!(got[2], b"in place");
+    assert_eq!(got[3], [0u8; 80]);
+    assert_nothing_more(&b);
+    let got = recv_n(&peer, 2);
+    assert_eq!(got[0], b"plain to");
+    assert_eq!(got[1], b"split");
+    assert_train(&recv_n(&peer, 3), &t, 100);
+    for d in recv_n(&peer, fills) {
+        assert_eq!(d, b"fill");
+    }
+    assert_nothing_more(&peer);
+}
+
 /// Many wakers, one write: while a wake is pending, further wakes are an
 /// atomic swap. A wake from another thread ends a blocking wait.
 #[test]

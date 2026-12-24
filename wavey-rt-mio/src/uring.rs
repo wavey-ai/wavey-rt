@@ -183,6 +183,11 @@ mod sys;
 
 #[cfg(target_endian = "big")]
 compile_error!("wavey-rt-mio::uring writes little-endian kernel structs");
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!(
+    "wavey-rt-mio::uring writes 64-bit kernel structs (the UDP_SEGMENT cmsg is laid out as \
+     three 64-bit words; msghdr and iovec sizes are assumed)"
+);
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -344,7 +349,8 @@ pub struct Config {
     /// machine idle all three took the same time (`uring_udp_bench fanout`,
     /// `+aN`). A send must fit: its bytes plus 96.
     pub send_arena_bytes: usize,
-    /// `msghdr`/`iovec`/`cmsg` slots for GSO sends between two submits.
+    /// `msghdr`/`iovec`/`cmsg` slots for GSO sends between two submits
+    /// (one per train; plain datagrams need none).
     pub send_slots: u32,
     /// Most sockets registered at once (at most 65,536). A deregistered
     /// socket that had a receive armed or sends queued keeps its slot for
@@ -430,7 +436,7 @@ impl SockId {
 pub enum PushError {
     /// The submission queue is full.
     SqFull,
-    /// The send-slot pool is full.
+    /// The send-slot pool is full (GSO trains only).
     SlotsFull,
     /// The send arena is full.
     ArenaFull,
@@ -923,8 +929,9 @@ impl TxState {
 
     /// Queues `len` bytes at `off` as a GSO train of `seg`-byte datagrams
     /// (the last may be shorter). Caller checked: `len > seg > 0`, at most
-    /// `MAX_GSO_SEGMENTS` segments, a free slot, and SQ space (one entry, or
-    /// one per segment when the socket has GSO switched off).
+    /// `MAX_GSO_SEGMENTS` segments, and (by `reserve(.., true)`) either a
+    /// free slot and one SQ entry, or, for a socket that has GSO switched
+    /// off, an SQ entry per segment.
     #[allow(clippy::too_many_arguments)]
     fn queue_gso(
         &mut self,
@@ -936,7 +943,9 @@ impl TxState {
         addr: usize,
         alen: u32,
     ) {
-        if s.flags & TX_GSO_OFF != 0 && !self.gso_probe(idx) {
+        if s.flags & TX_GSO_OFF != 0
+            && (self.slots_used >= self.slots_cap || !self.gso_probe(idx))
+        {
             let mut o = 0;
             while o < len {
                 let n = seg.min(len - o);
@@ -1011,25 +1020,27 @@ impl TxState {
         true
     }
 
+    /// `train`: the reservation may be committed as a GSO train, so it
+    /// must hold what a train needs: a send slot, or, on a socket that
+    /// splits its trains, a queue entry per segment. A plain datagram
+    /// needs one queue entry and nothing else.
     fn reserve(
         &mut self,
         sock: SockId,
         dst: Option<SocketAddr>,
         cap: usize,
+        train: bool,
     ) -> Result<SendBuf<'_>, PushError> {
         let s = self.sock(sock)?;
         if cap > MAX_UDP_PAYLOAD {
             return Err(PushError::TooLarge);
         }
-        let need = if s.flags & TX_GSO_OFF != 0 {
-            MAX_GSO_SEGMENTS as u32
-        } else {
-            1
-        };
+        let split = train && s.flags & TX_GSO_OFF != 0;
+        let need = if split { MAX_GSO_SEGMENTS as u32 } else { 1 };
         if self.sq_free() < need {
             return Err(PushError::SqFull);
         }
-        if self.slots_used >= self.slots_cap {
+        if train && !split && self.slots_used >= self.slots_cap {
             return Err(PushError::SlotsFull);
         }
         let off = self.alloc(cap, dst.is_some())?;
@@ -1051,6 +1062,7 @@ impl TxState {
             cap,
             addr,
             alen,
+            train,
         })
     }
 
@@ -1060,7 +1072,7 @@ impl TxState {
         dst: Option<SocketAddr>,
         bytes: &[u8],
     ) -> Result<(), PushError> {
-        let mut buf = self.reserve(sock, dst, bytes.len())?;
+        let mut buf = self.reserve(sock, dst, bytes.len(), false)?;
         buf.copy_from_slice(bytes);
         buf.commit_inner(bytes.len(), true);
         Ok(())
@@ -1076,7 +1088,7 @@ impl TxState {
         if segment == 0 || bytes.len().div_ceil(segment) > MAX_GSO_SEGMENTS {
             return Err(PushError::InvalidGso);
         }
-        let mut buf = self.reserve(sock, dst, bytes.len())?;
+        let mut buf = self.reserve(sock, dst, bytes.len(), bytes.len() > segment)?;
         buf.copy_from_slice(bytes);
         buf.commit_gso(bytes.len(), segment)
     }
@@ -1095,6 +1107,8 @@ pub struct SendBuf<'a> {
     cap: usize,
     addr: usize,
     alen: u32,
+    /// Reserved with what a GSO train needs.
+    train: bool,
 }
 
 impl SendBuf<'_> {
@@ -1122,7 +1136,9 @@ impl SendBuf<'_> {
     /// Queues the first `len` bytes as a GSO train: datagrams of `segment`
     /// bytes each, the last possibly shorter, in one kernel send. Cannot
     /// fail for valid arguments (`segment > 0`, `len <= self.len()`, at most
-    /// [`MAX_GSO_SEGMENTS`] segments).
+    /// [`MAX_GSO_SEGMENTS`] segments) on a buffer from [`Ring::reserve`].
+    /// On one from [`Ring::reserve_datagram`] more than one segment is
+    /// [`PushError::InvalidGso`].
     #[inline]
     pub fn commit_gso(self, len: usize, segment: usize) -> Result<(), PushError> {
         if len > self.cap || segment == 0 || len.div_ceil(segment) > MAX_GSO_SEGMENTS {
@@ -1131,6 +1147,9 @@ impl SendBuf<'_> {
         if len <= segment {
             self.commit_inner(len, false);
             return Ok(());
+        }
+        if !self.train {
+            return Err(PushError::InvalidGso);
         }
         let tx = self.tx;
         tx.arena_pos = self.off + len;
@@ -1200,7 +1219,17 @@ impl Tx<'_> {
         addr: Option<SocketAddr>,
         cap: usize,
     ) -> Result<SendBuf<'_>, PushError> {
-        self.tx.reserve(sock, addr, cap)
+        self.tx.reserve(sock, addr, cap, true)
+    }
+    /// See [`Ring::reserve_datagram`].
+    #[inline]
+    pub fn reserve_datagram(
+        &mut self,
+        sock: SockId,
+        addr: Option<SocketAddr>,
+        cap: usize,
+    ) -> Result<SendBuf<'_>, PushError> {
+        self.tx.reserve(sock, addr, cap, false)
     }
     /// Free submission-queue entries.
     #[inline]
@@ -2451,6 +2480,12 @@ impl Ring {
     /// connected peer for `None`), to be filled in place and committed with
     /// [`SendBuf::commit`] or [`SendBuf::commit_gso`]. No copy, no
     /// allocation. A back-pressure error means: [`Ring::submit`], retry.
+    ///
+    /// Because the result may be committed as a train, this holds a send
+    /// slot ([`PushError::SlotsFull`] when [`Config::send_slots`] trains
+    /// are queued), or, on a socket that splits its trains, submission
+    /// queue room for [`MAX_GSO_SEGMENTS`] datagrams. For a single
+    /// datagram use [`Ring::reserve_datagram`], which needs neither.
     #[inline]
     pub fn reserve(
         &mut self,
@@ -2458,7 +2493,20 @@ impl Ring {
         addr: Option<SocketAddr>,
         cap: usize,
     ) -> Result<SendBuf<'_>, PushError> {
-        self.tx.reserve(sock, addr, cap)
+        self.tx.reserve(sock, addr, cap, true)
+    }
+
+    /// Like [`Ring::reserve`], for exactly one datagram: needs one
+    /// submission queue entry and arena space, no send slot. Commit with
+    /// [`SendBuf::commit`].
+    #[inline]
+    pub fn reserve_datagram(
+        &mut self,
+        sock: SockId,
+        addr: Option<SocketAddr>,
+        cap: usize,
+    ) -> Result<SendBuf<'_>, PushError> {
+        self.tx.reserve(sock, addr, cap, false)
     }
 
     // ---- submit / wait ----------------------------------------------------

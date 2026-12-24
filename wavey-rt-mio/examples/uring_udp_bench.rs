@@ -991,6 +991,9 @@ mod linux {
         go: Arc<Barrier>,
     ) -> Res {
         let cfg = Config {
+            // No viewer joins or leaves here. A server with churn leaves
+            // room on top: a socket that leaves keeps its slot for a turn
+            // or two (`Ring::deregister_socket`).
             max_sockets: c.viewers.max(1) as u32,
             // Queue room for a whole frame; the send arena decides how
             // many trains go out per submit (`ArenaFull`: submit, retry).
