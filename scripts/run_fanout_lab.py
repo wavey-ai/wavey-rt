@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """High-Concurrency Multi-Contributor -> Massive Audience Fanout & Work-Stealing Lab.
 
-Saturates 4 server engines head-to-head on dedicated 8-core AMD EPYC Arch Linux Linodes:
+Saturates 5 server engines head-to-head on dedicated 8-core AMD EPYC Arch Linux Linodes:
   - rust-mio      (Rust mio thread-per-core sharded: contiguous & striped)
+  - rust-uring    (Rust io_uring thread-per-core sharded: the rust-mio server with viewer feedback
+                   through multishot receive (no epoll, no recvmmsg) and GSO trains built in the
+                   ring's send arena, one unconnected socket per shard; contiguous & striped.
+                   Serves through rust-mio's epoll path, and says so in its JSON line's "datapath",
+                   where the kernel has no usable io_uring)
   - rust-tokio    (Rust tokio multi-threaded work-stealing async tasks + broadcast + exact timers)
   - blood-uring   (Pure Blood io_uring thread-per-core sharded + push_recvmsg_mshot + push_send_to_gso + UringWake)
   - blood-pool    (Pure Blood PoolTasks dynamic atomic chunk work-stealing + per-chunk fds + recvmmsg + send_to_gso)
 
 Topology (3x g6-dedicated-8, 8 dedicated EPYC cores / 16 GB RAM each):
   - lon-tx  (gb-lon,     London):    contributors (4..16) + optional EU audience half (~12 ms RTT to Frankfurt)
-  - fra-srv (eu-central, Frankfurt): fanout server under test (all 4 engines, 8 cores)
+  - fra-srv (eu-central, Frankfurt): fanout server under test (all 5 engines, 8 cores)
   - new-aud (us-east,    Newark):    transatlantic audience (~90 ms RTT to Frankfurt) + heterogeneous tc netem tiers
 """
 from __future__ import annotations
@@ -31,6 +36,11 @@ KNOWN_HOSTS = str(DATA_DIR / "known_hosts")
 
 RUST_BIN = "/root/wavey-rt/target/release/examples/fanout_bench"
 BLOOD_BIN = "/root/wavey-rt-blood-fanout"
+# Extra server-uring options for the rust-uring engines (default: none), to
+# try its variants without a new engine name, e.g.
+#   FANOUT_RUST_URING_ARGS="--uring-sock connected"   a connected socket per viewer
+#   FANOUT_RUST_URING_ARGS="--uring-batch-kb 256"     one syscall per loop turn, later sends
+RUST_URING_EXTRA = os.environ.get("FANOUT_RUST_URING_ARGS", "").strip()
 
 
 def load_ips() -> dict[str, str]:
@@ -161,6 +171,10 @@ def server_cmd_for(
         return f"{RUST_BIN} server-mio --shard-mode contiguous {common}"
     if engine == "rust-mio-striped":
         return f"{RUST_BIN} server-mio --shard-mode striped {common}"
+    if engine == "rust-uring":
+        return f"{RUST_BIN} server-uring --shard-mode contiguous {common} {RUST_URING_EXTRA}".rstrip()
+    if engine == "rust-uring-striped":
+        return f"{RUST_BIN} server-uring --shard-mode striped {common} {RUST_URING_EXTRA}".rstrip()
     if engine == "rust-tokio":
         return f"{RUST_BIN} server-tokio {common}"
     if engine == "blood-uring":
@@ -477,7 +491,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
         return [
             {
                 "label": "S0-256v-clean-smoke",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 1,
                 "contribs": 4,
                 "fps": 24,
@@ -494,7 +508,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             # F1: 4 contribs -> 256 heterogeneous viewers (~0.8 Gbps out): 50% clean / 25% 5% loss / 25% 10% loss
             {
                 "label": "F1-256v-hetero",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 2,
                 "contribs": 4,
                 "fps": 24,
@@ -516,7 +530,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             #     256 in Newark (92 ms RTT: 128 clean + 64 @ 5% + 64 @ 10%)
             {
                 "label": "F2-512v-2region-hetero",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 2,
                 "contribs": 8,
                 "fps": 24,
@@ -547,7 +561,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             #     Tests contiguous static vs striped static vs Tokio work-stealing vs Blood PoolTasks work-stealing!
             {
                 "label": "F4-512v-skew-15pct",
-                "engines": ["rust-mio", "rust-mio-striped", "rust-tokio", "blood-uring", "blood-uring-striped", "blood-pool"],
+                "engines": ["rust-mio", "rust-mio-striped", "rust-uring", "rust-uring-striped", "rust-tokio", "blood-uring", "blood-uring-striped", "blood-pool"],
                 "reps": 2,
                 "contribs": 8,
                 "fps": 24,
@@ -572,7 +586,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             # F5: LIVE POST-QUANTUM X25519+ML-KEM-768 CHURN STORM (4 contribs -> 512 viewers: 256 steady + 256 churning every 250 ms!)
             {
                 "label": "F5-512v-pq-churn",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 2,
                 "contribs": 4,
                 "fps": 24,
@@ -594,7 +608,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             # F6: MANY-TO-MANY SATURATION (16 lossy contributors @ 3% ingress loss -> 512 viewers across 2 continents!)
             {
                 "label": "F6-16c-512v-lossy-m2m",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 2,
                 "contribs": 16,
                 "fps": 24,
@@ -621,7 +635,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
         return [
             {
                 "label": "F3a-1024v-hetero",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 2,
                 "contribs": 8,
                 "fps": 24,
@@ -644,7 +658,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             },
             {
                 "label": "F3b-1536v-hetero",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 2,
                 "contribs": 8,
                 "fps": 24,
@@ -668,7 +682,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             },
             {
                 "label": "F3c-2048v-hetero",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 2,
                 "contribs": 8,
                 "fps": 24,
@@ -692,7 +706,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             },
             {
                 "label": "F3d-1280v-4gbps-cliff",
-                "engines": ["rust-mio", "rust-tokio", "blood-uring", "blood-pool"],
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
                 "reps": 1,
                 "contribs": 8,
                 "fps": 24,
