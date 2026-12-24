@@ -498,8 +498,9 @@ static TAIL_MASK: [u8; 32] = {
 };
 
 /// Remainders of at least this many bytes are finished with one overlapping
-/// vector instead of a byte loop (off: every remainder is finished bytewise).
-const TAIL_VEC_MIN: usize = usize::MAX;
+/// vector instead of a byte loop. Shorter ones (the 4 bytes left by a
+/// 1316-byte MPEG-TS payload) stay scalar, which measured faster on Apple M4.
+const TAIL_VEC_MIN: usize = 8;
 
 /// Finishes bytes `i..len` for a 16-byte backend: whole vectors, then either
 /// one vector overlapping the bytes already done or a scalar loop.
