@@ -660,11 +660,7 @@ fn self_test_digest_is_rustcrypto_output() {
     assert_eq!(self_test_digest(Kernel::Portable), Some(SELF_TEST_DIGEST));
 
     // The same cases, sealed by the oracle directly.
-    let mut key_bytes = [0u8; 32];
-    for (i, b) in key_bytes.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(0x1d) ^ 0xa7;
-    }
-    let oracle = Oracle::new(&key_bytes);
+    let oracles = SELF_TEST_KEYS.map(|key| Oracle::new(&key));
     let mut digest = super::super::blake3::Hasher::new();
     let mut nonce = [0x5au8; 12];
     for (n, &(len, aad_len)) in SELF_TEST_CASES.iter().enumerate() {
@@ -672,7 +668,7 @@ fn self_test_digest_is_rustcrypto_output() {
         nonce[11] = len as u8;
         let aad: Vec<u8> = (0..aad_len).map(|i| (i * 7 + n) as u8).collect();
         let plain: Vec<u8> = (0..len).map(|i| (i * 131 + 7 * n + 3) as u8).collect();
-        let (cipher, tag) = oracle.seal(nonce, &aad, &plain);
+        let (cipher, tag) = oracles[n % 2].seal(nonce, &aad, &plain);
         digest.update(&cipher).update(&tag);
     }
     assert_eq!(digest.finalize(), SELF_TEST_DIGEST);
@@ -685,6 +681,64 @@ fn self_test_digest_is_rustcrypto_output() {
             kernel.name()
         );
         assert!(self_test(kernel), "{}", kernel.name());
+    }
+}
+
+/// The self-test is what stands between a kernel that has never run on this
+/// CPU and the network, so it must take every route: both cases of the key
+/// setup, every way to handle a partial block, every step of the main loop.
+#[test]
+fn self_test_covers_every_route() {
+    use aes_gcm::aes::cipher::BlockCipherEncrypt;
+    let top_bit = SELF_TEST_KEYS.map(|key| {
+        let mut h = [0u8; 16].into();
+        aes_gcm::aes::Aes256Enc::new(&key.into()).encrypt_block(&mut h);
+        h[0] >> 7
+    });
+    assert_eq!(top_bit, [1, 0], "H with its top bit set, and clear");
+
+    // Each key gets full chunks, and a payload that ends in a partial block.
+    for key in 0..2 {
+        let mine = || SELF_TEST_CASES.iter().skip(key).step_by(2);
+        assert!(mine().any(|c| c.0 >= 4 * 256), "key {key}: several chunks");
+        assert!(mine().any(|c| c.0 > 16 && c.0 % 16 != 0), "key {key}: a partial block");
+    }
+    // The ways to handle the last `n % 16` bytes (0: a whole block or none).
+    let ways = [0..=0, 1..=1, 2..=2, 3..=3, 4..=7, 8..=15];
+    for (what, lens) in [
+        ("payload", SELF_TEST_CASES.map(|c| c.0)),
+        ("AAD", SELF_TEST_CASES.map(|c| c.1)),
+    ] {
+        for way in &ways {
+            assert!(
+                lens.iter().any(|n| *n > 0 && way.contains(&(n % 16))),
+                "no {what} ends in {way:?} bytes"
+            );
+        }
+        assert!(lens.contains(&0), "no empty {what}");
+    }
+    // The steps for a payload, by chunk size: chunks, 128 bytes, 64 bytes, and
+    // a final batch of zero to four blocks.
+    for chunk in [128usize, 256] {
+        let routes: Vec<(usize, bool, bool, usize)> = SELF_TEST_CASES
+            .iter()
+            .map(|&(len, _)| {
+                let (chunks, rest) = (len / chunk, len % chunk);
+                let (half, rest) = (rest >= 128, rest % 128);
+                let four = rest > 64;
+                (chunks, half, four, if four { rest - 64 } else { rest }.div_ceil(16))
+            })
+            .collect();
+        for chunks in 0..=2 {
+            assert!(routes.iter().any(|r| r.0.min(2) == chunks), "{chunk}: {chunks} chunks");
+        }
+        assert!(chunk == 128 || routes.iter().any(|r| r.1), "{chunk}: the 128-byte step");
+        assert!(routes.iter().any(|r| r.2), "{chunk}: the four-block step");
+        for last in 0..=4 {
+            assert!(routes.iter().any(|r| r.3 == last), "{chunk}: {last} last blocks");
+        }
+        // Two, so that the second is chained to the first.
+        assert!(SELF_TEST_CASES.iter().any(|c| c.1 > 2 * chunk), "{chunk}: chunks of AAD");
     }
 }
 

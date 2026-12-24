@@ -824,6 +824,7 @@ pub(super) struct Vaes256<const VPCLMUL: bool>;
 // are the bytes each method documents.
 unsafe impl<const VPCLMUL: bool> Backend for Vaes256<VPCLMUL> {
     const CHUNK: usize = 256;
+    const POWERS_USED: usize = if VPCLMUL { 16 } else { 8 };
     block_methods!();
 
     #[inline(always)]

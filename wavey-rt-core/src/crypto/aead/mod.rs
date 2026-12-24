@@ -692,48 +692,70 @@ pub(crate) mod tc16 {
 
 /// Payload and AAD lengths of the self-test's second part. Between them they
 /// take every route through a kernel: empty, a single partial block, exact
-/// blocks, the two-block and five-block final batches, the four-block step,
-/// the 128-byte step, one and several full chunks of either size, with and
-/// without a partial last block, and AAD that is empty, partial, a block and
-/// a half (the wire's 24 bytes), and longer than 128 bytes.
-const SELF_TEST_CASES: [(usize, usize); 14] = [
+/// blocks, final batches of zero to four blocks, the four-block step, the
+/// 128-byte step, one and several full chunks of either size, and AAD that is
+/// empty, partial, a block and a half (the wire's 24 bytes), and longer than two
+/// chunks of either size. A partial block is loaded, stored and masked in one of
+/// several ways by its length, so the last blocks of the payloads (and of the
+/// AAD) are 1, 2, 3, 4 to 7 and 8 to 15 bytes long as well as whole. The test
+/// suite checks the list for all of that.
+const SELF_TEST_CASES: [(usize, usize); 18] = [
     (0, 24),
     (1, 0),
-    (16, 13),
-    (17, 24),
+    (2, 3),
+    (3, 2),
+    (18, 13),
+    (35, 24),
     (48, 16),
     (64, 24),
-    (65, 150),
+    (69, 150),
     (127, 24),
     (128, 1),
-    (129, 24),
+    (139, 7),
     (255, 16),
+    (263, 24),
     (357, 24),
+    (636, 515),
     (1316, 24),
     (1448, 24),
 ];
+
+/// The self-test's two keys, which take turns from case to case. Key setup
+/// multiplies the hash key `H = AES_K(0)` by the field's generator, which is a
+/// shift, and a reduction if the top bit of `H` was set: it is set for the
+/// first key and clear for the second.
+const SELF_TEST_KEYS: [[u8; 32]; 2] = [self_test_key(0xa7), self_test_key(0x33)];
+
+const fn self_test_key(seed: u8) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        key[i] = (i as u8).wrapping_mul(0x1d) ^ seed;
+        i += 1;
+    }
+    key
+}
 
 /// BLAKE3 of every ciphertext and tag of [`self_test_digest`], as AES-256-GCM
 /// defines them. Recorded from RustCrypto `aes-gcm`; the test suite checks
 /// that the portable key still produces it.
 const SELF_TEST_DIGEST: [u8; 32] = [
-    0x22, 0xa2, 0x4d, 0x05, 0x30, 0x15, 0x2b, 0x74, 0x5e, 0xca, 0x86, 0xdb, 0xb8, 0x81, 0xb8, 0xff,
-    0x4b, 0x1b, 0x0e, 0x38, 0x03, 0x1b, 0x7a, 0xca, 0xe6, 0x76, 0x91, 0xc8, 0x74, 0x8a, 0x20, 0xd8,
+    0x8c, 0x5e, 0xc3, 0xfb, 0x12, 0xcd, 0x5e, 0xe8, 0x88, 0x67, 0x2c, 0x39, 0x9f, 0x3f, 0xe7, 0xea,
+    0x8f, 0x4f, 0x87, 0x6c, 0x20, 0xf0, 0x63, 0xef, 0x4c, 0xfa, 0x9f, 0x0a, 0xc4, 0xcf, 0xb7, 0xd3,
 ];
 
-/// Seals the self-test cases with `key`'s implementation, opens each result
-/// again and checks that forgeries are refused with the output taken back.
+/// Seals the self-test cases with `kernel`, opens each result again and checks that forgeries are refused with the output taken back.
 /// Returns the digest of all ciphertexts and tags, or `None` if any open
 /// misbehaved.
 fn self_test_digest(kernel: Kernel) -> Option<[u8; 32]> {
-    let mut key_bytes = [0u8; 32];
-    for (i, b) in key_bytes.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(0x1d) ^ 0xa7;
-    }
-    let key = Key::with_kernel(kernel, &key_bytes)?;
+    let keys = [
+        Key::with_kernel(kernel, &SELF_TEST_KEYS[0])?,
+        Key::with_kernel(kernel, &SELF_TEST_KEYS[1])?,
+    ];
     let mut digest = super::blake3::Hasher::new();
     let mut nonce = [0x5au8; 12];
     for (n, &(len, aad_len)) in SELF_TEST_CASES.iter().enumerate() {
+        let key = &keys[n % 2];
         nonce[0] = n as u8;
         nonce[11] = len as u8;
         let aad: Vec<u8> = (0..aad_len).map(|i| (i * 7 + n) as u8).collect();
@@ -788,7 +810,7 @@ fn self_test_digest(kernel: Kernel) -> Option<[u8; 32]> {
 /// Known-answer test of one kernel on this machine: the GCM specification's
 /// test case 16 byte for byte, then the pinned digest over
 /// [`SELF_TEST_CASES`]. Runs once per process, before a kernel is first used
-/// (about 20 microseconds).
+/// (some 250 000 instructions).
 pub(crate) fn self_test(kernel: Kernel) -> bool {
     let Some(key) = Key::with_kernel(kernel, &tc16::KEY) else {
         return false;
