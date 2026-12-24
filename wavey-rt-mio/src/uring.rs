@@ -52,7 +52,10 @@
 //!   ([`Event::GsoRefused`]), so one viewer behind a small MTU does not
 //!   cost a shard's other viewers their GSO.
 //! * **Wait**: `IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG` with a
-//!   `timespec`; no timeout SQE, no timer slack. `IORING_FEAT_MIN_TIMEOUT`
+//!   `timespec`; no timeout SQE, no timer slack. A deadline
+//!   ([`Ring::submit_and_wait_until`]) is an absolute time from Linux 6.12
+//!   (`IORING_ENTER_ABS_TIMER`), because a relative timeout only starts when
+//!   the sends of the same call are done. `IORING_FEAT_MIN_TIMEOUT`
 //!   (`min_wait_usec`) is deliberately not used: it delayed single wake-ups
 //!   in the Blood port.
 //! * **Wake**: [`Waker`] writes an eventfd that the ring watches with a
@@ -1732,6 +1735,62 @@ struct Closing {
     reap_to: u32,
 }
 
+/// Most sends, and bytes of them, that may leave with a wait whose timer
+/// only starts after them (kernels without `ENTER_ABS_TIMER`): a datagram or
+/// two. They delay the timer by about what the system call to send them
+/// first would cost.
+const LATE_TIMER_SENDS: u32 = 2;
+const LATE_TIMER_BYTES: usize = 4096;
+
+/// Translates an [`Instant`] to `CLOCK_MONOTONIC`, the clock behind it on
+/// Linux: one moment read on both.
+#[derive(Clone, Copy)]
+struct AbsClock {
+    at: Instant,
+    mono: Duration,
+}
+
+impl AbsClock {
+    fn new() -> Option<Self> {
+        let mut best: Option<(Duration, Self)> = None;
+        for _ in 0..8 {
+            let at = Instant::now();
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a live, writable timespec.
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+                return None;
+            }
+            let gap = at.elapsed();
+            let mono = Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+            if best.is_none_or(|(g, _)| gap < g) {
+                best = Some((gap, Self { at, mono }));
+            }
+        }
+        // `at` was read just before `mono`, so a deadline is named late by
+        // that gap (tens of nanoseconds) and never early.
+        best.map(|(_, c)| c)
+    }
+
+    #[inline]
+    fn mono(&self, t: Instant) -> Duration {
+        self.mono + t.saturating_duration_since(self.at)
+    }
+}
+
+/// True when this process lives in a time namespace that shifts
+/// `CLOCK_MONOTONIC`: the kernel takes an absolute io_uring timeout on its
+/// own clock, not on the shifted one that this process reads.
+fn monotonic_is_shifted() -> bool {
+    std::fs::read_to_string("/proc/self/timens_offsets").is_ok_and(|s| {
+        s.lines()
+            .filter(|l| l.trim_start().starts_with("monotonic"))
+            .any(|l| l.split_whitespace().skip(1).any(|v| v != "0"))
+    })
+}
+
 /// A single-threaded `io_uring` instance for UDP sockets. See the module
 /// docs for the model.
 pub struct Ring {
@@ -1753,6 +1812,9 @@ pub struct Ring {
     shut: bool,
     /// [`thread_mark`] of the thread that enabled the ring.
     issuer: u64,
+    /// Set where the kernel can wait until a point in time
+    /// (`ENTER_ABS_TIMER`): how to name that point.
+    abs_clock: Option<AbsClock>,
     buffer_kind: BufferKind,
     sq_khead: *const AtomicU32,
     sq_ktail: *const AtomicU32,
@@ -2090,6 +2152,11 @@ impl Ring {
             live: false,
             shut: false,
             issuer: 0,
+            abs_clock: if p.features & sys::FEAT_MIN_TIMEOUT != 0 && !monotonic_is_shifted() {
+                AbsClock::new()
+            } else {
+                None
+            },
             buffer_kind,
             sq_khead,
             sq_ktail,
@@ -2529,12 +2596,37 @@ impl Ring {
 
     /// Submits everything queued and waits until `deadline` for
     /// `min_complete` completions.
-    #[inline]
+    ///
+    /// The time the sends take does not move the deadline. (The timeout of
+    /// [`Ring::submit_and_wait`] is relative, and the kernel starts it after
+    /// the submission: behind a burst it ends late by what the burst took to
+    /// send.) From Linux 6.12 the kernel gets the deadline as a point in
+    /// time, in the same single `io_uring_enter`. Before that, a burst of
+    /// more than a datagram or two is submitted first and the wait is a
+    /// second call for the time that is left.
     pub fn submit_and_wait_until(
         &mut self,
         min_complete: u32,
         deadline: Instant,
     ) -> io::Result<usize> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if self.tx.sq_pending() == 0 || left.is_zero() {
+            return self.submit_and_wait(min_complete, Some(left));
+        }
+        if let Some(clock) = self.abs_clock {
+            let at = Some(clock.mono(deadline));
+            match self.submit_wait(min_complete, at, sys::ENTER_ABS_TIMER) {
+                // An unknown flag is refused before anything is submitted.
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) && self.live => {
+                    self.abs_clock = None;
+                }
+                done => return done,
+            }
+        }
+        if self.tx.sq_pending() <= LATE_TIMER_SENDS && self.tx.arena_pos <= LATE_TIMER_BYTES {
+            return self.submit_and_wait(min_complete, Some(left));
+        }
+        self.submit()?;
         self.submit_and_wait(
             min_complete,
             Some(deadline.saturating_duration_since(Instant::now())),
@@ -2553,11 +2645,26 @@ impl Ring {
     /// timeout never blocks; with nothing to submit and nothing pending in
     /// the kernel it does not even make the syscall.
     ///
+    /// The timeout starts when the submission is done; to keep a deadline
+    /// use [`Ring::submit_and_wait_until`].
+    ///
     /// A signal (`EINTR`) ends the wait early with `Ok`.
     pub fn submit_and_wait(
         &mut self,
         min_complete: u32,
         timeout: Option<Duration>,
+    ) -> io::Result<usize> {
+        self.submit_wait(min_complete, timeout, 0)
+    }
+
+    /// [`Ring::submit_and_wait`]; with `ENTER_ABS_TIMER` as `timer`,
+    /// `timeout` is a point on `CLOCK_MONOTONIC`.
+    #[inline]
+    fn submit_wait(
+        &mut self,
+        min_complete: u32,
+        timeout: Option<Duration>,
+        timer: u32,
     ) -> io::Result<usize> {
         if !self.live {
             self.enable()?;
@@ -2590,14 +2697,25 @@ impl Ring {
                 }
             }
         }
-        let rc = self.enter(to_submit, min, timeout);
+        let rc = self.enter_timed(to_submit, min, timeout, timer);
         self.after_enter(rc)?;
         Ok(self.rx.refresh_tail() as usize)
     }
 
-    /// One `io_uring_enter`: publishes the SQ tail, submits `to_submit`
-    /// entries and waits for `min` completions.
     fn enter(&mut self, to_submit: u32, min: u32, timeout: Option<Duration>) -> i32 {
+        self.enter_timed(to_submit, min, timeout, 0)
+    }
+
+    /// One `io_uring_enter`: publishes the SQ tail, submits `to_submit`
+    /// entries and waits for `min` completions. `timer` is 0 (`timeout`
+    /// counts from the end of the submission) or `ENTER_ABS_TIMER`.
+    fn enter_timed(
+        &mut self,
+        to_submit: u32,
+        min: u32,
+        timeout: Option<Duration>,
+        timer: u32,
+    ) -> i32 {
         if to_submit != 0 {
             // SAFETY: `sq_ktail` points into the ring mapping. Every entry
             // below the new tail was fully written by `push_sqe`; the
@@ -2630,7 +2748,7 @@ impl Ring {
                     pad: 0,
                     ts: ptr::from_ref(&ts) as u64,
                 };
-                flags |= sys::ENTER_EXT_ARG;
+                flags |= sys::ENTER_EXT_ARG | timer;
                 (
                     ptr::from_ref(&arg),
                     std::mem::size_of::<sys::GetEventsArg>(),
@@ -3442,5 +3560,49 @@ mod tests {
             io::Error::from(PushError::ArenaFull).kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    /// Kernels before 6.12 have no absolute timer: a burst is then sent
+    /// first and the wait gets what is left of the time (two calls), while
+    /// a datagram or two still ride with the wait (one).
+    #[test]
+    fn without_an_absolute_timer_a_burst_is_sent_before_the_wait() {
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(peer.local_addr().unwrap()).unwrap();
+        let mut ring = Ring::new(&Config::default()).unwrap();
+        ring.abs_clock = None;
+        let id = ring.register_socket(&sock, 0).unwrap();
+        ring.arm_recv(id).unwrap();
+        ring.submit().unwrap();
+        for (n, len, enters) in [(1, 1200, 1), (2, 60, 1), (3, 60, 2), (64, 1200, 2)] {
+            for _ in 0..n {
+                ring.push_send(id, &[5; 1200][..len]).unwrap();
+            }
+            let before = ring.stats().enters;
+            let deadline = Instant::now() + Duration::from_millis(20);
+            assert_eq!(ring.submit_and_wait_until(1, deadline).unwrap(), 0);
+            assert!(Instant::now() >= deadline);
+            assert_eq!(ring.stats().enters - before, enters, "{n} x {len} bytes");
+        }
+    }
+
+    #[test]
+    fn the_absolute_clock_agrees_with_instant() {
+        let c = AbsClock::new().unwrap();
+        for wait in [Duration::ZERO, Duration::from_micros(5), Duration::from_secs(7)] {
+            let (a, mono, b) = {
+                let a = c.mono(Instant::now() + wait);
+                let mono = AbsClock::new().unwrap().mono;
+                (a, mono, c.mono(Instant::now() + wait))
+            };
+            // The clock itself, read between the two translations.
+            assert!(a <= mono + wait + Duration::from_millis(1), "{a:?} {mono:?}");
+            assert!(mono + wait <= b, "{mono:?} {b:?}");
+        }
     }
 }
