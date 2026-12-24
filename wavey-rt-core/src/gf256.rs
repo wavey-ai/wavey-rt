@@ -4,7 +4,7 @@
 //! One generic kernel (`dst (= | ^=) sum_j c_j * src_j`, up to eight sources
 //! per pass over `dst`) is instantiated for every instruction set:
 //! - aarch64 NEON: split-nibble `tbl` lookups, 32 bytes per iteration, four
-//!   sources in one pass; for windows of eight or more large sources a second
+//!   sources in one pass; for windows of twenty or more large sources a second
 //!   kernel multiplies carry-less (`pmull`) and reduces once per output vector
 //!   for up to 32 sources per pass;
 //! - x86 SSSE3 / AVX2: split-nibble `pshufb` / `vpshufb`, 32 / 64 bytes per
@@ -170,7 +170,7 @@ pub enum Level {
     /// x86 GFNI on 512-bit vectors with masked tails (AVX-512F/BW/VL).
     Gfni512 = 6,
     /// [`Level::Neon`] plus a carry-less-multiply kernel with deferred
-    /// reduction for windows of 8 or more sources of 512 bytes or more
+    /// reduction for windows of 20 or more sources of 512 bytes or more
     /// (baseline NEON instructions; the default on Apple silicon, where it
     /// was measured).
     NeonClmul = 7,
@@ -263,7 +263,10 @@ pub fn supported_levels() -> impl Iterator<Item = Level> {
 ///
 /// `NeonClmul` is chosen on Apple targets only, the one aarch64 core family
 /// it was measured on (other cores have different multiplier and table-lookup
-/// port layouts); elsewhere it is opt-in the same way (`neon-clmul`).
+/// port layouts); elsewhere it is opt-in the same way (`neon-clmul`). It
+/// differs from `Neon` only for windows of 20 or more full-length sources of
+/// 512 bytes or more: up to 1.36x faster on Apple performance cores, 1.01-1.07x
+/// on efficiency cores (the table beside its thresholds has every case).
 pub fn detect() -> Level {
     let neon = if cfg!(target_vendor = "apple") {
         Level::NeonClmul
@@ -1378,12 +1381,35 @@ mod neon_clmul {
     use super::*;
     pub(super) use super::neon::{k, prefix, small};
 
-    // Thresholds measured on Apple M4 (encode_repair against the 4-way table
-    // kernel): 8 sources of 1316 B 1.15x, 16 1.27x, 32 1.36x; at 564 B 1.03x,
-    // 1.14x and 1.21x. Seven sources or fewer are level; below about 450 B at
-    // 8 sources, and at 188 B for any window, the table kernel is faster.
+    // Thresholds measured on Apple M4, encode_repair with this kernel against
+    // the 4-way table kernel of the same build (in-process A/B alternating the
+    // level, min of 41 batches, ratios above 1 mean this kernel is faster).
+    // W is the number of sources, all 1316 B unless noted:
+    //
+    //   W                          9    12    16    18    20    24    32    64
+    //   performance core, L1    1.18  1.25  1.29  1.27  1.33  1.35  1.36  1.36
+    //   performance core, L2    1.16  1.23  1.27    -   1.31  1.30  1.27  1.23
+    //   performance core, DRAM  1.01  0.86  0.87  0.91  0.98  1.04  1.11  1.14
+    //   efficiency core, L1     0.92  0.95  0.99  1.01  1.02  1.05  1.07  1.01
+    //   one 564 B source in 7:
+    //   performance core, L1    1.12  1.20  1.18    -   1.23  1.24  1.28  1.26
+    //   efficiency core, L1       -     -   0.97    -   1.01  1.03  1.06  0.99
+    //   564 B sources:
+    //   performance core, L1    1.09  1.16  1.18    -   1.20  1.22  1.23    -
+    //   efficiency core, L1       -   0.99  1.02    -   1.04  1.05  1.08    -
+    //
+    // "L2" takes each window from a 2 MiB ring, "DRAM" from a 192 MiB arena
+    // (a sender with thousands of sessions); efficiency cores were reached
+    // with `taskpolicy -b`. Below 20 sources the kernel loses on efficiency
+    // cores (up to 9% at 9-12 sources) and with sources that are not in
+    // cache (up to 15% at 12-18), where its many parallel streams read worse
+    // than four at a time. From 20 on the worst measured cases are uncached
+    // sources at 20-22 (0.97-1.00 over five runs) and efficiency cores at 48
+    // and 64 sources, two passes (0.99-1.01); everything else gains. An
+    // earlier threshold of 8 was chosen from the performance-core L1 row
+    // alone. At 188 B the table kernel is faster for any window.
     /// Fewest full-length sources that go through [`arm::clmul_sum`].
-    pub(super) const MIN_SOURCES: usize = 8;
+    pub(super) const MIN_SOURCES: usize = 20;
     /// Shortest destination that goes through [`arm::clmul_sum`].
     pub(super) const MIN_LEN: usize = 512;
 
@@ -2606,7 +2632,7 @@ mod tests {
     }
 
     /// Windows large enough for the many-source kernels (the carry-less NEON
-    /// one takes 8 or more sources of 512 bytes or more, up to 32 per pass):
+    /// one takes 20 or more sources of 512 bytes or more, up to 32 per pass):
     /// every pass split, vector and overlapping tails, both forms, with and
     /// without shorter sources mixed in.
     #[test]
@@ -2616,7 +2642,7 @@ mod tests {
         let base = rng.bytes(1500);
         let lens = [511usize, 512, 513, 527, 528, 529, 543, 544, 545, 564, 1316, 1456, 1500];
         for lv in supported_levels() {
-            for n in [7usize, 8, 9, 10, 11, 12, 13, 31, 32, 33, 34, 63, 64, 65, 66, 97, 255] {
+            for n in [7usize, 8, 9, 13, 19, 20, 21, 24, 25, 26, 31, 32, 33, 34, 63, 64, 65, 66, 97, 255] {
                 for &len in &lens {
                     if n > 34 && len % 16 == 0 && len != 544 {
                         continue;
