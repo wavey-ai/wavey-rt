@@ -182,25 +182,53 @@ fn run_storm(callers: usize, cfg: &EngineConfig, worker_threads: usize) -> Storm
 
 fn report(name: &str, s: &Storm) {
     println!(
-        "{name} storm: passes={} wall p50={}us p99={}us max={}us | cpu p90={}us p99={}us max={}us | worst media gap={:?} {:?}",
+        "{name} storm: passes={} wall p50={}us p99={}us max={}us | cpu p50={}us p90={}us p99={}us max={}us | handshake phase max={}us, one handshake max={}us | worst media gap={:?} {:?}",
         s.passes_us.len(),
         pct(&s.passes_us, 0.5),
         pct(&s.passes_us, 0.99),
         pct(&s.passes_us, 1.0),
+        pct(&s.pass_cpu_us, 0.5),
         pct(&s.pass_cpu_us, 0.9),
         pct(&s.pass_cpu_us, 0.99),
         pct(&s.pass_cpu_us, 1.0),
+        s.stats.hello_slice_max_us,
+        s.stats.hello_one_max_us,
         s.worst_media_gap,
         s.stats
     );
 }
 
-/// Bound on the 90th-percentile CPU time of a listener turn: the 250 us
-/// handshake budget, the handshake that crosses it and the receive drain
-/// fit many times over. The tail is not asserted on: in an oversubscribed
-/// VM a turn is charged milliseconds of host preemption whatever it did
-/// (`engine_io_probe storm` reports the real tail on a quiet machine).
-const P90_TURN_CPU_US: u64 = 10_000;
+/// What a storm must not do to established sessions, in quantities the
+/// scheduler cannot inflate (the wall-clock and CPU figures `report`
+/// prints are charged every preemption of the test machine):
+///
+/// * no turn sets up more than `handshakes_per_turn` sessions;
+/// * no turn starts a handshake once `handshake_budget_us` is spent. The
+///   engine reads its clock once after each handshake, so its longest
+///   handshake phase is at most the budget plus its longest single
+///   handshake, exactly (one microsecond of rounding);
+/// * turns are short as a rule: nine in ten use less CPU time than ten
+///   budgets (a percentile this low does not move with the tail; in the
+///   Linux VM under six CPU hogs it measured 298 to 356 us).
+///
+/// That established media read in a turn is delivered by that same turn,
+/// ahead of the handshake work, is asserted on its own by
+/// `media_queued_behind_a_hello_burst_is_delivered_by_the_same_pass`.
+fn assert_budget_held(s: &Storm, cfg: &EngineConfig) {
+    assert!(s.max_accepted_per_turn <= u64::from(cfg.handshakes_per_turn));
+    let (slice, one) = (s.stats.hello_slice_max_us, s.stats.hello_one_max_us);
+    assert!(slice > 0 && one > 0, "handshake phases were timed: {:?}", s.stats);
+    assert!(
+        slice <= u64::from(cfg.handshake_budget_us) + one + 1,
+        "longest handshake phase {slice} us exceeds the {} us budget plus one handshake ({one} us)",
+        cfg.handshake_budget_us
+    );
+    let p90 = pct(&s.pass_cpu_us, 0.9);
+    assert!(
+        p90 < 10 * u64::from(cfg.handshake_budget_us),
+        "p90 turn used {p90} us of CPU"
+    );
+}
 
 fn pct(sorted: &[u64], p: f64) -> u64 {
     sorted[((sorted.len() - 1) as f64 * p) as usize]
@@ -217,29 +245,23 @@ fn hello_storm_is_budgeted_and_every_caller_is_answered() {
     assert_eq!(s.stats.hello_accepted, callers as u64 + 1);
     assert_eq!(s.stats.hello_pending, 0);
     assert_eq!(s.stats.hello_rejected, 0);
-    // The budget: never more than K new sessions in one turn.
-    assert!(s.max_accepted_per_turn <= u64::from(cfg.handshakes_per_turn));
+    // The budget held in every turn, and the storm did exceed one turn.
+    assert_budget_held(&s, &cfg);
     assert!(s.stats.hello_deferred > 0, "the storm did exceed one turn");
-    // Established media kept flowing: no turn kept the I/O thread busy for
-    // long. (A few units may be lost to the socket buffer the hello burst
-    // fills on hosts with a small rmem_max; that is the network's doing.)
-    let p90 = pct(&s.pass_cpu_us, 0.9);
-    assert!(p90 < P90_TURN_CPU_US, "p90 turn used {p90} us of CPU");
+    // Established media kept flowing. (A few units may be lost to the
+    // socket buffer the hello burst fills on hosts with a small rmem_max;
+    // that is the network's doing.)
     assert!(s.media_delivered * 100 >= s.media_sent * 95, "{} of {}", s.media_delivered, s.media_sent);
 
-    // The same storm without the budget does the whole burst's key
-    // exchanges inside single turns: at least 10 times a budgeted turn.
+    // The same storm without the budget does a whole burst's key exchanges
+    // inside single turns.
     let mut open = EngineConfig::default();
     open.handshakes_per_turn = u32::MAX;
     open.handshake_budget_us = u32::MAX;
     let u = run_storm(callers, &open, 0);
     report("unbudgeted", &u);
     assert_eq!(u.connected, callers);
-    let unbudgeted_worst = pct(&u.pass_cpu_us, 1.0);
-    assert!(
-        p90 * 10 < unbudgeted_worst,
-        "budgeted p90 {p90} us vs unbudgeted worst turn {unbudgeted_worst} us"
-    );
+    assert_eq!(u.stats.hello_deferred, 0);
     assert!(u.max_accepted_per_turn > u64::from(cfg.handshakes_per_turn));
 }
 
@@ -253,10 +275,114 @@ fn handshake_worker_answers_every_caller_off_the_io_thread() {
     assert_eq!(s.stats.hello_accepted, callers as u64 + 1);
     assert_eq!(s.stats.hello_pending, 0);
     assert!(s.stats.hello_offloaded >= callers as u64 / 2, "{:?}", s.stats);
-    assert!(s.max_accepted_per_turn <= u64::from(cfg.handshakes_per_turn));
-    let p90 = pct(&s.pass_cpu_us, 0.9);
-    assert!(p90 < P90_TURN_CPU_US, "p90 turn used {p90} us of CPU");
+    assert_budget_held(&s, &cfg);
     assert!(s.media_delivered * 100 >= s.media_sent * 95, "{} of {}", s.media_delivered, s.media_sent);
+}
+
+/// The requirement itself, without a clock: an established session's
+/// datagram that sits in the socket queue *behind* a burst of ClientHellos
+/// is handed to its session and deliverable when the pass that read it
+/// returns, and that pass did only its budget of handshake work; the rest
+/// of the burst waits for later turns.
+#[test]
+fn media_queued_behind_a_hello_burst_is_delivered_by_the_same_pass() {
+    const BURST: usize = 40;
+    const PER_TURN: u32 = 2;
+    let poll = Poll::new().unwrap();
+    let any: SocketAddr = ANY.parse().unwrap();
+    let mut cfg = EngineConfig::default();
+    cfg.handshakes_per_turn = PER_TURN;
+    // Count budget only, so the numbers below do not depend on timing.
+    cfg.handshake_budget_us = u32::MAX;
+    let mut lst = Engine::bind_with(poll.registry(), LISTENER, any, &cfg).unwrap();
+    lst.set_listen_config(session_cfg());
+    let mpoll = Poll::new().unwrap();
+    let mut media = Engine::bind(mpoll.registry(), Token(2), any, false).unwrap();
+    let mid = media.connect(Instant::now(), lst.local_addr(), session_cfg());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !media.is_connected(mid) {
+        assert!(Instant::now() < deadline, "media session handshake");
+        let now = Instant::now();
+        media.service(now).unwrap();
+        lst.service(now).unwrap();
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    let lst_mid = lst.pop_accepted().expect("media session accepted");
+    let hellos = capture_hellos(BURST);
+    let client = std::net::UdpSocket::bind(ANY).unwrap();
+    for round in 0..3u32 {
+        // Let the session go quiet, so nothing but this round is queued.
+        std::thread::sleep(Duration::from_millis(30));
+        media.service(Instant::now()).unwrap();
+        lst.service(Instant::now()).unwrap();
+        while lst.recv_any_with(Instant::now(), |_, _, _| ()).is_some() {}
+        // Loopback queues in send order: first the hellos (new callers in
+        // round 0, their retransmits afterwards, mixed with whatever is
+        // still waiting), then the media unit.
+        for h in &hellos {
+            client.send_to(h, lst.local_addr()).unwrap();
+        }
+        let unit = [0x40 + round as u8; 900];
+        let now = Instant::now();
+        assert!(media
+            .send_unit(now, mid, round, 0, 1, Priority::Ref, &unit)
+            .is_some());
+        media.service(now).unwrap();
+        let before = lst.io_stats();
+        let rx_before = lst.stats(lst_mid).unwrap().pkts_recv;
+
+        lst.service(Instant::now()).unwrap();
+
+        let st = lst.io_stats();
+        assert!(st.recv_packets - before.recv_packets > BURST as u64, "{st:?}");
+        assert_eq!(lst.stats(lst_mid).unwrap().pkts_recv, rx_before + 1);
+        let mut got = Vec::new();
+        while lst
+            .recv_any_with(Instant::now(), |id, _, data| got.push((id, data.to_vec())))
+            .is_some()
+        {}
+        assert_eq!(got, [(lst_mid, unit.to_vec())], "round {round}: delivered by this pass");
+        // This pass did its budget of handshakes and no more.
+        let done = st.hello_accepted - before.hello_accepted;
+        if round == 0 {
+            assert_eq!(done, u64::from(PER_TURN));
+            assert_eq!(st.hello_pending, BURST as u64 - done);
+            assert_eq!(lst.next_timeout(Instant::now()), Some(Duration::ZERO));
+        } else {
+            assert!(done <= u64::from(PER_TURN));
+        }
+    }
+    drain_handshakes(&mut lst, u64::from(PER_TURN));
+    assert_eq!(lst.io_stats().hello_accepted, BURST as u64 + 1);
+}
+
+/// The time budget is checked between handshakes: with a budget of zero
+/// every turn starts exactly one, whatever the count limit allows.
+#[test]
+fn spent_time_budget_admits_one_handshake_per_turn() {
+    let poll = Poll::new().unwrap();
+    let mut cfg = EngineConfig::default();
+    cfg.handshakes_per_turn = u32::MAX;
+    cfg.handshake_budget_us = 0;
+    let mut lst = Engine::bind_with(poll.registry(), LISTENER, ANY.parse().unwrap(), &cfg).unwrap();
+    lst.set_listen_config(session_cfg());
+    let hellos = capture_hellos(12);
+    let client = std::net::UdpSocket::bind(ANY).unwrap();
+    for h in &hellos {
+        client.send_to(h, lst.local_addr()).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    for turn in 1..=12u64 {
+        lst.service(Instant::now()).unwrap();
+        let st = lst.io_stats();
+        assert_eq!(st.hello_accepted, turn, "one per turn: {st:?}");
+        assert_eq!(st.hello_deferred, turn.min(11));
+        assert_eq!(st.hello_pending, 12 - turn);
+    }
+    let st = lst.io_stats();
+    // Each phase was one handshake long: the two maxima are one reading.
+    assert_eq!(st.hello_slice_max_us, st.hello_one_max_us);
+    assert_ne!(lst.next_timeout(Instant::now()), Some(Duration::ZERO));
 }
 
 /// `n` distinct real post-quantum ClientHellos, captured by pointing one
