@@ -33,12 +33,12 @@
 //!   `wall` is free of timer overhead and `proto` prints as 0.
 //! - `NETSIM_WIRE=heap|fifo`: in-flight packet queue. `heap` (default) is the
 //!   original `BinaryHeap` with one `Vec` allocation and copy per datagram,
-//!   which is what `netsim_lab.blood` does (`WireHeap`, `Vec.with_capacity_u8`
-//!   + `push_bytes` per datagram). `fifo` is a FIFO over a recycled
-//!   fixed-stride arena that the sessions write datagrams straight into: less
-//!   simulator work, so a lower `wall`, but not comparable with Blood (below).
-//!   Both deliver exactly the same packets at the same simulated times (see
-//!   `fifo_wire_matches_heap_wire`).
+//!   which is what `netsim_lab.blood` does (`WireHeap`, and for each datagram
+//!   `Vec.with_capacity_u8` then `push_bytes`). `fifo` is a FIFO over a
+//!   recycled fixed-stride arena that the sessions write datagrams straight
+//!   into: less simulator work, so a lower `wall`, but not comparable with
+//!   Blood (below). Both deliver exactly the same packets at the same
+//!   simulated times (see `fifo_wire_matches_heap_wire`).
 //! - `NETSIM_CHECK=1|0`: `0` skips the full-payload compare of every delivered
 //!   packet (headers, ordering and the 8-byte stamp are still checked).
 //! - `NETSIM_RX_WARM=0|1`: `1` reads one byte of every cache line of a datagram
