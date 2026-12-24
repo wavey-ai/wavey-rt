@@ -331,6 +331,8 @@ pub struct Engine {
     /// have made some of it deliverable (a playout time was reached).
     media_ticks: u64,
     blocked: bool,
+    /// [`Engine::shutdown`] was called.
+    shut: bool,
     read_again: bool,
     /// False once a receive found the socket queue empty; set again when
     /// the poller reports the socket readable (see [`Engine::observe`]).
@@ -1142,6 +1144,14 @@ pub enum IoBackend {
     /// [`Engine::service`] or [`Engine::turn`]. The engine can be built
     /// elsewhere and moved there before that; afterwards those calls fail
     /// on any other thread.
+    ///
+    /// Drop the engine on that thread too, or have that thread call
+    /// [`Engine::shutdown`] before it hands the engine to another one.
+    /// Dropped elsewhere without that, the kernel ends the ring's receive
+    /// in its own time: the port stays bound for some milliseconds more (a
+    /// listener restarted on it at once gets "address in use"), and the
+    /// ring's buffers, which the kernel may still write to, are never
+    /// unmapped (about 0.7 MB of address space an engine).
     Uring,
 }
 
@@ -1562,7 +1572,9 @@ impl Engine {
     /// threads end a wait through [`Engine::waker`]. The engine may be
     /// built on one thread and moved to another, but once
     /// [`turn`](Self::turn) or [`service`](Self::service) has been called
-    /// it stays with that thread (see [`IoBackend::Uring`]).
+    /// it stays with that thread (see [`IoBackend::Uring`]). To take it back
+    /// for a last look at its counters, or to bind its port again, let that
+    /// thread end with [`shutdown`](Self::shutdown).
     pub fn open(bind_addr: SocketAddr, config: &EngineConfig) -> io::Result<Self> {
         let (s2, tuning) = open_socket(bind_addr, config.reuse_port, config)?;
         Self::from_socket(WaitSource::Own, s2, tuning, config, None)
@@ -1675,6 +1687,7 @@ impl Engine {
             hello_direct: false,
             media_ticks: 0,
             blocked: false,
+            shut: false,
             read_again: false,
             rx_ready: true,
             turns: 0,
@@ -3048,6 +3061,9 @@ impl Engine {
     /// On an engine that waits by itself ([`Engine::open`]) this is a pass
     /// without a wait: what was queued leaves now.
     pub fn service(&mut self, now: Instant) -> io::Result<()> {
+        if self.shut {
+            return Err(Self::was_shut_down());
+        }
         #[cfg(target_os = "linux")]
         if self.ring_mode {
             return self.service_ring(now);
@@ -3083,6 +3099,9 @@ impl Engine {
     /// turn's work is done; the engine carries on with the next call.
     /// `Unsupported` for an engine registered with its caller's poll.
     pub fn turn(&mut self, now: Instant, deadline: Option<Instant>) -> io::Result<Turn> {
+        if self.shut {
+            return Err(Self::was_shut_down());
+        }
         #[cfg(target_os = "linux")]
         if self.ring_mode {
             if self.registry.is_some() {
@@ -3096,6 +3115,30 @@ impl Engine {
         let res = self.turn_poll(&mut own, now, deadline);
         self.own = Some(own);
         res
+    }
+
+    /// Ends this engine's I/O, on the thread that has driven it: nothing is
+    /// sent or received any more, and [`service`](Self::service) and
+    /// [`turn`](Self::turn) fail from here on. Sessions, received media and
+    /// counters stay readable. Call `service` first if media was queued
+    /// since the last pass and should still leave.
+    ///
+    /// The engine can then be moved to any thread and dropped there, and
+    /// its port is free as soon as it is. Without this call that holds only
+    /// for an engine dropped by its own thread (on the io_uring backend, see
+    /// [`IoBackend::Uring`]). Calling it again changes nothing.
+    ///
+    /// Fails on another thread than the engine's own (io_uring backend);
+    /// the engine is then as it was.
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        self.ring_shutdown()?;
+        self.shut = true;
+        Ok(())
+    }
+
+    fn was_shut_down() -> io::Error {
+        io::Error::new(io::ErrorKind::NotConnected, "the engine was shut down")
     }
 
     fn not_own_wait() -> io::Error {

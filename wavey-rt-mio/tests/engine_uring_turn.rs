@@ -629,6 +629,7 @@ fn a_long_pass_does_not_push_the_deadline_back() {
 #[cfg(target_os = "linux")]
 #[test]
 fn one_host_that_refuses_trains_does_not_cost_others_theirs() {
+    let _forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
     let ip = |verb: &str| {
         std::process::Command::new("ip")
             .args(["route", verb, "local", "127.0.0.77/32", "dev", "lo"])
@@ -970,4 +971,58 @@ fn a_ring_backed_engine_stays_with_its_first_thread() {
     // Its plain accessors still work, and it can be dropped here.
     assert_eq!(eng.io_backend(), IoBackend::Uring);
     let _ = eng.io_stats();
+}
+
+/// Held by a test that starts a process and by one that binds a port again
+/// at once: a child holds a copy of every open socket from its fork to its
+/// exec, and with it the port of an engine that was just dropped.
+static FORKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The thread that drove an engine ends it with `shutdown` and hands it
+/// back: the engine is dropped elsewhere, its counters read, and its port
+/// bound again at once, on either backend.
+#[test]
+fn an_engine_shut_down_by_its_thread_can_be_dropped_on_another() {
+    let _forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+    for io in backends() {
+        let mut eng = open(io);
+        let addr = eng.local_addr();
+        for cycle in 0..20 {
+            let mut eng_there = eng;
+            let back = std::thread::spawn(move || {
+                let now = Instant::now();
+                eng_there.turn(now, Some(now)).unwrap();
+                eng_there.shutdown().unwrap();
+                eng_there.shutdown().expect("once more changes nothing");
+                eng_there
+            });
+            let mut back = back.join().unwrap();
+            assert!(back.io_stats().turns > 0);
+            assert_eq!(back.io_backend(), io);
+            let now = Instant::now();
+            let kind = |r: std::io::Result<()>| r.map_err(|e| e.kind());
+            let ended = Err(std::io::ErrorKind::NotConnected);
+            assert_eq!(kind(back.turn(now, None).map(drop)), ended, "{io:?}");
+            assert_eq!(kind(back.service(now)), ended, "{io:?}");
+            drop(back);
+            eng = Engine::open(addr, &config(io))
+                .unwrap_or_else(|e| panic!("{io:?}, cycle {cycle}: port still held: {e}"));
+        }
+        // Only the thread that drives a ring can end it.
+        let now = Instant::now();
+        eng.turn(now, Some(now)).unwrap();
+        let mut eng = std::thread::spawn(move || {
+            let ended = eng.shutdown();
+            assert_eq!(ended.is_err(), io == IoBackend::Uring, "{io:?} {ended:?}");
+            eng
+        })
+        .join()
+        .unwrap();
+        // A refused call leaves the engine working where it belongs.
+        if io == IoBackend::Uring {
+            let now = Instant::now();
+            eng.turn(now, Some(now)).unwrap();
+            eng.shutdown().unwrap();
+        }
+    }
 }

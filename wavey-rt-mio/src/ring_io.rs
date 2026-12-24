@@ -1017,6 +1017,14 @@ impl Engine {
             .is_some_and(|io| std::mem::take(&mut io.woken))
     }
 
+    /// See [`Engine::shutdown`].
+    pub(crate) fn ring_shutdown(&mut self) -> io::Result<()> {
+        match self.ring.as_mut() {
+            Some(io) => io.ring.0.shutdown(),
+            None => Ok(()),
+        }
+    }
+
     /// [`Engine::service`] on the ring: take what arrived, run the pass,
     /// submit what it staged. No wait.
     pub(crate) fn service_ring(&mut self, now: Instant) -> io::Result<()> {
