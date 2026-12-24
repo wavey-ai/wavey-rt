@@ -594,3 +594,68 @@ fn hello_after_path_migration_finds_the_session() {
     );
     assert!(lst.is_connected(accepted));
 }
+
+/// One destination the kernel refuses (broadcast without `SO_BROADCAST`)
+/// must not hold back other sessions: their datagrams leave in the same
+/// `service` pass, and the error is still reported.
+#[test]
+fn failing_destination_does_not_hold_back_other_sessions() {
+    let poll = Poll::new().unwrap();
+    let mut a = Engine::bind(poll.registry(), Token(1), ANY.parse().unwrap(), false).unwrap();
+    // Slot 0, staged first: the session whose sends fail.
+    let bad = a.add_session("255.255.255.255:9".parse().unwrap(), session_cfg(), None);
+    let sink = std::net::UdpSocket::bind(ANY).unwrap();
+    sink.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+    let good = a.add_session(sink.local_addr().unwrap(), session_cfg(), None);
+    let now = Instant::now();
+    for i in 0..20 {
+        a.send_unit(now, bad, i, 0, 1, Priority::Ref, &[1u8; 600])
+            .expect("queued");
+    }
+    a.send_unit(now, good, 0, 0, 1, Priority::Ref, &[2u8; 600])
+        .expect("queued");
+
+    let mut buf = [0u8; 2048];
+    let (mut passes, mut errors) = (0, 0);
+    let t = Instant::now();
+    let mut first_error = None;
+    loop {
+        passes += 1;
+        if let Err(e) = a.service(Instant::now()) {
+            errors += 1;
+            first_error.get_or_insert(e);
+        }
+        if sink.recv(&mut buf).is_ok() {
+            break;
+        }
+        assert!(
+            passes < 200,
+            "the good datagram never left: errors {errors} {first_error:?} bad {:?} good {:?}",
+            a.stats(bad).map(|s| (s.wire_sent, s.wire_dropped)),
+            a.stats(good).map(|s| (s.wire_sent, s.wire_dropped))
+        );
+    }
+    let (bad_st, good_st) = (a.stats(bad).unwrap(), a.stats(good).unwrap());
+    println!(
+        "good datagram out after {passes} pass(es), {:?}; {errors} error(s) ({first_error:?}); bad dropped {} sent {}",
+        t.elapsed(),
+        bad_st.wire_dropped,
+        bad_st.wire_sent
+    );
+    assert_eq!(passes, 1, "sent in the pass that hit the failing destination");
+    assert_eq!(errors, 1, "the send error is still reported");
+    assert!(bad_st.wire_dropped >= 1);
+    assert_eq!(bad_st.wire_sent, 0);
+    assert_eq!((good_st.wire_sent, good_st.wire_dropped), (1, 0));
+    // The engine keeps working: later passes report each new failure once
+    // and the good session is unaffected.
+    for i in 1..=5 {
+        let now = Instant::now();
+        let _ = a.send_unit(now, bad, 100 + i, 0, 1, Priority::Ref, &[1u8; 600]);
+        a.send_unit(now, good, i, 0, 1, Priority::Ref, &[2u8; 600])
+            .expect("queued");
+        let _ = a.service(Instant::now());
+        assert!(sink.recv(&mut buf).is_ok(), "good unit {i}");
+    }
+    assert_eq!(a.stats(good).unwrap().wire_dropped, 0);
+}

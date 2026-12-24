@@ -241,6 +241,8 @@ pub struct Engine {
     rx_gated: bool,
     turns: u64,
     rx_batch: Option<Box<batch::RecvBatch>>,
+    /// First send the kernel refused for good since the last report.
+    send_error: Option<io::Error>,
     /// Membership of a [`ShardGroup`] (several engines on one port).
     shard: Option<Box<ShardLink>>,
     /// The shard mailbox holds more than one pass takes: come straight back.
@@ -1037,6 +1039,7 @@ impl Engine {
             rx_batch: Some(Box::new(batch::RecvBatch::new())),
             // A shard looks into its mailbox on its first turn.
             shard_again: shard.is_some(),
+            send_error: None,
             shard,
         })
     }
@@ -2104,14 +2107,22 @@ impl Engine {
 
     /// Drains incoming UDP datagrams (via `recvmmsg(64)` on Linux), runs due
     /// timers, and flushes paced outgoing datagrams (via `sendmmsg(64)` on Linux).
+    ///
+    /// An error from the socket (a receive error, or a destination the
+    /// kernel refuses to send to) is returned after the whole pass has run:
+    /// the refused datagrams are dropped and counted in that session's
+    /// `wire_dropped`, and every other session is served as usual.
     pub fn service(&mut self, now: Instant) -> io::Result<()> {
         let now_us = self.now_us(now);
         self.turns += 1;
 
         // 1. Drain the UDP socket: always, or once the caller reports
         // readiness (`observe`), only while the kernel may hold datagrams.
+        // A socket error must not cost the other sessions this pass: it is
+        // returned once timers and sends are done.
+        let mut failed = None;
         if self.rx_ready || !self.rx_gated {
-            self.drain_rx(now_us)?;
+            failed = self.drain_rx(now_us).err();
         }
         if self.shard.is_some() {
             self.drain_shard_inbox(now_us);
@@ -2156,7 +2167,10 @@ impl Engine {
         if !self.blocked && !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
         }
-        Ok(())
+        match failed.or(self.send_error.take()) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// One receive call per readable burst: it is repeated only while
@@ -2238,7 +2252,13 @@ impl Engine {
                 .reregister(&mut self.sock, self.token, interest)?;
             self.blocked = !flushed;
         }
-        result.map(|_| ())
+        if let Err(e) = result {
+            // A refused destination: its datagrams are dropped and counted,
+            // everything else went out. `service` reports it when the pass
+            // is complete.
+            self.send_error.get_or_insert(e);
+        }
+        Ok(())
     }
 
     fn stage(&mut self, idx: usize, now: u64) -> io::Result<()> {

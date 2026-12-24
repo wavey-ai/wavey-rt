@@ -844,12 +844,21 @@ impl Outbox {
             .min()
     }
 
+    /// Hands the queued datagrams to `submit`, oldest first.
+    ///
+    /// `Ok(true)`: everything left. `Ok(false)`: the socket would block and
+    /// the rest stays queued. `Err`: the kernel refused at least one
+    /// message for good (the first such error); those datagrams are
+    /// dropped and accounted, and the flush went on with the ones behind
+    /// them, so one failing destination never holds back the others. After
+    /// an `Err` the queue is empty unless the socket blocked as well.
     pub fn flush(
         &mut self,
         now: u64,
         mut submit: impl FnMut(&[Packet]) -> Result<usize, SubmitError>,
         mut account: impl FnMut(&Packet, bool),
     ) -> io::Result<bool> {
+        let mut refused: Option<io::Error> = None;
         // Retire expired writes anywhere in a blocked batch, keeping FIFO order.
         if self.head < self.end && self.deadline().is_some_and(|t| t <= now) {
             let mut keep = self.head;
@@ -868,7 +877,7 @@ impl Outbox {
         while self.head < self.end {
             let pending = &self.packets[self.head..self.end];
             match submit(pending) {
-                Ok(0) => return Ok(false),
+                Ok(0) => return refused.map_or(Ok(false), Err),
                 Ok(n) => {
                     for p in &pending[..n] {
                         account(p, true);
@@ -876,7 +885,9 @@ impl Outbox {
                     self.head += n;
                 }
                 Err(e) if e.error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if is_transient_send_err(&e.error) => return Ok(false),
+                Err(e) if is_transient_send_err(&e.error) => {
+                    return refused.map_or(Ok(false), Err);
+                }
                 Err(e) => {
                     // The refused message may be a whole train: all of it
                     // went to the one destination the kernel turned down.
@@ -885,13 +896,13 @@ impl Outbox {
                         account(p, false);
                     }
                     self.head += failed;
-                    return Err(e.error);
+                    refused.get_or_insert(e.error);
                 }
             }
         }
         self.end = 0;
         self.head = 0;
-        Ok(true)
+        refused.map_or(Ok(true), Err)
     }
 
     pub fn cancel(&mut self, owner: usize) {
@@ -913,7 +924,45 @@ mod tests {
     #[test]
     fn permanent_error_drops_only_the_failed_packet() {
         let mut q = Outbox::new();
-        for id in 1..=2 {
+        for id in 1..=5 {
+            q.slot().id = id;
+            q.slot().expires = 10;
+            q.advance();
+        }
+        // Packets 1 and 3 go to a destination the kernel refuses; the
+        // rest are sent in the same flush call.
+        let mut outcomes = Vec::new();
+        let mut calls = 0;
+        let error = q
+            .flush(
+                1,
+                |packets| {
+                    calls += 1;
+                    match packets[0].id {
+                        1 => Err(fail(io::ErrorKind::InvalidInput.into())),
+                        3 => Err(fail(io::ErrorKind::PermissionDenied.into())),
+                        _ => Ok(1),
+                    }
+                },
+                |p, sent| outcomes.push((p.id, sent)),
+            )
+            .unwrap_err();
+        // The first refusal is the one reported.
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(calls, 5);
+        assert!(q.is_empty());
+        assert_eq!(
+            outcomes,
+            [(1, false), (2, true), (3, false), (4, true), (5, true)]
+        );
+        // Nothing is left over for a later call.
+        assert!(q.flush(2, |_| panic!("nothing to send"), |_, _| ()).unwrap());
+    }
+
+    #[test]
+    fn refusal_then_blocked_socket_keeps_the_rest_queued() {
+        let mut q = Outbox::new();
+        for id in 1..=3 {
             q.slot().id = id;
             q.slot().expires = 10;
             q.advance();
@@ -922,21 +971,21 @@ mod tests {
         let error = q
             .flush(
                 1,
-                |_| Err(fail(io::ErrorKind::InvalidInput.into())),
+                |packets| match packets[0].id {
+                    1 => Err(fail(io::ErrorKind::PermissionDenied.into())),
+                    _ => Err(fail(io::ErrorKind::WouldBlock.into())),
+                },
                 |p, sent| outcomes.push((p.id, sent)),
             )
             .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(!q.is_empty());
+        assert_eq!(q.deadline(), Some(10));
         assert!(q
-            .flush(
-                2,
-                |packets| Ok(packets.len()),
-                |p, sent| outcomes.push((p.id, sent))
-            )
+            .flush(2, |packets| Ok(packets.len()), |p, sent| outcomes
+                .push((p.id, sent)))
             .unwrap());
-        assert!(q.is_empty());
-        assert_eq!(outcomes, [(1, false), (2, true)]);
+        assert_eq!(outcomes, [(1, false), (2, true), (3, true)]);
     }
 
     #[test]
