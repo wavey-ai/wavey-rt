@@ -4,7 +4,9 @@
 //! One generic kernel (`dst (= | ^=) sum_j c_j * src_j`, up to eight sources
 //! per pass over `dst`) is instantiated for every instruction set:
 //! - aarch64 NEON: split-nibble `tbl` lookups, 32 bytes per iteration, four
-//!   sources in one pass;
+//!   sources in one pass; for windows of eight or more large sources a second
+//!   kernel multiplies carry-less (`pmull`) and reduces once per output vector
+//!   for up to 32 sources per pass;
 //! - x86 SSSE3 / AVX2: split-nibble `pshufb` / `vpshufb`, 32 / 64 bytes per
 //!   iteration, four sources in one pass;
 //! - x86 GFNI: one `vgf2p8affineqb` per source vector against a
@@ -167,13 +169,19 @@ pub enum Level {
     Gfni = 5,
     /// x86 GFNI on 512-bit vectors with masked tails (AVX-512F/BW/VL).
     Gfni512 = 6,
+    /// [`Level::Neon`] plus a carry-less-multiply kernel with deferred
+    /// reduction for windows of 8 or more sources of 512 bytes or more
+    /// (baseline NEON instructions; the default on Apple silicon, where it
+    /// was measured).
+    NeonClmul = 7,
 }
 
 impl Level {
     /// Every level, slowest first.
-    pub const ALL: [Level; 6] = [
+    pub const ALL: [Level; 7] = [
         Level::Scalar,
         Level::Neon,
+        Level::NeonClmul,
         Level::Ssse3,
         Level::Avx2,
         Level::Gfni,
@@ -190,6 +198,7 @@ impl Level {
             Level::Avx2 => "avx2",
             Level::Gfni => "gfni",
             Level::Gfni512 => "gfni512",
+            Level::NeonClmul => "neon-clmul",
         }
     }
 
@@ -202,7 +211,7 @@ impl Level {
     pub fn is_supported(self) -> bool {
         match self {
             Level::Scalar => true,
-            Level::Neon => cfg!(target_arch = "aarch64"),
+            Level::Neon | Level::NeonClmul => cfg!(target_arch = "aarch64"),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Level::Ssse3 => std::arch::is_x86_feature_detected!("ssse3"),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -233,6 +242,7 @@ impl Level {
             4 => Level::Avx2,
             5 => Level::Gfni,
             6 => Level::Gfni512,
+            7 => Level::NeonClmul,
             _ => Level::Scalar,
         }
     }
@@ -250,8 +260,17 @@ pub fn supported_levels() -> impl Iterator<Item = Level> {
 /// alone measured, on any machine available during development, and 512-bit
 /// vectors can cost clock frequency on some Intel parts; it is opt-in through
 /// [`set_level`] or `WAVEY_RT_GF256=gfni512`.
+///
+/// `NeonClmul` is chosen on Apple targets only, the one aarch64 core family
+/// it was measured on (other cores have different multiplier and table-lookup
+/// port layouts); elsewhere it is opt-in the same way (`neon-clmul`).
 pub fn detect() -> Level {
-    [Level::Gfni, Level::Avx2, Level::Ssse3, Level::Neon]
+    let neon = if cfg!(target_vendor = "apple") {
+        Level::NeonClmul
+    } else {
+        Level::Neon
+    };
+    [Level::Gfni, Level::Avx2, Level::Ssse3, neon]
         .into_iter()
         .find(|&l| l.is_supported() && self_test(l))
         .unwrap_or(Level::Scalar)
@@ -454,6 +473,10 @@ trait Backend {
         len: usize,
     );
 }
+
+/// Most sources one pass of a many-source kernel takes.
+#[cfg(target_arch = "aarch64")]
+const WIDE_CAP: usize = 32;
 
 /// `d ^ sum_j k[j] * s[j][off..off + WIDTH]`.
 #[inline(always)]
@@ -820,6 +843,23 @@ unsafe fn stairs<S: KernelSet>(
 /// The CPU must support `S`'s instruction set.
 #[inline(always)]
 unsafe fn window<S: KernelSet, const COPY: bool>(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
+    window_from::<S, COPY>(dst, srcs, coeffs, false)
+}
+
+/// [`window`], optionally leaving out the full-length sources: with
+/// `full_done` the caller has already applied every source that covers all of
+/// `dst` (so `dst` is initialised and `COPY` must be `false`).
+///
+/// # Safety
+/// As [`window`].
+#[inline(always)]
+unsafe fn window_from<S: KernelSet, const COPY: bool>(
+    dst: &mut [u8],
+    srcs: &[&[u8]],
+    coeffs: &[u8],
+    full_done: bool,
+) {
+    debug_assert!(!(COPY && full_done));
     let len = dst.len();
     if len == 0 {
         return;
@@ -842,6 +882,9 @@ unsafe fn window<S: KernelSet, const COPY: bool>(dst: &mut [u8], srcs: &[&[u8]],
     for (s, &c) in srcs.iter().zip(coeffs) {
         let l = s.len();
         if l >= len {
+            if full_done {
+                continue;
+            }
             bs[cnt] = s.as_ptr();
             bc[cnt] = c;
             cnt += 1;
@@ -1138,10 +1181,216 @@ mod arm {
             tail128::<Self, N, COPY>(dst, s, k, c, i, len)
         }
     }
+
+    /// Many-source kernel by carry-less multiply with deferred reduction:
+    /// `dst[..len] (= | ^=) sum_j c[j] * s[j][..len]`.
+    ///
+    /// Each source costs two `pmull` and two `eor` per 16 bytes (against six
+    /// operations for the table lookup), accumulating unreduced 15-bit
+    /// products in 16-bit lanes; the sum is reduced once per output vector as
+    /// `lo ^ 0x1D * hi` (`x^8 = 0x1D` modulo the field polynomial). The 8-bit
+    /// polynomial multiply is baseline NEON (no `aes` / `pmull` feature).
+    ///
+    /// # Safety
+    /// `1 <= s.len() == c.len() <= WIDE_CAP`, `len >= 16`; `dst` valid for
+    /// `len` bytes of writes (and reads unless `COPY`), every source valid
+    /// for `len` bytes of reads and not overlapping `dst`.
+    #[inline(always)]
+    pub(super) unsafe fn clmul_sum<const COPY: bool>(
+        dst: *mut u8,
+        s: &[*const u8],
+        c: &[u8],
+        len: usize,
+    ) {
+        debug_assert!(len >= 16 && s.len() == c.len() && s.len() <= WIDE_CAP);
+        let n = s.len().min(c.len()).min(WIDE_CAP);
+        // Sources are taken four at a time (an inner loop over single
+        // sources measured 1.2x slower), then the last `n % 4` singly.
+        let n4 = n - n % 4;
+        let mut cv = [vdupq_n_p8(0); WIDE_CAP];
+        for k in 0..n {
+            cv[k] = vdupq_n_p8(*c.get_unchecked(k));
+        }
+        let red = Neon::konst(0x1D);
+        // Sum of products of 16 bytes at `off`, reduced.
+        macro_rules! one {
+            ($off:expr) => {{
+                let mut a = vdupq_n_u16(0);
+                let mut b = vdupq_n_u16(0);
+                for k in 0..n {
+                    let v = vreinterpretq_p8_u8(vld1q_u8((*s.get_unchecked(k)).add($off)));
+                    let cc = *cv.get_unchecked(k);
+                    a = veorq_u16(
+                        a,
+                        vreinterpretq_u16_p16(vmull_p8(vget_low_p8(v), vget_low_p8(cc))),
+                    );
+                    b = veorq_u16(b, vreinterpretq_u16_p16(vmull_high_p8(v, cc)));
+                }
+                reduce(a, b, red)
+            }};
+        }
+        #[inline(always)]
+        unsafe fn reduce(
+            a: uint16x8_t,
+            b: uint16x8_t,
+            red: (uint8x16_t, uint8x16_t),
+        ) -> uint8x16_t {
+            let (a8, b8) = (vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b));
+            veorq_u8(vuzp1q_u8(a8, b8), Neon::mul(red, vuzp2q_u8(a8, b8)))
+        }
+        // The last 16 bytes are computed first (while `dst` still holds
+        // its old value there) and stored last, over whatever the whole
+        // vector steps wrote.
+        let toff = len - 16;
+        let ragged = len % 16 != 0;
+        let mut tail = vdupq_n_u8(0);
+        if ragged {
+            tail = one!(toff);
+            if !COPY {
+                tail = veorq_u8(tail, vld1q_u8(dst.add(toff)));
+            }
+        }
+        let mut i = 0usize;
+        let end2 = len - len % 32;
+        while i < end2 {
+            let mut a0 = vdupq_n_u16(0);
+            let mut b0 = vdupq_n_u16(0);
+            let mut a1 = vdupq_n_u16(0);
+            let mut b1 = vdupq_n_u16(0);
+            macro_rules! acc {
+                ($k:expr) => {{
+                    let p = (*s.get_unchecked($k)).add(i);
+                    let v0 = vreinterpretq_p8_u8(vld1q_u8(p));
+                    let v1 = vreinterpretq_p8_u8(vld1q_u8(p.add(16)));
+                    let cc = *cv.get_unchecked($k);
+                    let cl = vget_low_p8(cc);
+                    a0 = veorq_u16(a0, vreinterpretq_u16_p16(vmull_p8(vget_low_p8(v0), cl)));
+                    b0 = veorq_u16(b0, vreinterpretq_u16_p16(vmull_high_p8(v0, cc)));
+                    a1 = veorq_u16(a1, vreinterpretq_u16_p16(vmull_p8(vget_low_p8(v1), cl)));
+                    b1 = veorq_u16(b1, vreinterpretq_u16_p16(vmull_high_p8(v1, cc)));
+                }};
+            }
+            let mut k = 0;
+            while k < n4 {
+                acc!(k);
+                acc!(k + 1);
+                acc!(k + 2);
+                acc!(k + 3);
+                k += 4;
+            }
+            while k < n {
+                acc!(k);
+                k += 1;
+            }
+            let mut r0 = reduce(a0, b0, red);
+            let mut r1 = reduce(a1, b1, red);
+            if !COPY {
+                r0 = veorq_u8(r0, vld1q_u8(dst.add(i)));
+                r1 = veorq_u8(r1, vld1q_u8(dst.add(i + 16)));
+            }
+            vst1q_u8(dst.add(i), r0);
+            vst1q_u8(dst.add(i + 16), r1);
+            i += 32;
+        }
+        if i + 16 <= len {
+            let mut r = one!(i);
+            if !COPY {
+                r = veorq_u8(r, vld1q_u8(dst.add(i)));
+            }
+            vst1q_u8(dst.add(i), r);
+        }
+        if ragged {
+            vst1q_u8(dst.add(toff), tail);
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 vector_level!(neon, "neon", arm::Neon, arm::Neon);
+
+/// NEON with the carry-less many-source kernel for large windows; everything
+/// else is the [`neon`] level's code.
+#[cfg(target_arch = "aarch64")]
+mod neon_clmul {
+    use super::*;
+    pub(super) use super::neon::{add4, copy4, k, prefix};
+
+    // Thresholds measured on Apple M4 (encode_repair against the 4-way table
+    // kernel): 8 sources of 1316 B 1.15x, 16 1.27x, 32 1.36x; at 564 B 1.03x,
+    // 1.14x and 1.21x. Seven sources or fewer are level; below about 450 B at
+    // 8 sources, and at 188 B for any window, the table kernel is faster.
+    /// Fewest full-length sources that go through [`arm::clmul_sum`].
+    pub(super) const MIN_SOURCES: usize = 8;
+    /// Shortest destination that goes through [`arm::clmul_sum`].
+    pub(super) const MIN_LEN: usize = 512;
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn win_add(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
+        if dst.len() >= MIN_LEN && srcs.len().min(coeffs.len()) >= MIN_SOURCES {
+            return large::<false>(dst, srcs, coeffs);
+        }
+        neon::win_add(dst, srcs, coeffs)
+    }
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn win_copy(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
+        if dst.len() >= MIN_LEN && srcs.len().min(coeffs.len()) >= MIN_SOURCES {
+            return large::<true>(dst, srcs, coeffs);
+        }
+        neon::win_copy(dst, srcs, coeffs)
+    }
+
+    /// A window that may qualify: every source covering all of `dst` goes
+    /// through the carry-less kernel in as few, evenly sized passes as
+    /// possible (33 sources are 17 + 16, not 32 + 1); shorter ones follow as
+    /// the usual table-kernel staircase.
+    ///
+    /// # Safety
+    /// `dst.len() >= 16`.
+    #[target_feature(enable = "neon")]
+    #[inline(never)]
+    unsafe fn large<const COPY: bool>(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
+        let len = dst.len();
+        let n = srcs.len().min(coeffs.len());
+        let full = srcs[..n].iter().filter(|s| s.len() >= len).count();
+        if full < MIN_SOURCES {
+            return if COPY {
+                neon::win_copy(dst, srcs, coeffs)
+            } else {
+                neon::win_add(dst, srcs, coeffs)
+            };
+        }
+        let dp = dst.as_mut_ptr();
+        let per = full.div_ceil(full.div_ceil(WIDE_CAP));
+        let mut ws = [std::ptr::null::<u8>(); WIDE_CAP];
+        let mut wc = [0u8; WIDE_CAP];
+        let (mut wn, mut left) = (0usize, full);
+        let mut init = COPY;
+        for (s, &c) in srcs.iter().zip(coeffs) {
+            if s.len() < len {
+                continue;
+            }
+            ws[wn] = s.as_ptr();
+            wc[wn] = c;
+            wn += 1;
+            left -= 1;
+            if wn == per || left == 0 {
+                // SAFETY: `wn <= WIDE_CAP` sources of at least `len` bytes,
+                // none overlapping `dst` (`&` versus `&mut`), and `len >= 16`.
+                if init {
+                    arm::clmul_sum::<true>(dp, &ws[..wn], &wc[..wn], len);
+                    init = false;
+                } else {
+                    arm::clmul_sum::<false>(dp, &ws[..wn], &wc[..wn], len);
+                }
+                wn = 0;
+            }
+        }
+        if full < n {
+            // SAFETY: `dst` is initialised (at least one pass ran above).
+            window_from::<neon::Ks, false>(dst, srcs, coeffs, true);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // x86: SSSE3, AVX2, GFNI (256-bit) and GFNI (512-bit)
@@ -1482,6 +1731,8 @@ macro_rules! dispatch {
         match $lv {
             #[cfg(target_arch = "aarch64")]
             Level::Neon => neon::$f $(::<$($g),*>)? ($($a),*),
+            #[cfg(target_arch = "aarch64")]
+            Level::NeonClmul => neon_clmul::$f $(::<$($g),*>)? ($($a),*),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Level::Ssse3 => ssse3::$f $(::<$($g),*>)? ($($a),*),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2174,7 +2425,96 @@ mod tests {
         }
         assert!(set_level(level()));
         #[cfg(target_arch = "aarch64")]
-        assert!(all.contains(&Level::Neon));
+        assert!(all.contains(&Level::Neon) && all.contains(&Level::NeonClmul));
+    }
+
+    /// Windows large enough for the many-source kernels (the carry-less NEON
+    /// one takes 8 or more sources of 512 bytes or more, up to 32 per pass):
+    /// every pass split, vector and overlapping tails, both forms, with and
+    /// without shorter sources mixed in.
+    #[test]
+    fn large_windows_match_reference_every_level() {
+        let mut rng = Rng(0xC1A0_55AA_0BAD_F00D);
+        let pool: Vec<Vec<u8>> = (0..255).map(|_| rng.bytes(1500)).collect();
+        let base = rng.bytes(1500);
+        let lens = [511usize, 512, 513, 527, 528, 529, 543, 544, 545, 564, 1316, 1456, 1500];
+        for lv in supported_levels() {
+            for n in [7usize, 8, 9, 10, 11, 12, 13, 31, 32, 33, 34, 63, 64, 65, 66, 97, 255] {
+                for &len in &lens {
+                    if n > 34 && len % 16 == 0 && len != 544 {
+                        continue;
+                    }
+                    for ragged in [false, true] {
+                        let srcs: Vec<&[u8]> = (0..n)
+                            .map(|k| {
+                                let l = if ragged && k % 5 == 3 { rng.below(len + 1) } else { len };
+                                &pool[k][..l]
+                            })
+                            .collect();
+                        let coeffs: Vec<u8> = (0..n).map(|_| (rng.next() >> 9) as u8).collect();
+                        for copy in [false, true] {
+                            let mut want = base[..len].to_vec();
+                            ref_window(&mut want, &srcs, &coeffs, copy);
+                            let mut g = Guarded::new(&base[..len]);
+                            // SAFETY: `lv` is supported.
+                            unsafe {
+                                if copy {
+                                    mul_sum_copy_lv(lv, g.dst(), &srcs, &coeffs);
+                                } else {
+                                    mul_sum_add_lv(lv, g.dst(), &srcs, &coeffs);
+                                }
+                            }
+                            g.check(
+                                &want,
+                                &format!("{lv:?} n={n} len={len} ragged={ragged} copy={copy}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The carry-less kernel itself, below the window driver's thresholds:
+    /// every source count it accepts, every length from its minimum up, and
+    /// all 256 coefficients.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn clmul_kernel_matches_reference() {
+        let mut rng = Rng(0x5EED_C0DE_1234_4321);
+        let pool: Vec<Vec<u8>> = (0..WIDE_CAP).map(|_| rng.bytes(300)).collect();
+        let base = rng.bytes(300);
+        let run = |n: usize, len: usize, coeffs: &[u8]| {
+            let srcs: Vec<&[u8]> = pool[..n].iter().map(|p| &p[..len]).collect();
+            let ptrs: Vec<*const u8> = srcs.iter().map(|s| s.as_ptr()).collect();
+            for copy in [false, true] {
+                let mut want = base[..len].to_vec();
+                ref_window(&mut want, &srcs, coeffs, copy);
+                let mut g = Guarded::new(&base[..len]);
+                let d = g.dst().as_mut_ptr();
+                // SAFETY: `n <= WIDE_CAP` sources of `len >= 16` bytes, none
+                // overlapping the destination; NEON is baseline on aarch64.
+                unsafe {
+                    if copy {
+                        arm::clmul_sum::<true>(d, &ptrs, coeffs, len);
+                    } else {
+                        arm::clmul_sum::<false>(d, &ptrs, coeffs, len);
+                    }
+                }
+                g.check(&want, &format!("clmul n={n} len={len} copy={copy}"));
+            }
+        };
+        for n in 1..=WIDE_CAP {
+            let coeffs: Vec<u8> = (0..n).map(|_| (rng.next() >> 9) as u8).collect();
+            for len in (16..=100).chain([127, 128, 129, 255, 256, 257, 300]) {
+                run(n, len, &coeffs);
+            }
+        }
+        for c in 0..=255u8 {
+            let coeffs: Vec<u8> = (0..5u8).map(|k| c.wrapping_mul(k * 2 + 1).wrapping_add(k)).collect();
+            run(5, 77, &coeffs);
+            run(1, 48, &[c]);
+        }
     }
 
     /// All 256 coefficients against the reference, for every level this CPU
