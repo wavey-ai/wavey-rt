@@ -2824,11 +2824,16 @@ impl Session {
         // (skipping the 64-slot ring scan entirely on contiguous clean reception).
         let mut sack = 0u64;
         if self.rcv_init && seq_lt(self.rcv_contig, self.rcv_highest.wrapping_add(1)) {
-            // Nothing above `rcv_highest` has been stored, so stop there.
+            // No packet is stored above `rcv_highest`, so stop there. Stored
+            // means `present`: a packet is stored only by an insert, which
+            // raises `rcv_highest` to it, and a window retire (the one place
+            // `rcv_highest` moves back) drops every payload. The sequence
+            // numbers a retire leaves behind in the ring are not packets,
+            // below `rcv_highest` or above it.
             let span = self.rcv_highest.wrapping_sub(self.rcv_contig);
             for bit in 0..span.min(64) {
                 let seq = self.rcv_contig.wrapping_add(1 + bit);
-                if self.rcv_ring[(seq as usize) & self.rcv_mask].holds(seq) {
+                if self.rcv_ring[(seq as usize) & self.rcv_mask].present(seq) {
                     sack |= 1u64 << bit;
                 }
             }

@@ -238,7 +238,8 @@ fn pop_feedback(rx: &mut Session, now: u64) -> (Vec<u8>, Option<Feedback>) {
 }
 
 /// The SACK scan stops at the highest sequence seen; the bitmap must equal a
-/// scan of the full 64-sequence window.
+/// scan of the full 64-sequence window. (No window retire here: see
+/// `sack_after_backward_retire_reports_only_stored_packets`.)
 #[test]
 fn sack_bitmap_matches_full_window_scan() {
     let cfg = SessionConfig {
@@ -612,4 +613,42 @@ fn sequence_wrap_onto_a_never_rewritten_slot_is_not_delivered_again() {
     assert!(drain_media(&mut rx, now + 1_000_000).is_empty());
     assert_eq!(delivered, 6 + (1u64 << 32) / 64);
     assert_eq!((rx.rcv_start, rx.buffered, rx.stats().pkts_dup), (5, 0, 0));
+}
+
+/// The SACK scan stops at `rcv_highest`. That is only right if no packet is
+/// stored above it, which must also hold after the window was retired back
+/// below slots that were filled earlier: those are leftovers, not packets,
+/// and must not be reported whether they lie below or above `rcv_highest`.
+#[test]
+fn sack_after_backward_retire_reports_only_stored_packets() {
+    let mut rx = receiver_retired_back_to_4();
+    drain(&mut rx, 4_000_000);
+    // Leftovers of 5..=9 lie above rcv_highest (4).
+    assert_eq!((rx.rcv_contig, rx.rcv_highest), (5, 4));
+    rx.queue_feedback_packet(4_000_000, &[]);
+    let fb = pop_feedback(&mut rx, 4_000_000).1.unwrap();
+    assert_eq!((fb.ack_seq, fb.sack_bits), (5, 0));
+
+    // 7 arrives: 5 and 6 are missing, and the leftovers of 6 (below
+    // rcv_highest) and 8, 9 (above it) are still in the ring.
+    assert!(rx.on_datagram(4_000_100, &mut source_dgram(7, 4_000_000, 0x77, 100)));
+    drain(&mut rx, 4_000_100);
+    assert_eq!((rx.rcv_contig, rx.rcv_highest), (5, 7));
+    for seq in [6u32, 8, 9] {
+        assert!(rx.rcv_ring[seq as usize].holds(seq), "leftover {seq}");
+    }
+    rx.queue_feedback_packet(4_000_100, &[]);
+    let fb = pop_feedback(&mut rx, 4_000_100).1.unwrap();
+    // Bit 0 is sequence 6, bit 1 is sequence 7.
+    assert_eq!((fb.ack_seq, fb.sack_bits), (5, 0b10));
+
+    // The bounded scan equals a scan of all 64 sequences for stored packets.
+    let mut full = 0u64;
+    for bit in 0..64u32 {
+        let seq = rx.rcv_contig.wrapping_add(1 + bit);
+        if rx.rcv_ring[(seq as usize) & rx.rcv_mask].present(seq) {
+            full |= 1 << bit;
+        }
+    }
+    assert_eq!(fb.sack_bits, full);
 }
