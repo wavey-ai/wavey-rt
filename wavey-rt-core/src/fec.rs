@@ -11,9 +11,11 @@
 //! - **O(1) common-case decode**: windows with 0 missing packets are dropped
 //!   immediately with zero GF operations; windows with 1 missing packet
 //!   recover in a single pass with zero matrix state; burst holes of `k >= 2`
-//!   packets solve via on-the-fly sparse banded Gaussian elimination with
-//!   domino back-substitution whenever either a repair OR a late/ARQ source
-//!   packet arrives.
+//!   packets solve via on-the-fly sparse banded Gaussian elimination whenever
+//!   either a repair OR a late/ARQ source packet arrives.
+//! - **Complete**: the pending equations are kept fully reduced, so a packet is
+//!   delivered by the very repair or source that makes it solvable
+//!   (`tests/fec_rank_oracle.rs` compares every step with an exact rank).
 
 use crate::gf256;
 use std::collections::BTreeMap;
@@ -191,8 +193,9 @@ where
 /// One active sparse row in the Gaussian elimination table.
 ///
 /// Invariant: `terms` is sorted by ascending sequence number (relative to the
-/// active window), all coefficients are non-zero, and `terms[0].1 == 1` once
-/// inserted into `pivots`.
+/// active window) and all coefficients are non-zero. Once inserted into
+/// `pivots`, `terms[0].1 == 1`, there are at least two terms, and no term but
+/// the first leads any row (reduced row echelon form).
 #[derive(Clone, Debug)]
 struct Equation {
     terms: Vec<(u32, u8)>,
@@ -217,23 +220,40 @@ impl Equation {
         self.terms.first().map(|&(s, _)| s)
     }
 
-    /// Eliminates `other` (multiplied by `factor`) from `self`:
-    /// `self ^= factor * other`.
-    fn xor_scaled(&mut self, other: &Equation, factor: u8, scratch: &mut Vec<(u32, u8)>) {
-        if factor == 0 {
-            return;
-        }
-        if other.data.len() > self.data.len() {
-            self.data.resize(other.data.len(), 0);
-        }
-        gf256::mul_add(&mut self.data, &other.data, factor);
+    /// Clears the term at `pos`, which has to be the lead of the normalized
+    /// `other`, by subtracting a multiple of `other`. Changes the terms only
+    /// and returns the factor for the caller to apply to the data.
+    fn clear_term(&mut self, pos: usize, other: &Equation, scratch: &mut Vec<(u32, u8)>) -> u8 {
+        let factor = self.terms.remove(pos).1;
+        let rest = &other.terms[1..];
 
-        // Merge sorted sparse term vectors.
+        // Repairs of one burst cover the same losses, so nearly always every
+        // other term of `other` is already here and only coefficients change.
+        // (Neither the factor nor a stored coefficient is zero, so a term can
+        // vanish but a product cannot.)
+        let (mut i, mut j) = (pos, 0usize);
+        let mut cancelled = false;
+        while let (Some(own), Some(&(sb, cb))) = (self.terms.get_mut(i), rest.get(j)) {
+            if own.0 == sb {
+                own.1 ^= gf256::mul(cb, factor);
+                cancelled |= own.1 == 0;
+                j += 1;
+            } else if !seq_lt(own.0, sb) {
+                break;
+            }
+            i += 1;
+        }
+        if j == rest.len() {
+            if cancelled {
+                self.terms.retain(|&(_, c)| c != 0);
+            }
+            return factor;
+        }
+
+        // `other` has a term to add: merge the rest of the two sorted lists.
         scratch.clear();
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < self.terms.len() && j < other.terms.len() {
-            let (sa, ca) = self.terms[i];
-            let (sb, cb) = other.terms[j];
+        scratch.extend(self.terms[..i].iter().filter(|&&(_, c)| c != 0));
+        while let (Some(&(sa, ca)), Some(&(sb, cb))) = (self.terms.get(i), rest.get(j)) {
             if sa == sb {
                 let c = ca ^ gf256::mul(cb, factor);
                 if c != 0 {
@@ -245,26 +265,14 @@ impl Equation {
                 scratch.push((sa, ca));
                 i += 1;
             } else {
-                let c = gf256::mul(cb, factor);
-                if c != 0 {
-                    scratch.push((sb, c));
-                }
+                scratch.push((sb, gf256::mul(cb, factor)));
                 j += 1;
             }
         }
-        while i < self.terms.len() {
-            scratch.push(self.terms[i]);
-            i += 1;
-        }
-        while j < other.terms.len() {
-            let (sb, cb) = other.terms[j];
-            let c = gf256::mul(cb, factor);
-            if c != 0 {
-                scratch.push((sb, c));
-            }
-            j += 1;
-        }
+        scratch.extend_from_slice(&self.terms[i..]);
+        scratch.extend(rest[j..].iter().map(|&(s, c)| (s, gf256::mul(c, factor))));
         std::mem::swap(&mut self.terms, scratch);
+        factor
     }
 
     /// Normalizes so the leading term has coefficient `1`.
@@ -306,16 +314,35 @@ impl Equation {
         }
     }
 
-    #[inline]
-    fn contains_seq(&self, seq: u32) -> bool {
-        self.find_term(seq).is_some()
+    /// Subtracts a packet that has become known, `coeff` being the
+    /// coefficient it had here.
+    fn subtract_source(&mut self, meta: &SourceMeta, payload: &[u8], coeff: u8) {
+        let mut prefix = [0u8; META_PREFIX_LEN];
+        meta.encode_prefix(&mut prefix);
+        let payload = &payload[..(meta.payload_len as usize).min(payload.len())];
+        let len = META_PREFIX_LEN + payload.len();
+        if self.data.len() < len {
+            self.data.resize(len, 0);
+        }
+        let (pref, pay) = self.data.split_at_mut(META_PREFIX_LEN);
+        gf256::mul_add(pref, &prefix, coeff);
+        gf256::mul_add(&mut pay[..payload.len()], payload, coeff);
     }
 
-    /// Finds and removes `seq`, returning its coefficient if present.
+    /// The packet a normalized equation with a single term holds, or `None`
+    /// if its bytes cannot be one (a corrupt repair went into it).
     #[inline]
-    fn take_term(&mut self, seq: u32) -> Option<u8> {
-        let pos = self.find_term(seq)?;
-        Some(self.terms.remove(pos).1)
+    fn solved(&self) -> Option<(u32, SourceMeta, &[u8])> {
+        let &[(seq, _)] = self.terms.as_slice() else {
+            return None;
+        };
+        let meta = SourceMeta::decode_prefix(&self.data)?;
+        let plen = meta.payload_len as usize;
+        if meta.frag_idx >= meta.frag_count || plen > MAX_PAYLOAD_LEN {
+            return None;
+        }
+        let payload = self.data.get(META_PREFIX_LEN..META_PREFIX_LEN + plen)?;
+        Some((seq, meta, payload))
     }
 }
 
@@ -324,19 +351,24 @@ pub struct FecDecoder {
     /// Active pivot rows keyed by their leading missing sequence number.
     /// Keys are stored as `u64` monotonic offsets or wrapped `u32` (ordered
     /// via `BTreeMap` using relative unwrapped key `u64` so wrap-around is exact).
+    ///
+    /// Always in reduced row echelon form: the packet that leads a row is a
+    /// term of no other row. Two things follow, and the decoder relies on
+    /// both. A packet is solvable exactly when its row has no second term, so
+    /// looking at the rows an event changed finds everything it solved. And
+    /// what an expired packet's row says cannot be said without that packet,
+    /// so dropping the row loses nothing about the packets after it.
     pivots: BTreeMap<u64, Equation>,
     /// Reusable spare equations to avoid per-burst heap allocation.
     spare: Vec<Equation>,
-    /// Reusable merge scratch for `xor_scaled`.
+    /// Reusable merge scratch for `Equation::clear_term`.
     merge_scratch: Vec<(u32, u8)>,
     /// Reusable missing list for `on_repair`.
     missing_scratch: Vec<(u32, u8)>,
     /// Reusable buffer for single-missing fast path.
     fast_buf: Vec<u8>,
-    /// Reusable scratch buffers to eliminate per-burst heap allocations.
+    /// Reusable list of the rows an event has solved.
     keys_scratch: Vec<u64>,
-    touched_scratch: Vec<Equation>,
-    cascade_queue: Vec<Equation>,
     /// Highest unwrapped sequence key present in any active pivot equation
     /// (enables O(1) skip in `on_source_received` when new packets are ahead).
     max_term_key: u64,
@@ -377,8 +409,6 @@ impl FecDecoder {
             missing_scratch: Vec::new(),
             fast_buf: Vec::new(),
             keys_scratch: Vec::new(),
-            touched_scratch: Vec::new(),
-            cascade_queue: Vec::new(),
             max_term_key: 0,
             unwrap_base_seq: 0,
             unwrap_base_u64: 0,
@@ -408,12 +438,6 @@ impl FecDecoder {
         if self.keys_scratch.capacity() < 32 {
             self.keys_scratch.reserve(32);
         }
-        if self.touched_scratch.capacity() < 16 {
-            self.touched_scratch.reserve(16);
-        }
-        if self.cascade_queue.capacity() < 16 {
-            self.cascade_queue.reserve(16);
-        }
         if self.fast_buf.capacity() < MAX_SYMBOL_LEN {
             self.fast_buf.reserve(MAX_SYMBOL_LEN);
         }
@@ -433,8 +457,6 @@ impl FecDecoder {
         if self.merge_scratch.capacity() == 0 {
             self.merge_scratch.reserve(SCRATCH_CAP);
             self.keys_scratch.reserve(SCRATCH_CAP);
-            self.touched_scratch.reserve(SCRATCH_CAP / 2);
-            self.cascade_queue.reserve(SCRATCH_CAP / 2);
         }
     }
 
@@ -447,8 +469,7 @@ impl FecDecoder {
         let slot = std::mem::size_of::<Equation>();
         self.spare.iter().map(eq).sum::<usize>()
             + self.pivots.values().map(|e| eq(e) + slot).sum::<usize>()
-            + (self.spare.capacity() + self.touched_scratch.capacity() + self.cascade_queue.capacity())
-                * slot
+            + self.spare.capacity() * slot
             + (self.merge_scratch.capacity() + self.missing_scratch.capacity())
                 * std::mem::size_of::<(u32, u8)>()
             + self.keys_scratch.capacity() * std::mem::size_of::<u64>()
@@ -525,10 +546,9 @@ impl FecDecoder {
         }
     }
 
-    /// Substitutes a newly arrived source packet (original or ARQ) into any
-    /// pending pivot equations, triggering a domino cascade if equations
-    /// become solvable. Calls `on_recovered(seq, meta, payload)` for each
-    /// packet recovered.
+    /// Substitutes a newly arrived source packet (original or ARQ) into the
+    /// pending equations and calls `on_recovered(seq, meta, payload)` for each
+    /// packet that makes solvable.
     pub fn on_source_received<F>(
         &mut self,
         seq: u32,
@@ -546,52 +566,33 @@ impl FecDecoder {
         if seq_key > self.max_term_key {
             return 0;
         }
-        let mut keys = std::mem::take(&mut self.keys_scratch);
-        keys.clear();
-        for (&k, eq) in self.pivots.range(..=seq_key) {
-            if eq.contains_seq(seq) {
-                keys.push(k);
+        // Usually the packet is a later term of some rows (or of none), and
+        // taking it out of them leaves every row its lead.
+        self.keys_scratch.clear();
+        let mut led = None;
+        for (&k, eq) in self.pivots.range_mut(..=seq_key) {
+            let Some(pos) = eq.find_term(seq) else {
+                continue;
+            };
+            let coeff = eq.terms.remove(pos).1;
+            eq.subtract_source(&meta, payload, coeff);
+            if pos == 0 {
+                led = Some(k);
+                break;
+            }
+            if eq.terms.len() == 1 {
+                self.keys_scratch.push(k);
             }
         }
-        if keys.is_empty() {
-            self.keys_scratch = keys;
+        if let Some(eq) = led.and_then(|k| self.pivots.remove(&k)) {
+            // The packet led this row, so no other row had it. What is left
+            // is a new equation about later packets.
+            return self.insert_and_solve(eq, &mut on_recovered);
+        }
+        if self.keys_scratch.is_empty() {
             return 0;
         }
-
-        let mut prefix = [0u8; META_PREFIX_LEN];
-        meta.encode_prefix(&mut prefix);
-        let plen = (meta.payload_len as usize).min(payload.len());
-
-        let mut touched = std::mem::take(&mut self.touched_scratch);
-        touched.clear();
-        for &k in &keys {
-            if let Some(mut eq) = self.pivots.remove(&k) {
-                if let Some(c) = eq.take_term(seq) {
-                    if eq.data.len() < META_PREFIX_LEN + plen {
-                        eq.data.resize(META_PREFIX_LEN + plen, 0);
-                    }
-                    gf256::mul_add(&mut eq.data[..META_PREFIX_LEN], &prefix, c);
-                    gf256::mul_add(
-                        &mut eq.data[META_PREFIX_LEN..META_PREFIX_LEN + plen],
-                        &payload[..plen],
-                        c,
-                    );
-                }
-                touched.push(eq);
-            }
-        }
-        keys.clear();
-        self.keys_scratch = keys;
-
-        let mut recovered = 0usize;
-        for eq in touched.drain(..) {
-            recovered += self.insert_and_cascade(eq, &mut on_recovered);
-        }
-        self.touched_scratch = touched;
-        if self.pivots.is_empty() {
-            self.max_term_key = 0;
-        }
-        recovered
+        self.deliver_solved(&mut on_recovered)
     }
 
     /// Processes an incoming `CodedRepair` symbol covering
@@ -658,9 +659,6 @@ impl FecDecoder {
         // Fast path #1: 0 missing packets -> drop in O(1), zero GF ops!
         if self.missing_scratch.is_empty() {
             self.redundant_repairs += 1;
-            return 0;
-        }
-        if self.missing_scratch.len() > 1 && self.pivots.len() >= MAX_PIVOTS {
             return 0;
         }
         // SAFETY: the classification loop wrote `present[..present_len]`.
@@ -781,125 +779,163 @@ impl FecDecoder {
             )
         };
         gf256::mul_sum_add(&mut eq.data[META_PREFIX_LEN..], pays, coeffs);
-        self.insert_and_cascade(eq, &mut on_recovered)
+        self.insert_and_solve(eq, &mut on_recovered)
     }
 
-    fn insert_and_cascade<R>(&mut self, eq: Equation, on_recovered: &mut R) -> usize
+    /// Adds one equation to the pending rows, delivers every packet that
+    /// makes solvable and returns how many there were.
+    ///
+    /// The packets go out newest first, and `Session` depends on it: when
+    /// the end of a burst is recovered before anything newer has arrived, the
+    /// newest packet opens the gap that the others then fill, which is how
+    /// those losses reach the loss estimate that sizes the FEC.
+    ///
+    /// Bounded work: at most one row operation per pending row to reduce the
+    /// new equation and one per pending row to clear its lead from them, so
+    /// `2 * MAX_PIVOTS` of them whatever the equation holds.
+    fn insert_and_solve<R>(&mut self, mut cur: Equation, on_recovered: &mut R) -> usize
+    where
+        R: FnMut(u32, SourceMeta, &[u8]),
+    {
+        self.reduce(&mut cur);
+        let Some(new_piv) = cur.pivot() else {
+            self.redundant_repairs += 1;
+            self.recycle(cur);
+            return 0;
+        };
+        cur.normalize();
+        let solved_now = cur.terms.len() == 1;
+        if solved_now {
+            let Some(len) = cur.solved().map(|(_, _, pay)| META_PREFIX_LEN + pay.len()) else {
+                // Not a packet: keep its bytes out of the other rows.
+                self.recycle(cur);
+                return 0;
+            };
+            // The rest of a repair longer than the packet is zero padding.
+            cur.data.truncate(len);
+        }
+
+        // Clear the new lead from the rows before it (it cannot be in a later
+        // one). They keep their own leads, which `cur` no longer contains.
+        let new_key = self.unwrap_seq(new_piv);
+        self.keys_scratch.clear();
+        for (&k, row) in self.pivots.range_mut(..new_key) {
+            if let Some(pos) = row.find_term(new_piv) {
+                let factor = row.clear_term(pos, &cur, &mut self.merge_scratch);
+                if row.data.len() < cur.data.len() {
+                    row.data.resize(cur.data.len(), 0);
+                }
+                gf256::mul_add(&mut row.data, &cur.data, factor);
+                if row.terms.len() <= 1 {
+                    self.keys_scratch.push(k);
+                }
+            }
+        }
+
+        self.keys_scratch.reverse();
+
+        if solved_now {
+            return self.deliver(cur, on_recovered) + self.deliver_solved(on_recovered);
+        }
+        if let Some(&(last_seq, _)) = cur.terms.last() {
+            self.max_term_key = self.max_term_key.max(self.unwrap_seq(last_seq));
+        }
+        self.pivots.insert(new_key, cur);
+        let recovered = self.deliver_solved(on_recovered);
+        if self.pivots.len() > MAX_PIVOTS {
+            self.drop_furthest_from(new_key);
+        }
+        recovered
+    }
+
+    /// Makes room in a full table by giving up the row furthest from the one
+    /// just added at `key`. In a stream that is the oldest, which the repair
+    /// window has long left behind; if rows about sequence numbers that never
+    /// come have piled up ahead, it is one of those.
+    fn drop_furthest_from(&mut self, key: u64) {
+        let first = self.pivots.first_key_value().map_or(key, |(&k, _)| k);
+        let last = self.pivots.last_key_value().map_or(key, |(&k, _)| k);
+        let gone = if key.abs_diff(first) >= key.abs_diff(last) {
+            self.pivots.pop_first()
+        } else {
+            self.pivots.pop_last()
+        };
+        if let Some((_, eq)) = gone {
+            self.recycle(eq);
+        }
+    }
+
+    /// Eliminates from `cur` every packet that leads a pending row.
+    ///
+    /// A row holds no lead but its own, so subtracting one neither brings in
+    /// another nor changes the coefficient at another: all factors are the
+    /// coefficients `cur` starts with, and its data takes a single pass.
+    fn reduce(&mut self, cur: &mut Equation) {
+        if self.pivots.is_empty() {
+            return;
+        }
+        let Some(first) = cur.pivot() else {
+            return;
+        };
+        let first_key = self.unwrap_seq(first);
+        let mut datas = [const { MaybeUninit::<&[u8]>::uninit() }; MAX_PIVOTS];
+        let mut factors = [const { MaybeUninit::<u8>::uninit() }; MAX_PIVOTS];
+        let mut n = 0usize; // At most one per row, and there are MAX_PIVOTS at most.
+        let mut longest = cur.data.len();
+        for row in self.pivots.range(first_key..).map(|(_, row)| row) {
+            let (Some(lead), Some(&(last, _))) = (row.pivot(), cur.terms.last()) else {
+                break;
+            };
+            if seq_lt(last, lead) {
+                break;
+            }
+            if let Some(pos) = cur.find_term(lead) {
+                let factor = cur.clear_term(pos, row, &mut self.merge_scratch);
+                longest = longest.max(row.data.len());
+                datas[n].write(&row.data);
+                factors[n].write(factor);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            cur.data.resize(longest, 0);
+            // SAFETY: the loop above wrote the first `n` elements of both.
+            let (datas, factors) = unsafe { (assume_init(&datas[..n]), assume_init(&factors[..n])) };
+            gf256::mul_sum_add(&mut cur.data, datas, factors);
+        }
+    }
+
+    /// Delivers the rows listed in `keys_scratch`, which have one term left.
+    fn deliver_solved<R>(&mut self, on_recovered: &mut R) -> usize
     where
         R: FnMut(u32, SourceMeta, &[u8]),
     {
         let mut recovered = 0usize;
-        let mut queue = std::mem::take(&mut self.cascade_queue);
-        queue.clear();
-        queue.push(eq);
-
-        while let Some(mut cur) = queue.pop() {
-            // Forward-eliminate against existing pivots.
-            while let Some(piv_seq) = cur.pivot() {
-                let key = self.unwrap_seq(piv_seq);
-                if let Some(existing) = self.pivots.get(&key) {
-                    let factor = cur.terms[0].1;
-                    let mut scratch = std::mem::take(&mut self.merge_scratch);
-                    cur.xor_scaled(existing, factor, &mut scratch);
-                    self.merge_scratch = scratch;
-                } else {
-                    break;
-                }
-            }
-            if cur.terms.is_empty() {
-                self.redundant_repairs += 1;
-                self.recycle(cur);
-                continue;
-            }
-            cur.normalize();
-
-            // Check if this equation itself is already solved (1 unknown)!
-            if cur.terms.len() == 1 {
-                let solved_seq = cur.terms[0].0;
-                if let Some(meta) = SourceMeta::decode_prefix(&cur.data) {
-                    let plen = meta.payload_len as usize;
-                    if meta.frag_idx < meta.frag_count
-                        && META_PREFIX_LEN + plen <= cur.data.len()
-                        && plen <= MAX_PAYLOAD_LEN
-                    {
-                        self.recovered_matrix += 1;
-                        recovered += 1;
-                        on_recovered(
-                            solved_seq,
-                            meta,
-                            &cur.data[META_PREFIX_LEN..META_PREFIX_LEN + plen],
-                        );
-                        // Substitute solved_seq into all remaining pivots!
-                        let solved_key = self.unwrap_seq(solved_seq);
-                        let mut keys = std::mem::take(&mut self.keys_scratch);
-                        keys.clear();
-                        for (&k, e) in self.pivots.range(..=solved_key) {
-                            if e.contains_seq(solved_seq) {
-                                keys.push(k);
-                            }
-                        }
-                        for &k in &keys {
-                            if let Some(mut other) = self.pivots.remove(&k) {
-                                if let Some(c) = other.take_term(solved_seq) {
-                                    let len = META_PREFIX_LEN + plen;
-                                    if other.data.len() < len {
-                                        other.data.resize(len, 0);
-                                    }
-                                    gf256::mul_add(&mut other.data[..len], &cur.data[..len], c);
-                                }
-                                queue.push(other);
-                            }
-                        }
-                        keys.clear();
-                        self.keys_scratch = keys;
-                    }
-                }
-                self.recycle(cur);
-                continue;
-            }
-
-            // Back-substitute this new pivot into any earlier pivot equations
-            // that contain `new_piv` (maintaining reduced row-echelon form!).
-            let new_piv = cur.terms[0].0;
-            let new_key = self.unwrap_seq(new_piv);
-            let mut earlier_keys = std::mem::take(&mut self.keys_scratch);
-            earlier_keys.clear();
-            for (&k, e) in self.pivots.range(..new_key) {
-                if e.contains_seq(new_piv) {
-                    earlier_keys.push(k);
-                }
-            }
-            for &k in &earlier_keys {
-                if let Some(mut earlier) = self.pivots.remove(&k) {
-                    if let Some(pos) = earlier.find_term(new_piv) {
-                        let factor = earlier.terms[pos].1;
-                        let mut scratch = std::mem::take(&mut self.merge_scratch);
-                        earlier.xor_scaled(&cur, factor, &mut scratch);
-                        self.merge_scratch = scratch;
-                    }
-                    queue.push(earlier);
-                }
-            }
-            earlier_keys.clear();
-            self.keys_scratch = earlier_keys;
-            if self.pivots.len() < MAX_PIVOTS {
-                if let Some(&(last_seq, _)) = cur.terms.last() {
-                    let lk = self.unwrap_seq(last_seq);
-                    if lk > self.max_term_key {
-                        self.max_term_key = lk;
-                    }
-                }
-                self.pivots.insert(new_key, cur);
-            } else {
-                self.recycle(cur);
+        for i in 0..self.keys_scratch.len() {
+            if let Some(eq) = self.pivots.remove(&self.keys_scratch[i]) {
+                recovered += self.deliver(eq, on_recovered);
             }
         }
-        queue.clear();
-        self.cascade_queue = queue;
         if self.pivots.is_empty() {
             self.max_term_key = 0;
         }
         recovered
+    }
+
+    /// Hands out the packet a solved equation holds (1), or drops the
+    /// equation if its bytes are not a packet (0).
+    fn deliver<R>(&mut self, eq: Equation, on_recovered: &mut R) -> usize
+    where
+        R: FnMut(u32, SourceMeta, &[u8]),
+    {
+        let mut n = 0;
+        if let Some((seq, meta, payload)) = eq.solved() {
+            self.recovered_matrix += 1;
+            on_recovered(seq, meta, payload);
+            n = 1;
+        }
+        self.recycle(eq);
+        n
     }
 }
 
@@ -1137,6 +1173,9 @@ mod tests {
                 }
 
                 // Burst of up to five consecutive losses, one repair each.
+                // What was recovered counts as present from then on, as in a
+                // receiver: in the 255-wide round four repairs already
+                // determine one of the five packets.
                 let k = w.min(5);
                 if k >= 2 {
                     let first = (w - k) / 2;
@@ -1148,6 +1187,7 @@ mod tests {
                         let n2 =
                             encode_repair(7_000, w as u16, s2, get, &mut sym[..MAX_SYMBOL_LEN])
                                 .unwrap();
+                        let mut newly = Vec::new();
                         total += dec.on_repair(
                             7_000,
                             w as u16,
@@ -1155,17 +1195,16 @@ mod tests {
                             &sym[..n2],
                             |seq| {
                                 let i = seq.wrapping_sub(7_000) as usize;
-                                if (first..first + k).contains(&i) {
+                                if (first..first + k).contains(&i) && !got.contains_key(&seq) {
                                     None
                                 } else {
                                     get(seq)
                                 }
                             },
                             |_| false,
-                            |seq, meta, pay| {
-                                got.insert(seq, (meta, pay.to_vec()));
-                            },
+                            |seq, meta, pay| newly.push((seq, (meta, pay.to_vec()))),
                         );
+                        got.extend(newly);
                         if total == k {
                             break;
                         }
