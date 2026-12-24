@@ -386,3 +386,64 @@ fn slot_is_held_while_completions_are_overflowed() {
     }
     assert_eq!(got, 1);
 }
+
+/// A ring belongs to the thread of its first submit for good, also after
+/// that thread has exited: a thread started later (which glibc gives the
+/// same stack and thread-local memory) is still "another thread". Using
+/// the ring there is an error, and neither that nor dropping it disturbs
+/// the ring that the new thread owns.
+#[test]
+fn ring_of_an_exited_thread_is_still_foreign() {
+    if ring_with(&Config::default()).is_none() {
+        return;
+    }
+    for round in 0..8 {
+        let mut orphan = std::thread::spawn(|| {
+            let mut ring = Ring::new(&Config::default()).unwrap();
+            let s = udp();
+            let id = ring.register_socket(&s, 1).unwrap();
+            ring.arm_recv_from(id).unwrap();
+            ring.submit().unwrap();
+            assert!(ring.registered_ring_fd());
+            ring
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(move || {
+            let mut own = Ring::new(&Config::default()).unwrap();
+            let s = udp();
+            let id = own.register_socket(&s, 2).unwrap();
+            own.arm_recv_from(id).unwrap();
+            own.submit().unwrap();
+            let (a, b) = pair();
+            let oid = orphan.register_socket(&a, 3);
+            let err = match orphan.submit_and_wait(1, Some(Duration::from_millis(1))) {
+                Err(e) => e,
+                Ok(n) => panic!("round {round}: a foreign ring submitted: Ok({n})"),
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+            assert!(orphan.submit().is_err());
+            if let Ok(oid) = oid {
+                // Queueing touches no kernel state; submitting is refused,
+                // so nothing leaves.
+                orphan.push_send(oid, b"never sent").unwrap();
+                assert!(orphan.submit().is_err());
+                assert!(drain_socket(&b).is_empty());
+            }
+            drop(orphan);
+            // The thread's own ring is untouched: its receive still runs.
+            let peer = udp();
+            peer.send_to(b"x", s.local_addr().unwrap()).unwrap();
+            let n = own
+                .submit_and_wait(1, Some(Duration::from_millis(500)))
+                .unwrap();
+            assert_eq!(n, 1, "round {round}");
+            match own.completions().next() {
+                Some(Event::Recv { token: 2, data, .. }) => assert_eq!(&*data, b"x"),
+                other => panic!("round {round}: unexpected {other:?}"),
+            };
+        })
+        .join()
+        .unwrap();
+    }
+}

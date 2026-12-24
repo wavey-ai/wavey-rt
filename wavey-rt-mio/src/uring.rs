@@ -136,8 +136,9 @@
 //! # Threads
 //!
 //! `Ring` is `Send` and not `Sync`. The first [`Ring::submit_and_wait`]
-//! binds it to the calling thread (the kernel's single issuer); using it
-//! from another thread afterwards returns an error. Dropping it on its own
+//! binds it to the calling thread (the kernel's single issuer) for good;
+//! submitting from any other thread afterwards returns an error, also when
+//! the first thread has exited. Dropping it on its own
 //! thread cancels what is in flight and waits for the kernel to finish
 //! before freeing memory; dropping it anywhere else closes the ring and
 //! leaks the receive buffers instead of freeing memory the kernel might
@@ -221,14 +222,28 @@ const WANT_NONE: u8 = 0;
 const WANT_RECV: u8 = 1;
 const WANT_RECVMSG: u8 = 2;
 
+/// The next [`thread_mark`]; 0 is "no thread".
+static NEXT_THREAD_MARK: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
-    static THREAD_MARK: u8 = const { 0 };
+    static THREAD_MARK: Cell<u64> = const { Cell::new(0) };
 }
 
-/// An address unique to the calling thread while it lives.
+/// A number unique to the calling thread for the life of the process. (Not
+/// the address of a thread-local, which glibc hands to the next thread once
+/// this one has exited; and cheaper than `std::thread::current().id()`,
+/// which clones an `Arc`.)
 #[inline]
-fn thread_mark() -> usize {
-    THREAD_MARK.with(|m| ptr::from_ref(m) as usize)
+fn thread_mark() -> u64 {
+    THREAD_MARK.with(|m| {
+        let mark = m.get();
+        if mark != 0 {
+            return mark;
+        }
+        let mark = NEXT_THREAD_MARK.fetch_add(1, Ordering::Relaxed);
+        m.set(mark);
+        mark
+    })
 }
 
 /// How receive buffers are handed to the kernel.
@@ -1519,7 +1534,8 @@ pub struct Ring {
     want_registered_fd: bool,
     /// Enabled and bound to `issuer`.
     live: bool,
-    issuer: usize,
+    /// [`thread_mark`] of the thread that enabled the ring.
+    issuer: u64,
     buffer_kind: BufferKind,
     sq_khead: *const AtomicU32,
     sq_ktail: *const AtomicU32,
