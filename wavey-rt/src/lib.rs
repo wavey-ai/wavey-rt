@@ -671,6 +671,24 @@ struct Broadcast {
     end: usize,
 }
 
+/// What one pass may still do for the broadcasts in progress.
+struct Slice {
+    now: Instant,
+    /// Datagrams' worth of frames left to queue.
+    budget: usize,
+    /// Sessions left to look at.
+    scan: usize,
+    /// Frames the sessions refused in this pass.
+    rejected: u64,
+}
+
+impl Slice {
+    #[inline]
+    fn spent(&self) -> bool {
+        self.budget == 0 || self.scan == 0
+    }
+}
+
 /// Everything one shard thread owns.
 struct Shard {
     index: usize,
@@ -982,53 +1000,87 @@ impl Shard {
         }
     }
 
-    /// Queues the broadcasts in progress on the next sessions, about
-    /// `BROADCAST_SLICE` datagrams' worth and at most `BROADCAST_SCAN`
-    /// sessions. True while sessions remain.
+    /// Queues the broadcasts in progress on their next sessions: about
+    /// `BROADCAST_SLICE` datagrams' worth over all of them, looking at no
+    /// more than `BROADCAST_SCAN` sessions. True while sessions remain.
+    ///
+    /// Every broadcast in progress advances, not only the oldest. A later
+    /// one follows the one ahead of it: it is queued on the sessions that
+    /// one has passed and never overtakes it, so each session gets the
+    /// frames in the order they were submitted. A small frame submitted
+    /// behind a large one therefore reaches the first sessions while the
+    /// large one is still on its way to the last. The followers get the
+    /// first half of the slice; the oldest broadcast gets the other half
+    /// and whatever the followers leave, then the followers get what is
+    /// left again, on the sessions the oldest has just passed.
     fn run_broadcast_slice(&mut self) -> bool {
         if self.broadcasts.is_empty() {
             return false;
         }
-        let now = Instant::now();
-        let mut budget = BROADCAST_SLICE;
-        let mut scan = BROADCAST_SCAN;
-        let mut rejected = 0u64;
-        while budget != 0 && scan != 0 {
-            let Some(b) = self.broadcasts.front_mut() else {
-                break;
-            };
-            while b.cursor < b.end && budget != 0 && scan != 0 {
-                let pos = b.cursor;
-                b.cursor += 1;
-                scan -= 1;
-                if self.given[pos] > b.seq {
-                    // `catch_up` queued it on this session already.
-                    continue;
-                }
-                #[cfg(test)]
-                self.queued_log.push((b.frame_id, pos as u32));
-                let cid = self.sessions[pos];
-                let cost = match self
-                    .engine
-                    .send_frame_shared(now, cid, b.frame_id, b.priority, &b.payload)
-                {
-                    Some(fragments) => fragments.max(1),
-                    None => {
-                        rejected += 1;
-                        1
-                    }
-                };
-                budget = budget.saturating_sub(cost);
-            }
-            if b.cursor >= b.end {
-                self.broadcasts.pop_front();
-            }
+        let mut slice = Slice {
+            now: Instant::now(),
+            budget: BROADCAST_SLICE,
+            scan: BROADCAST_SCAN,
+            rejected: 0,
+        };
+        if self.broadcasts.len() > 1 {
+            slice.budget = BROADCAST_SLICE / 2;
+            self.advance_followers(&mut slice);
+            slice.budget += BROADCAST_SLICE - BROADCAST_SLICE / 2;
         }
-        if rejected != 0 {
-            IoCounters::bump(&self.shared.io.rejected_frames, rejected);
+        self.advance(0, usize::MAX, &mut slice);
+        self.advance_followers(&mut slice);
+        // A broadcast can only finish once those ahead of it have.
+        while self.broadcasts.front().is_some_and(|b| b.cursor >= b.end) {
+            self.broadcasts.pop_front();
+        }
+        if slice.rejected != 0 {
+            IoCounters::bump(&self.shared.io.rejected_frames, slice.rejected);
         }
         IoCounters::bump(&self.shared.io.broadcast_slices, 1);
         !self.broadcasts.is_empty()
+    }
+
+    /// Advances every broadcast behind the oldest as far as the one ahead
+    /// of it has got, oldest first, while the slice lasts.
+    fn advance_followers(&mut self, slice: &mut Slice) {
+        for i in 1..self.broadcasts.len() {
+            if slice.spent() {
+                return;
+            }
+            let limit = self.broadcasts[i - 1].cursor;
+            self.advance(i, limit, slice);
+        }
+    }
+
+    /// Queues broadcast `i` on its next sessions, up to position `limit`
+    /// and while the slice lasts.
+    fn advance(&mut self, i: usize, limit: usize, slice: &mut Slice) {
+        let b = &mut self.broadcasts[i];
+        let stop = b.end.min(limit);
+        while b.cursor < stop && !slice.spent() {
+            let pos = b.cursor;
+            b.cursor += 1;
+            slice.scan -= 1;
+            if self.given[pos] > b.seq {
+                // `catch_up` queued it on this session already.
+                continue;
+            }
+            #[cfg(test)]
+            self.queued_log.push((b.frame_id, pos as u32));
+            let cid = self.sessions[pos];
+            let cost = match self
+                .engine
+                .send_frame_shared(slice.now, cid, b.frame_id, b.priority, &b.payload)
+            {
+                Some(fragments) => fragments.max(1),
+                None => {
+                    slice.rejected += 1;
+                    1
+                }
+            };
+            slice.budget = slice.budget.saturating_sub(cost);
+        }
     }
 
     /// Adds connections the engine accepted to the broadcast set and hands
@@ -1223,6 +1275,58 @@ mod tests {
         }
         assert_eq!(rig.shard.queued_log.len(), SESSIONS as usize);
         assert_eq!(rig.shard.queued_log[0], (9, SESSIONS - 1), "the catch-up came first");
+        assert_eq!(rig.shard.shared.io.rejected_frames.load(Ordering::Relaxed), 0);
+    }
+
+    /// A small frame submitted right behind a large one reaches the first
+    /// sessions while the large one is still on its way to the last, and
+    /// every session still gets the two in the order they were submitted.
+    /// The small frame used to wait until the large one had been queued
+    /// on every session: 83-116 ms for the first viewer of 250, where the
+    /// copying runtime took 2.4-3.6 ms.
+    #[test]
+    fn a_later_broadcast_follows_the_one_ahead_instead_of_waiting_for_it() {
+        const SESSIONS: u32 = 60;
+        let mut rig = rig(RuntimeConfig::default(), SESSIONS);
+        assert!(rig.broadcast(1, 60_000));
+        assert!(rig.handle.enqueue(ShardCmd::BroadcastFrame {
+            frame_id: 2,
+            priority: Priority::Audio,
+            payload: vec![2u8; 80].into(),
+        }));
+        // A third, as large as the first, shares the slice with it.
+        assert!(rig.broadcast(3, 60_000));
+        let mut passes = 0;
+        while rig.shard.turn() == Some(Duration::ZERO) || !rig.shard.broadcasts.is_empty() {
+            passes += 1;
+            assert!(passes < 10_000);
+            if rig.shard.broadcasts.len() > 1 {
+                let cursors: Vec<usize> = rig.shard.broadcasts.iter().map(|b| b.cursor).collect();
+                assert!(cursors.is_sorted_by(|a, b| a >= b), "overtaken: {cursors:?}");
+            }
+        }
+        let log = &rig.shard.queued_log;
+        let at = |frame: u32, pos: u32| {
+            log.iter()
+                .position(|&entry| entry == (frame, pos))
+                .unwrap_or_else(|| panic!("frame {frame} never queued on session {pos}"))
+        };
+        assert_eq!(log.len(), 3 * SESSIONS as usize, "each frame once per session");
+        for pos in 0..SESSIONS {
+            assert!(at(1, pos) < at(2, pos) && at(2, pos) < at(3, pos), "order on session {pos}");
+        }
+        let last = SESSIONS - 1;
+        assert!(
+            at(2, 0) < at(1, last),
+            "the small frame waited for the large one to reach every session"
+        );
+        // Most sessions have the small frame before the large one is done.
+        let early = (0..SESSIONS).filter(|&pos| at(2, pos) < at(1, last)).count();
+        assert!(early >= SESSIONS as usize * 3 / 4, "only {early} sessions");
+        // The third frame started before the first finished, and the first
+        // kept at least half of every pass: it was not held up by it.
+        assert!(at(3, 0) < at(1, last));
+        assert!(at(1, last) < at(3, last));
         assert_eq!(rig.shard.shared.io.rejected_frames.load(Ordering::Relaxed), 0);
     }
 }

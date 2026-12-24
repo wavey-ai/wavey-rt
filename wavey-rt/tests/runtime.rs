@@ -380,6 +380,115 @@ fn frame_sink(frames: usize) -> (SocketAddr, Arc<Vec<AtomicU64>>, Arc<AtomicBool
     (addr, seen, stop, handle, epoch)
 }
 
+/// A sink for many viewers: the order of arrival (1, 2, 3, ...) of the
+/// first source datagram of each `(frame, viewer)`, 0 while not seen. The
+/// viewer is the `peer_conn_id` of its session, counted from 1.
+fn order_sink(
+    frames: usize,
+    viewers: usize,
+) -> (SocketAddr, Arc<Vec<AtomicU64>>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .unwrap();
+    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+    sock.bind(&local().into()).unwrap();
+    let sock: UdpSocket = sock.into();
+    sock.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let addr = sock.local_addr().unwrap();
+    let seen: Arc<Vec<AtomicU64>> =
+        Arc::new((0..frames * viewers).map(|_| AtomicU64::new(0)).collect());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (t_seen, t_stop) = (seen.clone(), stop.clone());
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let mut arrivals = 0u64;
+        while !t_stop.load(Ordering::Relaxed) {
+            let Ok(n) = sock.recv(&mut buf) else {
+                continue;
+            };
+            // SourceData: connection id in bytes 4..8, frame id in 16..20.
+            if n < 24 || (buf[0] >> 3) & 7 != 0 {
+                continue;
+            }
+            arrivals += 1;
+            let viewer = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+            let frame = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+            if viewer == 0 || viewer > viewers || frame >= frames {
+                continue;
+            }
+            let cell = &t_seen[frame * viewers + viewer - 1];
+            if cell.load(Ordering::Relaxed) == 0 {
+                cell.store(arrivals, Ordering::Relaxed);
+            }
+        }
+    });
+    (addr, seen, stop, handle)
+}
+
+fn viewer(peer_conn_id: u32) -> SessionConfig {
+    let mut cfg = SessionConfig::broadcast_video(80_000);
+    cfg.max_bw_bps = 4_000_000_000;
+    cfg.ring_slots = 1_024;
+    cfg.peer_conn_id = peer_conn_id;
+    cfg
+}
+
+/// An audio frame broadcast right behind a video frame is on the wire for
+/// the first viewers while the video frame is still on its way to the
+/// last ones. A broadcast used to be queued on a session only when the
+/// one before it had been queued on every session, so the audio left
+/// after the last viewer's video.
+#[test]
+fn a_small_broadcast_behind_a_large_one_does_not_wait_for_it() {
+    const VIEWERS: usize = 120;
+    let (sink, seen, stop, sink_thread) = order_sink(2, VIEWERS);
+    let rt = Runtime::bind(local(), 1).unwrap();
+    for i in 0..VIEWERS {
+        rt.add_session(0, sink, viewer(i as u32 + 1));
+    }
+    let video: Arc<[u8]> = pattern(1, 0, 60_000).into();
+    let audio: Arc<[u8]> = pattern(1, 1, 80).into();
+    assert_eq!(rt.try_broadcast_frame(0, Priority::Ref, video), 1);
+    assert_eq!(rt.try_broadcast_frame(1, Priority::Audio, audio), 1);
+
+    let arrival = |frame: usize, viewer: usize| seen[frame * VIEWERS + viewer].load(Ordering::Relaxed);
+    let deadline = Instant::now() + GENEROUS;
+    // Loopback may drop a datagram under load: nine viewers in ten will do.
+    let enough = |frame: usize| (0..VIEWERS).filter(|&v| arrival(frame, v) != 0).count() >= VIEWERS * 9 / 10;
+    while !(enough(0) && enough(1)) {
+        assert!(Instant::now() < deadline, "the broadcasts did not arrive");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    sink_thread.join().unwrap();
+
+    let video_last = (0..VIEWERS).map(|v| arrival(0, v)).max().unwrap();
+    let audio_first = (0..VIEWERS).map(|v| arrival(1, v)).filter(|&at| at != 0).min().unwrap();
+    assert!(
+        audio_first < video_last,
+        "the first audio datagram was number {audio_first} at the sink, after the last viewer's \
+         video began (number {video_last})"
+    );
+    let early = (0..VIEWERS)
+        .filter(|&v| arrival(1, v) != 0 && arrival(1, v) < video_last)
+        .count();
+    assert!(
+        early >= VIEWERS / 2,
+        "{early} of {VIEWERS} viewers had the audio before the video reached the last one"
+    );
+    // Order on each viewer: its video began before its audio arrived.
+    for v in 0..VIEWERS {
+        let (vid, aud) = (arrival(0, v), arrival(1, v));
+        assert!(vid == 0 || aud == 0 || vid < aud, "viewer {v}: audio first");
+    }
+    assert_eq!(rt.stats().rejected_frames, 0);
+}
+
 /// Eight threads push 10,000 frames at one shard, pausing at random so the
 /// shard goes to sleep thousands of times in between. A wake-up lost in
 /// the race between "shard decides to sleep" and "producer queues a frame"
