@@ -145,18 +145,43 @@ const UDP_SEGMENT_OPT: libc::c_int = 103;
 #[cfg(target_os = "linux")]
 const MAX_GSO_BYTES: usize = 60_000;
 
+/// Sends `buf` on a connected socket in one `sendmsg`. With `seg != 0` the
+/// kernel cuts it into datagrams of `seg` bytes (UDP GSO), asked for with a
+/// `UDP_SEGMENT` control message on this one call: the socket option is never
+/// touched, so a train costs one system call (it was `setsockopt` + `send`
+/// whenever the segment size changed, which is every train that ends in a
+/// shorter datagram or follows a single one).
 #[cfg(target_os = "linux")]
-fn set_udp_segment(sock: &mio::net::UdpSocket, gso_size: libc::c_int) -> bool {
-    use std::os::fd::AsRawFd;
-    unsafe {
-        libc::setsockopt(
-            sock.as_raw_fd(),
-            libc::IPPROTO_UDP,
-            UDP_SEGMENT_OPT,
-            &gso_size as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        ) == 0
+fn send_train(fd: libc::c_int, buf: &[u8], seg: usize) -> bool {
+    // cmsghdr (16 bytes on 64-bit) + u16 segment size, padded to 24.
+    #[repr(C, align(8))]
+    struct Ctl([u8; 24]);
+    let mut ctl = Ctl([0u8; 24]);
+    let mut iov = libc::iovec {
+        iov_base: buf.as_ptr() as *mut libc::c_void,
+        iov_len: buf.len(),
+    };
+    // SAFETY: all-zero is a valid `msghdr`.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if seg != 0 {
+        msg.msg_control = ctl.0.as_mut_ptr().cast();
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(2) } as _;
+        // SAFETY: `ctl` is aligned for a `cmsghdr` and holds CMSG_SPACE(2)
+        // bytes, so the header and its two data bytes are in bounds.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_UDP;
+            (*cmsg).cmsg_type = UDP_SEGMENT_OPT;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(2) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), seg as u16);
+        }
     }
+    // SAFETY: `msg` points at `iov` and `ctl`, both alive across the call;
+    // the kernel only reads them.
+    let rc = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT) };
+    rc > 0
 }
 
 #[cfg(target_os = "linux")]
@@ -189,26 +214,8 @@ impl LinuxGsoTx {
         let mut batch_pkts = 0u64;
         let mut rem = max_pkts;
 
-        let send_buf = |buf: &[u8], n_pkts: u64, seg: usize, cur: &mut i32| -> bool {
-            let want = if n_pkts > 1 {
-                seg as i32
-            } else if *cur != 0 && buf.len() > *cur as usize {
-                0
-            } else {
-                *cur
-            };
-            if want != *cur && set_udp_segment(sock, want) {
-                *cur = want;
-            }
-            let rc = unsafe {
-                libc::send(
-                    fd,
-                    buf.as_ptr() as *const libc::c_void,
-                    buf.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            rc > 0
+        let send_buf = |buf: &[u8], n_pkts: u64, seg: usize, _cur: &mut i32| -> bool {
+            send_train(fd, buf, if n_pkts > 1 { seg } else { 0 })
         };
 
         while rem > 0 {
@@ -280,26 +287,8 @@ impl LinuxGsoTx {
         let mut seg_len = 0usize;
         let mut batch_pkts = 0u64;
 
-        let send_buf = |buf: &[u8], n_pkts: u64, seg: usize, cur: &mut i32| -> bool {
-            let want = if n_pkts > 1 {
-                seg as i32
-            } else if *cur != 0 && buf.len() > *cur as usize {
-                0
-            } else {
-                *cur
-            };
-            if want != *cur && set_udp_segment(sock, want) {
-                *cur = want;
-            }
-            let rc = unsafe {
-                libc::send(
-                    fd,
-                    buf.as_ptr() as *const libc::c_void,
-                    buf.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            rc > 0
+        let send_buf = |buf: &[u8], n_pkts: u64, seg: usize, _cur: &mut i32| -> bool {
+            send_train(fd, buf, if n_pkts > 1 { seg } else { 0 })
         };
 
         for sess in gs.iter_mut() {
