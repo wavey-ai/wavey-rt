@@ -31,6 +31,11 @@ pub const MAX_PAYLOAD_LEN: usize = 1456;
 pub const MAX_SYMBOL_LEN: usize = META_PREFIX_LEN + MAX_PAYLOAD_LEN;
 /// Maximum active pivot equations kept in the decoder (caps worst-case work).
 const MAX_PIVOTS: usize = 256;
+/// Spare equations [`FecDecoder::warm_up`] allocates ahead of the first burst.
+/// Larger bursts grow the pool on demand and keep what they grew.
+const WARM_EQUATIONS: usize = 2;
+/// Initial capacity of the decoder's small scratch vectors.
+const SCRATCH_CAP: usize = 32;
 
 /// Metadata recovered alongside a source packet's payload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -352,16 +357,20 @@ impl Default for FecDecoder {
 }
 
 impl FecDecoder {
+    /// Creates an empty decoder. Allocates nothing: every buffer is created
+    /// the first time the path that needs it runs (or by [`warm_up`](Self::warm_up)),
+    /// so send-only sessions and receivers on clean links never pay for
+    /// decoder state.
     pub fn new() -> Self {
         Self {
             pivots: BTreeMap::new(),
             spare: Vec::new(),
-            merge_scratch: Vec::with_capacity(32),
-            missing_scratch: Vec::with_capacity(32),
+            merge_scratch: Vec::new(),
+            missing_scratch: Vec::new(),
             fast_buf: Vec::new(),
-            keys_scratch: Vec::with_capacity(32),
-            touched_scratch: Vec::with_capacity(16),
-            cascade_queue: Vec::with_capacity(16),
+            keys_scratch: Vec::new(),
+            touched_scratch: Vec::new(),
+            cascade_queue: Vec::new(),
             max_term_key: 0,
             unwrap_base_seq: 0,
             unwrap_base_u64: 0,
@@ -372,14 +381,53 @@ impl FecDecoder {
         }
     }
 
-    /// Pre-warms scratch buffers so hot-path bursts allocate nothing.
+    /// Pre-warms the buffers of the common recovery paths so they allocate
+    /// nothing on the hot path: the single-loss buffer, the scratch vectors
+    /// and [`WARM_EQUATIONS`] spare equations (about 7 KiB in all, where this
+    /// used to pin 16 equations, about 30 KiB, per session). Deeper bursts
+    /// allocate their extra equations once and recycle them afterwards.
+    ///
+    /// Only worth calling for a session that receives media.
     pub fn warm_up(&mut self) {
         if self.fast_buf.capacity() < MAX_SYMBOL_LEN {
             self.fast_buf.reserve(MAX_SYMBOL_LEN);
         }
-        while self.spare.len() < 16 {
+        self.reserve_burst_scratch();
+        if self.missing_scratch.capacity() == 0 {
+            self.missing_scratch.reserve(SCRATCH_CAP);
+        }
+        while self.spare.len() < WARM_EQUATIONS {
             self.spare.push(Equation::new());
         }
+    }
+
+    /// Gives the burst-path scratch vectors their working capacity in one
+    /// step (instead of letting each grow by doubling during the first burst).
+    #[inline]
+    fn reserve_burst_scratch(&mut self) {
+        if self.merge_scratch.capacity() == 0 {
+            self.merge_scratch.reserve(SCRATCH_CAP);
+            self.keys_scratch.reserve(SCRATCH_CAP);
+            self.touched_scratch.reserve(SCRATCH_CAP / 2);
+            self.cascade_queue.reserve(SCRATCH_CAP / 2);
+        }
+    }
+
+    /// Heap bytes currently reserved by the decoder's reusable buffers
+    /// (spare and pending equations, scratch vectors, single-loss buffer).
+    pub fn heap_bytes(&self) -> usize {
+        let eq = |e: &Equation| {
+            e.terms.capacity() * std::mem::size_of::<(u32, u8)>() + e.data.capacity()
+        };
+        let slot = std::mem::size_of::<Equation>();
+        self.spare.iter().map(eq).sum::<usize>()
+            + self.pivots.values().map(|e| eq(e) + slot).sum::<usize>()
+            + (self.spare.capacity() + self.touched_scratch.capacity() + self.cascade_queue.capacity())
+                * slot
+            + (self.merge_scratch.capacity() + self.missing_scratch.capacity())
+                * std::mem::size_of::<(u32, u8)>()
+            + self.keys_scratch.capacity() * std::mem::size_of::<u64>()
+            + self.fast_buf.capacity()
     }
 
     /// Active pivot equation count.
@@ -576,6 +624,9 @@ impl FecDecoder {
                 // combination cannot be reduced cleanly.
                 return 0;
             }
+            if self.missing_scratch.capacity() == 0 {
+                self.missing_scratch.reserve(SCRATCH_CAP);
+            }
             self.missing_scratch.push((seq, coeff_for(seed, i as u16)));
         }
 
@@ -692,6 +743,7 @@ impl FecDecoder {
         }
 
         // General burst path (k >= 2 missing): build reduced equation and solve.
+        self.reserve_burst_scratch();
         let mut eq = self.take_eq();
         eq.terms.extend_from_slice(&self.missing_scratch);
         eq.data.extend_from_slice(symbol);
@@ -1107,7 +1159,7 @@ mod tests {
 
     /// A single-loss repair that arrives while burst equations are pending
     /// lends its buffer to the cascade (no copy into an equation) and the
-    /// decoder stays usable afterwards.
+    /// decoder stays reusable afterwards.
     #[test]
     fn single_loss_with_pending_equations_cascades() {
         let pkts = make_pkts(16);
@@ -1154,7 +1206,8 @@ mod tests {
             assert_eq!(*p, pkts[(seq - 100) as usize].2);
         }
 
-        // The decoder still recovers single losses afterwards.
+        // The lent buffer came back: the next single loss reuses it.
+        let cap = dec.heap_bytes();
         let n = encode_repair(100, 16, 11, get, &mut sym).unwrap();
         let r = dec.on_repair(
             100,
@@ -1169,6 +1222,72 @@ mod tests {
             },
         );
         assert_eq!(r, 1);
+        assert_eq!(dec.heap_bytes(), cap);
+    }
+
+    /// The decoder's buffers are created by use, not by construction.
+    #[test]
+    fn decoder_buffers_are_lazy() {
+        let pkts = make_pkts(16);
+        let get = |seq: u32| pkts.get((seq - 100) as usize).map(|(_, m, p)| (*m, p.as_slice()));
+        let mut sym = [0u8; MAX_SYMBOL_LEN];
+        let n = encode_repair(100, 16, 3, get, &mut sym).unwrap();
+
+        // A new decoder owns no heap memory, and redundant repairs keep it so.
+        let mut dec = FecDecoder::new();
+        assert_eq!(dec.heap_bytes(), 0);
+        assert_eq!(dec.on_repair(100, 16, 3, &sym[..n], get, |_| false, |_, _, _| {}), 0);
+        assert_eq!(dec.redundant_repairs, 1);
+        assert_eq!(dec.heap_bytes(), 0);
+
+        // A single loss allocates the recovery buffer and nothing else big.
+        let r = dec.on_repair(
+            100,
+            16,
+            3,
+            &sym[..n],
+            |seq| if seq == 103 { None } else { get(seq) },
+            |_| false,
+            |_, _, pay| assert_eq!(pay, pkts[3].2),
+        );
+        assert_eq!(r, 1);
+        assert!(dec.heap_bytes() >= 1316 && dec.heap_bytes() < 2048, "{}", dec.heap_bytes());
+
+        // warm_up pre-allocates a small pool, far below the old 27 KiB.
+        let mut warm = FecDecoder::new();
+        warm.warm_up();
+        let warmed = warm.heap_bytes();
+        assert!((MAX_SYMBOL_LEN * (1 + WARM_EQUATIONS)..8 * 1024).contains(&warmed), "{warmed}");
+        // A burst within the warm pool allocates nothing more ...
+        let burst = |dec: &mut FecDecoder, k: u32| {
+            let mut sym = [0u8; MAX_SYMBOL_LEN];
+            let mut total = 0;
+            for seed in 20..40u16 {
+                let n = encode_repair(100, 16, seed, get, &mut sym).unwrap();
+                total += dec.on_repair(
+                    100,
+                    16,
+                    seed,
+                    &sym[..n],
+                    |seq| if (104..104 + k).contains(&seq) { None } else { get(seq) },
+                    |_| false,
+                    |_, _, _| {},
+                );
+                if total == k as usize {
+                    break;
+                }
+            }
+            assert_eq!(total, k as usize);
+            assert_eq!(dec.active_pivots(), 0);
+        };
+        burst(&mut warm, 2);
+        assert_eq!(warm.heap_bytes(), warmed);
+        // ... and a deeper one grows the pool once, then reuses it.
+        burst(&mut warm, 6);
+        let grown = warm.heap_bytes();
+        assert!(grown > warmed);
+        burst(&mut warm, 6);
+        assert_eq!(warm.heap_bytes(), grown);
     }
 
     #[test]
