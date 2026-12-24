@@ -11,7 +11,7 @@ use std::env;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use wavey_rt_core::crypto::{hybrid_encapsulate, HybridKeypair, MLKEM768_CT_LEN, MLKEM768_EK_LEN};
@@ -22,7 +22,10 @@ use wavey_rt_core::{
 };
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::uring;
-use wavey_rt_mio::{poll_deadline, Waiter};
+use wavey_rt_mio::{poll_deadline, WaitStats, Waiter};
+
+#[path = "steal/server.rs"]
+mod steal;
 
 const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
 const SOCK_BUF_VIEWER: usize = 128 * 1024;
@@ -63,6 +66,16 @@ struct FanoutBatch {
     /// the reference counting of their sessions stays on a cache line only
     /// that thread writes.
     shared: SharedPayload,
+    /// `--serve-stats 1` only.
+    serve: Option<ServeClock>,
+}
+
+/// Measures how long a batch takes from ingest to the last of its viewers.
+struct ServeClock {
+    /// When the ingest thread took the datagrams that completed the batch.
+    born_us: u64,
+    /// Viewers it has not been sent to yet.
+    left: AtomicU32,
 }
 
 impl FanoutBatch {
@@ -90,11 +103,13 @@ impl FanoutBatch {
 struct BatchBuilder {
     bytes: Vec<u8>,
     frags: Vec<FanoutFrag>,
+    /// For the next batch: see [`ServeClock`].
+    serve: Option<ServeClock>,
 }
 
 impl BatchBuilder {
     fn new() -> Self {
-        Self { bytes: Vec::with_capacity(64 * 1024), frags: Vec::new() }
+        Self { bytes: Vec::with_capacity(64 * 1024), frags: Vec::new(), serve: None }
     }
 
     #[inline]
@@ -123,7 +138,7 @@ impl BatchBuilder {
         let bytes: Arc<[u8]> = Arc::from(&self.bytes[..]);
         self.bytes.clear();
         let shared = SharedPayload::from_arc(Arc::clone(&bytes));
-        Some(Arc::new(FanoutBatch { contrib_id, frags: std::mem::take(&mut self.frags), bytes, shared }))
+        Some(Arc::new(FanoutBatch { contrib_id, frags: std::mem::take(&mut self.frags), bytes, shared, serve: self.serve.take() }))
     }
 }
 
@@ -1338,6 +1353,10 @@ struct ServerOpts {
     /// as if the kernel had no usable io_uring.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     no_uring: bool,
+    /// `--serve-stats 1`: report how long batches take from the ingest
+    /// thread to the last viewer they are for (`fan_*`), on the server's own
+    /// clock. Costs an atomic per batch and shard and a clock reading.
+    serve_stats: bool,
 }
 
 /// `--join-workers` when the option is not given: one per four shards, at
@@ -1410,6 +1429,26 @@ struct ShardOut {
     rx_unknown: u64,
     /// server-uring: `io_uring_enter` calls that failed (see `RingHealth`).
     ring_errors: u64,
+    /// Packets this thread sent. With `--shard-mode steal` not those of its
+    /// own viewers, so not `wire_pkts`.
+    worker_pkts: u64,
+    /// `--shard-mode steal`: turns of other threads' chunks.
+    steals: u64,
+    /// `--serve-stats 1`: µs from ingest to the last viewer of each batch
+    /// whose last viewer this thread served.
+    fan_us: Vec<u32>,
+}
+
+impl ShardOut {
+    /// Adds what is counted per viewer, not what is the thread's.
+    fn add_counts(&mut self, o: &ShardOut) {
+        self.wire_pkts += o.wire_pkts;
+        self.wire_bytes += o.wire_bytes;
+        self.handshakes += o.handshakes;
+        self.enq_full += o.enq_full;
+        self.joins_refused += o.joins_refused;
+        self.joins_repeated += o.joins_repeated;
+    }
 }
 
 /// What a shard thread is given.
@@ -1643,6 +1682,18 @@ impl ShardState {
         self.out.enq_full += refused;
         self.flushed_at[k] = self.out.turns;
     }
+
+    /// Every viewer of contributor `c` here has been sent what is staged
+    /// for it. Whoever says so last knows how long the batch took.
+    #[inline]
+    fn staged_served(&self, c: usize, t0: Instant, fan_us: &mut Vec<u32>) {
+        let n = self.by_contrib[c].len() as u32;
+        for clock in self.staged[c].iter().filter_map(|(_, b)| b.serve.as_ref()) {
+            if clock.left.fetch_sub(n, Ordering::Relaxed) == n {
+                fan_us.push((t0.elapsed().as_micros() as u64).saturating_sub(clock.born_us) as u32);
+            }
+        }
+    }
 }
 
 /// Reads up to [`RxMulti::CAP`] datagrams from a non-blocking socket per
@@ -1746,6 +1797,7 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
     let mut flusher = GsoFlusher::new();
     let mut rxm = RxMulti::new();
     let mut next_sweep_us = SWEEP_US;
+    let mut fan_us = Vec::new();
 
     // Sends what viewer `k` has for this instant, at most `cap` packets.
     let flush = |st: &mut ShardState, flusher: &mut GsoFlusher, k: usize, now_us: u64, cap: usize| {
@@ -1836,6 +1888,7 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
                     st.enqueue_staged(c, k, cur_us);
                     flush(&mut st, &mut flusher, k, cur_us, FLUSH_CAP);
                 }
+                st.staged_served(c, t0, &mut fan_us);
             }
             st.unstage();
             cur_us = t0.elapsed().as_micros() as u64;
@@ -1868,6 +1921,8 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
     let mut out = st.out;
     out.syscalls = waiter.stats().syscalls + rxm.calls + flusher.sends;
     out.send_errors = flusher.send_errors;
+    out.worker_pkts = out.wire_pkts;
+    out.fan_us = fan_us;
     out.cpu_ms = thread_cpu_ms() - cpu_start;
     out
 }
@@ -2230,6 +2285,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     let mut socks = UringSocks::open(&mut ring, &st.specs, shared).expect("server-uring: sockets");
     let mut rf = RingFlusher::new(o.uring_batch_kb << 10, cx.w);
     let mut next_sweep_us = SWEEP_US;
+    let mut fan_us = Vec::new();
 
     // Queues what viewer `k` has for this instant, at most `cap` packets.
     fn flush(st: &mut ShardState, ring: &mut uring::Ring, rf: &mut RingFlusher, socks: &UringSocks, o: &ServerOpts, k: usize, now_us: u64, cap: usize) {
@@ -2339,6 +2395,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
                     st.enqueue_staged(c, k, cur_us);
                     flush(&mut st, &mut ring, &mut rf, &socks, o, k, cur_us, FLUSH_CAP);
                 }
+                st.staged_served(c, t0, &mut fan_us);
             }
             st.unstage();
             cur_us = t0.elapsed().as_micros() as u64;
@@ -2375,6 +2432,8 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     out.ring_errors = rf.health.errors;
     out.mid_submits = rf.mid_submits;
     out.full_submits = rf.full_submits;
+    out.worker_pkts = out.wire_pkts;
+    out.fan_us = fan_us;
     out.cpu_ms = thread_cpu_ms() - cpu_start;
     out
 }
@@ -2428,6 +2487,14 @@ fn join_queues(shard_sizes: &[usize]) -> (JoinTx, JoinPool, Vec<mpsc::Receiver<J
 /// threads. Ends when every shard has gone; what is still queued when the
 /// run stops is not worked off.
 fn run_join_worker(pool: &JoinPool, encrypt: bool, wakes: &[Arc<ShardWake>], stop: &AtomicBool) {
+    join_worker(pool, encrypt, stop, |shard| {
+        wakes[shard].notify();
+    });
+}
+
+/// `run_join_worker` for any owner of the viewers: `done(shard)` is called
+/// once the result is in that shard's queue.
+fn join_worker(pool: &JoinPool, encrypt: bool, stop: &AtomicBool, done: impl Fn(usize)) {
     loop {
         let job = pool.jobs.lock().unwrap().recv();
         let Ok(job) = job else { break };
@@ -2437,7 +2504,7 @@ fn run_join_worker(pool: &JoinPool, encrypt: bool, wakes: &[Arc<ShardWake>], sto
         // Never full: one request per viewer is in flight at most and the
         // channel has room for every viewer of the shard.
         if pool.done_txs[job.shard].send(do_join(&job, encrypt)).is_ok() {
-            wakes[job.shard].notify();
+            done(job.shard);
         }
     }
 }
@@ -2484,12 +2551,14 @@ impl ShardWake {
         Self { armed: AtomicBool::new(false), handle, writes: AtomicU64::new(0) }
     }
 
-    /// Producer: work was queued for the shard.
+    /// Producer: work was queued for the shard. Returns whether this woke it.
     #[inline]
-    fn notify(&self) {
-        if self.armed.swap(false, Ordering::SeqCst) {
+    fn notify(&self) -> bool {
+        let asleep = self.armed.swap(false, Ordering::SeqCst);
+        if asleep {
             self.force();
         }
+        asleep
     }
 
     /// Wakes the shard whatever it is doing (end of the run).
@@ -2524,6 +2593,40 @@ struct FanoutLinks {
     txs: Vec<mpsc::SyncSender<Arc<FanoutBatch>>>,
     wakes: Vec<Arc<ShardWake>>,
     contrib_to_shards: Vec<Vec<usize>>,
+    viewers_of: Vec<u32>,
+}
+
+/// Where an ingest thread hands its batches.
+trait Publish {
+    /// Number of viewers of a contributor (for `--serve-stats`).
+    fn audience(&self, contrib: usize) -> u32;
+    /// Hands a batch to whoever serves the contributor's audience and sees
+    /// that they are awake. Returns how many had no room for it.
+    fn publish(&mut self, contrib: usize, batch: Arc<FanoutBatch>) -> u64;
+    /// End of the run.
+    fn wake_all(&self);
+}
+
+impl Publish for &FanoutLinks {
+    fn audience(&self, contrib: usize) -> u32 {
+        self.viewers_of[contrib]
+    }
+
+    #[inline]
+    fn publish(&mut self, contrib: usize, batch: Arc<FanoutBatch>) -> u64 {
+        let mut dropped = 0;
+        for &w in &self.contrib_to_shards[contrib] {
+            if self.txs[w].try_send(Arc::clone(&batch)).is_err() {
+                dropped += 1;
+            }
+            self.wakes[w].notify();
+        }
+        dropped
+    }
+
+    fn wake_all(&self) {
+        self.wakes.iter().for_each(|w| w.force());
+    }
 }
 
 /// What an ingest thread reports when it ends.
@@ -2544,7 +2647,7 @@ const INGEST_BATCH_MAX: usize = 64;
 const INGEST_MAX_SLEEP_US: u64 = 50_000;
 
 /// The contributor sessions of one ingest thread.
-struct Ingest<'a> {
+struct Ingest<P> {
     cids: Vec<usize>,
     socks: Vec<mio::net::UdpSocket>,
     sessions: Vec<Session>,
@@ -2552,11 +2655,13 @@ struct Ingest<'a> {
     served_at: Vec<u64>,
     builder: BatchBuilder,
     tx_buf: [u8; MAX_DATAGRAM_LEN],
-    links: &'a FanoutLinks,
+    links: P,
+    /// `--serve-stats 1`.
+    serve_stats: bool,
     out: IngestOut,
 }
 
-impl Ingest<'_> {
+impl<P: Publish> Ingest<P> {
     /// Timers, delivery to the shards and feedback for contributor slot
     /// `i`. Returns whether anything was delivered or sent.
     fn serve(&mut self, i: usize, cur_us: u64) -> bool {
@@ -2572,15 +2677,13 @@ impl Ingest<'_> {
         loop {
             let builder = &mut self.builder;
             let got = sess.recv_batch_with(cur_us, INGEST_BATCH_MAX, |pkt, data| builder.push(pkt, data));
+            if self.serve_stats {
+                self.builder.serve = Some(ServeClock { born_us: cur_us, left: AtomicU32::new(self.links.audience(self.cids[i])) });
+            }
             if let Some(batch) = self.builder.take(self.cids[i]) {
                 self.out.in_pkts += got as u64;
                 progressed = true;
-                for &w in &self.links.contrib_to_shards[self.cids[i]] {
-                    if self.links.txs[w].try_send(Arc::clone(&batch)).is_err() {
-                        self.out.dropped_batches += 1;
-                    }
-                    self.links.wakes[w].notify();
-                }
+                self.out.dropped_batches += self.links.publish(self.cids[i], batch);
             }
             if got < INGEST_BATCH_MAX {
                 break;
@@ -2601,7 +2704,7 @@ impl Ingest<'_> {
 /// It sleeps until a datagram arrives or the earliest session deadline (a
 /// feedback or NAK that is due, a hole to give up on), not on a fixed
 /// tick: a tick woke each thread 1,000 times a second for about 25 batches.
-fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks, stop: &AtomicBool, t0: Instant, end_us: u64) -> IngestOut {
+fn run_ingest<P: Publish>(rt: usize, rx_threads: usize, o: &ServerOpts, links: P, stop: &AtomicBool, t0: Instant, end_us: u64) -> IngestOut {
     let cids: Vec<usize> = (0..o.contribs).filter(|c| c % rx_threads == rt).collect();
     let n = cids.len();
     let mut poll = Poll::new().expect("ingest poll");
@@ -2625,6 +2728,7 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
         builder: BatchBuilder::new(),
         tx_buf: [0u8; MAX_DATAGRAM_LEN],
         links,
+        serve_stats: o.serve_stats,
         out: IngestOut::default(),
     };
     let mut waiter = Waiter::new(64);
@@ -2637,9 +2741,7 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
         // At the end, or when a shard has ended the run (`RING_DIED`).
         if now_us >= end_us || stop.load(Ordering::Relaxed) {
             stop.store(true, Ordering::Relaxed);
-            for wk in &links.wakes {
-                wk.force();
-            }
+            ing.links.wake_all();
             break;
         }
         let mut due = end_us.min(now_us + INGEST_MAX_SLEEP_US);
@@ -2720,6 +2822,7 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         uring_batch_kb: arg_u64(args, "--uring-batch-kb", 0) as usize,
         uring_arena_kb: (arg_u64(args, "--uring-arena-kb", 256) as usize).clamp(64, 16 << 10),
         no_uring: arg_u64(args, "--no-uring", 0) != 0,
+        serve_stats: arg_u64(args, "--serve-stats", 0) != 0,
     };
     let viewers = parse_aud_groups(&aud_spec, contribs, heavy_viewers);
     (o, viewers)
@@ -2799,6 +2902,10 @@ fn make_rings(_o: &ServerOpts, _shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec
 
 fn run_fanout_server(args: &[String], want_uring: bool) -> String {
     let (o, viewers) = parse_server_opts(args, DEFAULT_SHARD_MODE);
+    if o.shard_mode == "steal" {
+        assert!(!want_uring, "--shard-mode steal is server-mio's: a chunk's sockets would have to be in every ring (see examples/steal/server.rs)");
+        return steal::run_server(args, &o, &viewers);
+    }
     let o = Arc::new(o);
     let workers = o.workers;
     let total_viewers = viewers.len();
@@ -2828,7 +2935,11 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
         txs: Vec::with_capacity(workers),
         wakes: Vec::with_capacity(workers),
         contrib_to_shards: (0..o.contribs).map(|_| Vec::new()).collect(),
+        viewers_of: vec![0; o.contribs],
     };
+    for v in &viewers {
+        links.viewers_of[v.contrib_id] += 1;
+    }
     for (w, (io, wake)) in shard_ios.into_iter().enumerate() {
         let (tx, rx) = mpsc::sync_channel::<Arc<FanoutBatch>>(2048);
         shard_polls.push(io);
@@ -2897,40 +3008,80 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
 
     let wall_s = t0.elapsed().as_secs_f64();
     let u1 = read_proc_usage();
-    let mut tot = ShardOut::default();
-    let mut wcpus_json: Vec<String> = Vec::with_capacity(outs.len());
-    for so in &outs {
-        tot.wire_pkts += so.wire_pkts;
-        tot.wire_bytes += so.wire_bytes;
-        tot.handshakes += so.handshakes;
-        tot.turns += so.turns;
-        tot.syscalls += so.syscalls;
-        tot.enq_full += so.enq_full;
-        tot.send_errors += so.send_errors;
-        tot.joins_refused += so.joins_refused;
-        tot.joins_repeated += so.joins_repeated;
-        tot.mid_submits += so.mid_submits;
-        tot.full_submits += so.full_submits;
-        tot.rx_unknown += so.rx_unknown;
-        tot.ring_errors += so.ring_errors;
-        wcpus_json.push(format!("{:.1}", so.cpu_ms));
-    }
-    let in_pkts: u64 = ins.iter().map(|i| i.in_pkts).sum();
-    let in_fec_rec: u64 = ins.iter().map(|i| i.fec_rec).sum();
-    let dropped_batches: u64 = ins.iter().map(|i| i.dropped_batches).sum();
-    let ingest_turns: u64 = ins.iter().map(|i| i.turns).sum();
-    let wakes: u64 = links.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).sum();
-    let mbps = (tot.wire_bytes as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
-    let name = if want_uring { "rust-uring" } else { "rust-mio" };
     let uring_sock = match (datapath, o.uring_shared_sock) {
         ("epoll", _) => "",
         (_, true) => "shared",
         (_, false) => "connected",
     };
+    let line = ServerLine {
+        name: if want_uring { "rust-uring" } else { "rust-mio" },
+        datapath,
+        uring_sock,
+        viewers: total_viewers,
+        wall_s,
+        u0,
+        u1,
+        wakes: links.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).sum(),
+    };
+    server_line(&o, &line, &outs, &ins, "")
+}
+
+/// What `server_line` needs besides what the threads report.
+struct ServerLine<'a> {
+    name: &'a str,
+    datapath: &'a str,
+    uring_sock: &'a str,
+    viewers: usize,
+    wall_s: f64,
+    u0: ProcUsage,
+    u1: ProcUsage,
+    /// Wake-ups that reached the kernel.
+    wakes: u64,
+}
+
+/// The JSON line of a sharded server; `more` is appended to its fields.
+fn server_line(o: &ServerOpts, l: &ServerLine, outs: &[ShardOut], ins: &[IngestOut], more: &str) -> String {
+    let ServerLine { name, datapath, uring_sock, viewers: total_viewers, wall_s, u0, u1, wakes } = l;
+    let mut tot = ShardOut::default();
+    let mut wcpus_json: Vec<String> = Vec::with_capacity(outs.len());
+    let mut wpkts_json: Vec<String> = Vec::with_capacity(outs.len());
+    let mut fan_us: Vec<i64> = Vec::new();
+    for so in outs {
+        tot.add_counts(so);
+        tot.turns += so.turns;
+        tot.syscalls += so.syscalls;
+        tot.send_errors += so.send_errors;
+        tot.mid_submits += so.mid_submits;
+        tot.full_submits += so.full_submits;
+        tot.rx_unknown += so.rx_unknown;
+        tot.ring_errors += so.ring_errors;
+        tot.steals += so.steals;
+        fan_us.extend(so.fan_us.iter().map(|&us| i64::from(us)));
+        wcpus_json.push(format!("{:.1}", so.cpu_ms));
+        wpkts_json.push(so.worker_pkts.to_string());
+    }
+    let in_pkts: u64 = ins.iter().map(|i| i.in_pkts).sum();
+    let in_fec_rec: u64 = ins.iter().map(|i| i.fec_rec).sum();
+    let dropped_batches: u64 = ins.iter().map(|i| i.dropped_batches).sum();
+    let ingest_turns: u64 = ins.iter().map(|i| i.turns).sum();
+    let mbps = (tot.wire_bytes as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
+    let mut more = format!(",\"per_worker_pkts\":[{}],\"steals\":{}{more}", wpkts_json.join(","), tot.steals);
+    if o.serve_stats {
+        fan_us.sort_unstable();
+        let p = |p| pct_ms(&fan_us, p);
+        more += &format!(
+            ",\"fan_batches\":{},\"fan_p50_ms\":{:.3},\"fan_p95_ms\":{:.3},\"fan_p99_ms\":{:.3},\"fan_max_ms\":{:.3}",
+            fan_us.len(),
+            p(50),
+            p(95),
+            p(99),
+            p(100)
+        );
+    }
     // The first fields are the line the lab has always parsed; the counters
     // after `per_worker_cpu_ms` are additions.
     format!(
-        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"joins_repeated\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{},\"ring_errors\":{}}}",
+        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"joins_repeated\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{},\"ring_errors\":{}{more}}}",
         o.shard_mode,
         o.contribs,
         o.workers,
@@ -3311,6 +3462,27 @@ mod tests {
         }
     }
 
+    /// Each lab here opens two or three sockets per viewer and the tests run
+    /// side by side: more than the 1,024 descriptors a process may have open
+    /// unless it asks.
+    fn raise_descriptor_limit() {
+        #[cfg(unix)]
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                // SAFETY: both calls get a valid `rlimit`.
+                unsafe {
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+                        // macOS refuses more than OPEN_MAX, 10,240.
+                        lim.rlim_cur = lim.rlim_cur.max(lim.rlim_max.min(10_240));
+                        libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                    }
+                }
+            });
+        }
+    }
+
     struct LabOut {
         server: String,
         aud: String,
@@ -3324,6 +3496,7 @@ mod tests {
 
     /// `run_lab` with options for contrib-tx and aud-rx (`peers`) as well.
     fn run_lab_with(lab: &Lab, server: fn(&[String]) -> String, extra: &str, peers: &str) -> LabOut {
+        raise_descriptor_limit();
         let Lab { contribs, viewers, shards, churn, rate_mbps, fps, secs } = *lab;
         let cbase = free_ports(contribs as u16);
         let vbase = free_ports(viewers as u16);
@@ -3389,6 +3562,56 @@ mod tests {
             let out = run_lab(&lab, run_server_mio, &format!("--shard-mode {mode}"));
             assert_eq!(jstr(&out.server, "shard_mode"), mode);
             assert_delivered(&out, &lab);
+        }
+    }
+
+    /// `--shard-mode steal` serves the same audience, whatever assignment it
+    /// starts from: also when that gives one thread everything (three idle
+    /// ones then take most of it) and when chunks are single viewers.
+    #[test]
+    fn server_mio_delivers_when_idle_threads_steal() {
+        let lab = Lab { contribs: 4, viewers: 48, shards: 4, rate_mbps: 1.0, ..Lab::default() };
+        for extra in ["", "--steal-home contiguous --steal-min 1", "--steal-chunk 1 --steal-min 1 --continue-capped 1", "--steal-chunk 64"] {
+            let out = run_lab(&lab, run_server_mio, &format!("--shard-mode steal --serve-stats 1 {extra}"));
+            assert_eq!(jstr(&out.server, "shard_mode"), "steal");
+            assert_delivered(&out, &lab);
+            assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
+            assert!(jnum(&out.server, "fan_batches") >= (lab.fps * lab.secs) as f64, "{}", out.server);
+        }
+    }
+
+    /// A viewer that re-keys keeps its place when its chunk is served by
+    /// several threads: the answer of the join worker finds it, wherever the
+    /// chunk is, and the steady viewers lose nothing.
+    #[test]
+    fn server_mio_rekeys_viewers_of_chunks_that_move() {
+        let lab = Lab { contribs: 1, viewers: 32, churn: 16, shards: 4, secs: 3, ..Lab::default() };
+        for joins in ["", "--join-workers 0"] {
+            let out = run_lab(&lab, run_server_mio, &format!("--shard-mode steal --steal-chunk 2 --steal-min 1 {joins}"));
+            assert_delivered(&out, &lab);
+            assert!(jnum(&out.server, "churn_handshakes") > 0.0, "{}", out.server);
+            assert!(jnum(&out.aud, "churn_joins") > 0.0, "{}", out.aud);
+            assert_eq!(jnum(&out.server, "joins_refused"), 0.0, "{}", out.server);
+        }
+    }
+
+    /// `--serve-stats 1`: a batch is counted once, by the shard that served
+    /// the last of its viewers, whatever the assignment.
+    #[test]
+    fn serve_stats_count_every_batch_once() {
+        let lab = Lab::default();
+        let out = run_lab(&lab, run_server_mio, "");
+        assert!(!out.server.contains("fan_"), "{}", out.server);
+        for mode in ["split", "striped", "steal"] {
+            let out = run_lab(&lab, run_server_mio, &format!("--serve-stats 1 --shard-mode {mode}"));
+            assert_delivered(&out, &lab);
+            // 2 fragments a frame: one batch per frame, or two.
+            let (n, frames) = (jnum(&out.server, "fan_batches"), (lab.contribs as u64 * lab.fps * lab.secs) as f64);
+            assert!(n >= frames * 0.9 && n <= frames * 2.0, "{n} batches for {frames} frames: {}", out.server);
+            assert!(jnum(&out.server, "fan_max_ms") >= jnum(&out.server, "fan_p50_ms"), "{}", out.server);
+            let line = &out.server[out.server.find("\"per_worker_pkts\":[").unwrap() + 19..];
+            let sent: f64 = line[..line.find(']').unwrap()].split(',').map(|n| n.parse::<f64>().unwrap()).sum();
+            assert_eq!(sent, jnum(&out.server, "out_wire_pkts"), "{}", out.server);
         }
     }
 
@@ -3971,6 +4194,7 @@ mod tests {
                 frags: Vec::new(),
                 bytes: Arc::from(&[][..]),
                 shared: SharedPayload::from_vec(Vec::new()),
+                serve: None,
             })
         }));
         assert_eq!(st.wait_us(1_700, 3_000), 0);
