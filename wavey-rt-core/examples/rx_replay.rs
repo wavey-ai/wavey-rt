@@ -13,7 +13,8 @@
 //!   PERPKT=1    after each delivered packet also call has_buffered_media +
 //!               next_timeout_us, as an engine that refreshes per packet does
 //!   BATCH=n     drain with recv_batch_with(n) instead of recv_packet_with
-//!   MULTI=n     replay round-robin into n sessions (cold-state cost)
+//!   MULTI=n     replay round-robin into n sessions (cold-state cost);
+//!               PATHCHK=1 adds an engine's per-datagram path-table calls
 //!   RSS=n       resident memory per session with n receive sessions
 //!   STALL=n     time of the first datagram on each of n new sessions
 //! ```
@@ -300,10 +301,15 @@ fn new_rx(tr: &Trace) -> Session {
 
 #[inline(never)]
 fn replay_multi(tr: &Trace, n: usize) -> u64 {
+    // PATHCHK=1 adds the two path-table calls an engine makes per datagram
+    // (peer check before authentication, touch after).
+    let pathchk = std::env::var_os("PATHCHK").is_some();
+    let peer: std::net::SocketAddr = "10.0.0.2:5000".parse().unwrap();
     let mut ss: Vec<Session> = (0..n)
         .map(|_| {
             let mut s = new_rx(tr);
             s.prealloc_rx();
+            s.paths_mut().add_or_update(0, peer, 0);
             s
         })
         .collect();
@@ -315,7 +321,17 @@ fn replay_multi(tr: &Trace, n: usize) -> u64 {
         for rx in ss.iter_mut() {
             if len != TICK {
                 scratch[..len].copy_from_slice(&tr.bytes[off..off + len]);
-                rx.on_datagram(now, &mut scratch[..len]);
+                if pathchk {
+                    let from = std::hint::black_box(peer);
+                    if rx.paths_mut().peer_of(0) != Some(from) {
+                        continue;
+                    }
+                    if rx.on_datagram(now, &mut scratch[..len]) {
+                        rx.paths_mut().on_rx(0, from, now);
+                    }
+                } else {
+                    rx.on_datagram(now, &mut scratch[..len]);
+                }
             } else {
                 rx.on_timer(now);
                 while let Some(x) =
