@@ -1106,6 +1106,16 @@ fn server_hello_pqc(
     buf
 }
 
+/// What a `service` pass returns: its receive error if there was one,
+/// otherwise the first send the kernel refused. A send error that loses to
+/// a receive error stays in place and is returned by the next pass.
+fn pass_result(failed: Option<io::Error>, send_error: &mut Option<io::Error>) -> io::Result<()> {
+    match failed {
+        Some(e) => Err(e),
+        None => send_error.take().map_or(Ok(()), Err),
+    }
+}
+
 impl Engine {
     /// Binds a non-blocking UDP socket (optionally with `SO_REUSEPORT` on
     /// Linux for multi-shard scaling) and registers it with `registry`.
@@ -2426,10 +2436,7 @@ impl Engine {
         if !self.blocked && !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
         }
-        match failed.or(self.send_error.take()) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        pass_result(failed, &mut self.send_error)
     }
 
     /// One receive call per readable burst: it is repeated only while
@@ -2837,8 +2844,26 @@ mod timer_index_tests {
 }
 
 #[cfg(test)]
-mod handshake_send_tests {
+mod service_error_tests {
     use super::*;
+
+    /// A receive error and a refused send in one pass: the receive error
+    /// is returned and the send error is kept for the next pass, not lost.
+    #[test]
+    fn send_error_survives_a_pass_that_reports_a_receive_error() {
+        let rx = || io::Error::from(io::ErrorKind::ConnectionReset);
+        let tx = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let mut pending = Some(tx());
+        let e = pass_result(Some(rx()), &mut pending).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+        assert!(pending.is_some(), "the send error was discarded");
+        let e = pass_result(None, &mut pending).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(pending.is_none());
+        assert!(pass_result(None, &mut pending).is_ok());
+        let e = pass_result(Some(rx()), &mut pending).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+    }
 
     const ANY: &str = "127.0.0.1:0";
 
