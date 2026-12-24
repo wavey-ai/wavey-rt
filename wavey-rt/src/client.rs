@@ -5,6 +5,29 @@
 //! automatic 1-RTT handshakes, background non-blocking `mio` I/O threads, and
 //! live [`SessionStats`] snapshots.
 //!
+//! # Threads
+//!
+//! Every handle here is `Send + Sync`. The I/O threads never block on the
+//! application and never wait for a lock:
+//!
+//! * [`Sender::send_frame`] is one queue push; the I/O thread's waker is
+//!   written only when that thread is asleep. The frame's bytes are not
+//!   copied: the `Vec` moves to the I/O thread and is sent in place.
+//! * Completed frames wait for the application in a **bounded** queue per
+//!   [`Receiver`] ([`ClientConfig::max_queued_frames`] and
+//!   [`ClientConfig::max_queued_bytes`]). When a consumer falls that far
+//!   behind, the **oldest** queued frames are dropped to admit the newest
+//!   and counted in [`Receiver::dropped_frames`]: a real-time receiver
+//!   wants the frame that just arrived, not a backlog, and the I/O thread
+//!   must never stall or grow without limit behind a slow reader.
+//! * Accepted connections wait for [`Listener::accept`] in a queue of
+//!   [`ClientConfig::accept_backlog`] places. A connection that finds it
+//!   full is **not** closed (its caller's `connect` has already returned):
+//!   it stays connected and waits in line for a place, counted in
+//!   [`Listener::backlogged_connections`].
+//! * Statistics are published through a lock-free snapshot; reading them
+//!   never waits for an I/O thread.
+//!
 //! # Quick Start
 //!
 //! ```no_run
@@ -30,18 +53,23 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use crate::mailbox::{Empty, Mailbox, Refused};
 use crate::mesh::{FrameReassembler, MediaLane, ReassembledObject};
-use mio::{Events, Poll, Token, Waker};
-use std::collections::HashMap;
+use crate::stats_cell::StatsCell;
+use crate::wake::WakeGate;
+use mio::{Poll, Token, Waker};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use wavey_rt_core::{FecMode, OptimizeFor, Priority, SessionConfig, SessionStats};
-use wavey_rt_mio::Engine;
+use wavey_rt_core::{
+    FecMode, OptimizeFor, Priority, SessionConfig, SessionStats, SharedPayload,
+};
+use wavey_rt_mio::{Engine, HandshakeWorker, SocketTuning, Waiter};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -67,6 +95,36 @@ pub struct ClientConfig {
     pub max_reassembly_frames: usize,
     /// Optional `SO_REUSEPORT` flag for [`Listener::bind`].
     pub reuse_port: bool,
+    /// Most completed frames a [`Receiver`] holds for the application
+    /// before the oldest are dropped (default 1,024).
+    pub max_queued_frames: usize,
+    /// Most payload bytes a [`Receiver`] holds for the application before
+    /// the oldest frames are dropped (default 64 MiB). The newest frame is
+    /// always kept, whatever its size.
+    pub max_queued_bytes: usize,
+    /// Places in the queue of accepted connections [`Listener::accept`]
+    /// takes from (default 1,024).
+    ///
+    /// A connection is accepted when its handshake completes, which is
+    /// when the caller's [`Sender::connect`] returns; the listener cannot
+    /// decline it before that. A connection that finds the queue full is
+    /// therefore kept, not closed: it stays connected, waits in line
+    /// behind the queue in the order it arrived and is handed to `accept`
+    /// when there is a place ([`Listener::backlogged_connections`] counts
+    /// them). For the caller nothing differs: its frames are received and
+    /// held under [`max_queued_frames`](Self::max_queued_frames) /
+    /// [`max_queued_bytes`](Self::max_queued_bytes) until the application
+    /// accepts and reads, as for any slow reader. The number of
+    /// connections a listener carries is not bounded here; an application
+    /// that must bound it accepts and drops the receivers it does not
+    /// want (dropping a [`Receiver`] closes its session).
+    pub accept_backlog: usize,
+    /// [`Listener`]: run the key exchange of incoming connections on a
+    /// worker thread instead of the I/O thread, so a burst of new
+    /// contributors does not delay established ones (default true).
+    pub handshake_worker: bool,
+    /// Pin the I/O thread to this CPU (Linux only; default `None`).
+    pub pin_core: Option<usize>,
 }
 
 impl Default for ClientConfig {
@@ -88,6 +146,11 @@ impl ClientConfig {
             handshake_timeout: Duration::from_secs(5),
             max_reassembly_frames: 128,
             reuse_port: false,
+            max_queued_frames: 1_024,
+            max_queued_bytes: 64 * 1024 * 1024,
+            accept_backlog: 1_024,
+            handshake_worker: true,
+            pin_core: None,
         }
     }
 
@@ -133,6 +196,36 @@ impl ClientConfig {
         self
     }
 
+    /// Bounds the queue of completed frames each [`Receiver`] holds for the
+    /// application (frames, payload bytes). Past either bound the oldest
+    /// queued frames are dropped and counted.
+    pub fn with_receive_queue(mut self, max_frames: usize, max_bytes: usize) -> Self {
+        self.max_queued_frames = max_frames.max(1);
+        self.max_queued_bytes = max_bytes;
+        self
+    }
+
+    /// Sets how many accepted connections are queued for
+    /// [`Listener::accept`]; see [`accept_backlog`](Self::accept_backlog)
+    /// for what happens to those beyond.
+    pub fn with_accept_backlog(mut self, connections: usize) -> Self {
+        self.accept_backlog = connections.max(1);
+        self
+    }
+
+    /// Runs incoming handshakes on a worker thread (default) or on the
+    /// listener's I/O thread.
+    pub fn with_handshake_worker(mut self, on: bool) -> Self {
+        self.handshake_worker = on;
+        self
+    }
+
+    /// Pins the I/O thread to CPU `core` (Linux only).
+    pub fn with_pin_core(mut self, core: usize) -> Self {
+        self.pin_core = Some(core);
+        self
+    }
+
     /// Converts this client configuration into the underlying [`SessionConfig`].
     pub fn to_session_config(&self) -> SessionConfig {
         let mut cfg = self.lane.session_config(self.latency_ms);
@@ -155,10 +248,67 @@ struct SendMsg {
     payload: Vec<u8>,
 }
 
+/// A frame the I/O thread holds until the session has room for it.
+enum Outgoing {
+    /// Short: copied into the session's slab when queued.
+    Copied(SendMsg),
+    /// Long: the application's buffer itself, sent in place.
+    Shared {
+        frame_id: u32,
+        priority: Priority,
+        payload: SharedPayload,
+    },
+}
+
+impl Outgoing {
+    fn new(msg: SendMsg) -> Self {
+        if msg.payload.len() >= crate::SHARE_MIN_BYTES {
+            Self::Shared {
+                frame_id: msg.frame_id,
+                priority: msg.priority,
+                payload: SharedPayload::from_vec(msg.payload),
+            }
+        } else {
+            Self::Copied(msg)
+        }
+    }
+
+    /// False when the session refused the frame (its window is full).
+    fn queue(&self, engine: &mut Engine, now: Instant, conn_id: u32) -> bool {
+        match self {
+            Self::Copied(m) => engine
+                .send_frame(now, conn_id, m.frame_id, m.priority, &m.payload)
+                .is_some(),
+            Self::Shared {
+                frame_id,
+                priority,
+                payload,
+            } => engine
+                .send_frame_shared(now, conn_id, *frame_id, *priority, payload)
+                .is_some(),
+        }
+    }
+}
+
+/// The shorter of an optional wait and a cap.
+fn at_most(wait: Option<Duration>, cap: Duration) -> Option<Duration> {
+    Some(wait.map_or(cap, |w| w.min(cap)))
+}
+
+/// Statistics older than this are refreshed (as often as the I/O threads
+/// published them before snapshots became lock-free).
+const STATS_PERIOD: Duration = Duration::from_millis(20);
+/// How long after the last [`Receiver::stats`] call a listener goes on
+/// refreshing the statistics by itself.
+const STATS_INTEREST: Duration = Duration::from_secs(2);
+
 /// Outbound `wavey-rt` contributor client.
 ///
 /// Runs a dedicated non-blocking `mio` I/O thread that handles pacing,
 /// sliding-window RLNC FEC, coded ARQ, RTT tracking, and keepalives.
+///
+/// `Sender` is `Send + Sync`: any number of threads may send through one
+/// handle. Frames are sent in the order the calls return.
 pub struct Sender {
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
@@ -166,9 +316,10 @@ pub struct Sender {
     lane: MediaLane,
     next_frame_id: AtomicU32,
     tx: mpsc::SyncSender<SendMsg>,
-    waker: Arc<Waker>,
+    gate: Arc<WakeGate>,
     stop: Arc<AtomicBool>,
-    stats: Arc<Mutex<Option<SessionStats>>>,
+    stats: Arc<StatsCell>,
+    tuning: SocketTuning,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -176,7 +327,10 @@ impl Sender {
     /// Connects to a `wavey-rt` [`Listener`] at `peer` via a 1-RTT handshake.
     pub fn connect(peer: SocketAddr, cfg: ClientConfig) -> io::Result<Self> {
         let poll = Poll::new()?;
-        let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
+        let gate = Arc::new(WakeGate::new(Arc::new(Waker::new(
+            poll.registry(),
+            WAKE_TOKEN,
+        )?)));
         let bind_addr = if cfg.bind_addr.port() == 0 && cfg.bind_addr.ip().is_unspecified() {
             match peer {
                 SocketAddr::V4(v4) if v4.ip().is_loopback() => {
@@ -190,25 +344,33 @@ impl Sender {
         };
         let mut engine = Engine::bind(poll.registry(), SOCK_TOKEN, bind_addr, false)?;
         let local_addr = engine.local_addr();
+        let tuning = engine.socket_tuning();
+        crate::check_socket_tuning("sender", &tuning);
         let conn_id = engine.connect(Instant::now(), peer, cfg.to_session_config());
 
         let (tx, rx) = mpsc::sync_channel::<SendMsg>(256);
         let stop = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(Mutex::new(None));
+        let stats = Arc::new(StatsCell::new());
         let (hs_tx, hs_rx) = mpsc::sync_channel::<io::Result<()>>(1);
 
         let t_stop = Arc::clone(&stop);
         let t_stats = Arc::clone(&stats);
+        let t_gate = Arc::clone(&gate);
         let hs_deadline = Instant::now() + cfg.handshake_timeout;
+        let pin = cfg.pin_core;
 
         let thread = thread::Builder::new()
             .name(format!("wavey-rt-sender-{conn_id}"))
             .spawn(move || {
+                if let Some(core) = pin {
+                    let _ = crate::affinity::pin_current_thread(core);
+                }
                 sender_loop(
                     poll,
                     engine,
                     conn_id,
                     rx,
+                    t_gate,
                     t_stop,
                     t_stats,
                     hs_tx,
@@ -216,6 +378,12 @@ impl Sender {
                 )
             })?;
 
+        let fail = |err: io::Error, thread: JoinHandle<()>| {
+            stop.store(true, Ordering::SeqCst);
+            gate.wake_now();
+            let _ = thread.join();
+            Err(err)
+        };
         match hs_rx.recv_timeout(cfg.handshake_timeout + Duration::from_millis(200)) {
             Ok(Ok(())) => Ok(Self {
                 local_addr,
@@ -224,26 +392,20 @@ impl Sender {
                 lane: cfg.lane,
                 next_frame_id: AtomicU32::new(0),
                 tx,
-                waker,
+                gate,
                 stop,
                 stats,
+                tuning,
                 thread: Some(thread),
             }),
-            Ok(Err(err)) => {
-                stop.store(true, Ordering::SeqCst);
-                let _ = waker.wake();
-                let _ = thread.join();
-                Err(err)
-            }
-            Err(_) => {
-                stop.store(true, Ordering::SeqCst);
-                let _ = waker.wake();
-                let _ = thread.join();
-                Err(io::Error::new(
+            Ok(Err(err)) => fail(err, thread),
+            Err(_) => fail(
+                io::Error::new(
                     io::ErrorKind::TimedOut,
                     "wavey-rt 1-RTT handshake timed out",
-                ))
-            }
+                ),
+                thread,
+            ),
         }
     }
 
@@ -262,6 +424,11 @@ impl Sender {
         self.conn_id
     }
 
+    /// The socket buffer sizes and options the OS granted this sender.
+    pub fn socket_tuning(&self) -> SocketTuning {
+        self.tuning
+    }
+
     /// Enqueues a frame with an explicit `priority`, returning its assigned `frame_id`.
     pub fn send_frame(&self, priority: Priority, payload: Vec<u8>) -> io::Result<u32> {
         let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
@@ -270,6 +437,9 @@ impl Sender {
     }
 
     /// Enqueues a frame with an caller-chosen `frame_id` and `priority`.
+    ///
+    /// Never blocks: a full queue is `WouldBlock`. The `Vec` is handed to
+    /// the I/O thread as it is and sent in place, without a copy.
     pub fn send_frame_with_id(
         &self,
         frame_id: u32,
@@ -296,7 +466,8 @@ impl Sender {
                     io::Error::new(io::ErrorKind::NotConnected, "wavey-rt sender is closed")
                 }
             })?;
-        let _ = self.waker.wake();
+        // A system call only when the I/O thread is asleep.
+        self.gate.notify();
         Ok(())
     }
 
@@ -316,9 +487,17 @@ impl Sender {
         self.send_frame(Priority::Audio, payload)
     }
 
-    /// Returns the latest [`SessionStats`] snapshot from the I/O thread.
+    /// Returns the latest [`SessionStats`] snapshot from the I/O thread
+    /// (published whenever that thread goes idle and every 20 ms while it
+    /// is busy). Lock-free.
     pub fn stats(&self) -> Option<SessionStats> {
-        self.stats.lock().ok().and_then(|g| *g)
+        self.stats.read()
+    }
+
+    /// Poll-waker system calls made on behalf of `send_*` calls so far: at
+    /// most one per sleep of the I/O thread.
+    pub fn wake_syscalls(&self) -> u64 {
+        self.gate.wakes()
     }
 
     /// Stops the background I/O thread and releases the UDP socket.
@@ -328,7 +507,7 @@ impl Sender {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.waker.wake();
+        self.gate.wake_now();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
@@ -347,43 +526,49 @@ fn sender_loop(
     mut engine: Engine,
     conn_id: u32,
     rx: mpsc::Receiver<SendMsg>,
+    gate: Arc<WakeGate>,
     stop: Arc<AtomicBool>,
-    stats: Arc<Mutex<Option<SessionStats>>>,
+    stats: Arc<StatsCell>,
     hs_tx: mpsc::SyncSender<io::Result<()>>,
     hs_deadline: Instant,
 ) {
-    let mut events = Events::with_capacity(64);
+    let mut waiter = Waiter::new(64);
     let mut hs_notified = false;
     let mut last_stats_at = Instant::now();
-    let mut pending_send: Option<SendMsg> = None;
+    // The frame at the head of the line: refused by the session (window
+    // full), or taken by the look at the queue that precedes a sleep.
+    let mut pending: Option<Outgoing> = None;
+    let publish = |engine: &Engine| {
+        if let Some(s) = engine.stats(conn_id) {
+            stats.publish(&s);
+        }
+    };
 
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
 
+        // The handle exists only once the handshake is done, so there is
+        // nothing to take from the queue before that.
+        let mut refused = false;
         if hs_notified {
-            if let Some(msg) = pending_send.take() {
-                if engine
-                    .send_frame(now, conn_id, msg.frame_id, msg.priority, &msg.payload)
-                    .is_none()
-                {
-                    pending_send = Some(msg);
-                }
-            }
-            if pending_send.is_none() {
-                while let Ok(msg) = rx.try_recv() {
-                    if engine
-                        .send_frame(now, conn_id, msg.frame_id, msg.priority, &msg.payload)
-                        .is_none()
-                    {
-                        pending_send = Some(msg);
-                        break;
-                    }
+            loop {
+                let frame = match pending.take() {
+                    Some(frame) => frame,
+                    None => match rx.try_recv() {
+                        Ok(msg) => Outgoing::new(msg),
+                        Err(_) => break,
+                    },
+                };
+                if !frame.queue(&mut engine, now, conn_id) {
+                    pending = Some(frame);
+                    refused = true;
+                    break;
                 }
             }
         }
 
         let _ = engine.service(now);
-        while engine.recv_any_with(now, |_, _, _| ()).is_some() {}
+        while engine.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
 
         if !hs_notified {
             if engine.is_connected(conn_id) {
@@ -398,31 +583,85 @@ fn sender_loop(
             }
         }
 
-        if now.saturating_duration_since(last_stats_at) >= Duration::from_millis(20) {
-            if let Ok(mut g) = stats.try_lock() {
-                *g = engine.stats(conn_id);
-                last_stats_at = now;
-            }
-        }
-
         let after = Instant::now();
-        let mut wait = engine
-            .next_timeout(after)
-            .unwrap_or(Duration::from_millis(50))
-            .min(Duration::from_millis(50));
-        if pending_send.is_some() {
-            wait = wait.min(Duration::from_millis(1));
+        let mut wait = engine.next_timeout(after);
+        if refused {
+            wait = at_most(wait, Duration::from_millis(1));
         }
         if !hs_notified {
-            wait = wait.min(hs_deadline.saturating_duration_since(after));
+            wait = at_most(wait, hs_deadline.saturating_duration_since(after));
         }
-        if !wait.is_zero() {
-            let _ = wavey_rt_mio::poll_deadline(&mut poll, &mut events, wait);
+
+        let mut armed = false;
+        if wait != Some(Duration::ZERO) {
+            // Going idle: whoever reads the statistics next sees this pass.
+            publish(&engine);
+            last_stats_at = after;
+            // With a refused frame at the head nothing new can be queued:
+            // the 1 ms retry above is the wake-up, not the senders.
+            if hs_notified && !refused {
+                gate.arm();
+                match rx.try_recv() {
+                    Ok(msg) => {
+                        gate.disarm();
+                        pending = Some(Outgoing::new(msg));
+                        wait = Some(Duration::ZERO);
+                    }
+                    Err(_) => armed = true,
+                }
+            }
+        } else if after.saturating_duration_since(last_stats_at) >= STATS_PERIOD {
+            publish(&engine);
+            last_stats_at = after;
         }
+        if wait == Some(Duration::ZERO) {
+            // Coming straight back: no poll, the engine reads its socket
+            // on the next pass.
+            engine.note_readable();
+            continue;
+        }
+        let _ = waiter.wait(&mut poll, wait);
+        if armed {
+            gate.disarm();
+        }
+        engine.observe(&waiter);
     }
 
-    if let Ok(mut g) = stats.lock() {
-        *g = engine.stats(conn_id);
+    publish(&engine);
+}
+
+/// Buffers the application handed back with [`Receiver::recycle`].
+struct Spare {
+    /// Buffers in `bufs`, so the I/O thread looks without the lock.
+    count: AtomicU64,
+    bufs: Mutex<Vec<Vec<u8>>>,
+}
+
+/// Most buffers a [`Receiver`] keeps for reuse.
+const SPARE_BUFFERS: usize = 8;
+
+/// What a listener's I/O thread shares with its handles.
+struct ListenerShared {
+    gate: WakeGate,
+    stop: AtomicBool,
+    /// A [`Receiver`] was dropped: its session is to be closed.
+    abandoned: AtomicBool,
+    /// Connections wait in line for a place in the accept queue.
+    accept_line: AtomicBool,
+    /// A reader found the statistics older than [`STATS_PERIOD`].
+    stats_wanted: AtomicBool,
+    /// When statistics were last read, in microseconds since `epoch`.
+    stats_read_us: AtomicU64,
+    /// When the statistics of all sessions were last published, in
+    /// microseconds since `epoch` (0: never).
+    stats_at_us: AtomicU64,
+    epoch: Instant,
+    backlogged: AtomicU64,
+}
+
+impl ListenerShared {
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64 + 1
     }
 }
 
@@ -430,10 +669,17 @@ fn sender_loop(
 ///
 /// Delivers complete reassembled media objects ([`ReassembledObject`]) from one
 /// contributor connection.
+///
+/// `Receiver` is `Send + Sync`; several threads may take frames from one
+/// handle (each frame goes to one of them). Frames wait in a bounded queue:
+/// see [`dropped_frames`](Self::dropped_frames). Dropping the handle closes
+/// the session.
 pub struct Receiver {
     conn_id: u32,
-    rx: mpsc::Receiver<ReassembledObject>,
-    stats: Arc<Mutex<Option<SessionStats>>>,
+    frames: Arc<Mailbox<ReassembledObject>>,
+    stats: Arc<StatsCell>,
+    spare: Arc<Spare>,
+    listener: Arc<ListenerShared>,
 }
 
 impl Receiver {
@@ -444,17 +690,17 @@ impl Receiver {
 
     /// Blocks until the next complete frame arrives, or returns an error when closed.
     pub fn recv_frame(&self) -> io::Result<ReassembledObject> {
-        self.rx
-            .recv()
+        self.frames
+            .pop_wait(None)
             .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed"))
     }
 
     /// Waits up to `timeout` for the next complete frame.
     pub fn recv_frame_timeout(&self, timeout: Duration) -> io::Result<Option<ReassembledObject>> {
-        match self.rx.recv_timeout(timeout) {
+        match self.frames.pop_wait(Some(timeout)) {
             Ok(obj) => Ok(Some(obj)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+            Err(Empty::Timeout) => Ok(None),
+            Err(Empty::Closed) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "wavey-rt listener closed",
             )),
@@ -463,21 +709,103 @@ impl Receiver {
 
     /// Non-blocking poll for the next complete frame.
     pub fn try_recv_frame(&self) -> Option<ReassembledObject> {
-        self.rx.try_recv().ok()
+        self.frames.try_pop()
     }
 
-    /// Returns the latest [`SessionStats`] snapshot for this contributor session.
+    /// Frames dropped because this receiver's queue was full: the consumer
+    /// fell [`ClientConfig::max_queued_frames`] frames or
+    /// [`ClientConfig::max_queued_bytes`] bytes behind, and the oldest
+    /// queued frames made room for newer ones.
+    pub fn dropped_frames(&self) -> u64 {
+        self.frames.dropped()
+    }
+
+    /// Completed frames waiting in this receiver's queue.
+    pub fn queued_frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Hands a frame's buffer back for reuse (optional): the I/O thread
+    /// then assembles a later frame in it instead of allocating. Any
+    /// `Vec<u8>` will do; its contents are discarded.
+    pub fn recycle(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut bufs) = self.spare.bufs.lock() {
+            if bufs.len() < SPARE_BUFFERS {
+                bufs.push(buf);
+                self.spare.count.store(bufs.len() as u64, Ordering::Release);
+            }
+        }
+    }
+
+    /// Returns the latest published [`SessionStats`] snapshot for this
+    /// contributor session.
+    ///
+    /// A read: lock-free, and it never waits for the I/O thread, so it is
+    /// safe on a real-time thread. The I/O thread publishes statistics on
+    /// demand: a call that finds the snapshot more than 20 ms old asks for
+    /// a new one (for the next reader; it returns the one it found), and
+    /// for two seconds after any call the I/O thread keeps the snapshot
+    /// under 20 ms old by itself whenever it runs. So a reader that polls
+    /// sees current figures, and the first call after a long silence sees
+    /// the figures as of the previous call (or of the accept). A caller
+    /// that looks only once wants [`stats_now`](Self::stats_now).
     pub fn stats(&self) -> Option<SessionStats> {
-        self.stats.lock().ok().and_then(|g| *g)
+        let shared = &self.listener;
+        let now = shared.now_us();
+        shared.stats_read_us.store(now, Ordering::Relaxed);
+        let published = shared.stats_at_us.load(Ordering::Acquire);
+        if now.saturating_sub(published) >= STATS_PERIOD.as_micros() as u64
+            && !shared.stats_wanted.swap(true, Ordering::SeqCst)
+        {
+            // One request per refresh, however many readers ask; a system
+            // call only if the I/O thread is asleep.
+            shared.gate.notify();
+        }
+        self.stats.read()
+    }
+
+    /// [`stats`](Self::stats) as of this call: asks the I/O thread for
+    /// current figures and waits for them, for at most `timeout`; after
+    /// that it returns the latest published. For a caller that looks once,
+    /// such as at the end of a session. It blocks (tens of microseconds as
+    /// a rule), so it is not for a real-time thread.
+    pub fn stats_now(&self, timeout: Duration) -> Option<SessionStats> {
+        let shared = &self.listener;
+        let asked_at = shared.now_us();
+        shared.stats_wanted.store(true, Ordering::SeqCst);
+        shared.gate.notify();
+        let began = Instant::now();
+        while shared.stats_at_us.load(Ordering::Acquire) < asked_at
+            && !shared.stop.load(Ordering::Acquire)
+            && began.elapsed() < timeout
+        {
+            thread::sleep(Duration::from_micros(20));
+        }
+        self.stats.read()
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.frames.abandon();
+        self.listener.abandoned.store(true, Ordering::SeqCst);
+        self.listener.gate.notify();
     }
 }
 
 /// Inbound `wavey-rt` listener accepting 1-RTT contributor connections.
+///
+/// `Listener` is `Send + Sync`; several threads may call
+/// [`accept`](Self::accept) (each connection goes to one of them).
 pub struct Listener {
     local_addr: SocketAddr,
-    accept_rx: mpsc::Receiver<Receiver>,
-    waker: Arc<Waker>,
-    stop: Arc<AtomicBool>,
+    accepted: Arc<Mailbox<Receiver>>,
+    shared: Arc<ListenerShared>,
+    tuning: SocketTuning,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -488,22 +816,50 @@ impl Listener {
         let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
         let mut engine = Engine::bind(poll.registry(), SOCK_TOKEN, bind_addr, cfg.reuse_port)?;
         let local_addr = engine.local_addr();
+        let tuning = engine.socket_tuning();
+        crate::check_socket_tuning("listener", &tuning);
         engine.set_listen_config(cfg.to_session_config());
+        if cfg.handshake_worker {
+            // Key exchanges run on this thread; the I/O thread validates,
+            // queues and later installs the session.
+            let worker = HandshakeWorker::spawn(1, 256)?;
+            engine.set_handshake_worker(&worker, Arc::clone(&waker));
+        }
 
-        let (accept_tx, accept_rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let t_stop = Arc::clone(&stop);
-        let max_reassembly = cfg.max_reassembly_frames;
+        let accepted = Arc::new(Mailbox::new(cfg.accept_backlog.max(1), usize::MAX));
+        let shared = Arc::new(ListenerShared {
+            gate: WakeGate::new(waker),
+            stop: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            accept_line: AtomicBool::new(false),
+            stats_wanted: AtomicBool::new(false),
+            stats_read_us: AtomicU64::new(0),
+            stats_at_us: AtomicU64::new(0),
+            epoch: Instant::now(),
+            backlogged: AtomicU64::new(0),
+        });
+        let limits = QueueLimits {
+            reassembly: cfg.max_reassembly_frames,
+            frames: cfg.max_queued_frames.max(1),
+            bytes: cfg.max_queued_bytes,
+        };
+        let (t_accepted, t_shared) = (Arc::clone(&accepted), Arc::clone(&shared));
+        let pin = cfg.pin_core;
 
         let thread = thread::Builder::new()
             .name(format!("wavey-rt-listener-{}", local_addr.port()))
-            .spawn(move || listener_loop(poll, engine, max_reassembly, accept_tx, t_stop))?;
+            .spawn(move || {
+                if let Some(core) = pin {
+                    let _ = crate::affinity::pin_current_thread(core);
+                }
+                listener_loop(poll, engine, limits, t_accepted, t_shared)
+            })?;
 
         Ok(Self {
             local_addr,
-            accept_rx,
-            waker,
-            stop,
+            accepted,
+            shared,
+            tuning,
             thread: Some(thread),
         })
     }
@@ -513,19 +869,30 @@ impl Listener {
         self.local_addr
     }
 
+    /// The socket buffer sizes and options the OS granted this listener.
+    pub fn socket_tuning(&self) -> SocketTuning {
+        self.tuning
+    }
+
     /// Blocks until a new contributor connects and completes its 1-RTT handshake.
     pub fn accept(&self) -> io::Result<Receiver> {
-        self.accept_rx
-            .recv()
-            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed"))
+        let receiver = self
+            .accepted
+            .pop_wait(None)
+            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed"))?;
+        self.made_room();
+        Ok(receiver)
     }
 
     /// Waits up to `timeout` for a new contributor connection.
     pub fn accept_timeout(&self, timeout: Duration) -> io::Result<Option<Receiver>> {
-        match self.accept_rx.recv_timeout(timeout) {
-            Ok(r) => Ok(Some(r)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+        match self.accepted.pop_wait(Some(timeout)) {
+            Ok(r) => {
+                self.made_room();
+                Ok(Some(r))
+            }
+            Err(Empty::Timeout) => Ok(None),
+            Err(Empty::Closed) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "wavey-rt listener closed",
             )),
@@ -534,7 +901,25 @@ impl Listener {
 
     /// Non-blocking check for a newly accepted contributor.
     pub fn try_accept(&self) -> Option<Receiver> {
-        self.accept_rx.try_recv().ok()
+        let receiver = self.accepted.try_pop()?;
+        self.made_room();
+        Some(receiver)
+    }
+
+    /// A place in the accept queue came free: if connections wait in line
+    /// for one, the I/O thread is told (a system call only if it sleeps).
+    fn made_room(&self) {
+        if self.shared.accept_line.load(Ordering::SeqCst) {
+            self.shared.gate.notify();
+        }
+    }
+
+    /// Connections that completed their handshake while
+    /// [`ClientConfig::accept_backlog`] others were already queued for
+    /// [`accept`](Self::accept). They were not closed: each stayed
+    /// connected and waited in line for a place in the queue.
+    pub fn backlogged_connections(&self) -> u64 {
+        self.shared.backlogged.load(Ordering::Relaxed)
     }
 
     /// Stops the listener and joins its background I/O thread.
@@ -543,8 +928,8 @@ impl Listener {
     }
 
     fn shutdown_inner(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = self.waker.wake();
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.gate.wake_now();
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
@@ -557,76 +942,297 @@ impl Drop for Listener {
     }
 }
 
+#[derive(Clone, Copy)]
+struct QueueLimits {
+    reassembly: usize,
+    frames: usize,
+    bytes: usize,
+}
+
 struct PeerState {
+    conn_id: u32,
     reassembler: FrameReassembler,
-    tx: mpsc::Sender<ReassembledObject>,
-    stats: Arc<Mutex<Option<SessionStats>>>,
+    frames: Arc<Mailbox<ReassembledObject>>,
+    stats: Arc<StatsCell>,
+    spare: Arc<Spare>,
+    /// Frames the queue could not take without waiting for its lock (a
+    /// consumer was descheduled inside it); handed over on the next pass.
+    late: VecDeque<ReassembledObject>,
+}
+
+impl PeerState {
+    /// Hands a completed frame to the application's queue without ever
+    /// waiting. True when frames are left over for the next pass.
+    fn deliver(
+        &mut self,
+        obj: ReassembledObject,
+        max_frames: usize,
+        evicted: &mut Vec<ReassembledObject>,
+    ) -> bool {
+        if self.late.is_empty() {
+            let weight = obj.payload.len();
+            match self.frames.push_evicting(obj, weight, evicted) {
+                Ok(()) => {
+                    self.reuse_buffers(evicted);
+                    return false;
+                }
+                Err(obj) => self.late.push_back(obj),
+            }
+        } else {
+            self.late.push_back(obj);
+            if self.late.len() > max_frames {
+                // Same policy as the queue itself: the oldest goes.
+                if let Some(old) = self.late.pop_front() {
+                    self.frames.count_dropped(1);
+                    self.reassembler.recycle(old.payload);
+                }
+            }
+        }
+        self.retry(evicted)
+    }
+
+    /// Hands over frames left from earlier passes, oldest first.
+    fn retry(&mut self, evicted: &mut Vec<ReassembledObject>) -> bool {
+        while let Some(obj) = self.late.pop_front() {
+            let weight = obj.payload.len();
+            if let Err(obj) = self.frames.push_evicting(obj, weight, evicted) {
+                self.late.push_front(obj);
+                break;
+            }
+        }
+        self.reuse_buffers(evicted);
+        !self.late.is_empty()
+    }
+
+    /// Buffers of dropped frames, and buffers the application returned,
+    /// go back to the reassembler.
+    fn reuse_buffers(&mut self, evicted: &mut Vec<ReassembledObject>) {
+        for old in evicted.drain(..) {
+            self.reassembler.recycle(old.payload);
+        }
+        if self.spare.count.load(Ordering::Acquire) != 0 && !self.reassembler.has_spare() {
+            // Never waits: a consumer inside `recycle` keeps its buffer
+            // for the next frame.
+            if let Ok(mut bufs) = self.spare.bufs.try_lock() {
+                if let Some(buf) = bufs.pop() {
+                    self.spare.count.store(bufs.len() as u64, Ordering::Release);
+                    self.reassembler.recycle(buf);
+                }
+            }
+        }
+    }
+}
+
+/// Sessions by slot, found by connection id once per run of packets.
+#[derive(Default)]
+struct Peers {
+    slots: Vec<Option<PeerState>>,
+    free: Vec<usize>,
+    by_id: HashMap<u32, usize>,
+}
+
+impl Peers {
+    fn insert(&mut self, peer: PeerState) {
+        let cid = peer.conn_id;
+        let at = match self.free.pop() {
+            Some(at) => {
+                self.slots[at] = Some(peer);
+                at
+            }
+            None => {
+                self.slots.push(Some(peer));
+                self.slots.len() - 1
+            }
+        };
+        self.by_id.insert(cid, at);
+    }
+
+    fn remove(&mut self, at: usize) -> Option<PeerState> {
+        let peer = self.slots.get_mut(at)?.take()?;
+        self.by_id.remove(&peer.conn_id);
+        self.free.push(at);
+        Some(peer)
+    }
 }
 
 fn listener_loop(
     mut poll: Poll,
     mut engine: Engine,
-    max_reassembly: usize,
-    accept_tx: mpsc::Sender<Receiver>,
-    stop: Arc<AtomicBool>,
+    limits: QueueLimits,
+    accepted: Arc<Mailbox<Receiver>>,
+    shared: Arc<ListenerShared>,
 ) {
-    let mut events = Events::with_capacity(128);
-    let mut peers: HashMap<u32, PeerState> = HashMap::new();
-    let mut last_stats_at = Instant::now();
+    let mut waiter = Waiter::new(128);
+    let mut peers = Peers::default();
+    // Connections not yet in the accept queue, oldest first: its lock was
+    // busy, or it is full and they wait in line for a place. The flag says
+    // the connection has been counted as backlogged.
+    let mut unaccepted: VecDeque<(Receiver, bool)> = VecDeque::new();
+    // Slots whose peer has frames left over from an earlier pass.
+    let mut late: Vec<usize> = Vec::new();
+    let mut evicted: Vec<ReassembledObject> = Vec::new();
 
-    while !stop.load(Ordering::Acquire) {
+    while !shared.stop.load(Ordering::Acquire) {
         let now = Instant::now();
         let _ = engine.service(now);
 
         while let Some(cid) = engine.pop_accepted() {
-            let (tx, rx) = mpsc::channel();
-            let stats = Arc::new(Mutex::new(engine.stats(cid)));
-            peers.insert(
-                cid,
-                PeerState {
-                    reassembler: FrameReassembler::new(max_reassembly),
-                    tx,
-                    stats: Arc::clone(&stats),
-                },
-            );
-            let _ = accept_tx.send(Receiver {
-                conn_id: cid,
-                rx,
-                stats,
+            let frames = Arc::new(Mailbox::new(limits.frames, limits.bytes));
+            let stats = Arc::new(StatsCell::with(engine.stats(cid)));
+            let spare = Arc::new(Spare {
+                count: AtomicU64::new(0),
+                bufs: Mutex::new(Vec::new()),
             });
+            peers.insert(PeerState {
+                conn_id: cid,
+                reassembler: FrameReassembler::new(limits.reassembly),
+                frames: Arc::clone(&frames),
+                stats: Arc::clone(&stats),
+                spare: Arc::clone(&spare),
+                late: VecDeque::new(),
+            });
+            unaccepted.push_back((
+                Receiver {
+                    conn_id: cid,
+                    frames,
+                    stats,
+                    spare,
+                    listener: Arc::clone(&shared),
+                },
+                false,
+            ));
+        }
+        // True when a consumer held the queue's lock: try again shortly.
+        let mut accept_busy = false;
+        while let Some((receiver, counted)) = unaccepted.pop_front() {
+            match accepted.push_or_refuse(receiver) {
+                Ok(()) => {}
+                Err(Refused::Full(receiver)) => {
+                    // Nobody is accepting. The callers believe they are
+                    // connected, so the connections are kept: they wait
+                    // here, receiving, until `accept` makes room (and
+                    // wakes this thread: see `Listener::made_room`).
+                    unaccepted.push_front((receiver, counted));
+                    for waiting in unaccepted.iter_mut().filter(|w| !w.1) {
+                        waiting.1 = true;
+                        shared.backlogged.fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
+                }
+                Err(Refused::Busy(receiver)) => {
+                    unaccepted.push_front((receiver, counted));
+                    accept_busy = true;
+                    break;
+                }
+            }
+        }
+        if shared.accept_line.load(Ordering::Relaxed) == unaccepted.is_empty() {
+            shared
+                .accept_line
+                .store(!unaccepted.is_empty(), Ordering::SeqCst);
         }
 
-        let mut disconnected: Vec<u32> = Vec::new();
-        while let Some(()) = engine.recv_any_with(now, |cid, meta, data| {
-            if let Some(peer) = peers.get_mut(&cid) {
-                if let Some(obj) = peer.reassembler.push(meta, data) {
-                    if peer.tx.send(obj).is_err() {
-                        disconnected.push(cid);
+        // Frames left over from the last pass go first, to keep the order.
+        late.retain(|&at| {
+            peers.slots[at]
+                .as_mut()
+                .is_some_and(|peer| peer.retry(&mut evicted))
+        });
+
+        // One map lookup per run of packets from a session, not per packet.
+        let (mut run_id, mut run_at) = (0u32, usize::MAX);
+        while engine.drain_ready(now, 64, usize::MAX, |cid, meta, data| {
+            if cid != run_id {
+                run_id = cid;
+                run_at = peers.by_id.get(&cid).copied().unwrap_or(usize::MAX);
+            }
+            let Some(peer) = peers.slots.get_mut(run_at).and_then(Option::as_mut) else {
+                return;
+            };
+            if let Some(obj) = peer.reassembler.push(meta, data) {
+                let was_late = !peer.late.is_empty();
+                if peer.deliver(obj, limits.frames, &mut evicted) && !was_late {
+                    late.push(run_at);
+                }
+            }
+        }) != 0
+        {}
+
+        if shared.abandoned.swap(false, Ordering::SeqCst) {
+            for at in 0..peers.slots.len() {
+                if peers.slots[at]
+                    .as_ref()
+                    .is_some_and(|p| p.frames.is_abandoned())
+                {
+                    if let Some(peer) = peers.remove(at) {
+                        engine.remove_session(peer.conn_id);
                     }
                 }
             }
-        }) {}
-
-        for cid in disconnected {
-            peers.remove(&cid);
-            engine.remove_session(cid);
+            late.retain(|&at| peers.slots[at].is_some());
         }
 
-        if now.saturating_duration_since(last_stats_at) >= Duration::from_millis(20) {
-            for (&cid, peer) in &peers {
-                if let Ok(mut g) = peer.stats.try_lock() {
-                    *g = engine.stats(cid);
+        // Statistics: when a reader asked, and every 20 ms while readers
+        // have been around lately. Nothing is published for nobody.
+        let stats_now = shared.now_us();
+        let asked = shared.stats_wanted.load(Ordering::Relaxed)
+            && shared.stats_wanted.swap(false, Ordering::SeqCst);
+        let due = stats_now.saturating_sub(shared.stats_at_us.load(Ordering::Relaxed))
+            >= STATS_PERIOD.as_micros() as u64;
+        let read_us = shared.stats_read_us.load(Ordering::Relaxed);
+        let watched =
+            read_us != 0 && stats_now.saturating_sub(read_us) <= STATS_INTEREST.as_micros() as u64;
+        if asked || (due && watched) {
+            for peer in peers.slots.iter().flatten() {
+                if let Some(s) = engine.stats(peer.conn_id) {
+                    peer.stats.publish(&s);
                 }
             }
-            last_stats_at = now;
+            // The time the figures were taken at, not the time they were
+            // out: `stats_now` waits for figures younger than its call.
+            shared.stats_at_us.store(stats_now, Ordering::Release);
         }
 
-        let wait = engine
-            .next_timeout(Instant::now())
-            .unwrap_or(Duration::from_millis(50))
-            .min(Duration::from_millis(50));
-        if !wait.is_zero() {
-            let _ = wavey_rt_mio::poll_deadline(&mut poll, &mut events, wait);
+        let mut wait = engine.next_timeout(Instant::now());
+        if !late.is_empty() || accept_busy {
+            // A consumer held a queue's lock: come back shortly.
+            wait = at_most(wait, Duration::from_micros(200));
         }
+        let mut armed = false;
+        if wait != Some(Duration::ZERO) {
+            shared.gate.arm();
+            // The second look (see `wake`): a receiver dropped, statistics
+            // asked for, or a place in the accept queue for the line.
+            if shared.abandoned.load(Ordering::SeqCst)
+                || shared.stats_wanted.load(Ordering::SeqCst)
+                || (!unaccepted.is_empty() && !accept_busy && accepted.has_room())
+            {
+                shared.gate.disarm();
+                wait = Some(Duration::ZERO);
+            } else {
+                armed = true;
+            }
+        }
+        if wait == Some(Duration::ZERO) {
+            // Coming straight back: no poll, the engine reads its socket
+            // on the next pass.
+            engine.note_readable();
+            continue;
+        }
+        let _ = waiter.wait(&mut poll, wait);
+        if armed {
+            shared.gate.disarm();
+        }
+        engine.observe(&waiter);
     }
+
+    // Readers drain what is queued, then see the end.
+    for peer in peers.slots.iter().flatten() {
+        if let Some(s) = engine.stats(peer.conn_id) {
+            peer.stats.publish(&s);
+        }
+        peer.frames.close();
+    }
+    shared.stats_at_us.store(shared.now_us(), Ordering::Release);
+    accepted.close();
 }

@@ -1,12 +1,14 @@
 //! Transport profiles, frame reassembly and single-upstream packet forwarding.
 
-use mio::{Events, Poll, Token};
+#[cfg(test)]
+use mio::Events;
+use mio::{Poll, Token};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use wavey_rt_core::{DeliveredPacket, Priority, SessionConfig, SessionStats};
-use wavey_rt_mio::{poll_deadline, Engine};
+use wavey_rt_core::{DeliveredPacket, Priority, SessionConfig, SessionStats, SharedPayload};
+use wavey_rt_mio::{Engine, Waiter};
 
 /// Media transport lane profile for Needletail contributor and inter-mesh hops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,13 +93,25 @@ struct PartialObject {
 ///
 /// Reassembles variable-size 4K fMP4 frames (up to 1,500+ fragments) and
 /// single-packet 1 ms Opus / PCM audio frames with bounded memory (`max_active`).
+///
+/// Frame buffers can be reused: hand a finished frame's `payload` back with
+/// [`recycle`](Self::recycle) and a later frame is assembled in it instead
+/// of in a fresh allocation.
 pub struct FrameReassembler {
     max_active: usize,
     active: BTreeMap<(u32, u32), PartialObject>,
     order: VecDeque<(u32, u32)>,
+    /// The frame the previous fragment belonged to, while it is in `active`:
+    /// consecutive fragments of one frame cost one map lookup, not two.
+    current: Option<(u32, u32)>,
+    /// Buffers handed back by [`recycle`](Self::recycle).
+    spare: Vec<Vec<u8>>,
     pub completed: u64,
     pub evicted_incomplete: u64,
 }
+
+/// Most buffers a [`FrameReassembler`] keeps for reuse.
+const SPARE_BUFFERS: usize = 4;
 
 impl FrameReassembler {
     pub fn new(max_active: usize) -> Self {
@@ -105,6 +119,8 @@ impl FrameReassembler {
             max_active: max_active.max(1),
             active: BTreeMap::new(),
             order: VecDeque::with_capacity(max_active.max(1)),
+            current: None,
+            spare: Vec::new(),
             completed: 0,
             evicted_incomplete: 0,
         }
@@ -114,6 +130,37 @@ impl FrameReassembler {
     pub fn clear_connection(&mut self, conn_id: u32) {
         self.active.retain(|&(cid, _), _| cid != conn_id);
         self.order.retain(|&(cid, _)| cid != conn_id);
+        self.current = None;
+    }
+
+    /// Gives a buffer (typically the `payload` of a frame the application
+    /// is done with) back for reuse by a later frame. Its contents are
+    /// discarded; a few buffers are kept, further ones are freed.
+    pub fn recycle(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() != 0 && self.spare.len() < SPARE_BUFFERS {
+            buf.clear();
+            self.spare.push(buf);
+        }
+    }
+
+    /// True while a recycled buffer is waiting to be reused.
+    pub fn has_spare(&self) -> bool {
+        !self.spare.is_empty()
+    }
+
+    /// An empty buffer with room for `capacity` bytes: a recycled one when
+    /// its size is in proportion (a 400 KB buffer is not handed out for an
+    /// 80-byte audio frame, which would pin that memory in the
+    /// application's queue).
+    fn buffer(&mut self, capacity: usize) -> Vec<u8> {
+        if let Some(buf) = self.spare.last() {
+            if buf.capacity() <= capacity.saturating_mul(4).max(4096) {
+                let mut buf = self.spare.pop().expect("checked non-empty");
+                buf.reserve(capacity);
+                return buf;
+            }
+        }
+        Vec::with_capacity(capacity)
     }
 
     /// Returns a complete frame on receipt of its last missing fragment.
@@ -125,46 +172,56 @@ impl FrameReassembler {
             return None;
         }
         if fc == 1 {
-            if self.active.contains_key(&key) {
+            if !self.active.is_empty() && self.active.contains_key(&key) {
                 return None;
             }
             self.completed += 1;
+            let mut payload = self.buffer(data.len());
+            payload.extend_from_slice(data);
             return Some(ReassembledObject {
                 conn_id: meta.conn_id,
                 frame_id: meta.frame_id,
                 priority: meta.priority,
                 sender_ts_us: meta.sender_ts_us,
-                payload: data.to_vec(),
+                payload,
                 fec_healed_frags: u16::from(meta.recovered_by_fec),
                 rexmit_frags: u16::from(meta.retransmitted),
             });
         }
 
-        if !self.active.contains_key(&key) {
-            if self.active.len() == self.max_active {
-                let oldest = self
-                    .order
-                    .pop_front()
-                    .expect("entry for each active object");
-                self.active.remove(&oldest);
-                self.evicted_incomplete += 1;
+        // `current == Some(key)` means the frame is in `active`: every
+        // fragment after a frame's first goes straight to the one lookup.
+        if self.current != Some(key) {
+            if !self.active.contains_key(&key) {
+                if self.active.len() == self.max_active {
+                    let oldest = self
+                        .order
+                        .pop_front()
+                        .expect("entry for each active object");
+                    if let Some(old) = self.active.remove(&oldest) {
+                        self.recycle(old.payload);
+                    }
+                    self.evicted_incomplete += 1;
+                }
+                let payload = self.buffer((fc * data.len()).min(4 * 1024 * 1024));
+                self.active.insert(
+                    key,
+                    PartialObject {
+                        frag_count: meta.frag_count,
+                        received: 0,
+                        priority: meta.priority,
+                        sender_ts_us: meta.sender_ts_us,
+                        fec_healed: 0,
+                        rexmits: 0,
+                        payload,
+                        spans: Vec::new(),
+                        ordered: true,
+                        ordered_ends: Vec::new(),
+                    },
+                );
+                self.order.push_back(key);
             }
-            self.active.insert(
-                key,
-                PartialObject {
-                    frag_count: meta.frag_count,
-                    received: 0,
-                    priority: meta.priority,
-                    sender_ts_us: meta.sender_ts_us,
-                    fec_healed: 0,
-                    rexmits: 0,
-                    payload: Vec::with_capacity((fc * data.len()).min(4 * 1024 * 1024)),
-                    spans: Vec::new(),
-                    ordered: true,
-                    ordered_ends: Vec::new(),
-                },
-            );
-            self.order.push_back(key);
+            self.current = Some(key);
         }
 
         let entry = self.active.get_mut(&key)?;
@@ -246,6 +303,7 @@ impl FrameReassembler {
         }
 
         let obj = self.active.remove(&key)?;
+        self.current = None;
         if self.order.front() == Some(&key) {
             self.order.pop_front();
         } else if let Some(pos) = self.order.iter().position(|&k| k == key) {
@@ -256,10 +314,11 @@ impl FrameReassembler {
         let payload = if obj.ordered {
             obj.payload
         } else {
-            let mut sorted = Vec::with_capacity(obj.payload.len());
+            let mut sorted = self.buffer(obj.payload.len());
             for (start, end) in obj.spans.into_iter().flatten() {
                 sorted.extend_from_slice(&obj.payload[start as usize..end as usize]);
             }
+            self.recycle(obj.payload);
             sorted
         };
         self.completed += 1;
@@ -277,9 +336,16 @@ impl FrameReassembler {
 
 /// Forward one upstream to independent downstream sessions without waiting
 /// for complete frames. Call reset_upstream when replacing the origin.
+///
+/// With two or more downstreams a forwarded unit is not copied per
+/// downstream: each run of received units is gathered in one buffer that
+/// every downstream session sends from in place.
 pub struct MeshRelay {
     poll: Poll,
-    events: Events,
+    waiter: Waiter,
+    /// The run of units being gathered for the downstreams.
+    run: Vec<u8>,
+    units: Vec<RelayUnit>,
     rx_engine: Engine,
     tx_engine: Engine,
     upstream: Option<u32>,
@@ -289,6 +355,19 @@ pub struct MeshRelay {
     forwarded_pkts: u64,
     forwarded_bytes: u64,
 }
+
+/// One received unit in `MeshRelay::run`.
+struct RelayUnit {
+    frame_id: u32,
+    frag_idx: u16,
+    frag_count: u16,
+    priority: Priority,
+    start: u32,
+    end: u32,
+}
+
+/// Units forwarded between two send passes of the downstream engine.
+const RELAY_RUN: usize = 32;
 
 const RELAY_RX_TOK: Token = Token(10);
 const RELAY_TX_TOK: Token = Token(11);
@@ -317,7 +396,9 @@ impl MeshRelay {
         }
         Ok(Self {
             poll,
-            events: Events::with_capacity(128),
+            waiter: Waiter::new(128),
+            run: Vec::new(),
+            units: Vec::with_capacity(RELAY_RUN),
             rx_engine,
             tx_engine,
             upstream: None,
@@ -377,19 +458,53 @@ impl MeshRelay {
             self.upstream = Some(id);
         }
         // The downstream side only consumes control traffic.
-        while self.tx_engine.recv_any_with(now, |_, _, _| ()).is_some() {}
+        while self.tx_engine.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
 
         let mut moved = 0usize;
-        let mut processed = 0usize;
         let mut ts = Instant::now();
+        loop {
+            // A run of up to RELAY_RUN units, then a send pass: the first
+            // units are on the wire while later ones are still being read.
+            let taken = if self.tx_conns.len() >= 2 {
+                self.forward_shared(ts, &mut moved)
+            } else {
+                self.forward_copied(ts, &mut moved)
+            };
+            if taken == 0 {
+                break;
+            }
+            ts = Instant::now();
+            self.tx_engine.service(ts)?;
+        }
+
+        let now = Instant::now();
+        let w1 = self.rx_engine.next_timeout(now).unwrap_or(max_wait);
+        let w2 = self.tx_engine.next_timeout(now).unwrap_or(max_wait);
+        let wait = w1.min(w2).min(max_wait);
+        if wait.is_zero() {
+            // Coming straight back: no poll, both engines read their
+            // sockets on the next step.
+            self.rx_engine.note_readable();
+            self.tx_engine.note_readable();
+        } else {
+            // From here on an engine reads its socket only after the
+            // poller reported it readable.
+            self.waiter.wait(&mut self.poll, Some(wait))?;
+            self.rx_engine.observe(&self.waiter);
+            self.tx_engine.observe(&self.waiter);
+        }
+        Ok(moved)
+    }
+
+    /// Forwards the next run of units by copying each into the downstream
+    /// session (none or one downstream: nothing to share).
+    fn forward_copied(&mut self, ts: Instant, moved: &mut usize) -> usize {
         let tx_engine = &mut self.tx_engine;
         let tx_conns = &self.tx_conns;
         let forwarded_pkts = &mut self.forwarded_pkts;
         let forwarded_bytes = &mut self.forwarded_bytes;
-        while self
-            .rx_engine
-            .recv_any_with(ts, |_cid, meta, data| {
-                processed += 1;
+        self.rx_engine
+            .drain_ready(ts, RELAY_RUN, RELAY_RUN, |_cid, meta, data| {
                 let mut queued = false;
                 for &dcid in tx_conns {
                     queued |= tx_engine
@@ -407,28 +522,61 @@ impl MeshRelay {
                 if queued {
                     *forwarded_pkts += 1;
                     *forwarded_bytes += data.len() as u64;
-                    moved += 1;
+                    *moved += 1;
                 }
             })
-            .is_some()
-        {
-            if processed.is_multiple_of(32) {
-                ts = Instant::now();
-                tx_engine.service(ts)?;
+    }
+
+    /// Forwards the next run of units through one shared buffer: one copy
+    /// of each unit in all, and one reference per downstream session for
+    /// the whole run.
+    fn forward_shared(&mut self, ts: Instant, moved: &mut usize) -> usize {
+        let (run, units) = (&mut self.run, &mut self.units);
+        let taken = self
+            .rx_engine
+            .drain_ready(ts, RELAY_RUN, RELAY_RUN, |_cid, meta, data| {
+                let start = run.len() as u32;
+                run.extend_from_slice(data);
+                units.push(RelayUnit {
+                    frame_id: meta.frame_id,
+                    frag_idx: meta.frag_idx,
+                    frag_count: meta.frag_count,
+                    priority: meta.priority,
+                    start,
+                    end: run.len() as u32,
+                });
+            });
+        if taken == 0 {
+            return 0;
+        }
+        // The next run is likely about as long as this one.
+        let next = Vec::with_capacity(self.run.len());
+        let payload = SharedPayload::from_vec(std::mem::replace(&mut self.run, next));
+        for unit in self.units.drain(..) {
+            let range = unit.start as usize..unit.end as usize;
+            let mut queued = false;
+            for &dcid in &self.tx_conns {
+                queued |= self
+                    .tx_engine
+                    .send_unit_shared(
+                        ts,
+                        dcid,
+                        unit.frame_id,
+                        unit.frag_idx,
+                        unit.frag_count,
+                        unit.priority,
+                        &payload,
+                        range.clone(),
+                    )
+                    .is_some();
+            }
+            if queued {
+                self.forwarded_pkts += 1;
+                self.forwarded_bytes += range.len() as u64;
+                *moved += 1;
             }
         }
-        if moved > 0 {
-            self.tx_engine.service(Instant::now())?;
-        }
-
-        let now = Instant::now();
-        let w1 = self.rx_engine.next_timeout(now).unwrap_or(max_wait);
-        let w2 = self.tx_engine.next_timeout(now).unwrap_or(max_wait);
-        let wait = w1.min(w2).min(max_wait);
-        if !wait.is_zero() {
-            poll_deadline(&mut self.poll, &mut self.events, wait)?;
-        }
-        Ok(moved)
+        taken
     }
 }
 
@@ -450,6 +598,102 @@ mod tests {
             recovered_by_fec: false,
             retransmitted: false,
         }
+    }
+
+    fn part(conn_id: u32, frame_id: u32, frag_idx: u16, frag_count: u16, len: usize) -> DeliveredPacket {
+        DeliveredPacket {
+            frame_id,
+            frag_count,
+            len,
+            ..fragment(conn_id, frag_idx)
+        }
+    }
+
+    /// Fragments of two frames arriving turn about: the remembered
+    /// "current frame" follows each switch and both frames come out whole.
+    #[test]
+    fn interleaved_frames_and_evictions_keep_the_current_frame_right() {
+        let mut r = FrameReassembler::new(2);
+        let frag = |frame: u32, i: u16| vec![(frame * 16 + u32::from(i)) as u8; 3];
+        for i in 0..3u16 {
+            for frame in [7u32, 8] {
+                let out = r.push(part(1, frame, i, 3, 3), &frag(frame, i));
+                if i < 2 {
+                    assert!(out.is_none());
+                } else {
+                    let want: Vec<u8> = (0..3).flat_map(|j| frag(frame, j)).collect();
+                    assert_eq!(out.expect("complete").payload, want);
+                }
+            }
+        }
+        assert_eq!(r.completed, 2);
+
+        // Frame 1 is current when frames 2 and 3 push it out: its later
+        // fragments start a new object, they do not land in another frame.
+        assert!(r.push(part(1, 1, 0, 2, 1), b"a").is_none());
+        assert!(r.push(part(1, 2, 0, 2, 1), b"b").is_none());
+        assert!(r.push(part(1, 1, 0, 2, 1), b"a").is_none(), "duplicate");
+        assert!(r.push(part(1, 3, 0, 2, 1), b"c").is_none());
+        assert_eq!(r.evicted_incomplete, 1, "frame 1 was the oldest");
+        assert_eq!(r.push(part(1, 3, 1, 2, 1), b"C").unwrap().payload, b"cC");
+        assert_eq!(r.push(part(1, 2, 1, 2, 1), b"B").unwrap().payload, b"bB");
+        assert!(r.push(part(1, 1, 1, 2, 1), b"A").is_none(), "its first half is gone");
+
+        // Closing a connection forgets its frame even when it is current.
+        assert!(r.push(part(5, 9, 0, 2, 1), b"x").is_none());
+        r.clear_connection(5);
+        assert!(r.push(part(5, 9, 1, 2, 1), b"y").is_none());
+        assert!(r.push(part(5, 9, 0, 2, 1), b"x").is_some(), "a new object, now whole");
+    }
+
+    /// A recycled buffer carries the next frame that it suits, in order or
+    /// shuffled, and is never handed to a frame far smaller than it.
+    #[test]
+    fn recycled_buffers_carry_later_frames() {
+        let mut r = FrameReassembler::new(4);
+        assert!(!r.has_spare());
+        r.recycle(Vec::new());
+        assert!(!r.has_spare(), "nothing to reuse in an empty Vec");
+
+        let mut big = Vec::with_capacity(100_000);
+        big.extend_from_slice(b"old contents");
+        let big_ptr = big.as_ptr();
+        r.recycle(big);
+        // A one-fragment audio frame does not take the 100 KB buffer.
+        let audio = r.push(part(1, 1, 0, 1, 80), &[7u8; 80]).unwrap();
+        assert_eq!(audio.payload, [7u8; 80]);
+        assert_ne!(audio.payload.as_ptr(), big_ptr);
+        assert!(r.has_spare());
+        // A video frame does, with nothing left of the old contents.
+        let data = [9u8; 1_000];
+        for i in 0..39 {
+            assert!(r.push(part(1, 2, i, 40, 1_000), &data).is_none());
+        }
+        let video = r.push(part(1, 2, 39, 40, 1_000), &data).unwrap();
+        assert_eq!(video.payload.as_ptr(), big_ptr);
+        assert_eq!(video.payload, vec![9u8; 40_000]);
+        assert!(!r.has_spare());
+
+        // A shuffled frame gathers its fragments in the recycled buffer,
+        // is repacked in order, and leaves that buffer for the next frame.
+        let small = Vec::with_capacity(4_000);
+        let small_ptr = small.as_ptr();
+        r.recycle(small);
+        assert!(r.push(part(1, 3, 1, 2, 2), b"cd").is_none());
+        assert!(!r.has_spare());
+        let shuffled = r.push(part(1, 3, 0, 2, 2), b"ab").unwrap();
+        assert_eq!(shuffled.payload, b"abcd");
+        assert!(r.has_spare(), "the scratch buffer");
+        assert!(r.push(part(1, 4, 0, 2, 2), b"ef").is_none());
+        let after = r.push(part(1, 4, 1, 2, 2), b"gh").unwrap();
+        assert_eq!(after.payload, b"efgh");
+        assert_eq!(after.payload.as_ptr(), small_ptr);
+
+        // No more than a few are kept.
+        for _ in 0..10 {
+            r.recycle(Vec::with_capacity(64));
+        }
+        assert_eq!(r.spare.len(), SPARE_BUFFERS);
     }
 
     #[test]

@@ -1889,6 +1889,94 @@ impl Engine {
         res
     }
 
+    /// [`send_frame`](Self::send_frame) without the copy: the session keeps
+    /// a clone of the `payload` handle and reads the bytes in place, so one
+    /// buffer serves any number of sessions (a broadcast, a relay). The
+    /// datagrams are byte-identical to `send_frame` with the same bytes.
+    pub fn send_frame_shared(
+        &mut self,
+        now: Instant,
+        conn_id: u32,
+        frame_id: u32,
+        priority: Priority,
+        payload: &wavey_rt_core::SharedPayload,
+    ) -> Option<usize> {
+        let now_us = self.now_us(now);
+        let idx = self.slot_of(conn_id)?;
+        let res = self.slots[idx]
+            .session
+            .as_mut()?
+            .send_frame_shared(now_us, frame_id, priority, payload);
+        if res.is_none() {
+            self.slots[idx].rejected += 1;
+        } else if self.slots[idx].connected {
+            self.schedule(idx, Some(0));
+        }
+        res
+    }
+
+    /// [`send_unit`](Self::send_unit) without the copy: the unit is the
+    /// byte `range` of the shared `payload`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_unit_shared(
+        &mut self,
+        now: Instant,
+        conn_id: u32,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        priority: Priority,
+        payload: &wavey_rt_core::SharedPayload,
+        range: std::ops::Range<usize>,
+    ) -> Option<u32> {
+        self.try_send_unit_shared(
+            now, conn_id, frame_id, frag_idx, frag_count, priority, payload, range,
+        )
+        .ok()
+    }
+
+    /// [`try_send_unit`](Self::try_send_unit) without the copy: the unit is
+    /// the byte `range` of the shared `payload`. Units that sit back to back
+    /// in one buffer share one clone of the handle per session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_send_unit_shared(
+        &mut self,
+        now: Instant,
+        conn_id: u32,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        priority: Priority,
+        payload: &wavey_rt_core::SharedPayload,
+        range: std::ops::Range<usize>,
+    ) -> Result<u32, SendError> {
+        let now_us = self.now_us(now);
+        let idx = self.slot_of(conn_id).ok_or(SendError::UnknownConnection)?;
+        let res = self.slots[idx]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_send_unit_shared(
+                now_us, frame_id, frag_idx, frag_count, priority, payload, range,
+            );
+        if res.is_err() {
+            self.slots[idx].rejected += 1;
+        } else if self.slots[idx].connected {
+            self.schedule(idx, Some(0));
+        }
+        res
+    }
+
+    /// True while the kernel refuses this engine's datagrams (its send
+    /// buffer is full) and `service` is waiting for the socket to become
+    /// writable. A caller that feeds the engine in slices holds further
+    /// slices back meanwhile, and sleeps on [`next_timeout`](Self::next_timeout)
+    /// instead of coming straight back.
+    #[inline]
+    pub fn send_blocked(&self) -> bool {
+        self.blocked
+    }
+
     /// Zero-copy borrow of the next deliverable media packet from `conn_id`.
     pub fn recv_packet_with<R>(
         &mut self,
