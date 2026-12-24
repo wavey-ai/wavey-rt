@@ -238,6 +238,67 @@ fn contrib_is_heavy(c: usize, contribs: usize, heavy_viewers: usize) -> bool {
     c < heavy_c
 }
 
+/// Microseconds of the wall clock. With `--delay-stats 1` contrib-tx stamps
+/// its fragments with it instead of the time since its own start, so that
+/// aud-rx, given the same option, can tell how old a frame is and not only
+/// how much its age varies.
+fn wall_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+}
+
+/// `v[p%]` of a sorted list of microseconds, in ms.
+fn pct_ms(v: &[i64], p: usize) -> f64 {
+    v.get((v.len() * p / 100).min(v.len().saturating_sub(1))).map_or(0.0, |&us| us as f64 / 1000.0)
+}
+
+/// One steady viewer's completed frame, for aud-rx's `--delay-stats 1`.
+#[derive(Clone, Copy)]
+struct FrameDone {
+    contrib: u32,
+    frame: u32,
+    /// When the viewer had the whole frame, on aud-rx's clock.
+    done_us: u64,
+    /// That time minus the contributor's stamp, both on the wall clock.
+    delay_us: i64,
+}
+
+/// The fields `--delay-stats 1` adds to aud-rx's line, over its steady
+/// viewers. The wait figures of the line leave out each viewer's own minimum
+/// delay, so a viewer that is always served last looks as good as one that
+/// is always served first; these show the difference:
+///
+/// - `delay_*`: from the contributor's stamp to the whole frame at the
+///   viewer. Needs `--delay-stats 1` at contrib-tx too. Between hosts it
+///   includes the offset of their clocks: compare runs, do not read it as a
+///   latency.
+/// - `behind_*`: how long after the first of this host's viewers of the same
+///   stream a viewer had the frame (one clock, no stamp).
+/// - `last_*`: the same for the last viewer of every frame.
+fn delay_stats_json(mut dones: Vec<FrameDone>) -> String {
+    let mut delay: Vec<i64> = dones.iter().map(|d| d.delay_us).collect();
+    delay.sort_unstable();
+    dones.sort_unstable_by_key(|d| (d.contrib, d.frame, d.done_us));
+    let (mut behind, mut last) = (Vec::with_capacity(dones.len()), Vec::new());
+    for same_frame in dones.chunk_by(|a, b| (a.contrib, a.frame) == (b.contrib, b.frame)) {
+        let first = same_frame[0].done_us;
+        behind.extend(same_frame.iter().map(|d| (d.done_us - first) as i64));
+        last.extend(behind.last().copied());
+    }
+    behind.sort_unstable();
+    last.sort_unstable();
+    format!(
+        "\"delay_p50_ms\":{:.3},\"delay_p95_ms\":{:.3},\"delay_p99_ms\":{:.3},\"behind_p50_ms\":{:.3},\"behind_p95_ms\":{:.3},\"behind_p99_ms\":{:.3},\"last_p50_ms\":{:.3},\"last_p95_ms\":{:.3}",
+        pct_ms(&delay, 50),
+        pct_ms(&delay, 95),
+        pct_ms(&delay, 99),
+        pct_ms(&behind, 50),
+        pct_ms(&behind, 95),
+        pct_ms(&behind, 99),
+        pct_ms(&last, 50),
+        pct_ms(&last, 95),
+    )
+}
+
 #[inline]
 fn stamp_frag(dst: &mut [u8], fid: u32, fidx: u16, fcnt: u16, contrib_id: u32, send_us: u64) {
     if dst.len() >= 20 {
@@ -730,6 +791,7 @@ fn run_contrib_tx(args: &[String]) -> String {
     let encrypt = arg_u64(args, "--encrypt", 1) != 0;
     let use_gso = arg_u64(args, "--gso", 1) != 0;
     let workers = arg_u64(args, "--workers", 4).max(1).min(contribs.max(1) as u64) as usize;
+    let delay_stats = arg_u64(args, "--delay-stats", 0) != 0;
 
     let total_frames = (fps * secs) as usize;
     let frame_interval_us = 1_000_000u64 / fps.max(1);
@@ -793,8 +855,9 @@ fn run_contrib_tx(args: &[String]) -> String {
                             let fb = fbytes[i];
                             let fcnt = (fb / MTU) as u16;
                             let mut payload = vec![0u8; fb];
+                            let stamp_us = if delay_stats { wall_us() } else { now_us };
                             for fi in 0..fcnt as usize {
-                                stamp_frag(&mut payload[fi * MTU..(fi + 1) * MTU], fid, fi as u16, fcnt, c as u32, now_us);
+                                stamp_frag(&mut payload[fi * MTU..(fi + 1) * MTU], fid, fi as u16, fcnt, c as u32, stamp_us);
                             }
                             let _ = sessions[i].send_frame(now_us, fid, Priority::Idr, &payload);
                             next_fid[i] += 1;
@@ -868,10 +931,12 @@ fn run_aud_rx(args: &[String]) -> String {
     let fec = parse_fec(&arg_str(args, "--fec", "adaptive"));
     let encrypt = arg_u64(args, "--encrypt", 1) != 0;
     let workers = arg_u64(args, "--workers", 4).max(1).min(viewers.max(1) as u64) as usize;
+    let delay_stats = arg_u64(args, "--delay-stats", 0) != 0;
 
     let total_frames = (fps * secs) as usize;
     let u0 = read_proc_usage();
     let t0 = Instant::now();
+    let t0_wall_us = wall_us() as i64;
 
     struct WorkerStats {
         steady_tot: u64,
@@ -888,6 +953,7 @@ fn run_aud_rx(args: &[String]) -> String {
         heavy_jits: Vec<u64>,
         all_jits: Vec<u64>,
         join_lats_us: Vec<u64>,
+        dones: Vec<FrameDone>,
     }
 
     let worker_res: Vec<WorkerStats> = std::thread::scope(|sc| {
@@ -1095,6 +1161,7 @@ fn run_aud_rx(args: &[String]) -> String {
                     heavy_jits: Vec::new(),
                     all_jits: Vec::new(),
                     join_lats_us,
+                    dones: Vec::new(),
                 };
                 for k in 0..n {
                     let st = sessions[k].stats();
@@ -1109,6 +1176,9 @@ fn run_aud_rx(args: &[String]) -> String {
                             let d = frame_done[k][f] as i64 - frame_sts[k][f] as i64;
                             deltas.push(d);
                             min_d = min_d.min(d);
+                            if delay_stats && !is_churn[k] {
+                                ws.dones.push(FrameDone { contrib: exp_cid[k], frame: f as u32, done_us: frame_done[k][f], delay_us: d + t0_wall_us });
+                            }
                         }
                     }
                     ws.all_tot += total_frames as u64;
@@ -1154,6 +1224,7 @@ fn run_aud_rx(args: &[String]) -> String {
     let mut steady_jits = Vec::new();
     let mut heavy_jits = Vec::new();
     let mut join_lats = Vec::new();
+    let mut dones = Vec::new();
     for w in worker_res {
         steady_tot += w.steady_tot;
         steady_ok += w.steady_ok;
@@ -1169,6 +1240,7 @@ fn run_aud_rx(args: &[String]) -> String {
         steady_jits.extend(w.steady_jits);
         heavy_jits.extend(w.heavy_jits);
         join_lats.extend(w.join_lats_us);
+        dones.extend(w.dones);
     }
     let pct = |v: &mut Vec<u64>, p: usize| -> f64 {
         if v.is_empty() {
@@ -1184,8 +1256,9 @@ fn run_aud_rx(args: &[String]) -> String {
     let steady_p99 = pct(&mut steady_jits, 99);
     let heavy_p99 = pct(&mut heavy_jits, 99);
     let join_p99 = pct(&mut join_lats, 99);
+    let delay_json = if delay_stats { format!(",{}", delay_stats_json(dones)) } else { String::new() };
     format!(
-        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}}}",
+        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
         all_tot.saturating_sub(all_ok),
         steady_tot.saturating_sub(steady_ok),
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
@@ -1267,7 +1340,7 @@ struct ServerOpts {
 const MAX_DEFAULT_JOIN_WORKERS: usize = 4;
 
 /// `--shard-mode` when the option is not given.
-const DEFAULT_SHARD_MODE: &str = "striped";
+const DEFAULT_SHARD_MODE: &str = "split";
 
 /// Packets one flush may send after a batch or feedback, and from the
 /// timer sweep. With `--continue-capped 1` a flush that stops at its cap
@@ -2531,14 +2604,54 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
     (o, viewers)
 }
 
-/// Viewers to shards. `striped` (the default since the fan-out lab's F4:
-/// delivery 94.6% -> 99.99%, p99 230 -> 56 ms under skew) deals them out
-/// in turn. `contiguous` (`--shard-mode contiguous`, the old default) cuts
-/// the list into runs, which puts neighbours (in the lab: all the heavy,
-/// lossy viewers) on the same shards.
+/// Viewers to shards (`--shard-mode`).
+///
+/// - `split`, the default: every contributor's audience is cut into equal
+///   runs, one per shard. Each shard gets the same share of every stream, so
+///   the load is even whatever the streams' rates and audiences are, and a
+///   frame is sent to its audience by all shards at once. With the lab's
+///   uniform audiences this is exactly `contiguous`.
+/// - `contiguous`, the default up to d84e94a: the list of viewers is cut into
+///   runs. Neighbours share a shard, so a block of viewers of heavy streams
+///   overloads the shards it falls on (the lab's F4: 94.6% delivered).
+/// - `striped`: viewer `i` goes to shard `i % workers`. That spreads such a
+///   block (F4: 99.99%), but viewer `i` also watches stream `i % contribs`:
+///   when the two numbers share a factor, a stream's whole audience sits on
+///   a few shards (with 8 and 8 on a single one), which serve it one viewer
+///   after the other while the rest idle.
 fn assign_shards(viewers: &[ViewerSpec], workers: usize, shard_mode: &str) -> Vec<Vec<ViewerSpec>> {
     let total = viewers.len();
     let mut shard_viewers: Vec<Vec<ViewerSpec>> = (0..workers).map(|_| Vec::new()).collect();
+    if shard_mode == "split" {
+        let contribs = viewers.iter().map(|v| v.contrib_id + 1).max().unwrap_or(0);
+        let mut left: Vec<usize> = vec![0; contribs];
+        for v in viewers {
+            left[v.contrib_id] += 1;
+        }
+        // Per contributor: how many viewers each shard takes. What does not
+        // divide evenly goes to one shard after the other, across the
+        // contributors, so that shard sizes differ by one at most.
+        let mut next = 0;
+        let mut quota: Vec<Vec<usize>> = Vec::with_capacity(contribs);
+        for &n in &left {
+            let mut q = vec![n / workers; workers];
+            for _ in 0..n % workers {
+                q[next] += 1;
+                next = (next + 1) % workers;
+            }
+            quota.push(q);
+        }
+        let mut at = vec![0; contribs];
+        for v in viewers {
+            let c = v.contrib_id;
+            while quota[c][at[c]] == 0 {
+                at[c] += 1;
+            }
+            quota[c][at[c]] -= 1;
+            shard_viewers[at[c]].push(v.clone());
+        }
+        return shard_viewers;
+    }
     for (i, v) in viewers.iter().enumerate() {
         let w = if shard_mode == "striped" { i % workers } else { (i * workers) / total.max(1) };
         shard_viewers[w].push(v.clone());
@@ -3080,13 +3193,18 @@ mod tests {
     /// contrib-tx -> the server mode under test -> aud-rx, all in this
     /// process over loopback: the three roles exactly as the lab starts them.
     fn run_lab(lab: &Lab, server: fn(&[String]) -> String, extra: &str) -> LabOut {
+        run_lab_with(lab, server, extra, "")
+    }
+
+    /// `run_lab` with options for contrib-tx and aud-rx (`peers`) as well.
+    fn run_lab_with(lab: &Lab, server: fn(&[String]) -> String, extra: &str, peers: &str) -> LabOut {
         let Lab { contribs, viewers, shards, churn, rate_mbps, fps, secs } = *lab;
         let cbase = free_ports(contribs as u16);
         let vbase = free_ports(viewers as u16);
         let aud_args = argv(format!(
             "--listen-ip 127.0.0.1 --base-port {vbase} --viewers {viewers} --contribs {contribs} \
              --churn-viewers {churn} --churn-ms 250 --fps {fps} --secs {secs} --wait-s {} --rtt-ms 2 \
-             --latency-ms 200 --workers 2",
+             --latency-ms 200 --workers 2 {peers}",
             secs + 3
         ));
         let srv_args = argv(format!(
@@ -3097,7 +3215,7 @@ mod tests {
         ));
         let tx_args = argv(format!(
             "--dest-ip 127.0.0.1 --base-port {cbase} --contribs {contribs} --rate-mbps {rate_mbps} \
-             --fps {fps} --secs {secs} --rtt-ms 2 --workers 1"
+             --fps {fps} --secs {secs} --rtt-ms 2 --workers 1 {peers}"
         ));
         std::thread::scope(|sc| {
             let aud = sc.spawn(move || run_aud_rx(&aud_args));
@@ -3139,39 +3257,99 @@ mod tests {
     }
 
     #[test]
-    fn server_mio_contiguous_and_striped_shards_both_deliver() {
+    fn server_mio_delivers_with_every_shard_mode() {
         let lab = Lab::default();
-        for mode in ["contiguous", "striped"] {
+        for mode in ["contiguous", "striped", "split"] {
             let out = run_lab(&lab, run_server_mio, &format!("--shard-mode {mode}"));
             assert_eq!(jstr(&out.server, "shard_mode"), mode);
             assert_delivered(&out, &lab);
         }
     }
 
-    /// runtime-fanout-7: striped is the default, and it spreads a block of
-    /// neighbouring viewers (the lab's heavy ones are the first N) over
-    /// all shards where contiguous puts them on the first.
+    fn ids(shards: &[Vec<ViewerSpec>]) -> Vec<Vec<usize>> {
+        shards.iter().map(|sv| sv.iter().map(|v| v.id).collect()).collect()
+    }
+
+    /// runtime-fanout-7: the default assignment gives every shard an equal
+    /// part of every contributor's audience: even load when some streams are
+    /// heavy, and no stream left to a few shards. For uniform audiences it is
+    /// the old default, viewer for viewer.
     #[test]
-    fn striped_is_the_default_and_spreads_neighbours_over_the_shards() {
-        let args = argv("--contribs 4 --workers 4 --aud-groups 127.0.0.1:30000:64:2:80".into());
-        let (o, viewers) = parse_server_opts(&args, DEFAULT_SHARD_MODE);
-        assert_eq!(o.shard_mode, "striped");
-        let first_16_per_shard = |mode: &str| -> Vec<usize> {
-            assign_shards(&viewers, 4, mode).iter().map(|sv| sv.iter().filter(|v| v.id < 16).count()).collect()
+    fn the_default_assignment_splits_every_audience_evenly_over_the_shards() {
+        let viewers = |contribs: usize, n: usize, heavy: usize| {
+            let args = argv(format!("--contribs {contribs} --heavy-viewers {heavy} --aud-groups 127.0.0.1:10000:{n}:2:80"));
+            let (o, viewers) = parse_server_opts(&args, DEFAULT_SHARD_MODE);
+            assert_eq!(o.shard_mode, "split");
+            viewers
         };
-        assert_eq!(first_16_per_shard("striped"), vec![4, 4, 4, 4]);
-        assert_eq!(first_16_per_shard("contiguous"), vec![16, 0, 0, 0]);
-        for mode in ["striped", "contiguous"] {
-            let shards = assign_shards(&viewers, 4, mode);
-            assert_eq!(shards.iter().map(Vec::len).sum::<usize>(), 64);
-            assert!(shards.iter().all(|sv| sv.len() == 16), "{mode}");
+        // Per shard, how many viewers of each contributor.
+        let shares = |shards: &[Vec<ViewerSpec>], contribs: usize| -> Vec<Vec<usize>> {
+            shards.iter().map(|sv| (0..contribs).map(|c| sv.iter().filter(|v| v.contrib_id == c).count()).collect()).collect()
+        };
+
+        // The lab's uniform shapes: the old default exactly.
+        for (contribs, n, workers) in [(4, 256, 8), (8, 512, 8), (8, 1024, 8), (8, 2048, 8), (16, 512, 8), (4, 256, 4)] {
+            let vs = viewers(contribs, n, 0);
+            assert_eq!(ids(&assign_shards(&vs, workers, "split")), ids(&assign_shards(&vs, workers, "contiguous")), "{contribs} -> {n}");
         }
-        let (o, _) = parse_server_opts(&argv("--shard-mode contiguous".into()), DEFAULT_SHARD_MODE);
-        assert_eq!(o.shard_mode, "contiguous");
+        // Striped puts a stream's whole audience on one shard here.
+        let striped = shares(&assign_shards(&viewers(8, 1024, 0), 8, "striped"), 8);
+        assert_eq!(striped[3], [0, 0, 0, 128, 0, 0, 0, 0]);
+
+        // F4: the first 128 of 512 viewers watch the two heavy streams.
+        let f4 = viewers(8, 512, 128);
+        for sh in shares(&assign_shards(&f4, 8, "split"), 8) {
+            assert_eq!(sh, [8; 8]);
+        }
+        let heavy = |mode: &str| -> Vec<usize> { assign_shards(&f4, 8, mode).iter().map(|sv| sv.iter().filter(|v| v.id < 128).count()).collect() };
+        assert_eq!(heavy("contiguous"), [64, 64, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(heavy("split"), [16; 8]);
+
+        // Whatever the numbers: every viewer once, each audience and the
+        // shards even to within one viewer.
+        for (contribs, n, heavy, workers) in [(3, 100, 0, 7), (5, 3, 0, 4), (16, 33, 9, 8), (1, 10, 0, 3), (7, 500, 130, 6), (4, 0, 0, 4), (2, 9, 0, 1)] {
+            let vs = viewers(contribs, n, heavy);
+            let shards = assign_shards(&vs, workers, "split");
+            assert_eq!(shards.len(), workers);
+            let mut all: Vec<usize> = ids(&shards).concat();
+            all.sort_unstable();
+            assert_eq!(all, (0..n).collect::<Vec<_>>());
+            let spread = |v: Vec<usize>| v.iter().max().unwrap() - v.iter().min().unwrap();
+            assert!(spread(shards.iter().map(Vec::len).collect()) <= 1, "{contribs} {n} {heavy} {workers}");
+            let sh = shares(&shards, contribs);
+            for c in 0..contribs {
+                assert!(spread(sh.iter().map(|s| s[c]).collect()) <= 1, "contributor {c} of {contribs} {n} {heavy} {workers}");
+            }
+        }
         // And the server reports what it used.
         let lab = Lab::default();
         let out = run_lab(&lab, run_server_mio, "");
-        assert_eq!(jstr(&out.server, "shard_mode"), "striped");
+        assert_eq!(jstr(&out.server, "shard_mode"), "split");
+    }
+
+    /// `--delay-stats 1` adds the frames' age and the spread between a
+    /// frame's viewers to aud-rx's line; without it the line is what the lab
+    /// has always parsed.
+    #[test]
+    fn delay_stats_show_who_is_served_last() {
+        // Two frames of one stream: viewers 0, 2 and 5 ms behind the first,
+        // then 0 and 1 ms.
+        let done = |frame, done_us, delay_us| FrameDone { contrib: 1, frame, done_us, delay_us };
+        let line = delay_stats_json(vec![done(0, 12_000, 4_000), done(1, 51_000, 2_000), done(0, 10_000, 2_000), done(0, 15_000, 7_000), done(1, 50_000, 1_000)]);
+        let line = format!("{{{line}}}");
+        assert_eq!((jnum(&line, "delay_p50_ms"), jnum(&line, "delay_p99_ms")), (2.0, 7.0), "{line}");
+        assert_eq!((jnum(&line, "behind_p50_ms"), jnum(&line, "behind_p99_ms")), (1.0, 5.0), "{line}");
+        assert_eq!((jnum(&line, "last_p50_ms"), jnum(&line, "last_p95_ms")), (5.0, 5.0), "{line}");
+        assert_eq!(delay_stats_json(Vec::new()).matches("0.000").count(), 8);
+
+        let lab = Lab::default();
+        let out = run_lab(&lab, run_server_mio, "");
+        assert!(!out.aud.contains("delay_") && !out.aud.contains("behind_"), "{}", out.aud);
+        let out = run_lab_with(&lab, run_server_mio, "", "--delay-stats 1");
+        assert_delivered(&out, &lab);
+        let (d50, d99) = (jnum(&out.aud, "delay_p50_ms"), jnum(&out.aud, "delay_p99_ms"));
+        assert!(d50 > 0.0 && d50 < 5_000.0 && d99 >= d50, "one host, one clock: {}", out.aud);
+        assert!(jnum(&out.aud, "last_p50_ms") >= jnum(&out.aud, "behind_p50_ms"), "{}", out.aud);
     }
 
     /// Re-keying viewers get their new session whether the key exchange
