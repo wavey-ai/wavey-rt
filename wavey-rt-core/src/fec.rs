@@ -397,6 +397,23 @@ impl FecDecoder {
     ///
     /// Only worth calling for a session that receives media.
     pub fn warm_up(&mut self) {
+        // `new` allocates nothing (a send-only session never decodes), so the
+        // scratch capacities it used to reserve are created here.
+        if self.merge_scratch.capacity() < 32 {
+            self.merge_scratch.reserve(32);
+        }
+        if self.missing_scratch.capacity() < 32 {
+            self.missing_scratch.reserve(32);
+        }
+        if self.keys_scratch.capacity() < 32 {
+            self.keys_scratch.reserve(32);
+        }
+        if self.touched_scratch.capacity() < 16 {
+            self.touched_scratch.reserve(16);
+        }
+        if self.cascade_queue.capacity() < 16 {
+            self.cascade_queue.reserve(16);
+        }
         if self.fast_buf.capacity() < MAX_SYMBOL_LEN {
             self.fast_buf.reserve(MAX_SYMBOL_LEN);
         }

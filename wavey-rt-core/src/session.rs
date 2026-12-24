@@ -9,6 +9,7 @@
 use crate::crypto::{SessionCrypto, AEAD_TAG_LEN};
 use crate::fec::{encode_repair, seq_lt, FecDecoder, SourceMeta, MAX_PAYLOAD_LEN, MAX_SYMBOL_LEN};
 use crate::pacer::{Pacer, DEFAULT_QUANTUM_US};
+use crate::payload::SharedPayload;
 use crate::path::{PathManager, PathPolicy};
 use crate::rtt::{PlayoutClock, RttEstimator};
 use crate::wire::{
@@ -16,6 +17,7 @@ use crate::wire::{
     DEFAULT_MTU_PAYLOAD, MAX_FEEDBACK_NAKS, MEDIA_HDR_LEN,
 };
 use std::collections::VecDeque;
+use std::ops::Range;
 
 /// Default ring buffer slots (power of 2; holds ~680 ms at 160 Mbit/s or ~1.35 s at 80 Mbit/s).
 pub const DEFAULT_RING_SLOTS: usize = 16_384;
@@ -29,23 +31,38 @@ const CHUNK_SLOTS: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK_SLOTS - 1;
 const CHUNK_BYTES: usize = CHUNK_SLOTS * SLOT_STRIDE;
 
+/// Chunked payload slab for the receive ring.
+///
+/// `new` allocates nothing: the per-chunk tables are built by the first write
+/// (or `prealloc`), so a session that never receives media holds no slab state.
 struct SlabRing {
     chunks: Vec<Vec<u8>>,
     live: Vec<u16>,
     pool: Vec<Vec<u8>>,
+    n_chunks: usize,
 }
 
 impl SlabRing {
     fn new(slots: usize) -> Self {
-        let n_chunks = (slots >> CHUNK_SHIFT).max(1);
         Self {
-            chunks: vec![Vec::new(); n_chunks],
-            live: vec![0; n_chunks],
-            pool: Vec::with_capacity(64),
+            chunks: Vec::new(),
+            live: Vec::new(),
+            pool: Vec::new(),
+            n_chunks: (slots >> CHUNK_SHIFT).max(1),
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn init_tables(&mut self) {
+        self.chunks = vec![Vec::new(); self.n_chunks];
+        self.live = vec![0; self.n_chunks];
+    }
+
     fn prealloc(&mut self, max_chunks: usize) {
+        if self.chunks.is_empty() {
+            self.init_tables();
+        }
         let want = max_chunks.min(self.chunks.len());
         while self.pool.len() < want {
             self.pool.push(vec![0u8; CHUNK_BYTES]);
@@ -55,6 +72,9 @@ impl SlabRing {
     #[inline]
     fn prepare_slot_mut(&mut self, idx: usize, len: usize) -> &mut [u8] {
         let ci = idx >> CHUNK_SHIFT;
+        if self.chunks.is_empty() {
+            self.init_tables();
+        }
         if self.chunks[ci].is_empty() {
             self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
         }
@@ -70,6 +90,9 @@ impl SlabRing {
     #[inline]
     fn write(&mut self, idx: usize, data: &[u8], was_live: bool) {
         let ci = idx >> CHUNK_SHIFT;
+        if self.chunks.is_empty() {
+            self.init_tables();
+        }
         if self.chunks[ci].is_empty() {
             self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
         }
@@ -83,8 +106,11 @@ impl SlabRing {
     #[inline]
     fn release(&mut self, idx: usize) {
         let ci = idx >> CHUNK_SHIFT;
-        let rem = self.live[ci].saturating_sub(1);
-        self.live[ci] = rem;
+        let Some(live) = self.live.get_mut(ci) else {
+            return;
+        };
+        let rem = live.saturating_sub(1);
+        *live = rem;
         if rem == 0 && !self.chunks[ci].is_empty() {
             let buf = std::mem::take(&mut self.chunks[ci]);
             if self.pool.len() < 128 {
@@ -116,6 +142,17 @@ impl SlabRing {
 pub const MAX_DATAGRAM_LEN: usize = MEDIA_HDR_LEN + MAX_SYMBOL_LEN + AEAD_TAG_LEN;
 /// Full feedback cadence (µs).
 const FEEDBACK_INTERVAL_US: u64 = 10_000;
+/// An RTT echo for a packet last transmitted this long ago (µs) or longer is
+/// not a sample.
+const ECHO_MAX_RTT_US: u64 = 10_000_000;
+/// Shortest time (µs) age reclaim keeps an unacknowledged packet after its
+/// last transmission; see `Session::reclaim_send_by_age`.
+const SND_MIN_KEEP_US: u64 = 500_000;
+/// Control buffers `warm_up` parks: one feedback burst is at most 4 datagrams.
+const WARM_CTRL_BUFS: usize = 4;
+/// Capacity of a control buffer: the largest feedback datagram
+/// (header + 28 fixed + 64 NAK ranges + AEAD tag), so it never regrows.
+const CTRL_BUF_CAP: usize = COMMON_HDR_LEN + 28 + MAX_FEEDBACK_NAKS * 8 + AEAD_TAG_LEN;
 /// Fast feedback every N packets received.
 const FAST_FEEDBACK_PKTS: u32 = 64;
 /// Frame tail grace period before declaring trailing fragments missing (µs).
@@ -360,30 +397,114 @@ pub struct SessionStats {
     pub burst_fp8: u16,
 }
 
-/// A flat power-of-2 ring slot for the sender (payload lives in `snd_slab`).
+/// One sender ring slot: 32 bytes, two per cache line (was 48).
+///
+/// The payload bytes live either in the session's private chunk (`run == 0`,
+/// the copying API) or in a caller-owned [`SharedPayload`] described by a
+/// [`SharedRun`] (`run != 0`). Occupancy is not stored here: it is one bit per slot in [`SndRing::occ`], so
+/// a cumulative ACK clears whole 64-slot words without touching the slots.
+/// The fields the wire needs that used to be stored twice are derived:
+/// `payload_len == len()`, `timestamp_us == origin_us as u32`, and the old
+/// `rexmits` counter was only ever compared with zero, so it is one bit.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct SndSlot {
-    occupied: bool,
-    seq: u32,
-    data_len: u16,
-    meta: SourceMeta,
     origin_us: u64,
     last_tx_us: u64,
-    rexmits: u16,
-    rexmit_queued: bool,
+    seq: u32,
+    frame_id: u32,
+    frag_idx: u16,
+    frag_count: u16,
+    /// `data_len << 4 | priority << 2 | rexmit_queued << 1 | rexmitted`
+    /// (`data_len <= MAX_PAYLOAD_LEN = 1456` fits the 12 high bits).
+    bits: u16,
+    /// `0`: payload is in the private chunk. Otherwise `1 +` the cyclic tag of
+    /// the [`SharedRun`] that holds it (see [`SndRing::run_pos`]).
+    run: u16,
 }
 
+const _: () = assert!(std::mem::size_of::<SndSlot>() == 32);
+const _: () = assert!(MAX_PAYLOAD_LEN < (1 << 12));
+
 impl SndSlot {
-    fn empty() -> Self {
+    const EMPTY: Self = Self {
+        origin_us: 0,
+        last_tx_us: 0,
+        seq: 0,
+        frame_id: 0,
+        frag_idx: 0,
+        frag_count: 0,
+        bits: 0,
+        run: 0,
+    };
+    const REXMITTED: u16 = 1;
+    const REXMIT_QUEUED: u16 = 2;
+
+    /// A freshly queued, never transmitted source packet.
+    #[inline]
+    fn fresh(
+        seq: u32,
+        now_us: u64,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        len: usize,
+        priority: Priority,
+    ) -> Self {
         Self {
-            occupied: false,
-            seq: 0,
-            data_len: 0,
-            meta: SourceMeta::default(),
-            origin_us: 0,
+            origin_us: now_us,
             last_tx_us: 0,
-            rexmits: 0,
-            rexmit_queued: false,
+            seq,
+            frame_id,
+            frag_idx,
+            frag_count,
+            bits: ((len as u16) << 4) | ((priority as u16) << 2),
+            run: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        (self.bits >> 4) as usize
+    }
+
+    #[inline]
+    fn priority(&self) -> Priority {
+        Priority::from_bits((self.bits >> 2) as u8)
+    }
+
+    /// At least one retransmission (direct or coded) has covered this packet.
+    #[inline]
+    fn rexmitted(&self) -> bool {
+        self.bits & Self::REXMITTED != 0
+    }
+
+    #[inline]
+    fn mark_rexmitted(&mut self) {
+        self.bits |= Self::REXMITTED;
+    }
+
+    #[inline]
+    fn rexmit_queued(&self) -> bool {
+        self.bits & Self::REXMIT_QUEUED != 0
+    }
+
+    #[inline]
+    fn set_rexmit_queued(&mut self, queued: bool) {
+        self.bits = (self.bits & !Self::REXMIT_QUEUED) | ((queued as u16) << 1);
+    }
+
+    /// The coded-metadata view of this packet (what `SourceData` headers and
+    /// RLNC prefixes carry). `flags` is `priority.to_flags(false)`.
+    #[inline]
+    fn meta(&self) -> SourceMeta {
+        SourceMeta {
+            payload_len: self.len() as u16,
+            frame_id: self.frame_id,
+            frag_idx: self.frag_idx,
+            frag_count: self.frag_count,
+            timestamp_us: self.origin_us as u32,
+            flags: self.priority().to_flags(false),
         }
     }
 }
@@ -392,6 +513,490 @@ mod rcv_slot;
 use rcv_slot::{RcvSlot, Slot};
 #[cfg(test)]
 mod rx_tests;
+
+type SlotBlock = [SndSlot; CHUNK_SLOTS];
+type DataChunk = [u8; CHUNK_BYTES];
+
+/// Recycled slot blocks kept per session (2 KiB each).
+const SND_BLOCK_POOL_MAX: usize = 8;
+/// Recycled payload chunks kept per session (92 KiB each; same cap as `SlabRing`).
+const SND_DATA_POOL_MAX: usize = 128;
+
+/// Cyclic tag space for shared runs: a slot stores `tag + 1` in 16 bits.
+const RUN_TAGS: u32 = u16::MAX as u32;
+/// Most shared runs a session references at once. Beyond this (only reachable
+/// with a ring of more than 65,536 slots filled one buffer per packet) shared
+/// sends fall back to copying into the private chunk.
+const MAX_SHARED_RUNS: usize = RUN_TAGS as usize - 1;
+
+/// A run of consecutive sequence numbers whose payloads sit back to back in one
+/// shared buffer: packet `first_seq + i` starts at `base + i * stride`. Every
+/// packet but the last is exactly `stride` bytes, so a whole frame (or a batch
+/// of equal-sized units) costs one handle clone, not one per packet.
+struct SharedRun {
+    buf: SharedPayload,
+    base: usize,
+    stride: u32,
+    first_seq: u32,
+    last_seq: u32,
+    /// Every packet so far is exactly `stride` long (another may be appended).
+    full: bool,
+}
+
+/// Last transmission times of packets that age reclaim released while an RTT
+/// echo could still name them (see `Session::reclaim_send_by_age`).
+///
+/// Stored as runs of consecutive sequence numbers that left at the same
+/// instant, 16 bytes a run: a burst flushed in one call is one entry. Empty,
+/// and never allocated, unless a peer has stayed silent past the keep time.
+struct EchoMemo {
+    /// `(first_seq, packets, tx_us)`, ascending in sequence.
+    runs: VecDeque<(u32, u32, u64)>,
+}
+
+impl EchoMemo {
+    const fn new() -> Self {
+        Self {
+            runs: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Packets remembered.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.runs.iter().map(|r| r.1 as usize).sum()
+    }
+
+    /// Records that `seq` last left at `tx_us`. Sequence numbers arrive in
+    /// ascending order. Nothing `span` or more sequence numbers older than
+    /// `seq` is kept: the ring could not have held both.
+    fn push(&mut self, seq: u32, tx_us: u64, span: u32) {
+        while let Some(&mut (first, ref mut n, _)) = self.runs.front_mut() {
+            let behind = seq.wrapping_sub(first);
+            if behind < span {
+                break;
+            }
+            // Keep the part of the run that is still within `span` of `seq`.
+            let drop = (behind - span + 1).min(*n);
+            if drop < *n {
+                *n -= drop;
+                self.runs.front_mut().unwrap().0 = first.wrapping_add(drop);
+                break;
+            }
+            self.runs.pop_front();
+        }
+        match self.runs.back_mut() {
+            Some((first, n, tx)) if *tx == tx_us && first.wrapping_add(*n) == seq => *n += 1,
+            _ => self.runs.push_back((seq, 1, tx_us)),
+        }
+    }
+
+    /// When `seq` last left, if it is remembered.
+    fn tx_us(&self, seq: u32) -> Option<u64> {
+        let front = self.runs.front()?.0;
+        let off = seq.wrapping_sub(front);
+        // The last run that starts at or before `seq`.
+        let after = self.runs.partition_point(|r| r.0.wrapping_sub(front) <= off);
+        let &(first, n, tx_us) = self.runs.get(after.checked_sub(1)?)?;
+        (seq.wrapping_sub(first) < n).then_some(tx_us)
+    }
+
+    /// Forgets every packet below `floor` (they have been acknowledged).
+    fn drop_below(&mut self, floor: u32) {
+        while let Some(&(first, n, _)) = self.runs.front() {
+            if !seq_lt(first, floor) {
+                break;
+            }
+            let acked = floor.wrapping_sub(first);
+            if acked < n {
+                let front = self.runs.front_mut().unwrap();
+                front.0 = floor;
+                front.1 = n - acked;
+                break;
+            }
+            self.runs.pop_front();
+        }
+    }
+
+    /// Forgets packets that left `max_age_us` or longer before `now_us`.
+    fn expire(&mut self, now_us: u64, max_age_us: u64) {
+        while self
+            .runs
+            .front()
+            .is_some_and(|r| now_us.saturating_sub(r.2) >= max_age_us)
+        {
+            self.runs.pop_front();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.runs.clear();
+    }
+
+    /// When the most recently remembered packet left.
+    fn newest_tx_us(&self) -> Option<u64> {
+        self.runs.back().map(|r| r.2)
+    }
+}
+
+/// Storage for one 64-slot span of the send ring. Both halves are absent while
+/// no slot of the span is occupied.
+#[derive(Default)]
+struct SndChunk {
+    slots: Option<Box<SlotBlock>>,
+    /// Private payload bytes (`SLOT_STRIDE` per slot); absent while every
+    /// occupied slot of the span references a shared buffer.
+    data: Option<Box<DataChunk>>,
+}
+
+/// The sender's slot ring, chunked so memory follows the live window.
+///
+/// The ring used to be one flat `Vec<SndSlot>` of `ring_slots` entries that was
+/// written in full at first use (393 KiB at 8,192 slots, 1.5 MiB at 32,768) and
+/// stayed resident for the life of the session. Now the session holds a table
+/// of one word of occupancy bits plus two pointers per 64 slots (3 KiB at
+/// 8,192 slots), and 2 KiB slot blocks plus 92 KiB payload chunks exist only
+/// for spans that hold unacknowledged packets. A span whose last packet is
+/// acknowledged or reclaimed returns both to small per-session pools.
+struct SndRing {
+    /// One bit per slot; `occ[c] != 0` implies `chunks[c].slots.is_some()`.
+    occ: Vec<u64>,
+    chunks: Vec<SndChunk>,
+    // Boxed on purpose: blocks move between the table and the pool by pointer.
+    #[allow(clippy::vec_box)]
+    block_pool: Vec<Box<SlotBlock>>,
+    data_pool: Vec<Box<DataChunk>>,
+    /// Shared buffers referenced by live slots, in sequence order.
+    runs: VecDeque<SharedRun>,
+    /// Cyclic tag (`0..RUN_TAGS`) of `runs.front()`.
+    run_front_tag: u16,
+}
+
+impl SndRing {
+    const fn new() -> Self {
+        Self {
+            occ: Vec::new(),
+            chunks: Vec::new(),
+            block_pool: Vec::new(),
+            data_pool: Vec::new(),
+            runs: VecDeque::new(),
+            run_front_tag: 0,
+        }
+    }
+
+    #[inline]
+    fn is_init(&self) -> bool {
+        !self.occ.is_empty()
+    }
+
+    /// Builds the per-span tables for a ring of `slots` (a power of two >= 64).
+    #[cold]
+    fn init(&mut self, slots: usize) {
+        let n_chunks = (slots >> CHUNK_SHIFT).max(1);
+        self.occ = vec![0; n_chunks];
+        self.chunks = Vec::with_capacity(n_chunks);
+        self.chunks.resize_with(n_chunks, SndChunk::default);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_data_chunk() -> Box<DataChunk> {
+        // Zeroed heap allocation (never built on the stack).
+        match vec![0u8; CHUNK_BYTES].into_boxed_slice().try_into() {
+            Ok(chunk) => chunk,
+            Err(_) => unreachable!("chunk length is CHUNK_BYTES"),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_block() -> Box<SlotBlock> {
+        Box::new([SndSlot::EMPTY; CHUNK_SLOTS])
+    }
+
+    /// Parks up to `max_chunks` payload chunks and the slot blocks a full
+    /// block pool holds, so the first sends do not allocate. Both pool
+    /// vectors get their final capacity here: taking storage back from a
+    /// released span must not allocate either.
+    fn prealloc(&mut self, max_chunks: usize) {
+        let spans = self.chunks.len();
+        self.data_pool
+            .reserve(spans.min(SND_DATA_POOL_MAX).saturating_sub(self.data_pool.len()));
+        while self.data_pool.len() < max_chunks.min(spans) {
+            self.data_pool.push(Self::new_data_chunk());
+        }
+        self.block_pool
+            .reserve(SND_BLOCK_POOL_MAX.saturating_sub(self.block_pool.len()));
+        while self.block_pool.len() < SND_BLOCK_POOL_MAX.min(spans) {
+            self.block_pool.push(Self::new_block());
+        }
+    }
+
+    #[inline]
+    fn occupied(&self, idx: usize) -> bool {
+        self.occ
+            .get(idx >> CHUNK_SHIFT)
+            .is_some_and(|w| (w >> (idx & CHUNK_MASK)) & 1 != 0)
+    }
+
+    /// The slot at ring index `idx`, if it holds an unacknowledged packet.
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&SndSlot> {
+        if !self.occupied(idx) {
+            return None;
+        }
+        let block = self.chunks[idx >> CHUNK_SHIFT].slots.as_deref()?;
+        Some(&block[idx & CHUNK_MASK])
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> Option<&mut SndSlot> {
+        if !self.occupied(idx) {
+            return None;
+        }
+        let block = self.chunks[idx >> CHUNK_SHIFT].slots.as_deref_mut()?;
+        Some(&mut block[idx & CHUNK_MASK])
+    }
+
+    /// Stores `slot` at `idx` with its payload copied into the private chunk.
+    #[inline]
+    fn put_copy(&mut self, idx: usize, slot: SndSlot, payload: &[u8]) {
+        let ci = idx >> CHUNK_SHIFT;
+        let si = idx & CHUNK_MASK;
+        let block_pool = &mut self.block_pool;
+        let data_pool = &mut self.data_pool;
+        let chunk = &mut self.chunks[ci];
+        let data = chunk
+            .data
+            .get_or_insert_with(|| data_pool.pop().unwrap_or_else(Self::new_data_chunk));
+        let off = si * SLOT_STRIDE;
+        data[off..off + payload.len()].copy_from_slice(payload);
+        let block = chunk
+            .slots
+            .get_or_insert_with(|| block_pool.pop().unwrap_or_else(Self::new_block));
+        block[si] = slot;
+        self.occ[ci] |= 1u64 << si;
+    }
+
+    /// Stores `slot` at `idx`; its payload stays in the shared run it names.
+    #[inline]
+    fn put_shared(&mut self, idx: usize, slot: SndSlot) {
+        let ci = idx >> CHUNK_SHIFT;
+        let si = idx & CHUNK_MASK;
+        let block_pool = &mut self.block_pool;
+        let block = self.chunks[ci]
+            .slots
+            .get_or_insert_with(|| block_pool.pop().unwrap_or_else(Self::new_block));
+        block[si] = slot;
+        self.occ[ci] |= 1u64 << si;
+    }
+
+    /// The private payload bytes of the occupied slot at `idx`.
+    #[inline]
+    fn payload(&self, idx: usize, len: usize) -> Option<&[u8]> {
+        let data = self.chunks.get(idx >> CHUNK_SHIFT)?.data.as_deref()?;
+        let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
+        data.get(off..off + len)
+    }
+
+    /// The payload of the occupied slot at `idx`, wherever it lives. `run`,
+    /// `seq` and `len` are that slot's fields.
+    #[inline]
+    fn payload_of(&self, idx: usize, run: u16, seq: u32, len: usize) -> Option<&[u8]> {
+        if run == 0 {
+            self.payload(idx, len)
+        } else {
+            self.shared_payload(run, seq, len)
+        }
+    }
+
+    /// Position in `runs` of the run a slot's `run` field (`tag + 1`) names.
+    #[inline]
+    fn run_pos(&self, run: u16) -> usize {
+        let tag = run as u32 - 1;
+        let front = self.run_front_tag as u32;
+        (if tag >= front {
+            tag - front
+        } else {
+            tag + RUN_TAGS - front
+        }) as usize
+    }
+
+    #[inline]
+    fn shared_payload(&self, run: u16, seq: u32, len: usize) -> Option<&[u8]> {
+        let r = self.runs.get(self.run_pos(run))?;
+        let n = seq.wrapping_sub(r.first_seq);
+        if n > r.last_seq.wrapping_sub(r.first_seq) {
+            return None;
+        }
+        let off = r.base + n as usize * r.stride as usize;
+        r.buf.as_slice().get(off..off + len)
+    }
+
+    /// The slot `run` value for a run pushed at the back of `runs` now.
+    #[inline]
+    fn back_run_field(&self, pos: usize) -> u16 {
+        ((self.run_front_tag as u32 + pos as u32) % RUN_TAGS) as u16 + 1
+    }
+
+    /// Opens a run for `count >= 1` packets starting at `first_seq`, laid out
+    /// `stride` bytes apart from `base` in `buf`. `None` when the run table is
+    /// full (the caller then copies instead).
+    #[inline]
+    fn open_run(
+        &mut self,
+        buf: &SharedPayload,
+        base: usize,
+        stride: usize,
+        first_seq: u32,
+        count: u32,
+        full: bool,
+    ) -> Option<u16> {
+        if self.runs.len() >= MAX_SHARED_RUNS {
+            return None;
+        }
+        let field = self.back_run_field(self.runs.len());
+        self.runs.push_back(SharedRun {
+            buf: buf.clone(),
+            base,
+            stride: stride as u32,
+            first_seq,
+            last_seq: first_seq.wrapping_add(count - 1),
+            full,
+        });
+        Some(field)
+    }
+
+    /// The run for one unit at `seq` holding `buf[start..start + len]`:
+    /// extends the newest run when the unit continues it (same handle, next
+    /// sequence, next offset, no longer than the stride), else opens a run.
+    #[inline]
+    fn run_for_unit(
+        &mut self,
+        seq: u32,
+        buf: &SharedPayload,
+        start: usize,
+        len: usize,
+    ) -> Option<u16> {
+        if let Some(back) = self.runs.back_mut() {
+            let n = seq.wrapping_sub(back.first_seq) as usize;
+            if back.full
+                && back.last_seq.wrapping_add(1) == seq
+                && len <= back.stride as usize
+                && start == back.base + n * back.stride as usize
+                && SharedPayload::ptr_eq(&back.buf, buf)
+            {
+                back.last_seq = seq;
+                back.full = len == back.stride as usize;
+                return Some(self.back_run_field(self.runs.len() - 1));
+            }
+        }
+        self.open_run(buf, start, len, seq, 1, true)
+    }
+
+    /// Drops the handles of runs wholly below the ring floor `snd_first`.
+    #[inline]
+    fn release_runs(&mut self, snd_first: u32) {
+        while let Some(front) = self.runs.front() {
+            if !seq_lt(front.last_seq, snd_first) {
+                break;
+            }
+            self.runs.pop_front();
+            self.run_front_tag = ((self.run_front_tag as u32 + 1) % RUN_TAGS) as u16;
+        }
+    }
+
+    /// Returns a span's storage to the pools once its last slot is released.
+    #[inline]
+    fn recycle(&mut self, ci: usize) {
+        let chunk = &mut self.chunks[ci];
+        if let Some(block) = chunk.slots.take() {
+            if self.block_pool.len() < SND_BLOCK_POOL_MAX {
+                self.block_pool.push(block);
+            }
+        }
+        if let Some(data) = chunk.data.take() {
+            if self.data_pool.len() < SND_DATA_POOL_MAX {
+                self.data_pool.push(data);
+            }
+        }
+    }
+
+    /// Releases the slot at `idx` (no-op when it is not occupied).
+    #[inline]
+    fn clear(&mut self, idx: usize) {
+        let ci = idx >> CHUNK_SHIFT;
+        let Some(&word) = self.occ.get(ci) else {
+            return;
+        };
+        let bit = 1u64 << (idx & CHUNK_MASK);
+        if word & bit != 0 {
+            let left = word & !bit;
+            self.occ[ci] = left;
+            if left == 0 {
+                self.recycle(ci);
+            }
+        }
+    }
+
+    /// Releases the `count` consecutive slots starting at ring index
+    /// `first_idx` (wrapping at `mask + 1`): one word operation per 64 slots.
+    #[inline]
+    fn clear_range(&mut self, first_idx: usize, count: usize, mask: usize) {
+        let mut idx = first_idx & mask;
+        let mut left = count;
+        while left > 0 {
+            let ci = idx >> CHUNK_SHIFT;
+            let si = idx & CHUNK_MASK;
+            let n = (CHUNK_SLOTS - si).min(left);
+            let bits = (u64::MAX >> (CHUNK_SLOTS - n)) << si;
+            let word = self.occ[ci];
+            if word & bits != 0 {
+                let rest = word & !bits;
+                self.occ[ci] = rest;
+                if rest == 0 {
+                    self.recycle(ci);
+                }
+            }
+            idx = (idx + n) & mask;
+            left -= n;
+        }
+    }
+}
+
+/// The offsets `off` in `0..span` for which sequence `lo + off` lies in the
+/// send window `[snd_first, snd_first + in_window)`, as one ascending range.
+///
+/// Equivalent to testing `!seq_lt(seq, snd_first) && seq_lt(seq, snd_next_new)`
+/// for every offset (`in_window` is at most the ring size, far below 2^31, and
+/// `span` at most 2048, so the range meets the window in a single piece), but
+/// the cost is the overlap, not the span: a feedback datagram can name 64
+/// ranges of 2048 sequences that are nowhere near the window.
+#[inline]
+fn nak_offsets_in_window(lo: u32, span: u32, snd_first: u32, in_window: u32) -> Range<u32> {
+    let ahead = lo.wrapping_sub(snd_first);
+    if ahead < in_window {
+        // The range starts inside the window.
+        0..span.min(in_window - ahead)
+    } else {
+        // It starts before the floor (or beyond the window): skip to the floor.
+        let skip = snd_first.wrapping_sub(lo);
+        if skip >= span {
+            0..0
+        } else {
+            skip..span.min(skip + in_window)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tx_tests.rs"]
+mod tx_tests;
 
 /// Pending coded repair job on the sender.
 #[derive(Clone, Copy, Debug)]
@@ -420,12 +1025,21 @@ pub struct Session {
 
     // ----- Sender state -----
     ring_slots: usize,
-    snd_ring: Vec<SndSlot>,
-    snd_slab: SlabRing,
+    snd: SndRing,
     snd_mask: usize,
     snd_first: u32,
     snd_next_new: u32,
     snd_next_seq: u32,
+    /// Earliest time the oldest sent packet can age out of the ring without
+    /// an acknowledgement; see `reclaim_send_by_age`.
+    snd_reclaim_at_us: u64,
+    /// Sequence numbers just below `snd_first` that age reclaim released and
+    /// that ring-full reclaim alone would still hold: they still count
+    /// against the ring's capacity. Zero unless the peer has been silent for
+    /// longer than the keep time; see `reclaim_send_by_age`.
+    snd_aged: u32,
+    /// When those packets last left, for RTT echoes that may still name them.
+    snd_echo_memo: EchoMemo,
     /// Direct ARQ retransmit queue `(due_us, seq, priority)`.
     snd_rexmit: VecDeque<(u64, u32, Priority)>,
     /// Last-chance copy queue `(due_us, seq, priority)`.
@@ -552,16 +1166,18 @@ impl Session {
             duplicate: (0, Vec::new()),
             stats: SessionStats::default(),
             ring_slots: slots,
-            snd_ring: Vec::new(),
-            snd_slab: SlabRing::new(slots),
+            snd: SndRing::new(),
             snd_mask: slots - 1,
             snd_first: 0,
             snd_next_new: 0,
             snd_next_seq: 0,
-            snd_rexmit: VecDeque::with_capacity(128),
-            snd_copies: VecDeque::with_capacity(128),
-            snd_reactive_repairs: VecDeque::with_capacity(32),
-            snd_proactive_repairs: VecDeque::with_capacity(64),
+            snd_reclaim_at_us: 0,
+            snd_aged: 0,
+            snd_echo_memo: EchoMemo::new(),
+            snd_rexmit: VecDeque::new(),
+            snd_copies: VecDeque::new(),
+            snd_reactive_repairs: VecDeque::new(),
+            snd_proactive_repairs: VecDeque::new(),
             fec_credit: 0,
             repair_seed: 1,
             repair_pkt_seq: 1,
@@ -588,14 +1204,14 @@ impl Session {
             holes_due_iv: 0,
             holes_due_min_rtt: 0,
             holes_due_rw: 0,
-            nak_copies: VecDeque::with_capacity(128),
+            nak_copies: VecDeque::new(),
             expected_tail_seq: 0,
             tail_armed: false,
             tail_deadline_us: u64::MAX,
             fec_dec: FecDecoder::new(),
             last_proactive_repair_us: 0,
             proactive_repair_gap_us: 2_000,
-            eligible_scratch: Vec::with_capacity(64),
+            eligible_scratch: Vec::new(),
             rcv_unwrap_base_seq: 0,
             rcv_unwrap_base_u64: 1u64 << 32,
             next_fb_us: FEEDBACK_INTERVAL_US,
@@ -612,44 +1228,109 @@ impl Session {
             clean_windows: 0,
             rcv_loss_ppm: 0,
             rcv_burst_fp8: 256,
-            pending_fec_losses: VecDeque::with_capacity(64),
+            pending_fec_losses: VecDeque::new(),
             observed_reorder_us: 0,
             recent_reorder_max_us: 0,
             last_reorder_decay_us: 0,
-            ctrl_queue: VecDeque::with_capacity(16),
-            ctrl_spare: Vec::with_capacity(16),
+            ctrl_queue: VecDeque::new(),
+            ctrl_spare: Vec::new(),
             last_rtt_sync_us: 0,
             rtt_sync_pending: false,
-            naks_scratch: Vec::with_capacity(MAX_FEEDBACK_NAKS),
-            fec_recovered_meta: Vec::with_capacity(16),
-            fec_recovered_slab: Vec::with_capacity(4 * MAX_PAYLOAD_LEN),
+            naks_scratch: Vec::new(),
+            fec_recovered_meta: Vec::new(),
+            fec_recovered_slab: Vec::new(),
         }
     }
 
-    /// Pre-warms lightweight control and FEC buffers without blocking the I/O
-    /// thread on huge per-slot `snd_ring`/`rcv_ring` allocations (ring slot
-    /// payload buffers allocate lazily on first use, cutting accept latency
-    /// from ~300 ms to <1 ms and halving unidirectional connection memory).
+    /// Pre-warms the few control-packet buffers both directions use.
+    ///
+    /// `Session::new` allocates nothing for either direction and this call adds
+    /// about 2.5 KiB, so a session costs the same whether it will send, receive
+    /// or both. Everything direction-specific is created when that direction
+    /// is first used: the first send builds the slot tables and the
+    /// retransmit and repair queues, and the first media datagram received
+    /// builds the receive ring and the loss-recovery scratch (the FEC
+    /// decoder's equation pool, NAK and recovery buffers), so neither a NAK
+    /// nor a repair is the first to allocate them. Callers that would rather
+    /// pay before the first packet than on it (benchmarks, latency-critical
+    /// single streams) call [`prealloc_tx`](Self::prealloc_tx) and/or
+    /// [`prealloc_rx`](Self::prealloc_rx).
     pub fn warm_up(&mut self) {
-        self.fec_dec.warm_up();
-        while self.ctrl_spare.len() < 16 {
-            self.ctrl_spare.push(Vec::with_capacity(512));
+        if self.ctrl_queue.capacity() < WARM_CTRL_BUFS {
+            self.ctrl_queue.reserve(WARM_CTRL_BUFS);
+        }
+        while self.ctrl_spare.len() < WARM_CTRL_BUFS {
+            self.ctrl_spare.push(Vec::with_capacity(CTRL_BUF_CAP));
         }
     }
 
     #[inline]
     fn ensure_snd_init(&mut self) {
-        if self.snd_ring.is_empty() {
-            self.snd_ring.resize_with(self.ring_slots, SndSlot::empty);
+        if !self.snd.is_init() {
+            self.init_snd();
+        }
+    }
+
+    /// First use of the send direction: slot tables plus small queues, so the
+    /// first NAK or repair of a stream does not allocate in the recovery path.
+    #[cold]
+    #[inline(never)]
+    fn init_snd(&mut self) {
+        self.snd.init(self.ring_slots);
+        self.reserve_snd_queues(16);
+    }
+
+    fn reserve_snd_queues(&mut self, n: usize) {
+        self.snd_rexmit.reserve(n);
+        self.snd_copies.reserve(n);
+        self.snd_reactive_repairs.reserve(n);
+        self.snd_proactive_repairs.reserve(n);
+        self.eligible_scratch.reserve(n);
+    }
+
+    /// Reserves the receive-only scratch (NAK queues, FEC recovery buffers and
+    /// the decoder's equation pool) that `Session::new` used to allocate for
+    /// every session. Idempotent; meant for the first use of the receive
+    /// direction so the loss-recovery path itself never allocates.
+    #[cold]
+    #[inline(never)]
+    fn reserve_rcv_scratch(&mut self) {
+        self.fec_dec.warm_up();
+        // Room for 64 simultaneous holes, so the hole table does not grow
+        // (five reallocations from empty) inside the first loss bursts.
+        self.holes.reserve(PREALLOC_HOLES);
+        if self.nak_copies.capacity() < 128 {
+            self.nak_copies.reserve(128);
+        }
+        if self.pending_fec_losses.capacity() < 64 {
+            self.pending_fec_losses.reserve(64);
+        }
+        if self.naks_scratch.capacity() < MAX_FEEDBACK_NAKS {
+            self.naks_scratch.reserve(MAX_FEEDBACK_NAKS);
+        }
+        if self.fec_recovered_meta.capacity() < 16 {
+            self.fec_recovered_meta.reserve(16);
+        }
+        if self.fec_recovered_slab.capacity() < 4 * MAX_PAYLOAD_LEN {
+            self.fec_recovered_slab.reserve(4 * MAX_PAYLOAD_LEN);
         }
     }
 
     #[inline]
     fn ensure_rcv_init(&mut self) {
+        // First media datagram of a session that was not preallocated: take
+        // the loss-recovery scratch now, not at the first loss. (The same
+        // condition as below, so the usual path still tests it once.)
+        if self.rcv_ring.is_empty() {
+            self.reserve_rcv_scratch();
+        }
         if self.rcv_ring.is_empty() {
             // Zeroed, untouched memory: pages become resident as sequence
             // numbers reach them, not at the first packet.
             self.rcv_ring = rcv_slot::zeroed_ring(self.ring_slots);
+            // The FEC credit table: capacity only (never zero-filled), so the
+            // first recovery does not call the allocator.
+            self.reserve_fec_detected();
         }
     }
 
@@ -664,17 +1345,23 @@ impl Session {
         }
     }
 
+    /// Creates the send direction's state now instead of at the first send:
+    /// slot tables, four parked payload chunks (256 packets) with eight
+    /// parked slot blocks (512 packets, 16 KiB), and queues large enough for
+    /// a heavy NAK burst. A window of up to 193 packets then costs no
+    /// allocation from the first frame on; beyond four spans each further
+    /// span takes one payload chunk (once: released spans are recycled).
     pub fn prealloc_tx(&mut self) {
         self.ensure_snd_init();
-        self.snd_slab.prealloc(4);
+        self.reserve_snd_queues(128);
+        self.snd.prealloc(4);
     }
 
     /// Takes, ahead of the first datagram, the memory a receiver otherwise
     /// takes on first use: the receive ring, four payload chunks (256
     /// packets), the FEC decoder's rows, the FEC loss-credit table, room for
-    /// 64 simultaneous holes, the NAK-copy queue and, unless
-    /// [`warm_up`](Self::warm_up) already made control buffers, eight
-    /// feedback buffers. The credit table is reserved, not written, so it
+    /// 64 simultaneous holes, the NAK-copy queue and eight feedback buffers
+    /// (counting any that [`warm_up`](Self::warm_up) already made). The credit table is reserved, not written, so it
     /// costs address space until used; the ring and the chunks are zeroed
     /// memory, which is untouched where the allocator hands out fresh pages.
     /// Optional: without it the same memory is taken on first use.
@@ -682,11 +1369,10 @@ impl Session {
     /// What can still allocate on the receive path afterwards: a payload
     /// chunk (92 KiB) whenever more chunks are in use than ever before, the
     /// hole table beyond 64 holes at once, the deferred FEC-credit queue
-    /// beyond 64 entries (reordering paths only), the FEC decoder when a
-    /// repair cannot be solved at once and is kept as an equation, and a
-    /// 512-byte control buffer from `warm_up` the first time it carries a
-    /// feedback with more than 56 NAK ranges (58 without encryption).
+    /// beyond 64 entries (reordering paths only), and the FEC decoder when a
+    /// repair cannot be solved at once and is kept as an equation.
     pub fn prealloc_rx(&mut self) {
+        self.reserve_rcv_scratch();
         self.ensure_rcv_init();
         self.rcv_slab.prealloc(4);
         self.fec_dec.warm_up();
@@ -695,6 +1381,11 @@ impl Session {
         // `emit_feedback` stops queueing copies at 256.
         self.nak_copies
             .reserve(256usize.saturating_sub(self.nak_copies.len()));
+        // The control queue itself (`Session::new` allocates nothing, so
+        // without `warm_up` the first queued feedback would grow it).
+        if self.ctrl_queue.capacity() < 8 {
+            self.ctrl_queue.reserve(8);
+        }
         // Sized for the largest feedback (64 NAK ranges and a tag).
         while self.ctrl_spare.len() < 8 {
             self.ctrl_spare
@@ -742,9 +1433,18 @@ impl Session {
         &self.cfg
     }
 
+    /// Changes the latency bound (µs; 0 for none) in both directions.
+    ///
+    /// On the send side the new bound applies to packets still held. Packets
+    /// the peer left unacknowledged for so long under the earlier bound that
+    /// their storage was already released stay released: a larger bound does
+    /// not bring them back for a tail-loss probe or a repair window.
     pub fn set_latency_us(&mut self, us: u64) {
         self.cfg.latency_us = us;
         self.playout.set_latency_us(us);
+        // The age-reclaim deadline was computed for the old latency (never,
+        // if there was none): have the next send or timer work it out again.
+        self.snd_reclaim_at_us = 0;
     }
 
     pub fn paths_mut(&mut self) -> &mut PathManager {
@@ -776,23 +1476,24 @@ impl Session {
         payload: &[u8],
     ) -> Option<usize> {
         self.ensure_snd_init();
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
         let mtu = self.cfg.max_payload;
         let frag_count = payload.len().max(1).div_ceil(mtu);
         if frag_count > u16::MAX as usize {
             return None;
         }
-        let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
-        if used + frag_count >= self.snd_ring.len() {
+        let used = self.snd_used();
+        if used + frag_count >= self.ring_slots {
             // Reclaim any packets older than 2x latency before refusing.
             self.reclaim_expired_send(now_us);
             let used2 = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
-            if used2 + frag_count >= self.snd_ring.len() {
+            if used2 + frag_count >= self.ring_slots {
                 return None;
             }
         }
 
-        let flags = priority.to_flags(false);
-        let ts32 = now_us as u32;
         for frag_idx in 0..frag_count {
             let start = frag_idx * mtu;
             let end = (start + mtu).min(payload.len());
@@ -801,24 +1502,16 @@ impl Session {
             self.snd_next_seq = seq.wrapping_add(1);
 
             let idx = (seq as usize) & self.snd_mask;
-            let slot = &mut self.snd_ring[idx];
-            let was_live = slot.occupied;
-            self.snd_slab.write(idx, chunk, was_live);
-            slot.occupied = true;
-            slot.seq = seq;
-            slot.data_len = chunk.len() as u16;
-            slot.origin_us = now_us;
-            slot.last_tx_us = 0;
-            slot.rexmits = 0;
-            slot.rexmit_queued = false;
-            slot.meta = SourceMeta {
-                payload_len: chunk.len() as u16,
+            let slot = SndSlot::fresh(
+                seq,
+                now_us,
                 frame_id,
-                frag_idx: frag_idx as u16,
-                frag_count: frag_count as u16,
-                timestamp_us: ts32,
-                flags,
-            };
+                frag_idx as u16,
+                frag_count as u16,
+                chunk.len(),
+                priority,
+            );
+            self.snd.put_copy(idx, slot, chunk);
         }
         Some(frag_count)
     }
@@ -849,62 +1542,415 @@ impl Session {
         payload: &[u8],
     ) -> Result<u32, SendError> {
         self.ensure_snd_init();
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
         if payload.len() > self.cfg.max_payload {
             return Err(SendError::TooLarge);
         }
         if frag_idx >= frag_count {
             return Err(SendError::InvalidFragment);
         }
-        let used = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
-        if used + 1 >= self.snd_ring.len() {
+        let used = self.snd_used();
+        if used + 1 >= self.ring_slots {
             self.reclaim_expired_send(now_us);
-            if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.snd_ring.len() {
+            if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.ring_slots {
                 return Err(SendError::Full);
             }
         }
         let seq = self.snd_next_seq;
         self.snd_next_seq = seq.wrapping_add(1);
         let idx = (seq as usize) & self.snd_mask;
-        let plen = payload.len();
-        let slot = &mut self.snd_ring[idx];
-        let was_live = slot.occupied;
-        self.snd_slab.write(idx, payload, was_live);
-        slot.occupied = true;
-        slot.seq = seq;
-        slot.data_len = plen as u16;
-        slot.origin_us = now_us;
-        slot.last_tx_us = 0;
-        slot.rexmits = 0;
-        slot.rexmit_queued = false;
-        slot.meta = SourceMeta {
-            payload_len: plen as u16,
+        let slot = SndSlot::fresh(
+            seq,
+            now_us,
             frame_id,
             frag_idx,
             frag_count,
-            timestamp_us: now_us as u32,
-            flags: priority.to_flags(false),
+            payload.len(),
+            priority,
+        );
+        self.snd.put_copy(idx, slot, payload);
+        Ok(seq)
+    }
+
+    /// Queues a complete frame whose bytes stay in `payload`: nothing is copied
+    /// into this session. Fragmentation, sequence numbers and every datagram
+    /// this session later emits (first transmission, retransmits, coded
+    /// repairs, path duplicates) are byte-identical to
+    /// [`send_frame`](Self::send_frame) with the same bytes.
+    ///
+    /// The session keeps one clone of the handle until every fragment has been
+    /// acknowledged or reclaimed, so the same `payload` can be handed to any
+    /// number of sessions (see [`SharedPayload`] for sessions on several
+    /// threads). Returns the number of fragments queued, or `None` if the send
+    /// buffer lacks space or the frame exceeds 65535 fragments.
+    pub fn send_frame_shared(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        priority: Priority,
+        payload: &SharedPayload,
+    ) -> Option<usize> {
+        self.send_frame_shared_range(now_us, frame_id, priority, payload, 0..payload.len())
+    }
+
+    /// [`send_frame_shared`](Self::send_frame_shared) for a frame that is the
+    /// byte `range` of a larger shared buffer (for example one frame of an
+    /// ingest batch). `None` also when `range` is not inside the buffer.
+    pub fn send_frame_shared_range(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        priority: Priority,
+        payload: &SharedPayload,
+        range: Range<usize>,
+    ) -> Option<usize> {
+        let total = payload.as_slice().get(range.clone())?.len();
+        self.ensure_snd_init();
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
+        let mtu = self.cfg.max_payload;
+        let frag_count = total.max(1).div_ceil(mtu);
+        if frag_count > u16::MAX as usize {
+            return None;
+        }
+        let used = self.snd_used();
+        if used + frag_count >= self.ring_slots {
+            self.reclaim_expired_send(now_us);
+            let used2 = self.snd_next_seq.wrapping_sub(self.snd_first) as usize;
+            if used2 + frag_count >= self.ring_slots {
+                return None;
+            }
+        }
+        let last_len = total - (frag_count - 1) * mtu;
+        let Some(run) = self.snd.open_run(
+            payload,
+            range.start,
+            mtu,
+            self.snd_next_seq,
+            frag_count as u32,
+            last_len == mtu,
+        ) else {
+            return self.send_frame(now_us, frame_id, priority, &payload.as_slice()[range]);
         };
+        for frag_idx in 0..frag_count {
+            let len = if frag_idx + 1 == frag_count { last_len } else { mtu };
+            let seq = self.snd_next_seq;
+            self.snd_next_seq = seq.wrapping_add(1);
+            let mut slot = SndSlot::fresh(
+                seq,
+                now_us,
+                frame_id,
+                frag_idx as u16,
+                frag_count as u16,
+                len,
+                priority,
+            );
+            slot.run = run;
+            self.snd.put_shared((seq as usize) & self.snd_mask, slot);
+        }
+        Some(frag_count)
+    }
+
+    /// [`try_send_unit_shared`](Self::try_send_unit_shared) returning `None`
+    /// on any error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_unit_shared(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        priority: Priority,
+        payload: &SharedPayload,
+        range: Range<usize>,
+    ) -> Option<u32> {
+        self.try_send_unit_shared(
+            now_us, frame_id, frag_idx, frag_count, priority, payload, range,
+        )
+        .ok()
+    }
+
+    /// Queues exactly one fragment whose bytes are `payload[range]`, without
+    /// copying them. The datagrams emitted are byte-identical to
+    /// [`try_send_unit`](Self::try_send_unit) with the same bytes.
+    ///
+    /// Consecutive units that sit back to back in one buffer (each as long as
+    /// the first, except the last) share a single clone of the handle, so a
+    /// relay that packs an ingest batch into one buffer pays one reference
+    /// count per frame per session, not one per packet. Units that do not
+    /// continue the previous one simply take their own clone.
+    ///
+    /// Errors: [`SendError::InvalidFragment`] also when `range` is not inside
+    /// the buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_send_unit_shared(
+        &mut self,
+        now_us: u64,
+        frame_id: u32,
+        frag_idx: u16,
+        frag_count: u16,
+        priority: Priority,
+        payload: &SharedPayload,
+        range: Range<usize>,
+    ) -> Result<u32, SendError> {
+        self.ensure_snd_init();
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
+        let Some(len) = payload.as_slice().get(range.clone()).map(<[u8]>::len) else {
+            return Err(SendError::InvalidFragment);
+        };
+        if len > self.cfg.max_payload {
+            return Err(SendError::TooLarge);
+        }
+        if frag_idx >= frag_count {
+            return Err(SendError::InvalidFragment);
+        }
+        let used = self.snd_used();
+        if used + 1 >= self.ring_slots {
+            self.reclaim_expired_send(now_us);
+            if self.snd_next_seq.wrapping_sub(self.snd_first) as usize + 1 >= self.ring_slots {
+                return Err(SendError::Full);
+            }
+        }
+        let seq = self.snd_next_seq;
+        let Some(run) = self.snd.run_for_unit(seq, payload, range.start, len) else {
+            return self.try_send_unit(
+                now_us,
+                frame_id,
+                frag_idx,
+                frag_count,
+                priority,
+                &payload.as_slice()[range],
+            );
+        };
+        self.snd_next_seq = seq.wrapping_add(1);
+        let mut slot = SndSlot::fresh(seq, now_us, frame_id, frag_idx, frag_count, len, priority);
+        slot.run = run;
+        self.snd.put_shared((seq as usize) & self.snd_mask, slot);
         Ok(seq)
     }
 
     fn reclaim_expired_send(&mut self, now_us: u64) {
-        if self.snd_ring.is_empty() {
+        if !self.snd.is_init() {
             return;
         }
         let keep_us = self.cfg.latency_us.saturating_mul(2).max(500_000);
         while self.snd_first != self.snd_next_new {
             let idx = (self.snd_first as usize) & self.snd_mask;
-            let slot = &self.snd_ring[idx];
-            if !slot.occupied || now_us.saturating_sub(slot.origin_us) > keep_us {
-                if slot.occupied {
-                    self.snd_ring[idx].occupied = false;
-                    self.snd_slab.release(idx);
-                }
-                self.snd_first = self.snd_first.wrapping_add(1);
-            } else {
-                break;
+            match self.snd.get(idx) {
+                Some(slot) if now_us.saturating_sub(slot.origin_us) <= keep_us => break,
+                Some(_) => self.snd.clear(idx),
+                None => {}
+            }
+            self.snd_first = self.snd_first.wrapping_add(1);
+        }
+        self.snd.release_runs(self.snd_first);
+        // Whatever age reclaim released earlier is older than all of that:
+        // this pass releases those packets too, and their echoes with them.
+        self.snd_aged = 0;
+        self.snd_echo_memo.clear();
+        self.close_tail_if_window_empty();
+    }
+
+    /// With no sent packet left there is no tail to probe, so the flag that
+    /// keeps `has_tx_work` true for the probe can drop (an ACK that empties
+    /// the window does the same). The next fresh packet sets it again, and
+    /// `snd_tail_probe_due_us` answers `None` for an empty window either way,
+    /// so nothing on the wire depends on this.
+    #[inline]
+    fn close_tail_if_window_empty(&mut self) {
+        if self.snd_first == self.snd_next_new {
+            self.snd_tail_open = false;
+        }
+    }
+
+    /// Slots in use as the ring-full test counts them: everything from the
+    /// floor to the newest queued packet, plus what age reclaim has already
+    /// released but ring-full reclaim alone would still hold. Counting those
+    /// keeps the ring filling, and `reclaim_expired_send` running, at exactly
+    /// the calls where they would without age reclaim.
+    #[inline]
+    fn snd_used(&self) -> usize {
+        self.snd_next_seq
+            .wrapping_sub(self.snd_first)
+            .wrapping_add(self.snd_aged) as usize
+    }
+
+    /// The last transmission time of `seq` if age reclaim released it while an
+    /// RTT echo could still name it.
+    #[cold]
+    #[inline(never)]
+    fn released_echo_tx_us(&self, seq: u32) -> Option<u64> {
+        self.snd_echo_memo.tx_us(seq)
+    }
+
+    /// Applies a cumulative ACK to the packets age reclaim released
+    /// (`snd_aged != 0`): the floor they are counted from moves as
+    /// `snd_first` does on an ACK, to `ack_seq` but not past the first
+    /// unsent packet, and what it passes is forgotten.
+    #[cold]
+    #[inline(never)]
+    fn ack_aged(&mut self, ack_seq: u32) {
+        let floor = self.snd_first.wrapping_sub(self.snd_aged);
+        if seq_lt(floor, ack_seq) {
+            let acked = ack_seq
+                .wrapping_sub(floor)
+                .min(self.snd_next_new.wrapping_sub(floor));
+            self.snd_aged = self.snd_aged.saturating_sub(acked);
+            self.snd_echo_memo.drop_below(floor.wrapping_add(acked));
+        }
+    }
+
+    /// How many of the `in_window` sent packets, counted from `snd_first`, the
+    /// sender itself can no longer transmit: no queued retransmission, copy or
+    /// coded repair reads them, and no tail-loss probe is armed for the newest.
+    fn snd_unqueued_prefix(&self, in_window: u32) -> u32 {
+        let first = self.snd_first;
+        let mut free = in_window;
+        for &(_, seq, _) in self.snd_rexmit.iter().chain(self.snd_copies.iter()) {
+            free = free.min(seq.wrapping_sub(first));
+        }
+        for r in self
+            .snd_reactive_repairs
+            .iter()
+            .chain(self.snd_proactive_repairs.iter())
+        {
+            let below = first.wrapping_sub(r.win_base);
+            if below == 0 || seq_lt(first, r.win_base) {
+                free = free.min(r.win_base.wrapping_sub(first));
+            } else if below < u32::from(r.win_len) {
+                // Starts below the floor and reaches past it: `emit_repair`
+                // trims the window to the floor and reads from there.
+                free = 0;
             }
         }
+        if free == in_window && in_window != 0 && self.snd_tail_probe_due_us().is_some() {
+            free = in_window - 1;
+        }
+        free
+    }
+
+    /// Releases sent packets that have aged past any use, without waiting for
+    /// the ring to fill. Without this a receiver that stops acknowledging (a
+    /// dead viewer, or a one-way link) pins the whole ring: its slabs, and
+    /// every shared buffer its slots reference.
+    ///
+    /// Age is counted from a packet's last transmission (first send,
+    /// retransmission, or the NAK that queued one), not from when it was
+    /// queued: a sender whose queue delay exceeds the keep time would
+    /// otherwise release every packet just after first sending it, before its
+    /// repair and its RTT echo. A packet is kept for the longest of: the
+    /// ring-full bound (`max(2 x latency, 500 ms)`), the NAK lateness limit
+    /// (beyond which `on_feedback` refuses to retransmit it), and the time its
+    /// ACK and RTT echo may still be in flight (`2 x srtt + 4 x rttvar + 50 ms`,
+    /// or 3 s while RTT is unmeasured, so a first echo on a slow link still
+    /// finds its slot). It is also kept, whatever its age, while anything the
+    /// sender has queued or armed can still transmit it: a retransmission, a
+    /// last-chance copy, a coded repair whose window covers it, or the
+    /// tail-loss probe (see `snd_unqueued_prefix`); a slow pacer delays those,
+    /// and they must find their packets when their turn comes.
+    ///
+    /// What is released is storage only (slot blocks, payload chunks, shared
+    /// buffer handles); nothing a peer can observe moves:
+    /// - Capacity. Released packets still count against the ring
+    ///   (`snd_aged`), so it fills, refuses and runs ring-full reclaim at
+    ///   exactly the calls where it would without age reclaim.
+    /// - RTT echoes. An echo may name a packet up to `ECHO_MAX_RTT_US` after
+    ///   it left, so the transmit times of released packets stay in
+    ///   `snd_echo_memo` (16 bytes a burst) until the packet is acknowledged,
+    ///   ring-full reclaim passes it, or it is too old to give a sample.
+    /// - NAKs. One for a packet this old is refused as late either way.
+    ///
+    /// Three things can still tell the difference, all needing a peer that
+    /// left a packet unacknowledged past its keep time: a NAK for it after
+    /// the RTT estimate has grown past the keep time (the lateness limit
+    /// grows with it); a tail-loss probe that had lapsed and is re-armed by a
+    /// much smaller RTT estimate (both would retransmit a packet whose
+    /// deadline passed long before); and a latency raised by
+    /// `set_latency_us` after the release. The new latency moves every
+    /// deadline the keep time was worked out from, so a session that still
+    /// held the packet would probe it again (a later tail-probe deadline),
+    /// cover it in the next proactive repair (latency 0 lifts the FEC
+    /// window's age bound) and keep it longer when the ring next fills. A
+    /// released packet stays released. Differential fuzzing against the code
+    /// before age reclaim finds only this last one: 2 cases in 4,000, both
+    /// with a pause, lost feedback and then a latency change.
+    /// Streams with no latency bound (`latency_us == 0`) are left to the
+    /// ring-full path, because their FEC window is not age-bounded.
+    ///
+    /// Callers gate on `now_us >= snd_reclaim_at_us`, one compare, so this
+    /// runs about once per `keep` on a healthy stream.
+    #[cold]
+    #[inline(never)]
+    fn reclaim_send_by_age(&mut self, now_us: u64) {
+        /// Echo allowance before the first RTT sample.
+        const UNMEASURED_KEEP_US: u64 = 3_000_000;
+        /// Next look while something queued still holds the oldest packet.
+        const QUEUED_RECHECK_US: u64 = 20_000;
+        if self.cfg.latency_us == 0 {
+            self.snd_reclaim_at_us = u64::MAX;
+            return;
+        }
+        // Echoes this old give no sample.
+        self.snd_echo_memo.expire(now_us, ECHO_MAX_RTT_US);
+        if !self.snd.is_init() || self.snd_first == self.snd_next_new {
+            // Nothing sent is waiting: whatever is sent next is younger than
+            // the floor until `now + floor`.
+            self.snd_reclaim_at_us = now_us.saturating_add(SND_MIN_KEEP_US);
+            return;
+        }
+        let srtt = self.rtt.srtt_us() as u64;
+        let rttvar = self.rtt.rttvar_us() as u64;
+        // (`srtt` and `rttvar` are 32-bit values; only the latency can be huge.)
+        let late_limit = self
+            .cfg
+            .latency_us
+            .saturating_add(srtt / 4 + rttvar + 2_000);
+        let echo = if self.rtt.is_measured() {
+            2 * srtt + 4 * rttvar + 50_000
+        } else {
+            UNMEASURED_KEEP_US
+        };
+        let keep_us = self
+            .cfg
+            .latency_us
+            .saturating_mul(2)
+            .max(SND_MIN_KEEP_US)
+            .max(late_limit)
+            .max(echo);
+        let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
+        let free = self.snd_unqueued_prefix(in_window);
+        let mut next = now_us.saturating_add(SND_MIN_KEEP_US);
+        let mut released = 0u32;
+        while released < in_window {
+            let idx = (self.snd_first as usize) & self.snd_mask;
+            if let Some(slot) = self.snd.get(idx) {
+                let sent_us = slot.origin_us.max(slot.last_tx_us);
+                if now_us.saturating_sub(sent_us) <= keep_us {
+                    next = sent_us.saturating_add(keep_us).saturating_add(1);
+                    break;
+                }
+                if released == free {
+                    next = now_us.saturating_add(QUEUED_RECHECK_US);
+                    break;
+                }
+                if !slot.rexmitted() && slot.last_tx_us > 0 {
+                    let span = self.ring_slots as u32;
+                    self.snd_echo_memo.push(slot.seq, slot.last_tx_us, span);
+                }
+                self.snd.clear(idx);
+            }
+            self.snd_first = self.snd_first.wrapping_add(1);
+            released += 1;
+        }
+        self.snd_aged += released;
+        self.snd.release_runs(self.snd_first);
+        self.close_tail_if_window_empty();
+        self.snd_reclaim_at_us = next;
     }
 
     /// Computes target proactive FEC rate in parts-per-million (`0..=1_600_000`).
@@ -1071,15 +2117,17 @@ impl Session {
             // already-expired source packets (prevents window poisoning on low-rate
             // audio and tight-budget inter-frame boundaries).
             while w > 1 {
-                let s = &self.snd_ring[(win_base as usize) & self.snd_mask];
-                if !s.occupied
-                    || s.seq != win_base
-                    || now_us.saturating_sub(s.origin_us) > max_age_us
-                {
-                    win_base = win_base.wrapping_add(1);
-                    w -= 1;
-                } else {
-                    break;
+                match self.snd.get((win_base as usize) & self.snd_mask) {
+                    Some(s)
+                        if s.seq == win_base
+                            && now_us.saturating_sub(s.origin_us) <= max_age_us =>
+                    {
+                        break
+                    }
+                    _ => {
+                        win_base = win_base.wrapping_add(1);
+                        w -= 1;
+                    }
                 }
             }
             let seed = self.next_seed();
@@ -1118,8 +2166,8 @@ impl Session {
             return None;
         }
         let newest = self.snd_next_new.wrapping_sub(1);
-        let s = &self.snd_ring[(newest as usize) & self.snd_mask];
-        if !s.occupied || s.seq != newest {
+        let s = self.snd.get((newest as usize) & self.snd_mask)?;
+        if s.seq != newest {
             return None;
         }
         let srtt = self.rtt.srtt_us() as u64;
@@ -1156,6 +2204,75 @@ impl Session {
             return None;
         }
         Some(due)
+    }
+
+    /// The earliest time (µs) at which [`on_timer`](Self::on_timer) can
+    /// release send-side storage by age: packets a silent peer has left
+    /// unacknowledged for longer than they are kept, with the payload chunks
+    /// and shared buffers they hold. `None` when there is nothing to release
+    /// (everything sent is acknowledged or already released), and always
+    /// for a session without a latency bound, which does not release by age.
+    ///
+    /// [`next_timeout_us`](Self::next_timeout_us) leaves this deadline out
+    /// on purpose: nothing is transmitted at it, and a wake-up there would
+    /// only move the moments an engine polls. Every send runs the same
+    /// release, so the deadline matters for one kind of session only: a
+    /// peer that has gone silent on a stream that has paused. Until
+    /// `on_timer` is called at or after this time (or the next send, or the
+    /// session is dropped), such a session keeps the packets of its last
+    /// keep time, at least 500 ms of stream. An engine that wants that
+    /// memory back sooner folds this value into its timer; after
+    /// `on_timer(now)` it is later than `now`, or `None`.
+    pub fn next_send_reclaim_us(&self) -> Option<u64> {
+        if self.cfg.latency_us == 0 {
+            return None;
+        }
+        // Never before the cached deadline: `on_timer` does nothing until then.
+        let due = if self.snd_first != self.snd_next_new {
+            // A lower bound from the oldest packet (the cached deadline may be
+            // stale and early on a stream whose ACKs flow; the pass at this
+            // time works out the exact one).
+            let slot = self.snd.get((self.snd_first as usize) & self.snd_mask)?;
+            slot.origin_us
+                .max(slot.last_tx_us)
+                .saturating_add(SND_MIN_KEEP_US + 1)
+        } else {
+            // Only echo times are left; they all go once the newest is too old.
+            self.snd_echo_memo
+                .newest_tx_us()?
+                .saturating_add(ECHO_MAX_RTT_US)
+        };
+        Some(due.max(self.snd_reclaim_at_us))
+    }
+
+    /// `false` only when [`poll_transmit`](Self::poll_transmit) cannot produce
+    /// a datagram at any time until something else happens to the session (a
+    /// send, a received datagram, or a timer): nothing is queued, nothing is
+    /// unsent, and no tail-loss probe is armed. A few field loads, so a loop
+    /// over many sessions can skip the flush of the idle ones.
+    ///
+    /// A peer that never acknowledges keeps this `true` only until its
+    /// tail-loss probes are spent or its unacknowledged packets have been
+    /// released (by age from a send or [`on_timer`](Self::on_timer), or by
+    /// the ring-full path), whichever comes first.
+    ///
+    /// It gates transmission only. Keep calling [`on_timer`](Self::on_timer)
+    /// (RTT sync and every receive timer live there, and they queue control
+    /// packets that turn this `true`), and note that an idle `poll_transmit`
+    /// also resets the pacer's timeline: a caller that skips it on a
+    /// rate-limited session lets the next packet inherit up to one quantum of
+    /// burst credit. `true` does not promise a datagram now; pacing and due
+    /// times still apply.
+    #[inline]
+    pub fn has_tx_work(&self) -> bool {
+        !self.ctrl_queue.is_empty()
+            || !self.duplicate.1.is_empty()
+            || !self.snd_reactive_repairs.is_empty()
+            || !self.snd_rexmit.is_empty()
+            || !self.snd_copies.is_empty()
+            || !self.snd_proactive_repairs.is_empty()
+            || self.snd_next_new != self.snd_next_seq
+            || self.snd_tail_open
     }
 
     /// Produces the next datagram ready to transmit at `now_us` into `out`,
@@ -1250,16 +2367,18 @@ impl Session {
         if self.snd_next_new != self.snd_next_seq {
             let seq = self.snd_next_new;
 
-            let meta = self.snd_ring[(seq as usize) & self.snd_mask].meta;
-            let (prio, _) = Priority::from_flags(meta.flags);
-            let res = self.emit_source(now_us, seq, false, prio, out);
-            if res.is_some() {
-                self.snd_next_new = seq.wrapping_add(1);
-                self.snd_tail_open = true;
-                self.snd_tail_last_us = now_us;
-                self.snd_tail_probes = 0;
-                self.maybe_schedule_proactive_fec(now_us, seq, meta);
-                return res;
+            if let Some(slot) = self.snd.get((seq as usize) & self.snd_mask) {
+                let meta = slot.meta();
+                let prio = slot.priority();
+                let res = self.emit_source(now_us, seq, false, prio, out);
+                if res.is_some() {
+                    self.snd_next_new = seq.wrapping_add(1);
+                    self.snd_tail_open = true;
+                    self.snd_tail_last_us = now_us;
+                    self.snd_tail_probes = 0;
+                    self.maybe_schedule_proactive_fec(now_us, seq, meta);
+                    return res;
+                }
             }
         }
 
@@ -1268,9 +2387,12 @@ impl Session {
         if let Some(due) = self.snd_tail_probe_due_us() {
             if now_us >= due && self.snd_next_new != self.snd_first {
                 let newest = self.snd_next_new.wrapping_sub(1);
-                let s = &self.snd_ring[(newest as usize) & self.snd_mask];
-                if s.occupied && s.seq == newest {
-                    let (prio, _) = Priority::from_flags(s.meta.flags);
+                let probe = self
+                    .snd
+                    .get((newest as usize) & self.snd_mask)
+                    .filter(|s| s.seq == newest)
+                    .map(SndSlot::priority);
+                if let Some(prio) = probe {
                     if let Some(res) = self.emit_source(now_us, newest, true, prio, out) {
                         self.snd_tail_last_us = now_us;
                         self.snd_tail_probes = self.snd_tail_probes.saturating_add(1);
@@ -1299,11 +2421,12 @@ impl Session {
             return None;
         }
         let idx = (seq as usize) & self.snd_mask;
-        let slot = &mut self.snd_ring[idx];
-        if !slot.occupied || slot.seq != seq {
+        let slot = self.snd.get_mut(idx)?;
+        if slot.seq != seq {
             return None;
         }
-        let plen = slot.data_len as usize;
+        let plen = slot.len();
+        let run = slot.run;
         let tag_len = if self.cfg.crypto.is_some() {
             AEAD_TAG_LEN
         } else {
@@ -1316,14 +2439,14 @@ impl Session {
 
         slot.last_tx_us = now_us;
         if is_rexmit {
-            slot.rexmits = slot.rexmits.saturating_add(1);
-            slot.rexmit_queued = false;
+            slot.mark_rexmitted();
+            slot.set_rexmit_queued(false);
             self.stats.pkts_rexmit += 1;
         } else {
             self.stats.pkts_sent += 1;
             self.stats.bytes_sent += plen as u64;
         }
-        let meta = slot.meta;
+        let meta = slot.meta();
         let (path_id, dup_path) = self.paths.select_paths(priority, now_us);
 
         let hdr = SourceHeader {
@@ -1341,7 +2464,7 @@ impl Session {
             frag_count: meta.frag_count,
         };
         hdr.encode(out)?;
-        let plain = self.snd_slab.slice(idx, plen);
+        let plain = self.snd.payload_of(idx, run, seq, plen)?;
 
         if let Some(crypto) = &self.cfg.crypto {
             let mut aad = [0u8; MEDIA_HDR_LEN];
@@ -1365,7 +2488,7 @@ impl Session {
                 );
                 bytes[MEDIA_HDR_LEN + plen..wire_len].copy_from_slice(&tag2);
             }
-            // Single-pass fused encrypt straight from `snd_slab` into `out`!
+            // Single-pass fused encrypt straight from the stored payload into `out`!
             let tag = crypto.encrypt_into(
                 hdr.common.conn_id,
                 hdr.common.seq,
@@ -1432,8 +2555,7 @@ impl Session {
         if out.len() < MEDIA_HDR_LEN + MAX_SYMBOL_LEN + tag_len {
             return None;
         }
-        let snd_ring = &self.snd_ring;
-        let snd_slab = &self.snd_slab;
+        let snd = &self.snd;
         let snd_mask = self.snd_mask;
         let snd_first = self.snd_first;
         let snd_next_new = self.snd_next_new;
@@ -1458,9 +2580,9 @@ impl Session {
                     return None;
                 }
                 let idx = (seq as usize) & snd_mask;
-                let s = &snd_ring[idx];
-                if s.occupied && s.seq == seq {
-                    Some((s.meta, snd_slab.slice(idx, s.data_len as usize)))
+                let s = snd.get(idx)?;
+                if s.seq == seq {
+                    Some((s.meta(), snd.payload_of(idx, s.run, seq, s.len())?))
                 } else {
                     None
                 }
@@ -2361,7 +3483,10 @@ impl Session {
                 return false;
             }
         }
-        let Some(fb) = Feedback::decode(&dgram[COMMON_HDR_LEN..COMMON_HDR_LEN + plen]) else {
+        // Borrowed decode: the NAK ranges are read from the datagram in place.
+        let Some(fb) =
+            crate::wire::FeedbackView::decode(&dgram[COMMON_HDR_LEN..COMMON_HDR_LEN + plen])
+        else {
             return false;
         };
         self.stats.feedback_recv += 1;
@@ -2369,20 +3494,24 @@ impl Session {
         // Karn-clean wire RTT measurement using the sender's exact wire
         // departure timestamp for the echoed non-retransmitted sequence!
         let echo_seq = fb.echo_ts_us;
-        if !self.snd_ring.is_empty() {
-            let slot = &self.snd_ring[(echo_seq as usize) & self.snd_mask];
-            if slot.occupied && slot.seq == echo_seq && slot.rexmits == 0 && slot.last_tx_us > 0 {
-                let raw_rtt = now_us.saturating_sub(slot.last_tx_us);
-                if raw_rtt < 10_000_000 {
-                    let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
-                    if sample >= 50 {
-                        self.rtt.update(sample);
-                        self.paths.update_rtt(common.path_id, sample);
-                        if self.last_rtt_sync_us == 0
-                            || now_us.saturating_sub(self.last_rtt_sync_us) >= 200_000
-                        {
-                            self.queue_rtt_sync(now_us);
-                        }
+        let echo_tx_us = match self.snd.get((echo_seq as usize) & self.snd_mask) {
+            Some(slot) if slot.seq == echo_seq && !slot.rexmitted() => slot.last_tx_us,
+            Some(_) => 0,
+            // Not in the ring: released by age, if the peer was silent that long.
+            None if self.snd_echo_memo.is_empty() => 0,
+            None => self.released_echo_tx_us(echo_seq).unwrap_or(0),
+        };
+        if echo_tx_us > 0 {
+            let raw_rtt = now_us.saturating_sub(echo_tx_us);
+            if raw_rtt < ECHO_MAX_RTT_US {
+                let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
+                if sample >= 50 {
+                    self.rtt.update(sample);
+                    self.paths.update_rtt(common.path_id, sample);
+                    if self.last_rtt_sync_us == 0
+                        || now_us.saturating_sub(self.last_rtt_sync_us) >= 200_000
+                    {
+                        self.queue_rtt_sync(now_us);
                     }
                 }
             }
@@ -2392,23 +3521,31 @@ impl Session {
         self.paths.update_loss(common.path_id, fb.loss_ppm);
 
         // Advance sender ring floor (`snd_first`) up to `fb.ack_seq`.
-        if !self.snd_ring.is_empty() {
-            while seq_lt(self.snd_first, fb.ack_seq) && self.snd_first != self.snd_next_new {
-                let idx = (self.snd_first as usize) & self.snd_mask;
-                if self.snd_ring[idx].occupied {
-                    self.snd_ring[idx].occupied = false;
-                    self.snd_slab.release(idx);
-                }
-                self.snd_first = self.snd_first.wrapping_add(1);
-            }
+        // The floor stops at the first unsent sequence, so the acknowledged
+        // span is `min(ack_seq, snd_next_new) - snd_first` slots, released a
+        // 64-slot occupancy word at a time.
+        if self.snd_aged != 0 {
+            self.ack_aged(fb.ack_seq);
+        }
+        if self.snd.is_init() && seq_lt(self.snd_first, fb.ack_seq) {
+            let acked = fb
+                .ack_seq
+                .wrapping_sub(self.snd_first)
+                .min(self.snd_next_new.wrapping_sub(self.snd_first));
+            self.snd
+                .clear_range(self.snd_first as usize, acked as usize, self.snd_mask);
+            self.snd_first = self.snd_first.wrapping_add(acked);
+            self.snd.release_runs(self.snd_first);
         }
         if self.snd_first == self.snd_next_new {
             self.snd_tail_open = false;
         }
-        if !fb.naks.is_empty() {
-            // Peer already noticed the gap; postpone tail probe by one RTT.
-            self.snd_tail_last_us = now_us;
+        if fb.nak_count() == 0 {
+            // A plain ACK: nothing below applies.
+            return true;
         }
+        // Peer already noticed the gap; postpone tail probe by one RTT.
+        self.snd_tail_last_us = now_us;
 
         // Process NAK ranges with 0.85*RTT holdoff: strictly above 0.55*RTT
         // NAK #2 (so successful NAK #1 absorbs both `nak_copy` and NAK #2 with
@@ -2429,30 +3566,33 @@ impl Session {
         // isolated losses within 64 packets coalesce into one Coded ARQ group!
         let mut all_eligible = std::mem::take(&mut self.eligible_scratch);
         all_eligible.clear();
-        for &(lo, hi) in &fb.naks {
+        let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
+        for (lo, hi) in fb.naks() {
             let span = hi.wrapping_sub(lo).wrapping_add(1);
             if span == 0 || span > 2048 {
                 continue;
             }
-            for off in 0..span {
+            // Walk only the part of the range inside the send window, in the
+            // same ascending order as before.
+            for off in nak_offsets_in_window(lo, span, self.snd_first, in_window) {
                 let seq = lo.wrapping_add(off);
-                if seq_lt(seq, self.snd_first) || !seq_lt(seq, self.snd_next_new) {
+                debug_assert!(!seq_lt(seq, self.snd_first) && seq_lt(seq, self.snd_next_new));
+                let Some(s) = self.snd.get((seq as usize) & self.snd_mask) else {
                     continue;
-                }
-                let s = &self.snd_ring[(seq as usize) & self.snd_mask];
-                if !s.occupied || s.seq != seq || s.rexmit_queued {
+                };
+                if s.seq != seq || s.rexmit_queued() {
                     continue;
                 }
                 // First request always served; subsequent obey aligned holdoff.
-                if s.rexmits > 0 && now_us.saturating_sub(s.last_tx_us) <= holdoff {
+                if s.rexmitted() && now_us.saturating_sub(s.last_tx_us) <= holdoff {
                     continue;
                 }
                 if now_us.saturating_sub(s.origin_us) > late_limit {
                     continue;
                 }
                 let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
-                let (prio, _) = Priority::from_flags(s.meta.flags);
-                let repeat = s.rexmits > 0;
+                let prio = s.priority();
+                let repeat = s.rexmitted();
                 all_eligible.push((seq, prio, repeat, slack));
             }
         }
@@ -2522,18 +3662,20 @@ impl Session {
                         });
                     }
                     for &(seq, _, _, _) in group {
-                        let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
-                        s.last_tx_us = now_us;
-                        s.rexmits = s.rexmits.saturating_add(1);
+                        if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
+                            s.last_tx_us = now_us;
+                            s.mark_rexmitted();
+                        }
                     }
                 } else {
                     // First NAK (or slightly sparser group): SYSTEMATIC CODED ARQ!
                     // Send `k` direct retransmissions (0 GF CPU, instant per-packet
                     // delivery, partial recovery) + time-spaced MDS GF(256) parity!
                     for &(seq, prio, _, _) in group {
-                        let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
-                        s.last_tx_us = now_us;
-                        s.rexmit_queued = true;
+                        if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
+                            s.last_tx_us = now_us;
+                            s.set_rexmit_queued(true);
+                        }
                         self.snd_rexmit.push_back((now_us, seq, prio));
                     }
                     let bursty = self.peer_burst_fp8 >= 448; // >= 1.75 mean burst
@@ -2579,9 +3721,10 @@ impl Session {
             } else {
                 // Direct retransmission for isolated single packet (zero GF cost!).
                 for &(seq, prio, repeat, slack) in group {
-                    let s = &mut self.snd_ring[(seq as usize) & self.snd_mask];
-                    s.last_tx_us = now_us;
-                    s.rexmit_queued = true;
+                    if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
+                        s.last_tx_us = now_us;
+                        s.set_rexmit_queued(true);
+                    }
                     self.snd_rexmit.push_back((now_us, seq, prio));
                     if slack < last_chance_round && (repeat || tight) {
                         let due = if slack > copy_gap as i64 {
@@ -2618,6 +3761,9 @@ impl Session {
     /// Runs periodic timers due at `now_us` (tail-loss detection, redundant
     /// sub-holdoff NAK copies, per-hole re-NAKs, periodic feedback, expiry).
     pub fn on_timer(&mut self, now_us: u64) {
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
         // 0. Sync sender-measured RTT to receiver via 16-byte PathProbe.
         if self.rtt_sync_pending && self.rtt.is_measured() && self.cfg.peer_conn_id != 0 {
             self.queue_rtt_sync(now_us);
@@ -3141,6 +4287,8 @@ impl Session {
     }
 
     /// Next wake-up timestamp (µs) needed by timers, pacer, or TSBPD delivery.
+    /// (Releasing a silent peer's unacknowledged packets by age is not a
+    /// wake-up: see [`next_send_reclaim_us`](Self::next_send_reclaim_us).)
     pub fn next_timeout_us(&self, now_us: u64) -> Option<u64> {
         let mut t: Option<u64> = None;
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
@@ -3278,7 +4426,7 @@ mod tests {
             RepairHeader::decode_with_common(CommonHeader::decode(&buf[..n]).unwrap(), &buf[..n])
                 .unwrap();
         assert_eq!((h.win_base, h.win_len, h.is_reactive()), (0, 3, true));
-        s.snd_ring[1].occupied = false;
+        s.snd.clear(1);
         assert!(s.emit_repair(101, job, &mut buf).is_none());
         s.snd_first = 3;
         assert!(s.emit_repair(102, job, &mut buf).is_none());

@@ -194,7 +194,8 @@ fn receive_side_memory_is_taken_by_use_or_by_prealloc_rx() {
     assert!(rx.rcv_fec_detected_us.is_empty());
     assert!(rx.holes.is_empty());
     assert_eq!(rx.holes.capacity(), 0);
-    // With `warm_up`, its control buffers are kept as they are.
+    // `warm_up` makes four control buffers; `prealloc_rx` keeps them and
+    // tops the pool up to eight.
     rx.warm_up();
     let warm = rx.ctrl_spare.len();
     rx.prealloc_rx();
@@ -203,7 +204,7 @@ fn receive_side_memory_is_taken_by_use_or_by_prealloc_rx() {
     assert!(rx.rcv_fec_detected_us.is_empty());
     assert!(rx.holes.capacity() >= PREALLOC_HOLES);
     assert!(rx.nak_copies.capacity() >= 256);
-    assert_eq!((warm, rx.ctrl_spare.len()), (16, 16));
+    assert_eq!((warm, rx.ctrl_spare.len()), (WARM_CTRL_BUFS, 8));
     assert_eq!(MAX_FEEDBACK_DGRAM_LEN, 572);
     // Idempotent: a second call keeps the ring.
     rx.rcv_ring[7].store(7, SourceMeta::default(), false, false);
