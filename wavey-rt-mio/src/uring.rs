@@ -59,10 +59,12 @@
 //!   multishot poll. A `pending` flag makes N concurrent wakers cost one
 //!   `write`; the ring thread pays no syscall to consume the wake.
 //! * **Setup**: `SINGLE_ISSUER | DEFER_TASKRUN` (falling back to
-//!   `COOP_TASKRUN`), `SUBMIT_ALL`, `TASKRUN_FLAG`, `NO_SQARRAY` where the
-//!   kernel has it, and a registered ring fd. Sockets are held as duplicate
-//!   descriptors, or as fixed files on request ([`Config::fixed_files`]
-//!   says why that is not the default). The ring is created disabled and
+//!   `COOP_TASKRUN`), `SUBMIT_ALL`, `TASKRUN_FLAG` and `NO_SQARRAY` where
+//!   the kernel has it. Sockets are held as duplicate descriptors, or as
+//!   fixed files on request; the ring fd can be registered on request
+//!   ([`Config::fixed_files`] and [`Config::registered_ring_fd`] say why
+//!   neither is the default: no measured gain, and a cost when sockets or
+//!   rings are let go). The ring is created disabled and
 //!   enabled by its first submit, so it can be built on one thread and
 //!   moved to its I/O thread.
 //! * [`probe`] reports whether all of this works here (it does not under
@@ -148,11 +150,23 @@
 //! `Ring` is `Send` and not `Sync`. The first [`Ring::submit_and_wait`]
 //! binds it to the calling thread (the kernel's single issuer) for good;
 //! submitting from any other thread afterwards returns an error, also when
-//! the first thread has exited. Dropping it on its own
-//! thread cancels what is in flight and waits for the kernel to finish
-//! before freeing memory; dropping it anywhere else closes the ring and
-//! leaks the receive buffers instead of freeing memory the kernel might
-//! still write to.
+//! the first thread has exited.
+//!
+//! Dropping a ring on its own thread cancels what is in flight and waits
+//! for the kernel to confirm before freeing memory. On any other thread
+//! that cannot be done (only the issuer may talk to the ring), so the drop
+//! closes the ring and its sockets' descriptors and leaks the receive
+//! buffers and the send memory instead of freeing what the kernel might
+//! still write to; the kernel then ends the receives and releases the
+//! sockets by itself, shortly after. With [`Config::registered_ring_fd`]
+//! even that is out of reach while the ring's thread lives: its
+//! registration keeps the ring, the armed receives and the sockets (their
+//! ports included) alive until that thread exits.
+//!
+//! To pass a used ring to another thread without any of this, call
+//! [`Ring::shutdown`] on its own thread first: after it nothing is in
+//! flight, the sockets are released, and the ring can be dropped anywhere
+//! with nothing leaked.
 //!
 //! ```compile_fail,E0277
 //! fn is_sync<T: Sync>() {}
@@ -352,7 +366,15 @@ pub struct Config {
     /// Falls back to duplicate descriptors if registration fails.
     pub fixed_files: bool,
     /// Register the ring fd with the issuer thread (no fd lookup per
-    /// `io_uring_enter`).
+    /// `io_uring_enter`). Off by default: three series of
+    /// `uring_udp_bench micro` and the fan-out scenario showed no
+    /// difference outside the noise (x86_64 unmeasured), and the
+    /// registration belongs to the thread, which can only give it up
+    /// itself: a ring with it that is dropped on another thread stays
+    /// alive in the kernel, sockets and all, until its own thread exits,
+    /// and takes one of that thread's 16 registration slots with it. Turn
+    /// it on for a ring that stays on its thread for life, or that is
+    /// [`Ring::shutdown`] there before it leaves.
     pub registered_ring_fd: bool,
     /// Ask for `IORING_SETUP_DEFER_TASKRUN` (falls back to `COOP_TASKRUN`).
     pub defer_taskrun: bool,
@@ -371,7 +393,7 @@ impl Default for Config {
             send_slots: 512,
             max_sockets: 1024,
             fixed_files: false,
-            registered_ring_fd: true,
+            registered_ring_fd: false,
             defer_taskrun: true,
             buffer_mode: BufferMode::Auto,
         }
@@ -651,7 +673,10 @@ fn probe_uncached() -> Result<Caps, ProbeError> {
         send_arena_bytes: 4096,
         send_slots: 4,
         max_sockets: 4,
+        // Not what a ring uses by default; asked for here so that `Caps`
+        // can say whether the kernel has them.
         fixed_files: true,
+        registered_ring_fd: true,
         ..Config::default()
     };
     let mut ring = Ring::create(&cfg)?;
@@ -1668,6 +1693,9 @@ pub struct Ring {
     want_registered_fd: bool,
     /// Enabled and bound to `issuer`.
     live: bool,
+    /// [`Ring::shutdown`] has run: nothing is in flight and nothing can be
+    /// started (`live` is false again, and `enable` refuses).
+    shut: bool,
     /// [`thread_mark`] of the thread that enabled the ring.
     issuer: u64,
     buffer_kind: BufferKind,
@@ -2005,6 +2033,7 @@ impl Ring {
             fixed_files,
             want_registered_fd: cfg.registered_ring_fd,
             live: false,
+            shut: false,
             issuer: 0,
             buffer_kind,
             sq_khead,
@@ -2092,6 +2121,9 @@ impl Ring {
         let raw = sock.as_raw_fd();
         if raw < 0 {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        if self.shut {
+            return Err(shut_down());
         }
         // SAFETY: `raw` is open for the duration of this call (`sock` is
         // borrowed), which is all `BorrowedFd` needs.
@@ -2735,6 +2767,9 @@ impl Ring {
     /// Enables the ring and binds it to the calling thread.
     #[cold]
     fn enable(&mut self) -> io::Result<()> {
+        if self.shut {
+            return Err(shut_down());
+        }
         self.other_syscalls += 1;
         // SAFETY: `IORING_REGISTER_ENABLE_RINGS` takes no argument.
         let rc = unsafe {
@@ -3078,7 +3113,8 @@ impl Ring {
     /// error): the caller must then not free memory the kernel may write.
     fn quiesce(&mut self) -> bool {
         if !self.live {
-            // Never enabled: the kernel has not seen a single SQE.
+            // Never enabled (the kernel has not seen a single SQE), or
+            // shut down (it has confirmed the end of every one).
             return true;
         }
         if self.issuer != thread_mark() {
@@ -3136,9 +3172,71 @@ impl Ring {
     }
 }
 
-impl Drop for Ring {
-    fn drop(&mut self) {
-        let quiet = self.quiesce();
+impl Ring {
+    /// Ends the ring's work, on its own thread: cancels every receive and
+    /// the wake poll, waits for the kernel to confirm, and releases every
+    /// socket (and the registered ring fd). The ring is inert afterwards:
+    /// submitting and registering fail, every handle is invalid. It can
+    /// then be moved to any thread and dropped there with nothing leaked
+    /// and nothing left running, which a plain drop on another thread
+    /// cannot promise (see the module docs, "Threads").
+    ///
+    /// SQEs that were queued and not submitted are discarded, like
+    /// completions that were not taken: submit and take them first if they
+    /// matter. Calling it again is a no-op.
+    ///
+    /// Errors: [`io::ErrorKind::InvalidInput`] on a thread other than the
+    /// ring's (nothing is changed); another error if the kernel did not
+    /// confirm the cancellation (the ring is then left to `Drop`'s rules).
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        if self.shut {
+            return Ok(());
+        }
+        if self.live && self.issuer != thread_mark() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uring: shutdown on a thread other than the ring's",
+            ));
+        }
+        if !self.quiesce() {
+            return Err(io::Error::other(
+                "uring: the kernel did not confirm the cancellation",
+            ));
+        }
+        self.release_descriptors();
+        if self.fixed_files {
+            // The table holds the sockets; the ring fd stays open until
+            // the drop, so give them up here.
+            // SAFETY: `IORING_UNREGISTER_FILES` takes no argument.
+            unsafe {
+                sys::register(self.fd.as_raw_fd(), sys::UNREGISTER_FILES, ptr::null(), 0);
+            }
+        }
+        for (t, r) in self.tx.socks.iter_mut().zip(self.rx.socks.iter_mut()) {
+            t.flags = 0;
+            r.state = RX_FREE;
+            r.want = WANT_NONE;
+            r.arm = ARM_IDLE;
+        }
+        self.cancels.clear();
+        self.closing.clear();
+        self.rx.rearm.clear();
+        self.rx.legacy_pending.clear();
+        self.rx.refused_addrs.clear();
+        self.rx.hk = false;
+        // Nothing is left to take: skip what was not read.
+        self.rx.refresh_tail();
+        self.rx.cq_head = self.rx.cq_tail;
+        self.rx.held = NO_BUF;
+        self.shut = true;
+        self.live = false;
+        Ok(())
+    }
+
+    /// Gives up the descriptors the ring holds besides its own: the
+    /// registered ring fd (only its thread can) and the sockets'
+    /// duplicates. For `shutdown` and `Drop`.
+    fn release_descriptors(&mut self) {
         if self.live && self.issuer == thread_mark() && self.registered_ring_fd() {
             let up = sys::RsrcUpdate {
                 offset: self.enter_fd,
@@ -3154,16 +3252,32 @@ impl Drop for Ring {
                     1,
                 );
             }
+            self.enter_fd = self.fd.as_raw_fd() as u32;
+            self.enter_flags &= !sys::ENTER_REGISTERED_RING;
         }
         if !self.fixed_files {
-            for s in self.tx.socks.iter() {
+            for s in self.tx.socks.iter_mut() {
                 if s.fd >= 0 {
                     // SAFETY: a duplicate descriptor owned by the ring
-                    // (`register_socket`), closed exactly once here.
+                    // (`register_socket`), closed exactly once: the slot
+                    // forgets it here.
                     unsafe { libc::close(s.fd) };
+                    s.fd = -1;
                 }
             }
         }
+    }
+}
+
+fn shut_down() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "uring: the ring was shut down")
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        // After `shutdown` this finds nothing to do and `quiet` is true.
+        let quiet = self.quiesce();
+        self.release_descriptors();
         if !quiet {
             // A receive may still be armed in the kernel, and closing the
             // ring fd cancels it only asynchronously. Leak what it could

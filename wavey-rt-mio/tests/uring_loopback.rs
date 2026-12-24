@@ -262,6 +262,21 @@ fn echo_coop_taskrun_dup_fds_plain_ring_fd() {
     echo(20_000, cfg);
 }
 
+#[test]
+fn echo_registered_ring_fd_fixed_files() {
+    let cfg = Config {
+        fixed_files: true,
+        registered_ring_fd: true,
+        ..Config::default()
+    };
+    if let Some(mut r) = ring_with(&cfg) {
+        r.submit().unwrap();
+        assert!(r.registered_ring_fd());
+        assert!(r.fixed_files());
+    }
+    echo(20_000, cfg);
+}
+
 /// With 4 receive buffers and 64 datagrams queued in the socket, the
 /// kernel ends the multishot with ENOBUFS over and over; the ring re-arms
 /// it each turn and every datagram arrives, in order.

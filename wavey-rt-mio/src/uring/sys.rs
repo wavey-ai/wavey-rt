@@ -65,6 +65,7 @@ pub const SQ_TASKRUN: u32 = 1 << 2;
 
 // ---- io_uring_register opcodes ------------------------------------------
 pub const REGISTER_FILES: u32 = 2;
+pub const UNREGISTER_FILES: u32 = 3;
 pub const REGISTER_FILES_UPDATE: u32 = 6;
 pub const REGISTER_PROBE: u32 = 8;
 pub const REGISTER_ENABLE_RINGS: u32 = 12;

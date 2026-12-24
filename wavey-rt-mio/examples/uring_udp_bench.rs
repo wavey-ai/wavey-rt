@@ -40,8 +40,8 @@
 //!                 [--mbps 160] [--viewers 256] [--fps 30] [--pkts 8]
 //!                 [--batch 0]
 //! ```
-//! `uring` modes take `+` options: `+fixed` (fixed files), `+noreg` (no
-//! registered ring fd), `+coop` (COOP_TASKRUN instead of DEFER_TASKRUN),
+//! `uring` modes take `+` options: `+fixed` (fixed files), `+reg`
+//! (registered ring fd), `+coop` (COOP_TASKRUN instead of DEFER_TASKRUN),
 //! `+legacy` (PROVIDE_BUFFERS), `+1sock` (fanout: one unconnected socket
 //! for the shard instead of one connected socket per viewer), `+bN`
 //! (fanout: submit every N trains as well as when the send arena is
@@ -489,6 +489,7 @@ mod linux {
                 "fixed" => cfg.fixed_files = true,
                 "nofixed" => cfg.fixed_files = false,
                 "noreg" => cfg.registered_ring_fd = false,
+                "reg" => cfg.registered_ring_fd = true,
                 "coop" => cfg.defer_taskrun = false,
                 "legacy" => cfg.buffer_mode = BufferMode::Legacy,
                 "1sock" => one_sock = true,
@@ -1161,8 +1162,14 @@ mod linux {
     /// machine). The peer never reads, so the receive side is a cheap drop.
     fn micro(a: &Args) {
         let variants = [
-            "send()", "uring", "uring+fixed", "uring+noreg", "uring+coop", "uring+fixed+noreg",
+            "send()", "uring", "uring+fixed", "uring+reg", "uring+coop", "uring+fixed+reg",
         ];
+        // A second thread, parked: with it the process shares its descriptor
+        // table, as every real server does, and the kernel's descriptor
+        // lookup takes a reference per syscall (what `+reg` saves).
+        std::thread::spawn(|| loop {
+            std::thread::park();
+        });
         println!("\n== micro: ns per 64-byte datagram, best of {} x 300 ms ==", a.runs);
         println!("{:<20} {:>14} {:>14} {:>14}", "variant", "1 per enter", "8 per enter", "32 per enter");
         let mut best = vec![[f64::INFINITY; 3]; variants.len()];
