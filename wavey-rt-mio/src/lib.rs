@@ -23,7 +23,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{
@@ -158,6 +158,39 @@ struct SlotEntry {
     rejected: u64,
 }
 
+impl SlotEntry {
+    fn vacant(gen: u16, peer: SocketAddr) -> Self {
+        Self {
+            gen,
+            local_id: 0,
+            peer_id: 0,
+            peer,
+            connected: false,
+            is_caller: false,
+            last_hs_us: 0,
+            hs_sent_ts32: 0,
+            hybrid_kp: None,
+            server_pqc: None,
+            session: None,
+            due: None,
+            queued: false,
+            sent: 0,
+            dropped: 0,
+            rejected: 0,
+        }
+    }
+
+    /// Prepares a free slot for its next session.
+    fn reuse(&mut self, peer: SocketAddr) {
+        self.peer = peer;
+        self.hybrid_kp = None;
+        self.server_pqc = None;
+        self.sent = 0;
+        self.dropped = 0;
+        self.rejected = 0;
+    }
+}
+
 /// Non-blocking single-threaded `wavey-rt` Engine managing a UDP socket and
 /// up to tens of thousands of concurrent sessions on one Mio loop.
 pub struct Engine {
@@ -169,7 +202,7 @@ pub struct Engine {
     listen_cfg: Option<SessionConfig>,
     single_listener: bool,
     slots: Vec<SlotEntry>,
-    free: Vec<u32>,
+    free: VecDeque<u32>,
     /// Sessions created with `override_local_id`: their ids do not decode
     /// to a slot, so they are looked up here. Empty in production.
     overrides: HashMap<u32, u32>,
@@ -208,6 +241,10 @@ pub struct Engine {
     rx_gated: bool,
     turns: u64,
     rx_batch: Option<Box<batch::RecvBatch>>,
+    /// Membership of a [`ShardGroup`] (several engines on one port).
+    shard: Option<Box<ShardLink>>,
+    /// The shard mailbox holds more than one pass takes: come straight back.
+    shard_again: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -340,6 +377,374 @@ impl HandshakeWorker {
     }
 }
 
+/// Most datagrams in one [`ForwardBatch`].
+const FORWARD_BATCH: usize = 64;
+/// Batches a shard's mailbox holds before further ones are dropped.
+const FORWARD_QUEUE: usize = 256;
+
+/// Datagrams one shard read from the shared port for another shard.
+struct ForwardBatch {
+    data: Vec<u8>,
+    /// Source address, offset into `data`, length.
+    items: Vec<(SocketAddr, u32, u16)>,
+}
+
+impl ForwardBatch {
+    const fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            items: Vec::new(),
+        }
+    }
+}
+
+struct ShardMailbox {
+    tx: SyncSender<ForwardBatch>,
+    /// Set by a sender after it queued a batch; the first to set it fires
+    /// the waker. Cleared by the owner before it empties the queue.
+    pending: AtomicBool,
+    /// The owner's poll waker, known once its engine was built.
+    waker: OnceLock<Arc<mio::Waker>>,
+}
+
+/// What [`ShardGroup::bind`] prepared for a shard no engine has taken yet.
+struct ShardSeat {
+    socket: Socket,
+    inbox: Receiver<ForwardBatch>,
+}
+
+struct ShardShared {
+    local_addr: SocketAddr,
+    /// The kernel steers (Linux); otherwise every datagram reaches
+    /// whichever socket the OS picks and the engines forward.
+    kernel: bool,
+    config: EngineConfig,
+    mailboxes: Box<[ShardMailbox]>,
+    seats: Mutex<Vec<Option<ShardSeat>>>,
+}
+
+/// N engines on one UDP port, one per thread.
+///
+/// Every engine of the group only hands out connection ids with
+/// `id % count == its index` ([`ShardGroup::shard_of`]), and a datagram's
+/// connection id names its receiver, so the owner of any datagram follows
+/// from its bytes 4..8. A ClientHello has no receiver id yet (the field is
+/// 0): it goes to shard `caller's id % count`, which spreads new sessions
+/// over the shards (also many sessions from one address) and keeps a
+/// caller's retransmits on one engine.
+///
+/// * On Linux the kernel does the steering: [`bind`](Self::bind) attaches a
+///   five-instruction classic-BPF program to the `SO_REUSEPORT` group
+///   (`SO_ATTACH_REUSEPORT_CBPF`, no privilege needed).
+/// * Everywhere else, and for a datagram that still lands on the wrong
+///   socket (the attach failed, a socket of the group was closed, or a GSO
+///   train reached this host uncut with another session's datagram first),
+///   the engine that read it forwards it to its owner through a bounded
+///   queue and wakes the owner's poll. Check
+///   [`kernel_steering`](Self::kernel_steering) and
+///   [`EngineStats::shard_forwarded`].
+///
+/// ```no_run
+/// # use std::sync::Arc;
+/// # use wavey_rt_mio::{EngineConfig, ShardGroup, Waiter};
+/// # use mio::{Poll, Token, Waker};
+/// # fn main() -> std::io::Result<()> {
+/// let group = ShardGroup::bind("0.0.0.0:7000".parse().unwrap(), 4, &EngineConfig::default())?;
+/// for index in 0..group.count() {
+///     let group = group.clone();
+///     std::thread::spawn(move || -> std::io::Result<()> {
+///         let mut poll = Poll::new()?;
+///         let waker = Arc::new(Waker::new(poll.registry(), Token(1))?);
+///         let mut engine = group.engine(index, poll.registry(), Token(0), waker)?;
+///         let mut waiter = Waiter::new(64);
+///         loop {
+///             let now = std::time::Instant::now();
+///             waiter.wait(&mut poll, engine.next_timeout(now))?;
+///             engine.observe(&waiter);
+///             engine.service(std::time::Instant::now())?;
+///         }
+///     });
+/// }
+/// # Ok(()) }
+/// ```
+///
+/// All shards are meant to live as long as the group: the sockets are bound
+/// (and on Linux numbered) by `bind`, so the order in which threads call
+/// [`engine`](Self::engine) does not matter. Give every shard the same
+/// listen configuration, since any of them may receive a ClientHello.
+#[derive(Clone)]
+pub struct ShardGroup(Arc<ShardShared>);
+
+impl std::fmt::Debug for ShardGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardGroup")
+            .field("local_addr", &self.0.local_addr)
+            .field("count", &self.0.mailboxes.len())
+            .field("kernel_steering", &self.0.kernel)
+            .finish()
+    }
+}
+
+/// Most shards in one [`ShardGroup`]. Each shard owns one id in `count`
+/// of the 30-bit id space, which leaves a session slot about
+/// `1023 / count` generations (16 at this limit) before an id can recur.
+pub const MAX_SHARDS: usize = 64;
+
+impl ShardGroup {
+    /// Binds `count` sockets (1..=[`MAX_SHARDS`]) to `addr` with
+    /// `SO_REUSEPORT` and sets up steering. Port 0 picks one free port for
+    /// the whole group. `config` applies to every engine of the group.
+    pub fn bind(addr: SocketAddr, count: usize, config: &EngineConfig) -> io::Result<Self> {
+        if count == 0 || count > MAX_SHARDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shard count must be 1..=64",
+            ));
+        }
+        if count > 1 && !cfg!(unix) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "several engines on one port need SO_REUSEPORT",
+            ));
+        }
+        let mut config = config.clone();
+        config.reuse_port = true;
+        let mut local_addr = addr;
+        let mut seats = Vec::with_capacity(count);
+        let mut mailboxes = Vec::with_capacity(count);
+        for _ in 0..count {
+            // Bind order is the kernel's socket numbering.
+            let socket = open_socket(local_addr, true)?;
+            if let Some(bound) = socket.local_addr()?.as_socket() {
+                local_addr = bound;
+            }
+            let (tx, inbox) = sync_channel(FORWARD_QUEUE);
+            seats.push(Some(ShardSeat { socket, inbox }));
+            mailboxes.push(ShardMailbox {
+                tx,
+                pending: AtomicBool::new(false),
+                waker: OnceLock::new(),
+            });
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let kernel = {
+            use std::os::fd::AsRawFd;
+            let fd = seats[0].as_ref().map(|s| s.socket.as_raw_fd()).unwrap_or(-1);
+            config.shard_kernel_steering
+                && batch::attach_conn_id_steering(fd, count as u32, HELLO_KEY_OFFSET as u32)
+                    .is_ok()
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let kernel = false;
+        Ok(Self(Arc::new(ShardShared {
+            local_addr,
+            kernel,
+            config,
+            mailboxes: mailboxes.into_boxed_slice(),
+            seats: Mutex::new(seats),
+        })))
+    }
+
+    /// Number of shards.
+    pub fn count(&self) -> usize {
+        self.0.mailboxes.len()
+    }
+
+    /// The address all shards are bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.0.local_addr
+    }
+
+    /// True when the kernel delivers each datagram to its owner; false when
+    /// the engines forward among themselves.
+    pub fn kernel_steering(&self) -> bool {
+        self.0.kernel
+    }
+
+    /// The shard that owns connection id `conn_id` (nonzero).
+    pub fn shard_of(&self, conn_id: u32) -> usize {
+        conn_id as usize % self.count()
+    }
+
+    /// Builds the engine of shard `index` (once per index) on the calling
+    /// thread's poll. `waker` must wake that poll: other shards fire it
+    /// after forwarding datagrams to this one.
+    pub fn engine(
+        &self,
+        index: usize,
+        registry: &Registry,
+        token: Token,
+        waker: Arc<mio::Waker>,
+    ) -> io::Result<Engine> {
+        let seat = self
+            .0
+            .seats
+            .lock()
+            .ok()
+            .and_then(|mut seats| seats.get_mut(index).and_then(Option::take))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no such shard, or its engine was already built",
+                )
+            })?;
+        let count = self.count();
+        let _ = self.0.mailboxes[index].waker.set(waker);
+        let link = Box::new(ShardLink {
+            group: Arc::clone(&self.0),
+            index: index as u32,
+            count: count as u32,
+            inbox: Mutex::new(seat.inbox),
+            out: (0..count).map(|_| ForwardBatch::new()).collect(),
+            dirty: false,
+            forwarded: 0,
+            received: 0,
+            dropped: 0,
+        });
+        Engine::from_socket(registry, token, seat.socket, &self.0.config, Some(link))
+    }
+}
+
+/// An engine's membership of a [`ShardGroup`].
+struct ShardLink {
+    group: Arc<ShardShared>,
+    index: u32,
+    count: u32,
+    /// Only this engine reads it; the lock makes the engine `Sync`.
+    inbox: Mutex<Receiver<ForwardBatch>>,
+    /// Datagrams for the other shards, gathered during one receive pass.
+    out: Vec<ForwardBatch>,
+    dirty: bool,
+    forwarded: u64,
+    received: u64,
+    dropped: u64,
+}
+
+impl ShardLink {
+    /// The shard a datagram must go to, when it is not this one: the
+    /// rule of [`batch::attach_conn_id_steering`].
+    #[inline]
+    fn route(&self, data: &[u8]) -> Option<usize> {
+        let word = |at: usize| {
+            data.get(at..at + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let key = match word(4)? {
+            0 => word(HELLO_KEY_OFFSET)?,
+            id => id,
+        };
+        let owner = key % self.count;
+        (owner != self.index).then_some(owner as usize)
+    }
+
+    fn forward(&mut self, to: usize, from: SocketAddr, data: &[u8]) {
+        let b = &mut self.out[to];
+        b.items.push((from, b.data.len() as u32, data.len() as u16));
+        b.data.extend_from_slice(data);
+        self.dirty = true;
+        if b.items.len() >= FORWARD_BATCH {
+            self.post(to);
+        }
+    }
+
+    fn post(&mut self, to: usize) {
+        let batch = std::mem::replace(&mut self.out[to], ForwardBatch::new());
+        let n = batch.items.len() as u64;
+        let mailbox = &self.group.mailboxes[to];
+        match mailbox.tx.try_send(batch) {
+            Ok(()) => {
+                self.forwarded += n;
+                if !mailbox.pending.swap(true, Ordering::AcqRel) {
+                    if let Some(waker) = mailbox.waker.get() {
+                        let _ = waker.wake();
+                    }
+                }
+            }
+            // The owner is not keeping up (or is gone): shed, like a full
+            // socket buffer would.
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => self.dropped += n,
+        }
+    }
+
+    /// Hands over everything gathered in this receive pass.
+    fn post_all(&mut self) {
+        self.dirty = false;
+        for to in 0..self.out.len() {
+            if !self.out[to].items.is_empty() {
+                self.post(to);
+            }
+        }
+    }
+}
+
+/// Where a ClientHello carries its sender's connection id: the key a
+/// shard group steers it by (its own connection id field is 0).
+const HELLO_KEY_OFFSET: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN - 4;
+
+/// A local connection id that belongs to another shard of the group
+/// (see [`Engine::try_add_session`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardMismatch {
+    pub conn_id: u32,
+    /// The shard that would receive this id's datagrams.
+    pub owner: usize,
+}
+
+impl std::fmt::Display for ShardMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "connection id {:#x} belongs to shard {}",
+            self.conn_id, self.owner
+        )
+    }
+}
+
+impl std::error::Error for ShardMismatch {}
+
+/// A bound, non-blocking UDP socket with the engine's buffer sizes.
+fn open_socket(bind_addr: SocketAddr, reuse_port: bool) -> io::Result<Socket> {
+    let domain = if bind_addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let s2 = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    s2.set_nonblocking(true)?;
+    if reuse_port {
+        #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+        {
+            let _ = s2.set_reuse_port(true);
+        }
+    }
+    // Step down from `DEFAULT_UDP_BUF_BYTES` (32 MiB) so macOS/BSD (where
+    // `setsockopt` fails with ENOBUFS above `kern.ipc.maxsockbuf` instead of
+    // clamping, leaving SO_SNDBUF at 9 KiB and SO_RCVBUF at 768 KiB!) and
+    // unprivileged Linux always obtain the largest buffer the kernel permits.
+    const BUF_LADDER: [usize; 8] = [
+        DEFAULT_UDP_BUF_BYTES,
+        16 * 1024 * 1024,
+        8 * 1024 * 1024,
+        6 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+        512 * 1024,
+    ];
+    for sz in BUF_LADDER {
+        if s2.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for sz in BUF_LADDER {
+        if s2.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    s2.bind(&bind_addr.into())?;
+    Ok(s2)
+}
+
 /// A hello the worker has held this long is taken back by the I/O thread
 /// when its caller retries (the pool is gone or far behind).
 const HELLO_WORKER_PATIENCE_US: u64 = 1_000_000;
@@ -380,6 +785,10 @@ pub struct EngineConfig {
     /// caller's 50 ms retry takes its place later. Default 1,024 (about
     /// 1.3 KB each while queued).
     pub handshake_queue: usize,
+    /// For a [`ShardGroup`] on Linux: let the kernel steer datagrams to the
+    /// owning engine (`SO_ATTACH_REUSEPORT_CBPF`). Default true; false
+    /// keeps the engines' own forwarding only (for tests and comparison).
+    pub shard_kernel_steering: bool,
 }
 
 impl Default for EngineConfig {
@@ -390,6 +799,7 @@ impl Default for EngineConfig {
             handshakes_per_turn: 8,
             handshake_budget_us: 250,
             handshake_queue: 1_024,
+            shard_kernel_steering: true,
         }
     }
 }
@@ -431,6 +841,13 @@ pub struct EngineStats {
     pub hello_rejected: u64,
     /// ClientHellos waiting right now (queued or with the worker).
     pub hello_pending: u64,
+    /// Datagrams this engine read for another shard of its [`ShardGroup`]
+    /// and handed over (zero while the kernel steers correctly).
+    pub shard_forwarded: u64,
+    /// Datagrams other shards handed to this engine.
+    pub shard_received: u64,
+    /// Datagrams for another shard dropped because its queue was full.
+    pub shard_dropped: u64,
 }
 
 const HELLO_LEN: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
@@ -560,45 +977,17 @@ impl Engine {
         bind_addr: SocketAddr,
         config: &EngineConfig,
     ) -> io::Result<Self> {
-        let reuse_port = config.reuse_port;
-        let domain = if bind_addr.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        };
-        let s2 = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        s2.set_nonblocking(true)?;
-        if reuse_port {
-            #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
-            {
-                let _ = s2.set_reuse_port(true);
-            }
-        }
-        // Step down from `DEFAULT_UDP_BUF_BYTES` (32 MiB) so macOS/BSD (where
-        // `setsockopt` fails with ENOBUFS above `kern.ipc.maxsockbuf` instead of
-        // clamping, leaving SO_SNDBUF at 9 KiB and SO_RCVBUF at 768 KiB!) and
-        // unprivileged Linux always obtain the largest buffer the kernel permits.
-        const BUF_LADDER: [usize; 8] = [
-            DEFAULT_UDP_BUF_BYTES,
-            16 * 1024 * 1024,
-            8 * 1024 * 1024,
-            6 * 1024 * 1024,
-            4 * 1024 * 1024,
-            2 * 1024 * 1024,
-            1024 * 1024,
-            512 * 1024,
-        ];
-        for sz in BUF_LADDER {
-            if s2.set_recv_buffer_size(sz).is_ok() {
-                break;
-            }
-        }
-        for sz in BUF_LADDER {
-            if s2.set_send_buffer_size(sz).is_ok() {
-                break;
-            }
-        }
-        s2.bind(&bind_addr.into())?;
+        let s2 = open_socket(bind_addr, config.reuse_port)?;
+        Self::from_socket(registry, token, s2, config, None)
+    }
+
+    fn from_socket(
+        registry: &Registry,
+        token: Token,
+        s2: Socket,
+        config: &EngineConfig,
+        shard: Option<Box<ShardLink>>,
+    ) -> io::Result<Self> {
         let std_sock: std::net::UdpSocket = s2.into();
         let local_addr = std_sock.local_addr()?;
         let mut sock = UdpSocket::from_std(std_sock);
@@ -620,7 +1009,7 @@ impl Engine {
             listen_cfg: None,
             single_listener: false,
             slots: Vec::with_capacity(64),
-            free: Vec::new(),
+            free: VecDeque::new(),
             overrides: HashMap::new(),
             hello_index: HashMap::new(),
             listener_sessions: 0,
@@ -646,6 +1035,9 @@ impl Engine {
             rx_gated: false,
             turns: 0,
             rx_batch: Some(Box::new(batch::RecvBatch::new())),
+            // A shard looks into its mailbox on its first turn.
+            shard_again: shard.is_some(),
+            shard,
         })
     }
 
@@ -734,7 +1126,17 @@ impl Engine {
             hello_dropped: self.hello_stats.dropped,
             hello_rejected: self.hello_stats.rejected,
             hello_pending: self.hello_pending.len() as u64,
+            shard_forwarded: self.shard.as_ref().map_or(0, |l| l.forwarded),
+            shard_received: self.shard.as_ref().map_or(0, |l| l.received),
+            shard_dropped: self.shard.as_ref().map_or(0, |l| l.dropped),
         }
+    }
+
+    /// `(index, count)` when this engine is a shard of a [`ShardGroup`].
+    pub fn shard(&self) -> Option<(usize, usize)> {
+        self.shard
+            .as_ref()
+            .map(|l| (l.index as usize, l.count as usize))
     }
 
     /// Runs the key exchange of incoming post-quantum ClientHellos on
@@ -806,7 +1208,42 @@ impl Engine {
 
     /// Creates a pre-established session bound to `peer` (useful for static or
     /// unit-test pairings without a handshake).
+    ///
+    /// In a [`ShardGroup`] an `override_local_id` must belong to this shard
+    /// or its datagrams go to another engine: use
+    /// [`try_add_session`](Self::try_add_session) there.
     pub fn add_session(
+        &mut self,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+        override_local_id: Option<u32>,
+    ) -> u32 {
+        self.add_session_unchecked(peer, cfg, override_local_id)
+    }
+
+    /// [`add_session`](Self::add_session) that refuses an
+    /// `override_local_id` owned by another shard of this engine's
+    /// [`ShardGroup`] (the error names the owner). Ids the engine picks
+    /// itself always belong to it.
+    pub fn try_add_session(
+        &mut self,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+        override_local_id: Option<u32>,
+    ) -> Result<u32, ShardMismatch> {
+        if let (Some(conn_id), Some(link)) = (override_local_id, self.shard.as_ref()) {
+            let owner = conn_id % link.count;
+            if owner != link.index {
+                return Err(ShardMismatch {
+                    conn_id,
+                    owner: owner as usize,
+                });
+            }
+        }
+        Ok(self.add_session_unchecked(peer, cfg, override_local_id))
+    }
+
+    fn add_session_unchecked(
         &mut self,
         peer: SocketAddr,
         mut cfg: SessionConfig,
@@ -886,36 +1323,17 @@ impl Engine {
     }
 
     fn alloc_slot(&mut self, peer: SocketAddr) -> (usize, u32) {
-        let slot_idx = if let Some(idx) = self.free.pop() {
+        if let Some((index, count)) = self.shard.as_ref().map(|l| (l.index, l.count)) {
+            return self.alloc_shard_slot(peer, index, count);
+        }
+        let slot_idx = if let Some(idx) = self.free.pop_back() {
             let e = &mut self.slots[idx as usize];
             e.gen = e.gen.wrapping_add(1) & 0x3FF;
-            e.peer = peer;
-            e.hybrid_kp = None;
-            e.server_pqc = None;
-            e.sent = 0;
-            e.dropped = 0;
-            e.rejected = 0;
+            e.reuse(peer);
             idx as usize
         } else {
             let idx = self.slots.len();
-            self.slots.push(SlotEntry {
-                gen: 1,
-                local_id: 0,
-                peer_id: 0,
-                peer,
-                connected: false,
-                is_caller: false,
-                last_hs_us: 0,
-                hs_sent_ts32: 0,
-                hybrid_kp: None,
-                server_pqc: None,
-                session: None,
-                due: None,
-                queued: false,
-                sent: 0,
-                dropped: 0,
-                rejected: 0,
-            });
+            self.slots.push(SlotEntry::vacant(1, peer));
             idx
         };
         let gen = self.slots[slot_idx].gen;
@@ -923,6 +1341,40 @@ impl Engine {
             .feistel
             .encode(((gen as u32) << 20) | ((slot_idx as u32) & 0xF_FFFF));
         (slot_idx, conn_id)
+    }
+
+    /// `alloc_slot` for a shard of a [`ShardGroup`]: the id must name this
+    /// shard (`id % count == index`) and must not be the ClientHello id 0.
+    ///
+    /// Ids are pseudo-random, so about one generation in `count` of a slot
+    /// fits: the slot's generation is stepped to the next one that does.
+    /// That leaves a slot about `1023 / count` generations before an id
+    /// can come back, so freed slots are reused oldest first here, and a
+    /// slot with no second fitting generation is left unused for good
+    /// (about 2 in a million at 64 shards).
+    fn alloc_shard_slot(&mut self, peer: SocketAddr, index: u32, count: u32) -> (usize, u32) {
+        loop {
+            let slot_idx = match self.free.pop_front() {
+                Some(idx) => idx as usize,
+                None => {
+                    self.slots.push(SlotEntry::vacant(0, peer));
+                    self.slots.len() - 1
+                }
+            };
+            let old = self.slots[slot_idx].gen;
+            for step in 1..=0x3FFu16 {
+                let gen = old.wrapping_add(step) & 0x3FF;
+                let conn_id = self
+                    .feistel
+                    .encode(((gen as u32) << 20) | ((slot_idx as u32) & 0xF_FFFF));
+                if conn_id != 0 && conn_id % count == index {
+                    let e = &mut self.slots[slot_idx];
+                    e.gen = gen;
+                    e.reuse(peer);
+                    return (slot_idx, conn_id);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -1043,7 +1495,7 @@ impl Engine {
                     }
                 }
             }
-            self.free.push(idx as u32);
+            self.free.push_back(idx as u32);
             return true;
         }
         false
@@ -1450,7 +1902,61 @@ impl Engine {
         }
     }
 
+    /// A datagram read from the socket: handled here, or handed to the
+    /// shard that owns it.
+    #[inline]
     fn handle_incoming_dgram(&mut self, now_us: u64, from: SocketAddr, data: &mut [u8]) {
+        if let Some(link) = self.shard.as_mut() {
+            if let Some(to) = link.route(data) {
+                link.forward(to, from, data);
+                return;
+            }
+        }
+        self.handle_local_dgram(now_us, from, data);
+    }
+
+    /// Takes the datagrams other shards read for this one.
+    fn drain_shard_inbox(&mut self, now_us: u64) {
+        self.shard_again = false;
+        let Some(link) = self.shard.as_ref() else {
+            return;
+        };
+        let mailbox = &link.group.mailboxes[link.index as usize];
+        if !mailbox.pending.load(Ordering::Acquire) {
+            return;
+        }
+        mailbox.pending.store(false, Ordering::Release);
+        let mut taken = 0usize;
+        loop {
+            let next = match self.shard.as_ref().map(|l| l.inbox.try_lock()) {
+                Some(Ok(inbox)) => inbox.try_recv().ok(),
+                _ => None,
+            };
+            let Some(mut batch) = next else {
+                return;
+            };
+            for &(from, off, len) in &batch.items {
+                let (off, len) = (off as usize, len as usize);
+                self.handle_local_dgram(now_us, from, &mut batch.data[off..off + len]);
+            }
+            taken += batch.items.len();
+            if let Some(link) = self.shard.as_mut() {
+                link.received += batch.items.len() as u64;
+            }
+            if taken >= MAX_READ_PER_PASS {
+                // Leave the rest for the next turn, like the socket.
+                self.shard_again = true;
+                if let Some(link) = self.shard.as_ref() {
+                    link.group.mailboxes[link.index as usize]
+                        .pending
+                        .store(true, Ordering::Release);
+                }
+                return;
+            }
+        }
+    }
+
+    fn handle_local_dgram(&mut self, now_us: u64, from: SocketAddr, data: &mut [u8]) {
         let Some(common) = CommonHeader::decode(data) else {
             return;
         };
@@ -1607,6 +2113,9 @@ impl Engine {
         if self.rx_ready || !self.rx_gated {
             self.drain_rx(now_us)?;
         }
+        if self.shard.is_some() {
+            self.drain_shard_inbox(now_us);
+        }
 
         // Retry the retained suffix first. Each session gets at most one
         // turn per pass even if its next deadline is already due.
@@ -1689,6 +2198,11 @@ impl Engine {
         self.rx_ready = !drained;
         self.read_again = !drained && res.is_ok();
         self.rx_batch = Some(rx);
+        if let Some(link) = self.shard.as_mut() {
+            if link.dirty {
+                link.post_all();
+            }
+        }
         res
     }
 
@@ -1754,6 +2268,7 @@ impl Engine {
     /// The earliest actionable deadline across the socket.
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
         if self.read_again
+            || self.shard_again
             || self.hello_poll_again
             || !self.hello_fifo.is_empty()
             || !self.hello_done.is_empty()

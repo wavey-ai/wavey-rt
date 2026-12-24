@@ -375,6 +375,62 @@ mod linux {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{RecvBatch, Sender};
 
+/// Makes the kernel pick the socket of a `SO_REUSEPORT` group from each
+/// datagram's bytes: socket number `key % shards` in bind order, where
+/// `key` is the connection id (bytes 4..8, big-endian) or, when that is 0
+/// (a ClientHello), the big-endian word at `hello_key_offset` (the caller's
+/// own connection id, so its retransmits reach one socket). A group whose
+/// sockets changed after the program was attached may deliver elsewhere;
+/// the engines forward such datagrams themselves by the same rule.
+///
+/// Classic BPF, attached with `SO_ATTACH_REUSEPORT_CBPF` (Linux 4.5+, no
+/// privilege needed); one call on any socket of the group covers all.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn attach_conn_id_steering(
+    fd: std::os::fd::RawFd,
+    shards: u32,
+    hello_key_offset: u32,
+) -> io::Result<()> {
+    // linux/bpf_common.h
+    const LD_W_ABS: u16 = 0x20;
+    const JEQ_K: u16 = 0x05 | 0x10;
+    const MOD_K: u16 = 0x04 | 0x90;
+    const RET_A: u16 = 0x06 | 0x10;
+    let ins = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    if shards == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // For UDP the program sees the datagram from its first payload byte. A
+    // load past the end of a short datagram ends the program with 0.
+    let mut prog = [
+        ins(LD_W_ABS, 0, 0, 4),                // A = connection id
+        ins(JEQ_K, 0, 1, 0),                   // nonzero: skip the next load
+        ins(LD_W_ABS, 0, 0, hello_key_offset), // A = the caller's id
+        ins(MOD_K, 0, 0, shards),              // A %= shards
+        ins(RET_A, 0, 0, 0),                   // socket number A
+    ];
+    let fprog = libc::sock_fprog {
+        len: prog.len() as libc::c_ushort,
+        filter: prog.as_mut_ptr(),
+    };
+    // SAFETY: `fprog` points at `prog`, which outlives the call; the kernel
+    // copies the program and keeps no pointer into this frame.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ATTACH_REUSEPORT_CBPF,
+            (&raw const fprog).cast(),
+            std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 use std::{io, net::SocketAddr};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 
@@ -423,8 +479,14 @@ pub struct SubmitError {
 }
 
 /// Length of the GSO train that starts at `packets[0]`: consecutive
-/// datagrams to one destination, all the size of the first except an
-/// optional shorter last one, within the kernel's segment and byte limits.
+/// datagrams to one destination and one connection id, all the size of the
+/// first except an optional shorter last one, within the kernel's segment
+/// and byte limits.
+///
+/// One connection id per train because a train that is never cut up on the
+/// way (loopback, veth between containers) reaches the receiving host as
+/// one packet, and a `SO_REUSEPORT` group picks the socket for all of it
+/// from the first datagram: a mixed train would land on one shard whole.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "android", test)),
     allow(dead_code)
@@ -437,7 +499,12 @@ pub fn train_len(packets: &[Packet]) -> usize {
     let mut n = 1;
     while n < packets.len() && n < GSO_MAX_SEGMENTS {
         let p = &packets[n];
-        if p.len == 0 || p.len > seg || p.dst != first.dst || total + p.len > GSO_MAX_BYTES {
+        if p.len == 0
+            || p.len > seg
+            || p.dst != first.dst
+            || p.bytes[4..8] != first.bytes[4..8]
+            || total + p.len > GSO_MAX_BYTES
+        {
             break;
         }
         total += p.len;
@@ -944,6 +1011,8 @@ mod tests {
         for (i, b) in p.bytes[..len].iter_mut().enumerate() {
             *b = tag.wrapping_add(i as u8);
         }
+        // One connection id for all, where a real header carries it.
+        p.bytes[4..8].copy_from_slice(&1u32.to_be_bytes());
         p
     }
 
@@ -964,6 +1033,13 @@ mod tests {
         assert_eq!(train_len(&mk(&[(a, 900), (a, 900), (b, 900)])), 2);
         // A single packet is a train of one.
         assert_eq!(train_len(&mk(&[(a, 900)])), 1);
+        // Another connection id (bytes 4..8) ends the run too.
+        let mut two = mk(&[(a, 900); 6]);
+        for p in &mut two[4..] {
+            p.bytes[4..8].copy_from_slice(&7u32.to_be_bytes());
+        }
+        assert_eq!(train_len(&two), 4);
+        assert_eq!(train_len(&two[4..]), 2);
         // Segment limit.
         let many = mk(&[(a, 100); 80]);
         assert_eq!(train_len(&many), GSO_MAX_SEGMENTS);
@@ -1023,6 +1099,19 @@ mod tests {
             while off < q.len() {
                 off += tx.submit(sock, &q[off..]).expect("send");
             }
+        }
+
+        #[test]
+        fn trains_do_not_mix_connection_ids() {
+            let (rx, a) = sink();
+            let (sock, mut tx) = sender(true);
+            let mut q: Vec<Packet> = (0..9).map(|i| pkt(a, 1000, i)).collect();
+            for (i, p) in q.iter_mut().enumerate() {
+                p.bytes[4..8].copy_from_slice(&(10 + i as u32 / 3).to_be_bytes());
+            }
+            assert_eq!(tx.submit(&sock, &q).unwrap(), q.len());
+            assert_eq!(tx.last_plan, [3, 3, 3]);
+            expect(&rx, &q.iter().collect::<Vec<_>>());
         }
 
         #[test]

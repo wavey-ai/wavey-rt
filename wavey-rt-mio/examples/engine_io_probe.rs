@@ -555,6 +555,92 @@ fn storm_setup(args: &Args, lst: &mut Engine, poll: &Poll) {
     }
 }
 
+/// CPU time the calling thread has used, in microseconds.
+#[cfg(unix)]
+fn thread_cpu_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+}
+
+#[cfg(not(unix))]
+fn thread_cpu_us() -> u64 {
+    0
+}
+
+/// Receiver side on one port with `shards=N` engines, one thread each
+/// (`steer=kernel|forward`). Drive it with the `tx` mode.
+fn run_shards(args: &Args) {
+    let port: u16 = args.get("port", 39000);
+    let count: usize = args.get("shards", 2);
+    let secs: f64 = args.get("secs", 6.0);
+    let mut cfg = engine_cfg(args);
+    cfg.shard_kernel_steering = args.get("steer", "kernel".to_string()) != "forward";
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let group = wavey_rt_mio::ShardGroup::bind(addr, count, &cfg).unwrap();
+    let scfg = session_cfg(args);
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    let threads: Vec<_> = (0..count)
+        .map(|index| {
+            let (group, scfg) = (group.clone(), scfg.clone());
+            std::thread::spawn(move || {
+                let mut poll = Poll::new().unwrap();
+                let waker =
+                    std::sync::Arc::new(mio::Waker::new(poll.registry(), Token(2)).unwrap());
+                let mut eng = group.engine(index, poll.registry(), Token(1), waker).unwrap();
+                eng.set_listen_config(scfg);
+                let mut waiter = Waiter::new(64);
+                let (mut delivered, mut sessions) = (0u64, 0u64);
+                loop {
+                    let now = Instant::now();
+                    if now >= end {
+                        break;
+                    }
+                    let _ = eng.service(now);
+                    while eng.pop_accepted().is_some() {
+                        sessions += 1;
+                    }
+                    while eng.recv_any_with(now, |_, _, _| ()).is_some() {
+                        delivered += 1;
+                    }
+                    let wait = eng
+                        .next_timeout(Instant::now())
+                        .unwrap_or(Duration::from_millis(50))
+                        .min(end.saturating_duration_since(Instant::now()));
+                    waiter.wait(&mut poll, Some(wait)).unwrap();
+                    eng.observe(&waiter);
+                }
+                (sessions, delivered, thread_cpu_us(), eng.io_stats())
+            })
+        })
+        .collect();
+    let (mut pkts, mut cpu, mut fwd, mut dropped) = (0u64, 0u64, 0u64, 0u64);
+    let mut per = String::new();
+    for (i, t) in threads.into_iter().enumerate() {
+        let (sessions, delivered, cpu_us, st) = t.join().unwrap();
+        pkts += st.recv_packets;
+        cpu += cpu_us;
+        fwd += st.shard_forwarded;
+        dropped += st.shard_dropped;
+        per += &format!(
+            " [{i}: sessions={sessions} read={} delivered={delivered} cpu_ms={} fwd={} got={}]",
+            st.recv_packets,
+            cpu_us / 1000,
+            st.shard_forwarded,
+            st.shard_received
+        );
+    }
+    println!(
+        "SHARDS n={count} kernel={} read={pkts} cpu_ns_per_pkt={:.0} forwarded={fwd} dropped={dropped}{per}",
+        group.kernel_steering(),
+        cpu as f64 * 1000.0 / pkts.max(1) as f64,
+    );
+}
+
 fn main() {
     let (mode, args) = Args::parse();
     match mode.as_str() {
@@ -563,6 +649,7 @@ fn main() {
         "turns" => run_turns(&args),
         "lookup" => run_lookup(&args),
         "storm" => run_storm(&args),
+        "shards" => run_shards(&args),
         _ => eprintln!("usage: engine_io_probe rx|tx|turns key=value ..."),
     }
 }
