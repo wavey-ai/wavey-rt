@@ -1697,6 +1697,19 @@ impl Session {
         // this pass releases those packets too, and their echoes with them.
         self.snd_aged = 0;
         self.snd_echo_memo.clear();
+        self.close_tail_if_window_empty();
+    }
+
+    /// With no sent packet left there is no tail to probe, so the flag that
+    /// keeps `has_tx_work` true for the probe can drop (an ACK that empties
+    /// the window does the same). The next fresh packet sets it again, and
+    /// `snd_tail_probe_due_us` answers `None` for an empty window either way,
+    /// so nothing on the wire depends on this.
+    #[inline]
+    fn close_tail_if_window_empty(&mut self) {
+        if self.snd_first == self.snd_next_new {
+            self.snd_tail_open = false;
+        }
     }
 
     /// Slots in use as the ring-full test counts them: everything from the
@@ -1876,6 +1889,7 @@ impl Session {
         }
         self.snd_aged += released;
         self.snd.release_runs(self.snd_first);
+        self.close_tail_if_window_empty();
         self.snd_reclaim_at_us = next;
     }
 
@@ -2137,6 +2151,11 @@ impl Session {
     /// send, a received datagram, or a timer): nothing is queued, nothing is
     /// unsent, and no tail-loss probe is armed. A few field loads, so a loop
     /// over many sessions can skip the flush of the idle ones.
+    ///
+    /// A peer that never acknowledges keeps this `true` only until its
+    /// tail-loss probes are spent or its unacknowledged packets have been
+    /// released (by age from a send or [`on_timer`](Self::on_timer), or by
+    /// the ring-full path), whichever comes first.
     ///
     /// It gates transmission only. Keep calling [`on_timer`](Self::on_timer)
     /// (RTT sync and every receive timer live there, and they queue control

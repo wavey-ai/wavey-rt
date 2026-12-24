@@ -1629,3 +1629,59 @@ fn the_age_gate_does_not_overflow_on_an_unbounded_latency_or_a_far_clock() {
         assert_eq!(s.snd_reclaim_at_us, u64::MAX);
     }
 }
+
+#[test]
+fn a_viewer_that_never_acknowledges_stops_counting_as_transmit_work() {
+    // 250 packets/s for 2 s to a receiver that never answers, then timers
+    // and flushes only. Once every packet has aged out nothing can leave the
+    // session any more, and has_tx_work must say so: these are the sessions
+    // an engine most wants to skip.
+    let mut s = Session::new(SessionConfig {
+        latency_us: 100_000,
+        ..clear_cfg(8192)
+    });
+    s.seed_rtt_us(30_000);
+    let mut now = 1_000u64;
+    for i in 0..500u32 {
+        s.on_timer(now);
+        s.try_send_unit(now, i, 0, 1, Priority::Ref, &[i as u8; 1200]).unwrap();
+        drain(&mut s, now);
+        now += 4_000;
+    }
+    assert!(s.has_tx_work(), "the tail-loss probe is still to come");
+    let mut probes = 0;
+    for _ in 0..100 {
+        now += 20_000;
+        s.on_timer(now);
+        probes += drain(&mut s, now).len();
+    }
+    assert!(probes >= 1, "the probes were sent");
+    assert_eq!(window(&s), 0, "everything aged out");
+    assert!(!s.has_tx_work(), "an empty window has no tail to probe");
+    let mut out = [0u8; MAX_DATAGRAM_LEN];
+    for dt in [0u64, 1_000, 500_000, 60_000_000] {
+        assert!(s.poll_transmit(now + dt, &mut out).is_none());
+    }
+    // The next packet opens a new tail.
+    s.try_send_unit(now, 500, 0, 1, Priority::Ref, &[7; 1200]).unwrap();
+    assert_eq!(drain(&mut s, now).len(), 1);
+    assert!(s.has_tx_work() && s.snd_tail_probe_due_us().is_some());
+
+    // The same when the ring-full path empties the window: 63 packets fill a
+    // 64-slot ring, and 600 ms later a frame that needs the room releases
+    // them all. Nothing is left to probe; the new frame is the only work.
+    let mut s = Session::new(SessionConfig {
+        latency_us: 0,
+        ..clear_cfg(64)
+    });
+    for i in 0..63u32 {
+        s.try_send_unit(1_000, i, 0, 1, Priority::Ref, &[1; 100]).unwrap();
+    }
+    assert_eq!(drain(&mut s, 1_000).len(), 63);
+    assert!(s.snd_tail_open);
+    s.try_send_unit(601_001, 63, 0, 1, Priority::Ref, &[1; 100]).unwrap();
+    assert_eq!((window(&s), s.snd_tail_open), (0, false));
+    assert!(s.has_tx_work(), "the unsent packet");
+    assert_eq!(drain(&mut s, 601_001).len(), 1);
+    assert!(s.snd_tail_open && s.has_tx_work());
+}
