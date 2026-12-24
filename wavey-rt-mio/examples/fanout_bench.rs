@@ -22,7 +22,7 @@ use wavey_rt_core::{
 };
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::uring;
-use wavey_rt_mio::{poll_deadline, Waiter};
+use wavey_rt_mio::{poll_deadline, RecvBatch, Waiter};
 
 const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
 const SOCK_BUF_VIEWER: usize = 128 * 1024;
@@ -934,6 +934,8 @@ fn run_aud_rx(args: &[String]) -> String {
     let encrypt = arg_u64(args, "--encrypt", 1) != 0;
     let workers = arg_u64(args, "--workers", 4).max(1).min(viewers.max(1) as u64) as usize;
     let delay_stats = arg_u64(args, "--delay-stats", 0) != 0;
+    // Take the server's GSO trains from the kernel whole (Linux 5.0+).
+    let gro = arg_u64(args, "--gro", 1) != 0;
 
     let total_frames = (fps * secs) as usize;
     let u0 = read_proc_usage();
@@ -1014,7 +1016,14 @@ fn run_aud_rx(args: &[String]) -> String {
                     }
                 }
 
-                let mut rx_buf = [0u8; MAX_DATAGRAM_LEN];
+                // One batch for all sockets of the thread: each is read until
+                // it is empty.
+                let mut rx = Box::new(RecvBatch::new());
+                if gro {
+                    for s in &socks {
+                        rx.enable_gro(s);
+                    }
+                }
                 let mut tx_buf = [0u8; MAX_DATAGRAM_LEN];
                 let mut bad_stamps = 0u64;
                 let end_us = wait_s * 1_000_000;
@@ -1033,17 +1042,20 @@ fn run_aud_rx(args: &[String]) -> String {
                     for ev in events.iter() {
                         let k = ev.token().0;
                         loop {
-                            match socks[k].recv_from(&mut rx_buf) {
-                                Ok((len, peer)) if len > 0 => {
+                            let Ok(n) = rx.fill(&socks[k]) else {
+                                break;
+                            };
+                            for i in 0..n {
+                                if let Some((peer, d)) = rx.item_mut(i) {
                                     peers[k] = Some(peer);
-                                    if len >= CHURN_ACK_LEN && rx_buf[0..4] == CHURN_ACK_MAGIC {
-                                        let srv_x: [u8; 32] = rx_buf[8..40].try_into().unwrap();
+                                    if d.len() >= CHURN_ACK_LEN && d[0..4] == CHURN_ACK_MAGIC {
+                                        let srv_x: [u8; 32] = d[8..40].try_into().unwrap();
                                         if srv_x == used_srv_x[k] {
                                             continue;
                                         }
                                         if let Some((kp, start_us, _)) = pending_kp[k].take() {
                                             used_srv_x[k] = srv_x;
-                                            let ct: [u8; MLKEM768_CT_LEN] = rx_buf[40..40 + MLKEM768_CT_LEN].try_into().unwrap();
+                                            let ct: [u8; MLKEM768_CT_LEN] = d[40..40 + MLKEM768_CT_LEN].try_into().unwrap();
                                             if let Some(new_c) = kp.decapsulate(&srv_x, &ct, None) {
                                                 let crypto_opt = if encrypt { Some(new_c) } else { None };
                                                 sessions[k] = make_session(
@@ -1064,7 +1076,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                         }
                                         continue;
                                     }
-                                    sessions[k].on_datagram(cur_us, &mut rx_buf[..len]);
+                                    sessions[k].on_datagram(cur_us, d);
                                     while let Some((fid, fcnt, sts_opt)) = sessions[k].recv_packet_with(cur_us, |pkt, data| {
                                         (pkt.frame_id, pkt.frag_count, check_frag_stamp(pkt.frame_id, pkt.frag_idx, pkt.frag_count, exp_cid[k], data))
                                     }) {
@@ -1083,7 +1095,9 @@ fn run_aud_rx(args: &[String]) -> String {
                                         }
                                     }
                                 }
-                                _ => break,
+                            }
+                            if n == 0 || rx.drained() {
+                                break;
                             }
                         }
                         if let Some(peer) = peers[k] {

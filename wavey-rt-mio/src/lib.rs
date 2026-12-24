@@ -15,6 +15,10 @@ mod batch;
 pub mod uring;
 
 pub use batch::{Ready, WaitStats, Waiter};
+/// The engine's receive batch, for the lab programs in `examples/` that
+/// drive sessions without an engine. Not a stable interface.
+#[doc(hidden)]
+pub use batch::RecvBatch;
 
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};

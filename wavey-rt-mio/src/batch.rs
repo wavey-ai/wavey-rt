@@ -377,14 +377,21 @@ mod linux {
             !self.by_message
         }
 
+        /// Datagrams already read that the next [`fill`](Self::fill) hands
+        /// out without a system call.
+        pub fn holds_more(&self) -> bool {
+            self.next < self.got
+        }
+
         /// The next datagrams, [`BATCH`] at most, in the order they arrived:
         /// what an earlier call read and did not hand out, else the
         /// result of one `recvmmsg(MSG_DONTWAIT)`. Zero means the queue was
         /// empty; [`drained`](Self::drained) says whether it is now. Access
         /// each datagram with [`item_mut`](Self::item_mut).
         ///
-        /// Read a socket until `drained` before using the batch for another
-        /// one: what is held back belongs to the socket it was read from.
+        /// Do not use the batch for another socket while it
+        /// [holds more](Self::holds_more): that belongs to the socket it was
+        /// read from.
         pub fn fill(&mut self, socket: &mio::net::UdpSocket) -> io::Result<usize> {
             loop {
                 if self.next < self.got {

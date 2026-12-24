@@ -87,6 +87,7 @@ fn session_cfg(args: &Args) -> SessionConfig {
 fn engine_cfg(args: &Args) -> EngineConfig {
     let mut cfg = EngineConfig::default();
     cfg.gso = args.get("gso", 1u8) != 0;
+    cfg.gro = args.get("gro", 1u8) != 0;
     cfg
 }
 
