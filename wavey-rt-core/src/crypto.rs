@@ -62,8 +62,8 @@ pub const AEAD_BACKEND: &str = "wavey-rt-gcm";
 /// The choice is made once, on first use, and can be forced with the
 /// environment variable `WAVEY_RT_AEAD=<name>` (ignored if the CPU cannot run
 /// that kernel or the kernel fails its self-test). One more kernel exists
-/// only behind that variable: `"neon-aes-eor3"`, no faster than `"neon-aes"`
-/// where measured.
+/// only behind that variable: `"neon-aes-eor3"`, `"neon-aes"` with the
+/// three-way XOR of FEAT_SHA3.
 pub fn aead_kernel() -> &'static str {
     aead::selected().name()
 }
@@ -1977,7 +1977,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     /// `aes-gcm` clones its GHASH state on every seal and open; with its
-    /// `zeroize` feature each clone is volatile-wiped as it drops, 6-12 ns per
+    /// `zeroize` feature each clone is volatile-wiped as it drops, for every
     /// packet. The feature must stay off in this workspace: the key is wiped
     /// once by `aead::Key` instead (`key_material_is_wiped_on_drop`).
     ///

@@ -27,7 +27,8 @@
 //! next one is tried, down to `portable`.
 //!
 //! `neon-aes-eor3` is never chosen automatically: it runs and is tested, but
-//! did not measure faster than `neon-aes` (see `aarch64.rs`).
+//! has not been compared with `neon-aes` on a target where the two differ (see
+//! `aarch64.rs`).
 //!
 //! The environment variable `WAVEY_RT_AEAD=<name>` forces any kernel in the
 //! table (for tests and lab runs). A name that is unknown, not supported by
@@ -36,10 +37,10 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use super::wipe::wipe_value;
 use super::AEAD_TAG_LEN;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use gcm::Nonce;
-use super::wipe::wipe_value;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

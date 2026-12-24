@@ -16,7 +16,7 @@ use aes_gcm::{AeadInOut, AesGcm};
 /// Wiped by its owner, `super::Key`, once, when that is dropped. `aes-gcm`'s own
 /// `zeroize` feature is deliberately off: `aes-gcm` clones its GHASH state for
 /// every seal and open, and with that feature each clone is volatile-wiped when
-/// it drops, which costs 6-12 ns per packet (measured, Apple M4).
+/// it drops: some work for every packet, and no key is any safer for it.
 pub(super) struct Key(AesGcm<Aes256Enc, U12>);
 
 impl Key {

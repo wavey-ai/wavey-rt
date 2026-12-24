@@ -12,10 +12,12 @@
 //! (rustc's `aes` target feature on AArch64 is FEAT_AES and FEAT_PMULL together.)
 //!
 //! `neon-aes-eor3` replaces pairs of `EOR` by one `EOR3` in the GHASH sums and
-//! in the last AES round. On an Apple M4 it ran within 1% of `neon-aes` at
-//! every size, which is no difference. `neon-aes` is therefore the automatic
-//! choice, and `WAVEY_RT_AEAD=neon-aes-eor3` selects the other for a CPU where
-//! it helps.
+//! in the last AES round. Whether that helps is not known. On macOS the two
+//! kernels cannot tell: FEAT_SHA3 is part of the `aarch64-apple-darwin`
+//! baseline, so the compiler forms `EOR3` in `neon-aes` too, nearly as many.
+//! On `aarch64-unknown-linux-gnu`, where it is not, `neon-aes` has none, and
+//! the comparison has not been made there. Until it is, `neon-aes` is the
+//! automatic choice and `WAVEY_RT_AEAD=neon-aes-eor3` selects the other.
 //!
 //! GHASH-domain register layout: lane 0 holds the *high* limb of `phi(a)` and
 //! lane 1 the low limb. That is what `REV64` makes of a block as loaded, so
@@ -42,9 +44,8 @@ static POLY_V: Lanes = Lanes([POLY, 0]);
 /// an ordinary vector load whose lanes are only extracted into scalar loads
 /// in *general-purpose* registers, hoists them out of the loop, and then moves
 /// them back into vector registers (`FMOV` / `DUP`) for every multiplication:
-/// some thirty register-file crossings per 128-byte chunk, measured at about
-/// 15% of the kernel's time on an Apple M4. A volatile load is performed as
-/// written, 16 bytes into a vector register.
+/// some thirty register-file crossings per 128-byte chunk. A volatile load is
+/// performed as written, 16 bytes into a vector register.
 ///
 /// # Safety
 ///

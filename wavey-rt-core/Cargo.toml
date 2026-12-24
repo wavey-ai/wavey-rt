@@ -15,8 +15,8 @@ description = "Sans-I/O broadcast-grade real-time video transport core (frame-na
 
 [dependencies]
 # Not with `zeroize`: that feature volatile-wipes a clone of the GHASH state on
-# every seal and open (6-12 ns per packet). `crypto.rs` wipes the cached key
-# once instead, when the session's keys drop.
+# every seal and open. `crypto.rs` wipes the cached key once instead, when the
+# session's keys drop.
 aes-gcm = "0.11"
 fips204 = "0.5"
 fips205 = "0.5"
