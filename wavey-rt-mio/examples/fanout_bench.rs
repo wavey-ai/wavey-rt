@@ -20,6 +20,8 @@ use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
     SharedPayload, DEFAULT_MTU_PAYLOAD as MTU,
 };
+#[cfg(target_os = "linux")]
+use wavey_rt_mio::uring;
 use wavey_rt_mio::{poll_deadline, Waiter};
 
 const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
@@ -1180,6 +1182,34 @@ struct ServerOpts {
     /// and build the new session for a viewer that re-keys (WVJN). `0`
     /// does it in the shard loop, as it was.
     join_workers: usize,
+    /// `--uring-sock shared|connected` (server-uring; default `shared`):
+    /// one unconnected socket per shard that names the viewer in every
+    /// send and finds it by connection id on receive, or a connected
+    /// socket per viewer as server-mio has. Shared is the default because
+    /// it measured cheaper: less shard CPU in 21 of 28 interleaved pairs
+    /// (256 and 512 viewers, 4 shards, loopback, aarch64 VM), by 8% at
+    /// the median. See `shard_uring` for what each costs elsewhere.
+    uring_shared_sock: bool,
+    /// `--uring-batch-kb N` (server-uring; default 0): how many kB of
+    /// trains a shard may build before it hands them to the kernel. With
+    /// 0 every train is submitted as soon as it is built, which is when
+    /// server-mio's `sendmsg` sends it: no viewer's datagrams wait for
+    /// another viewer's to be encrypted. A larger value makes one
+    /// `io_uring_enter` carry several viewers' trains (with 256 or more a
+    /// turn has one syscall in all) and holds the first of them back until
+    /// the last is built: fewer syscalls for later delivery, so it is not
+    /// the default.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    uring_batch_kb: usize,
+    /// `--uring-arena-kb N` (server-uring; default 256, the ring's own):
+    /// the ring's send memory, the upper bound on what can be queued
+    /// between two submits whatever `--uring-batch-kb` says.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    uring_arena_kb: usize,
+    /// `--no-uring 1` (server-uring): serve with server-mio's epoll path
+    /// as if the kernel had no usable io_uring.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    no_uring: bool,
 }
 
 /// `--shard-mode` when the option is not given.
@@ -1212,6 +1242,15 @@ struct ShardOut {
     /// Re-key requests dropped because the join workers' queue was full
     /// (the viewer asks again after 80 ms).
     joins_refused: u64,
+    /// server-uring: submits in the middle of a turn: trains handed to
+    /// the kernel as soon as they were built (`--uring-batch-kb`).
+    mid_submits: u64,
+    /// server-uring: of those, the ones a full send arena, slot pool or
+    /// submission queue forced.
+    full_submits: u64,
+    /// server-uring, shared socket: datagrams that named no viewer of
+    /// this shard.
+    rx_unknown: u64,
 }
 
 /// What a shard thread is given.
@@ -1662,6 +1701,420 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
     out
 }
 
+/// Builds a session's datagrams straight into an io_uring send arena: the
+/// counterpart of `GsoFlusher::flush_fd` for `server-uring`. A train is
+/// submitted as soon as `batch_bytes` are queued (at once with 0);
+/// what stays below that leaves with the shard's next `io_uring_enter`.
+#[cfg(target_os = "linux")]
+struct RingFlusher {
+    /// Bytes that may wait for a submit (`--uring-batch-kb`).
+    batch_bytes: usize,
+    /// Bytes queued since the last submit.
+    queued: usize,
+    /// A datagram longer than the train it followed: it starts the next.
+    carry: [u8; MAX_DATAGRAM_LEN],
+    carry_len: usize,
+    /// As `GsoFlusher::capped`.
+    capped: bool,
+    /// Submits made here, between two waits of the shard.
+    mid_submits: u64,
+    /// Of those, the ones a full arena, slot pool or submission queue forced.
+    full_submits: u64,
+    /// Trains that found no room even after a submit (not sent; ARQ
+    /// recovers them, as it does a refused `sendmsg`).
+    no_room: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl RingFlusher {
+    fn new(batch_bytes: usize) -> Self {
+        Self { batch_bytes, queued: 0, carry: [0u8; MAX_DATAGRAM_LEN], carry_len: 0, capped: false, mid_submits: 0, full_submits: 0, no_room: 0 }
+    }
+
+    /// Hands the kernel what is queued.
+    #[inline]
+    fn submit(&mut self, ring: &mut uring::Ring) {
+        self.mid_submits += 1;
+        self.queued = 0;
+        let _ = ring.submit();
+    }
+
+    /// `len` bytes were queued: submit them if no more may wait.
+    #[inline]
+    fn queued(&mut self, ring: &mut uring::Ring, len: usize) {
+        self.queued += len;
+        if self.queued > self.batch_bytes {
+            self.submit(ring);
+        }
+    }
+
+    /// Room for one train (or one datagram), submitting what is queued if
+    /// that is what it takes.
+    fn room<'r>(
+        &mut self,
+        ring: &'r mut uring::Ring,
+        sock: uring::SockId,
+        addr: Option<SocketAddr>,
+        cap: usize,
+        train: bool,
+    ) -> Option<uring::SendBuf<'r>> {
+        let ask = |ring: &'r mut uring::Ring| if train { ring.reserve(sock, addr, cap) } else { ring.reserve_datagram(sock, addr, cap) };
+        // A reservation that is dropped queues nothing: this one only asks.
+        let probe = if train { ring.reserve(sock, addr, cap).map(drop) } else { ring.reserve_datagram(sock, addr, cap).map(drop) };
+        if let Err(e) = probe {
+            if !e.is_backpressure() {
+                return None;
+            }
+            self.full_submits += 1;
+            self.submit(ring);
+        }
+        ask(ring).ok()
+    }
+
+    /// Queues what `sess` has to send at `now_us`, at most `max_pkts`
+    /// datagrams, as GSO trains of equal segments (a shorter one may end a
+    /// train) of at most `MAX_GSO_BYTES`. Returns datagrams and bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn flush(
+        &mut self,
+        ring: &mut uring::Ring,
+        sess: &mut Session,
+        now_us: u64,
+        sock: uring::SockId,
+        addr: Option<SocketAddr>,
+        use_gso: bool,
+        max_pkts: usize,
+    ) -> (u64, u64) {
+        let (mut tot_pkts, mut tot_bytes) = (0u64, 0u64);
+        let mut rem = max_pkts;
+        let mut drained = false;
+        self.capped = false;
+        let train_pkts = if use_gso { uring::MAX_GSO_SEGMENTS } else { 1 };
+        while (rem > 0 && !drained) || self.carry_len > 0 {
+            let cap = if use_gso { (rem.max(1) * MAX_DATAGRAM_LEN).min(MAX_GSO_BYTES) } else { MAX_DATAGRAM_LEN };
+            let carry_len = std::mem::take(&mut self.carry_len);
+            let Some(mut buf) = self.room(ring, sock, addr, cap, use_gso) else {
+                self.no_room += 1;
+                return (tot_pkts, tot_bytes);
+            };
+            let (mut pos, mut seg, mut pkts) = (0usize, 0usize, 0usize);
+            if carry_len > 0 {
+                buf[..carry_len].copy_from_slice(&self.carry[..carry_len]);
+                (pos, seg, pkts) = (carry_len, carry_len, 1);
+            }
+            while rem > 0 && pkts < train_pkts && pos + MAX_DATAGRAM_LEN <= cap {
+                let Some((_, wlen)) = sess.poll_transmit(now_us, &mut buf[pos..pos + MAX_DATAGRAM_LEN]) else {
+                    drained = true;
+                    break;
+                };
+                rem -= 1;
+                if pkts == 0 {
+                    (pos, seg, pkts) = (wlen, wlen, 1);
+                } else if wlen <= seg {
+                    pos += wlen;
+                    pkts += 1;
+                    if wlen < seg {
+                        break; // a shorter datagram ends its train
+                    }
+                } else {
+                    self.carry[..wlen].copy_from_slice(&buf[pos..pos + wlen]);
+                    self.carry_len = wlen;
+                    break;
+                }
+            }
+            if pkts > 0 {
+                let queued = if use_gso { buf.commit_gso(pos, seg) } else { buf.commit(pos) };
+                if queued.is_ok() {
+                    tot_pkts += pkts as u64;
+                    tot_bytes += pos as u64;
+                    self.queued(ring, pos);
+                } else {
+                    self.no_room += 1;
+                }
+            }
+        }
+        self.capped = !drained && max_pkts > 0;
+        (tot_pkts, tot_bytes)
+    }
+
+    /// One datagram that is not a session's (a handshake reply).
+    fn send_datagram(&mut self, ring: &mut uring::Ring, sock: uring::SockId, addr: Option<SocketAddr>, bytes: &[u8]) {
+        match self.room(ring, sock, addr, bytes.len(), false) {
+            Some(mut buf) => {
+                buf[..bytes.len()].copy_from_slice(bytes);
+                let _ = buf.commit(bytes.len());
+                self.queued(ring, bytes.len());
+            }
+            None => self.no_room += 1,
+        }
+    }
+}
+
+/// The sockets of a `server-uring` shard: per viewer, the ring's handle
+/// and, on the shared socket, the address to send to.
+#[cfg(target_os = "linux")]
+struct UringSocks {
+    ids: Vec<uring::SockId>,
+    addrs: Vec<Option<SocketAddr>>,
+    /// The kernel refused a GSO train to this viewer (path MTU): it gets
+    /// plain datagrams from then on.
+    gso_off: Vec<bool>,
+    /// Shared socket: viewer id -> index in this shard (`u32::MAX`: not here).
+    local_of: Vec<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl UringSocks {
+    /// Binds and registers the shard's sockets and starts receiving.
+    fn open(ring: &mut uring::Ring, specs: &[ViewerSpec], shared: bool) -> io::Result<Self> {
+        let n = specs.len();
+        let mut socks = UringSocks { ids: Vec::with_capacity(n), addrs: Vec::with_capacity(n), gso_off: vec![false; n], local_of: Vec::new() };
+        if n == 0 {
+            return Ok(socks);
+        }
+        if shared {
+            let any: SocketAddr = if specs[0].addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
+            // What `n` viewer sockets would have had between them.
+            let sock = bind_std_udp(any, (n * SOCK_BUF_VIEWER).max(256 * 1024));
+            let id = ring.register_socket(&sock, 0)?;
+            ring.arm_recv_from(id)?;
+            let max_id = specs.iter().map(|v| v.id).max().unwrap_or(0);
+            socks.local_of = vec![u32::MAX; max_id + 1];
+            for (k, v) in specs.iter().enumerate() {
+                socks.ids.push(id);
+                socks.addrs.push(Some(v.addr));
+                socks.local_of[v.id] = k as u32;
+            }
+        } else {
+            for (k, v) in specs.iter().enumerate() {
+                let sock = bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER);
+                let id = ring.register_socket(&sock, k as u64)?;
+                ring.arm_recv(id)?;
+                socks.ids.push(id);
+                socks.addrs.push(None);
+            }
+        }
+        // The ring holds its own descriptor of every socket: ours close here.
+        Ok(socks)
+    }
+
+    /// The viewer a datagram on the shared socket belongs to: named by the
+    /// connection id of its header (10,000 + viewer id), or by the viewer
+    /// id a CHURN_JOIN carries.
+    #[inline]
+    fn viewer_of(&self, d: &[u8]) -> Option<usize> {
+        let vid = if is_churn_join(d) {
+            u32::from_le_bytes(d[4..8].try_into().unwrap())
+        } else {
+            wavey_rt_core::wire::CommonHeader::peek_conn_id(d)?.wrapping_sub(10_000)
+        };
+        match self.local_of.get(vid as usize) {
+            Some(&k) if k != u32::MAX => Some(k as usize),
+            _ => None,
+        }
+    }
+}
+
+/// The ring one `server-uring` shard of `n` viewers needs.
+#[cfg(target_os = "linux")]
+fn uring_config(n: usize, o: &ServerOpts) -> uring::Config {
+    uring::Config {
+        // One submit carries a train per viewer at most times a few.
+        sq_entries: (4 * n).next_power_of_two().clamp(512, 4096) as u32,
+        // Feedback of every viewer between two turns, with room to spare.
+        recv_buffers: (4 * n).next_power_of_two().clamp(256, 4096) as u32,
+        send_arena_bytes: o.uring_arena_kb << 10,
+        send_slots: (2 * n).next_power_of_two().clamp(512, 4096) as u32,
+        max_sockets: (n + 8).min(65_536) as u32,
+        ..uring::Config::default()
+    }
+}
+
+/// A ring and its waker for every shard, or why there is none.
+#[cfg(target_os = "linux")]
+fn make_rings(o: &ServerOpts, shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec<(ShardIo, WakeHandle)>, String> {
+    if o.no_uring {
+        return Err("--no-uring".into());
+    }
+    uring::probe().map_err(|e| e.to_string())?;
+    let mut rings = Vec::with_capacity(shard_viewers.len());
+    for sv in shard_viewers {
+        let mut ring = Box::new(uring::Ring::new(&uring_config(sv.len(), o)).map_err(|e| e.to_string())?);
+        let waker = ring.waker().map_err(|e| e.to_string())?;
+        rings.push((ShardIo::Uring(ring), WakeHandle::Uring(waker)));
+    }
+    Ok(rings)
+}
+
+/// One fan-out shard on io_uring.
+///
+/// The same turn as `shard_mio` (feedback, finished key exchanges, batches
+/// queued and sent viewer by viewer, the viewers that only had feedback,
+/// the 2 ms timer sweep). The wait is one `io_uring_enter`, and it brings
+/// the viewers' feedback with it (multishot receives): where `shard_mio`
+/// pays an `epoll_pwait2` and a `recvmmsg` per ready socket, a turn that
+/// only has feedback to take costs that one call. Trains are built in the
+/// ring's send arena (no copy) and submitted as soon as they are built,
+/// one `io_uring_enter` where `shard_mio` has a `sendmsg`, so nothing
+/// leaves later than it does there. `--uring-batch-kb` lets trains wait
+/// for each other instead (one call per turn in all, later delivery).
+///
+/// Two socket models (`--uring-sock`). `shared`, the default, uses one
+/// unconnected socket per shard, names the viewer in every send and finds
+/// it by the connection id on receive, as the Blood server does: one
+/// multishot receive and one descriptor per shard. Its viewers share one
+/// send buffer and one receive buffer (sized as the sum of what they would
+/// have had; the kernel grants what `wmem_max`/`rmem_max` allow), so a
+/// burst for all of them must fit it: watch `send_errors`. `connected`
+/// gives every viewer its own connected socket, as server-mio has: the
+/// kernel finds the viewer, buffers are per viewer, and a multishot
+/// receive is armed per socket.
+#[cfg(target_os = "linux")]
+fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
+    let cpu_start = thread_cpu_ms();
+    let o = &*cx.opts;
+    let t0 = cx.t0;
+    let mut st = ShardState::new(cx.viewers, o);
+    let n = st.specs.len();
+    let shared = o.uring_shared_sock;
+    let mut socks = UringSocks::open(&mut ring, &st.specs, shared).expect("server-uring: sockets");
+    let mut rf = RingFlusher::new(o.uring_batch_kb << 10);
+    let mut next_sweep_us = SWEEP_US;
+
+    // Queues what viewer `k` has for this instant, at most `cap` packets.
+    fn flush(st: &mut ShardState, ring: &mut uring::Ring, rf: &mut RingFlusher, socks: &UringSocks, o: &ServerOpts, k: usize, now_us: u64, cap: usize) {
+        let gso = o.use_gso && !socks.gso_off[k];
+        let (wp, wb) = rf.flush(ring, &mut st.sessions[k], now_us, socks.ids[k], socks.addrs[k], gso, cap);
+        st.out.wire_pkts += wp;
+        st.out.wire_bytes += wb;
+        if rf.capped && o.continue_capped {
+            let due = st.sessions[k].next_timeout_us(now_us).unwrap_or(now_us + 1);
+            st.mark_cont(k, due);
+        }
+    }
+
+    loop {
+        let now_us = t0.elapsed().as_micros() as u64;
+        if now_us >= cx.end_us || cx.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut wait_us = st.wait_us(now_us, next_sweep_us);
+        if wait_us > 0 {
+            // About to sleep: say so, then look once more (see ShardWake).
+            cx.wake.arm();
+            if let Ok(b) = cx.rx.try_recv() {
+                st.pend.push(b);
+                wait_us = 0;
+            }
+            if let Ok(d) = cx.done_rx.try_recv() {
+                st.joins_done.push(d);
+                wait_us = 0;
+            }
+        }
+        // The wait: feedback, a batch (the ring's waker) or the next
+        // deadline. It also carries what the last turn left queued.
+        let _ = ring.submit_and_wait(1, Some(Duration::from_micros(wait_us)));
+        rf.queued = 0;
+        cx.wake.disarm();
+        let mut cur_us = t0.elapsed().as_micros() as u64;
+        st.begin_turn(cur_us);
+
+        // 1. Viewer feedback and CHURN_JOIN, as the kernel delivered them.
+        let mut comps = ring.completions();
+        while let Some(ev) = comps.next() {
+            match ev {
+                uring::Event::Recv { token, data, .. } => {
+                    let k = if shared {
+                        match socks.viewer_of(data) {
+                            Some(k) => k,
+                            None => {
+                                st.out.rx_unknown += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        token as usize
+                    };
+                    if is_churn_join(data) {
+                        st.request_join(cx.w, k, data, cx.join_tx.as_ref(), o);
+                        continue;
+                    }
+                    st.sessions[k].on_datagram(cur_us, data);
+                    st.mark_dirty(k);
+                }
+                uring::Event::GsoRefused { addr: Some(addr), .. } => {
+                    if let Some(k) = st.specs.iter().position(|v| v.addr == addr) {
+                        socks.gso_off[k] = true;
+                    }
+                }
+                // Refused sends are counted by the ring (`Stats`); a
+                // receive that stopped is re-armed by it.
+                _ => {}
+            }
+        }
+        drop(comps);
+
+        // 2. Key exchanges that are done: new session in, WVJA out.
+        while let Ok(d) = cx.done_rx.try_recv() {
+            st.joins_done.push(d);
+        }
+        while let Some(d) = st.joins_done.pop() {
+            if let Some((k, ack)) = st.install_join(d, cx.join_tx.as_ref()) {
+                rf.send_datagram(&mut ring, socks.ids[k], socks.addrs[k], &ack);
+            }
+        }
+
+        // 3. Batches from ingest: per viewer, queue and build its trains.
+        while let Ok(b) = cx.rx.try_recv() {
+            st.pend.push(b);
+        }
+        if !st.pend.is_empty() {
+            st.stage();
+            for ci in 0..st.staged_c.len() {
+                let c = st.staged_c[ci];
+                for vi in 0..st.by_contrib[c].len() {
+                    let k = st.by_contrib[c][vi];
+                    cur_us = t0.elapsed().as_micros() as u64;
+                    st.enqueue_staged(c, k, cur_us);
+                    flush(&mut st, &mut ring, &mut rf, &socks, o, k, cur_us, FLUSH_CAP);
+                }
+            }
+            st.unstage();
+            cur_us = t0.elapsed().as_micros() as u64;
+        }
+
+        // 4. Viewers that had feedback (or a flush due to continue).
+        while let Some(k) = st.dirty_q.pop_front() {
+            st.in_dirty[k] = false;
+            if st.flushed_at[k] == st.out.turns || !st.sessions[k].has_tx_work() {
+                continue;
+            }
+            flush(&mut st, &mut ring, &mut rf, &socks, o, k, cur_us, FLUSH_CAP);
+        }
+
+        // 5. Timer sweep.
+        if cur_us >= next_sweep_us {
+            next_sweep_us = cur_us + SWEEP_US;
+            for k in 0..n {
+                st.sessions[k].on_timer(cur_us);
+                if st.sessions[k].has_tx_work() {
+                    flush(&mut st, &mut ring, &mut rf, &socks, o, k, cur_us, SWEEP_FLUSH_CAP);
+                }
+            }
+        }
+    }
+    // What the last turn queued still goes out.
+    let _ = ring.submit();
+    let rs = ring.stats();
+    let mut out = st.out;
+    out.syscalls = rs.enters;
+    out.send_errors = rs.send_errors + rf.no_room;
+    out.mid_submits = rf.mid_submits;
+    out.full_submits = rf.full_submits;
+    out.cpu_ms = thread_cpu_ms() - cpu_start;
+    out
+}
+
 /// A viewer's re-key request on its way to a join worker.
 struct JoinJob {
     shard: usize,
@@ -1739,6 +2192,15 @@ fn run_join_worker(rx: &Mutex<mpsc::Receiver<JoinMsg>>, o: &ServerOpts, done_txs
 /// How a shard thread is woken from another thread.
 enum WakeHandle {
     Mio(Arc<Waker>),
+    #[cfg(target_os = "linux")]
+    Uring(uring::Waker),
+}
+
+/// What a shard thread waits on.
+enum ShardIo {
+    Mio(Poll),
+    #[cfg(target_os = "linux")]
+    Uring(Box<uring::Ring>),
 }
 
 /// A shard's wake-up, shared with the threads that feed it.
@@ -1783,6 +2245,10 @@ impl ShardWake {
         match &self.handle {
             WakeHandle::Mio(w) => {
                 let _ = w.wake();
+            }
+            #[cfg(target_os = "linux")]
+            WakeHandle::Uring(w) => {
+                w.wake();
             }
         }
     }
@@ -1991,6 +2457,14 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         use_gso: arg_u64(args, "--gso", 1) != 0,
         continue_capped: arg_u64(args, "--continue-capped", 0) != 0,
         join_workers: arg_u64(args, "--join-workers", 1) as usize,
+        uring_shared_sock: match arg_str(args, "--uring-sock", "shared").as_str() {
+            "shared" => true,
+            "connected" => false,
+            other => panic!("--uring-sock {other}: expected connected or shared"),
+        },
+        uring_batch_kb: arg_u64(args, "--uring-batch-kb", 0) as usize,
+        uring_arena_kb: (arg_u64(args, "--uring-arena-kb", 256) as usize).clamp(64, 16 << 10),
+        no_uring: arg_u64(args, "--no-uring", 0) != 0,
     };
     let viewers = parse_aud_groups(&aud_spec, contribs, heavy_viewers);
     (o, viewers)
@@ -2012,13 +2486,47 @@ fn assign_shards(viewers: &[ViewerSpec], workers: usize, shard_mode: &str) -> Ve
 }
 
 fn run_server_mio(args: &[String]) -> String {
+    run_fanout_server(args, false)
+}
+
+/// `server-uring`: server-mio's ingest, shards and join workers, with the
+/// shards on io_uring (`shard_uring`). Where the kernel has no usable
+/// io_uring (or the platform none at all) it says so on stderr and serves
+/// with server-mio's epoll shards; the JSON line's `datapath` tells which.
+fn run_server_uring(args: &[String]) -> String {
+    run_fanout_server(args, true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn make_rings(_o: &ServerOpts, _shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec<(ShardIo, WakeHandle)>, String> {
+    Err("io_uring is Linux only".into())
+}
+
+fn run_fanout_server(args: &[String], want_uring: bool) -> String {
     let (o, viewers) = parse_server_opts(args, DEFAULT_SHARD_MODE);
     let o = Arc::new(o);
     let workers = o.workers;
     let total_viewers = viewers.len();
     let mut shard_viewers = assign_shards(&viewers, workers, &o.shard_mode);
 
-    // Create bounded channels + mio Wakers for each fanout shard
+    // What each shard waits on and how it is woken: a ring, or epoll.
+    let mut shard_ios: Vec<(ShardIo, WakeHandle)> = Vec::with_capacity(workers);
+    if want_uring {
+        match make_rings(&o, &shard_viewers) {
+            Ok(rings) => shard_ios = rings,
+            Err(why) => eprintln!("server-uring: io_uring is not available here ({why}); serving with server-mio's epoll path"),
+        }
+    }
+    let datapath = if shard_ios.is_empty() { "epoll" } else { "io_uring" };
+    if shard_ios.is_empty() {
+        for _ in 0..workers {
+            let p = Poll::new().expect("shard poll");
+            let wk = Arc::new(Waker::new(p.registry(), WAKE_TOKEN).expect("waker"));
+            shard_ios.push((ShardIo::Mio(p), WakeHandle::Mio(wk)));
+        }
+    }
+
+    // Create bounded channels for each fanout shard
     let mut shard_rxs = Vec::with_capacity(workers);
     let mut shard_polls = Vec::with_capacity(workers);
     let mut links = FanoutLinks {
@@ -2026,12 +2534,10 @@ fn run_server_mio(args: &[String]) -> String {
         wakes: Vec::with_capacity(workers),
         contrib_to_shards: (0..o.contribs).map(|_| Vec::new()).collect(),
     };
-    for w in 0..workers {
-        let p = Poll::new().expect("shard poll");
-        let wk = Arc::new(Waker::new(p.registry(), WAKE_TOKEN).expect("waker"));
+    for (w, (io, wake)) in shard_ios.into_iter().enumerate() {
         let (tx, rx) = mpsc::sync_channel::<Arc<FanoutBatch>>(2048);
-        shard_polls.push(p);
-        links.wakes.push(Arc::new(ShardWake::new(WakeHandle::Mio(wk))));
+        shard_polls.push(io);
+        links.wakes.push(Arc::new(ShardWake::new(wake)));
         links.txs.push(tx);
         shard_rxs.push(rx);
         for c in 0..o.contribs {
@@ -2079,7 +2585,11 @@ fn run_server_mio(args: &[String]) -> String {
                 t0,
                 end_us,
             };
-            shard_handles.push(sc.spawn(move || shard_mio(cx, poll)));
+            shard_handles.push(sc.spawn(move || match poll {
+                ShardIo::Mio(poll) => shard_mio(cx, poll),
+                #[cfg(target_os = "linux")]
+                ShardIo::Uring(ring) => shard_uring(cx, ring),
+            }));
         }
         // The workers end when the last shard has dropped its sender.
         drop(join_tx);
@@ -2111,6 +2621,9 @@ fn run_server_mio(args: &[String]) -> String {
         tot.enq_full += so.enq_full;
         tot.send_errors += so.send_errors;
         tot.joins_refused += so.joins_refused;
+        tot.mid_submits += so.mid_submits;
+        tot.full_submits += so.full_submits;
+        tot.rx_unknown += so.rx_unknown;
         wcpus_json.push(format!("{:.1}", so.cpu_ms));
     }
     let in_pkts: u64 = ins.iter().map(|i| i.in_pkts).sum();
@@ -2119,10 +2632,16 @@ fn run_server_mio(args: &[String]) -> String {
     let ingest_turns: u64 = ins.iter().map(|i| i.turns).sum();
     let wakes: u64 = links.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).sum();
     let mbps = (tot.wire_bytes as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
+    let name = if want_uring { "rust-uring" } else { "rust-mio" };
+    let uring_sock = match (datapath, o.uring_shared_sock) {
+        ("epoll", _) => "",
+        (_, true) => "shared",
+        (_, false) => "connected",
+    };
     // The first fields are the line the lab has always parsed; the counters
     // after `per_worker_cpu_ms` are additions.
     format!(
-        "{{\"impl\":\"rust-mio\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{}}}",
+        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{}}}",
         o.shard_mode,
         o.contribs,
         o.workers,
@@ -2141,7 +2660,10 @@ fn run_server_mio(args: &[String]) -> String {
         tot.enq_full,
         tot.send_errors,
         o.join_workers,
-        tot.joins_refused
+        tot.joins_refused,
+        tot.mid_submits,
+        tot.full_submits,
+        tot.rx_unknown
     )
 }
 
@@ -2414,13 +2936,14 @@ fn run_server_tokio(args: &[String]) -> String {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: fanout_bench <contrib-tx|aud-rx|server-mio|server-tokio> [flags...]");
+        eprintln!("usage: fanout_bench <contrib-tx|aud-rx|server-mio|server-uring|server-tokio> [flags...]");
         std::process::exit(2);
     }
     let line = match args[1].as_str() {
         "contrib-tx" => run_contrib_tx(&args[2..]),
         "aud-rx" => run_aud_rx(&args[2..]),
         "server-mio" => run_server_mio(&args[2..]),
+        "server-uring" => run_server_uring(&args[2..]),
         "server-tokio" => run_server_tokio(&args[2..]),
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -3051,6 +3574,269 @@ mod tests {
         let batches = (lab.contribs as u64 * lab.fps * lab.secs) as f64;
         let wakes = jnum(&out.server, "shard_wakes");
         assert!(wakes > 0.0 && wakes <= 2.0 * batches * lab.shards as f64 + 16.0, "{wakes} wakes for {batches} frames: {}", out.server);
+    }
+
+    /// What `server-uring` must report as its datapath on this machine.
+    fn uring_datapath() -> &'static str {
+        #[cfg(target_os = "linux")]
+        if uring::is_available() {
+            return "io_uring";
+        }
+        "epoll"
+    }
+
+    /// server-uring delivers the stream with either socket model. Where
+    /// the kernel offers no io_uring (and on macOS) the same command line
+    /// serves through epoll and says so.
+    #[test]
+    fn server_uring_delivers_every_frame_with_both_socket_models() {
+        let lab = Lab { viewers: 16, shards: 3, ..Lab::default() };
+        for model in ["connected", "shared"] {
+            let out = run_lab(&lab, run_server_uring, &format!("--uring-sock {model}"));
+            assert_delivered(&out, &lab);
+            assert_eq!(jstr(&out.server, "impl"), "rust-uring");
+            assert_eq!(jstr(&out.server, "datapath"), uring_datapath(), "{}", out.server);
+            if uring_datapath() == "io_uring" {
+                assert_eq!(jstr(&out.server, "uring_sock"), model);
+                assert_eq!(jnum(&out.server, "rx_unknown"), 0.0, "{}", out.server);
+                assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
+                // One io_uring_enter per turn and one per train sent.
+                let (calls, turns, mid) = (jnum(&out.server, "syscalls"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
+                assert!(calls <= turns + mid + 2.0 * lab.shards as f64, "{calls} enters in {turns} turns: {}", out.server);
+                assert!(mid > 0.0, "trains are submitted as they are built: {}", out.server);
+                assert_eq!(jnum(&out.server, "full_submits"), 0.0, "{}", out.server);
+            }
+        }
+    }
+
+    /// `--uring-batch-kb 256`: a turn's trains leave together, and a turn
+    /// costs one io_uring_enter in all.
+    #[test]
+    fn server_uring_with_a_batch_makes_one_syscall_per_turn() {
+        let lab = Lab { viewers: 16, shards: 2, ..Lab::default() };
+        let out = run_lab(&lab, run_server_uring, "--uring-batch-kb 256");
+        assert_delivered(&out, &lab);
+        if uring_datapath() == "io_uring" {
+            assert_eq!(jstr(&out.server, "uring_sock"), "shared", "the default socket model");
+            assert_eq!(jnum(&out.server, "mid_submits"), 0.0, "{}", out.server);
+            let (calls, turns) = (jnum(&out.server, "syscalls"), jnum(&out.server, "turns"));
+            assert!(calls <= turns + 2.0 * lab.shards as f64, "{calls} enters in {turns} turns: {}", out.server);
+        }
+    }
+
+    #[test]
+    fn server_uring_rekeys_churning_viewers_with_both_socket_models() {
+        let lab = Lab { viewers: 16, churn: 8, secs: 3, ..Lab::default() };
+        for model in ["connected", "shared"] {
+            let out = run_lab(&lab, run_server_uring, &format!("--uring-sock {model}"));
+            assert_delivered(&out, &lab);
+            assert!(jnum(&out.server, "churn_handshakes") > 0.0, "{}", out.server);
+            assert!(jnum(&out.aud, "churn_joins") > 0.0, "{}", out.aud);
+        }
+    }
+
+    /// A batch for four viewers of 18 datagrams each (83 kB) with a 64 KiB
+    /// arena: trains are submitted in mid-turn when the arena fills, and
+    /// nothing is lost on the way.
+    #[test]
+    fn server_uring_delivers_frames_larger_than_its_send_arena() {
+        let lab = Lab { viewers: 16, rate_mbps: 4.0, ..Lab::default() };
+        for model in ["connected", "shared"] {
+            let out = run_lab(&lab, run_server_uring, &format!("--uring-sock {model} --uring-batch-kb 1024 --uring-arena-kb 64"));
+            assert_delivered(&out, &lab);
+            if uring_datapath() == "io_uring" {
+                assert!(jnum(&out.server, "full_submits") > 0.0, "{}", out.server);
+                assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
+            }
+        }
+    }
+
+    /// Without a usable ring server-uring is server-mio's epoll path, and
+    /// its line says so.
+    #[test]
+    fn server_uring_without_a_ring_serves_through_epoll() {
+        let lab = Lab::default();
+        let out = run_lab(&lab, run_server_uring, "--no-uring 1");
+        assert_delivered(&out, &lab);
+        assert_eq!(jstr(&out.server, "impl"), "rust-uring");
+        assert_eq!(jstr(&out.server, "datapath"), "epoll");
+        assert_eq!(jstr(&out.server, "uring_sock"), "");
+        let mio = run_lab(&lab, run_server_mio, "");
+        assert_eq!(jstr(&mio.server, "impl"), "rust-mio");
+        assert_eq!(jstr(&mio.server, "datapath"), "epoll");
+    }
+
+    /// The ring flusher sends what the syscall flusher sends: the same
+    /// datagrams, in order, for full-size and short datagrams mixed, with
+    /// and without GSO, on a connected socket and on a shared one, when
+    /// the arena is so small that every train needs a submit first, and
+    /// when every train is submitted as soon as it is built.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_ring_flusher_sends_the_datagrams_the_syscall_flusher_sends() {
+        if !uring::is_available() {
+            eprintln!("io_uring not available here: skipped");
+            return;
+        }
+        use std::os::fd::AsRawFd;
+        // Unit sizes that make trains end early, grow and carry over.
+        let sizes = [1100usize, 1100, 300, 1100, 40, 900, 1100, 1100, 1100, 7, 1100, 500, 500, 1100];
+        let session = || {
+            let mut s = make_session(77, 2, 80, 1024, 0, DeliveryMode::Immediate, FecMode::Off, None, true, false);
+            for (i, &len) in sizes.iter().cycle().take(100).enumerate() {
+                s.try_send_unit(1_000, i as u32, 0, 1, Priority::Ref, &vec![i as u8; len]).unwrap();
+            }
+            s
+        };
+        let recv_all = |rx: &std::net::UdpSocket| -> Vec<Vec<u8>> {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 2048];
+            rx.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            while let Ok(n) = rx.recv(&mut buf) {
+                got.push(buf[..n].to_vec());
+                rx.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            }
+            got
+        };
+        // The reference: the syscall flusher, every burst the pacer allows.
+        let reference = {
+            let (tx, rx) = udp_pair();
+            let mut sess = session();
+            let mut f = GsoFlusher::new();
+            let mut got = Vec::new();
+            let mut now = 1_000;
+            for _ in 0..50 {
+                f.flush_fd(&mut sess, now, tx.as_raw_fd(), true, 64);
+                got.extend(recv_all(&rx));
+                // Stop at the last unit: later come retransmissions (no
+                // one acknowledges here).
+                if got.len() >= 100 {
+                    break;
+                }
+                now = sess.next_timeout_us(now).expect("more to send").max(now + 1);
+            }
+            got
+        };
+        assert_eq!(reference.len(), 100, "the reference sends every unit once");
+
+        for (shared, gso, arena, batch) in [
+            (false, true, 256usize << 10, usize::MAX),
+            (true, true, 256 << 10, usize::MAX),
+            (false, false, 256 << 10, usize::MAX),
+            (true, true, 64 << 10, usize::MAX),
+            (false, true, 50_000, usize::MAX),
+            (false, true, 256 << 10, 0),
+            (true, false, 256 << 10, 0),
+        ] {
+            let cfg = uring::Config { send_arena_bytes: arena, ..uring::Config::default() };
+            let mut ring = uring::Ring::new(&cfg).unwrap();
+            let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (sock, addr) = if shared {
+                (std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), Some(rx.local_addr().unwrap()))
+            } else {
+                let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                s.connect(rx.local_addr().unwrap()).unwrap();
+                (s, None)
+            };
+            let id = ring.register_socket(&sock, 0).unwrap();
+            let mut sess = session();
+            let mut rf = RingFlusher::new(batch);
+            let mut got = Vec::new();
+            let mut now = 1_000;
+            let mut capped_seen = false;
+            for _ in 0..50 {
+                let (pkts, bytes) = rf.flush(&mut ring, &mut sess, now, id, addr, gso, 64);
+                capped_seen |= rf.capped;
+                if batch == 0 {
+                    assert_eq!(rf.queued, 0, "with no batch nothing waits for a later submit");
+                } else {
+                    ring.submit().unwrap();
+                }
+                let arrived = recv_all(&rx);
+                assert_eq!(arrived.len() as u64, pkts, "shared {shared} gso {gso} arena {arena}");
+                assert_eq!(arrived.iter().map(Vec::len).sum::<usize>() as u64, bytes);
+                got.extend(arrived);
+                if got.len() >= 100 {
+                    break;
+                }
+                now = sess.next_timeout_us(now).expect("more to send").max(now + 1);
+            }
+            assert_eq!(got.len(), reference.len(), "shared {shared} gso {gso} arena {arena}");
+            assert!(got == reference, "the same datagrams in the same order (shared {shared} gso {gso} arena {arena})");
+            assert!(capped_seen, "100 datagrams do not fit one flush of 64");
+            assert_eq!(rf.no_room, 0);
+            assert_eq!(rf.carry_len, 0);
+            assert_eq!(ring.stats().send_errors, 0);
+            if arena == 50_000 {
+                assert!(rf.full_submits > 0, "a second train cannot wait in a 50 kB arena");
+            }
+            if batch == 0 {
+                assert!(rf.mid_submits >= 4, "a submit per train");
+                assert_eq!(rf.full_submits, 0);
+            }
+        }
+    }
+
+    /// The ring's waker under `ShardWake`: nothing while the shard is
+    /// awake, one wake-up that ends the ring's wait once it has armed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_armed_uring_shard_is_woken_out_of_its_wait() {
+        if !uring::is_available() {
+            eprintln!("io_uring not available here: skipped");
+            return;
+        }
+        let mut ring = uring::Ring::new(&uring::Config::default()).unwrap();
+        let wake = Arc::new(ShardWake::new(WakeHandle::Uring(ring.waker().unwrap())));
+        wake.notify(); // not armed: no wake-up, the wait runs out
+        assert_eq!(ring.submit_and_wait(1, Some(Duration::from_millis(30))).unwrap(), 0);
+        assert_eq!(wake.writes.load(Ordering::Relaxed), 0);
+
+        wake.arm();
+        let producer = {
+            let wake = Arc::clone(&wake);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                wake.notify();
+                wake.notify();
+            })
+        };
+        let t = Instant::now();
+        assert!(ring.submit_and_wait(1, Some(Duration::from_secs(30))).unwrap() >= 1);
+        assert!(t.elapsed() < Duration::from_secs(20), "woken, not timed out");
+        wake.disarm();
+        assert!(matches!(ring.completions().next(), Some(uring::Event::Wake)));
+        producer.join().unwrap();
+        assert_eq!(wake.writes.load(Ordering::Relaxed), 1);
+    }
+
+    /// The shared socket finds a datagram's viewer by its connection id,
+    /// a CHURN_JOIN's by the viewer id it carries, and neither for
+    /// datagrams that name a viewer of another shard or none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shared_socket_finds_each_datagrams_viewer() {
+        let (_, viewers) = parse_server_opts(&argv("--contribs 2 --aud-groups 127.0.0.1:30000:9:2:80".into()), "striped");
+        let shards = assign_shards(&viewers, 2, "striped");
+        // Shard 1 holds viewers 1, 3, 5, 7.
+        let mut socks = UringSocks { ids: Vec::new(), addrs: Vec::new(), gso_off: Vec::new(), local_of: vec![u32::MAX; 9] };
+        for (k, v) in shards[1].iter().enumerate() {
+            socks.local_of[v.id] = k as u32;
+        }
+        let mut viewer = make_session(10_005, 2, 80, 1024, 48, DeliveryMode::Immediate, FecMode::Adaptive, make_viewer_crypto(5, false, true), true, true);
+        viewer.try_send_unit(1_000, 1, 0, 1, Priority::Ref, &[1, 2, 3]).unwrap();
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        let (_, n) = viewer.poll_transmit(1_000, &mut buf).unwrap();
+        assert_eq!(socks.viewer_of(&buf[..n]), Some(2), "viewer 5 is the third of shard 1");
+        let mut other = make_session(10_004, 2, 80, 1024, 48, DeliveryMode::Immediate, FecMode::Adaptive, None, true, true);
+        other.try_send_unit(1_000, 1, 0, 1, Priority::Ref, &[1, 2, 3]).unwrap();
+        let (_, n) = other.poll_transmit(1_000, &mut buf).unwrap();
+        assert_eq!(socks.viewer_of(&buf[..n]), None, "viewer 4 belongs to shard 0");
+        assert_eq!(socks.viewer_of(&join_datagram(7, &HybridKeypair::generate())), Some(3));
+        assert_eq!(socks.viewer_of(&join_datagram(6, &HybridKeypair::generate())), None);
+        assert_eq!(socks.viewer_of(&join_datagram(900, &HybridKeypair::generate())), None);
+        assert_eq!(socks.viewer_of(&[0u8; 3]), None);
+        assert_eq!(socks.viewer_of(&[0u8; 64]), None, "connection id 0 is below every viewer's");
     }
 
     #[test]
