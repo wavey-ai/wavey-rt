@@ -896,7 +896,14 @@ fn mono_ns() -> u64 {
 /// is checked byte for byte; the line reports delivery, bad fragments,
 /// per-thread system calls per turn, CPU per datagram, context switches,
 /// and the latency from `send_frame` to delivery (which includes the
-/// playout delay of `latency_ms` unless `immediate=1`).
+/// playout delay of `latency_ms` unless `immediate=1`). `tick_late_us` is
+/// how long after its deadline the sender's thread is back for the next
+/// round of frames: a turn's pass must come out of its deadline.
+///
+/// With a shaped loopback (`tc qdisc add dev lo root tbf rate 20mbit burst
+/// 100kb limit 900mb`, in a network namespace of its own) the same mode
+/// shows a congested egress: datagrams shed (`wire_dropped`), system calls
+/// and CPU while the send buffer is full.
 fn run_loop(args: &Args) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -1014,6 +1021,7 @@ fn run_loop(args: &Args) {
     let end = start + Duration::from_secs_f64(secs);
     let (mut fid, mut want, mut rejected) = (0u32, 0u64, 0u64);
     let mut next = start;
+    let mut late: Vec<u32> = Vec::with_capacity(1 << 12);
     while next < end {
         for &id in &ids {
             // Each fragment starts with the send time and carries the
@@ -1036,7 +1044,9 @@ fn run_loop(args: &Args) {
         next += tick;
         loop {
             step(&mut tx, &mut poll, next);
-            if Instant::now() >= next {
+            let now = Instant::now();
+            if now >= next {
+                late.push((now - next).as_micros() as u32);
                 break;
             }
         }
@@ -1050,14 +1060,19 @@ fn run_loop(args: &Args) {
     stop.store(true, Ordering::Relaxed);
     let (frags, bad, mut lat, rx_line, rx_st) = rx_thread.join().unwrap();
     lat.sort_unstable();
-    let pct = |p: f64| lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1))).copied().unwrap_or(0);
+    late.sort_unstable();
+    let at = |v: &[u32], p: f64| v.get(((v.len() as f64 * p) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0);
+    let pct = |p: f64| at(&lat, p);
     let dropped: u64 = ids.iter().map(|&id| tx.stats(id).map_or(0, |s| s.wire_dropped)).sum();
     println!(
-        "LOOP io={backend:?} loop={} sessions={sessions} secs={secs} fps={fps} frame={frame} sent_frags={want} delivered={frags} bad={bad} rejected={rejected} wire_dropped={dropped} lat_us p50={} p99={} max={} | {tx_line} | {rx_line} | rx_dgrams={} tx_trains={} maxrss_kb={}",
+        "LOOP io={backend:?} loop={} sessions={sessions} secs={secs} fps={fps} frame={frame} sent_frags={want} delivered={frags} bad={bad} rejected={rejected} wire_dropped={dropped} lat_us p50={} p99={} max={} tick_late_us p50={} p99={} max={} | {tx_line} | {rx_line} | rx_dgrams={} tx_trains={} maxrss_kb={}",
         if own { "turn" } else { "service" },
         pct(0.50),
         pct(0.99),
         lat.last().copied().unwrap_or(0),
+        at(&late, 0.50),
+        at(&late, 0.99),
+        late.last().copied().unwrap_or(0),
         rx_st.recv_packets,
         tx.io_stats().gso_trains,
         max_rss_kb(),

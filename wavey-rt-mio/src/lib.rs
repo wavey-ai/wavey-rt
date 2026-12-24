@@ -1116,7 +1116,7 @@ pub struct EngineConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IoBackend {
-    /// io_uring where it pays and works, the poller otherwise.
+    /// io_uring where it works and can carry the wait, the poller otherwise.
     ///
     /// An engine that waits by itself ([`Engine::open`],
     /// [`ShardGroup::open_engine`]) gets io_uring when
@@ -1139,6 +1139,11 @@ pub enum IoBackend {
     /// carried out by the same `io_uring_enter` that waits. Building the
     /// engine fails with [`io::ErrorKind::Unsupported`] where io_uring
     /// cannot be used.
+    ///
+    /// In an engine registered with its caller's poll the ring's work can
+    /// end that poll's wait the way a signal does: the loop must take
+    /// [`io::ErrorKind::Interrupted`] from it as "nothing yet" ([`Waiter`]
+    /// does).
     ///
     /// A ring belongs to one thread: the first that calls
     /// [`Engine::service`] or [`Engine::turn`]. The engine can be built
