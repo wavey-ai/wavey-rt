@@ -384,39 +384,10 @@ impl SndSlot {
     }
 }
 
-/// A flat power-of-2 ring slot for the receiver (payload lives in `rcv_slab`).
-#[derive(Clone, Copy)]
-struct RcvSlot {
-    occupied: bool,
-    has_payload: bool,
-    dropped: bool,
-    seq: u32,
-    data_len: u16,
-    meta: SourceMeta,
-    fec_recovered: bool,
-    fec_credit_pending: bool,
-    fec_loss_confirmed: bool,
-    retransmitted: bool,
-    hole_detected_us: u64,
-}
-
-impl RcvSlot {
-    fn empty() -> Self {
-        Self {
-            occupied: false,
-            has_payload: false,
-            dropped: false,
-            seq: 0,
-            data_len: 0,
-            meta: SourceMeta::default(),
-            fec_recovered: false,
-            fec_credit_pending: false,
-            fec_loss_confirmed: false,
-            retransmitted: false,
-            hole_detected_us: 0,
-        }
-    }
-}
+mod rcv_slot;
+use rcv_slot::{RcvSlot, Slot};
+#[cfg(test)]
+mod rx_tests;
 
 /// Pending coded repair job on the sender.
 #[derive(Clone, Copy, Debug)]
@@ -487,6 +458,10 @@ pub struct Session {
     rcv_highest: u32,
     /// Active missing sequence holes keyed by unwrapped monotonic seq.
     holes: HoleTab,
+    /// Detection time of the hole each FEC-recovered slot filled, by ring
+    /// index; read only while that slot carries an FEC loss credit. Created
+    /// on the first such recovery.
+    rcv_fec_detected_us: Vec<u64>,
     holes_max_key: u64,
     holes_min_due_us: u64,
     holes_due_dirty: bool,
@@ -600,6 +575,7 @@ impl Session {
             rcv_contig: 0,
             rcv_highest: 0,
             holes: HoleTab::new(),
+            rcv_fec_detected_us: Vec::new(),
             holes_max_key: 0,
             holes_min_due_us: u64::MAX,
             holes_due_dirty: false,
@@ -665,7 +641,9 @@ impl Session {
     #[inline]
     fn ensure_rcv_init(&mut self) {
         if self.rcv_ring.is_empty() {
-            self.rcv_ring.resize_with(self.ring_slots, RcvSlot::empty);
+            // Zeroed, untouched memory: pages become resident as sequence
+            // numbers reach them, not at the first packet.
+            self.rcv_ring = rcv_slot::zeroed_ring(self.ring_slots);
         }
     }
 
@@ -1519,7 +1497,6 @@ impl Session {
             return false;
         }
         let seq = common.seq;
-        self.ensure_rcv_init();
         let idx = (seq as usize) & self.rcv_mask;
         let mut decrypted_in_slab = false;
         if let Some(crypto) = &self.cfg.crypto {
@@ -1531,8 +1508,8 @@ impl Session {
             let direct_ok = self.rcv_init
                 && !seq_lt(seq, self.rcv_start)
                 && (seq.wrapping_sub(self.rcv_start) as usize) < (self.rcv_ring.len() / 2)
-                && !self.rcv_ring[idx].has_payload
-                && !(self.rcv_ring[idx].occupied && self.rcv_ring[idx].seq == seq);
+                && !self.rcv_ring[idx].has_payload()
+                && !self.rcv_ring[idx].holds(seq);
             if direct_ok {
                 let dst = self.rcv_slab.prepare_slot_mut(idx, plen);
                 if !crypto.decrypt_into(
@@ -1558,6 +1535,9 @@ impl Session {
                 return false;
             }
         }
+        // Only an authenticated packet creates the receive ring (the direct
+        // path above needs `rcv_init`, so it never runs before this).
+        self.ensure_rcv_init();
 
         let is_rexmit = sh.is_retransmitted();
         if !is_rexmit {
@@ -1705,8 +1685,8 @@ impl Session {
             |seq| {
                 let idx = (seq as usize) & rcv_mask;
                 let s = &rcv_ring[idx];
-                if s.occupied && s.has_payload && !s.dropped && s.seq == seq {
-                    Some((s.meta, rcv_slab.slice(idx, s.data_len as usize)))
+                if s.has_payload() && s.holds(seq) {
+                    Some((s.meta(), rcv_slab.slice(idx, s.payload_len())))
                 } else {
                     None
                 }
@@ -1763,8 +1743,8 @@ impl Session {
         while seq_lt(self.rcv_reclaim_seq, target) {
             let idx = (self.rcv_reclaim_seq as usize) & self.rcv_mask;
             let slot = &mut self.rcv_ring[idx];
-            if slot.has_payload && seq_lt(slot.seq, target) {
-                slot.has_payload = false;
+            if slot.has_payload() && seq_lt(slot.seq(), target) {
+                slot.clear_payload();
                 self.rcv_slab.release(idx);
             }
             self.rcv_reclaim_seq = self.rcv_reclaim_seq.wrapping_add(1);
@@ -1797,22 +1777,15 @@ impl Session {
         }
         let idx = (seq as usize) & self.rcv_mask;
         let slot = &mut self.rcv_ring[idx];
-        if slot.occupied && !seq_lt(slot.seq, seq) {
+        if slot.occupied() && !seq_lt(slot.seq(), seq) {
             return false;
         }
-        let was_live = slot.has_payload;
+        // Every caller passes exactly `meta.payload_len` bytes, so the slot
+        // needs no separate length.
+        debug_assert_eq!(payload.len(), meta.payload_len as usize);
+        let was_live = slot.has_payload();
         self.rcv_slab.write(idx, payload, was_live);
-        slot.occupied = true;
-        slot.has_payload = true;
-        slot.dropped = false;
-        slot.seq = seq;
-        slot.data_len = payload.len() as u16;
-        slot.meta = meta;
-        slot.fec_recovered = fec_recovered;
-        slot.fec_credit_pending = false;
-        slot.fec_loss_confirmed = false;
-        slot.retransmitted = retransmitted;
-        slot.hole_detected_us = 0;
+        slot.store(seq, meta, fec_recovered, retransmitted);
         true
     }
 
@@ -1826,9 +1799,8 @@ impl Session {
             }
             self.pending_fec_losses.pop_front();
             let slot = &mut self.rcv_ring[(seq as usize) & self.rcv_mask];
-            if slot.occupied && slot.seq == seq && slot.fec_credit_pending {
-                slot.fec_credit_pending = false;
-                slot.fec_loss_confirmed = true;
+            if slot.holds(seq) && slot.fec_credit_pending() {
+                slot.confirm_fec_loss();
                 self.win_net_lost += 1;
             }
         }
@@ -1935,12 +1907,12 @@ impl Session {
             let idx = (seq as usize) & self.rcv_mask;
             let (was_pending, was_confirmed, det_us) = {
                 let s = &mut self.rcv_ring[idx];
-                if s.occupied && s.seq == seq && (s.fec_credit_pending || s.fec_loss_confirmed) {
-                    let p = s.fec_credit_pending;
-                    let c = s.fec_loss_confirmed;
-                    let d = s.hole_detected_us;
-                    s.fec_credit_pending = false;
-                    s.fec_loss_confirmed = false;
+                if s.holds(seq) && (s.fec_credit_pending() || s.fec_loss_confirmed()) {
+                    let p = s.fec_credit_pending();
+                    let c = s.fec_loss_confirmed();
+                    // A credit is only ever set together with this entry.
+                    let d = self.rcv_fec_detected_us[idx];
+                    s.clear_fec_credit();
                     (p, c, d)
                 } else {
                     (false, false, 0)
@@ -1982,7 +1954,7 @@ impl Session {
                 if live > 0 {
                     let base = ci << CHUNK_SHIFT;
                     for s in &mut self.rcv_ring[base..base + CHUNK_SLOTS] {
-                        s.has_payload = false;
+                        s.clear_payload();
                     }
                 }
             }
@@ -1994,29 +1966,20 @@ impl Session {
         }
         let idx = (seq as usize) & self.rcv_mask;
         let slot = &mut self.rcv_ring[idx];
-        if slot.occupied && slot.seq == seq {
+        if slot.holds(seq) {
             self.stats.pkts_dup += 1;
             return false;
         }
-        let was_live = slot.has_payload;
+        let was_live = slot.has_payload();
         if let Some(p) = payload {
             self.rcv_slab.write(idx, p, was_live);
         } else if !was_live {
             self.rcv_slab.mark_live(idx);
         }
-        slot.occupied = true;
-        slot.has_payload = true;
+        // `plen == meta.payload_len` was checked on entry.
+        slot.store(seq, meta, fec_recovered, retransmitted);
         self.buffered += 1;
         self.last_insert_us = now_us;
-        slot.dropped = false;
-        slot.seq = seq;
-        slot.data_len = plen as u16;
-        slot.meta = meta;
-        slot.fec_recovered = fec_recovered;
-        slot.fec_credit_pending = false;
-        slot.fec_loss_confirmed = false;
-        slot.retransmitted = retransmitted;
-        slot.hole_detected_us = 0;
 
         // Update frame-tail expectation from `frag_count` (instant tail-loss detection!).
         // Refresh `tail_deadline_us` as packets of the frame keep arriving so we
@@ -2035,14 +1998,17 @@ impl Session {
             if key <= self.holes_max_key {
                 if let Some(h) = self.take_hole(key) {
                     if fec_recovered {
-                        let s = &mut self.rcv_ring[idx];
-                        s.hole_detected_us = h.detected_us;
                         if h.naks_sent == 0 && !h.is_outage {
+                            if self.rcv_fec_detected_us.is_empty() {
+                                self.rcv_fec_detected_us = vec![0u64; self.rcv_ring.len()];
+                            }
+                            self.rcv_fec_detected_us[idx] = h.detected_us;
+                            let s = &mut self.rcv_ring[idx];
                             if self.observed_reorder_us > 0 {
                                 // Defer crediting loss until reorder_wait elapses so an
                                 // in-flight reordered original arriving right after FEC
                                 // never inflates the loss estimate.
-                                s.fec_credit_pending = true;
+                                s.set_fec_credit_pending();
                                 let confirm_at = h
                                     .detected_us
                                     .saturating_add(self.reorder_wait_us().max(2_000));
@@ -2050,7 +2016,7 @@ impl Session {
                                     self.pending_fec_losses.push_back((confirm_at, seq));
                                 }
                             } else {
-                                s.fec_loss_confirmed = true;
+                                s.set_fec_loss_confirmed();
                                 self.win_net_lost += 1;
                             }
                         }
@@ -2106,8 +2072,7 @@ impl Session {
 
         // Advance contiguous ACK point.
         while {
-            let s = &self.rcv_ring[(self.rcv_contig as usize) & self.rcv_mask];
-            s.occupied && s.seq == self.rcv_contig
+            self.rcv_ring[(self.rcv_contig as usize) & self.rcv_mask].holds(self.rcv_contig)
         } {
             self.rcv_contig = self.rcv_contig.wrapping_add(1);
         }
@@ -2612,9 +2577,8 @@ impl Session {
                     .expected_tail_seq
                     .wrapping_sub(first_miss)
                     .wrapping_add(1);
-                let ref_ts = self.rcv_ring[(self.rcv_highest as usize) & self.rcv_mask]
-                    .meta
-                    .timestamp_us;
+                let ref_ts =
+                    self.rcv_ring[(self.rcv_highest as usize) & self.rcv_mask].timestamp_us();
                 let deadline = self.playout.delivery_time_us(ref_ts).max(0) as u64;
                 // Large tails may still be in flight. Defer declaring them until playout.
                 if count > 16 && now_us < deadline {
@@ -2843,8 +2807,7 @@ impl Session {
         if self.rcv_init && seq_lt(self.rcv_contig, self.rcv_highest.wrapping_add(1)) {
             for bit in 0..64u32 {
                 let seq = self.rcv_contig.wrapping_add(1 + bit);
-                let s = &self.rcv_ring[(seq as usize) & self.rcv_mask];
-                if s.occupied && !s.dropped && s.seq == seq {
+                if self.rcv_ring[(seq as usize) & self.rcv_mask].holds(seq) {
                     sack |= 1u64 << bit;
                 }
             }
@@ -2974,8 +2937,7 @@ impl Session {
             self.fb_pkts_since = self.fb_pkts_since.max(1);
             self.rcv_contig = self.rcv_start;
             loop {
-                let s = &self.rcv_ring[self.rcv_contig as usize & self.rcv_mask];
-                if !s.occupied || s.seq != self.rcv_contig {
+                if !self.rcv_ring[self.rcv_contig as usize & self.rcv_mask].holds(self.rcv_contig) {
                     break;
                 }
                 self.rcv_contig = self.rcv_contig.wrapping_add(1);
@@ -3013,31 +2975,29 @@ impl Session {
         self.flush_pending_fec_losses(now_us);
         self.expire_head(now_us);
         let idx = (self.rcv_start as usize) & self.rcv_mask;
-        let head_present = {
-            let s = &self.rcv_ring[idx];
-            s.occupied && s.seq == self.rcv_start && !s.dropped
-        };
+        let head_present = self.rcv_ring[idx].holds(self.rcv_start);
         if head_present {
             let immediate = self.is_immediate_now();
             let s = &self.rcv_ring[idx];
-            let due = self.playout.delivery_time_us(s.meta.timestamp_us);
+            let meta = s.meta();
+            let due = self.playout.delivery_time_us(meta.timestamp_us);
             if !immediate && (now_us as i64) < due {
                 return None;
             }
-            let (prio, _) = Priority::from_flags(s.meta.flags);
-            let plen = s.data_len as usize;
+            let (prio, _) = Priority::from_flags(meta.flags);
+            let plen = meta.payload_len as usize;
             let info = DeliveredPacket {
                 conn_id: self.cfg.local_conn_id,
-                seq: s.seq,
-                frame_id: s.meta.frame_id,
-                frag_idx: s.meta.frag_idx,
-                frag_count: s.meta.frag_count,
+                seq: s.seq(),
+                frame_id: meta.frame_id,
+                frag_idx: meta.frag_idx,
+                frag_count: meta.frag_count,
                 priority: prio,
                 len: plen,
-                sender_ts_us: s.meta.timestamp_us,
+                sender_ts_us: meta.timestamp_us,
                 delivery_us: due,
-                recovered_by_fec: s.fec_recovered,
-                retransmitted: s.retransmitted,
+                recovered_by_fec: s.fec_recovered(),
+                retransmitted: s.retransmitted(),
             };
             let ret = f(info, self.rcv_slab.slice(idx, plen));
             self.buffered -= 1;
@@ -3064,8 +3024,7 @@ impl Session {
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
 
         if self.is_immediate_now() && self.buffered > 0 {
-            let head = &self.rcv_ring[self.rcv_start as usize & self.rcv_mask];
-            if head.occupied && head.seq == self.rcv_start && !head.dropped {
+            if self.rcv_ring[self.rcv_start as usize & self.rcv_mask].holds(self.rcv_start) {
                 return Some(now_us);
             }
         }
@@ -3129,8 +3088,8 @@ impl Session {
             // Next delivery deadline (immediate when head is ready in Immediate mode).
             let idx = (self.rcv_start as usize) & self.rcv_mask;
             let s = &self.rcv_ring[idx];
-            if s.occupied && !s.dropped && s.seq == self.rcv_start {
-                min(self.playout.delivery_time_us(s.meta.timestamp_us).max(0) as u64);
+            if s.holds(self.rcv_start) {
+                min(self.playout.delivery_time_us(s.timestamp_us()).max(0) as u64);
             } else if let Some((_, h)) = self.holes.first() {
                 min(h.deadline_us.max(0) as u64);
             }
