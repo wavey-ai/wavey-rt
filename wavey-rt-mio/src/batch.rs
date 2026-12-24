@@ -563,6 +563,12 @@ pub struct SubmitError {
 /// way (loopback, veth between containers) reaches the receiving host as
 /// one packet, and a `SO_REUSEPORT` group picks the socket for all of it
 /// from the first datagram: a mixed train would land on one shard whole.
+///
+/// A datagram whose connection id field is 0 is a ClientHello: it names no
+/// receiver, and a shard group steers it by its sender's id further in.
+/// The hellos of different sessions therefore all carry 0 here and must
+/// not share a train (an engine that retries several joins in one batch),
+/// so such a datagram always travels alone.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "android", test)),
     allow(dead_code)
@@ -571,6 +577,9 @@ pub struct SubmitError {
 pub fn train_len(packets: &[Packet]) -> usize {
     let first = &packets[0];
     let seg = first.len;
+    if first.bytes[4..8] == [0; 4] {
+        return 1;
+    }
     let mut total = seg;
     let mut n = 1;
     while n < packets.len() && n < GSO_MAX_SEGMENTS {
@@ -1236,6 +1245,18 @@ mod tests {
         }
         assert_eq!(train_len(&two), 4);
         assert_eq!(train_len(&two[4..]), 2);
+        // Connection id 0 (a ClientHello): never part of a train, as the
+        // first datagram or as a later one.
+        let mut hellos = mk(&[(a, 1200); 5]);
+        for p in &mut hellos[..3] {
+            p.bytes[4..8].fill(0);
+        }
+        assert_eq!(train_len(&hellos), 1);
+        assert_eq!(train_len(&hellos[2..]), 1);
+        assert_eq!(train_len(&hellos[3..]), 2);
+        let mut mixed = mk(&[(a, 1200); 3]);
+        mixed[2].bytes[4..8].fill(0);
+        assert_eq!(train_len(&mixed), 2);
         // Segment limit.
         let many = mk(&[(a, 100); 80]);
         assert_eq!(train_len(&many), GSO_MAX_SEGMENTS);
@@ -1307,6 +1328,22 @@ mod tests {
             }
             assert_eq!(tx.submit(&sock, &q).unwrap(), q.len());
             assert_eq!(tx.last_plan, [3, 3, 3]);
+            expect(&rx, &q.iter().collect::<Vec<_>>());
+        }
+
+        /// ClientHellos of several sessions (connection id 0, same size,
+        /// same destination) leave as one message each, in one syscall.
+        #[test]
+        fn hellos_never_share_a_train() {
+            let (rx, a) = sink();
+            let (sock, mut tx) = sender(true);
+            let mut q: Vec<Packet> = (0..6).map(|i| pkt(a, 1200, i)).collect();
+            for p in &mut q[..4] {
+                p.bytes[4..8].fill(0);
+            }
+            assert_eq!(tx.submit(&sock, &q).unwrap(), q.len());
+            assert_eq!(tx.last_plan, [1, 1, 1, 1, 2]);
+            assert_eq!(tx.stats.syscalls, 1);
             expect(&rx, &q.iter().collect::<Vec<_>>());
         }
 

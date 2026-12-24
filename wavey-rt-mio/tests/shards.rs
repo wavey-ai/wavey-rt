@@ -298,35 +298,68 @@ fn outbound_sessions_of_a_shard_get_their_answers() {
 /// Many sessions from one address still spread over the shards (a
 /// ClientHello is steered by the caller's id, not by its address), and the
 /// hello carries that id where the steering rule reads it.
+///
+/// `late`: the listener first runs 60 ms after the callers, so the 50 ms
+/// retry sends all 24 hellos again in one batch. Every hello has
+/// connection id 0 and the same size and destination: they must still
+/// leave as separate datagrams, because a GSO train reaches a loopback
+/// receiver uncut and the kernel would steer all of it by its first hello.
+fn join_burst_from_one_engine(kernel: bool, late: bool) {
+    let mut cfg = EngineConfig::default();
+    cfg.shard_kernel_steering = kernel;
+    let mut s = shards(4, &cfg);
+    let poll = Poll::new().unwrap();
+    let mut caller = Engine::bind(poll.registry(), Token(0), any(), false).unwrap();
+    let ids: Vec<u32> = (0..24)
+        .map(|_| caller.connect(Instant::now(), s.group.local_addr(), session_cfg()))
+        .collect();
+    if late {
+        std::thread::sleep(Duration::from_millis(60));
+        caller.service(Instant::now()).unwrap();
+        let st = caller.io_stats();
+        assert_eq!(st.send_packets, 48, "24 hellos and their retries: {st:?}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ids.iter().all(|&id| caller.is_connected(id)) {
+        assert!(Instant::now() < deadline, "{:?}", s.stats());
+        caller.service(Instant::now()).unwrap();
+        s.service();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    s.settle();
+    let st = s.stats();
+    // Each shard accepted exactly the callers whose id names it.
+    for (i, x) in st.iter().enumerate() {
+        let mine = ids.iter().filter(|&&id| id as usize % 4 == i).count() as u64;
+        assert_eq!(x.hello_accepted, mine, "shard {i}: {st:?}");
+    }
+    assert!(st.iter().filter(|x| x.hello_accepted > 0).count() >= 2);
+    let forwarded: u64 = st.iter().map(|x| x.shard_forwarded).sum();
+    let ct = caller.io_stats();
+    println!(
+        "join burst kernel={kernel} late={late}: forwarded {forwarded} {:?}, caller trains {} segments {}",
+        st.iter().map(|x| x.shard_forwarded).collect::<Vec<_>>(),
+        ct.gso_trains,
+        ct.gso_segments
+    );
+    // Nothing but hellos left this engine: none of it as a train.
+    assert_eq!((ct.gso_trains, ct.gso_segments), (0, 0), "{ct:?}");
+    if kernel && cfg!(any(target_os = "linux", target_os = "android")) {
+        assert_eq!(forwarded, 0, "{st:?}");
+    }
+}
+
 #[test]
 fn sessions_from_one_address_spread_over_the_shards() {
     for kernel in [true, false] {
-        let mut cfg = EngineConfig::default();
-        cfg.shard_kernel_steering = kernel;
-        let mut s = shards(4, &cfg);
-        let poll = Poll::new().unwrap();
-        let mut caller = Engine::bind(poll.registry(), Token(0), any(), false).unwrap();
-        let ids: Vec<u32> = (0..24)
-            .map(|_| caller.connect(Instant::now(), s.group.local_addr(), session_cfg()))
-            .collect();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !ids.iter().all(|&id| caller.is_connected(id)) {
-            assert!(Instant::now() < deadline, "{:?}", s.stats());
-            caller.service(Instant::now()).unwrap();
-            s.service();
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        s.settle();
-        let st = s.stats();
-        // Each shard accepted exactly the callers whose id names it.
-        for (i, x) in st.iter().enumerate() {
-            let mine = ids.iter().filter(|&&id| id as usize % 4 == i).count() as u64;
-            assert_eq!(x.hello_accepted, mine, "shard {i}: {st:?}");
-        }
-        assert!(st.iter().filter(|x| x.hello_accepted > 0).count() >= 2);
-        if kernel && cfg!(any(target_os = "linux", target_os = "android")) {
-            assert_eq!(st.iter().map(|x| x.shard_forwarded).sum::<u64>(), 0, "{st:?}");
-        }
+        join_burst_from_one_engine(kernel, false);
+    }
+}
+
+#[test]
+fn retried_hello_burst_is_steered_hello_by_hello() {
+    for kernel in [true, false] {
+        join_burst_from_one_engine(kernel, true);
     }
 }
 
