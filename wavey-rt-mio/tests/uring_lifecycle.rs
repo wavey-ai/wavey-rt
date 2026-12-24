@@ -447,3 +447,44 @@ fn ring_of_an_exited_thread_is_still_foreign() {
         .unwrap();
     }
 }
+
+/// A handle stays dead however often its slot is reused: the generation in
+/// a handle is 32 bits wide. (It was 8, so the 256th reuse of a slot
+/// brought the first handle back to life, pointing at another viewer's
+/// socket.)
+#[test]
+fn stale_handle_stays_stale_across_many_reuses() {
+    let cfg = Config {
+        max_sockets: 1,
+        ..Config::default()
+    };
+    let Some(mut ring) = ring_with(&cfg) else {
+        return;
+    };
+    let (a, _b) = pair();
+    let (c, d) = pair();
+    let stale = ring.register_socket(&a, 0).unwrap();
+    ring.deregister_socket(stale).unwrap();
+    assert!(ring.push_send(stale, b"x").is_err());
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(stale);
+    // Past 2^16 reuses of the one slot.
+    for i in 1..=66_000u64 {
+        let id = ring.register_socket(&c, i).unwrap();
+        assert_eq!(id.index(), 0);
+        assert!(seen.insert(id), "handle {id:?} handed out twice (round {i})");
+        if i % 256 == 0 || i % 65_536 < 2 {
+            assert_eq!(
+                ring.push_send(stale, b"to the wrong viewer"),
+                Err(uring::PushError::InvalidSocket),
+                "round {i}"
+            );
+            assert!(ring.deregister_socket(stale).is_err(), "round {i}");
+            assert!(ring.arm_recv(stale).is_err(), "round {i}");
+            assert!(!ring.gso_enabled(stale), "round {i}");
+        }
+        ring.deregister_socket(id).unwrap();
+    }
+    ring.submit().unwrap();
+    assert!(drain_socket(&d).is_empty(), "nothing was sent");
+}

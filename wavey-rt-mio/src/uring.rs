@@ -199,7 +199,10 @@ const ADDR_SPACE: usize = 32;
 const NO_BUF: u32 = u32::MAX;
 const NO_ADDR: usize = usize::MAX;
 
-// user_data: kind(8) | generation(8) | socket index(16) | aux(32)
+// user_data: kind(8) | generation, low 8 bits | socket index(16) | aux(32)
+//
+// The generation here is only a cross-check: a socket's slot is not reused
+// while a completion can still name it (`Ring::release_closed`).
 const K_RECV: u64 = 1;
 const K_RECVMSG: u64 = 2;
 const K_SEND: u64 = 3;
@@ -209,8 +212,8 @@ const K_WAKE: u64 = 6;
 const K_INTERNAL: u64 = 7;
 
 #[inline]
-fn ud(kind: u64, idx: usize, gen: u8, aux: u32) -> u64 {
-    (kind << 56) | ((gen as u64) << 48) | ((idx as u64 & 0xffff) << 32) | aux as u64
+fn ud(kind: u64, idx: usize, gen: u32, aux: u32) -> u64 {
+    (kind << 56) | ((gen as u64 & 0xff) << 48) | ((idx as u64 & 0xffff) << 32) | aux as u64
 }
 
 // TxSock.flags
@@ -376,9 +379,11 @@ impl Default for Config {
 }
 
 /// Handle to a socket registered with a [`Ring`]. Stale handles (after
-/// [`Ring::deregister_socket`]) are rejected, not silently reused.
+/// [`Ring::deregister_socket`]) are rejected, not silently reused: a handle
+/// carries a 32-bit generation of its slot, so an old one could only be
+/// taken for a live socket after that one slot had been reused 2^32 times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SockId(u32);
+pub struct SockId(u64);
 
 impl SockId {
     /// Dense index, `0..max_sockets`; reused after deregistration.
@@ -387,12 +392,12 @@ impl SockId {
         (self.0 & 0xffff) as usize
     }
     #[inline]
-    fn gen(self) -> u8 {
-        (self.0 >> 16) as u8
+    fn gen(self) -> u32 {
+        (self.0 >> 32) as u32
     }
     #[inline]
-    fn new(idx: usize, gen: u8) -> SockId {
-        SockId(idx as u32 | ((gen as u32) << 16))
+    fn new(idx: usize, gen: u32) -> SockId {
+        SockId(idx as u64 | ((gen as u64) << 32))
     }
 }
 
@@ -752,7 +757,7 @@ impl Waker {
 struct TxSock {
     /// Fixed-file index, or the ring's own duplicate of the descriptor.
     fd: i32,
-    gen: u8,
+    gen: u32,
     flags: u8,
     /// While GSO is off: refused probes so far (see `REPROBE_FIRST`).
     backoff: u8,
@@ -761,7 +766,7 @@ struct TxSock {
 }
 
 impl TxSock {
-    const fn new(fd: i32, gen: u8, flags: u8) -> TxSock {
+    const fn new(fd: i32, gen: u32, flags: u8) -> TxSock {
         TxSock {
             fd,
             gen,
@@ -1185,7 +1190,7 @@ impl Tx<'_> {
 #[derive(Clone, Copy)]
 struct RxSock {
     token: u64,
-    gen: u8,
+    gen: u32,
     state: u8,
     want: u8,
     arm: u8,
@@ -1375,7 +1380,7 @@ impl Completions<'_> {
                     } else {
                         NO_BUF
                     };
-                    let stale = s.gen != gen;
+                    let stale = s.gen as u8 != gen;
                     let mut rearmed = false;
                     if flags & sys::CQE_F_MORE == 0 && !stale {
                         rearmed = rx.recv_ended(idx, if res < 0 { -res } else { 0 });
@@ -1386,7 +1391,7 @@ impl Completions<'_> {
                         }
                         continue;
                     }
-                    let sock = SockId::new(idx, gen);
+                    let sock = SockId::new(idx, s.gen);
                     if res < 0 {
                         // A failed receive never carries a buffer.
                         match -res {
@@ -1466,10 +1471,10 @@ impl Completions<'_> {
                     let Some(s) = rx.socks.get(idx).copied() else {
                         continue;
                     };
-                    if res >= 0 || s.gen != gen || s.state == RX_FREE {
+                    if res >= 0 || s.gen as u8 != gen || s.state == RX_FREE {
                         continue;
                     }
-                    let sock = SockId::new(idx, gen);
+                    let sock = SockId::new(idx, s.gen);
                     if kind == K_GSO_RESENT {
                         // `flags` was rewritten by `Ring::gso_scan`.
                         let resent = flags & RESENT_OK != 0;
@@ -2611,7 +2616,7 @@ impl Ring {
             let Some(s) = self.tx.socks.get(idx).copied() else {
                 continue;
             };
-            if s.gen != gen || s.fd < 0 {
+            if s.gen as u8 != gen || s.fd < 0 {
                 continue;
             }
             let refusal = gso_refusal(-res);
@@ -3191,13 +3196,15 @@ mod tests {
 
     #[test]
     fn user_data_round_trips() {
-        let v = ud(K_SEND_GSO, 0xbeef, 0x7a, 0xdead_0042);
+        let v = ud(K_SEND_GSO, 0xbeef, 0x1234_567a, 0xdead_0042);
         assert_eq!(v >> 56, K_SEND_GSO);
         assert_eq!((v >> 48) as u8, 0x7a);
         assert_eq!(((v >> 32) & 0xffff) as usize, 0xbeef);
         assert_eq!(v as u32, 0xdead_0042);
-        let id = SockId::new(513, 9);
-        assert_eq!((id.index(), id.gen()), (513, 9));
+        let id = SockId::new(513, 0x8765_4321);
+        assert_eq!((id.index(), id.gen()), (513, 0x8765_4321));
+        assert_eq!(std::mem::size_of::<TxSock>(), 12);
+        assert_eq!(std::mem::size_of::<RxSock>(), 16);
     }
 
     #[test]
