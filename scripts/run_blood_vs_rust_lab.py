@@ -357,7 +357,8 @@ def main() -> None:
     results = []
 
     print("\n--- Suite 0: AMD EPYC 7713 Linux x86_64 12-Case 4K netsim (lon-tx) ---")
-    r_netsim = ssh(lon, "/opt/wrt/rust_netsim", timeout=120).stdout
+    # NETSIM_WIRE=heap: the simulator queue netsim_lab.blood also uses, so wall and proto stay like for like.
+    r_netsim = ssh(lon, "NETSIM_WIRE=heap /opt/wrt/rust_netsim", timeout=120).stdout
     b_netsim = ssh(lon, "/opt/wrt/blood_bin netsim", timeout=120).stdout
     print("  RUST:", [l for l in r_netsim.splitlines() if "TOTAL" in l])
     print("  BLOOD:", [l for l in b_netsim.splitlines() if "TOTAL" in l])

@@ -30,12 +30,31 @@
 //!   on macOS, same as `raw` elsewhere); `instant` is the `std::time::Instant`
 //!   pair this harness used before; `off` takes no per-call reads at all, so
 //!   `wall` is free of timer overhead and `proto` prints as 0.
+//! - `NETSIM_WIRE=fifo|heap`: in-flight packet queue. `fifo` (default) is a
+//!   FIFO over a recycled fixed-stride arena that the sessions write datagrams
+//!   straight into; `heap` is the original `BinaryHeap` with one `Vec`
+//!   allocation and copy per datagram, which is what `netsim_lab.blood` still
+//!   does. Both deliver exactly the same packets at the same simulated times
+//!   (see `fifo_wire_matches_heap_wire`).
+//! - `NETSIM_CHECK=1|0`: `0` skips the full-payload compare of every delivered
+//!   packet (headers, ordering and the 8-byte stamp are still checked).
+//! - `NETSIM_RX_WARM=0|1`: `1` reads one byte of every cache line of a datagram
+//!   just before `on_datagram` is timed, which is the state a kernel receive
+//!   copy leaves it in. By default a datagram is delivered as cold as its time
+//!   on the simulated wire left it (as in `netsim_lab.blood`), and part of
+//!   `on_datagram`'s measured time is waiting for those bytes.
 //!
-//! The simulator itself (one `Vec` per datagram in a `BinaryHeap`, a full
-//! payload compare per delivered packet) is the same as `netsim_lab.blood`'s,
-//! so with the default clock both figures are like for like with Blood's.
+//! # Comparing with the Blood harness
+//!
+//! Only `NETSIM_WIRE=heap` (with the default clock) is like for like with
+//! `netsim_lab.blood` as it stands, for both figures. With the default `fifo`
+//! wire `wall` is lower because the simulator does less work, and `proto` reads
+//! a few percent higher: popping the heap used to overlap, outside the timed
+//! region, the first cache misses on the cold datagram that `on_datagram` now
+//! waits for inside it. `proto` is that sensitive to what the harness executes
+//! just before a clock read, in either language.
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::time::Instant;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
@@ -277,6 +296,26 @@ impl SimOutcome {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Simulated wire (in-flight datagrams)
+// ---------------------------------------------------------------------------
+
+/// Packets in flight, delivered in `(arrive_us, order)` order.
+pub trait Wire {
+    fn new() -> Self;
+    /// Arrival time of the next packet to deliver.
+    fn next_arrival_us(&self) -> Option<u64>;
+    /// The buffer (`MAX_DATAGRAM_LEN` bytes) the next datagram is written to.
+    /// It stays the same buffer until `commit` takes it.
+    fn tx_buf(&mut self) -> &mut [u8];
+    /// Queues the first `len` bytes of `tx_buf()`. `order` breaks ties between
+    /// equal arrival times.
+    fn commit(&mut self, arrive_us: u64, order: u64, to_rx: bool, len: usize);
+    /// If the next packet has arrived by `now_us`, hands it to `f` (direction,
+    /// mutable datagram bytes), releases it and returns true.
+    fn deliver_due(&mut self, now_us: u64, f: impl FnOnce(bool, &mut [u8])) -> bool;
+}
+
 #[derive(Eq, PartialEq)]
 struct InFlight {
     arrive_us: u64,
@@ -296,6 +335,166 @@ impl Ord for InFlight {
 impl PartialOrd for InFlight {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// The original queue: one transmit buffer, a min-heap on `(arrive_us, order)`
+/// and one heap allocation plus copy per datagram (what `netsim_lab.blood`
+/// does).
+pub struct HeapWire {
+    heap: BinaryHeap<InFlight>,
+    tx_buf: Vec<u8>,
+}
+
+impl Wire for HeapWire {
+    fn new() -> Self {
+        Self {
+            heap: BinaryHeap::with_capacity(1024),
+            tx_buf: vec![0u8; MAX_DATAGRAM_LEN],
+        }
+    }
+
+    #[inline]
+    fn next_arrival_us(&self) -> Option<u64> {
+        self.heap.peek().map(|p| p.arrive_us)
+    }
+
+    #[inline]
+    fn tx_buf(&mut self) -> &mut [u8] {
+        &mut self.tx_buf
+    }
+
+    #[inline]
+    fn commit(&mut self, arrive_us: u64, order: u64, to_rx: bool, len: usize) {
+        self.heap.push(InFlight {
+            arrive_us,
+            order,
+            to_rx,
+            data: self.tx_buf[..len].to_vec(),
+        });
+    }
+
+    #[inline]
+    fn deliver_due(&mut self, now_us: u64, f: impl FnOnce(bool, &mut [u8])) -> bool {
+        if !self.heap.peek().is_some_and(|p| p.arrive_us <= now_us) {
+            return false;
+        }
+        let mut pkt = self.heap.pop().unwrap();
+        f(pkt.to_rx, &mut pkt.data);
+        true
+    }
+}
+
+/// Arena slot size: one maximum datagram, rounded up to whole cache lines.
+const WIRE_STRIDE: usize = (MAX_DATAGRAM_LEN + 63) & !63;
+
+#[derive(Clone, Copy)]
+struct FifoEntry {
+    arrive_us: u64,
+    slot: u32,
+    len: u16,
+    to_rx: bool,
+}
+
+/// FIFO queue over a recycled fixed-stride arena: no allocation and no copy
+/// per datagram, and O(1) push/pop. The session writes each datagram straight
+/// into a free arena slot, and `commit` just queues that slot.
+///
+/// Both directions have the same constant one-way delay and simulated time
+/// never goes back, so packets are pushed in non-decreasing `arrive_us` with a
+/// strictly increasing `order`: commit order is already the heap's pop order.
+/// `commit` asserts that, so a simulator change that breaks it fails loudly
+/// instead of silently reordering deliveries.
+pub struct FifoWire {
+    queue: VecDeque<FifoEntry>,
+    /// `slots * WIRE_STRIDE` bytes; grows to the peak number of packets in flight.
+    arena: Vec<u8>,
+    /// Released slots, reused last-in first-out so the hot ones stay cached.
+    free: Vec<u32>,
+    /// The slot `tx_buf` handed out and `commit` has not queued yet.
+    pending: Option<u32>,
+    last_arrive_us: u64,
+    last_order: u64,
+}
+
+impl FifoWire {
+    /// Slots the arena has grown to (the peak number of packets in flight).
+    pub fn slots(&self) -> usize {
+        self.arena.len() / WIRE_STRIDE
+    }
+}
+
+impl Wire for FifoWire {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(1024),
+            arena: Vec::new(),
+            free: Vec::new(),
+            pending: None,
+            last_arrive_us: 0,
+            last_order: 0,
+        }
+    }
+
+    #[inline]
+    fn next_arrival_us(&self) -> Option<u64> {
+        self.queue.front().map(|e| e.arrive_us)
+    }
+
+    #[inline]
+    fn tx_buf(&mut self) -> &mut [u8] {
+        let slot = match self.pending {
+            Some(slot) => slot,
+            None => {
+                let slot = match self.free.pop() {
+                    Some(slot) => slot,
+                    None => {
+                        // Zero-filling touches the new pages here, outside
+                        // any timed protocol call.
+                        let slot = self.slots();
+                        self.arena.resize((slot + 1) * WIRE_STRIDE, 0);
+                        slot as u32
+                    }
+                };
+                self.pending = Some(slot);
+                slot
+            }
+        };
+        let start = slot as usize * WIRE_STRIDE;
+        &mut self.arena[start..start + MAX_DATAGRAM_LEN]
+    }
+
+    #[inline]
+    fn commit(&mut self, arrive_us: u64, order: u64, to_rx: bool, len: usize) {
+        assert!(
+            self.queue.is_empty() || (arrive_us, order) > (self.last_arrive_us, self.last_order),
+            "FifoWire needs commits in increasing (arrive_us, order)"
+        );
+        assert!(len <= MAX_DATAGRAM_LEN);
+        let slot = self.pending.take().expect("commit without tx_buf");
+        self.last_arrive_us = arrive_us;
+        self.last_order = order;
+        self.queue.push_back(FifoEntry {
+            arrive_us,
+            slot,
+            len: len as u16,
+            to_rx,
+        });
+    }
+
+    #[inline]
+    fn deliver_due(&mut self, now_us: u64, f: impl FnOnce(bool, &mut [u8])) -> bool {
+        let Some(&e) = self.queue.front() else {
+            return false;
+        };
+        if e.arrive_us > now_us {
+            return false;
+        }
+        self.queue.pop_front();
+        let start = e.slot as usize * WIRE_STRIDE;
+        f(e.to_rx, &mut self.arena[start..start + e.len as usize]);
+        self.free.push(e.slot);
+        true
     }
 }
 
@@ -348,7 +547,14 @@ fn stamp(frame: &mut [u8], fid: u32) {
 }
 
 #[inline]
-fn check_video(m: DeliveredPacket, data: &[u8], frame: &[u8], sent_ts: u64, sent_count: u16) {
+fn check_video(
+    m: DeliveredPacket,
+    data: &[u8],
+    frame: &[u8],
+    sent_ts: u64,
+    sent_count: u16,
+    check_payload: bool,
+) {
     assert_eq!(m.frag_count, sent_count);
     assert!(m.frag_idx < sent_count);
     assert_eq!(
@@ -370,13 +576,29 @@ fn check_video(m: DeliveredPacket, data: &[u8], frame: &[u8], sent_ts: u64, sent
     let n = part.len().min(8);
     let id = (u64::from(m.frame_id) << 16) | u64::from(m.frag_idx);
     assert_eq!(&data[..n], &id.to_le_bytes()[..n]);
-    assert_eq!(&data[n..], &part[n..]);
+    if check_payload {
+        assert_eq!(&data[n..], &part[n..]);
+    }
 }
 
-/// Runs one case. `C` brackets every protocol call (the sum is `proto_ms`); it
-/// does not change what the sessions are fed or when, so the counters are the
-/// same for every clock.
-pub fn simulate<C: Clock>(c: &SimCase, seed: u64) -> SimOutcome {
+/// Reads one byte of every cache line of `data`, so that all of it is in the
+/// nearest cache (as after a kernel receive copy) when the caller goes on.
+#[inline]
+fn warm(data: &[u8]) {
+    let mut acc = data.last().copied().unwrap_or(0);
+    for b in data.iter().step_by(64) {
+        acc ^= *b;
+    }
+    std::hint::black_box(acc);
+}
+
+/// Runs one case. `C` brackets every protocol call (the sum is `proto_ms`) and
+/// `W` carries the datagrams in flight; of `o` only `check_payload` and
+/// `rx_warm` are used. None of these changes what the sessions are fed or
+/// when, so the counters are the same for all.
+pub fn simulate<C: Clock, W: Wire>(c: &SimCase, seed: u64, o: &Opts) -> SimOutcome {
+    let check_payload = o.check_payload;
+    let rx_warm = o.rx_warm;
     let t_wall0 = Instant::now();
     // In `C` units; converted once at the end.
     let mut proto_units = 0u64;
@@ -424,7 +646,7 @@ pub fn simulate<C: Clock>(c: &SimCase, seed: u64) -> SimOutcome {
     let end_us =
         total_frames * frame_interval_us + c.latency_ms * 1_000 + c.rtt_ms * 2_000 + 200_000;
 
-    let mut wire: BinaryHeap<InFlight> = BinaryHeap::with_capacity(1024);
+    let mut wire = W::new();
     let mut order = 0u64;
     let mut fwd_loss = LossModel::new(seed ^ 0x1111, c.loss_pct, c.burst_len);
     let mut rev_loss = LossModel::new(seed ^ 0x2222, c.loss_pct, c.burst_len);
@@ -435,7 +657,6 @@ pub fn simulate<C: Clock>(c: &SimCase, seed: u64) -> SimOutcome {
         .map(|i| ((i * 37 + i / 7) % 251) as u8)
         .collect();
     let mut last_seq = None;
-    let mut tx_buf = vec![0u8; MAX_DATAGRAM_LEN];
 
     let mut frame_sent_ts = vec![0u64; total_frames as usize];
     let mut frame_sent_frags = vec![0u16; total_frames as usize];
@@ -471,16 +692,18 @@ pub fn simulate<C: Clock>(c: &SimCase, seed: u64) -> SimOutcome {
             next_frame_us = (next_frame_id as u64) * frame_interval_us;
         }
 
-        while wire.peek().is_some_and(|p| p.arrive_us <= now_us) {
-            let mut pkt = wire.pop().unwrap();
+        while wire.deliver_due(now_us, |to_rx, data| {
+            if rx_warm {
+                warm(data);
+            }
             let tp0 = C::now();
-            if pkt.to_rx {
-                rx.on_datagram(now_us, &mut pkt.data);
+            if to_rx {
+                rx.on_datagram(now_us, data);
             } else {
-                tx.on_datagram(now_us, &mut pkt.data);
+                tx.on_datagram(now_us, data);
             }
             proto_units += C::since(tp0);
-        }
+        }) {}
 
         let tp1 = C::now();
         tx.on_timer(now_us);
@@ -499,6 +722,7 @@ pub fn simulate<C: Clock>(c: &SimCase, seed: u64) -> SimOutcome {
                     &frame_payload,
                     frame_sent_ts[fidx],
                     frame_sent_frags[fidx],
+                    check_payload,
                 );
                 assert!(last_seq.is_none_or(|last| m.seq > last));
                 last_seq = Some(m.seq);
@@ -513,34 +737,26 @@ pub fn simulate<C: Clock>(c: &SimCase, seed: u64) -> SimOutcome {
         }
 
         loop {
+            let tx_buf = wire.tx_buf();
             let tp3 = C::now();
-            let res = tx.poll_transmit(now_us, &mut tx_buf);
+            let res = tx.poll_transmit(now_us, tx_buf);
             proto_units += C::since(tp3);
             let Some((_path, n)) = res else { break };
             if !in_outage(now_us) && !fwd_loss.drop() {
                 order += 1;
-                wire.push(InFlight {
-                    arrive_us: now_us + owd_us,
-                    order,
-                    to_rx: true,
-                    data: tx_buf[..n].to_vec(),
-                });
+                wire.commit(now_us + owd_us, order, true, n);
             }
         }
 
         loop {
+            let tx_buf = wire.tx_buf();
             let tp4 = C::now();
-            let res = rx.poll_transmit(now_us, &mut tx_buf);
+            let res = rx.poll_transmit(now_us, tx_buf);
             proto_units += C::since(tp4);
             let Some((_path, n)) = res else { break };
             if !in_outage(now_us) && !rev_loss.drop() {
                 order += 1;
-                wire.push(InFlight {
-                    arrive_us: now_us + owd_us,
-                    order,
-                    to_rx: false,
-                    data: tx_buf[..n].to_vec(),
-                });
+                wire.commit(now_us + owd_us, order, false, n);
             }
         }
 
@@ -548,8 +764,8 @@ pub fn simulate<C: Clock>(c: &SimCase, seed: u64) -> SimOutcome {
         if (next_frame_id as u64) < total_frames {
             next = next.min(next_frame_us);
         }
-        if let Some(p) = wire.peek() {
-            next = next.min(p.arrive_us);
+        if let Some(arrive_us) = wire.next_arrival_us() {
+            next = next.min(arrive_us);
         }
         let tp5 = C::now();
         if let Some(t) = tx.next_timeout_us(now_us) {
@@ -797,9 +1013,18 @@ pub enum ClockKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireKind {
+    Fifo,
+    Heap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opts {
     pub repeat: usize,
     pub clock: ClockKind,
+    pub wire: WireKind,
+    pub check_payload: bool,
+    pub rx_warm: bool,
 }
 
 impl Default for Opts {
@@ -807,6 +1032,9 @@ impl Default for Opts {
         Self {
             repeat: 1,
             clock: ClockKind::Raw,
+            wire: WireKind::Fifo,
+            check_payload: true,
+            rx_warm: false,
         }
     }
 }
@@ -831,6 +1059,27 @@ impl Opts {
                 _ => return Err(format!("NETSIM_CLOCK={v}: expected raw|ticks|instant|off")),
             };
         }
+        if let Some(v) = var("NETSIM_WIRE") {
+            o.wire = match v.trim() {
+                "fifo" => WireKind::Fifo,
+                "heap" => WireKind::Heap,
+                _ => return Err(format!("NETSIM_WIRE={v}: expected fifo|heap")),
+            };
+        }
+        if let Some(v) = var("NETSIM_CHECK") {
+            o.check_payload = match v.trim() {
+                "1" => true,
+                "0" => false,
+                _ => return Err(format!("NETSIM_CHECK={v}: expected 1|0")),
+            };
+        }
+        if let Some(v) = var("NETSIM_RX_WARM") {
+            o.rx_warm = match v.trim() {
+                "1" => true,
+                "0" => false,
+                _ => return Err(format!("NETSIM_RX_WARM={v}: expected 0|1")),
+            };
+        }
         Ok(o)
     }
 
@@ -841,17 +1090,27 @@ impl Opts {
             ClockKind::Instant => "instant",
             ClockKind::Off => "off",
         };
-        format!("clock={clock}")
+        let wire = match self.wire {
+            WireKind::Fifo => "fifo",
+            WireKind::Heap => "heap",
+        };
+        let check = u8::from(self.check_payload);
+        let rx_warm = u8::from(self.rx_warm);
+        format!("clock={clock} wire={wire} check={check} rx_warm={rx_warm}")
     }
 }
 
-/// `simulate` with the clock the options select.
+/// `simulate` with the clock and wire the options select.
 pub fn run_case(c: &SimCase, seed: u64, o: &Opts) -> SimOutcome {
-    match o.clock {
-        ClockKind::Raw => simulate::<RawClock>(c, seed),
-        ClockKind::Ticks => simulate::<TickClock>(c, seed),
-        ClockKind::Instant => simulate::<InstantClock>(c, seed),
-        ClockKind::Off => simulate::<NoClock>(c, seed),
+    match (o.clock, o.wire) {
+        (ClockKind::Raw, WireKind::Fifo) => simulate::<RawClock, FifoWire>(c, seed, o),
+        (ClockKind::Raw, WireKind::Heap) => simulate::<RawClock, HeapWire>(c, seed, o),
+        (ClockKind::Ticks, WireKind::Fifo) => simulate::<TickClock, FifoWire>(c, seed, o),
+        (ClockKind::Ticks, WireKind::Heap) => simulate::<TickClock, HeapWire>(c, seed, o),
+        (ClockKind::Instant, WireKind::Fifo) => simulate::<InstantClock, FifoWire>(c, seed, o),
+        (ClockKind::Instant, WireKind::Heap) => simulate::<InstantClock, HeapWire>(c, seed, o),
+        (ClockKind::Off, WireKind::Fifo) => simulate::<NoClock, FifoWire>(c, seed, o),
+        (ClockKind::Off, WireKind::Heap) => simulate::<NoClock, HeapWire>(c, seed, o),
     }
 }
 
@@ -1081,34 +1340,169 @@ mod tests {
         assert_eq!(NoClock::since(()), 0);
     }
 
+    /// Drives a wire with a random schedule that has the simulator's shape
+    /// (time never goes back, constant delay, increasing order) and records
+    /// every delivery as (time, direction, bytes).
+    fn drive<W: Wire>(seed: u64) -> Vec<(u64, bool, Vec<u8>)> {
+        let mut rng = Rng(seed);
+        let mut wire = W::new();
+        let mut out = Vec::new();
+        let delay_us = 1 + rng.next() % 5_000;
+        let mut now_us = 0u64;
+        let mut order = 0u64;
+        for step in 0..4_000u64 {
+            // Several steps at the same instant exercise the order tie-break.
+            if rng.next() % 4 != 0 {
+                now_us += rng.next() % 700;
+            }
+            while wire.deliver_due(now_us, |to_rx, data| {
+                // The receiver may decrypt in place: mutate the buffer.
+                data[0] ^= 0xFF;
+                out.push((now_us, to_rx, data.to_vec()));
+            }) {}
+            for _ in 0..rng.next() % 4 {
+                let len = 1 + (rng.next() as usize) % MAX_DATAGRAM_LEN;
+                let buf = wire.tx_buf();
+                assert_eq!(buf.len(), MAX_DATAGRAM_LEN);
+                for (i, b) in buf[..len].iter_mut().enumerate() {
+                    *b = (order as usize + 1 + i * 7) as u8;
+                }
+                // Like a datagram the loss model drops: written, never queued.
+                if rng.next() % 5 == 0 {
+                    continue;
+                }
+                order += 1;
+                wire.commit(now_us + delay_us, order, rng.next() % 3 != 0, len);
+            }
+            let next = wire.next_arrival_us();
+            assert_eq!(next.is_none(), order as usize == out.len(), "step {step}");
+            assert!(next.is_none_or(|t| t > now_us));
+        }
+        now_us += delay_us;
+        while wire.deliver_due(now_us, |to_rx, data| {
+            data[0] ^= 0xFF;
+            out.push((now_us, to_rx, data.to_vec()));
+        }) {}
+        assert_eq!(out.len(), order as usize);
+        assert!(wire.next_arrival_us().is_none());
+        out
+    }
+
     #[test]
-    fn every_clock_gives_the_same_counters() {
+    fn fifo_wire_matches_heap_wire() {
+        for seed in 1..=20u64 {
+            let heap = drive::<HeapWire>(seed);
+            let fifo = drive::<FifoWire>(seed);
+            assert!(heap.len() > 1_000);
+            assert!(heap == fifo, "seed {seed}: delivery differs");
+        }
+    }
+
+    #[test]
+    fn fifo_wire_recycles_slots() {
+        let mut wire = FifoWire::new();
+        let mut order = 0u64;
+        // Never more than 3 in flight plus the buffer being written, so the
+        // arena never needs a 5th slot.
+        for now_us in 0..10_000u64 {
+            for _ in 0..3 {
+                order += 1;
+                let len = 1 + (order as usize % MAX_DATAGRAM_LEN);
+                wire.tx_buf()[..len].fill(order as u8);
+                // An uncommitted buffer is handed out again, not leaked.
+                wire.tx_buf()[len - 1] = !(order as u8);
+                wire.commit(now_us + 1, order, true, len);
+            }
+            let mut got = 0;
+            while wire.deliver_due(now_us + 1, |to_rx, data| {
+                got += 1;
+                let sent = order - 3 + got;
+                assert!(to_rx);
+                assert_eq!(data.len(), 1 + (sent as usize % MAX_DATAGRAM_LEN));
+                let (last, body) = data.split_last().unwrap();
+                assert!(body.iter().all(|&b| b == sent as u8));
+                assert_eq!(*last, !(sent as u8));
+            }) {}
+            assert_eq!(got, 3);
+        }
+        assert!(wire.slots() <= 4, "arena grew to {} slots", wire.slots());
+        // A full-size datagram fits in a slot.
+        wire.tx_buf().fill(0xA5);
+        wire.commit(20_000, order + 1, false, MAX_DATAGRAM_LEN);
+        assert!(wire.deliver_due(20_000, |to_rx, data| {
+            assert!(!to_rx);
+            assert_eq!(data.len(), MAX_DATAGRAM_LEN);
+            assert!(data.iter().all(|&b| b == 0xA5));
+        }));
+        assert!(!wire.deliver_due(u64::MAX, |_, _| unreachable!()));
+    }
+
+    #[test]
+    #[should_panic(expected = "increasing (arrive_us, order)")]
+    fn fifo_wire_rejects_an_earlier_arrival() {
+        let mut wire = FifoWire::new();
+        wire.tx_buf()[0] = 1;
+        wire.commit(100, 1, true, 1);
+        wire.tx_buf()[0] = 2;
+        wire.commit(99, 2, true, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "increasing (arrive_us, order)")]
+    fn fifo_wire_rejects_a_repeated_order() {
+        let mut wire = FifoWire::new();
+        wire.tx_buf()[0] = 1;
+        wire.commit(100, 5, true, 1);
+        wire.tx_buf()[0] = 2;
+        wire.commit(100, 5, true, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "commit without tx_buf")]
+    fn fifo_wire_rejects_a_commit_without_a_buffer() {
+        let mut wire = FifoWire::new();
+        wire.commit(100, 1, true, 1);
+    }
+
+    #[test]
+    fn every_clock_wire_and_check_mode_gives_the_same_counters() {
         for (c, seed) in short_cases() {
-            // The harness as it was: Instant pairs.
-            let reference = simulate::<InstantClock>(&c, seed);
+            // The harness as it was: Instant pairs, BinaryHeap, full compare.
+            let reference = simulate::<InstantClock, HeapWire>(&c, seed, &Opts::default());
             assert_eq!(reference.frames_total, c.secs * 24);
-            let extra = reference.pkts_rexmit + reference.repairs_pro + reference.repairs_arq;
-            // Each short case really exercises loss recovery.
-            assert!(extra > 0, "{}: no recovery traffic", c.label);
+            let mut total_extra = 0;
             for clock in [
                 ClockKind::Raw,
                 ClockKind::Ticks,
                 ClockKind::Instant,
                 ClockKind::Off,
             ] {
-                let o = Opts { repeat: 1, clock };
-                let got = run_case(&c, seed, &o);
-                assert_eq!(
-                    got.counters(),
-                    reference.counters(),
-                    "{}: {}",
-                    c.label,
-                    o.describe()
-                );
-                assert!(got.wall_ms > 0.0);
-                assert_eq!(got.proto_ms == 0.0, clock == ClockKind::Off);
-                assert!(got.proto_ms <= got.wall_ms);
+                for wire in [WireKind::Fifo, WireKind::Heap] {
+                    for (check_payload, rx_warm) in [(true, false), (false, false), (true, true)] {
+                        let o = Opts {
+                            repeat: 1,
+                            clock,
+                            wire,
+                            check_payload,
+                            rx_warm,
+                        };
+                        let got = run_case(&c, seed, &o);
+                        assert_eq!(
+                            got.counters(),
+                            reference.counters(),
+                            "{}: {}",
+                            c.label,
+                            o.describe()
+                        );
+                        assert!(got.wall_ms > 0.0);
+                        assert_eq!(got.proto_ms == 0.0, clock == ClockKind::Off);
+                        assert!(got.proto_ms <= got.wall_ms);
+                        total_extra += got.pkts_rexmit + got.repairs_pro + got.repairs_arq;
+                    }
+                }
             }
+            // Each short case really exercises loss recovery.
+            assert!(total_extra > 0, "{}: no recovery traffic", c.label);
         }
     }
 
@@ -1127,19 +1521,35 @@ mod tests {
             Opts::default(),
             Opts {
                 repeat: 1,
-                clock: ClockKind::Raw
+                clock: ClockKind::Raw,
+                wire: WireKind::Fifo,
+                check_payload: true,
+                rx_warm: false
             }
         );
-        assert_eq!(Opts::default().describe(), "clock=raw");
-        let o = Opts::parse(env(&[("NETSIM_REPEAT", "7"), ("NETSIM_CLOCK", "off")])).unwrap();
+        assert_eq!(
+            Opts::default().describe(),
+            "clock=raw wire=fifo check=1 rx_warm=0"
+        );
+        let o = Opts::parse(env(&[
+            ("NETSIM_REPEAT", "7"),
+            ("NETSIM_CLOCK", "off"),
+            ("NETSIM_WIRE", "heap"),
+            ("NETSIM_CHECK", "0"),
+            ("NETSIM_RX_WARM", "1"),
+        ]))
+        .unwrap();
         assert_eq!(
             o,
             Opts {
                 repeat: 7,
-                clock: ClockKind::Off
+                clock: ClockKind::Off,
+                wire: WireKind::Heap,
+                check_payload: false,
+                rx_warm: true
             }
         );
-        assert_eq!(o.describe(), "clock=off");
+        assert_eq!(o.describe(), "clock=off wire=heap check=0 rx_warm=1");
         for (v, k) in [
             ("raw", ClockKind::Raw),
             ("ticks", ClockKind::Ticks),
@@ -1152,8 +1562,19 @@ mod tests {
             &[("NETSIM_REPEAT", "0")],
             &[("NETSIM_REPEAT", "x")],
             &[("NETSIM_CLOCK", "rdtsc")],
+            &[("NETSIM_WIRE", "ring")],
+            &[("NETSIM_CHECK", "yes")],
+            &[("NETSIM_RX_WARM", "hot")],
         ] {
             assert!(Opts::parse(env(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn warm_accepts_any_length() {
+        // Empty, shorter than a line, exactly on and just past a line boundary.
+        for len in [0usize, 1, 63, 64, 65, 128, 129, MAX_DATAGRAM_LEN] {
+            warm(&vec![0x5Au8; len]);
         }
     }
 
@@ -1210,7 +1631,7 @@ mod tests {
         }
         assert!(repeated[8].starts_with("TOTAL 12-case 4K netsim (rust): wall="));
         assert!(repeated[9]
-            .starts_with("REPEAT x3 (clock=raw): wall min="));
+            .starts_with("REPEAT x3 (clock=raw wire=fifo check=1 rx_warm=0): wall min="));
         assert!(repeated[9].contains(" | proto min=") && repeated[9].contains(" median="));
     }
 }
