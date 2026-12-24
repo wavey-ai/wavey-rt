@@ -380,13 +380,51 @@ fn frame_sink(frames: usize) -> (SocketAddr, Arc<Vec<AtomicU64>>, Arc<AtomicBool
     (addr, seen, stop, handle, epoch)
 }
 
-/// A sink for many viewers: the order of arrival (1, 2, 3, ...) of the
-/// first source datagram of each `(frame, viewer)`, 0 while not seen. The
-/// viewer is the `peer_conn_id` of its session, counted from 1.
-fn order_sink(
-    frames: usize,
+/// What a [`viewer_sink`] notes for the first source datagram of each
+/// `(frame, viewer)`.
+#[derive(Clone, Copy)]
+enum Note {
+    /// Its number among all source datagrams, counted from 1.
+    Order,
+    /// Microseconds since the sink started, plus 1.
+    Time,
+}
+
+struct ViewerSink {
+    addr: SocketAddr,
+    seen: Arc<Vec<AtomicU64>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+    epoch: Instant,
     viewers: usize,
-) -> (SocketAddr, Arc<Vec<AtomicU64>>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+}
+
+impl ViewerSink {
+    /// The note for `frame` on `viewer` (from 0); 0 while not seen.
+    fn at(&self, frame: usize, viewer: usize) -> u64 {
+        self.seen[frame * self.viewers + viewer].load(Ordering::Relaxed)
+    }
+
+    /// Viewers that have seen `frame`.
+    fn reached(&self, frame: usize) -> usize {
+        (0..self.viewers).filter(|&v| self.at(frame, v) != 0).count()
+    }
+
+    fn micros(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64 + 1
+    }
+
+    fn finish(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+/// A sink for many viewers. The viewer is the `peer_conn_id` of its
+/// session, counted from 1.
+fn viewer_sink(frames: usize, viewers: usize, note: Note) -> ViewerSink {
     let sock = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
@@ -403,6 +441,7 @@ fn order_sink(
         Arc::new((0..frames * viewers).map(|_| AtomicU64::new(0)).collect());
     let stop = Arc::new(AtomicBool::new(false));
     let (t_seen, t_stop) = (seen.clone(), stop.clone());
+    let epoch = Instant::now();
     let handle = thread::spawn(move || {
         let mut buf = [0u8; 2048];
         let mut arrivals = 0u64;
@@ -422,11 +461,22 @@ fn order_sink(
             }
             let cell = &t_seen[frame * viewers + viewer - 1];
             if cell.load(Ordering::Relaxed) == 0 {
-                cell.store(arrivals, Ordering::Relaxed);
+                let value = match note {
+                    Note::Order => arrivals,
+                    Note::Time => epoch.elapsed().as_micros() as u64 + 1,
+                };
+                cell.store(value, Ordering::Relaxed);
             }
         }
     });
-    (addr, seen, stop, handle)
+    ViewerSink {
+        addr,
+        seen,
+        stop,
+        thread: Some(handle),
+        epoch,
+        viewers,
+    }
 }
 
 fn viewer(peer_conn_id: u32) -> SessionConfig {
@@ -445,27 +495,25 @@ fn viewer(peer_conn_id: u32) -> SessionConfig {
 #[test]
 fn a_small_broadcast_behind_a_large_one_does_not_wait_for_it() {
     const VIEWERS: usize = 120;
-    let (sink, seen, stop, sink_thread) = order_sink(2, VIEWERS);
+    let mut sink = viewer_sink(2, VIEWERS, Note::Order);
     let rt = Runtime::bind(local(), 1).unwrap();
     for i in 0..VIEWERS {
-        rt.add_session(0, sink, viewer(i as u32 + 1));
+        rt.add_session(0, sink.addr, viewer(i as u32 + 1));
     }
     let video: Arc<[u8]> = pattern(1, 0, 60_000).into();
     let audio: Arc<[u8]> = pattern(1, 1, 80).into();
     assert_eq!(rt.try_broadcast_frame(0, Priority::Ref, video), 1);
     assert_eq!(rt.try_broadcast_frame(1, Priority::Audio, audio), 1);
 
-    let arrival = |frame: usize, viewer: usize| seen[frame * VIEWERS + viewer].load(Ordering::Relaxed);
     let deadline = Instant::now() + GENEROUS;
     // Loopback may drop a datagram under load: nine viewers in ten will do.
-    let enough = |frame: usize| (0..VIEWERS).filter(|&v| arrival(frame, v) != 0).count() >= VIEWERS * 9 / 10;
-    while !(enough(0) && enough(1)) {
+    while sink.reached(0).min(sink.reached(1)) < VIEWERS * 9 / 10 {
         assert!(Instant::now() < deadline, "the broadcasts did not arrive");
         thread::sleep(Duration::from_millis(5));
     }
     thread::sleep(Duration::from_millis(200));
-    stop.store(true, Ordering::Relaxed);
-    sink_thread.join().unwrap();
+    sink.finish();
+    let arrival = |frame: usize, viewer: usize| sink.at(frame, viewer);
 
     let video_last = (0..VIEWERS).map(|v| arrival(0, v)).max().unwrap();
     let audio_first = (0..VIEWERS).map(|v| arrival(1, v)).filter(|&at| at != 0).min().unwrap();
@@ -487,6 +535,95 @@ fn a_small_broadcast_behind_a_large_one_does_not_wait_for_it() {
         assert!(vid == 0 || aud == 0 || vid < aud, "viewer {v}: audio first");
     }
     assert_eq!(rt.stats().rejected_frames, 0);
+}
+
+/// A thousand 60 KB broadcasts a second for a hundred viewers is far more
+/// than one shard fans out. What it cannot send in time it must refuse or
+/// drop, visibly, instead of queueing it: the backlog stays within its
+/// limit, no viewer gets a frame later than the start deadline plus the
+/// time of the few fan-outs in progress, and the shard is quiet soon after
+/// the application stops. Before the bound every frame was accepted and
+/// sent, the last ones tens of seconds late.
+#[test]
+fn broadcasts_faster_than_the_fan_out_are_refused_or_dropped_not_delayed() {
+    const VIEWERS: usize = 100;
+    const FRAMES: usize = 1_000;
+    const LEN: usize = 60_000;
+    const WAIT: Duration = Duration::from_millis(200);
+    let mut sink = viewer_sink(FRAMES + 1, VIEWERS, Note::Time);
+    let mut config = RuntimeConfig::shards(1);
+    config.broadcast_max_wait = WAIT;
+    let backlog = config.broadcast_backlog as u64;
+    let rt = Runtime::bind_with(local(), config).unwrap();
+    for i in 0..VIEWERS {
+        rt.add_session(0, sink.addr, viewer(i as u32 + 1));
+    }
+    let frame: Arc<[u8]> = pattern(3, 3, LEN).into();
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + GENEROUS;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // One broadcast alone: how long a fan-out takes on this machine now.
+    let began = Instant::now();
+    assert_eq!(rt.try_broadcast_frame(FRAMES as u32, Priority::Ref, frame.clone()), 1);
+    wait_for("the first broadcast", &|| rt.stats().pending_broadcasts == 0);
+    let single = began.elapsed();
+
+    let mut submitted_at = vec![0u64; FRAMES];
+    let (mut accepted, mut peak_pending) = (0u64, 0u64);
+    let start = Instant::now();
+    for f in 0..FRAMES {
+        submitted_at[f] = sink.micros();
+        accepted += rt.try_broadcast_frame(f as u32, Priority::Ref, frame.clone()) as u64;
+        peak_pending = peak_pending.max(rt.stats().pending_broadcasts);
+        let next = start + Duration::from_millis(f as u64 + 1);
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
+    let stopped = Instant::now();
+    wait_for("the shard to finish", &|| rt.stats().pending_broadcasts == 0);
+    let drained = stopped.elapsed();
+    thread::sleep(Duration::from_millis(300));
+    sink.finish();
+
+    let stats = rt.stats();
+    let refused = FRAMES as u64 - accepted;
+    assert_eq!(stats.rejected_commands, refused);
+    assert!(peak_pending <= backlog, "{peak_pending} broadcasts pending");
+    assert!(
+        refused + stats.dropped_broadcasts > FRAMES as u64 / 2,
+        "{refused} refused and {} dropped of {FRAMES}: the shard was not overloaded \
+         (one fan-out took {single:?})",
+        stats.dropped_broadcasts
+    );
+
+    // A frame is started within WAIT of its submission or not at all, and
+    // then shares the shard with the few that started before it.
+    let bound = WAIT + 8 * single + Duration::from_secs(1);
+    let (mut worst, mut delivered) = (0u64, 0usize);
+    for f in 0..FRAMES {
+        let reached = sink.reached(f);
+        delivered += usize::from(reached != 0);
+        for v in 0..VIEWERS {
+            let at = sink.at(f, v);
+            if at != 0 {
+                worst = worst.max(at.saturating_sub(submitted_at[f]));
+            }
+        }
+    }
+    let worst = Duration::from_micros(worst);
+    eprintln!(
+        "one fan-out {single:?}; {FRAMES} submitted, {refused} refused, {} dropped, \
+         {delivered} seen; worst lag {worst:?}, quiet after {drained:?}, bound {bound:?}",
+        stats.dropped_broadcasts
+    );
+    assert!(delivered > 0, "nothing was delivered at all");
+    assert!(worst <= bound, "a viewer got a frame {worst:?} late (bound {bound:?})");
+    assert!(drained <= bound, "the shard went on sending for {drained:?}");
+    assert_eq!(accepted - stats.dropped_broadcasts, delivered as u64);
 }
 
 /// Eight threads push 10,000 frames at one shard, pausing at random so the

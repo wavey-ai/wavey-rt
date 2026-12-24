@@ -17,6 +17,27 @@
 //!   datagrams are on the wire while later sessions are still being queued,
 //!   and feedback, timers and other commands are served in between.
 //!
+//! # Broadcasts under pressure
+//!
+//! Fan-out takes time: a frame for a thousand sessions is tens of
+//! thousands of datagrams, and the socket's send buffer can fill. What a
+//! shard holds meanwhile is bounded, and what it cannot send in time it
+//! drops where the application can see it:
+//!
+//! * broadcasts in progress advance together, a later one behind the one
+//!   ahead of it, so a small frame does not wait for a large one to reach
+//!   every session and each session gets the frames in order;
+//! * a shard holds at most [`RuntimeConfig::broadcast_backlog`] broadcasts
+//!   that have not reached all of its sessions, and their bytes stay in
+//!   the 32 MiB command budget until they have:
+//!   [`Runtime::try_broadcast_frame`] refuses beyond that;
+//! * a broadcast that could not be started on a single session within
+//!   [`RuntimeConfig::broadcast_max_wait`] of its submission is dropped
+//!   whole on that shard and counted in
+//!   [`RuntimeStats::dropped_broadcasts`]: every session of the shard
+//!   misses the same frame, none gets it late. A broadcast that has
+//!   started is finished.
+//!
 //! With more than one shard all shards share one UDP port
 //! ([`wavey_rt_mio::ShardGroup`]): every datagram a peer sends back reaches
 //! the shard that owns its session, steered by the kernel on Linux and
@@ -121,6 +142,18 @@ pub struct RuntimeConfig {
     /// ignored elsewhere). Default empty: the scheduler places the threads.
     /// Pin only to cores the process does not load otherwise.
     pub pin_cores: Vec<usize>,
+    /// Broadcasts a shard holds, queued or part-way through its sessions,
+    /// before [`Runtime::try_broadcast_frame`] refuses further ones for
+    /// that shard (counted in [`RuntimeStats::rejected_commands`]).
+    /// Default 64, at least 1.
+    pub broadcast_backlog: usize,
+    /// How long a broadcast may wait behind earlier ones, or behind a full
+    /// send buffer, before it is started on the first session. One that
+    /// waits longer is dropped whole on that shard and counted in
+    /// [`RuntimeStats::dropped_broadcasts`]; one that has started is
+    /// always finished. Default 500 ms; `Duration::MAX`: wait without
+    /// limit (the backlog alone bounds what is held).
+    pub broadcast_max_wait: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -133,6 +166,8 @@ impl Default for RuntimeConfig {
             handshake_threads: 1,
             accept_backlog: 1_024,
             pin_cores: Vec::new(),
+            broadcast_backlog: 64,
+            broadcast_max_wait: Duration::from_millis(500),
         }
     }
 }
@@ -180,12 +215,24 @@ pub struct RuntimeStats {
     pub accept_overflow: u64,
     /// Shards whose thread is pinned to a core.
     pub pinned_shards: u64,
+    /// Broadcasts the shards hold now, queued or part-way through their
+    /// sessions (a broadcast counts once per shard). Each shard's share
+    /// never exceeds [`RuntimeConfig::broadcast_backlog`].
+    pub pending_broadcasts: u64,
+    /// Broadcasts dropped whole because they waited longer than
+    /// [`RuntimeConfig::broadcast_max_wait`] to start, once per shard.
+    pub dropped_broadcasts: u64,
 }
 
-/// Written by application threads (and `queued_bytes` by the shard).
+/// Written by application threads; the shard gives back what it has
+/// finished with.
 #[derive(Default)]
 struct Counters {
+    /// Payload bytes of queued frames and of broadcasts not yet on every
+    /// session.
     queued_bytes: AtomicUsize,
+    /// Broadcasts queued or part-way through the shard's sessions.
+    pending_broadcasts: AtomicUsize,
     rejected_commands: AtomicU64,
 }
 
@@ -205,6 +252,30 @@ impl Counters {
         }
         false
     }
+
+    /// Counts one more pending broadcast unless `limit` are pending.
+    fn admit_broadcast(&self, limit: usize) -> bool {
+        let mut pending = self.pending_broadcasts.load(Ordering::Relaxed);
+        while pending < limit {
+            match self.pending_broadcasts.compare_exchange_weak(
+                pending,
+                pending + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(current) => pending = current,
+            }
+        }
+        false
+    }
+
+    /// The shard is done with a broadcast of `bytes`: sent to every
+    /// session, or dropped.
+    fn retire_broadcast(&self, bytes: usize) {
+        self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.pending_broadcasts.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Written by the shard thread only; read by anyone.
@@ -216,6 +287,7 @@ struct IoCounters {
     turns: AtomicU64,
     broadcast_slices: AtomicU64,
     blocked_turns: AtomicU64,
+    dropped_broadcasts: AtomicU64,
     sessions: AtomicU64,
     service_errors: AtomicU64,
     accept_overflow: AtomicU64,
@@ -266,6 +338,8 @@ enum ShardCmd {
         frame_id: u32,
         priority: Priority,
         payload: Arc<[u8]>,
+        /// When the application handed the frame over.
+        submitted: Instant,
     },
     Query {
         what: Query,
@@ -286,23 +360,36 @@ impl ShardCmd {
 struct ShardHandle {
     cmds: SyncSender<ShardCmd>,
     shared: Arc<ShardShared>,
+    broadcast_backlog: usize,
     local_addr: SocketAddr,
     tuning: SocketTuning,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ShardHandle {
-    /// Queues a media command, or refuses it at once when the queue or the
-    /// byte budget is full. Never blocks.
+    /// Queues a media command, or refuses it at once when the queue, the
+    /// byte budget or (for a broadcast) the shard's backlog of broadcasts
+    /// is full. Never blocks.
+    ///
+    /// A frame for one session leaves the budget when the shard takes it
+    /// from the queue (the session's send window bounds it from there). A
+    /// broadcast stays in the budget and in the backlog until it is on
+    /// every session or dropped: the shard holds it all that time.
     fn enqueue(&self, cmd: ShardCmd) -> bool {
         let n = cmd.bytes();
         let c = &self.shared.counters;
-        if c.reserve(n) {
-            if self.cmds.try_send(cmd).is_ok() {
-                self.shared.gate.notify();
-                return true;
+        let broadcast = matches!(cmd, ShardCmd::BroadcastFrame { .. });
+        if !broadcast || c.admit_broadcast(self.broadcast_backlog) {
+            if c.reserve(n) {
+                if self.cmds.try_send(cmd).is_ok() {
+                    self.shared.gate.notify();
+                    return true;
+                }
+                c.queued_bytes.fetch_sub(n, Ordering::Relaxed);
             }
-            c.queued_bytes.fetch_sub(n, Ordering::Relaxed);
+            if broadcast {
+                c.pending_broadcasts.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         c.rejected_commands.fetch_add(1, Ordering::Relaxed);
         false
@@ -540,12 +627,24 @@ impl Runtime {
     /// Every session that exists on a shard when the shard takes the
     /// broadcast from its queue sends the frame, from the one shared
     /// buffer; frames reach each session in the order they were submitted.
+    ///
+    /// A shard refuses the broadcast (and counts it in
+    /// [`rejected_commands`](Self::rejected_commands)) when its command
+    /// queue is full, when it already holds
+    /// [`RuntimeConfig::broadcast_backlog`] broadcasts that have not
+    /// reached all of its sessions, or when their bytes fill the 32 MiB
+    /// budget: the fan-out is behind, and the caller is told now rather
+    /// than the viewers later. An accepted broadcast can still be dropped
+    /// by a shard that could not start it in time
+    /// ([`RuntimeConfig::broadcast_max_wait`],
+    /// [`RuntimeStats::dropped_broadcasts`]).
     pub fn try_broadcast_frame(
         &self,
         frame_id: u32,
         priority: Priority,
         payload: Arc<[u8]>,
     ) -> usize {
+        let submitted = Instant::now();
         self.shards
             .iter()
             .filter(|s| {
@@ -553,6 +652,7 @@ impl Runtime {
                     frame_id,
                     priority,
                     payload: Arc::clone(&payload),
+                    submitted,
                 })
             })
             .count()
@@ -596,6 +696,9 @@ impl Runtime {
             out.turns += io.turns.load(Ordering::Relaxed);
             out.broadcast_slices += io.broadcast_slices.load(Ordering::Relaxed);
             out.blocked_turns += io.blocked_turns.load(Ordering::Relaxed);
+            out.dropped_broadcasts += io.dropped_broadcasts.load(Ordering::Relaxed);
+            out.pending_broadcasts +=
+                s.shared.counters.pending_broadcasts.load(Ordering::Relaxed) as u64;
             out.sessions += io.sessions.load(Ordering::Relaxed);
             out.rejected_frames += io.rejected_frames.load(Ordering::Relaxed);
             out.service_errors += io.service_errors.load(Ordering::Relaxed);
@@ -669,6 +772,10 @@ struct Broadcast {
     cursor: usize,
     /// Sessions that existed when the broadcast was taken from the queue.
     end: usize,
+    /// Payload bytes held in the command budget until this is done.
+    bytes: usize,
+    /// When the application submitted it.
+    submitted: Instant,
 }
 
 /// What one pass may still do for the broadcasts in progress.
@@ -712,7 +819,12 @@ struct Shard {
     given: Vec<u64>,
     /// `seq` of the next broadcast.
     next_seq: u64,
+    /// Broadcasts in progress, oldest first. Their cursors never increase
+    /// from front to back, so those that have not started (cursor 0) are
+    /// at the back and those that are done are at the front.
     broadcasts: VecDeque<Broadcast>,
+    /// See [`RuntimeConfig::broadcast_max_wait`].
+    broadcast_max_wait: Duration,
     accepted: Option<Arc<Mailbox<(usize, u32)>>>,
     /// Accepted connections not yet in the application's queue.
     unreported: VecDeque<u32>,
@@ -784,6 +896,7 @@ impl Shard {
             given: Vec::new(),
             next_seq: 0,
             broadcasts: VecDeque::new(),
+            broadcast_max_wait: config.broadcast_max_wait,
             accepted,
             unreported: VecDeque::new(),
             #[cfg(test)]
@@ -794,6 +907,7 @@ impl Shard {
         let handle = ShardHandle {
             cmds,
             shared,
+            broadcast_backlog: config.broadcast_backlog.max(1),
             local_addr,
             tuning,
             thread: None,
@@ -818,12 +932,15 @@ impl Shard {
     /// (`None`: until a datagram or a command).
     fn turn(&mut self) -> Option<Duration> {
         let mut more = self.run_commands();
-        // While the kernel refuses datagrams (send buffer full) nothing
-        // more is queued behind them.
-        if !self.send_blocked() {
-            self.run_broadcast_slice();
-        }
         let now = Instant::now();
+        // While the kernel refuses datagrams (send buffer full) nothing
+        // more is queued behind them; broadcasts that have waited too long
+        // to start are dropped either way.
+        let held = self.send_blocked();
+        self.drop_stale_broadcasts(now);
+        if !held {
+            self.run_broadcast_slice(now);
+        }
         if self.engine.service(now).is_err() {
             IoCounters::bump(&self.shared.io.service_errors, 1);
         }
@@ -843,9 +960,16 @@ impl Shard {
             IoCounters::bump(&self.shared.io.blocked_turns, 1);
         }
         if more && !blocked {
-            Some(Duration::ZERO)
-        } else {
-            self.engine.next_timeout(Instant::now())
+            return Some(Duration::ZERO);
+        }
+        let now = Instant::now();
+        let wait = self.engine.next_timeout(now);
+        // Blocked with broadcasts waiting: be back when the first of them
+        // has waited long enough to be dropped, so the application's next
+        // frame finds room in the backlog.
+        match self.next_broadcast_expiry(now) {
+            Some(expiry) => Some(wait.map_or(expiry, |w| w.min(expiry))),
+            None => wait,
         }
     }
 
@@ -884,7 +1008,11 @@ impl Shard {
                 break;
             };
             taken += 1;
-            let bytes = cmd.bytes();
+            // A broadcast keeps its reservation until it is done.
+            let bytes = match cmd {
+                ShardCmd::BroadcastFrame { .. } => 0,
+                _ => cmd.bytes(),
+            };
             if bytes != 0 {
                 self.shared
                     .counters
@@ -940,8 +1068,12 @@ impl Shard {
                 frame_id,
                 priority,
                 payload,
+                submitted,
             } => {
-                if !self.sessions.is_empty() {
+                let bytes = payload.len();
+                if self.sessions.is_empty() {
+                    self.shared.counters.retire_broadcast(bytes);
+                } else {
                     self.broadcasts.push_back(Broadcast {
                         seq: self.next_seq,
                         frame_id,
@@ -949,6 +1081,8 @@ impl Shard {
                         payload: SharedPayload::from_arc(payload),
                         cursor: 0,
                         end: self.sessions.len(),
+                        bytes,
+                        submitted,
                     });
                     self.next_seq += 1;
                 }
@@ -1013,12 +1147,12 @@ impl Shard {
     /// first half of the slice; the oldest broadcast gets the other half
     /// and whatever the followers leave, then the followers get what is
     /// left again, on the sessions the oldest has just passed.
-    fn run_broadcast_slice(&mut self) -> bool {
+    fn run_broadcast_slice(&mut self, now: Instant) -> bool {
         if self.broadcasts.is_empty() {
             return false;
         }
         let mut slice = Slice {
-            now: Instant::now(),
+            now,
             budget: BROADCAST_SLICE,
             scan: BROADCAST_SCAN,
             rejected: 0,
@@ -1031,7 +1165,11 @@ impl Shard {
         self.advance(0, usize::MAX, &mut slice);
         self.advance_followers(&mut slice);
         // A broadcast can only finish once those ahead of it have.
-        while self.broadcasts.front().is_some_and(|b| b.cursor >= b.end) {
+        while let Some(b) = self.broadcasts.front() {
+            if b.cursor < b.end {
+                break;
+            }
+            self.shared.counters.retire_broadcast(b.bytes);
             self.broadcasts.pop_front();
         }
         if slice.rejected != 0 {
@@ -1039,6 +1177,45 @@ impl Shard {
         }
         IoCounters::bump(&self.shared.io.broadcast_slices, 1);
         !self.broadcasts.is_empty()
+    }
+
+    /// Drops the broadcasts that have waited longer than
+    /// `broadcast_max_wait` without being started on a session by their
+    /// cursor: the shard is that far behind (earlier broadcasts, or a send
+    /// buffer that stays full), and sending them now would deliver stale
+    /// frames and delay every later one. They are dropped whole, so all
+    /// sessions miss the same frames. (A session that was given one ahead
+    /// of the cursor, in front of a frame of its own, keeps it.)
+    fn drop_stale_broadcasts(&mut self, now: Instant) {
+        // Those that wait are at the back.
+        if self.broadcasts.back().is_none_or(|b| b.cursor != 0) {
+            return;
+        }
+        let max_wait = self.broadcast_max_wait;
+        let counters = &self.shared.counters;
+        let mut dropped = 0u64;
+        self.broadcasts.retain(|b| {
+            if b.cursor != 0 || now.saturating_duration_since(b.submitted) <= max_wait {
+                return true;
+            }
+            counters.retire_broadcast(b.bytes);
+            dropped += 1;
+            false
+        });
+        if dropped != 0 {
+            IoCounters::bump(&self.shared.io.dropped_broadcasts, dropped);
+        }
+    }
+
+    /// How long until the first waiting broadcast may be dropped.
+    fn next_broadcast_expiry(&self, now: Instant) -> Option<Duration> {
+        if self.broadcast_max_wait == Duration::MAX {
+            return None;
+        }
+        let waiting = self.broadcasts.iter().find(|b| b.cursor == 0)?;
+        let waited = now.saturating_duration_since(waiting.submitted);
+        // A little past the limit, so the pass that follows drops it.
+        Some(self.broadcast_max_wait.saturating_sub(waited) + Duration::from_micros(50))
     }
 
     /// Advances every broadcast behind the oldest as far as the one ahead
@@ -1157,11 +1334,42 @@ mod tests {
 
     impl Rig {
         fn broadcast(&self, frame_id: u32, len: usize) -> bool {
+            self.broadcast_as(frame_id, len, Priority::Ref)
+        }
+
+        fn broadcast_as(&self, frame_id: u32, len: usize, priority: Priority) -> bool {
             self.handle.enqueue(ShardCmd::BroadcastFrame {
                 frame_id,
-                priority: Priority::Ref,
+                priority,
                 payload: vec![frame_id as u8; len].into(),
+                submitted: Instant::now(),
             })
+        }
+
+        fn slice(&mut self) -> bool {
+            self.shard.run_broadcast_slice(Instant::now())
+        }
+
+        fn pending(&self) -> usize {
+            self.shard.shared.counters.pending_broadcasts.load(Ordering::Relaxed)
+        }
+
+        fn reserved(&self) -> usize {
+            self.shard.shared.counters.queued_bytes.load(Ordering::Relaxed)
+        }
+
+        fn io(&self) -> &IoCounters {
+            &self.shard.shared.io
+        }
+
+        /// Runs passes until no broadcast is in progress.
+        fn finish(&mut self) {
+            let mut passes = 0;
+            while !self.shard.broadcasts.is_empty() {
+                self.shard.turn();
+                passes += 1;
+                assert!(passes < 100_000, "the broadcasts never finished");
+            }
         }
 
         /// Sessions the oldest broadcast in progress has been queued on.
@@ -1209,14 +1417,9 @@ mod tests {
         );
         assert_eq!(rig.head_cursor(), queued, "that pass began blocked");
 
-        let mut passes = 0;
-        while !rig.shard.broadcasts.is_empty() {
-            rig.shard.turn();
-            passes += 1;
-            assert!(passes < 1_000);
-        }
-        assert_eq!(rig.shard.shared.io.rejected_frames.load(Ordering::Relaxed), 0);
-        assert_eq!(rig.ids.len(), 40);
+        rig.finish();
+        assert_eq!(rig.io().rejected_frames.load(Ordering::Relaxed), 0);
+        assert_eq!((rig.pending(), rig.reserved()), (0, 0));
     }
 
     fn send(rig: &mut Rig, conn_id: u32, frame_id: u32) {
@@ -1238,11 +1441,8 @@ mod tests {
     fn a_pass_over_sessions_that_have_the_frame_is_bounded() {
         const SESSIONS: u32 = BROADCAST_SCAN as u32 + 2_000;
         let mut rig = rig(RuntimeConfig::default(), SESSIONS);
-        rig.shard.run(ShardCmd::BroadcastFrame {
-            frame_id: 7,
-            priority: Priority::Ref,
-            payload: vec![7u8; 200].into(),
-        });
+        assert!(rig.broadcast(7, 200));
+        rig.shard.run_commands();
         // Furthest from the cursor first.
         for i in (0..SESSIONS as usize).rev() {
             let id = rig.ids[i];
@@ -1250,9 +1450,9 @@ mod tests {
         }
         assert_eq!(rig.shard.queued_log.len(), SESSIONS as usize);
 
-        assert!(rig.shard.run_broadcast_slice(), "one pass walked every session");
+        assert!(rig.slice(), "one pass walked every session");
         assert_eq!(rig.head_cursor(), BROADCAST_SCAN);
-        assert!(!rig.shard.run_broadcast_slice());
+        assert!(!rig.slice());
         // Nobody was given the broadcast twice, nobody was left out.
         let mut given: Vec<u32> = rig.shard.queued_log.iter().map(|&(_, pos)| pos).collect();
         given.sort_unstable();
@@ -1261,15 +1461,12 @@ mod tests {
 
         // A second broadcast is not confused by the marks of the first.
         rig.shard.queued_log.clear();
-        rig.shard.run(ShardCmd::BroadcastFrame {
-            frame_id: 9,
-            priority: Priority::Ref,
-            payload: vec![9u8; 200].into(),
-        });
+        assert!(rig.broadcast(9, 200));
+        rig.shard.run_commands();
         let last = *rig.ids.last().unwrap();
         send(&mut rig, last, 10);
         let mut passes = 0;
-        while rig.shard.run_broadcast_slice() {
+        while rig.slice() {
             passes += 1;
             assert!(passes < 1_000);
         }
@@ -1289,11 +1486,7 @@ mod tests {
         const SESSIONS: u32 = 60;
         let mut rig = rig(RuntimeConfig::default(), SESSIONS);
         assert!(rig.broadcast(1, 60_000));
-        assert!(rig.handle.enqueue(ShardCmd::BroadcastFrame {
-            frame_id: 2,
-            priority: Priority::Audio,
-            payload: vec![2u8; 80].into(),
-        }));
+        assert!(rig.broadcast_as(2, 80, Priority::Audio));
         // A third, as large as the first, shares the slice with it.
         assert!(rig.broadcast(3, 60_000));
         let mut passes = 0;
@@ -1328,5 +1521,122 @@ mod tests {
         assert!(at(3, 0) < at(1, last));
         assert!(at(1, last) < at(3, last));
         assert_eq!(rig.shard.shared.io.rejected_frames.load(Ordering::Relaxed), 0);
+    }
+
+    fn frames_on(rig: &Rig, frame: u32) -> usize {
+        rig.shard.queued_log.iter().filter(|e| e.0 == frame).count()
+    }
+
+    /// The application submits broadcasts faster than the shard fans them
+    /// out. The shard holds `broadcast_backlog` of them at most and their
+    /// bytes stay reserved until each has reached every session; further
+    /// ones are refused at the call. Before, a broadcast left the budget
+    /// when the shard took it from the command queue and then waited in a
+    /// queue without limit: nothing was refused and every frame was sent,
+    /// tens of seconds late.
+    #[test]
+    fn pending_broadcasts_are_bounded_and_keep_their_reservation() {
+        const LEN: usize = 30_000;
+        let mut config = RuntimeConfig::default();
+        config.broadcast_backlog = 4;
+        let mut rig = rig(config, 40);
+        let accepted: Vec<bool> = (0..6).map(|f| rig.broadcast(f, LEN)).collect();
+        assert_eq!(accepted, [true, true, true, true, false, false]);
+        let refused = || rig.shard.shared.counters.rejected_commands.load(Ordering::Relaxed);
+        assert_eq!(refused(), 2);
+        assert_eq!((rig.pending(), rig.reserved()), (4, 4 * LEN));
+
+        // Taken from the command queue and part-way through the sessions:
+        // still held, still counted, still refusing.
+        rig.shard.turn();
+        assert_eq!(rig.shard.broadcasts.len(), 4);
+        assert!(rig.head_cursor() < 40);
+        assert_eq!((rig.pending(), rig.reserved()), (4, 4 * LEN));
+        assert!(!rig.broadcast(6, LEN));
+
+        // Room comes back one finished broadcast at a time.
+        let mut passes = 0;
+        while rig.shard.broadcasts.len() == 4 {
+            rig.shard.turn();
+            passes += 1;
+            assert!(passes < 10_000);
+        }
+        let left = rig.shard.broadcasts.len();
+        assert_eq!((rig.pending(), rig.reserved()), (left, left * LEN));
+        assert!(rig.broadcast(7, LEN));
+        rig.finish();
+        assert_eq!((rig.pending(), rig.reserved()), (0, 0));
+        for frame in [0, 1, 2, 3, 7] {
+            assert_eq!(frames_on(&rig, frame), 40, "frame {frame} on every session");
+        }
+        assert_eq!(frames_on(&rig, 4) + frames_on(&rig, 5) + frames_on(&rig, 6), 0);
+        assert_eq!(rig.io().dropped_broadcasts.load(Ordering::Relaxed), 0);
+
+        // A broadcast to a shard without sessions is done at once.
+        let mut empty = super::tests::rig(RuntimeConfig::default(), 0);
+        assert!(empty.broadcast(1, LEN));
+        empty.shard.turn();
+        assert_eq!((empty.pending(), empty.reserved()), (0, 0));
+    }
+
+    /// The socket stays blocked while broadcasts wait. Those that have not
+    /// been started on any session when `broadcast_max_wait` is over are
+    /// dropped whole and counted; those in progress are finished when the
+    /// socket clears. While it waits the shard asks to be woken in time to
+    /// drop them, so the backlog has room for the application's next frame.
+    #[test]
+    fn broadcasts_that_wait_too_long_to_start_are_dropped_whole() {
+        const WAIT: Duration = Duration::from_millis(400);
+        let mut config = RuntimeConfig::default();
+        config.broadcast_max_wait = WAIT;
+        let mut rig = rig(config, 40);
+        for frame in 0..5 {
+            assert!(rig.broadcast(frame, 60_000));
+        }
+        // Two passes: the oldest is under way and the second follows it;
+        // the slice does not reach the others.
+        rig.shard.turn();
+        rig.shard.turn();
+        let started = rig.shard.broadcasts.iter().filter(|b| b.cursor != 0).count();
+        assert!(started <= 2 && rig.shard.broadcasts.len() == 5, "started {started}");
+
+        // The socket blocks. Nothing is dropped before its time, and the
+        // sleep the shard asks for ends when the first drop is due.
+        rig.shard.blocked_script.extend([true, true]);
+        let wait = rig.shard.turn().expect("a deadline to wake for");
+        assert!(wait <= WAIT + Duration::from_millis(1), "would sleep {wait:?}");
+
+        std::thread::sleep(WAIT + Duration::from_millis(20));
+        rig.shard.blocked_script.extend([true, true]);
+        rig.shard.turn();
+        // Whatever had started is still there; the rest is gone.
+        assert!(rig.shard.broadcasts.iter().all(|b| b.cursor != 0));
+        let kept: Vec<u32> = rig.shard.broadcasts.iter().map(|b| b.frame_id).collect();
+        assert!(kept.len() <= 2, "kept {kept:?}");
+        let dropped = rig.io().dropped_broadcasts.load(Ordering::Relaxed) as usize;
+        assert_eq!(dropped, 5 - kept.len());
+        assert!(dropped >= 3);
+        assert_eq!((rig.pending(), rig.reserved()), (kept.len(), kept.len() * 60_000));
+
+        // The socket clears: what started is finished, on every session.
+        rig.finish();
+        for frame in 0..5 {
+            let want = if kept.contains(&frame) { 40 } else { 0 };
+            assert_eq!(frames_on(&rig, frame), want, "frame {frame}");
+        }
+        assert_eq!((rig.pending(), rig.reserved()), (0, 0));
+        assert_eq!(rig.io().rejected_frames.load(Ordering::Relaxed), 0);
+
+        // With no limit nothing is dropped and no wake-up is asked for.
+        let mut config = RuntimeConfig::default();
+        config.broadcast_max_wait = Duration::MAX;
+        let mut patient = super::tests::rig(config, 40);
+        for frame in 0..5 {
+            assert!(patient.broadcast(frame, 60_000));
+        }
+        patient.shard.turn();
+        assert_eq!(patient.shard.next_broadcast_expiry(Instant::now()), None);
+        patient.finish();
+        assert_eq!(patient.shard.queued_log.len(), 5 * 40);
     }
 }
