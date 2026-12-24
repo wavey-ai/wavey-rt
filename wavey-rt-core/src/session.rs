@@ -145,6 +145,9 @@ const FEEDBACK_INTERVAL_US: u64 = 10_000;
 /// An RTT echo for a packet last transmitted this long ago (µs) or longer is
 /// not a sample.
 const ECHO_MAX_RTT_US: u64 = 10_000_000;
+/// Shortest time (µs) age reclaim keeps an unacknowledged packet after its
+/// last transmission; see `Session::reclaim_send_by_age`.
+const SND_MIN_KEEP_US: u64 = 500_000;
 /// Fast feedback every N packets received.
 const FAST_FEEDBACK_PKTS: u32 = 64;
 /// Frame tail grace period before declaring trailing fragments missing (µs).
@@ -624,6 +627,11 @@ impl EchoMemo {
 
     fn clear(&mut self) {
         self.runs.clear();
+    }
+
+    /// When the most recently remembered packet left.
+    fn newest_tx_us(&self) -> Option<u64> {
+        self.runs.back().map(|r| r.2)
     }
 }
 
@@ -1825,8 +1833,6 @@ impl Session {
     #[cold]
     #[inline(never)]
     fn reclaim_send_by_age(&mut self, now_us: u64) {
-        /// Floor of every keep time below.
-        const MIN_KEEP_US: u64 = 500_000;
         /// Echo allowance before the first RTT sample.
         const UNMEASURED_KEEP_US: u64 = 3_000_000;
         /// Next look while something queued still holds the oldest packet.
@@ -1840,7 +1846,7 @@ impl Session {
         if !self.snd.is_init() || self.snd_first == self.snd_next_new {
             // Nothing sent is waiting: whatever is sent next is younger than
             // the floor until `now + floor`.
-            self.snd_reclaim_at_us = now_us.saturating_add(MIN_KEEP_US);
+            self.snd_reclaim_at_us = now_us.saturating_add(SND_MIN_KEEP_US);
             return;
         }
         let srtt = self.rtt.srtt_us() as u64;
@@ -1859,12 +1865,12 @@ impl Session {
             .cfg
             .latency_us
             .saturating_mul(2)
-            .max(MIN_KEEP_US)
+            .max(SND_MIN_KEEP_US)
             .max(late_limit)
             .max(echo);
         let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
         let free = self.snd_unqueued_prefix(in_window);
-        let mut next = now_us.saturating_add(MIN_KEEP_US);
+        let mut next = now_us.saturating_add(SND_MIN_KEEP_US);
         let mut released = 0u32;
         while released < in_window {
             let idx = (self.snd_first as usize) & self.snd_mask;
@@ -2144,6 +2150,45 @@ impl Session {
             return None;
         }
         Some(due)
+    }
+
+    /// The earliest time (µs) at which [`on_timer`](Self::on_timer) can
+    /// release send-side storage by age: packets a silent peer has left
+    /// unacknowledged for longer than they are kept, with the payload chunks
+    /// and shared buffers they hold. `None` when there is nothing to release
+    /// (everything sent is acknowledged or already released), and always
+    /// for a session without a latency bound, which does not release by age.
+    ///
+    /// [`next_timeout_us`](Self::next_timeout_us) leaves this deadline out
+    /// on purpose: nothing is transmitted at it, and a wake-up there would
+    /// only move the moments an engine polls. Every send runs the same
+    /// release, so the deadline matters for one kind of session only: a
+    /// peer that has gone silent on a stream that has paused. Until
+    /// `on_timer` is called at or after this time (or the next send, or the
+    /// session is dropped), such a session keeps the packets of its last
+    /// keep time, at least 500 ms of stream. An engine that wants that
+    /// memory back sooner folds this value into its timer; after
+    /// `on_timer(now)` it is later than `now`, or `None`.
+    pub fn next_send_reclaim_us(&self) -> Option<u64> {
+        if self.cfg.latency_us == 0 {
+            return None;
+        }
+        // Never before the cached deadline: `on_timer` does nothing until then.
+        let due = if self.snd_first != self.snd_next_new {
+            // A lower bound from the oldest packet (the cached deadline may be
+            // stale and early on a stream whose ACKs flow; the pass at this
+            // time works out the exact one).
+            let slot = self.snd.get((self.snd_first as usize) & self.snd_mask)?;
+            slot.origin_us
+                .max(slot.last_tx_us)
+                .saturating_add(SND_MIN_KEEP_US + 1)
+        } else {
+            // Only echo times are left; they all go once the newest is too old.
+            self.snd_echo_memo
+                .newest_tx_us()?
+                .saturating_add(ECHO_MAX_RTT_US)
+        };
+        Some(due.max(self.snd_reclaim_at_us))
     }
 
     /// `false` only when [`poll_transmit`](Self::poll_transmit) cannot produce
@@ -4186,6 +4231,8 @@ impl Session {
     }
 
     /// Next wake-up timestamp (µs) needed by timers, pacer, or TSBPD delivery.
+    /// (Releasing a silent peer's unacknowledged packets by age is not a
+    /// wake-up: see [`next_send_reclaim_us`](Self::next_send_reclaim_us).)
     pub fn next_timeout_us(&self, now_us: u64) -> Option<u64> {
         let mut t: Option<u64> = None;
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));

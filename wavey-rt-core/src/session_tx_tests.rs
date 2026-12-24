@@ -1098,6 +1098,13 @@ fn run_duplex(d: &Duplex, age_reclaim: bool) -> Outcome {
         let floor = tx.snd_first;
         tx.on_timer(now);
         out.age_released += u32::from(tx.snd_first != floor);
+        // The reclaim deadline is always ahead of the timer that just ran
+        // (an engine that sleeps until it must not spin).
+        if age_reclaim {
+            let due = tx.next_send_reclaim_us();
+            assert!(due.is_none_or(|t| t > now), "reclaim due {due:?} at {now}\n{d:?}");
+            assert_eq!(due.is_none(), window(&tx) == 0 && tx.snd_echo_memo.is_empty() || d.cfg.latency_us == 0);
+        }
         rx.on_timer(now);
         while rx.recv_packet_with(now, |_, _| ()).is_some() {
             out.delivered += 1;
@@ -1684,4 +1691,56 @@ fn a_viewer_that_never_acknowledges_stops_counting_as_transmit_work() {
     assert!(s.has_tx_work(), "the unsent packet");
     assert_eq!(drain(&mut s, 601_001).len(), 1);
     assert!(s.snd_tail_open && s.has_tx_work());
+}
+
+#[test]
+fn an_engine_that_sleeps_until_the_reclaim_deadline_frees_a_silent_peers_packets() {
+    // A stream to a viewer that never answers pauses. `timers` is what the
+    // engine sleeps on; it calls on_timer and flushes at each deadline, for
+    // five minutes. Returns handles on the shared frame, packets still held,
+    // echo times still held, and how often the engine woke.
+    let run = |with_reclaim_deadline: bool| {
+        let mut s = Session::new(SessionConfig {
+            latency_us: 100_000,
+            ..clear_cfg(1024)
+        });
+        s.seed_rtt_us(30_000);
+        let frame = SharedPayload::from_vec(vec![7; 40_000]);
+        let mut now = 1_000u64;
+        for i in 0..20u32 {
+            s.on_timer(now);
+            s.send_frame_shared(now, i, Priority::Ref, &frame).unwrap();
+            drain(&mut s, now);
+            now += 20_000;
+        }
+        assert_eq!(frame.handle_count(), 21);
+        let mut wakes = 0u32;
+        while now < 300_000_000 {
+            let mut due = s.next_timeout_us(now);
+            if with_reclaim_deadline {
+                due = match (due, s.next_send_reclaim_us()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            let Some(due) = due else { break };
+            assert!(due > now || wakes == 0, "deadline {due} not after {now}");
+            now = now.max(due);
+            s.on_timer(now);
+            drain(&mut s, now);
+            wakes += 1;
+        }
+        (frame.handle_count(), window(&s), s.snd_echo_memo.len(), wakes, now)
+    };
+    // Timers alone: once the tail-loss probes are spent nothing wakes the
+    // session, and it keeps what the last pass could not yet release.
+    let (handles, held, _, _, stopped) = run(false);
+    assert!(handles > 1 && held > 0, "{handles} handles, {held} packets");
+    assert!(stopped < 1_000_000, "the engine went to sleep for good at {stopped}");
+    // With the reclaim deadline: everything is returned, in a handful of
+    // wake-ups, the last of them when the echo times expire after 10 s.
+    let (handles, held, echoes, wakes, stopped) = run(true);
+    assert_eq!((handles, held, echoes), (1, 0, 0));
+    assert!(wakes <= 40, "{wakes} wake-ups");
+    assert!((10_000_000..12_000_000).contains(&stopped), "stopped at {stopped}");
 }
