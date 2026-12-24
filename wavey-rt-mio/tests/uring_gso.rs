@@ -334,7 +334,12 @@ fn gso_is_probed_again_and_comes_back() {
     assert_eq!(send(&mut ring, vec![]), 1, "GSO again");
     let st = ring.stats();
     assert_eq!(
-        (st.gso_fallbacks, st.gso_refused, st.gso_restored, st.send_errors),
+        (
+            st.gso_fallbacks,
+            st.gso_refused,
+            st.gso_restored,
+            st.send_errors
+        ),
         (1, 2, 1, 0)
     );
 

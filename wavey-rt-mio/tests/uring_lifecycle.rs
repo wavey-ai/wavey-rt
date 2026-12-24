@@ -111,7 +111,12 @@ fn send_queued_before_deregister_is_delivered() {
             }
             std::thread::sleep(Duration::from_millis(5));
             let got = drain_socket(&b);
-            assert_eq!(got.len(), 4, "{what}: peer received {} datagrams", got.len());
+            assert_eq!(
+                got.len(),
+                4,
+                "{what}: peer received {} datagrams",
+                got.len()
+            );
             assert_eq!(got[0], b"goodbye", "{what}");
             for seg in &got[1..] {
                 assert_eq!(seg, &[0x5a; 1000], "{what}");
@@ -170,7 +175,10 @@ fn queued_send_never_leaves_on_another_socket() {
     }
     stop.store(true, Ordering::Relaxed);
     churn.join().unwrap();
-    assert_eq!(to_w, 0, "datagrams for socket A left on an unrelated socket");
+    assert_eq!(
+        to_w, 0,
+        "datagrams for socket A left on an unrelated socket"
+    );
     assert_eq!(to_b, trials, "every queued datagram reached its own peer");
 }
 
@@ -365,7 +373,10 @@ fn slot_is_held_while_completions_are_overflowed() {
             Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}"),
         }
     };
-    assert_eq!(errors, 228, "every failed send reported before the slot moved on");
+    assert_eq!(
+        errors, 228,
+        "every failed send reported before the slot moved on"
+    );
     assert!(turns >= 6);
     ring.arm_recv(ic).unwrap();
     d.send(b"for the new socket").unwrap();
@@ -482,7 +493,10 @@ fn stale_handle_stays_stale_across_many_reuses() {
     for i in 1..=66_000u64 {
         let id = ring.register_socket(&c, i).unwrap();
         assert_eq!(id.index(), 0);
-        assert!(seen.insert(id), "handle {id:?} handed out twice (round {i})");
+        assert!(
+            seen.insert(id),
+            "handle {id:?} handed out twice (round {i})"
+        );
         if i % 256 == 0 || i % 65_536 < 2 {
             assert_eq!(
                 ring.push_send(stale, b"to the wrong viewer"),
@@ -605,7 +619,7 @@ fn shutdown_makes_a_ring_droppable_anywhere() {
 
             ring.shutdown().unwrap();
             ring.shutdown().unwrap(); // idempotent
-            // Released on the spot, with the ring still in existence.
+                                      // Released on the spot, with the ring still in existence.
             drop(UdpSocket::bind(addr).expect("socket released by shutdown"));
             // Inert from here on.
             assert!(ring.submit().is_err());
@@ -648,7 +662,8 @@ fn shutdown_on_another_thread_is_refused() {
         to_main.send(ring).unwrap();
         let mut ring = from_main.recv().unwrap();
         // Back home, still working.
-        ring.submit_and_wait(1, Some(Duration::from_secs(2))).unwrap();
+        ring.submit_and_wait(1, Some(Duration::from_secs(2)))
+            .unwrap();
         match ring.completions().next() {
             Some(Event::Recv { token: 1, data, .. }) => assert_eq!(&*data, b"still here"),
             other => panic!("unexpected {other:?}"),

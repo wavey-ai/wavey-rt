@@ -91,7 +91,7 @@ fn probe_is_consistent() {
             let ring = Ring::new(&Config::default()).unwrap();
             assert_eq!(ring.buffer_kind(), caps.buffer_kind);
             assert_eq!(ring.defer_taskrun(), caps.defer_taskrun);
-            assert_eq!(ring.registered_ring_fd(), false, "set by the first submit");
+            assert!(!ring.registered_ring_fd(), "set by the first submit");
             assert!(!ring.fixed_files(), "off by default");
             let fixed = Config {
                 fixed_files: true,
