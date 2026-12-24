@@ -218,3 +218,140 @@ fn receive_side_memory_is_taken_by_use_or_by_prealloc_rx() {
     while rx.recv_packet_with(10_000_000, |_, _| n += 1).is_some() {}
     assert_eq!(n, 32);
 }
+
+/// Drops everything the session has queued to send.
+fn drain(s: &mut Session, now: u64) {
+    let mut buf = [0u8; MAX_DATAGRAM_LEN];
+    while s.poll_transmit(now, &mut buf).is_some() {}
+}
+
+/// The next queued datagram, which must be a feedback (decoded when clear).
+fn pop_feedback(rx: &mut Session, now: u64) -> (Vec<u8>, Option<Feedback>) {
+    let mut buf = [0u8; MAX_DATAGRAM_LEN];
+    let (_, n) = rx.poll_transmit(now, &mut buf).expect("a feedback datagram");
+    let h = CommonHeader::decode(&buf[..n]).unwrap();
+    assert_eq!(h.pkt_type, PacketType::Feedback);
+    let fb = (!rx.is_encrypted()).then(|| {
+        Feedback::decode(&buf[COMMON_HDR_LEN..COMMON_HDR_LEN + h.payload_len as usize]).unwrap()
+    });
+    (buf[..n].to_vec(), fb)
+}
+
+/// The SACK scan stops at the highest sequence seen; the bitmap must equal a
+/// scan of the full 64-sequence window.
+#[test]
+fn sack_bitmap_matches_full_window_scan() {
+    let cfg = SessionConfig {
+        fec_mode: FecMode::Off,
+        max_bw_bps: 0,
+        latency_us: 30_000_000,
+        ring_slots: 1_024,
+        ..SessionConfig::default()
+    };
+    let (mut tx, mut rx) = pair(cfg, false);
+    let pkts = emit(&mut tx, 40, 10);
+    let mut rng = 0x1234_5678_9abc_def1u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut now = 10_000u64;
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut with_gaps = 0;
+    for (ty, _, d) in &pkts {
+        assert_eq!(*ty, PacketType::SourceData);
+        match next() % 10 {
+            0 | 1 => continue,           // lost
+            2 => held.push(d.clone()),   // late
+            _ => {
+                now += 20;
+                rx.on_datagram(now, &mut d.clone());
+            }
+        }
+        if next() % 7 == 0 {
+            if let Some(mut d) = held.pop() {
+                now += 20;
+                rx.on_datagram(now, &mut d);
+            }
+        }
+        drain(&mut rx, now);
+        rx.queue_feedback_packet(now, &[]);
+        let fb = pop_feedback(&mut rx, now).1.unwrap();
+        let mut want = 0u64;
+        for bit in 0..64u32 {
+            let seq = rx.rcv_contig.wrapping_add(1 + bit);
+            if rx.rcv_ring[(seq as usize) & rx.rcv_mask].holds(seq) {
+                want |= 1 << bit;
+            }
+        }
+        assert_eq!(fb.sack_bits, want);
+        assert_eq!(fb.ack_seq, rx.rcv_contig);
+        with_gaps += u32::from(want != 0);
+    }
+    assert!(with_gaps > 100, "only {with_gaps} feedbacks carried SACK bits");
+}
+
+#[test]
+fn feedback_datagram_is_exactly_sized_and_accepted() {
+    for encrypted in [false, true] {
+        let cfg = SessionConfig {
+            max_bw_bps: 0,
+            ..SessionConfig::default()
+        };
+        let (mut tx, mut rx) = pair(cfg, encrypted);
+        let pkts = emit(&mut tx, 1, 4);
+        for (_, _, d) in &pkts {
+            rx.on_datagram(2_000, &mut d.clone());
+        }
+        let tag = if encrypted { AEAD_TAG_LEN } else { 0 };
+        for count in [0usize, 1, 5, 64, 70] {
+            let naks: Vec<(u32, u32)> = (0..count as u32).map(|i| (1000 + i * 3, 1001 + i * 3)).collect();
+            drain(&mut rx, 3_000);
+            // Fresh buffers and recycled ones (longer and shorter than needed).
+            for spare in [None, Some(vec![0xEEu8; 600]), Some(vec![0xEEu8; 20])] {
+                rx.ctrl_spare.clear();
+                rx.ctrl_spare.extend(spare);
+                rx.queue_feedback_packet(3_000, &naks);
+                let (buf, fb) = pop_feedback(&mut rx, 3_000);
+                let sent = count.min(MAX_FEEDBACK_NAKS);
+                assert_eq!(buf.len(), COMMON_HDR_LEN + 28 + sent * 8 + tag);
+                if let Some(fb) = fb {
+                    assert_eq!(fb.naks, naks[..sent]);
+                    assert_eq!(fb.ack_seq, rx.rcv_contig);
+                } else {
+                    let before = tx.stats().feedback_recv;
+                    assert!(tx.on_datagram(4_000, &mut buf.clone()));
+                    assert_eq!(tx.stats().feedback_recv, before + 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn loss_window_still_closes_and_reacts_after_fast_exit() {
+    let (_, mut rx) = pair(SessionConfig::default(), false);
+    // Clean packets: nothing happens until the 128-packet window closes.
+    for i in 1..128u64 {
+        rx.record_loss_stats(i * 100, 1, 0);
+        assert_eq!(rx.win_expected, i as u32);
+    }
+    assert_eq!(rx.clean_windows, 0);
+    rx.record_loss_stats(20_000, 1, 0);
+    assert_eq!((rx.win_expected, rx.win_start_us, rx.clean_windows), (0, 20_000, 1));
+
+    // Undo credit (net lost below zero) takes the fast exit and is kept.
+    rx.win_net_lost = -3;
+    rx.record_loss_stats(20_100, 10, 0);
+    assert_eq!((rx.win_expected, rx.win_net_lost), (10, -3));
+
+    // First confirmed loss: the cold-start reaction still fires.
+    rx.win_net_lost = 0;
+    rx.record_loss_stats(25_000, 30, 0);
+    assert_eq!(rx.rcv_loss_ppm, 0);
+    rx.record_loss_stats(25_100, 1, 1);
+    assert_eq!(rx.rcv_loss_ppm, 1_000_000 / 41);
+    assert!(rx.fb_pending_immediate);
+}

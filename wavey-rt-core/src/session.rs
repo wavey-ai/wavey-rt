@@ -1902,7 +1902,9 @@ impl Session {
                 self.playout.observe(now_us, meta.timestamp_us);
             }
         }
-        self.flush_pending_fec_losses(now_us);
+        if !self.pending_fec_losses.is_empty() {
+            self.flush_pending_fec_losses(now_us);
+        }
 
         // Check if a non-retransmitted original just arrived for a slot that
         // proactive FEC already recovered (whether still buffered OR already
@@ -2196,6 +2198,11 @@ impl Session {
     fn record_loss_stats(&mut self, now_us: u64, expected_inc: u32, lost_inc: i32) {
         self.win_expected += expected_inc;
         self.win_net_lost += lost_inc;
+        // Neither block below can fire: the cold-start reaction needs a
+        // confirmed loss and a window closes at 128 packets or more.
+        if self.win_net_lost <= 0 && self.win_expected < 128 {
+            return;
+        }
         let net_lost = self.win_net_lost.max(0) as u32;
 
         // Fast cold-start reaction on the first confirmed loss (only when no
@@ -2599,8 +2606,12 @@ impl Session {
             }
         }
 
-        self.flush_pending_fec_losses(now_us);
-        self.expire_head(now_us);
+        if !self.pending_fec_losses.is_empty() {
+            self.flush_pending_fec_losses(now_us);
+        }
+        if !self.holes.is_empty() {
+            self.expire_head(now_us);
+        }
 
         // 3. Flush due sub-holdoff redundant NAK copies.
         if self
@@ -2810,7 +2821,9 @@ impl Session {
         // (skipping the 64-slot ring scan entirely on contiguous clean reception).
         let mut sack = 0u64;
         if self.rcv_init && seq_lt(self.rcv_contig, self.rcv_highest.wrapping_add(1)) {
-            for bit in 0..64u32 {
+            // Nothing above `rcv_highest` has been stored, so stop there.
+            let span = self.rcv_highest.wrapping_sub(self.rcv_contig);
+            for bit in 0..span.min(64) {
                 let seq = self.rcv_contig.wrapping_add(1 + bit);
                 if self.rcv_ring[(seq as usize) & self.rcv_mask].holds(seq) {
                     sack |= 1u64 << bit;
@@ -2827,16 +2840,19 @@ impl Session {
             .saturating_sub(used)
             .min(u16::MAX as usize) as u16;
 
-        let mut buf = self
-            .ctrl_spare
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(512));
         let tag_len = if self.cfg.crypto.is_some() {
             AEAD_TAG_LEN
         } else {
             0
         };
-        buf.resize(COMMON_HDR_LEN + 28 + MAX_FEEDBACK_NAKS * 8 + tag_len, 0);
+        // Exact wire length: header, fixed feedback body, NAK ranges, tag.
+        // Every byte is written below, so nothing needs zero-filling beyond it.
+        let want = COMMON_HDR_LEN + 28 + naks.len().min(MAX_FEEDBACK_NAKS) * 8 + tag_len;
+        let mut buf = self
+            .ctrl_spare
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(want.max(96)));
+        buf.resize(want, 0);
         let Some(body_len) = Feedback::encode_parts(
             self.rcv_contig,
             self.last_echo_ts_us,
@@ -2853,6 +2869,7 @@ impl Session {
             return;
         };
         let wire_len = COMMON_HDR_LEN + body_len + tag_len;
+        debug_assert_eq!(wire_len, want);
         buf.truncate(wire_len);
 
         let fseq = self.fb_seq;
@@ -2977,8 +2994,12 @@ impl Session {
         if !self.rcv_init {
             return None;
         }
-        self.flush_pending_fec_losses(now_us);
-        self.expire_head(now_us);
+        if !self.pending_fec_losses.is_empty() {
+            self.flush_pending_fec_losses(now_us);
+        }
+        if !self.holes.is_empty() {
+            self.expire_head(now_us);
+        }
         let idx = (self.rcv_start as usize) & self.rcv_mask;
         let head_present = self.rcv_ring[idx].holds(self.rcv_start);
         if head_present {
@@ -3014,8 +3035,10 @@ impl Session {
             if seq_lt(self.rcv_contig, self.rcv_start) {
                 self.rcv_contig = self.rcv_start;
             }
-            self.fec_dec
-                .evict_before(self.rcv_start.wrapping_sub(self.fec_keep_back() as u32));
+            if self.fec_dec.active_pivots() > 0 {
+                self.fec_dec
+                    .evict_before(self.rcv_start.wrapping_sub(self.fec_keep_back() as u32));
+            }
             self.reclaim_rcv_chunks();
             return Some(ret);
         }
