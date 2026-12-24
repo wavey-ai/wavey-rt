@@ -1369,9 +1369,11 @@ fn run_tx(args: &[String]) -> String {
         end_us: total_frames * frame_interval_us + drain_us,
         gso,
     };
+    // Built before the CPU clock is read: `cpu_ms` is the loop's.
+    let io = make_io(kind);
     let cpu0 = read_proc_cpu_ms();
     let t0 = Instant::now();
-    let (next_fid, io_c) = with_io!(make_io(kind), io => {
+    let (next_fid, io_c) = with_io!(io, io => {
         let fid = tx_loop(io, socks, &mut sessions, &mut frame_payload, &plan);
         (fid, io.counters())
     });
@@ -1526,6 +1528,9 @@ fn run_rx(args: &[String]) -> String {
     let mut delivered_pkts = 0u64;
     let mut cpu_ms = 0.0;
 
+    // Built before the first datagram: `cpu_ms` is the loop's, and nothing
+    // is set up while the stream already arrives.
+    let io = make_io(kind);
     // The first datagram names the sender; the socket is then connected to
     // it, so the kernel filters by source and the loop receives without
     // addresses.
@@ -1544,7 +1549,7 @@ fn run_rx(args: &[String]) -> String {
             max_run: Duration::from_secs(secs + 6),
         };
         (delivered_pkts, bad_stamps) =
-            with_io!(make_io(kind), io => rx_loop(io, sock, &mut rx, &mut log, &run));
+            with_io!(io, io => rx_loop(io, sock, &mut rx, &mut log, &run));
         cpu_ms = read_proc_cpu_ms() - cpu0;
     }
 
@@ -1711,6 +1716,7 @@ fn run_relay(args: &[String]) -> String {
 
     let mut forwarded = 0u64;
     let mut cpu_ms = 0.0;
+    let io = make_io(kind); // before the first datagram, as in `wan-rx`
     let mut first = [0u8; DGRAM_CAP];
     if let Some((n, src, t0)) = wait_first(&mut sock_in, Duration::from_secs(wait_s), &mut first) {
         let cpu0 = read_proc_cpu_ms();
@@ -1724,7 +1730,7 @@ fn run_relay(args: &[String]) -> String {
             max_run: Duration::from_secs(secs + 8),
             gso,
         };
-        forwarded = with_io!(make_io(kind), io => {
+        forwarded = with_io!(io, io => {
             relay_loop(io, sock_in, sock_out, &mut in_sess, &mut out_sess, &run)
         });
         cpu_ms = read_proc_cpu_ms() - cpu0;
