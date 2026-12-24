@@ -13,15 +13,10 @@ documentation = "https://docs.rs/wavey-rt-mio"
 readme = "../README.md"
 description = "Non-blocking Mio UDP engine for wavey-rt (batching, multipath, Feistel slab, indexed timers)"
 
-[features]
-default = ["fast-aead"]
-# Assembly AES-256-GCM backend of wavey-rt-core (see its Cargo.toml).
-fast-aead = ["wavey-rt-core/fast-aead"]
-
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
 socket2 = { version = "0.6", features = ["all"] }
-wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core", default-features = false }
+wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

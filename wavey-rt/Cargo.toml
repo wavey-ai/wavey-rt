@@ -13,13 +13,8 @@ documentation = "https://docs.rs/wavey-rt"
 readme = "../README.md"
 description = "Real-time broadcast and mesh media transport runtime, broadcaster, and Rust client SDK (MIT)"
 
-[features]
-default = ["fast-aead"]
-# Assembly AES-256-GCM backend of wavey-rt-core (see its Cargo.toml).
-fast-aead = ["wavey-rt-core/fast-aead", "wavey-rt-mio/fast-aead"]
-
 [dependencies]
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
 socket2 = { version = "0.6", features = ["all"] }
-wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core", default-features = false }
-wavey-rt-mio = { version = "0.1.1", path = "../wavey-rt-mio", default-features = false }
+wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
+wavey-rt-mio = { version = "0.1.1", path = "../wavey-rt-mio" }

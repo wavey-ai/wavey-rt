@@ -2,8 +2,7 @@
 //! and the engine call them, through the public `wavey_rt_core` API only.
 //!
 //! ```text
-//! cargo run --release -p wavey-rt-core --example crypto_bench            # selected fast backend
-//! cargo run --release -p wavey-rt-core --example crypto_bench --no-default-features   # pure Rust
+//! cargo run --release -p wavey-rt-core --example crypto_bench
 //! crypto_bench aead | hs | all        (default: all)
 //! crypto_bench aead 256,384,512       (payload sizes to measure; default 48,188,1316,1448)
 //! ```

@@ -8,27 +8,18 @@
 //!   over wire header AAD + payload with per-path nonce separation, cached
 //!   expanded key schedules, and authenticated preconfigured-key hellos.
 //!
-//! # AEAD backends
+//! # AEAD backend
 //!
-//! The per-packet AES-256-GCM runs on one of three interchangeable backends
-//! (same key, nonce, AAD and tag layout: the wire bytes are identical):
-//!
-//! | build                                             | backend                    |
-//! |---------------------------------------------------|----------------------------|
-//! | `fast-aead` (default), `x86_64`                   | `ring` (stitched AES-NI / VAES + VPCLMULQDQ assembly) |
-//! | `fast-aead` (default), `aarch64` Linux and macOS  | `aws-lc-rs` (stitched ARMv8 AES + PMULL assembly) for payloads of 768 B and more, `aes-gcm` below |
-//! | any other target, or `--no-default-features`      | RustCrypto `aes-gcm` (pure Rust, two passes)          |
-//!
-//! [`AEAD_BACKEND`] names the one compiled in.
+//! The per-packet AES-256-GCM is RustCrypto `aes-gcm` (pure Rust). No C and no
+//! assembly is compiled into this crate or any of its dependencies.
+//! [`AEAD_BACKEND`] names the backend in use.
 //!
 //! # Handshake primitives
 //!
 //! - **ML-KEM-768** (FIPS 203): `libcrux-ml-kem`, formally verified, with AVX2
 //!   (x86_64) and NEON (aarch64) code selected at run time. Key generation and
 //!   encapsulation randomness comes straight from the OS CSPRNG.
-//! - **X25519**: `aws-lc-rs` where it is already linked for the AEAD (aarch64
-//!   Linux and macOS with `fast-aead`), `x25519-dalek` everywhere else (`ring`
-//!   cannot express the reusable secrets this API needs).
+//! - **X25519**: `x25519-dalek`.
 //!
 //! Both are byte-compatible with the previous `fips203` + `x25519-dalek`
 //! implementation and with the Blood port; the tests cross-check them.
@@ -44,8 +35,8 @@ use zeroize::{Zeroize, Zeroizing};
 /// AES-256-GCM authentication tag size in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
 
-/// Name of the AES-256-GCM backend compiled into this build:
-/// `"ring"`, `"aws-lc-rs"` or `"aes-gcm"` (pure Rust).
+/// Name of the AES-256-GCM backend compiled into this build: `"aes-gcm"`
+/// (RustCrypto, pure Rust).
 pub const AEAD_BACKEND: &str = aead::NAME;
 
 /// Overwrites every byte of `*slot` with zero (through `zeroize`, so the
@@ -78,18 +69,7 @@ unsafe fn wipe_key<T>(slot: &mut std::mem::ManuallyDrop<T>) {
     bytes.zeroize();
 }
 
-/// Pure-Rust AES-256-GCM (RustCrypto `aes-gcm`): the fallback backend, and the
-/// reference the assembly backends are cross-checked against in the tests.
-#[cfg_attr(
-    all(
-        feature = "fast-aead",
-        any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
-        )
-    ),
-    allow(dead_code)
-)]
+/// Pure-Rust AES-256-GCM (RustCrypto `aes-gcm`).
 mod aead_portable {
     use super::AEAD_TAG_LEN;
     use aes_gcm::aead::consts::U12;
@@ -183,261 +163,6 @@ mod aead_portable {
     }
 }
 
-/// `ring` AES-256-GCM for x86_64: one stitched AES-CTR + GHASH pass in
-/// assembly (AES-NI + PCLMULQDQ, or VAES + VPCLMULQDQ on AVX2 where the CPU has
-/// them, e.g. Zen 3). `ring` seals and opens in place only, so the out-of-place
-/// calls pay one `copy_from_slice` of the payload first.
-#[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
-mod aead_ring {
-    use super::AEAD_TAG_LEN;
-    use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
-    use std::mem::ManuallyDrop;
-
-    pub(super) const NAME: &str = "ring";
-
-    /// `ring` (0.17) neither wipes its AEAD keys on drop nor offers an API to
-    /// do so, so this wrapper overwrites the whole `LessSafeKey` (AES round
-    /// keys and GHASH key table, held inline) when it is dropped.
-    pub(super) struct Key(ManuallyDrop<LessSafeKey>);
-
-    impl Drop for Key {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is not used after this (it is `ManuallyDrop`,
-            // and `self` is being dropped). `LessSafeKey` has no `Drop` and
-            // owns no allocation: it is the inline key state plus a `&'static`
-            // to the algorithm descriptor, so skipping its destructor leaks
-            // nothing, and the zeroed reference is never read.
-            unsafe { super::wipe_key(&mut self.0) }
-        }
-    }
-
-    impl Key {
-        pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self(ManuallyDrop::new(LessSafeKey::new(
-                UnboundKey::new(&AES_256_GCM, key).expect("AES-256-GCM key"),
-            )))
-        }
-
-        #[inline]
-        pub(super) fn seal(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            plain: &[u8],
-            out: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            out.copy_from_slice(plain);
-            self.seal_in_place(nonce, aad, out)
-        }
-
-        #[inline]
-        pub(super) fn seal_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            let tag = self
-                .0
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    payload,
-                )
-                .expect("AES-256-GCM encrypt");
-            let mut t = [0u8; AEAD_TAG_LEN];
-            t.copy_from_slice(tag.as_ref());
-            t
-        }
-
-        #[inline]
-        pub(super) fn open(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            cipher: &[u8],
-            out: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            out.copy_from_slice(cipher);
-            self.open_in_place(nonce, aad, out, tag)
-        }
-
-        #[inline]
-        pub(super) fn open_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            self.0
-                .open_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    Tag::from(*tag),
-                    payload,
-                    0..,
-                )
-                .is_ok()
-        }
-    }
-}
-
-/// `aws-lc-rs` AES-256-GCM for aarch64: one stitched AES-CTR + GHASH pass in
-/// assembly (ARMv8 AES + PMULL), truly out of place for the slab <-> datagram
-/// calls (`seal_out_of_place_scatter` / `open_separate_gather`).
-///
-/// Its per-call fixed cost (the `EVP_AEAD` layer) is about 25 ns higher than
-/// the pure-Rust backend's, so it only wins on large payloads: measured on an
-/// Apple M4 it is 1.2x faster at 1316 B but 1.6-2x slower at 48-256 B, with the
-/// crossover between 640 and 1024 B. Payloads below [`FAST_MIN_LEN`] (feedback,
-/// audio, short tails) therefore stay on the pure-Rust backend; both produce
-/// the same bytes, so the split is invisible on the wire.
-#[cfg(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-))]
-mod aead_aws_lc {
-    use super::AEAD_TAG_LEN;
-    use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-
-    pub(super) const NAME: &str = "aws-lc-rs";
-
-    /// Smallest payload sealed / opened by aws-lc-rs; shorter ones use the
-    /// pure-Rust backend (see the module comment for the measurement).
-    pub(super) const FAST_MIN_LEN: usize = 768;
-
-    /// `LessSafeKey` owns a heap `EVP_AEAD_CTX`, which AWS-LC cleanses when
-    /// it is freed (`OPENSSL_free`); it is immutable and `Send + Sync`. The
-    /// pure-Rust key wipes itself on drop.
-    pub(super) struct Key {
-        pub(super) fast: LessSafeKey,
-        pub(super) small: super::aead_portable::Key,
-    }
-
-    impl Key {
-        pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self {
-                fast: LessSafeKey::new(
-                    UnboundKey::new(&AES_256_GCM, key).expect("AES-256-GCM key"),
-                ),
-                small: super::aead_portable::Key::new(key),
-            }
-        }
-
-        #[inline]
-        pub(super) fn seal(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            plain: &[u8],
-            out: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            if plain.len() < FAST_MIN_LEN {
-                return self.small.seal(nonce, aad, plain, out);
-            }
-            let mut tag = [0u8; AEAD_TAG_LEN];
-            self.fast
-                .seal_out_of_place_scatter(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    plain,
-                    out,
-                    &[],
-                    &mut tag,
-                )
-                .expect("AES-256-GCM encrypt");
-            tag
-        }
-
-        #[inline]
-        pub(super) fn seal_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            if payload.len() < FAST_MIN_LEN {
-                return self.small.seal_in_place(nonce, aad, payload);
-            }
-            let tag = self
-                .fast
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    payload,
-                )
-                .expect("AES-256-GCM encrypt");
-            let mut t = [0u8; AEAD_TAG_LEN];
-            t.copy_from_slice(tag.as_ref());
-            t
-        }
-
-        #[inline]
-        pub(super) fn open(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            cipher: &[u8],
-            out: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            if cipher.len() < FAST_MIN_LEN {
-                return self.small.open(nonce, aad, cipher, out, tag);
-            }
-            self.fast
-                .open_separate_gather(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    cipher,
-                    tag,
-                    out,
-                )
-                .is_ok()
-        }
-
-        #[inline]
-        pub(super) fn open_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            if payload.len() < FAST_MIN_LEN {
-                return self.small.open_in_place(nonce, aad, payload, tag);
-            }
-            self.fast
-                .open_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    tag,
-                    payload,
-                )
-                .is_ok()
-        }
-    }
-}
-
-#[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
-use aead_ring as aead;
-
-#[cfg(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-))]
-use aead_aws_lc as aead;
-
-#[cfg(not(all(
-    feature = "fast-aead",
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
-    )
-)))]
 use aead_portable as aead;
 
 /// FIPS 203 ML-KEM-768 encapsulation (public) key length in bytes.
@@ -537,16 +262,7 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.ct_eq(b).into()
 }
 
-/// X25519 on `x25519-dalek` (pure Rust): the default backend, and the
-/// reference the `aws-lc-rs` one is cross-checked against in the tests.
-#[cfg_attr(
-    all(
-        feature = "fast-aead",
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "macos")
-    ),
-    allow(dead_code)
-)]
+/// X25519 on `x25519-dalek` (pure Rust).
 mod xdh_dalek {
     use x25519_dalek::{PublicKey, StaticSecret};
     use zeroize::Zeroizing;
@@ -575,66 +291,6 @@ mod xdh_dalek {
     }
 }
 
-/// X25519 on `aws-lc-rs` (already linked for the AEAD on these targets):
-/// measured on an Apple M4, public-key derivation 4.5 us against 9.0 us and
-/// the shared secret 12.6 us against 20.8 us for `x25519-dalek`.
-#[cfg(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-))]
-mod xdh_aws_lc {
-    use aws_lc_rs::agreement::{agree, PrivateKey, UnparsedPublicKey, X25519};
-    use zeroize::Zeroizing;
-
-    /// Reusable X25519 private key (an `EVP_PKEY`, cleansed when freed).
-    pub(super) struct Secret(PrivateKey);
-
-    impl Secret {
-        /// Builds the secret from 32 raw bytes (clamped when used, RFC 7748)
-        /// and returns it with its public key.
-        pub(super) fn from_bytes(bytes: &[u8; 32]) -> (Self, [u8; 32]) {
-            let key = PrivateKey::from_private_key(&X25519, bytes).expect("X25519 private key");
-            let mut public = [0u8; 32];
-            public.copy_from_slice(
-                key.compute_public_key()
-                    .expect("X25519 public key")
-                    .as_ref(),
-            );
-            (Self(key), public)
-        }
-
-        /// X25519 shared secret, or `None` if it is all zero, i.e. `peer` is a
-        /// low-order point (RFC 7748 §6.1): AWS-LC's `X25519()` fails on an
-        /// all-zero output, the same condition as dalek's `was_contributory`.
-        pub(super) fn dh(&self, peer: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
-            agree(
-                &self.0,
-                UnparsedPublicKey::new(&X25519, &peer[..]),
-                (),
-                |shared| {
-                    let mut out = Zeroizing::new([0u8; 32]);
-                    out.copy_from_slice(shared);
-                    Ok(out)
-                },
-            )
-            .ok()
-        }
-    }
-}
-
-#[cfg(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-))]
-use xdh_aws_lc as xdh;
-
-#[cfg(not(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-)))]
 use xdh_dalek as xdh;
 
 /// Fresh X25519 secret from the OS CSPRNG, with its public key.
@@ -944,9 +600,8 @@ fn derive_hybrid_aes256(
 /// keys are wiped when the last clone drops. `Clone + Send + Sync`; any number
 /// of threads may seal and open through clones at once.
 ///
-/// The wipe covers every backend: the pure-Rust and `ring` key schedules and
-/// GHASH keys are overwritten by this crate (neither library does it in this
-/// configuration), AWS-LC cleanses its own context when it is freed, and the
+/// The AES key schedules and GHASH keys are overwritten by this crate when the
+/// last clone drops (`aes-gcm` does not do it in this configuration), and the
 /// two hello keys are zeroized. Nothing is wiped per packet.
 #[derive(Clone)]
 pub struct SessionCrypto {
@@ -964,9 +619,8 @@ struct SessionKeys {
 
 impl Drop for SessionKeys {
     fn drop(&mut self) {
-        // The AEAD keys are wiped by their own `Drop` right after this: the
-        // pure-Rust and `ring` wrappers overwrite the key in place (neither
-        // library wipes it), and AWS-LC cleanses its context on free.
+        // The AEAD keys are wiped by their own `Drop` right after this (the
+        // wrapper overwrites the key in place; `aes-gcm` does not wipe it).
         self.tx_hello.zeroize();
         self.rx_hello.zeroize();
     }
@@ -1067,9 +721,8 @@ impl SessionCrypto {
     /// `copy_from_slice`) and authenticates `aad` and `tag`.
     ///
     /// Returns `false` if authentication fails. `out` then never holds the
-    /// unauthenticated plaintext: depending on the backend it is left as it was
-    /// or zeroed, so pass a buffer whose previous contents are not needed (the
-    /// session passes a free slab slot).
+    /// unauthenticated plaintext (the tag is verified before anything is
+    /// written, so `out` is left as it was).
     ///
     /// Panics if `cipher` and `out` differ in length.
     #[inline]
@@ -1092,9 +745,9 @@ impl SessionCrypto {
 
     /// Decrypts and authenticates `payload` in place against `aad` and `tag`.
     ///
-    /// Returns `false` if authentication fails; `payload` is then either the
-    /// untouched ciphertext or zeroed (backend-dependent), never unauthenticated
-    /// plaintext, and the datagram must be dropped.
+    /// Returns `false` if authentication fails; `payload` is then the untouched
+    /// ciphertext, never unauthenticated plaintext, and the datagram must be
+    /// dropped.
     #[inline]
     pub fn decrypt_in_place(
         &self,
@@ -1968,7 +1621,6 @@ mod tests {
     // to the pure-Rust reference for the session nonce / AAD / tag layout.
     // ------------------------------------------------------------------
 
-    // Includes both sides of the aarch64 small / large payload split (768 B).
     const AEAD_TEST_LENS: [usize; 35] = [
         0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 129, 188, 255, 256, 257, 511,
         512, 751, 752, 767, 768, 769, 1023, 1024, 1316, 1448, 1456, 1471, 1472, 2048,
@@ -1999,18 +1651,7 @@ mod tests {
 
     #[test]
     fn aead_backend_name_matches_build() {
-        let expect = if cfg!(all(feature = "fast-aead", target_arch = "x86_64")) {
-            "ring"
-        } else if cfg!(all(
-            feature = "fast-aead",
-            target_arch = "aarch64",
-            any(target_os = "linux", target_os = "macos")
-        )) {
-            "aws-lc-rs"
-        } else {
-            "aes-gcm"
-        };
-        assert_eq!(AEAD_BACKEND, expect);
+        assert_eq!(AEAD_BACKEND, "aes-gcm");
         assert_eq!(aead_portable::NAME, "aes-gcm");
     }
 
@@ -2439,28 +2080,8 @@ mod tests {
         );
     }
 
-    /// `ring` never wipes its keys; the x86_64 wrapper does it on drop.
-    #[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
-    #[test]
-    fn ring_aead_key_is_wiped_on_drop() {
-        let (k1, _) = test_keys();
-        let key = aead_ring::Key::new(&k1);
-        let mut buf = [0x5au8; 64];
-        let tag = key.seal_in_place([7; 12], b"aad", &mut buf);
-        assert_ne!(buf, [0x5au8; 64]);
-        assert!(key.open_in_place([7; 12], b"aad", &mut buf, &tag));
-        assert_eq!(buf, [0x5au8; 64]);
-
-        let after = bytes_after_drop(key);
-        assert!(after.len() >= 240 + 16, "schedule and GHASH key: {} B", after.len());
-        assert!(after.iter().all(|&b| b == 0), "ring key bytes survive the drop");
-    }
-
     /// Dropping the last `SessionCrypto` clone leaves no key material in the
-    /// shared block: both hello keys and both AEAD keys are zero. With
-    /// aws-lc-rs the block also holds one pointer per direction to the AWS-LC
-    /// context (cleansed by AWS-LC when freed); that pointer is not a secret
-    /// and is the only part not checked here.
+    /// shared block: both hello keys and both AEAD keys are zero.
     #[test]
     fn session_keys_are_wiped_when_the_last_clone_drops() {
         use std::mem::{offset_of, size_of};
@@ -2491,21 +2112,6 @@ mod tests {
             ("tx", offset_of!(SessionKeys, tx)),
             ("rx", offset_of!(SessionKeys, rx)),
         ] {
-            #[cfg(all(
-                feature = "fast-aead",
-                target_arch = "aarch64",
-                any(target_os = "linux", target_os = "macos")
-            ))]
-            zero(
-                name,
-                off + offset_of!(aead_aws_lc::Key, small),
-                size_of::<aead_portable::Key>(),
-            );
-            #[cfg(not(all(
-                feature = "fast-aead",
-                target_arch = "aarch64",
-                any(target_os = "linux", target_os = "macos")
-            )))]
             zero(name, off, size_of::<aead::Key>());
         }
     }
