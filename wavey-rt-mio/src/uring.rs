@@ -1,0 +1,3446 @@
+//! Linux `io_uring` UDP datapath: one `io_uring_enter` per loop turn.
+//!
+//! A [`Ring`] serves any number of UDP sockets from one thread. A turn of the
+//! caller's loop is:
+//!
+//! 1. queue sends ([`Ring::push_send`], [`Ring::push_send_to`],
+//!    [`Ring::push_send_gso`], or [`Ring::reserve`] to build a datagram or a
+//!    GSO train in place);
+//! 2. [`Ring::submit_and_wait`]: submits everything queued, re-arms what
+//!    needs re-arming, returns recycled receive buffers to the kernel and
+//!    waits for a completion or a nanosecond deadline, all in **one**
+//!    `io_uring_enter`;
+//! 3. iterate [`Ring::completions`]: received datagrams (zero-copy views
+//!    into kernel-filled buffers), send errors and wake-ups.
+//!
+//! The epoll datapath pays `epoll_wait` + `recvmmsg` + `sendmmsg` (+
+//! `setsockopt(UDP_SEGMENT)`, + a second `epoll_wait` to clear mio's edge)
+//! for the same turn.
+//!
+//! # Design
+//!
+//! * **Receive**: multishot `IORING_OP_RECV` (connected sockets) or
+//!   `IORING_OP_RECVMSG` (source address delivered with each datagram) over a
+//!   provided-buffer ring (`IORING_REGISTER_PBUF_RING`, falling back to
+//!   `IORING_OP_PROVIDE_BUFFERS`). A multishot that the kernel ends
+//!   (`ENOBUFS` when the buffers run out, a socket error) is re-armed in
+//!   the next `io_uring_enter`, which is also the next wait, so nothing is
+//!   delayed. (Linux 6.8 keeps a multishot alive when the completion queue
+//!   fills and holds the overflow itself.)
+//! * **Send**: `IORING_OP_SEND` (with `addr2` for unconnected sockets) and
+//!   `IORING_OP_SENDMSG` carrying an inline `UDP_SEGMENT` control message for
+//!   GSO trains: no `setsockopt`. Every send SQE carries `MSG_DONTWAIT`,
+//!   which makes the kernel complete it inside the submitting
+//!   `io_uring_enter` (success, or an error such as `EAGAIN`; it is never
+//!   parked for a poll retry), and `IOSQE_CQE_SKIP_SUCCESS`, so the
+//!   completion queue carries only receives, errors and wake-ups. That is
+//!   what lets a wait ask for exactly one completion: under
+//!   `IORING_SETUP_DEFER_TASKRUN` a wait for more than one delays single
+//!   wake-ups (the regression the Blood port hit when it waited for
+//!   `inflight_sends + 1`). It also bounds the lifetime of send memory to
+//!   one submit: payloads, addresses and `msghdr`/`iovec`/`cmsg` slots live
+//!   in a fixed arena and a fixed slot pool that are reused after each
+//!   submit. Nothing is allocated per send.
+//! * **GSO refused**: a train the kernel will not send as GSO (`EMSGSIZE`
+//!   for a path MTU below the segment size, `EINVAL`, `EIO`) is queued
+//!   again as plain datagrams before its submit returns, while its bytes
+//!   are still in the arena. A connected socket, or any socket when the
+//!   cause is the device or the kernel, then splits its trains up front
+//!   and probes GSO again after 64 trains, 128, ...
+//!   ([`Event::GsoDisabled`]); on an unconnected socket a refusal that
+//!   belongs to one destination stays with that train
+//!   ([`Event::GsoRefused`]), so one viewer behind a small MTU does not
+//!   cost a shard's other viewers their GSO.
+//! * **Wait**: `IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG` with a
+//!   `timespec`; no timeout SQE, no timer slack. `IORING_FEAT_MIN_TIMEOUT`
+//!   (`min_wait_usec`) is deliberately not used: it delayed single wake-ups
+//!   in the Blood port.
+//! * **Wake**: [`Waker`] writes an eventfd that the ring watches with a
+//!   multishot poll. A `pending` flag makes N concurrent wakers cost one
+//!   `write`; the ring thread pays no syscall to consume the wake.
+//! * **Setup**: `SINGLE_ISSUER | DEFER_TASKRUN` (falling back to
+//!   `COOP_TASKRUN`), `SUBMIT_ALL`, `TASKRUN_FLAG` and `NO_SQARRAY` where
+//!   the kernel has it. Sockets are held as duplicate descriptors, or as
+//!   fixed files on request; the ring fd can be registered on request
+//!   ([`Config::fixed_files`] and [`Config::registered_ring_fd`] say why
+//!   neither is the default: no measured gain, and a cost when sockets or
+//!   rings are let go). The ring is created disabled and
+//!   enabled by its first submit, so it can be built on one thread and
+//!   moved to its I/O thread.
+//! * [`probe`] reports whether all of this works here (it does not under
+//!   Docker's default seccomp profile or `kernel.io_uring_disabled`), so
+//!   callers can fall back to the epoll engine.
+//!
+//! # Back-pressure
+//!
+//! Queueing a send fails with a [`PushError`] for which
+//! [`PushError::is_backpressure`] is true when the submission queue, the
+//! slot pool or the send arena is full. Nothing has been dropped: call
+//! [`Ring::submit`] and queue it again. The arena is small on purpose
+//! ([`Config::send_arena_bytes`]), so a loop that sends a large batch (a
+//! frame to every viewer of a shard) submits several times while building
+//! it. Each of those submits also collects what arrived meanwhile, so the
+//! loop can take [`Ring::completions`] between them at no extra syscall
+//! and keep the wait of a datagram that arrives mid-batch to one arena's
+//! worth of sends instead of the whole batch (`uring_udp_bench fanout`,
+//! `+reap`). What the ring adds here is that the mid-batch look is free;
+//! an epoll loop can look too, at a syscall per look, so the p99 that
+//! `+reap` gains over the bench's epoll loop (which does not look) is not
+//! a ring-against-epoll figure.
+//!
+//! # Lifetimes
+//!
+//! A received datagram borrows the [`Completions`] iterator mutably, so it
+//! is valid until the next call to [`Completions::next`] (or the iterator's
+//! drop), which is when its buffer goes back to the kernel. The borrow
+//! checker enforces this; there is no "valid until recycled" convention to
+//! remember. [`Ring::split`] hands out the send half separately so sends can
+//! be queued while a received datagram is still borrowed (echo, relay).
+//!
+//! # Example
+//!
+//! ```no_run
+//! use std::net::UdpSocket;
+//! use std::time::Duration;
+//! use wavey_rt_mio::uring::{Config, Event, Ring};
+//!
+//! # fn main() -> std::io::Result<()> {
+//! let sock = UdpSocket::bind("0.0.0.0:5000")?;
+//! // `Err` of kind `Unsupported` means: use the epoll engine.
+//! let mut ring = Ring::new(&Config::default())?;
+//! let id = ring.register_socket(&sock, 0)?;
+//! ring.arm_recv_from(id)?;
+//! loop {
+//!     // Sends queued in the previous turn leave in this syscall.
+//!     ring.submit_and_wait(1, Some(Duration::from_micros(350)))?;
+//!     let (mut cq, mut tx) = ring.split();
+//!     while let Some(ev) = cq.next() {
+//!         if let Event::Recv { addr: Some(peer), data, .. } = ev {
+//!             // `data` is the kernel's buffer: echo it from where it lies.
+//!             let _ = tx.push_send_to(id, peer, data);
+//!         }
+//!     }
+//! }
+//! # }
+//! ```
+//!
+//! A datagram cannot be kept past the next call to `next`:
+//!
+//! ```compile_fail,E0499
+//! # use wavey_rt_mio::uring::Ring;
+//! fn keep_two(ring: &mut Ring) {
+//!     let mut cq = ring.completions();
+//!     let first = cq.next();
+//!     let second = cq.next(); // `cq` is still mutably borrowed by `first`
+//!     drop((first, second));
+//! }
+//! ```
+//!
+//! nor past a submit, which is what returns its buffer to the kernel:
+//!
+//! ```compile_fail,E0499
+//! # use wavey_rt_mio::uring::Ring;
+//! fn keep_across_submit(ring: &mut Ring) {
+//!     let mut cq = ring.completions();
+//!     let datagram = cq.next();
+//!     ring.submit().unwrap(); // `ring` is still mutably borrowed by `cq`
+//!     drop(datagram);
+//! }
+//! ```
+//!
+//! # Threads
+//!
+//! `Ring` is `Send` and not `Sync`. The first [`Ring::submit_and_wait`]
+//! binds it to the calling thread (the kernel's single issuer) for good;
+//! submitting from any other thread afterwards returns an error, also when
+//! the first thread has exited.
+//!
+//! Dropping a ring on its own thread cancels what is in flight and waits
+//! for the kernel to confirm before freeing memory. On any other thread
+//! that cannot be done (only the issuer may talk to the ring), so the drop
+//! closes the ring and its sockets' descriptors and leaks the receive
+//! buffers and the send memory instead of freeing what the kernel might
+//! still write to; the kernel then ends the receives and releases the
+//! sockets by itself, shortly after. With [`Config::registered_ring_fd`]
+//! even that is out of reach while the ring's thread lives: its
+//! registration keeps the ring, the armed receives and the sockets (their
+//! ports included) alive until that thread exits.
+//!
+//! To pass a used ring to another thread without any of this, call
+//! [`Ring::shutdown`] on its own thread first: after it nothing is in
+//! flight, the sockets are released, and the ring can be dropped anywhere
+//! with nothing leaked.
+//!
+//! ```compile_fail,E0277
+//! fn is_sync<T: Sync>() {}
+//! is_sync::<wavey_rt_mio::uring::Ring>(); // a ring cannot be shared
+//! ```
+//!
+//! ```
+//! fn is_send<T: Send>() {}
+//! is_send::<wavey_rt_mio::uring::Ring>(); // but it can be moved
+//! is_send::<wavey_rt_mio::uring::Waker>();
+//! ```
+
+mod sys;
+
+#[cfg(target_endian = "big")]
+compile_error!("wavey-rt-mio::uring writes little-endian kernel structs");
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!(
+    "wavey-rt-mio::uring writes 64-bit kernel structs (the UDP_SEGMENT cmsg is laid out as \
+     three 64-bit words; msghdr and iovec sizes are assumed)"
+);
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io;
+use std::marker::PhantomData;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use sys::{Cqe, Mmap, Sqe};
+
+/// Largest UDP payload (IPv4): 65,535 - 20 - 8.
+pub const MAX_UDP_PAYLOAD: usize = 65_507;
+/// Most segments the kernel accepts in one `UDP_SEGMENT` send
+/// (`UDP_MAX_SEGMENTS` is 64 up to Linux 6.8).
+pub const MAX_GSO_SEGMENTS: usize = 64;
+/// Bytes a multishot `RECVMSG` puts ahead of the payload in a buffer:
+/// `io_uring_recvmsg_out` (16) plus the 28-byte address slot.
+pub const RECVMSG_OVERHEAD: usize = RECVMSG_OUT_LEN + NAME_CAP;
+
+const RECVMSG_OUT_LEN: usize = 16;
+const NAME_CAP: usize = 28;
+const BGID: u16 = 0;
+const ADDR_SPACE: usize = 32;
+const NO_BUF: u32 = u32::MAX;
+const NO_ADDR: usize = usize::MAX;
+
+// user_data: kind(8) | generation, low 8 bits | socket index(16) | aux(32)
+//
+// The generation here is only a cross-check: a socket's slot is not reused
+// while a completion can still name it (`Ring::release_closed`).
+const K_RECV: u64 = 1;
+const K_RECVMSG: u64 = 2;
+const K_SEND: u64 = 3;
+const K_SEND_GSO: u64 = 4;
+const K_GSO_RESENT: u64 = 5;
+const K_WAKE: u64 = 6;
+const K_INTERNAL: u64 = 7;
+
+#[inline]
+fn ud(kind: u64, idx: usize, gen: u32, aux: u32) -> u64 {
+    (kind << 56) | ((gen as u64 & 0xff) << 48) | ((idx as u64 & 0xffff) << 32) | aux as u64
+}
+
+// TxSock.flags
+const TX_ACTIVE: u8 = 1 << 0;
+/// Trains are split into plain datagrams when queued.
+const TX_GSO_OFF: u8 = 1 << 1;
+/// Off by `Ring::set_gso`: never probed.
+const TX_GSO_PINNED: u8 = 1 << 2;
+/// A probe train (GSO on a socket that has it off) is in the current batch.
+const TX_PROBE: u8 = 1 << 3;
+/// ... and the kernel refused it for a reason that is the socket's.
+const TX_PROBE_REFUSED: u8 = 1 << 4;
+/// ... or it failed for another reason, which says nothing about GSO.
+const TX_PROBE_UNSURE: u8 = 1 << 5;
+
+/// Trains a socket splits after the kernel refused GSO on it before it
+/// tries one as GSO again; doubles with every refused probe.
+const REPROBE_FIRST: u16 = 64;
+/// Most doublings: a probe every 32,768 trains.
+const REPROBE_MAX_BACKOFF: u8 = 9;
+/// Sockets probing in one batch (the others wait for the next).
+const PROBING_CAP: usize = 64;
+/// Destinations of refused trains remembered for [`Event::GsoRefused`]
+/// until the events are taken (later ones carry `addr: None`).
+const REFUSED_ADDR_CAP: usize = 64;
+
+// RxSock.state
+const RX_FREE: u8 = 0;
+const RX_ACTIVE: u8 = 1;
+const RX_CLOSING: u8 = 2;
+// RxSock.arm
+const ARM_IDLE: u8 = 0;
+const ARM_LISTED: u8 = 1;
+const ARM_ARMED: u8 = 2;
+// RxSock.want
+const WANT_NONE: u8 = 0;
+const WANT_RECV: u8 = 1;
+const WANT_RECVMSG: u8 = 2;
+
+/// The next [`thread_mark`]; 0 is "no thread".
+static NEXT_THREAD_MARK: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static THREAD_MARK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A number unique to the calling thread for the life of the process. (Not
+/// the address of a thread-local, which glibc hands to the next thread once
+/// this one has exited; and cheaper than `std::thread::current().id()`,
+/// which clones an `Arc`.)
+#[inline]
+fn thread_mark() -> u64 {
+    THREAD_MARK.with(|m| {
+        let mark = m.get();
+        if mark != 0 {
+            return mark;
+        }
+        let mark = NEXT_THREAD_MARK.fetch_add(1, Ordering::Relaxed);
+        m.set(mark);
+        mark
+    })
+}
+
+/// How receive buffers are handed to the kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferMode {
+    /// Use a provided-buffer ring if the kernel registers one, else the
+    /// `IORING_OP_PROVIDE_BUFFERS` list.
+    Auto,
+    /// Require `IORING_REGISTER_PBUF_RING`.
+    Ring,
+    /// Force `IORING_OP_PROVIDE_BUFFERS` (kernels before 5.19; also the test
+    /// knob for that path).
+    Legacy,
+}
+
+/// What [`Ring::buffer_kind`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferKind {
+    /// `IORING_REGISTER_PBUF_RING` accepted as specified.
+    Ring,
+    /// `IORING_REGISTER_PBUF_RING` accepted only with a non-zero reserved
+    /// word (Ubuntu 6.8.0-135 and later invert the check, Launchpad
+    /// 2162843).
+    RingReservedQuirk,
+    /// `IORING_OP_PROVIDE_BUFFERS`: buffers go back to the kernel through
+    /// SQEs (still batched into the same `io_uring_enter`).
+    Legacy,
+}
+
+/// Ring sizing and feature switches. `Default` suits one I/O thread serving
+/// up to 1,024 sockets.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Submission queue entries (rounded up to a power of two). One entry
+    /// per queued datagram or GSO train between two submits.
+    pub sq_entries: u32,
+    /// Completion queue entries. Only receives, errors and wake-ups land
+    /// here; overflow is held by the kernel, never dropped.
+    pub cq_entries: u32,
+    /// Receive buffers (rounded up to a power of two, at most 32,768).
+    pub recv_buffers: u32,
+    /// Bytes per receive buffer. With [`Ring::arm_recv_from`] the first
+    /// [`RECVMSG_OVERHEAD`] bytes hold the kernel's header and the source
+    /// address. A longer datagram is truncated.
+    pub recv_buffer_len: u32,
+    /// Bytes of send memory usable between two submits; when it is full
+    /// the next send reports [`PushError::ArenaFull`] (submit, retry). This
+    /// is the cap on how much data waits in user space before the kernel
+    /// reads it, and it should stay inside the core's L2 cache. Measured
+    /// with `uring_udp_bench fanout` `+aN` on a VM whose CPUs were
+    /// oversubscribed three times over (9 runs, median frame time): a
+    /// shard that queued a whole 2.7 MB frame before submitting took
+    /// 2,290 us per frame, one submitting every 1 MiB 1,635 us, every
+    /// 256 KiB 1,497 us, every 128 KiB 1,488 us (at 1.10 syscalls per
+    /// turn against 1.05). At the fastest run of each, and in an earlier
+    /// series on a quiet machine, 256 KiB and 1 MiB are level: the default
+    /// costs nothing there and helps when the cache is contended. A send
+    /// must fit: its bytes plus 96.
+    pub send_arena_bytes: usize,
+    /// `msghdr`/`iovec`/`cmsg` slots for GSO sends between two submits
+    /// (one per train; plain datagrams need none).
+    pub send_slots: u32,
+    /// Most sockets registered at once (at most 65,536). A deregistered
+    /// socket that had a receive armed or sends queued keeps its slot for
+    /// a turn or two of the loop (see [`Ring::deregister_socket`]), so
+    /// leave room for the sockets that can leave within one turn on top
+    /// of the live ones; [`Ring::register_socket`] reports
+    /// [`io::ErrorKind::WouldBlock`] when only such slots are missing.
+    pub max_sockets: u32,
+    /// Register sockets as fixed files (no fd lookup or refcount per SQE)
+    /// instead of holding a duplicate descriptor per socket. Off by
+    /// default, for two measured reasons. It did not make sends faster
+    /// (`uring_udp_bench micro`: within noise at 1, 8 and 32 sends per
+    /// syscall). And before Linux 6.13 a file removed from the fixed table
+    /// is only released when every request that was in flight at that
+    /// moment has ended, which with multishot receives armed on other
+    /// sockets means "when the ring is dropped": a deregistered socket
+    /// keeps its port and buffers until then. Turn it on only for rings
+    /// whose sockets live as long as the ring (one socket per shard).
+    /// Falls back to duplicate descriptors if registration fails.
+    pub fixed_files: bool,
+    /// Register the ring fd with the issuer thread (no fd lookup per
+    /// `io_uring_enter`). Off by default: three series of
+    /// `uring_udp_bench micro` and the fan-out scenario showed no
+    /// difference outside the noise (x86_64 unmeasured), and the
+    /// registration belongs to the thread, which can only give it up
+    /// itself: a ring with it that is dropped on another thread stays
+    /// alive in the kernel, sockets and all, until its own thread exits,
+    /// and takes one of that thread's 16 registration slots with it. Turn
+    /// it on for a ring that stays on its thread for life, or that is
+    /// [`Ring::shutdown`] there before it leaves.
+    pub registered_ring_fd: bool,
+    /// Ask for `IORING_SETUP_DEFER_TASKRUN` (falls back to `COOP_TASKRUN`).
+    pub defer_taskrun: bool,
+    /// Receive buffer hand-off.
+    pub buffer_mode: BufferMode,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            sq_entries: 512,
+            cq_entries: 4096,
+            recv_buffers: 256,
+            recv_buffer_len: 2048,
+            send_arena_bytes: 256 << 10,
+            send_slots: 512,
+            max_sockets: 1024,
+            fixed_files: false,
+            registered_ring_fd: false,
+            defer_taskrun: true,
+            buffer_mode: BufferMode::Auto,
+        }
+    }
+}
+
+/// Handle to a socket registered with a [`Ring`]. Stale handles (after
+/// [`Ring::deregister_socket`]) are rejected, not silently reused: a handle
+/// carries a 32-bit generation of its slot, so an old one could only be
+/// taken for a live socket after that one slot had been reused 2^32 times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SockId(u64);
+
+impl SockId {
+    /// Dense index, `0..max_sockets`; reused after deregistration.
+    #[inline]
+    pub fn index(self) -> usize {
+        (self.0 & 0xffff) as usize
+    }
+    #[inline]
+    fn gen(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+    #[inline]
+    fn new(idx: usize, gen: u32) -> SockId {
+        SockId(idx as u64 | ((gen as u64) << 32))
+    }
+}
+
+/// Why a send could not be queued. Nothing is dropped silently: on a
+/// back-pressure error ([`PushError::is_backpressure`]) call
+/// [`Ring::submit`] and push again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushError {
+    /// The submission queue is full.
+    SqFull,
+    /// The send-slot pool is full (GSO trains only).
+    SlotsFull,
+    /// The send arena is full.
+    ArenaFull,
+    /// The socket handle is stale or was never registered.
+    InvalidSocket,
+    /// The datagram can never fit (larger than a UDP payload or the arena).
+    TooLarge,
+    /// Bad GSO arguments (zero segment size, more than
+    /// [`MAX_GSO_SEGMENTS`] segments, or more bytes than reserved).
+    InvalidGso,
+}
+
+impl PushError {
+    /// True when flushing ([`Ring::submit`]) and retrying will succeed.
+    #[inline]
+    pub fn is_backpressure(self) -> bool {
+        matches!(
+            self,
+            PushError::SqFull | PushError::SlotsFull | PushError::ArenaFull
+        )
+    }
+}
+
+impl std::fmt::Display for PushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PushError::SqFull => "submission queue full",
+            PushError::SlotsFull => "send slots full",
+            PushError::ArenaFull => "send arena full",
+            PushError::InvalidSocket => "invalid socket handle",
+            PushError::TooLarge => "datagram too large",
+            PushError::InvalidGso => "invalid GSO arguments",
+        })
+    }
+}
+
+impl std::error::Error for PushError {}
+
+impl From<PushError> for io::Error {
+    fn from(e: PushError) -> io::Error {
+        let kind = if e.is_backpressure() {
+            io::ErrorKind::WouldBlock
+        } else {
+            io::ErrorKind::InvalidInput
+        };
+        io::Error::new(kind, e)
+    }
+}
+
+/// One completion.
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// A received datagram. `data` is a view into a kernel-filled buffer; it
+    /// may be modified in place (decrypt) and is valid until the next call
+    /// to [`Completions::next`].
+    Recv {
+        sock: SockId,
+        /// The token given to [`Ring::register_socket`].
+        token: u64,
+        /// Source address ([`Ring::arm_recv_from`]); `None` for
+        /// [`Ring::arm_recv`].
+        addr: Option<SocketAddr>,
+        data: &'a mut [u8],
+        /// The datagram was longer than the buffer (one that fills it
+        /// exactly is not truncated).
+        truncated: bool,
+    },
+    /// A send failed. `errno` is the kernel's error (`EAGAIN` when the
+    /// socket's send buffer was full; the datagram was not sent).
+    SendError {
+        sock: SockId,
+        token: u64,
+        errno: i32,
+        /// Bytes of the datagram or train that failed.
+        bytes: u32,
+    },
+    /// The kernel refused a GSO train for a reason that holds for the whole
+    /// socket: any refusal on a connected socket (a segment larger than
+    /// the path MTU, `SO_NO_CHECK`), no checksum offload on the device, a
+    /// kernel without `UDP_SEGMENT`. The ring now splits this socket's
+    /// trains into plain datagrams when they are queued, and tries one as
+    /// GSO again after 64 trains, then 128, ... (see [`Ring::set_gso`]).
+    /// `resent` says whether the refused train itself was queued again as
+    /// plain datagrams; it is, unless the kernel would take no more
+    /// submissions at that moment (completion queue backlog), in which
+    /// case the train is lost and `resent` is false. A re-sent train
+    /// leaves in the same submit but after the rest of its batch, so
+    /// later datagrams of that batch overtake it. Reported once per refused
+    /// train of the batch that met the refusal; refused probes later on
+    /// are silent.
+    GsoDisabled {
+        sock: SockId,
+        token: u64,
+        errno: i32,
+        resent: bool,
+    },
+    /// The kernel refused one GSO train to `addr` on an unconnected socket
+    /// for a reason that belongs to that destination: `EMSGSIZE` (a
+    /// segment does not fit the path MTU) or `EINVAL` (the same on older
+    /// kernels, or no valid destination at all). The socket keeps sending
+    /// GSO trains to its other destinations. `resent` as for
+    /// [`Event::GsoDisabled`]; the plain datagrams are fragmented by the
+    /// kernel if they must be, or fail by themselves as
+    /// [`Event::SendError`]. The ring keeps no per-destination state: a
+    /// caller that sees this should stop asking for trains to `addr`
+    /// (every one costs a refused send and a second `io_uring_enter`).
+    GsoRefused {
+        sock: SockId,
+        token: u64,
+        /// The train's destination (`None` when more than 64 such events
+        /// were waiting to be taken).
+        addr: Option<SocketAddr>,
+        errno: i32,
+        resent: bool,
+        /// Bytes of the train.
+        bytes: u32,
+    },
+    /// Receiving on this socket stopped with an error other than buffer
+    /// exhaustion. `rearmed` is true when the ring re-arms it by itself
+    /// (transient network errors such as `ECONNREFUSED`).
+    RecvError {
+        sock: SockId,
+        token: u64,
+        errno: i32,
+        rearmed: bool,
+    },
+    /// A [`Waker`] fired.
+    Wake,
+}
+
+/// Counters, cumulative since the ring was created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// `io_uring_enter` calls.
+    pub enters: u64,
+    /// `io_uring_register` calls and descriptor duplications/closes
+    /// (socket registration; none on the datapath).
+    pub other_syscalls: u64,
+    /// SQEs consumed by the kernel.
+    pub sqes: u64,
+    /// CQEs reaped.
+    pub cqes: u64,
+    /// Datagrams delivered as [`Event::Recv`].
+    pub datagrams: u64,
+    /// Send SQEs queued (a GSO train counts once).
+    pub sends: u64,
+    /// [`Event::SendError`] completions.
+    pub send_errors: u64,
+    /// Multishot receives ended by buffer exhaustion.
+    pub enobufs: u64,
+    /// Multishot receives (re-)armed.
+    pub arms: u64,
+    /// Wake completions.
+    pub wakes: u64,
+    /// Sockets switched to plain sends after a refused GSO train.
+    pub gso_fallbacks: u64,
+    /// GSO trains the kernel refused and the ring handled (re-sent as
+    /// plain datagrams where it could), failed probes included.
+    pub gso_refused: u64,
+    /// Sockets switched back to GSO by a successful probe.
+    pub gso_restored: u64,
+}
+
+/// What [`probe`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// `IORING_SETUP_DEFER_TASKRUN` (Linux 6.1+).
+    pub defer_taskrun: bool,
+    /// `IORING_SETUP_NO_SQARRAY` (Linux 6.6+).
+    pub no_sqarray: bool,
+    /// How receive buffers are registered on this kernel.
+    pub buffer_kind: BufferKind,
+    /// Sockets can be registered as fixed files.
+    pub fixed_files: bool,
+    /// The ring fd can be registered.
+    pub registered_ring_fd: bool,
+    /// `io_uring_params.features` as reported by the kernel.
+    pub features: u32,
+}
+
+/// Why `io_uring` cannot be used here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeError {
+    /// `WAVEY_RT_NO_URING` is set.
+    DisabledByEnv,
+    /// `io_uring_setup` failed: `ENOSYS` (no syscall), `EPERM` / `EACCES`
+    /// (seccomp, `kernel.io_uring_disabled`), `EINVAL` (kernel older than
+    /// 6.0), `ENOMEM`, ...
+    Setup(i32),
+    /// The kernel lacks a required feature or opcode.
+    Missing(&'static str),
+    /// A ring was created but a loopback self-test failed.
+    SelfTest(String),
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProbeError::DisabledByEnv => write!(f, "io_uring disabled by WAVEY_RT_NO_URING"),
+            ProbeError::Setup(e) => write!(
+                f,
+                "io_uring_setup failed: {}",
+                io::Error::from_raw_os_error(*e)
+            ),
+            ProbeError::Missing(what) => write!(f, "io_uring: kernel lacks {what}"),
+            ProbeError::SelfTest(why) => write!(f, "io_uring self-test failed: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+impl From<ProbeError> for io::Error {
+    fn from(e: ProbeError) -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, e)
+    }
+}
+
+/// Reports whether the `io_uring` datapath works in this process: the
+/// syscalls are allowed (seccomp, `kernel.io_uring_disabled`), the kernel
+/// has the opcodes and setup flags (`IORING_REGISTER_PROBE`), and a
+/// multishot receive, a skipped-completion send and a timed wait succeed on
+/// a socket pair. The result is computed once and cached.
+pub fn probe() -> Result<Caps, ProbeError> {
+    static PROBE: OnceLock<Result<Caps, ProbeError>> = OnceLock::new();
+    PROBE.get_or_init(probe_uncached).clone()
+}
+
+/// `probe().is_ok()`.
+pub fn is_available() -> bool {
+    probe().is_ok()
+}
+
+fn probe_uncached() -> Result<Caps, ProbeError> {
+    if std::env::var_os("WAVEY_RT_NO_URING").is_some_and(|v| !v.is_empty() && v != "0") {
+        return Err(ProbeError::DisabledByEnv);
+    }
+    let cfg = Config {
+        sq_entries: 8,
+        cq_entries: 16,
+        recv_buffers: 4,
+        recv_buffer_len: 256,
+        send_arena_bytes: 4096,
+        send_slots: 4,
+        max_sockets: 4,
+        // Not what a ring uses by default; asked for here so that `Caps`
+        // can say whether the kernel has them.
+        fixed_files: true,
+        registered_ring_fd: true,
+        ..Config::default()
+    };
+    let mut ring = Ring::create(&cfg)?;
+    ring.probe_opcodes()?;
+    let st = |e: io::Error| ProbeError::SelfTest(e.to_string());
+    let (a, b) = std::os::unix::net::UnixDatagram::pair().map_err(st)?;
+    let sa = ring.register_socket(&a, 1).map_err(st)?;
+    let sb = ring.register_socket(&b, 2).map_err(st)?;
+    ring.arm_recv(sb).map_err(st)?;
+    const MSG: &[u8] = b"wavey-rt io_uring probe";
+    ring.push_send(sa, MSG)
+        .map_err(|e| ProbeError::SelfTest(e.to_string()))?;
+    let mut got = false;
+    for _ in 0..20 {
+        ring.submit_and_wait(1, Some(Duration::from_millis(50)))
+            .map_err(st)?;
+        let mut cq = ring.completions();
+        while let Some(ev) = cq.next() {
+            match ev {
+                Event::Recv { token: 2, data, .. } if &*data == MSG => got = true,
+                Event::Recv { .. } => {
+                    return Err(ProbeError::SelfTest("wrong datagram".into()));
+                }
+                Event::SendError { errno, .. } | Event::RecvError { errno, .. } => {
+                    return Err(ProbeError::SelfTest(
+                        io::Error::from_raw_os_error(errno).to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if got {
+            break;
+        }
+    }
+    if !got {
+        return Err(ProbeError::SelfTest("no datagram received".into()));
+    }
+    if ring.rx.socks[sb.index()].arm != ARM_ARMED {
+        return Err(ProbeError::Missing("multishot receive"));
+    }
+    Ok(Caps {
+        defer_taskrun: ring.defer_taskrun,
+        no_sqarray: ring.setup_flags & sys::SETUP_NO_SQARRAY != 0,
+        buffer_kind: ring.buffer_kind(),
+        fixed_files: ring.fixed_files,
+        registered_ring_fd: ring.enter_flags & sys::ENTER_REGISTERED_RING != 0,
+        features: ring.features,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wake
+// ---------------------------------------------------------------------------
+
+struct WakeShared {
+    fd: OwnedFd,
+    /// True from a waker's `write` until the ring thread reaps the wake.
+    pending: AtomicBool,
+    writes: AtomicU64,
+}
+
+/// Wakes a [`Ring`] blocked in [`Ring::submit_and_wait`] from any thread.
+///
+/// `wake` is one atomic swap when a wake is already pending, so N callers
+/// between two turns of the ring's loop cost one `write(2)` in total. The
+/// ring thread sees [`Event::Wake`]; after it, callers that queued work
+/// before the event was yielded are guaranteed to be seen (check queues
+/// after `Wake`, not before).
+#[derive(Clone)]
+pub struct Waker(Arc<WakeShared>);
+
+impl Waker {
+    /// Returns `true` if this call performed the `write`, `false` if a wake
+    /// was already pending.
+    pub fn wake(&self) -> bool {
+        if self.0.pending.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.0.writes.fetch_add(1, Ordering::Relaxed);
+        let one: u64 = 1;
+        loop {
+            // SAFETY: writes 8 bytes from a live local to an eventfd we own.
+            let rc = unsafe { libc::write(self.0.fd.as_raw_fd(), ptr::from_ref(&one).cast(), 8) };
+            // EAGAIN means the counter is saturated, which is still readable.
+            if rc >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return true;
+            }
+        }
+    }
+
+    /// `write(2)` calls made by all clones of this waker.
+    pub fn writes(&self) -> u64 {
+        self.0.writes.load(Ordering::Relaxed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Send half
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct TxSock {
+    /// Fixed-file index, or the ring's own duplicate of the descriptor.
+    fd: i32,
+    gen: u32,
+    flags: u8,
+    /// While GSO is off: refused probes so far (see `REPROBE_FIRST`).
+    backoff: u8,
+    /// While GSO is off: trains still to split before the next probe.
+    countdown: u16,
+}
+
+impl TxSock {
+    const fn new(fd: i32, gen: u32, flags: u8) -> TxSock {
+        TxSock {
+            fd,
+            gen,
+            flags,
+            backoff: 0,
+            countdown: 0,
+        }
+    }
+}
+
+/// Stable storage for one `IORING_OP_SENDMSG` until its submit returns.
+#[repr(C, align(32))]
+struct MsgSlot {
+    hdr: libc::msghdr,
+    iov: libc::iovec,
+    /// `cmsghdr` (16) + `u16` segment size, padded to `CMSG_SPACE(2)` = 24.
+    cmsg: [u64; 3],
+}
+
+struct TxState {
+    sqes: *mut Sqe,
+    sq_mask: u32,
+    sq_entries: u32,
+    /// Kernel's consumed position as of the last `io_uring_enter`.
+    sq_head: u32,
+    /// Local tail; published to the kernel right before each enter.
+    sq_tail: u32,
+    arena: *mut u8,
+    arena_cap: usize,
+    arena_pos: usize,
+    slots: *mut MsgSlot,
+    slots_cap: u32,
+    slots_used: u32,
+    socks: Box<[TxSock]>,
+    /// `IOSQE_FIXED_FILE` or 0.
+    file_flag: u8,
+    /// A `SENDMSG` train was queued since the last `Ring::gso_scan`.
+    gso_queued: bool,
+    /// Sockets with a probe train in the current batch.
+    probing: Vec<u16>,
+    sends: u64,
+}
+
+impl TxState {
+    #[inline]
+    fn sq_free(&self) -> u32 {
+        self.sq_entries - self.sq_tail.wrapping_sub(self.sq_head)
+    }
+
+    #[inline]
+    fn sq_pending(&self) -> u32 {
+        self.sq_tail.wrapping_sub(self.sq_head)
+    }
+
+    /// Caller must have checked `sq_free() > 0`.
+    #[inline]
+    fn push_sqe(&mut self, sqe: Sqe) {
+        debug_assert!(self.sq_free() > 0);
+        // SAFETY: the index is masked into the SQE array (`sq_entries`
+        // entries, mapped for the ring's lifetime), and the entry is not
+        // visible to the kernel until the tail is published.
+        unsafe {
+            self.sqes
+                .add((self.sq_tail & self.sq_mask) as usize)
+                .write(sqe);
+        }
+        self.sq_tail = self.sq_tail.wrapping_add(1);
+    }
+
+    #[inline]
+    fn sock(&self, id: SockId) -> Result<TxSock, PushError> {
+        match self.socks.get(id.index()) {
+            Some(s) if s.gen == id.gen() && s.flags & TX_ACTIVE != 0 => Ok(*s),
+            _ => Err(PushError::InvalidSocket),
+        }
+    }
+
+    /// Reserves arena space: returns the payload offset (64-byte aligned),
+    /// with `ADDR_SPACE` bytes free in front of it when `named`.
+    #[inline]
+    fn alloc(&self, cap: usize, named: bool) -> Result<usize, PushError> {
+        let lead = if named { ADDR_SPACE } else { 0 };
+        let start = (self.arena_pos + lead + 63) & !63;
+        if start + cap > self.arena_cap {
+            return Err(if cap + 64 + ADDR_SPACE > self.arena_cap {
+                PushError::TooLarge
+            } else {
+                PushError::ArenaFull
+            });
+        }
+        Ok(start)
+    }
+
+    /// Queues one plain datagram already in the arena. The caller checked
+    /// SQ space.
+    #[inline]
+    fn queue_send(&mut self, idx: usize, s: TxSock, off: usize, len: usize, addr: usize, alen: u32) {
+        // SAFETY: `off..off+len` (and the address slot) are inside the arena
+        // by `alloc`; the pointers are only stored here.
+        let (data, name) = unsafe {
+            (
+                self.arena.add(off) as u64,
+                if addr == NO_ADDR {
+                    0
+                } else {
+                    self.arena.add(addr) as u64
+                },
+            )
+        };
+        self.push_sqe(Sqe {
+            opcode: sys::OP_SEND,
+            flags: self.file_flag | sys::IOSQE_CQE_SKIP_SUCCESS,
+            ioprio: 0,
+            fd: s.fd,
+            off: name,
+            addr: data,
+            len: len as u32,
+            op_flags: (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as u32,
+            user_data: ud(K_SEND, idx, s.gen, len as u32),
+            buf_group: 0,
+            personality: 0,
+            addr_len: alen,
+            addr3: 0,
+            pad2: 0,
+        });
+        self.sends += 1;
+    }
+
+    /// Queues `len` bytes at `off` as a GSO train of `seg`-byte datagrams
+    /// (the last may be shorter). Caller checked: `len > seg > 0`, at most
+    /// `MAX_GSO_SEGMENTS` segments, and (by `reserve(.., true)`) either a
+    /// free slot and one SQ entry, or, for a socket that has GSO switched
+    /// off, an SQ entry per segment.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_gso(
+        &mut self,
+        idx: usize,
+        s: TxSock,
+        off: usize,
+        len: usize,
+        seg: usize,
+        addr: usize,
+        alen: u32,
+    ) {
+        if s.flags & TX_GSO_OFF != 0
+            && (self.slots_used >= self.slots_cap || !self.gso_probe(idx))
+        {
+            let mut o = 0;
+            while o < len {
+                let n = seg.min(len - o);
+                self.queue_send(idx, s, off + o, n, addr, alen);
+                o += n;
+            }
+            return;
+        }
+        let slot_idx = self.slots_used;
+        self.slots_used += 1;
+        // SAFETY: `slot_idx < slots_cap` (checked by the caller), the slot
+        // array lives as long as the ring, and all-zero is a valid `msghdr`.
+        // The slot and the arena bytes it points to stay untouched until the
+        // submit that consumes this SQE has returned (see `Ring::after_enter`).
+        let slot = unsafe {
+            let slot = self.slots.add(slot_idx as usize);
+            let mut hdr: libc::msghdr = std::mem::zeroed();
+            if addr != NO_ADDR {
+                hdr.msg_name = self.arena.add(addr).cast();
+                hdr.msg_namelen = alen;
+            }
+            hdr.msg_iov = ptr::addr_of_mut!((*slot).iov);
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = ptr::addr_of_mut!((*slot).cmsg).cast();
+            hdr.msg_controllen = 24;
+            ptr::addr_of_mut!((*slot).hdr).write(hdr);
+            ptr::addr_of_mut!((*slot).iov).write(libc::iovec {
+                iov_base: self.arena.add(off).cast(),
+                iov_len: len,
+            });
+            // cmsghdr { cmsg_len = CMSG_LEN(2) = 18, level, type } + u16.
+            let level_type = (sys::SOL_UDP as u32 as u64) | ((sys::UDP_SEGMENT as u32 as u64) << 32);
+            ptr::addr_of_mut!((*slot).cmsg).write([18, level_type, seg as u64]);
+            slot
+        };
+        self.gso_queued = true;
+        self.push_sqe(Sqe {
+            opcode: sys::OP_SENDMSG,
+            flags: self.file_flag | sys::IOSQE_CQE_SKIP_SUCCESS,
+            ioprio: 0,
+            fd: s.fd,
+            off: 0,
+            addr: slot as u64,
+            len: 1,
+            op_flags: (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as u32,
+            user_data: ud(K_SEND_GSO, idx, s.gen, slot_idx | ((len as u32) << 16)),
+            buf_group: 0,
+            personality: 0,
+            addr_len: 0,
+            addr3: 0,
+            pad2: 0,
+        });
+        self.sends += 1;
+    }
+
+    /// For a socket that has GSO off: is this train the one that tries GSO
+    /// again? At most one per socket and batch.
+    fn gso_probe(&mut self, idx: usize) -> bool {
+        let t = &mut self.socks[idx];
+        if t.flags & (TX_GSO_PINNED | TX_PROBE) != 0 {
+            return false;
+        }
+        if t.countdown > 0 {
+            t.countdown -= 1;
+            return false;
+        }
+        if self.probing.len() == PROBING_CAP {
+            return false;
+        }
+        t.flags |= TX_PROBE;
+        self.probing.push(idx as u16);
+        true
+    }
+
+    /// `train`: the reservation may be committed as a GSO train, so it
+    /// must hold what a train needs: a send slot, or, on a socket that
+    /// splits its trains, a queue entry per segment. A plain datagram
+    /// needs one queue entry and nothing else.
+    fn reserve(
+        &mut self,
+        sock: SockId,
+        dst: Option<SocketAddr>,
+        cap: usize,
+        train: bool,
+    ) -> Result<SendBuf<'_>, PushError> {
+        let s = self.sock(sock)?;
+        if cap > MAX_UDP_PAYLOAD {
+            return Err(PushError::TooLarge);
+        }
+        let split = train && s.flags & TX_GSO_OFF != 0;
+        let need = if split { MAX_GSO_SEGMENTS as u32 } else { 1 };
+        if self.sq_free() < need {
+            return Err(PushError::SqFull);
+        }
+        if train && !split && self.slots_used >= self.slots_cap {
+            return Err(PushError::SlotsFull);
+        }
+        let off = self.alloc(cap, dst.is_some())?;
+        let (addr, alen) = match dst {
+            Some(a) => {
+                let at = off - ADDR_SPACE;
+                // SAFETY: `alloc(.., true)` left `ADDR_SPACE` (32) bytes in
+                // front of `off`, inside the arena; 28 are written at most.
+                let alen = unsafe { encode_addr(&a, self.arena.add(at)) };
+                (at, alen)
+            }
+            None => (NO_ADDR, 0),
+        };
+        Ok(SendBuf {
+            tx: self,
+            idx: sock.index(),
+            s,
+            off,
+            cap,
+            addr,
+            alen,
+            train,
+        })
+    }
+
+    fn push_send(
+        &mut self,
+        sock: SockId,
+        dst: Option<SocketAddr>,
+        bytes: &[u8],
+    ) -> Result<(), PushError> {
+        let mut buf = self.reserve(sock, dst, bytes.len(), false)?;
+        buf.copy_from_slice(bytes);
+        buf.commit_inner(bytes.len(), true);
+        Ok(())
+    }
+
+    fn push_send_gso(
+        &mut self,
+        sock: SockId,
+        dst: Option<SocketAddr>,
+        bytes: &[u8],
+        segment: usize,
+    ) -> Result<(), PushError> {
+        if segment == 0 || bytes.len().div_ceil(segment) > MAX_GSO_SEGMENTS {
+            return Err(PushError::InvalidGso);
+        }
+        let mut buf = self.reserve(sock, dst, bytes.len(), bytes.len() > segment)?;
+        buf.copy_from_slice(bytes);
+        buf.commit_gso(bytes.len(), segment)
+    }
+}
+
+/// Space reserved in the ring's send arena for one datagram or one GSO
+/// train, written in place (for example by `Session::poll_transmit`) and
+/// then committed. Dropping it without committing queues nothing.
+///
+/// Derefs to the reserved `[u8]`.
+pub struct SendBuf<'a> {
+    tx: &'a mut TxState,
+    idx: usize,
+    s: TxSock,
+    off: usize,
+    cap: usize,
+    addr: usize,
+    alen: u32,
+    /// Reserved with what a GSO train needs.
+    train: bool,
+}
+
+impl SendBuf<'_> {
+    #[inline]
+    fn commit_inner(self, len: usize, allow_empty: bool) {
+        if len == 0 && !allow_empty {
+            return;
+        }
+        let tx = self.tx;
+        tx.arena_pos = self.off + len;
+        tx.queue_send(self.idx, self.s, self.off, len, self.addr, self.alen);
+    }
+
+    /// Queues the first `len` bytes as one datagram. `len == 0` queues
+    /// nothing. Cannot fail for `len <= self.len()`.
+    #[inline]
+    pub fn commit(self, len: usize) -> Result<(), PushError> {
+        if len > self.cap {
+            return Err(PushError::TooLarge);
+        }
+        self.commit_inner(len, false);
+        Ok(())
+    }
+
+    /// Queues the first `len` bytes as a GSO train: datagrams of `segment`
+    /// bytes each, the last possibly shorter, in one kernel send. Cannot
+    /// fail for valid arguments (`segment > 0`, `len <= self.len()`, at most
+    /// [`MAX_GSO_SEGMENTS`] segments) on a buffer from [`Ring::reserve`].
+    /// On one from [`Ring::reserve_datagram`] more than one segment is
+    /// [`PushError::InvalidGso`].
+    #[inline]
+    pub fn commit_gso(self, len: usize, segment: usize) -> Result<(), PushError> {
+        if len > self.cap || segment == 0 || len.div_ceil(segment) > MAX_GSO_SEGMENTS {
+            return Err(PushError::InvalidGso);
+        }
+        if len <= segment {
+            self.commit_inner(len, false);
+            return Ok(());
+        }
+        if !self.train {
+            return Err(PushError::InvalidGso);
+        }
+        let tx = self.tx;
+        tx.arena_pos = self.off + len;
+        tx.queue_gso(self.idx, self.s, self.off, len, segment, self.addr, self.alen);
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for SendBuf<'_> {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `off..off+cap` is inside the arena (`alloc`), initialised
+        // (the mapping is zero-filled), and exclusively ours: the arena is
+        // only reachable through `TxState`, which this value borrows mutably.
+        unsafe { std::slice::from_raw_parts(self.tx.arena.add(self.off), self.cap) }
+    }
+}
+
+impl std::ops::DerefMut for SendBuf<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `deref`. The kernel does not read this range: no SQE
+        // points at it until `commit`, and SQEs of earlier submits completed
+        // inside their `io_uring_enter` (`MSG_DONTWAIT`, see module docs).
+        unsafe { std::slice::from_raw_parts_mut(self.tx.arena.add(self.off), self.cap) }
+    }
+}
+
+/// The send half of a [`Ring`] from [`Ring::split`].
+pub struct Tx<'r> {
+    tx: &'r mut TxState,
+}
+
+impl Tx<'_> {
+    /// See [`Ring::push_send`].
+    #[inline]
+    pub fn push_send(&mut self, sock: SockId, bytes: &[u8]) -> Result<(), PushError> {
+        self.tx.push_send(sock, None, bytes)
+    }
+    /// See [`Ring::push_send_to`].
+    #[inline]
+    pub fn push_send_to(
+        &mut self,
+        sock: SockId,
+        addr: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<(), PushError> {
+        self.tx.push_send(sock, Some(addr), bytes)
+    }
+    /// See [`Ring::push_send_gso`].
+    #[inline]
+    pub fn push_send_gso(
+        &mut self,
+        sock: SockId,
+        addr: Option<SocketAddr>,
+        bytes: &[u8],
+        segment: usize,
+    ) -> Result<(), PushError> {
+        self.tx.push_send_gso(sock, addr, bytes, segment)
+    }
+    /// See [`Ring::reserve`].
+    #[inline]
+    pub fn reserve(
+        &mut self,
+        sock: SockId,
+        addr: Option<SocketAddr>,
+        cap: usize,
+    ) -> Result<SendBuf<'_>, PushError> {
+        self.tx.reserve(sock, addr, cap, true)
+    }
+    /// See [`Ring::reserve_datagram`].
+    #[inline]
+    pub fn reserve_datagram(
+        &mut self,
+        sock: SockId,
+        addr: Option<SocketAddr>,
+        cap: usize,
+    ) -> Result<SendBuf<'_>, PushError> {
+        self.tx.reserve(sock, addr, cap, false)
+    }
+    /// Free submission-queue entries.
+    #[inline]
+    pub fn sq_free(&self) -> usize {
+        self.tx.sq_free() as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Receive half
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct RxSock {
+    token: u64,
+    gen: u32,
+    state: u8,
+    want: u8,
+    arm: u8,
+}
+
+struct RxState {
+    cqes: *mut Cqe,
+    cq_mask: u32,
+    cq_entries: u32,
+    /// Local head; published to the kernel at the end of each batch.
+    cq_head: u32,
+    cq_tail: u32,
+    cq_khead: *const AtomicU32,
+    cq_ktail: *const AtomicU32,
+    pool: *mut u8,
+    buf_len: u32,
+    buf_count: u32,
+    /// Provided-buffer ring (null in legacy mode).
+    bring: *mut sys::BufEntry,
+    bmask: u16,
+    btail: u16,
+    bdirty: bool,
+    /// Legacy mode: buffers waiting for a `PROVIDE_BUFFERS` SQE.
+    legacy_pending: Vec<u16>,
+    /// Buffer lent out by the last `Event::Recv`.
+    held: u32,
+    socks: Box<[RxSock]>,
+    /// Sockets whose multishot receive must be (re-)armed.
+    rearm: Vec<u16>,
+    /// Destinations of the refused trains in the queue, oldest first (one
+    /// per `K_GSO_RESENT` completion flagged `RESENT_HAS_ADDR`).
+    refused_addrs: VecDeque<SocketAddr>,
+    wake: Option<Arc<WakeShared>>,
+    wake_armed: bool,
+    /// Multishot requests the kernel holds (receives + wake poll).
+    multishots: u32,
+    /// Something for `Ring::housekeeping` to do before the next enter.
+    hk: bool,
+    cqes_reaped: u64,
+    datagrams: u64,
+    send_errors: u64,
+    enobufs: u64,
+    wakes: u64,
+}
+
+impl RxState {
+    #[inline]
+    fn refresh_tail(&mut self) -> u32 {
+        // SAFETY: `cq_ktail` points into the ring mapping, alive as long as
+        // the ring. The kernel is the only writer.
+        self.cq_tail = unsafe { (*self.cq_ktail).load(Ordering::Acquire) };
+        self.cq_tail.wrapping_sub(self.cq_head)
+    }
+
+    #[inline]
+    fn recycle(&mut self, bid: u16) {
+        if self.bring.is_null() {
+            // Capacity is `buf_count` and each buffer is out at most once.
+            self.legacy_pending.push(bid);
+            self.hk = true;
+            return;
+        }
+        // SAFETY: the index is masked into the buffer ring (`bmask + 1`
+        // entries, mapped for the ring's lifetime). Entries between the
+        // kernel's head and our unpublished tail are ours to write. The
+        // fields are written one by one so that entry 0's `resv`, which is
+        // the ring's shared `tail`, is never touched here.
+        unsafe {
+            let e = self.bring.add((self.btail & self.bmask) as usize);
+            ptr::addr_of_mut!((*e).addr)
+                .write(self.pool.add(bid as usize * self.buf_len as usize) as u64);
+            ptr::addr_of_mut!((*e).len).write(self.buf_len);
+            ptr::addr_of_mut!((*e).bid).write(bid);
+        }
+        self.btail = self.btail.wrapping_add(1);
+        self.bdirty = true;
+    }
+
+    /// Publishes the consumed CQ position and recycled buffers. Two atomic
+    /// stores, no syscall.
+    #[inline]
+    fn publish(&mut self) {
+        if self.held != NO_BUF {
+            let bid = self.held as u16;
+            self.held = NO_BUF;
+            self.recycle(bid);
+        }
+        // SAFETY: `cq_khead` points into the ring mapping; we are the only
+        // writer of the CQ head.
+        unsafe { (*self.cq_khead).store(self.cq_head, Ordering::Release) };
+        if self.bdirty {
+            self.bdirty = false;
+            // SAFETY: the buffer ring's tail is the `u16` at byte 14 of its
+            // first entry (2-byte aligned inside a page-aligned mapping). We
+            // are its only writer; the kernel reads it with acquire
+            // semantics, which the release store pairs with.
+            unsafe {
+                let tail = self
+                    .bring
+                    .cast::<u8>()
+                    .add(sys::BUF_RING_TAIL_OFF)
+                    .cast::<AtomicU16>();
+                (*tail).store(self.btail, Ordering::Release);
+            }
+        }
+    }
+
+    /// Bookkeeping for the end of a multishot receive on socket `idx`.
+    fn recv_ended(&mut self, idx: usize, errno: i32) -> bool {
+        self.multishots = self.multishots.saturating_sub(1);
+        let s = &mut self.socks[idx];
+        s.arm = ARM_IDLE;
+        if s.state == RX_CLOSING {
+            // `Ring::release_closed` takes it from here.
+            self.hk = true;
+            return false;
+        }
+        let rearm = s.state == RX_ACTIVE
+            && s.want != WANT_NONE
+            && !matches!(
+                errno,
+                libc::ECANCELED
+                    | libc::EBADF
+                    | libc::ENOTSOCK
+                    | libc::EINVAL
+                    | libc::EOPNOTSUPP
+                    | libc::EFAULT
+            );
+        if rearm {
+            s.arm = ARM_LISTED;
+            self.rearm.push(idx as u16);
+            self.hk = true;
+        } else {
+            s.want = WANT_NONE;
+        }
+        rearm
+    }
+}
+
+/// Iterator over the completions currently in the ring, from
+/// [`Ring::completions`] or [`Ring::split`].
+///
+/// This is a lending iterator: each [`Event`] borrows it, so a received
+/// datagram cannot outlive the call to `next` that follows it. Dropping the
+/// iterator (even mid-way) returns the buffers seen so far to the kernel
+/// with two atomic stores; unseen completions stay queued.
+pub struct Completions<'r> {
+    rx: &'r mut RxState,
+}
+
+impl Completions<'_> {
+    /// The next completion, or `None` when the queue is empty.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Event<'_>> {
+        let rx = &mut *self.rx;
+        if rx.held != NO_BUF {
+            let bid = rx.held as u16;
+            rx.held = NO_BUF;
+            rx.recycle(bid);
+        }
+        loop {
+            if rx.cq_head == rx.cq_tail && rx.refresh_tail() == 0 {
+                return None;
+            }
+            // SAFETY: the index is masked into the CQE array (mapped for the
+            // ring's lifetime). Entries in `head..tail` were fully written
+            // by the kernel before it published `tail` (acquire load above)
+            // and are not rewritten until we publish a head beyond them.
+            let Cqe {
+                user_data,
+                res,
+                flags,
+            } = unsafe { *rx.cqes.add((rx.cq_head & rx.cq_mask) as usize) };
+            rx.cq_head = rx.cq_head.wrapping_add(1);
+            rx.cqes_reaped += 1;
+            let kind = user_data >> 56;
+            let gen = (user_data >> 48) as u8;
+            let idx = ((user_data >> 32) & 0xffff) as usize;
+            let aux = user_data as u32;
+            match kind {
+                K_RECV | K_RECVMSG => {
+                    let Some(s) = rx.socks.get(idx).copied() else {
+                        continue;
+                    };
+                    let bid = if flags & sys::CQE_F_BUFFER != 0 {
+                        flags >> sys::CQE_BUFFER_SHIFT
+                    } else {
+                        NO_BUF
+                    };
+                    let stale = s.gen as u8 != gen;
+                    let mut rearmed = false;
+                    if flags & sys::CQE_F_MORE == 0 && !stale {
+                        rearmed = rx.recv_ended(idx, if res < 0 { -res } else { 0 });
+                    }
+                    if stale || s.state != RX_ACTIVE {
+                        if bid < rx.buf_count {
+                            rx.recycle(bid as u16);
+                        }
+                        continue;
+                    }
+                    let sock = SockId::new(idx, s.gen);
+                    if res < 0 {
+                        // A failed receive never carries a buffer.
+                        match -res {
+                            libc::ENOBUFS => rx.enobufs += 1,
+                            libc::ECANCELED => {}
+                            errno => {
+                                return Some(Event::RecvError {
+                                    sock,
+                                    token: s.token,
+                                    errno,
+                                    rearmed,
+                                })
+                            }
+                        }
+                        continue;
+                    }
+                    if bid >= rx.buf_count {
+                        if kind == K_RECV && res == 0 {
+                            // An empty datagram on a connected socket: the
+                            // kernel reports it without a buffer (and has
+                            // ended the multishot; `recv_ended` above has
+                            // listed the re-arm).
+                            rx.datagrams += 1;
+                            return Some(Event::Recv {
+                                sock,
+                                token: s.token,
+                                addr: None,
+                                data: &mut [],
+                                truncated: false,
+                            });
+                        }
+                        continue;
+                    }
+                    let buf_len = rx.buf_len as usize;
+                    let total = (res as usize).min(buf_len);
+                    // SAFETY: `bid < buf_count`, so the buffer lies inside
+                    // the pool mapping.
+                    let base = unsafe { rx.pool.add(bid as usize * buf_len) };
+                    let (off, len, addr, truncated) = if kind == K_RECV {
+                        // `MSG_TRUNC` on the receive makes `res` the length
+                        // of the datagram, not of what was copied.
+                        (0, total, None, res as usize > buf_len)
+                    } else {
+                        if total < RECVMSG_OVERHEAD {
+                            rx.recycle(bid as u16);
+                            continue;
+                        }
+                        // SAFETY: the kernel wrote `total >= 44` bytes: a
+                        // 16-byte `io_uring_recvmsg_out` then the 28-byte
+                        // name slot. The pool is page-aligned and buffers
+                        // are a multiple of 8 bytes, so the `u32` reads are
+                        // aligned.
+                        let (namelen, payloadlen, mflags) = unsafe {
+                            let h = base.cast::<u32>();
+                            (h.read(), h.add(2).read(), h.add(3).read())
+                        };
+                        // SAFETY: bytes 16..44 of the buffer (checked above).
+                        let addr = unsafe { decode_addr(base.add(RECVMSG_OUT_LEN), namelen) };
+                        let avail = total - RECVMSG_OVERHEAD;
+                        (
+                            RECVMSG_OVERHEAD,
+                            (payloadlen as usize).min(avail),
+                            addr,
+                            mflags & libc::MSG_TRUNC as u32 != 0,
+                        )
+                    };
+                    rx.held = bid;
+                    rx.datagrams += 1;
+                    // SAFETY: `off + len <= buf_len`, inside buffer `bid`.
+                    // The kernel handed the buffer to us with this CQE and
+                    // does not touch it again until it is put back on the
+                    // buffer ring, which only happens in the next call to
+                    // `next` or in `Drop` (`rx.held`). Both need `&mut
+                    // self`, which the returned borrow excludes; so the
+                    // slice is exclusive and alive for its whole lifetime.
+                    let data = unsafe { std::slice::from_raw_parts_mut(base.add(off), len) };
+                    return Some(Event::Recv {
+                        sock,
+                        token: s.token,
+                        addr,
+                        data,
+                        truncated,
+                    });
+                }
+                K_SEND | K_SEND_GSO | K_GSO_RESENT => {
+                    // Taken even when the event is not delivered, to keep
+                    // the addresses in step with their completions.
+                    let addr = if kind == K_GSO_RESENT && flags & RESENT_HAS_ADDR != 0 {
+                        rx.refused_addrs.pop_front()
+                    } else {
+                        None
+                    };
+                    let Some(s) = rx.socks.get(idx).copied() else {
+                        continue;
+                    };
+                    if res >= 0 || s.gen as u8 != gen || s.state == RX_FREE {
+                        continue;
+                    }
+                    let sock = SockId::new(idx, s.gen);
+                    if kind == K_GSO_RESENT {
+                        // `flags` was rewritten by `Ring::gso_scan`.
+                        let resent = flags & RESENT_OK != 0;
+                        return Some(if flags & RESENT_SOCKET_OFF != 0 {
+                            Event::GsoDisabled {
+                                sock,
+                                token: s.token,
+                                errno: -res,
+                                resent,
+                            }
+                        } else {
+                            Event::GsoRefused {
+                                sock,
+                                token: s.token,
+                                addr,
+                                errno: -res,
+                                resent,
+                                bytes: aux >> 16,
+                            }
+                        });
+                    }
+                    rx.send_errors += 1;
+                    let bytes = if kind == K_SEND_GSO { aux >> 16 } else { aux };
+                    return Some(Event::SendError {
+                        sock,
+                        token: s.token,
+                        errno: -res,
+                        bytes,
+                    });
+                }
+                K_WAKE => {
+                    if flags & sys::CQE_F_MORE == 0 {
+                        rx.multishots = rx.multishots.saturating_sub(1);
+                        rx.wake_armed = false;
+                        rx.hk = true;
+                    }
+                    if res < 0 {
+                        continue;
+                    }
+                    rx.wakes += 1;
+                    if let Some(w) = &rx.wake {
+                        // Cleared before the caller looks at its queues, so
+                        // a waker that finds `pending` set was seen.
+                        w.pending.store(false, Ordering::Release);
+                    }
+                    return Some(Event::Wake);
+                }
+                _ => continue,
+            }
+        }
+    }
+}
+
+impl Drop for Completions<'_> {
+    fn drop(&mut self) {
+        self.rx.publish();
+    }
+}
+
+// `cqe.flags` of a `K_GSO_RESENT` completion (written by `Ring::gso_scan`).
+/// The train was queued again as plain datagrams.
+const RESENT_OK: u32 = 1 << 0;
+/// The socket was switched to plain sends (else: this train only).
+const RESENT_SOCKET_OFF: u32 = 1 << 1;
+/// The train's destination is in `RxState::refused_addrs`.
+const RESENT_HAS_ADDR: u32 = 1 << 2;
+
+/// What the errno of a failed GSO train says, if it can be about GSO at
+/// all. Anything else (`EAGAIN`, `ECONNREFUSED`, ...) fails plain datagrams
+/// the same way and is reported as a send error.
+#[derive(Clone, Copy, PartialEq)]
+enum Refusal {
+    /// About the socket or the kernel: `EIO` (the device has no checksum
+    /// offload), `EOPNOTSUPP` / `ENOPROTOOPT` (no `UDP_SEGMENT` here).
+    Socket,
+    /// About this train on this path: `EMSGSIZE` (a segment does not fit
+    /// the route's MTU; plain datagrams are fragmented instead) or `EINVAL`
+    /// (the same from older kernels; also `SO_NO_CHECK` on the socket, or
+    /// a destination that plain datagrams cannot reach either). For a
+    /// connected socket the path is the socket.
+    Path,
+}
+
+#[inline]
+fn gso_refusal(errno: i32) -> Option<Refusal> {
+    match errno {
+        libc::EMSGSIZE | libc::EINVAL => Some(Refusal::Path),
+        libc::EIO | libc::EOPNOTSUPP | libc::ENOPROTOOPT => Some(Refusal::Socket),
+        _ => None,
+    }
+}
+
+/// Writes `addr` as a `sockaddr_in` / `sockaddr_in6` and returns its length.
+///
+/// # Safety
+/// `out` must be valid for 28 bytes of writes.
+#[inline]
+unsafe fn encode_addr(addr: &SocketAddr, out: *mut u8) -> u32 {
+    match addr {
+        SocketAddr::V4(a) => {
+            let sa = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: a.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(a.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            out.cast::<libc::sockaddr_in>().write_unaligned(sa);
+            16
+        }
+        SocketAddr::V6(a) => {
+            let sa = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: a.port().to_be(),
+                sin6_flowinfo: a.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: a.ip().octets(),
+                },
+                sin6_scope_id: a.scope_id(),
+            };
+            out.cast::<libc::sockaddr_in6>().write_unaligned(sa);
+            28
+        }
+    }
+}
+
+/// Reads a `sockaddr_in` / `sockaddr_in6` of `namelen` bytes.
+///
+/// # Safety
+/// `p` must be valid for 28 bytes of reads.
+#[inline]
+unsafe fn decode_addr(p: *const u8, namelen: u32) -> Option<SocketAddr> {
+    let family = p.cast::<libc::sa_family_t>().read_unaligned() as i32;
+    if family == libc::AF_INET && namelen >= 16 {
+        let sa = p.cast::<libc::sockaddr_in>().read_unaligned();
+        Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes()),
+            u16::from_be(sa.sin_port),
+        )))
+    } else if family == libc::AF_INET6 && namelen >= 28 {
+        let sa = p.cast::<libc::sockaddr_in6>().read_unaligned();
+        Some(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from(sa.sin6_addr.s6_addr),
+            u16::from_be(sa.sin6_port),
+            sa.sin6_flowinfo,
+            sa.sin6_scope_id,
+        )))
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ring
+// ---------------------------------------------------------------------------
+
+/// A deregistered socket the ring has not let go of yet.
+///
+/// Its descriptor (or fixed-file slot), its table slot and its generation
+/// are released in two steps, so that nothing queued or completed can name a
+/// socket that is gone or, worse, another socket that took its place:
+///
+/// 1. `sent == false`: SQEs naming it may still be unsubmitted (sends queued
+///    before the deregistration, its receive arm) or its multishot receive
+///    may still run. Ends when the submission queue is empty, the receive's
+///    last completion has been taken and the kernel holds no overflowed
+///    completions; `reap_to` is then set to the completion queue's tail.
+/// 2. `sent == true`: completions up to `reap_to` may name it (send errors).
+///    Ends when the caller has taken them all.
+#[derive(Clone, Copy)]
+struct Closing {
+    idx: u16,
+    sent: bool,
+    reap_to: u32,
+}
+
+/// A single-threaded `io_uring` instance for UDP sockets. See the module
+/// docs for the model.
+pub struct Ring {
+    // Declaration order is drop order: the ring fd closes before any memory
+    // the kernel could still reference is unmapped (see `Drop`).
+    fd: OwnedFd,
+    /// The ring fd, or its registered index (`ENTER_REGISTERED_RING`).
+    enter_fd: u32,
+    enter_flags: u32,
+    setup_flags: u32,
+    features: u32,
+    defer_taskrun: bool,
+    fixed_files: bool,
+    want_registered_fd: bool,
+    /// Enabled and bound to `issuer`.
+    live: bool,
+    /// [`Ring::shutdown`] has run: nothing is in flight and nothing can be
+    /// started (`live` is false again, and `enable` refuses).
+    shut: bool,
+    /// [`thread_mark`] of the thread that enabled the ring.
+    issuer: u64,
+    buffer_kind: BufferKind,
+    sq_khead: *const AtomicU32,
+    sq_ktail: *const AtomicU32,
+    sq_kflags: *const AtomicU32,
+    tx: TxState,
+    rx: RxState,
+    /// Closing sockets whose receive must be cancelled.
+    cancels: Vec<u16>,
+    /// Deregistered sockets the ring still holds (see `release_closed`).
+    closing: Vec<Closing>,
+    free_socks: Vec<u16>,
+    next_sock: u32,
+    /// A batch with GSO trains is being submitted: `gso_scan` runs when
+    /// the kernel has taken all of it.
+    scan_armed: bool,
+    /// The kernel held overflowed completions while that batch was being
+    /// submitted: completions of older batches may be among the new ones.
+    scan_tainted: bool,
+    /// CQ tail before the first enter of that batch: its completions start
+    /// here.
+    scan_from: u32,
+    enters: u64,
+    other_syscalls: u64,
+    sqes_consumed: u64,
+    arms: u64,
+    gso_fallbacks: u64,
+    gso_refused: u64,
+    gso_restored: u64,
+    /// `msghdr` template for multishot `RECVMSG` (read by the kernel when
+    /// the SQE is submitted; kept for the ring's lifetime).
+    recvmsg_hdr: Box<libc::msghdr>,
+    _ring_map: Mmap,
+    _sqes_map: Mmap,
+    pool_map: Option<Mmap>,
+    bring_map: Option<Mmap>,
+    arena_map: Option<Mmap>,
+    slots_map: Option<Mmap>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+// SAFETY: every raw pointer in `Ring` refers to memory the ring itself owns
+// (its mappings and boxes), nothing is thread-local, and the type is not
+// `Sync`, so moving it moves exclusive access. The kernel-side issuer is
+// bound by the first submit, and `enter_checked` rejects use from any other
+// thread after that.
+unsafe impl Send for Ring {}
+
+impl Ring {
+    /// Creates a ring after checking [`probe`]. Returns an
+    /// [`io::ErrorKind::Unsupported`] error when `io_uring` cannot be used,
+    /// so callers can fall back to the epoll engine.
+    ///
+    /// The ring is created disabled. The first [`Ring::submit_and_wait`]
+    /// enables it and binds it to the calling thread; until then it may be
+    /// set up (sockets registered, receives armed, sends queued) on any one
+    /// thread and moved.
+    pub fn new(cfg: &Config) -> io::Result<Ring> {
+        probe()?;
+        Ok(Ring::create(cfg)?)
+    }
+
+    fn create(cfg: &Config) -> Result<Ring, ProbeError> {
+        // At least 2 x MAX_GSO_SEGMENTS, so a socket with GSO switched off can
+        // always queue a whole train after a flush.
+        let sq_want = cfg.sq_entries.clamp(128, 32_768).next_power_of_two();
+        let cq_want = cfg.cq_entries.clamp(sq_want, 65_536).next_power_of_two();
+        let buf_count = cfg.recv_buffers.clamp(1, 32_768).next_power_of_two();
+        let buf_len = (cfg.recv_buffer_len.clamp(64, 1 << 20) + 7) & !7;
+        let max_socks = cfg.max_sockets.clamp(1, 65_536) as usize;
+        let slots_cap = cfg.send_slots.clamp(1, 65_536);
+        let arena_cap = cfg.send_arena_bytes.clamp(4096, 1 << 30);
+
+        let base = sys::SETUP_CQSIZE
+            | sys::SETUP_CLAMP
+            | sys::SETUP_SUBMIT_ALL
+            | sys::SETUP_SINGLE_ISSUER
+            | sys::SETUP_R_DISABLED
+            | sys::SETUP_TASKRUN_FLAG;
+        let attempts = [
+            (sys::SETUP_DEFER_TASKRUN | sys::SETUP_NO_SQARRAY, true),
+            (sys::SETUP_DEFER_TASKRUN, true),
+            (sys::SETUP_COOP_TASKRUN | sys::SETUP_NO_SQARRAY, false),
+            (sys::SETUP_COOP_TASKRUN, false),
+        ];
+        let mut p = sys::Params::default();
+        let mut raw = -libc::EINVAL;
+        for (extra, defer) in attempts {
+            if defer && !cfg.defer_taskrun {
+                continue;
+            }
+            p = sys::Params {
+                cq_entries: cq_want,
+                flags: base | extra,
+                ..sys::Params::default()
+            };
+            raw = sys::setup(sq_want, &mut p);
+            // EINVAL: this kernel does not know one of the flags.
+            if raw != -libc::EINVAL {
+                break;
+            }
+        }
+        if raw < 0 {
+            return Err(ProbeError::Setup(-raw));
+        }
+        // SAFETY: `raw` is a descriptor `io_uring_setup` just returned to us.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        for (bit, name) in [
+            (sys::FEAT_SINGLE_MMAP, "IORING_FEAT_SINGLE_MMAP"),
+            (sys::FEAT_NODROP, "IORING_FEAT_NODROP"),
+            (sys::FEAT_EXT_ARG, "IORING_FEAT_EXT_ARG"),
+            (sys::FEAT_CQE_SKIP, "IORING_FEAT_CQE_SKIP"),
+        ] {
+            if p.features & bit == 0 {
+                return Err(ProbeError::Missing(name));
+            }
+        }
+        let no_sqarray = p.flags & sys::SETUP_NO_SQARRAY != 0;
+        let (sq_entries, cq_entries) = (p.sq_entries, p.cq_entries);
+        if !sq_entries.is_power_of_two() || !cq_entries.is_power_of_two() {
+            return Err(ProbeError::Missing("power-of-two ring sizes"));
+        }
+        let os = |e: io::Error| ProbeError::Setup(e.raw_os_error().unwrap_or(libc::ENOMEM));
+        let sq_sz = if no_sqarray {
+            0
+        } else {
+            p.sq_off.array as usize + sq_entries as usize * 4
+        };
+        let cq_sz = p.cq_off.cqes as usize + cq_entries as usize * std::mem::size_of::<Cqe>();
+        let ring_map = Mmap::ring(fd.as_raw_fd(), sq_sz.max(cq_sz), sys::OFF_SQ_RING).map_err(os)?;
+        let sqes_map = Mmap::ring(
+            fd.as_raw_fd(),
+            sq_entries as usize * std::mem::size_of::<Sqe>(),
+            sys::OFF_SQES,
+        )
+        .map_err(os)?;
+        let rp = ring_map.ptr();
+        // SAFETY: the offsets come from the kernel and lie inside the
+        // mapping it sized (`ring_map`); the `u32` fields are 4-byte
+        // aligned in a page-aligned mapping.
+        let (sq_khead, sq_ktail, sq_kflags, cq_khead, cq_ktail, cqes, sq_mask, cq_mask) = unsafe {
+            (
+                rp.add(p.sq_off.head as usize).cast::<AtomicU32>().cast_const(),
+                rp.add(p.sq_off.tail as usize).cast::<AtomicU32>().cast_const(),
+                rp.add(p.sq_off.flags as usize).cast::<AtomicU32>().cast_const(),
+                rp.add(p.cq_off.head as usize).cast::<AtomicU32>().cast_const(),
+                rp.add(p.cq_off.tail as usize).cast::<AtomicU32>().cast_const(),
+                rp.add(p.cq_off.cqes as usize).cast::<Cqe>(),
+                rp.add(p.sq_off.ring_mask as usize).cast::<u32>().read(),
+                rp.add(p.cq_off.ring_mask as usize).cast::<u32>().read(),
+            )
+        };
+        if sq_mask != sq_entries - 1 || cq_mask != cq_entries - 1 {
+            return Err(ProbeError::Missing("consistent ring masks"));
+        }
+        if !no_sqarray {
+            // SAFETY: the SQ index array has `sq_entries` `u32`s at
+            // `sq_off.array`, inside the mapping. Identity-map it once.
+            unsafe {
+                let arr = rp.add(p.sq_off.array as usize).cast::<u32>();
+                for i in 0..sq_entries {
+                    arr.add(i as usize).write(i);
+                }
+            }
+        }
+
+        let mut other_syscalls = 0u64;
+
+        // Receive buffers.
+        let pool_map = Mmap::anon(buf_count as usize * buf_len as usize).map_err(os)?;
+        let mut bring_map = None;
+        let mut buffer_kind = BufferKind::Legacy;
+        if cfg.buffer_mode != BufferMode::Legacy {
+            let m = Mmap::anon(buf_count as usize * std::mem::size_of::<sys::BufEntry>())
+                .map_err(os)?;
+            let mut reg = sys::BufReg {
+                ring_addr: m.ptr() as u64,
+                ring_entries: buf_count,
+                bgid: BGID,
+                ..sys::BufReg::default()
+            };
+            let mut try_reg = |reg: &sys::BufReg| {
+                other_syscalls += 1;
+                // SAFETY: `reg` is a valid `io_uring_buf_reg`; the ring
+                // memory it names is page-aligned, `buf_count * 16` bytes,
+                // and outlives the registration (`bring_map`, dropped after
+                // the ring fd).
+                unsafe {
+                    sys::register(
+                        fd.as_raw_fd(),
+                        sys::REGISTER_PBUF_RING,
+                        ptr::from_ref(reg).cast(),
+                        1,
+                    )
+                }
+            };
+            let mut rc = try_reg(&reg);
+            if rc == 0 {
+                buffer_kind = BufferKind::Ring;
+            } else if rc == -libc::EINVAL {
+                // Ubuntu 6.8.0-135+ rejects the valid all-zero reserved
+                // words and accepts a non-zero last one.
+                reg.resv[2] = 1;
+                rc = try_reg(&reg);
+                if rc == 0 {
+                    buffer_kind = BufferKind::RingReservedQuirk;
+                }
+            }
+            if rc == 0 {
+                bring_map = Some(m);
+            } else if cfg.buffer_mode == BufferMode::Ring {
+                return Err(ProbeError::Missing("IORING_REGISTER_PBUF_RING"));
+            }
+        }
+
+        // Fixed file table (sparse).
+        let mut fixed_files = false;
+        if cfg.fixed_files {
+            let reg = sys::RsrcRegister {
+                nr: max_socks as u32,
+                flags: sys::RSRC_REGISTER_SPARSE,
+                ..sys::RsrcRegister::default()
+            };
+            other_syscalls += 1;
+            // SAFETY: `reg` is a valid `io_uring_rsrc_register` and
+            // `nr_args` is its size, as `IORING_REGISTER_FILES2` requires.
+            let mut rc = unsafe {
+                sys::register(
+                    fd.as_raw_fd(),
+                    sys::REGISTER_FILES2,
+                    ptr::from_ref(&reg).cast(),
+                    std::mem::size_of::<sys::RsrcRegister>() as u32,
+                )
+            };
+            if rc < 0 {
+                let empty = vec![-1i32; max_socks];
+                other_syscalls += 1;
+                // SAFETY: `empty` holds `max_socks` descriptors (-1: an
+                // empty slot), as `IORING_REGISTER_FILES` requires.
+                rc = unsafe {
+                    sys::register(
+                        fd.as_raw_fd(),
+                        sys::REGISTER_FILES,
+                        empty.as_ptr().cast(),
+                        max_socks as u32,
+                    )
+                };
+            }
+            fixed_files = rc >= 0;
+        }
+
+        let arena_map = Mmap::anon(arena_cap).map_err(os)?;
+        let slots_map =
+            Mmap::anon(slots_cap as usize * std::mem::size_of::<MsgSlot>()).map_err(os)?;
+
+        // SAFETY: all-zero is a valid `msghdr` (null pointers, zero lengths).
+        let mut recvmsg_hdr: Box<libc::msghdr> = Box::new(unsafe { std::mem::zeroed() });
+        recvmsg_hdr.msg_namelen = NAME_CAP as u32;
+
+        let tx = TxState {
+            sqes: sqes_map.ptr().cast(),
+            sq_mask,
+            sq_entries,
+            sq_head: 0,
+            sq_tail: 0,
+            arena: arena_map.ptr(),
+            arena_cap,
+            arena_pos: 0,
+            slots: slots_map.ptr().cast(),
+            slots_cap,
+            slots_used: 0,
+            socks: vec![TxSock::new(-1, 0, 0); max_socks].into_boxed_slice(),
+            file_flag: if fixed_files { sys::IOSQE_FIXED_FILE } else { 0 },
+            gso_queued: false,
+            probing: Vec::with_capacity(PROBING_CAP),
+            sends: 0,
+        };
+        let mut rx = RxState {
+            cqes,
+            cq_mask,
+            cq_entries,
+            cq_head: 0,
+            cq_tail: 0,
+            cq_khead,
+            cq_ktail,
+            pool: pool_map.ptr(),
+            buf_len,
+            buf_count,
+            bring: bring_map
+                .as_ref()
+                .map_or(ptr::null_mut(), |m| m.ptr().cast()),
+            bmask: (buf_count - 1) as u16,
+            btail: 0,
+            bdirty: false,
+            legacy_pending: Vec::with_capacity(buf_count as usize),
+            held: NO_BUF,
+            socks: vec![
+                RxSock {
+                    token: 0,
+                    gen: 0,
+                    state: RX_FREE,
+                    want: WANT_NONE,
+                    arm: ARM_IDLE,
+                };
+                max_socks
+            ]
+            .into_boxed_slice(),
+            rearm: Vec::with_capacity(max_socks),
+            refused_addrs: VecDeque::with_capacity(REFUSED_ADDR_CAP),
+            wake: None,
+            wake_armed: false,
+            multishots: 0,
+            hk: false,
+            cqes_reaped: 0,
+            datagrams: 0,
+            send_errors: 0,
+            enobufs: 0,
+            wakes: 0,
+        };
+        // Hand every buffer to the kernel: a tail store in ring mode, one
+        // PROVIDE_BUFFERS SQE in the first submit in legacy mode.
+        for bid in 0..buf_count {
+            rx.recycle(bid as u16);
+        }
+        rx.publish();
+
+        Ok(Ring {
+            fd,
+            enter_fd: raw as u32,
+            enter_flags: 0,
+            setup_flags: p.flags,
+            features: p.features,
+            defer_taskrun: p.flags & sys::SETUP_DEFER_TASKRUN != 0,
+            fixed_files,
+            want_registered_fd: cfg.registered_ring_fd,
+            live: false,
+            shut: false,
+            issuer: 0,
+            buffer_kind,
+            sq_khead,
+            sq_ktail,
+            sq_kflags,
+            tx,
+            rx,
+            cancels: Vec::with_capacity(max_socks),
+            closing: Vec::with_capacity(max_socks),
+            free_socks: Vec::with_capacity(max_socks),
+            next_sock: 0,
+            scan_armed: false,
+            scan_tainted: false,
+            scan_from: 0,
+            enters: 0,
+            other_syscalls,
+            sqes_consumed: 0,
+            arms: 0,
+            gso_fallbacks: 0,
+            gso_refused: 0,
+            gso_restored: 0,
+            recvmsg_hdr,
+            _ring_map: ring_map,
+            _sqes_map: sqes_map,
+            pool_map: Some(pool_map),
+            bring_map,
+            arena_map: Some(arena_map),
+            slots_map: Some(slots_map),
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Checks `IORING_REGISTER_PROBE` for every opcode this module issues.
+    fn probe_opcodes(&mut self) -> Result<(), ProbeError> {
+        // SAFETY: all-zero is a valid `io_uring_probe`.
+        let mut probe: Box<sys::Probe> = Box::new(unsafe { std::mem::zeroed() });
+        self.other_syscalls += 1;
+        // SAFETY: `probe` has room for the 256 ops passed as `nr_args`.
+        let rc = unsafe {
+            sys::register(
+                self.fd.as_raw_fd(),
+                sys::REGISTER_PROBE,
+                ptr::from_mut(&mut *probe).cast(),
+                256,
+            )
+        };
+        if rc < 0 {
+            return Err(ProbeError::Missing("IORING_REGISTER_PROBE"));
+        }
+        for (op, name) in [
+            (sys::OP_POLL_ADD, "IORING_OP_POLL_ADD"),
+            (sys::OP_SENDMSG, "IORING_OP_SENDMSG"),
+            (sys::OP_RECVMSG, "IORING_OP_RECVMSG"),
+            (sys::OP_ASYNC_CANCEL, "IORING_OP_ASYNC_CANCEL"),
+            (sys::OP_SEND, "IORING_OP_SEND"),
+            (sys::OP_RECV, "IORING_OP_RECV"),
+            (sys::OP_PROVIDE_BUFFERS, "IORING_OP_PROVIDE_BUFFERS"),
+        ] {
+            let ok = op <= probe.last_op
+                && (op as usize) < probe.ops_len as usize
+                && probe.ops[op as usize].flags & sys::PROBE_OP_SUPPORTED != 0;
+            if !ok {
+                return Err(ProbeError::Missing(name));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- sockets ----------------------------------------------------------
+
+    /// Adds a UDP socket to the ring. `token` comes back in every event for
+    /// it.
+    ///
+    /// The ring keeps the socket open by itself (a duplicate descriptor, or
+    /// a fixed-file reference with [`Config::fixed_files`]), so `sock` may
+    /// be dropped at any time; the socket lives until
+    /// [`Ring::deregister_socket`] or the ring's drop. Costs one syscall;
+    /// after the first submit it must be called on the ring's thread.
+    ///
+    /// Errors: [`io::ErrorKind::OutOfMemory`] when [`Config::max_sockets`]
+    /// sockets are registered; [`io::ErrorKind::WouldBlock`] when the table
+    /// is full only because deregistered sockets have not been released
+    /// yet: submit, take the completions and call again.
+    pub fn register_socket<S: AsRawFd>(&mut self, sock: &S, token: u64) -> io::Result<SockId> {
+        let raw = sock.as_raw_fd();
+        if raw < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        if self.shut {
+            return Err(shut_down());
+        }
+        // SAFETY: `raw` is open for the duration of this call (`sock` is
+        // borrowed), which is all `BorrowedFd` needs.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(raw) };
+        let idx = match self.free_socks.pop() {
+            Some(i) => i as usize,
+            None if (self.next_sock as usize) < self.tx.socks.len() => {
+                self.next_sock += 1;
+                self.next_sock as usize - 1
+            }
+            None => {
+                // Deregistered sockets may be ready to give their slot up.
+                self.release_closed();
+                match self.free_socks.pop() {
+                    Some(i) => i as usize,
+                    None if self.closing.is_empty() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "uring: socket table full (Config::max_sockets)",
+                        ))
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "uring: socket table full until deregistered sockets are \
+                             released (submit, take the completions, retry)",
+                        ))
+                    }
+                }
+            }
+        };
+        let fd = if self.fixed_files {
+            if let Err(e) = self.update_fixed(idx, raw) {
+                self.free_socks.push(idx as u16);
+                return Err(e);
+            }
+            idx as i32
+        } else {
+            self.other_syscalls += 1;
+            match borrowed.try_clone_to_owned() {
+                Ok(owned) => std::os::fd::IntoRawFd::into_raw_fd(owned),
+                Err(e) => {
+                    self.free_socks.push(idx as u16);
+                    return Err(e);
+                }
+            }
+        };
+        let gen = self.tx.socks[idx].gen;
+        self.tx.socks[idx] = TxSock::new(fd, gen, TX_ACTIVE);
+        self.rx.socks[idx] = RxSock {
+            token,
+            gen,
+            state: RX_ACTIVE,
+            want: WANT_NONE,
+            arm: ARM_IDLE,
+        };
+        Ok(SockId::new(idx, gen))
+    }
+
+    fn update_fixed(&mut self, idx: usize, raw: RawFd) -> io::Result<()> {
+        let fds = [raw];
+        let up = sys::RsrcUpdate {
+            offset: idx as u32,
+            resv: 0,
+            data: fds.as_ptr() as u64,
+        };
+        self.other_syscalls += 1;
+        // SAFETY: `up` is a valid `io_uring_files_update` naming one
+        // descriptor in `fds`, both alive for the call.
+        let rc = unsafe {
+            sys::register(
+                self.fd.as_raw_fd(),
+                sys::REGISTER_FILES_UPDATE,
+                ptr::from_ref(&up).cast(),
+                1,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::from_raw_os_error(-rc));
+        }
+        Ok(())
+    }
+
+    /// Removes a socket. The handle (and any copy) is invalid from now on
+    /// and no more datagrams are delivered for it.
+    ///
+    /// Sends queued on it before this call still leave in the next submit,
+    /// and one that fails is still reported as [`Event::SendError`] (the
+    /// `sock` in that event is the dead handle; `token` says which socket
+    /// it was). To make both true the ring keeps its reference to the
+    /// socket, and the socket's slot in the table, until
+    ///
+    /// * the kernel has taken everything queued (a submit),
+    /// * the kernel has confirmed the end of the socket's receive, if one
+    ///   was armed (a submit that carries the cancel, then taking the
+    ///   completions), and
+    /// * the caller has taken the completions of those submits.
+    ///
+    /// A socket with nothing queued, no receive armed and no completions
+    /// waiting is released before this call returns. Otherwise the release
+    /// happens inside a later [`Ring::submit_and_wait`] or
+    /// [`Ring::register_socket`]; until then a full table reports
+    /// [`io::ErrorKind::WouldBlock`] (see [`Config::max_sockets`]). With
+    /// [`Config::fixed_files`] the kernel may hold the socket itself for
+    /// longer (see there).
+    ///
+    /// After the first submit it must be called on the ring's thread.
+    pub fn deregister_socket(&mut self, sock: SockId) -> io::Result<()> {
+        let idx = sock.index();
+        self.check(sock)?;
+        self.tx.socks[idx].flags = 0;
+        let s = &mut self.rx.socks[idx];
+        s.state = RX_CLOSING;
+        match s.arm {
+            ARM_ARMED => self.cancels.push(idx as u16),
+            // A listed socket is skipped by housekeeping (state != ACTIVE).
+            _ => s.arm = ARM_IDLE,
+        }
+        // One entry per slot: the slot is not handed out again before
+        // `release_closed` has removed it.
+        self.closing.push(Closing {
+            idx: idx as u16,
+            sent: false,
+            reap_to: 0,
+        });
+        self.rx.hk = true;
+        self.release_closed();
+        Ok(())
+    }
+
+    /// Lets go of deregistered sockets that nothing can name any more (see
+    /// [`Closing`]). Called wherever that may have become true: after every
+    /// `io_uring_enter`, before one, and when a slot is needed.
+    fn release_closed(&mut self) {
+        // While an SQE is unsubmitted it may name any of these sockets (a
+        // send queued before the deregistration, or the plain re-send of a
+        // refused GSO train, which `after_enter` flushes before it calls
+        // this).
+        if self.closing.is_empty() || self.tx.sq_pending() != 0 {
+            return;
+        }
+        // SAFETY: `sq_kflags` points into the ring mapping.
+        let overflow =
+            unsafe { (*self.sq_kflags).load(Ordering::Relaxed) } & sys::SQ_CQ_OVERFLOW != 0;
+        let mut i = 0;
+        while i < self.closing.len() {
+            let mut c = self.closing[i];
+            let idx = c.idx as usize;
+            if !c.sent {
+                // The receive's last completion has not been taken, or the
+                // kernel still holds completions it could not post (they
+                // may be this socket's, and they can surface after its
+                // last one).
+                if self.rx.socks[idx].arm == ARM_ARMED || overflow {
+                    i += 1;
+                    continue;
+                }
+                // Every send completes inside the `io_uring_enter` that
+                // submits it, so from here on no new completion can name
+                // this socket: the ones that do are below the tail.
+                self.rx.refresh_tail();
+                c.sent = true;
+                c.reap_to = self.rx.cq_tail;
+                self.closing[i] = c;
+            }
+            // `cq_head` never passes the tail, and `reap_to` was the tail,
+            // so the distance stays far below 2^31.
+            if (self.rx.cq_head.wrapping_sub(c.reap_to) as i32) < 0 {
+                i += 1;
+                continue;
+            }
+            if self.fixed_files {
+                // Best effort: an error leaves the file in the table until
+                // the slot is reused or the ring closes.
+                let _ = self.update_fixed(idx, -1);
+            } else {
+                self.other_syscalls += 1;
+                // SAFETY: `fd` is the duplicate made by `register_socket`,
+                // owned by the ring and closed exactly once (the slot is
+                // marked free below). No SQE names it: the submission
+                // queue is empty.
+                unsafe { libc::close(self.tx.socks[idx].fd) };
+            }
+            let gen = self.rx.socks[idx].gen.wrapping_add(1);
+            self.rx.socks[idx] = RxSock {
+                token: 0,
+                gen,
+                state: RX_FREE,
+                want: WANT_NONE,
+                arm: ARM_IDLE,
+            };
+            self.tx.socks[idx] = TxSock::new(-1, gen, 0);
+            self.free_socks.push(idx as u16);
+            self.closing.swap_remove(i);
+        }
+    }
+
+    #[inline]
+    fn check(&self, sock: SockId) -> io::Result<()> {
+        match self.rx.socks.get(sock.index()) {
+            Some(s) if s.gen == sock.gen() && s.state == RX_ACTIVE => Ok(()),
+            _ => Err(PushError::InvalidSocket.into()),
+        }
+    }
+
+    /// Starts receiving on a connected socket: multishot `RECV`, datagrams
+    /// arrive as [`Event::Recv`] with `addr: None`. Stays armed (the ring
+    /// re-arms it when the kernel ends the multishot) until the socket is
+    /// deregistered. Takes effect in the next submit.
+    ///
+    /// An empty datagram is delivered as an empty slice. In both receive
+    /// modes Linux 6.8 ends the multishot on one (a zero-byte read), which
+    /// costs a re-arm SQE in the next submit and nothing else: what
+    /// arrives meanwhile waits in the socket.
+    pub fn arm_recv(&mut self, sock: SockId) -> io::Result<()> {
+        self.arm(sock, WANT_RECV)
+    }
+
+    /// Starts receiving with source addresses: multishot `RECVMSG`,
+    /// datagrams arrive as [`Event::Recv`] with `addr: Some(..)`. Each
+    /// buffer loses [`RECVMSG_OVERHEAD`] bytes to the kernel's header.
+    pub fn arm_recv_from(&mut self, sock: SockId) -> io::Result<()> {
+        self.arm(sock, WANT_RECVMSG)
+    }
+
+    fn arm(&mut self, sock: SockId, want: u8) -> io::Result<()> {
+        self.check(sock)?;
+        let s = &mut self.rx.socks[sock.index()];
+        if s.want != WANT_NONE && s.want != want {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uring: socket already armed in the other receive mode",
+            ));
+        }
+        s.want = want;
+        if s.arm == ARM_IDLE {
+            s.arm = ARM_LISTED;
+            self.rx.rearm.push(sock.index() as u16);
+            self.rx.hk = true;
+        }
+        Ok(())
+    }
+
+    // ---- wake -------------------------------------------------------------
+
+    /// A handle other threads use to wake this ring. The first call creates
+    /// the eventfd; the poll on it is armed by the next submit.
+    pub fn waker(&mut self) -> io::Result<Waker> {
+        if let Some(w) = &self.rx.wake {
+            return Ok(Waker(Arc::clone(w)));
+        }
+        self.other_syscalls += 1;
+        // SAFETY: plain eventfd(2); the result is checked and then owned.
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if efd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let shared = Arc::new(WakeShared {
+            // SAFETY: `efd` is a fresh descriptor we own.
+            fd: unsafe { OwnedFd::from_raw_fd(efd) },
+            pending: AtomicBool::new(false),
+            writes: AtomicU64::new(0),
+        });
+        self.rx.wake = Some(Arc::clone(&shared));
+        self.rx.hk = true;
+        Ok(Waker(shared))
+    }
+
+    // ---- sends ------------------------------------------------------------
+
+    /// Queues one datagram on a connected socket (`IORING_OP_SEND`). The
+    /// bytes are copied into the ring's arena; use [`Ring::reserve`] to
+    /// write them there directly.
+    #[inline]
+    pub fn push_send(&mut self, sock: SockId, bytes: &[u8]) -> Result<(), PushError> {
+        self.tx.push_send(sock, None, bytes)
+    }
+
+    /// Queues one datagram to `addr` on an unconnected socket.
+    #[inline]
+    pub fn push_send_to(
+        &mut self,
+        sock: SockId,
+        addr: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<(), PushError> {
+        self.tx.push_send(sock, Some(addr), bytes)
+    }
+
+    /// Queues `bytes` as a GSO train: back-to-back datagrams of `segment`
+    /// bytes (the last may be shorter) sent by one `IORING_OP_SENDMSG` with
+    /// an inline `UDP_SEGMENT` control message. `addr` is `None` for a
+    /// connected socket. A train the kernel refuses as GSO is sent again as
+    /// plain datagrams in the same submit (see [`Event::GsoDisabled`] and
+    /// [`Event::GsoRefused`]).
+    #[inline]
+    pub fn push_send_gso(
+        &mut self,
+        sock: SockId,
+        addr: Option<SocketAddr>,
+        bytes: &[u8],
+        segment: usize,
+    ) -> Result<(), PushError> {
+        self.tx.push_send_gso(sock, addr, bytes, segment)
+    }
+
+    /// Reserves `cap` bytes of send memory for `sock` (to `addr`, or the
+    /// connected peer for `None`), to be filled in place and committed with
+    /// [`SendBuf::commit`] or [`SendBuf::commit_gso`]. No copy, no
+    /// allocation. A back-pressure error means: [`Ring::submit`], retry.
+    ///
+    /// Because the result may be committed as a train, this holds a send
+    /// slot ([`PushError::SlotsFull`] when [`Config::send_slots`] trains
+    /// are queued), or, on a socket that splits its trains, submission
+    /// queue room for [`MAX_GSO_SEGMENTS`] datagrams. For a single
+    /// datagram use [`Ring::reserve_datagram`], which needs neither.
+    #[inline]
+    pub fn reserve(
+        &mut self,
+        sock: SockId,
+        addr: Option<SocketAddr>,
+        cap: usize,
+    ) -> Result<SendBuf<'_>, PushError> {
+        self.tx.reserve(sock, addr, cap, true)
+    }
+
+    /// Like [`Ring::reserve`], for exactly one datagram: needs one
+    /// submission queue entry and arena space, no send slot. Commit with
+    /// [`SendBuf::commit`].
+    #[inline]
+    pub fn reserve_datagram(
+        &mut self,
+        sock: SockId,
+        addr: Option<SocketAddr>,
+        cap: usize,
+    ) -> Result<SendBuf<'_>, PushError> {
+        self.tx.reserve(sock, addr, cap, false)
+    }
+
+    // ---- submit / wait ----------------------------------------------------
+
+    /// Submits everything queued without waiting. Equivalent to
+    /// `submit_and_wait(0, None)`. Returns the completions ready.
+    #[inline]
+    pub fn submit(&mut self) -> io::Result<usize> {
+        self.submit_and_wait(0, None)
+    }
+
+    /// Submits everything queued and waits until `deadline` for
+    /// `min_complete` completions.
+    #[inline]
+    pub fn submit_and_wait_until(
+        &mut self,
+        min_complete: u32,
+        deadline: Instant,
+    ) -> io::Result<usize> {
+        self.submit_and_wait(
+            min_complete,
+            Some(deadline.saturating_duration_since(Instant::now())),
+        )
+    }
+
+    /// Submits everything queued (sends, receive arms, recycled buffers) and
+    /// waits for at least `min_complete` completions, at most `timeout`
+    /// (`None`: no limit), in a single `io_uring_enter`. Returns the number
+    /// of completions ready for [`Ring::completions`]; `Ok(0)` on timeout.
+    ///
+    /// Successful sends produce no completion, so `min_complete == 1` means
+    /// "one received datagram, error or wake". Prefer 1: under
+    /// `DEFER_TASKRUN` the kernel delays wake-ups for larger counts until
+    /// the count or the timeout is reached. `min_complete == 0` or a zero
+    /// timeout never blocks; with nothing to submit and nothing pending in
+    /// the kernel it does not even make the syscall.
+    ///
+    /// A signal (`EINTR`) ends the wait early with `Ok`.
+    pub fn submit_and_wait(
+        &mut self,
+        min_complete: u32,
+        timeout: Option<Duration>,
+    ) -> io::Result<usize> {
+        if !self.live {
+            self.enable()?;
+        }
+        if self.issuer != thread_mark() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uring: ring used from a thread other than its issuer",
+            ));
+        }
+        if self.rx.hk || !self.closing.is_empty() {
+            self.housekeeping()?;
+        }
+        self.rx.publish();
+        let mut min = min_complete.min(self.rx.cq_entries);
+        if matches!(timeout, Some(d) if d.is_zero()) {
+            min = 0;
+        }
+        let to_submit = self.tx.sq_pending();
+        if to_submit == 0 {
+            let ready = self.rx.refresh_tail();
+            if ready >= min.max(1) {
+                return Ok(ready as usize);
+            }
+            if min == 0 {
+                // SAFETY: `sq_kflags` points into the ring mapping.
+                let kflags = unsafe { (*self.sq_kflags).load(Ordering::Relaxed) };
+                if kflags & (sys::SQ_TASKRUN | sys::SQ_CQ_OVERFLOW) == 0 {
+                    return Ok(ready as usize);
+                }
+            }
+        }
+        let rc = self.enter(to_submit, min, timeout);
+        self.after_enter(rc)?;
+        Ok(self.rx.refresh_tail() as usize)
+    }
+
+    /// One `io_uring_enter`: publishes the SQ tail, submits `to_submit`
+    /// entries and waits for `min` completions.
+    fn enter(&mut self, to_submit: u32, min: u32, timeout: Option<Duration>) -> i32 {
+        if to_submit != 0 {
+            // SAFETY: `sq_ktail` points into the ring mapping. Every entry
+            // below the new tail was fully written by `push_sqe`; the
+            // release store publishes them to the kernel.
+            unsafe { (*self.sq_ktail).store(self.tx.sq_tail, Ordering::Release) };
+        }
+        if self.tx.gso_queued {
+            if !self.scan_armed {
+                self.scan_armed = true;
+                // SAFETY: `cq_ktail` points into the ring mapping.
+                self.scan_from = unsafe { (*self.rx.cq_ktail).load(Ordering::Acquire) };
+            }
+            // SAFETY: `sq_kflags` points into the ring mapping.
+            let kflags = unsafe { (*self.sq_kflags).load(Ordering::Relaxed) };
+            self.scan_tainted |= kflags & sys::SQ_CQ_OVERFLOW != 0;
+        }
+        self.enters += 1;
+        let mut flags = self.enter_flags | sys::ENTER_GETEVENTS;
+        let ts;
+        let arg;
+        let (argp, argsz) = match timeout {
+            Some(d) if min != 0 => {
+                ts = sys::KernelTimespec {
+                    tv_sec: d.as_secs().min(i64::MAX as u64) as i64,
+                    tv_nsec: d.subsec_nanos() as i64,
+                };
+                arg = sys::GetEventsArg {
+                    sigmask: 0,
+                    sigmask_sz: 0,
+                    pad: 0,
+                    ts: ptr::from_ref(&ts) as u64,
+                };
+                flags |= sys::ENTER_EXT_ARG;
+                (
+                    ptr::from_ref(&arg),
+                    std::mem::size_of::<sys::GetEventsArg>(),
+                )
+            }
+            _ => (ptr::null(), 0),
+        };
+        // SAFETY: `argp` is null or points to `arg`/`ts`, which outlive the
+        // call. Memory named by the SQEs being submitted: receive arms name
+        // `recvmsg_hdr` and the buffer pool, both alive until `Drop` has
+        // cancelled them; sends name the arena and the slot pool, which are
+        // not reused before this call returns, and by then every send has
+        // completed (`MSG_DONTWAIT` forbids the kernel to park it).
+        let rc = unsafe { sys::enter(self.enter_fd, to_submit, min, flags, argp, argsz) };
+        // SAFETY: `sq_khead` points into the ring mapping; the kernel wrote
+        // it during the call.
+        let head = unsafe { (*self.sq_khead).load(Ordering::Acquire) };
+        self.sqes_consumed += head.wrapping_sub(self.tx.sq_head) as u64;
+        self.tx.sq_head = head;
+        rc
+    }
+
+    fn after_enter(&mut self, rc: i32) -> io::Result<()> {
+        if rc < 0 {
+            match -rc {
+                // Timeout; signal; CQ backlog must be reaped first; out of
+                // request memory. Unconsumed SQEs stay queued in all four.
+                libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN => {}
+                e => return Err(io::Error::from_raw_os_error(e)),
+            }
+        }
+        if self.tx.sq_pending() == 0 {
+            if self.scan_armed {
+                self.gso_scan();
+                let pending = self.tx.sq_pending();
+                if pending != 0 {
+                    // Plain re-sends of a refused train: out now, no wait.
+                    let rc = self.enter(pending, 0, None);
+                    if rc < 0 && !matches!(-rc, libc::EINTR | libc::EBUSY | libc::EAGAIN) {
+                        return Err(io::Error::from_raw_os_error(-rc));
+                    }
+                }
+            }
+            if self.tx.sq_pending() == 0 {
+                // Every queued send has completed: its memory is free.
+                self.tx.arena_pos = 0;
+                self.tx.slots_used = 0;
+                if !self.closing.is_empty() {
+                    self.release_closed();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks at the completions of the batch the kernel has just taken for
+    /// GSO trains it refused, while their bytes are still in the arena:
+    /// queues each again as plain datagrams, switches the socket to plain
+    /// sends when the refusal is the socket's, and settles the batch's
+    /// probes. Runs after every batch that held a train; costs one pass
+    /// over the completions that batch produced (none, normally).
+    fn gso_scan(&mut self) {
+        self.scan_armed = false;
+        self.tx.gso_queued = false;
+        let trusted = !std::mem::take(&mut self.scan_tainted);
+        self.rx.refresh_tail();
+        let tail = self.rx.cq_tail;
+        // Only completions posted while this batch was submitted: every
+        // send of it completed inside those enters, so a failed train found
+        // here still has its slot and bytes in place. Older completions
+        // may name slots that have been reused; they start below
+        // `scan_from`, or were held back by the kernel (overflow), and
+        // then the batch is not trusted and nothing is re-sent: those
+        // trains are reported as send errors.
+        let mut pos = self.scan_from;
+        if !trusted {
+            pos = tail;
+        } else if (self.rx.cq_head.wrapping_sub(pos) as i32) > 0 {
+            // The caller has taken some already.
+            pos = self.rx.cq_head;
+        }
+        while pos != tail {
+            let at = (pos & self.rx.cq_mask) as usize;
+            pos = pos.wrapping_add(1);
+            // SAFETY: `at` is in `cq_head..cq_tail`: a CQE the kernel has
+            // published and will not rewrite until our head passes it.
+            let Cqe { user_data, res, .. } = unsafe { *self.rx.cqes.add(at) };
+            if user_data >> 56 != K_SEND_GSO || res >= 0 {
+                continue;
+            }
+            let gen = (user_data >> 48) as u8;
+            let idx = ((user_data >> 32) & 0xffff) as usize;
+            let slot_idx = user_data as u32 & 0xffff;
+            let Some(s) = self.tx.socks.get(idx).copied() else {
+                continue;
+            };
+            if s.gen as u8 != gen || s.fd < 0 {
+                continue;
+            }
+            let refusal = gso_refusal(-res);
+            let probe = s.flags & TX_PROBE != 0;
+            if probe && refusal.is_none() {
+                self.tx.socks[idx].flags |= TX_PROBE_UNSURE;
+            }
+            let Some(refusal) = refusal else {
+                continue;
+            };
+            if slot_idx >= self.tx.slots_used {
+                continue;
+            }
+            // SAFETY: `slot_idx < slots_used`: a slot written by `queue_gso`
+            // in the batch that just completed; the arena and slots are not
+            // reset before this scan (see `after_enter`).
+            let (base, len, seg, name, namelen) = unsafe {
+                let slot = &*self.tx.slots.add(slot_idx as usize);
+                (
+                    slot.iov.iov_base as usize,
+                    slot.iov.iov_len,
+                    slot.cmsg[2] as u16 as usize,
+                    slot.hdr.msg_name as usize,
+                    slot.hdr.msg_namelen,
+                )
+            };
+            let arena = self.tx.arena as usize;
+            // The slot must be this completion's (same length, inside the
+            // arena): what is queued below is what the slot describes.
+            if seg == 0
+                || len as u32 & 0xffff != (user_data as u32) >> 16
+                || base < arena
+                || base + len > arena + self.tx.arena_cap
+            {
+                continue;
+            }
+            self.gso_refused += 1;
+            let named = name != 0;
+            let socket_wide = refusal == Refusal::Socket || !named;
+            if probe {
+                self.tx.socks[idx].flags |= if socket_wide {
+                    TX_PROBE_REFUSED
+                } else {
+                    TX_PROBE_UNSURE
+                };
+            } else if socket_wide && s.flags & TX_GSO_OFF == 0 {
+                self.gso_fallbacks += 1;
+                let t = &mut self.tx.socks[idx];
+                t.flags |= TX_GSO_OFF;
+                t.backoff = 0;
+                t.countdown = REPROBE_FIRST;
+            }
+            // Plain re-sends. The queue is empty when the scan starts; if
+            // earlier re-sends have filled it, they go out first.
+            let segs = len.div_ceil(seg);
+            if segs > self.tx.sq_free() as usize {
+                let pending = self.tx.sq_pending();
+                let _ = self.enter(pending, 0, None);
+            }
+            let resent = segs <= self.tx.sq_free() as usize;
+            if resent {
+                let off = base - arena;
+                let addr = if named { name - arena } else { NO_ADDR };
+                let mut o = 0;
+                while o < len {
+                    let n = seg.min(len - o);
+                    self.tx.queue_send(idx, s, off + o, n, addr, namelen);
+                    o += n;
+                }
+            }
+            // SAFETY: as above; we are the queue's only reader, so the
+            // entry is ours to rewrite until our head passes it.
+            let cqe = unsafe { &mut *self.rx.cqes.add(at) };
+            if probe && resent {
+                // A probe that changed nothing and lost nothing: no event.
+                cqe.user_data = ud(K_INTERNAL, 0, 0, 3);
+                continue;
+            }
+            if !probe || !socket_wide {
+                // Becomes `Event::GsoDisabled` / `Event::GsoRefused`. (A
+                // refused probe that could not be re-sent stays a send
+                // error.)
+                let mut flags = resent as u32 * RESENT_OK;
+                if socket_wide {
+                    flags |= RESENT_SOCKET_OFF;
+                } else if self.rx.refused_addrs.len() < REFUSED_ADDR_CAP {
+                    // SAFETY: `name` is the 28-byte address slot `reserve`
+                    // wrote in front of the train, inside the arena.
+                    if let Some(a) = unsafe { decode_addr(name as *const u8, namelen) } {
+                        self.rx.refused_addrs.push_back(a);
+                        flags |= RESENT_HAS_ADDR;
+                    }
+                }
+                cqe.user_data = (user_data & !(0xff << 56)) | (K_GSO_RESENT << 56);
+                cqe.flags = flags;
+            }
+        }
+        for i in 0..self.tx.probing.len() {
+            let t = &mut self.tx.socks[self.tx.probing[i] as usize];
+            if t.flags & TX_PROBE_REFUSED != 0 {
+                t.backoff = (t.backoff + 1).min(REPROBE_MAX_BACKOFF);
+                t.countdown = REPROBE_FIRST << t.backoff;
+            } else if t.flags & TX_PROBE_UNSURE != 0 {
+                t.countdown = REPROBE_FIRST;
+            } else if t.flags & TX_GSO_OFF != 0 {
+                // The probe train went out as GSO.
+                t.flags &= !TX_GSO_OFF;
+                t.backoff = 0;
+                self.gso_restored += 1;
+            }
+            t.flags &= !(TX_PROBE | TX_PROBE_REFUSED | TX_PROBE_UNSURE);
+        }
+        self.tx.probing.clear();
+    }
+
+    /// Enables the ring and binds it to the calling thread.
+    #[cold]
+    fn enable(&mut self) -> io::Result<()> {
+        if self.shut {
+            return Err(shut_down());
+        }
+        self.other_syscalls += 1;
+        // SAFETY: `IORING_REGISTER_ENABLE_RINGS` takes no argument.
+        let rc = unsafe {
+            sys::register(
+                self.fd.as_raw_fd(),
+                sys::REGISTER_ENABLE_RINGS,
+                ptr::null(),
+                0,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::from_raw_os_error(-rc));
+        }
+        self.live = true;
+        self.issuer = thread_mark();
+        if self.want_registered_fd {
+            let mut up = sys::RsrcUpdate {
+                offset: u32::MAX,
+                resv: 0,
+                data: self.fd.as_raw_fd() as u64,
+            };
+            self.other_syscalls += 1;
+            // SAFETY: `up` is a valid, writable `io_uring_rsrc_update`
+            // (offset -1: the kernel picks the index and writes it back).
+            let rc = unsafe {
+                sys::register(
+                    self.fd.as_raw_fd(),
+                    sys::REGISTER_RING_FDS,
+                    ptr::from_mut(&mut up).cast_const().cast(),
+                    1,
+                )
+            };
+            if rc == 1 {
+                self.enter_fd = up.offset;
+                self.enter_flags = sys::ENTER_REGISTERED_RING;
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues the ring's own SQEs (buffer returns, cancels, arms) and
+    /// releases closed sockets. When the SQ is full it flushes without
+    /// waiting and continues, so that a blocking wait never starts with a
+    /// receive left unarmed.
+    #[cold]
+    fn housekeeping(&mut self) -> io::Result<()> {
+        loop {
+            let done = self.queue_housekeeping()?;
+            // A deregistered socket with sends still queued: get them out
+            // and the socket released now, not after a wait that may be
+            // long. (One with a receive to cancel ends that wait itself.)
+            let flush = done
+                && self.tx.sq_pending() != 0
+                && self
+                    .closing
+                    .iter()
+                    .any(|c| !c.sent && self.rx.socks[c.idx as usize].arm != ARM_ARMED);
+            if done && !flush {
+                self.rx.hk = false;
+                return Ok(());
+            }
+            let before = self.tx.sq_pending();
+            let rc = self.enter(before, 0, None);
+            self.after_enter(rc)?;
+            if done {
+                self.rx.hk = false;
+                return Ok(());
+            }
+            if self.tx.sq_pending() >= before {
+                // No progress (CQ backlog): the caller reaps, we retry on
+                // the next submit.
+                return Ok(());
+            }
+        }
+    }
+
+    /// Returns `Ok(false)` when it ran out of SQ entries.
+    fn queue_housekeeping(&mut self) -> io::Result<bool> {
+        self.release_closed();
+        // Legacy buffers: one PROVIDE_BUFFERS per run of consecutive ids.
+        while let Some(&first) = self.rx.legacy_pending.first() {
+            if self.tx.sq_free() == 0 {
+                return Ok(false);
+            }
+            let mut n = 1usize;
+            while n < self.rx.legacy_pending.len()
+                && self.rx.legacy_pending[n] as usize == first as usize + n
+            {
+                n += 1;
+            }
+            self.rx.legacy_pending.drain(..n);
+            // SAFETY: pointer arithmetic inside the pool (`first + n <=
+            // buf_count`).
+            let addr = unsafe {
+                self.rx
+                    .pool
+                    .add(first as usize * self.rx.buf_len as usize)
+            };
+            self.tx.push_sqe(Sqe {
+                opcode: sys::OP_PROVIDE_BUFFERS,
+                flags: sys::IOSQE_CQE_SKIP_SUCCESS,
+                ioprio: 0,
+                fd: n as i32,
+                off: first as u64,
+                addr: addr as u64,
+                len: self.rx.buf_len,
+                op_flags: 0,
+                user_data: ud(K_INTERNAL, 0, 0, 0),
+                buf_group: BGID,
+                personality: 0,
+                addr_len: 0,
+                addr3: 0,
+                pad2: 0,
+            });
+        }
+        while let Some(&idx) = self.cancels.last() {
+            if self.tx.sq_free() == 0 {
+                return Ok(false);
+            }
+            self.cancels.pop();
+            let idx = idx as usize;
+            let s = self.rx.socks[idx];
+            if s.arm != ARM_ARMED {
+                continue;
+            }
+            let kind = if s.want == WANT_RECV { K_RECV } else { K_RECVMSG };
+            self.tx.push_sqe(Sqe {
+                opcode: sys::OP_ASYNC_CANCEL,
+                flags: sys::IOSQE_CQE_SKIP_SUCCESS,
+                ioprio: 0,
+                fd: -1,
+                off: 0,
+                // Matches the user_data of this socket's receive arm.
+                addr: ud(kind, idx, s.gen, 0),
+                len: 0,
+                op_flags: sys::ASYNC_CANCEL_ALL,
+                user_data: ud(K_INTERNAL, 0, 0, 1),
+                buf_group: 0,
+                personality: 0,
+                addr_len: 0,
+                addr3: 0,
+                pad2: 0,
+            });
+        }
+        if let (Some(w), false) = (&self.rx.wake, self.rx.wake_armed) {
+            if self.tx.sq_free() == 0 {
+                return Ok(false);
+            }
+            let efd = w.fd.as_raw_fd();
+            self.tx.push_sqe(Sqe {
+                opcode: sys::OP_POLL_ADD,
+                flags: 0,
+                ioprio: 0,
+                fd: efd,
+                off: 0,
+                addr: 0,
+                len: sys::POLL_ADD_MULTI,
+                op_flags: libc::POLLIN as u32,
+                user_data: ud(K_WAKE, 0, 0, 0),
+                buf_group: 0,
+                personality: 0,
+                addr_len: 0,
+                addr3: 0,
+                pad2: 0,
+            });
+            self.rx.wake_armed = true;
+            self.rx.multishots += 1;
+        }
+        while let Some(&idx) = self.rx.rearm.last() {
+            let idx = idx as usize;
+            let s = self.rx.socks[idx];
+            if s.state != RX_ACTIVE || s.arm != ARM_LISTED || s.want == WANT_NONE {
+                self.rx.rearm.pop();
+                continue;
+            }
+            if self.tx.sq_free() == 0 {
+                return Ok(false);
+            }
+            self.rx.rearm.pop();
+            // RECV: `MSG_TRUNC` asks for the datagram's real length as the
+            // result, which is how a cut one is told from one that fills
+            // the buffer exactly. (RECVMSG reports `MSG_TRUNC` by itself.)
+            let (opcode, kind, addr, len, msg_flags) = if s.want == WANT_RECV {
+                (sys::OP_RECV, K_RECV, 0, 0, libc::MSG_TRUNC as u32)
+            } else {
+                (
+                    sys::OP_RECVMSG,
+                    K_RECVMSG,
+                    ptr::from_ref(&*self.recvmsg_hdr) as u64,
+                    1,
+                    0,
+                )
+            };
+            self.tx.push_sqe(Sqe {
+                opcode,
+                flags: self.tx.file_flag | sys::IOSQE_BUFFER_SELECT,
+                ioprio: sys::RECV_MULTISHOT,
+                fd: self.tx.socks[idx].fd,
+                off: 0,
+                addr,
+                len,
+                op_flags: msg_flags,
+                user_data: ud(kind, idx, s.gen, 0),
+                buf_group: BGID,
+                personality: 0,
+                addr_len: 0,
+                addr3: 0,
+                pad2: 0,
+            });
+            self.rx.socks[idx].arm = ARM_ARMED;
+            self.rx.multishots += 1;
+            self.arms += 1;
+        }
+        Ok(true)
+    }
+
+    // ---- completions ------------------------------------------------------
+
+    /// The completions ready now. See [`Completions`].
+    #[inline]
+    pub fn completions(&mut self) -> Completions<'_> {
+        Completions { rx: &mut self.rx }
+    }
+
+    /// Completions and the send half as two independent borrows, so a
+    /// handler can queue sends (echo, relay, immediate ACK) while it still
+    /// holds a received datagram.
+    #[inline]
+    pub fn split(&mut self) -> (Completions<'_>, Tx<'_>) {
+        (Completions { rx: &mut self.rx }, Tx { tx: &mut self.tx })
+    }
+
+    /// Completions in the queue (as of the last submit or iteration).
+    #[inline]
+    pub fn ready(&self) -> usize {
+        self.rx.cq_tail.wrapping_sub(self.rx.cq_head) as usize
+    }
+
+    /// True when the kernel has work that only an `io_uring_enter` will
+    /// turn into completions (deferred task work, CQ overflow). One atomic
+    /// load; lets a busy loop skip a syscall that would find nothing.
+    #[inline]
+    pub fn kernel_has_work(&self) -> bool {
+        // SAFETY: `sq_kflags` points into the ring mapping.
+        let kflags = unsafe { (*self.sq_kflags).load(Ordering::Relaxed) };
+        kflags & (sys::SQ_TASKRUN | sys::SQ_CQ_OVERFLOW) != 0
+    }
+
+    // ---- introspection ----------------------------------------------------
+
+    /// SQEs queued and not yet submitted.
+    #[inline]
+    pub fn pending_sqes(&self) -> usize {
+        self.tx.sq_pending() as usize
+    }
+
+    /// Free submission-queue entries.
+    #[inline]
+    pub fn sq_free(&self) -> usize {
+        self.tx.sq_free() as usize
+    }
+
+    /// Switches GSO for `sock` by hand. `false`: trains are split into
+    /// plain datagrams when queued and the ring never probes (for a socket
+    /// the caller knows cannot do GSO, e.g. one with `SO_NO_CHECK`).
+    /// `true`: the next train goes out as GSO again, whatever happened
+    /// before (after a route change, say, instead of waiting for the
+    /// ring's own probe).
+    pub fn set_gso(&mut self, sock: SockId, enabled: bool) -> io::Result<()> {
+        self.check(sock)?;
+        let t = &mut self.tx.socks[sock.index()];
+        if enabled {
+            t.flags &= !(TX_GSO_OFF | TX_GSO_PINNED);
+            t.backoff = 0;
+            t.countdown = 0;
+        } else {
+            t.flags |= TX_GSO_OFF | TX_GSO_PINNED;
+        }
+        Ok(())
+    }
+
+    /// Whether `sock` sends GSO trains as one kernel send (`false` after
+    /// [`Event::GsoDisabled`] until a probe succeeds, and after
+    /// `set_gso(sock, false)`).
+    pub fn gso_enabled(&self, sock: SockId) -> bool {
+        self.tx
+            .sock(sock)
+            .is_ok_and(|s| s.flags & TX_GSO_OFF == 0)
+    }
+
+    /// How receive buffers are handed to the kernel on this ring.
+    #[inline]
+    pub fn buffer_kind(&self) -> BufferKind {
+        self.buffer_kind
+    }
+
+    /// True when the ring runs with `IORING_SETUP_DEFER_TASKRUN`.
+    #[inline]
+    pub fn defer_taskrun(&self) -> bool {
+        self.defer_taskrun
+    }
+
+    /// True when sockets are registered as fixed files.
+    #[inline]
+    pub fn fixed_files(&self) -> bool {
+        self.fixed_files
+    }
+
+    /// True when `io_uring_enter` uses a registered ring fd.
+    #[inline]
+    pub fn registered_ring_fd(&self) -> bool {
+        self.enter_flags & sys::ENTER_REGISTERED_RING != 0
+    }
+
+    /// Payload bytes a receive buffer holds (after [`RECVMSG_OVERHEAD`] for
+    /// sockets armed with [`Ring::arm_recv_from`]).
+    #[inline]
+    pub fn recv_buffer_len(&self) -> usize {
+        self.rx.buf_len as usize
+    }
+
+    /// Cumulative counters.
+    pub fn stats(&self) -> Stats {
+        Stats {
+            enters: self.enters,
+            other_syscalls: self.other_syscalls,
+            sqes: self.sqes_consumed,
+            cqes: self.rx.cqes_reaped,
+            datagrams: self.rx.datagrams,
+            sends: self.tx.sends,
+            send_errors: self.rx.send_errors,
+            enobufs: self.rx.enobufs,
+            arms: self.arms,
+            wakes: self.rx.wakes,
+            gso_fallbacks: self.gso_fallbacks,
+            gso_refused: self.gso_refused,
+            gso_restored: self.gso_restored,
+        }
+    }
+
+    // ---- teardown ---------------------------------------------------------
+
+    /// Cancels everything in flight and waits for the kernel to confirm.
+    /// Returns false when that could not be established (wrong thread, ring
+    /// error): the caller must then not free memory the kernel may write.
+    fn quiesce(&mut self) -> bool {
+        if !self.live {
+            // Never enabled (the kernel has not seen a single SQE), or
+            // shut down (it has confirmed the end of every one).
+            return true;
+        }
+        if self.issuer != thread_mark() {
+            return false;
+        }
+        // Drop SQEs the kernel has not consumed, un-counting unsubmitted
+        // multishot arms.
+        let mut pos = self.tx.sq_head;
+        while pos != self.tx.sq_tail {
+            // SAFETY: index masked into the SQE array; we wrote this entry.
+            let sqe = unsafe { &*self.tx.sqes.add((pos & self.tx.sq_mask) as usize) };
+            if matches!(sqe.user_data >> 56, K_RECV | K_RECVMSG | K_WAKE) {
+                self.rx.multishots = self.rx.multishots.saturating_sub(1);
+            }
+            pos = pos.wrapping_add(1);
+        }
+        self.tx.sq_tail = self.tx.sq_head;
+        self.tx.probing.clear();
+        self.tx.gso_queued = false;
+        self.scan_armed = false;
+        for _ in 0..16 {
+            if self.rx.multishots == 0 {
+                return true;
+            }
+            self.rx.publish();
+            self.tx.push_sqe(Sqe {
+                opcode: sys::OP_ASYNC_CANCEL,
+                flags: sys::IOSQE_CQE_SKIP_SUCCESS,
+                ioprio: 0,
+                fd: -1,
+                off: 0,
+                addr: 0,
+                len: 0,
+                op_flags: sys::ASYNC_CANCEL_ALL | sys::ASYNC_CANCEL_ANY,
+                user_data: ud(K_INTERNAL, 0, 0, 2),
+                buf_group: 0,
+                personality: 0,
+                addr_len: 0,
+                addr3: 0,
+                pad2: 0,
+            });
+            let rc = self.enter(1, 1, Some(Duration::from_millis(20)));
+            if rc < 0 && !matches!(-rc, libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN) {
+                return false;
+            }
+            if self.tx.sq_pending() != 0 {
+                // Not consumed (CQ backlog): reap and try again.
+                self.tx.sq_tail = self.tx.sq_head;
+            }
+            // Reaping counts the terminal completions down.
+            let mut cq = Completions { rx: &mut self.rx };
+            while cq.next().is_some() {}
+        }
+        self.rx.multishots == 0
+    }
+}
+
+impl Ring {
+    /// Ends the ring's work, on its own thread: cancels every receive and
+    /// the wake poll, waits for the kernel to confirm, and releases every
+    /// socket (and the registered ring fd). The ring is inert afterwards:
+    /// submitting and registering fail, every handle is invalid. It can
+    /// then be moved to any thread and dropped there with nothing leaked
+    /// and nothing left running, which a plain drop on another thread
+    /// cannot promise (see the module docs, "Threads").
+    ///
+    /// SQEs that were queued and not submitted are discarded, like
+    /// completions that were not taken: submit and take them first if they
+    /// matter. Calling it again is a no-op.
+    ///
+    /// Errors: [`io::ErrorKind::InvalidInput`] on a thread other than the
+    /// ring's (nothing is changed); another error if the kernel did not
+    /// confirm the cancellation (the ring is then left to `Drop`'s rules).
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        if self.shut {
+            return Ok(());
+        }
+        if self.live && self.issuer != thread_mark() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uring: shutdown on a thread other than the ring's",
+            ));
+        }
+        if !self.quiesce() {
+            return Err(io::Error::other(
+                "uring: the kernel did not confirm the cancellation",
+            ));
+        }
+        self.release_descriptors();
+        if self.fixed_files {
+            // The table holds the sockets; the ring fd stays open until
+            // the drop, so give them up here.
+            // SAFETY: `IORING_UNREGISTER_FILES` takes no argument.
+            unsafe {
+                sys::register(self.fd.as_raw_fd(), sys::UNREGISTER_FILES, ptr::null(), 0);
+            }
+        }
+        for (t, r) in self.tx.socks.iter_mut().zip(self.rx.socks.iter_mut()) {
+            t.flags = 0;
+            r.state = RX_FREE;
+            r.want = WANT_NONE;
+            r.arm = ARM_IDLE;
+        }
+        self.cancels.clear();
+        self.closing.clear();
+        self.rx.rearm.clear();
+        self.rx.legacy_pending.clear();
+        self.rx.refused_addrs.clear();
+        self.rx.hk = false;
+        // Nothing is left to take: skip what was not read.
+        self.rx.refresh_tail();
+        self.rx.cq_head = self.rx.cq_tail;
+        self.rx.held = NO_BUF;
+        self.shut = true;
+        self.live = false;
+        Ok(())
+    }
+
+    /// Gives up the descriptors the ring holds besides its own: the
+    /// registered ring fd (only its thread can) and the sockets'
+    /// duplicates. For `shutdown` and `Drop`.
+    fn release_descriptors(&mut self) {
+        if self.live && self.issuer == thread_mark() && self.registered_ring_fd() {
+            let up = sys::RsrcUpdate {
+                offset: self.enter_fd,
+                resv: 0,
+                data: 0,
+            };
+            // SAFETY: `up` names the index `REGISTER_RING_FDS` gave us.
+            unsafe {
+                sys::register(
+                    self.fd.as_raw_fd(),
+                    sys::UNREGISTER_RING_FDS,
+                    ptr::from_ref(&up).cast(),
+                    1,
+                );
+            }
+            self.enter_fd = self.fd.as_raw_fd() as u32;
+            self.enter_flags &= !sys::ENTER_REGISTERED_RING;
+        }
+        if !self.fixed_files {
+            for s in self.tx.socks.iter_mut() {
+                if s.fd >= 0 {
+                    // SAFETY: a duplicate descriptor owned by the ring
+                    // (`register_socket`), closed exactly once: the slot
+                    // forgets it here.
+                    unsafe { libc::close(s.fd) };
+                    s.fd = -1;
+                }
+            }
+        }
+    }
+}
+
+fn shut_down() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "uring: the ring was shut down")
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        // After `shutdown` this finds nothing to do and `quiet` is true.
+        let quiet = self.quiesce();
+        self.release_descriptors();
+        if !quiet {
+            // A receive may still be armed in the kernel, and closing the
+            // ring fd cancels it only asynchronously. Leak what it could
+            // touch instead of freeing memory it may write to.
+            for m in [
+                self.pool_map.take(),
+                self.bring_map.take(),
+                self.arena_map.take(),
+                self.slots_map.take(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                m.leak();
+            }
+            std::mem::forget(std::mem::replace(
+                &mut self.recvmsg_hdr,
+                // SAFETY: all-zero is a valid `msghdr`.
+                Box::new(unsafe { std::mem::zeroed() }),
+            ));
+        }
+        // Fields drop in declaration order: `fd` (closing the ring) first,
+        // then the mappings.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_data_round_trips() {
+        let v = ud(K_SEND_GSO, 0xbeef, 0x1234_567a, 0xdead_0042);
+        assert_eq!(v >> 56, K_SEND_GSO);
+        assert_eq!((v >> 48) as u8, 0x7a);
+        assert_eq!(((v >> 32) & 0xffff) as usize, 0xbeef);
+        assert_eq!(v as u32, 0xdead_0042);
+        let id = SockId::new(513, 0x8765_4321);
+        assert_eq!((id.index(), id.gen()), (513, 0x8765_4321));
+        assert_eq!(std::mem::size_of::<TxSock>(), 12);
+        assert_eq!(std::mem::size_of::<RxSock>(), 16);
+    }
+
+    #[test]
+    fn sockaddr_round_trips() {
+        let mut buf = [0u8; 28];
+        for a in ["192.0.2.7:4242", "[2001:db8::9%7]:65000"] {
+            let a: SocketAddr = a.parse().unwrap();
+            // SAFETY: `buf` is 28 bytes.
+            let back = unsafe {
+                let n = encode_addr(&a, buf.as_mut_ptr());
+                decode_addr(buf.as_ptr(), n)
+            };
+            assert_eq!(back, Some(a));
+        }
+        // SAFETY: `buf` is 28 bytes.
+        assert_eq!(unsafe { decode_addr([0u8; 28].as_ptr(), 28) }, None);
+    }
+
+    #[test]
+    fn msg_slot_layout() {
+        assert_eq!(std::mem::size_of::<MsgSlot>(), 96);
+        // CMSG_SPACE(2) and CMSG_LEN(2) as written by `queue_gso`.
+        // SAFETY: pure arithmetic macros.
+        unsafe {
+            assert_eq!(libc::CMSG_SPACE(2), 24);
+            assert_eq!(libc::CMSG_LEN(2), 18);
+        }
+        assert_eq!(std::mem::size_of::<libc::cmsghdr>(), 16);
+    }
+
+    #[test]
+    fn push_errors_classify() {
+        assert!(PushError::SqFull.is_backpressure());
+        assert!(PushError::SlotsFull.is_backpressure());
+        assert!(PushError::ArenaFull.is_backpressure());
+        assert!(!PushError::TooLarge.is_backpressure());
+        assert_eq!(
+            io::Error::from(PushError::ArenaFull).kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+}

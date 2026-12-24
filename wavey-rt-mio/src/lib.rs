@@ -11,6 +11,8 @@
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
 
 mod batch;
+#[cfg(target_os = "linux")]
+pub mod uring;
 
 pub use batch::{Ready, WaitStats, Waiter};
 
