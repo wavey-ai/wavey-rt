@@ -135,11 +135,13 @@ fn ack(buf: &mut [u8], rxc: &Option<SessionCrypto>, fseq: u32, now: u64, ack_seq
 fn init(ring: usize) {
     {
         let n = 128usize;
-        let a0 = snap();
+        // The vector that holds the sessions is reserved first, so "new"
+        // counts what `Session::new` takes from the heap and not the
+        // sessions' own bytes (printed apart, as "struct").
+        let mut v: Vec<Session> = Vec::with_capacity(n);
         let r0 = rss_kb();
-        let mut v: Vec<Session> = (0..n)
-            .map(|_| Session::new(cfg(ring, None, FecMode::Adaptive)))
-            .collect();
+        let a0 = snap();
+        v.extend((0..n).map(|_| Session::new(cfg(ring, None, FecMode::Adaptive))));
         let a1 = snap();
         for s in v.iter_mut() {
             s.warm_up();
@@ -160,7 +162,8 @@ fn init(ring: usize) {
         let a3 = snap();
         let r2 = rss_kb();
         println!(
-            "ring={ring:6}: new {:6} B/{:3} allocs, warm_up {:6} B/{:3} allocs, first send {:7} B/{:3} allocs | first send+poll mean {:7.2} us worst {:7.2} us | RSS/session: after warm_up {:4} KB, after first send {:4} KB",
+            "ring={ring:6}: struct {:5} B, new {:6} B/{:3} allocs, warm_up {:6} B/{:3} allocs, first send {:7} B/{:3} allocs | first send+poll mean {:7.2} us worst {:7.2} us | RSS/session: after warm_up {:4} KB, after first send {:4} KB",
+            std::mem::size_of::<Session>(),
             (a1.0 - a0.0) / n,
             (a1.1 - a0.1) / n,
             (a2.0 - a1.0) / n,
