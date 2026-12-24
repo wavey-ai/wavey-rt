@@ -977,19 +977,56 @@ unsafe fn prefix_sum<B: Backend, I: Iterator<Item = (u8, [u8; 16])>>(
     B::store(acc.as_mut_ptr(), a);
 }
 
-/// Splits a 4-source call for levels whose `BATCH` is 2 (32-bit x86).
+/// `N` sources over the whole of `dst` with no staging: one `N`-way pass where
+/// the level fuses that many sources, otherwise full batches and a remainder
+/// (which only GFNI's five to eight sources on table levels, and 32-bit x86,
+/// ever need).
+///
+/// # Safety
+/// As [`kern`], for `1 <= N <= 8`.
 #[inline(always)]
-unsafe fn k4<S: KernelSet, const COPY: bool>(
+unsafe fn kn<S: KernelSet, const N: usize, const COPY: bool>(
     dst: *mut u8,
-    s: [*const u8; 4],
-    c: [u8; 4],
+    s: [*const u8; N],
+    c: [u8; N],
     len: usize,
 ) {
-    if S::BATCH >= 4 {
-        S::k::<4, COPY>(dst, s, c, len);
-    } else {
-        S::k::<2, COPY>(dst, [s[0], s[1]], [c[0], c[1]], len);
-        S::k::<2, false>(dst, [s[2], s[3]], [c[2], c[3]], len);
+    if N <= S::BATCH {
+        return S::k::<N, COPY>(dst, s, c, len);
+    }
+    #[inline(always)]
+    unsafe fn part<S: KernelSet, const N: usize, const M: usize, const COPY: bool>(
+        dst: *mut u8,
+        s: &[*const u8; N],
+        c: &[u8; N],
+        at: usize,
+        copy: bool,
+        len: usize,
+    ) {
+        let mut ps = [std::ptr::null::<u8>(); M];
+        let mut pc = [0u8; M];
+        let mut j = 0;
+        while j < M {
+            ps[j] = s[at + j];
+            pc[j] = c[at + j];
+            j += 1;
+        }
+        if copy {
+            S::k::<M, true>(dst, ps, pc, len)
+        } else {
+            S::k::<M, false>(dst, ps, pc, len)
+        }
+    }
+    let mut at = 0;
+    while at < N {
+        let copy = COPY && at == 0;
+        match (N - at).min(S::BATCH) {
+            1 => part::<S, N, 1, COPY>(dst, &s, &c, at, copy, len),
+            2 => part::<S, N, 2, COPY>(dst, &s, &c, at, copy, len),
+            3 => part::<S, N, 3, COPY>(dst, &s, &c, at, copy, len),
+            _ => part::<S, N, 4, COPY>(dst, &s, &c, at, copy, len),
+        }
+        at += S::BATCH.min(4);
     }
 }
 
@@ -1044,11 +1081,13 @@ mod scalar {
             }
         }
     }
-    pub(super) unsafe fn add4(dst: *mut u8, s: [*const u8; 4], c: [u8; 4], len: usize) {
-        k::<4, false>(dst, s, c, len)
-    }
-    pub(super) unsafe fn copy4(dst: *mut u8, s: [*const u8; 4], c: [u8; 4], len: usize) {
-        k::<4, true>(dst, s, c, len)
+    pub(super) unsafe fn small<const N: usize, const COPY: bool>(
+        dst: *mut u8,
+        s: [*const u8; N],
+        c: [u8; N],
+        len: usize,
+    ) {
+        k::<N, COPY>(dst, s, c, len)
     }
     pub(super) unsafe fn win_add(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
         window::<Ks, false>(dst, srcs, coeffs)
@@ -1108,13 +1147,15 @@ macro_rules! vector_level {
             ) {
                 kern::<$B, N, COPY>(dst, s, c, len)
             }
+            /// A whole window of `N` full-length sources (see [`kn`]).
             #[target_feature(enable = $feat)]
-            pub(super) unsafe fn add4(dst: *mut u8, s: [*const u8; 4], c: [u8; 4], len: usize) {
-                k4::<Ks, false>(dst, s, c, len)
-            }
-            #[target_feature(enable = $feat)]
-            pub(super) unsafe fn copy4(dst: *mut u8, s: [*const u8; 4], c: [u8; 4], len: usize) {
-                k4::<Ks, true>(dst, s, c, len)
+            pub(super) unsafe fn small<const N: usize, const COPY: bool>(
+                dst: *mut u8,
+                s: [*const u8; N],
+                c: [u8; N],
+                len: usize,
+            ) {
+                kn::<Ks, N, COPY>(dst, s, c, len)
             }
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn win_add(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
@@ -1335,7 +1376,7 @@ vector_level!(neon, "neon", arm::Neon, arm::Neon);
 #[cfg(target_arch = "aarch64")]
 mod neon_clmul {
     use super::*;
-    pub(super) use super::neon::{add4, copy4, k, prefix};
+    pub(super) use super::neon::{k, prefix, small};
 
     // Thresholds measured on Apple M4 (encode_repair against the 4-way table
     // kernel): 8 sources of 1316 B 1.15x, 16 1.27x, 32 1.36x; at 564 B 1.03x,
@@ -1887,7 +1928,7 @@ unsafe fn mul_add_4_lv(lv: Level, dst: &mut [u8], s: [&[u8]; 4], c: [u8; 4]) {
     }
     let p = [s[0].as_ptr(), s[1].as_ptr(), s[2].as_ptr(), s[3].as_ptr()];
     // SAFETY: every slice is at least `len` bytes; no source overlaps `dst`.
-    dispatch!(lv, add4(dst.as_mut_ptr(), p, c, len))
+    dispatch!(lv, small::<4, false>(dst.as_mut_ptr(), p, c, len))
 }
 
 #[inline]
@@ -1903,38 +1944,90 @@ unsafe fn mul_copy_4_lv(lv: Level, dst: &mut [u8], s: [&[u8]; 4], c: [u8; 4]) {
     }
     let p = [s[0].as_ptr(), s[1].as_ptr(), s[2].as_ptr(), s[3].as_ptr()];
     // SAFETY: every slice is at least `len` bytes; no source overlaps `dst`.
-    dispatch!(lv, copy4(dst.as_mut_ptr(), p, c, len))
+    dispatch!(lv, small::<4, true>(dst.as_mut_ptr(), p, c, len))
 }
 
-/// The four pointers of a window that is exactly four sources, each covering
-/// all of a non-empty `dst`: the shape the 4-way kernel takes directly,
-/// without the window driver's staging.
+/// Most sources a window may have to skip the window driver ([`small_lv`]).
+const SMALL_MAX: usize = 8;
+
+/// The pointers and coefficients of a window that is exactly `N` sources,
+/// each covering all of a non-empty `dst`: the shape an `N`-way kernel takes
+/// directly, without the window driver's staging.
 #[inline(always)]
-fn exactly_four(dst: &[u8], srcs: &[&[u8]], coeffs: &[u8]) -> Option<([*const u8; 4], [u8; 4])> {
-    let (&[a, b, c, d], &[ca, cb, cc, cd]) = (srcs, coeffs) else {
-        return None;
-    };
+fn exactly<const N: usize>(
+    dst: &[u8],
+    srcs: &[&[u8]],
+    coeffs: &[u8],
+) -> Option<([*const u8; N], [u8; N])> {
+    let s: &[&[u8]; N] = srcs.try_into().ok()?;
+    let c: &[u8; N] = coeffs.try_into().ok()?;
     let len = dst.len();
-    if len == 0 || a.len().min(b.len()).min(c.len()).min(d.len()) < len {
+    if len == 0 {
         return None;
     }
-    Some(([a.as_ptr(), b.as_ptr(), c.as_ptr(), d.as_ptr()], [ca, cb, cc, cd]))
+    let mut p = [std::ptr::null::<u8>(); N];
+    let mut j = 0;
+    while j < N {
+        if s[j].len() < len {
+            return None;
+        }
+        p[j] = s[j].as_ptr();
+        j += 1;
+    }
+    Some((p, *c))
+}
+
+/// Applies a window of one to [`SMALL_MAX`] sources that all cover `dst`
+/// straight through the kernels and reports `true`; `false` (nothing done)
+/// for every other window.
+///
+/// The session encodes such windows whenever few packets are unacknowledged.
+/// Through the window driver they paid its staging pass, a fixed 2-9 ns per
+/// repair on Apple M4 (0.87-0.96x of the code before the driver at one to
+/// three sources of 564 to 1456 bytes).
+#[inline(always)]
+unsafe fn small_lv<const COPY: bool>(
+    lv: Level,
+    dst: &mut [u8],
+    srcs: &[&[u8]],
+    coeffs: &[u8],
+) -> bool {
+    macro_rules! arm {
+        ($n:literal) => {{
+            let Some((p, c)) = exactly::<$n>(dst, srcs, coeffs) else {
+                return false;
+            };
+            // SAFETY: `$n` sources of at least `dst.len()` bytes, none
+            // overlapping `dst` (`&` versus `&mut`).
+            dispatch!(lv, small::<$n, COPY>(dst.as_mut_ptr(), p, c, dst.len()));
+            true
+        }};
+    }
+    match srcs.len() {
+        1 => arm!(1),
+        2 => arm!(2),
+        3 => arm!(3),
+        4 => arm!(4),
+        5 => arm!(5),
+        6 => arm!(6),
+        7 => arm!(7),
+        8 => arm!(8),
+        _ => false,
+    }
 }
 
 #[inline]
 unsafe fn mul_sum_add_lv(lv: Level, dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
-    if let Some((p, c)) = exactly_four(dst, srcs, coeffs) {
-        // SAFETY: four sources of at least `dst.len()` bytes, none overlapping `dst`.
-        return dispatch!(lv, add4(dst.as_mut_ptr(), p, c, dst.len()));
+    if srcs.len() <= SMALL_MAX && small_lv::<false>(lv, dst, srcs, coeffs) {
+        return;
     }
     dispatch!(lv, win_add(dst, srcs, coeffs))
 }
 
 #[inline]
 unsafe fn mul_sum_copy_lv(lv: Level, dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
-    if let Some((p, c)) = exactly_four(dst, srcs, coeffs) {
-        // SAFETY: as in `mul_sum_add_lv`.
-        return dispatch!(lv, copy4(dst.as_mut_ptr(), p, c, dst.len()));
+    if srcs.len() <= SMALL_MAX && small_lv::<true>(lv, dst, srcs, coeffs) {
+        return;
     }
     dispatch!(lv, win_copy(dst, srcs, coeffs))
 }
@@ -2686,6 +2779,150 @@ mod tests {
                     let srcs: Vec<&[u8]> = pool[..n].iter().map(|p| &p[..len]).collect();
                     let coeffs: Vec<u8> = (0..n).map(|_| (rng.next() >> 9) as u8).collect();
                     check_window(lv, &base[..len], &srcs, &coeffs, &format!("n={n} len={len}"));
+                }
+            }
+        }
+    }
+
+    /// A level that fuses two sources per pass, as the table kernels do on
+    /// 32-bit x86 (which no test machine runs), built on the scalar kernels.
+    struct Pairs;
+    impl KernelSet for Pairs {
+        const BATCH: usize = 2;
+        unsafe fn k<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: [*const u8; N],
+            c: [u8; N],
+            len: usize,
+        ) {
+            assert!(N <= Self::BATCH, "kn passed {N} sources to a 2-way level");
+            scalar::k::<N, COPY>(dst, s, c, len)
+        }
+        unsafe fn k_inline<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: [*const u8; N],
+            c: [u8; N],
+            len: usize,
+        ) {
+            Self::k::<N, COPY>(dst, s, c, len)
+        }
+    }
+
+    /// `kn` splits a window wider than the level's batch into full batches
+    /// and a remainder, initialising `dst` exactly once in the `=` form.
+    #[test]
+    fn kn_splits_windows_wider_than_the_batch() {
+        let mut rng = Rng(0x0DDB_A11C_0FFE_E000);
+        let pool: Vec<Vec<u8>> = (0..8).map(|_| rng.bytes(300)).collect();
+        let base = rng.bytes(300);
+        fn run<S: KernelSet, const N: usize>(pool: &[Vec<u8>], base: &[u8], len: usize, seed: u8) {
+            let srcs: Vec<&[u8]> = pool[..N].iter().map(|p| &p[..len]).collect();
+            let c: [u8; N] = std::array::from_fn(|k| seed.wrapping_mul(k as u8 * 2 + 1).wrapping_add(k as u8));
+            let p: [*const u8; N] = std::array::from_fn(|k| srcs[k].as_ptr());
+            for copy in [false, true] {
+                let mut want = base[..len].to_vec();
+                ref_window(&mut want, &srcs, &c, copy);
+                let mut g = Guarded::new(&base[..len]);
+                let d = g.dst().as_mut_ptr();
+                // SAFETY: `N` sources of `len` bytes, none overlapping `dst`;
+                // `S` is a scalar or baseline level.
+                unsafe {
+                    if copy {
+                        kn::<S, N, true>(d, p, c, len);
+                    } else {
+                        kn::<S, N, false>(d, p, c, len);
+                    }
+                }
+                g.check(&want, &format!("kn batch={} n={N} len={len} copy={copy}", S::BATCH));
+            }
+        }
+        for len in [1usize, 15, 16, 17, 64, 77, 300] {
+            for seed in [0u8, 1, 2, 93, 255] {
+                macro_rules! all {
+                    ($S:ty) => {
+                        run::<$S, 1>(&pool, &base, len, seed);
+                        run::<$S, 2>(&pool, &base, len, seed);
+                        run::<$S, 3>(&pool, &base, len, seed);
+                        run::<$S, 4>(&pool, &base, len, seed);
+                        run::<$S, 5>(&pool, &base, len, seed);
+                        run::<$S, 6>(&pool, &base, len, seed);
+                        run::<$S, 7>(&pool, &base, len, seed);
+                        run::<$S, 8>(&pool, &base, len, seed);
+                    };
+                }
+                all!(Pairs);
+                all!(scalar::Ks);
+                #[cfg(target_arch = "aarch64")]
+                all!(neon::Ks);
+            }
+        }
+    }
+
+    /// Windows of one to `SMALL_MAX` sources that all cover `dst` go straight
+    /// to the kernels; every other window is left, untouched, to the driver.
+    /// Both routes match the reference at every level.
+    #[test]
+    fn small_windows_skip_the_driver_and_match_reference() {
+        let mut rng = Rng(0x51A1_1BAD_CAFE_0001);
+        let pool: Vec<Vec<u8>> = (0..SMALL_MAX + 1).map(|_| rng.bytes(1600)).collect();
+        let base = rng.bytes(1500);
+        // Whether the direct path takes the window, checked on a copy.
+        let direct = |lv: Level, len: usize, srcs: &[&[u8]], coeffs: &[u8]| -> bool {
+            let mut d = base[..len].to_vec();
+            // SAFETY: `lv` comes from `supported_levels()`.
+            let (add, copy) = unsafe {
+                let add = small_lv::<false>(lv, &mut d, srcs, coeffs);
+                if !add {
+                    assert_eq!(d, &base[..len], "a refused window must not be touched");
+                }
+                (add, small_lv::<true>(lv, &mut d, srcs, coeffs))
+            };
+            assert_eq!(add, copy);
+            add
+        };
+        let lens = [1usize, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 188, 564, 1316, 1331, 1456];
+        for lv in supported_levels() {
+            for n in 1..=SMALL_MAX {
+                for &len in &lens {
+                    let what = format!("n={n} len={len}");
+                    let mut coeffs: Vec<u8> = (0..n).map(|_| (rng.next() >> 9) as u8).collect();
+                    coeffs[rng.below(n)] = rng.below(2) as u8;
+                    // Exactly `len` bytes each.
+                    let exact: Vec<&[u8]> = pool[..n].iter().map(|p| &p[..len]).collect();
+                    assert!(direct(lv, len, &exact, &coeffs), "{what} exact");
+                    check_window(lv, &base[..len], &exact, &coeffs, &format!("{what} exact"));
+                    // Longer sources are truncated to `dst`.
+                    let longer: Vec<&[u8]> = (0..n).map(|k| &pool[k][..len + 1 + 13 * k]).collect();
+                    assert!(direct(lv, len, &longer, &coeffs), "{what} longer");
+                    check_window(lv, &base[..len], &longer, &coeffs, &format!("{what} longer"));
+                    // One short source: the driver's staircase.
+                    let mut short = exact.clone();
+                    let at = rng.below(n);
+                    short[at] = &pool[at][..rng.below(len)];
+                    assert!(!direct(lv, len, &short, &coeffs), "{what} short");
+                    check_window(lv, &base[..len], &short, &coeffs, &format!("{what} short"));
+                    // More sources than coefficients, and the reverse.
+                    let more: Vec<&[u8]> = pool[..n + 1].iter().map(|p| &p[..len]).collect();
+                    assert!(!direct(lv, len, &more, &coeffs), "{what} extra source");
+                    check_window(lv, &base[..len], &more, &coeffs, &format!("{what} extra source"));
+                    if n > 1 {
+                        assert!(!direct(lv, len, &exact[..n - 1], &coeffs), "{what} extra coeff");
+                        check_window(lv, &base[..len], &exact[..n - 1], &coeffs, &format!("{what} extra coeff"));
+                    }
+                }
+            }
+            // Outside the direct range.
+            let nine: Vec<&[u8]> = pool.iter().map(|p| &p[..64]).collect();
+            assert!(!direct(lv, 64, &nine, &[3; SMALL_MAX + 1]));
+            assert!(!direct(lv, 64, &[], &[]));
+            assert!(!direct(lv, 0, &[&pool[0][..4]], &[7]));
+            // Every coefficient through the one-, two- and three-source forms.
+            for c in 0..=255u8 {
+                for n in 1..=3usize {
+                    let srcs: Vec<&[u8]> = pool[..n].iter().map(|p| &p[..77]).collect();
+                    let coeffs = [c, c.wrapping_mul(31).wrapping_add(7), !c];
+                    assert!(direct(lv, 77, &srcs, &coeffs[..n]));
+                    check_window(lv, &base[..77], &srcs, &coeffs[..n], &format!("n={n} c={c}"));
                 }
             }
         }

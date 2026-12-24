@@ -142,7 +142,7 @@ fn main() {
     // 2. encode_repair over uniform windows.
     let mut sym = [0u8; MAX_SYMBOL_LEN + 64];
     for plen in [188usize, 1316, 1456] {
-        for w in [4usize, 8, 16, 32, 48, 64] {
+        for w in [1usize, 2, 3, 4, 7, 8, 16, 32, 48, 64] {
             b.run(&format!("encode_repair W={w:<2} {plen}"), w, w * plen, |seed| {
                 let n = encode_repair(
                     0,
