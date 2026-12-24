@@ -563,6 +563,7 @@ fn gso_refused_falls_back_to_plain_sends() {
                     token,
                     errno,
                     resent,
+                    ..
                 } => {
                     assert_eq!((sock, token, errno), (id, 41, libc::EINVAL));
                     assert!(resent);
