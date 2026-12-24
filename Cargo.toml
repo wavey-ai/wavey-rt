@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.1.1"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.92"
 license = "MIT"
 authors = ["Wavey AI <engineering@wavey.ai>"]
 repository = "https://github.com/wavey-ai/wavey-rt"
