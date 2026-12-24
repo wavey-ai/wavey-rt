@@ -5,19 +5,19 @@
 //!
 //! # Shape
 //!
-//! * **Counter mode** runs eight blocks wide: eight AES states are in flight
-//!   per 128-byte chunk (eight 128-bit vectors, or four 256-bit vectors with
-//!   VAES), so the AES units stay busy instead of waiting on one block's 14
-//!   rounds.
-//! * **GHASH** multiplies by precomputed powers `H^8 .. H^1` and reduces once
-//!   per group of up to eight blocks (aggregated, or deferred, reduction): the
-//!   eight products are independent, and the serial dependency from one group
-//!   to the next is one multiplication and one reduction long.
-//! * **Sealing is stitched**: each chunk is encrypted and hashed in one pass
-//!   while it is in registers. The hash of a chunk needs that chunk's
-//!   ciphertext, so the loop hashes the previous chunk's ciphertext (still in
-//!   registers) next to the AES rounds of the current chunk: the two are
-//!   independent and run side by side.
+//! * **Counter mode** runs eight vectors wide: eight AES states are in flight
+//!   per chunk, so the AES units stay busy instead of waiting on one state's 14
+//!   rounds. A chunk is 8 blocks (128 bytes) with 128-bit vectors and 16
+//!   blocks (256 bytes) with VAES.
+//! * **GHASH** multiplies by precomputed powers of `H` and reduces once per
+//!   chunk (aggregated, or deferred, reduction): the products are independent,
+//!   and the serial dependency from one chunk to the next is one
+//!   multiplication and one reduction long.
+//! * **Sealing is stitched**: each chunk is encrypted and hashed in one pass.
+//!   The hash of a chunk needs that chunk's ciphertext, so the loop hashes the
+//!   previous chunk's ciphertext next to the AES rounds of the current chunk:
+//!   the two are independent and run side by side. (NEON has registers enough
+//!   to keep the previous chunk; x86 reads it back from the output.)
 //! * **Opening is one pass too.** GHASH is over the ciphertext, which is the
 //!   input, so the hash and the AES rounds of the same chunk are independent
 //!   and need no lag. The plaintext is therefore written before the tag is
@@ -25,22 +25,22 @@
 //!   returns: an in-place open re-applies the keystream, which restores the
 //!   ciphertext bit for bit (what RustCrypto, which verifies before it
 //!   decrypts, leaves there), and an open into a separate buffer zeroes that
-//!   buffer. (Verifying first and decrypting second was measured: both halves
-//!   eight wide, it is a third slower at 1316 bytes on an Apple M4, 215 ns
-//!   against 162 ns.)
+//!   buffer. (Verifying first and decrypting second was tried with both halves
+//!   eight wide: it was a third slower at 1316 bytes on an Apple M4.)
 //! * **Short inputs and tails**: what is left after the last full chunk (and
-//!   that is the whole payload below 128 bytes) is at most 127 bytes. It takes
-//!   at most two AES batches, and the counter block that masks the tag rides
-//!   in the last of them, so it never costs an AES latency of its own. The
-//!   last partial block is copied through a 16-byte stack buffer: nothing is
-//!   read or written outside the caller's slices. The length block is folded
-//!   into the last GHASH group.
+//!   that is the whole payload of a small packet) takes a 128-byte step where a
+//!   chunk is 256 bytes, a 64-byte step, and a last batch of at most 64 bytes
+//!   in which the counter block that masks the tag rides along, so that it
+//!   never costs an AES latency of its own. The bytes of a last partial block
+//!   are picked up and put down in two overlapping pieces that lie inside it:
+//!   nothing is read or written outside the caller's slices. The length block
+//!   is folded into the last GHASH group.
 //!
 //! # Constant time
 //!
 //! Every data-dependent step is an AES round instruction, a carry-less
-//! multiplication, or an XOR / shuffle / shift on a vector register. Branches
-//! and table indices depend only on lengths, which are public; the one branch
+//! multiplication, or an XOR / shuffle / shift of a register. Branches, shift
+//! counts and table indices depend only on lengths, which are public; the one branch
 //! on secret-derived data is "does the tag match", whose outcome is the
 //! function's result. The tag comparison itself is constant-time.
 //!
@@ -60,9 +60,11 @@ use super::Zeroize;
 /// AES-256: 14 rounds, 15 round keys.
 const ROUND_KEYS: usize = 15;
 
-/// Blocks per wide chunk, and the number of powers of `H` kept.
-pub(super) const CHUNK_BLOCKS: usize = 8;
-const CHUNK: usize = CHUNK_BLOCKS * 16;
+/// Powers of `H` in a key's table: one per block of the widest chunk.
+pub(super) const POWERS: usize = if cfg!(target_arch = "x86_64") { 16 } else { 8 };
+
+/// The step between a 256-byte chunk and the tail.
+const HALF: usize = 128;
 
 /// GCM's limit on the plaintext (SP 800-38D §5.2.1.1): `2^39 - 256` bits,
 /// which is `2^32 - 2` blocks. With a 96-bit nonce the counter block of the
@@ -80,6 +82,23 @@ pub(super) const P_MAX: u64 = (1 << 36) - 32;
 /// `2^36` bytes; this code enforces the same so that the two agree everywhere.
 pub(super) const A_MAX: u64 = 1 << 36;
 
+/// A 96-bit nonce as two little-endian words, bytes 0..8 and 8..12.
+///
+/// The caller assembles a nonce from small fields. As an array it would go to
+/// the kernel through memory, written in pieces and read back as a vector,
+/// which a processor cannot forward from its store buffer (about 18 cycles on
+/// Zen 3, a tenth of a small packet); as two integers it stays in registers.
+pub(super) type Nonce = (u64, u32);
+
+/// See [`Nonce`].
+#[inline(always)]
+pub(super) fn nonce_words(n: [u8; 12]) -> Nonce {
+    (
+        u64::from_le_bytes([n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]]),
+        u32::from_le_bytes([n[8], n[9], n[10], n[11]]),
+    )
+}
+
 /// The low limb of the reflected polynomial, as the Montgomery reduction uses it.
 pub(super) const POLY: u64 = 0xC200_0000_0000_0000;
 
@@ -89,38 +108,45 @@ static MASK: [u8; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-/// One direction's key: the AES-256 encryption schedule and the GHASH key
-/// powers. Plain data, no pointers; wiped by its owner when dropped.
-#[repr(C, align(16))]
+/// One direction's key: the GHASH key powers and the AES-256 encryption
+/// schedule. Plain data, no pointers; wiped by its owner when dropped.
+///
+/// The tables come first so that they start at the struct's alignment.
+#[cfg_attr(target_arch = "x86_64", repr(C, align(32)))]
+#[cfg_attr(target_arch = "aarch64", repr(C, align(16)))]
 pub(super) struct KeyData {
-    /// Round keys 0..=14 in FIPS 197 byte order.
-    pub(super) rk: [[u8; 16]; ROUND_KEYS],
-    /// `h[i] = phi(H^(8 - i)) * y`, highest power first, so that the blocks of
-    /// a group and their powers sit in the same order in memory. Limb order
-    /// within an entry is the backend's choice (`Backend::store_power`).
-    pub(super) h: [[u64; 2]; CHUNK_BLOCKS],
+    /// `phi(H^p) * y` at index `POWERS - p`, highest power first, so that the
+    /// blocks of a group and their powers sit in the same order in memory.
+    /// Limb order within an entry is the backend's register layout.
+    pub(super) h: [[u64; 2]; POWERS],
     /// The same entries with the two limbs exchanged (NEON only: `PMULL`
     /// multiplies like-numbered lanes, and this saves a shuffle per block).
     #[cfg(target_arch = "aarch64")]
-    pub(super) hsw: [[u64; 2]; CHUNK_BLOCKS],
+    pub(super) hsw: [[u64; 2]; POWERS],
+    /// The two limbs of each entry XORed together, for Karatsuba's middle
+    /// product (x86 only; the order is `x86::hx_index`).
+    #[cfg(target_arch = "x86_64")]
+    pub(super) hx: [u64; POWERS],
+    /// Round keys 0..=14 in FIPS 197 byte order.
+    pub(super) rk: [[u8; 16]; ROUND_KEYS],
 }
 
 impl KeyData {
     const fn zeroed() -> Self {
         Self {
-            rk: [[0; 16]; ROUND_KEYS],
-            h: [[0; 2]; CHUNK_BLOCKS],
+            h: [[0; 2]; POWERS],
             #[cfg(target_arch = "aarch64")]
-            hsw: [[0; 2]; CHUNK_BLOCKS],
+            hsw: [[0; 2]; POWERS],
+            #[cfg(target_arch = "x86_64")]
+            hx: [0; POWERS],
+            rk: [[0; 16]; ROUND_KEYS],
         }
     }
 }
 
 /// SIMD primitives for one instruction set.
 ///
-/// `X` is one 16-byte block. `V` is a wide vector of `16 * 8 / VECS` bytes
-/// (one or two blocks); a 128-byte chunk is `VECS` of them, held in the first
-/// `VECS` slots of a `[V; 8]`.
+/// `X` is one 16-byte block. A chunk is `CHUNK` bytes, 128 or 256.
 ///
 /// GHASH values (`y`, the accumulators, the result of `x_to_ghash`) are in the
 /// backend's own register layout of `phi(..)`; only the backend looks inside.
@@ -132,23 +158,27 @@ impl KeyData {
 /// (the backend documents them), and the methods are `#[inline(always)]` so
 /// that they are compiled inside a caller that enables those features with
 /// `#[target_feature]`. Pointer arguments must be valid for the number of
-/// bytes each method states.
+/// bytes each method states; a `src` and `dst` pair is identical or disjoint.
 pub(super) unsafe trait Backend {
     type X: Copy;
-    type V: Copy;
     /// Counter-block generator state.
     type Ctr;
-    /// Wide vectors per 128-byte chunk: 8 (one block each) or 4 (two blocks each).
-    const VECS: usize;
-    /// Bytes per wide vector.
-    const VBYTES: usize = CHUNK / Self::VECS;
+    /// A chunk of ciphertext that is still to be hashed: its blocks in
+    /// registers, or a pointer to it.
+    type Held: Copy;
+    /// Bytes per chunk: 128, or 256 (then `half_seal` and `half_open` exist).
+    const CHUNK: usize;
+    /// Powers of `H` this backend multiplies by (at most the table's size).
+    const POWERS_USED: usize = Self::CHUNK / 16;
 
-    // --- key setup (scalar) -------------------------------------------------
+    // --- key setup ----------------------------------------------------------
 
     /// FIPS 197 `SubWord`: the AES S-box on each byte of `w`.
     unsafe fn sub_word(w: u32) -> u32;
-    /// Writes table entry `i` from the limbs of `phi(H^(8 - i)) * y`.
-    fn store_power(k: &mut KeyData, i: usize, hi: u64, lo: u64);
+    /// Writes the table entry of `H^p` from `x = phi(H^p) * y`.
+    unsafe fn x_store_power(k: &mut KeyData, p: usize, x: Self::X);
+    /// Reads it back.
+    unsafe fn x_power(k: &KeyData, p: usize) -> Self::X;
 
     // --- one block ----------------------------------------------------------
 
@@ -163,41 +193,80 @@ pub(super) unsafe trait Backend {
     unsafe fn x_to_ghash(x: Self::X) -> Self::X;
     /// GHASH-domain form -> the block's bytes.
     unsafe fn x_from_ghash(x: Self::X) -> Self::X;
-    /// The GCM length block `[len(A)]_64 || [len(C)]_64` (in bits), GHASH domain.
-    unsafe fn x_lengths(aad_bits: u64, data_bits: u64) -> Self::X;
-    /// `acc += x * table[i]` as an unreduced 256-bit product; `acc` is
-    /// `[low, middle, high]` partial sums.
-    unsafe fn x_mul_acc(acc: &mut [Self::X; 3], x: Self::X, k: &KeyData, i: usize);
+    /// The GHASH-domain form of the 128-bit integer `hi * 2^64 + lo`.
+    unsafe fn x_from_limbs(hi: u64, lo: u64) -> Self::X;
+    /// `acc += x * H^p` as an unreduced product, `1 <= p <= 8`; `acc` holds the
+    /// backend's partial sums `[low, middle, high]`.
+    unsafe fn x_mul_acc(acc: &mut [Self::X; 3], x: Self::X, k: &KeyData, p: usize);
     /// Montgomery reduction of an accumulator to a GHASH-domain block.
     unsafe fn x_reduce(acc: &[Self::X; 3]) -> Self::X;
-    /// `data[i] ^ AES_K(blocks[i])` for `N` blocks side by side.
+    /// `data[i] ^ AES_K(blocks[i])` for the first `count` of `N` blocks, side
+    /// by side; the other results are unspecified. (`count` is a constant at
+    /// every call once this is inlined.)
     unsafe fn x_aes_xor<const N: usize>(
         k: &KeyData,
         blocks: &[Self::X; N],
         data: &[Self::X; N],
+        count: usize,
     ) -> [Self::X; N];
 
     // --- counter blocks -----------------------------------------------------
 
     /// Generator positioned at `nonce || 1` (the block that masks the tag).
-    unsafe fn ctr_init(nonce: &[u8; 12]) -> Self::Ctr;
+    unsafe fn ctr_init(nonce: Nonce) -> Self::Ctr;
     /// The next `N` counter blocks.
     unsafe fn x_ctrs<const N: usize>(c: &mut Self::Ctr) -> [Self::X; N];
-    /// The next eight counter blocks as `VECS` wide vectors.
-    unsafe fn v_ctrs(c: &mut Self::Ctr) -> [Self::V; 8];
 
-    // --- one chunk (eight blocks) -------------------------------------------
+    // --- one chunk ----------------------------------------------------------
 
-    unsafe fn v_zero() -> Self::V;
-    /// Loads `VBYTES` bytes from `p` (any alignment).
-    unsafe fn v_load(p: *const u8) -> Self::V;
-    /// Stores `VBYTES` bytes to `p` (any alignment).
-    unsafe fn v_store(p: *mut u8, v: Self::V);
-    /// `data[j] ^ AES_K(blocks[j])` for the `VECS` vectors of a chunk.
-    unsafe fn v_aes_xor(k: &KeyData, blocks: &[Self::V; 8], data: &[Self::V; 8]) -> [Self::V; 8];
-    /// GHASH of one chunk: `(y ^ B0) * H^8 ^ B1 * H^7 ^ .. ^ B7 * H`, reduced.
-    /// `data` holds the eight blocks as loaded (byte order).
-    unsafe fn v_ghash_chunk(k: &KeyData, y: Self::X, data: &[Self::V; 8]) -> Self::X;
+    /// Holds the `CHUNK` bytes at `p` for hashing. They must stay readable and
+    /// unchanged until the call that takes the result has returned, except
+    /// that `chunk_crypt_ghash` may itself overwrite them.
+    unsafe fn chunk_hold(p: *const u8) -> Self::Held;
+    /// Counter mode over one chunk, `dst = src ^ keystream`; holds the output.
+    unsafe fn chunk_crypt(
+        k: &KeyData,
+        c: &mut Self::Ctr,
+        src: *const u8,
+        dst: *mut u8,
+    ) -> Self::Held;
+    /// GHASH of one chunk of `n` blocks,
+    /// `(y ^ B0) * H^n ^ B1 * H^(n-1) ^ .. ^ B(n-1) * H`, reduced.
+    unsafe fn chunk_ghash(k: &KeyData, y: Self::X, held: Self::Held) -> Self::X;
+    /// `chunk_ghash` of `held` and `chunk_crypt` from `src` to `dst` side by
+    /// side. Everything is read before anything is written, so `held` may be
+    /// the chunk at `src`, and `src` may be `dst`.
+    unsafe fn chunk_crypt_ghash(
+        k: &KeyData,
+        c: &mut Self::Ctr,
+        y: Self::X,
+        held: Self::Held,
+        src: *const u8,
+        dst: *mut u8,
+    ) -> (Self::X, Self::Held);
+
+    // --- 128 bytes, where a chunk is 256 ------------------------------------
+
+    /// Counter mode over 128 bytes and GHASH of the output.
+    unsafe fn half_seal(
+        _k: &KeyData,
+        _c: &mut Self::Ctr,
+        _y: Self::X,
+        _src: *const u8,
+        _dst: *mut u8,
+    ) -> Self::X {
+        unreachable!("CHUNK is 128")
+    }
+    /// GHASH of 128 bytes of input and counter mode over them.
+    unsafe fn half_open(
+        _k: &KeyData,
+        _c: &mut Self::Ctr,
+        _y: Self::X,
+        _src: *const u8,
+        _dst: *mut u8,
+    ) -> Self::X {
+        unreachable!("CHUNK is 128")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +315,7 @@ pub(super) unsafe fn key_setup<B: Backend>(key: &[u8; 32]) -> KeyData {
     // writable bytes.
     unsafe {
         let zero = B::x_zero();
-        let [h] = B::x_aes_xor::<1>(&k, &[zero], &[zero]);
+        let [h] = B::x_aes_xor::<1>(&k, &[zero], &[zero], 1);
         B::x_store(hb.as_mut_ptr(), h);
     }
     let mut hi = u64::from_be_bytes([hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7]]);
@@ -260,37 +329,23 @@ pub(super) unsafe fn key_setup<B: Backend>(key: &[u8; 32]) -> KeyData {
     hi ^= carry & POLY;
     lo ^= carry & 1;
 
-    // The table's last entry is `phi(H) * y`. Multiplying a table entry by it
-    // and reducing gives the next power in the same form:
-    // `(phi(H^j) * y) * (phi(H) * y) * y^-128 = phi(H^j) * phi(H) * y^-127 * y
-    // = phi(H^(j+1)) * y`. The products use the same two primitives as GHASH
-    // itself, on a register that holds the entry in GHASH-domain layout.
-    B::store_power(&mut k, CHUNK_BLOCKS - 1, hi, lo);
-    let mut power = [0u8; 16];
-    power[..8].copy_from_slice(&hi.to_be_bytes());
-    power[8..].copy_from_slice(&lo.to_be_bytes());
-    // SAFETY: the caller guarantees the backend's CPU features; the loads and
-    // stores are the 16 bytes of `power`; table index 7 is in range.
+    // `phi(H) * y` is the table's first power. The product of two entries,
+    // reduced, is the entry of the summed exponent:
+    // `(phi(H^a) * y) * (phi(H^b) * y) * y^-128 = phi(H^a) * phi(H^b) * y^-127 * y
+    // = phi(H^(a+b)) * y`. Each power is made from two of half its exponent, so
+    // the longest chain of dependent multiplications is log2(POWERS_USED).
+    //
+    // SAFETY: the caller guarantees the backend's CPU features; every power
+    // read (`p / 2` and `p - p / 2`, both in `1..p` and at most 8) has been
+    // written before.
     unsafe {
-        let mut x = B::x_to_ghash(B::x_load(power.as_ptr()));
-        for i in (0..CHUNK_BLOCKS - 1).rev() {
+        B::x_store_power(&mut k, 1, B::x_from_limbs(hi, lo));
+        for p in 2..=B::POWERS_USED {
             let mut acc = [B::x_zero(); 3];
-            B::x_mul_acc(&mut acc, x, &k, CHUNK_BLOCKS - 1);
-            x = B::x_reduce(&acc);
-            B::x_store(power.as_mut_ptr(), B::x_from_ghash(x));
-            hi = u64::from_be_bytes([
-                power[0], power[1], power[2], power[3], power[4], power[5], power[6], power[7],
-            ]);
-            lo = u64::from_be_bytes([
-                power[8], power[9], power[10], power[11], power[12], power[13], power[14],
-                power[15],
-            ]);
-            B::store_power(&mut k, i, hi, lo);
+            B::x_mul_acc(&mut acc, B::x_power(&k, p / 2), &k, p - p / 2);
+            B::x_store_power(&mut k, p, B::x_reduce(&acc));
         }
     }
-    // The copies of the powers on this frame are plain integers and bytes;
-    // overwrite them.
-    power.zeroize();
     hi.zeroize();
     lo.zeroize();
     k
@@ -300,64 +355,116 @@ pub(super) unsafe fn key_setup<B: Backend>(key: &[u8; 32]) -> KeyData {
 // GHASH over a byte string
 // ---------------------------------------------------------------------------
 
-/// Loads `VECS` wide vectors (128 bytes) from `p`.
+/// Loads the `n` bytes at `p`, `1 <= n <= 15`, followed by zeroes.
+///
+/// Two loads of the same power-of-two size, one from each end, cover any
+/// length without a `memcpy` call and without a byte outside `p .. p + n`.
+/// Branches depend on the length only.
 ///
 /// # Safety
 ///
-/// Backend CPU features; `p` valid for reads of 128 bytes.
+/// Backend CPU features; `p` valid for reads of `n` bytes; `1 <= n <= 15`.
 #[inline(always)]
-unsafe fn load_chunk<B: Backend>(p: *const u8) -> [B::V; 8] {
-    // SAFETY: the caller guarantees the features and 128 readable bytes;
-    // vector `j` covers bytes `j * VBYTES .. (j + 1) * VBYTES`, and
-    // `VECS * VBYTES = 128`.
+unsafe fn load_partial<B: Backend>(p: *const u8, n: usize) -> B::X {
+    debug_assert!((1..16).contains(&n));
+    // SAFETY: every access lies in `p .. p + n`: `W` bytes at offset 0 and at
+    // offset `n - W`, for `W` = 8, 4 only when `n >= W`; and single bytes at
+    // offsets 0, `n / 2` and `n - 1`. The result goes through a 16-byte array.
     unsafe {
-        let mut d = [B::v_zero(); 8];
-        for (j, slot) in d.iter_mut().enumerate().take(B::VECS) {
-            *slot = B::v_load(p.add(j * B::VBYTES));
-        }
-        d
-    }
-}
-
-/// Stores the `VECS` wide vectors of a chunk (128 bytes) to `p`.
-///
-/// # Safety
-///
-/// Backend CPU features; `p` valid for writes of 128 bytes.
-#[inline(always)]
-unsafe fn store_chunk<B: Backend>(p: *mut u8, v: &[B::V; 8]) {
-    // SAFETY: as in `load_chunk`, for writes.
-    unsafe {
-        for (j, vec) in v.iter().enumerate().take(B::VECS) {
-            B::v_store(p.add(j * B::VBYTES), *vec);
-        }
-    }
-}
-
-/// Loads the block at `p` if `avail >= 16`, else the `avail` bytes there
-/// followed by zeroes (through a stack buffer: no read past `p + avail`).
-///
-/// # Safety
-///
-/// Backend CPU features; `p` valid for reads of `min(avail, 16)` bytes;
-/// `avail > 0`.
-#[inline(always)]
-unsafe fn load_padded<B: Backend>(p: *const u8, avail: usize) -> B::X {
-    // SAFETY: a full block is read only when at least 16 bytes are readable;
-    // otherwise exactly `avail` (< 16) bytes are copied into a 16-byte buffer.
-    unsafe {
-        if avail >= 16 {
-            B::x_load(p)
+        let (lo, hi);
+        if n >= 8 {
+            lo = u64::from_le_bytes(p.cast::<[u8; 8]>().read());
+            let end = u64::from_le_bytes(p.add(n - 8).cast::<[u8; 8]>().read());
+            // The top `n - 8` bytes of `end`; the shift is split because it
+            // is 64 when `n` is 8.
+            hi = (end >> 1) >> (8 * (16 - n) - 1);
+        } else if n >= 4 {
+            let start = u32::from_le_bytes(p.cast::<[u8; 4]>().read());
+            let end = u32::from_le_bytes(p.add(n - 4).cast::<[u8; 4]>().read());
+            lo = u64::from(start) | (u64::from(end) << (8 * (n - 4)));
+            hi = 0;
         } else {
-            let mut buf = [0u8; 16];
-            core::ptr::copy_nonoverlapping(p, buf.as_mut_ptr(), avail);
-            B::x_load(buf.as_ptr())
+            lo = u64::from(p.read())
+                | (u64::from(p.add(n / 2).read()) << (8 * (n / 2)))
+                | (u64::from(p.add(n - 1).read()) << (8 * (n - 1)));
+            hi = 0;
         }
+        let bytes = (u128::from(lo) | (u128::from(hi) << 64)).to_le_bytes();
+        B::x_load(bytes.as_ptr())
+    }
+}
+
+/// Stores the first `n` bytes of `x` at `p`, `1 <= n <= 15`; the mirror image
+/// of [`load_partial`].
+///
+/// # Safety
+///
+/// Backend CPU features; `p` valid for writes of `n` bytes; `1 <= n <= 15`.
+#[inline(always)]
+unsafe fn store_partial<B: Backend>(p: *mut u8, x: B::X, n: usize) {
+    debug_assert!((1..16).contains(&n));
+    // SAFETY: the accesses are those of `load_partial`, as writes.
+    unsafe {
+        let mut bytes = [0u8; 16];
+        B::x_store(bytes.as_mut_ptr(), x);
+        let v = u128::from_le_bytes(bytes);
+        let lo = v as u64;
+        if n >= 8 {
+            p.cast::<[u8; 8]>().write(lo.to_le_bytes());
+            let end = (v >> (8 * (n - 8))) as u64;
+            p.add(n - 8).cast::<[u8; 8]>().write(end.to_le_bytes());
+        } else if n >= 4 {
+            p.cast::<[u8; 4]>().write((lo as u32).to_le_bytes());
+            let end = (lo >> (8 * (n - 4))) as u32;
+            p.add(n - 4).cast::<[u8; 4]>().write(end.to_le_bytes());
+        } else {
+            p.write(lo as u8);
+            p.add(n / 2).write((lo >> (8 * (n / 2))) as u8);
+            p.add(n - 1).write((lo >> (8 * (n - 1))) as u8);
+        }
+    }
+}
+
+/// One GHASH group: the `rem` bytes at `p` as `t` blocks, `1 <= t <= 8`, the
+/// last zero-padded if it is partial. Any bytes after `16 * t` are ignored.
+///
+/// # Safety
+///
+/// Backend CPU features; `p` valid for reads of `rem` bytes;
+/// `16 * (t - 1) < rem`.
+#[inline(always)]
+unsafe fn ghash_group<B: Backend>(
+    k: &KeyData,
+    y: B::X,
+    p: *const u8,
+    rem: usize,
+    t: usize,
+) -> B::X {
+    // SAFETY: block `i < t` is read whole if 16 bytes remain after `16 * i`,
+    // and otherwise with exactly the bytes that remain (at least one, because
+    // `16 * (t - 1) < rem`): all of it is inside `p .. p + rem`. The powers
+    // `t - i` are in `1..=8`.
+    unsafe {
+        let mut acc = [B::x_zero(); 3];
+        for i in 0..t {
+            let left = rem - 16 * i;
+            let block = if left >= 16 {
+                B::x_load(p.add(16 * i))
+            } else {
+                load_partial::<B>(p.add(16 * i), left)
+            };
+            let mut x = B::x_to_ghash(block);
+            if i == 0 {
+                x = B::x_xor(x, y);
+            }
+            B::x_mul_acc(&mut acc, x, k, t - i);
+        }
+        B::x_reduce(&acc)
     }
 }
 
 /// Absorbs `len` bytes at `p` into the GHASH state `y`; a final partial block
-/// is zero-padded (as GCM pads both the associated data and the ciphertext).
+/// is zero-padded (as GCM pads the associated data).
 ///
 /// # Safety
 ///
@@ -365,28 +472,25 @@ unsafe fn load_padded<B: Backend>(p: *const u8, avail: usize) -> B::X {
 #[inline(always)]
 unsafe fn ghash_bytes<B: Backend>(k: &KeyData, y: B::X, p: *const u8, len: usize) -> B::X {
     let (mut y, mut p, mut rem) = (y, p, len);
-    // SAFETY: the loop reads 128 bytes at `p` only while `rem >= 128` bytes
-    // remain; the tail reads block `i` with exactly the bytes that remain
-    // after `16 * i` (`load_padded`), all inside `p .. p + len`. Table index
-    // `8 - t + i` is in `0..8` because `1 <= t <= 8` and `i < t`.
+    // SAFETY: the first loop takes `CHUNK` bytes at `p` only while that many
+    // remain; then each group is as many of the remaining blocks as fit in
+    // eight, so its last block starts before the end.
     unsafe {
-        while rem >= CHUNK {
-            y = B::v_ghash_chunk(k, y, &load_chunk::<B>(p));
-            p = p.add(CHUNK);
-            rem -= CHUNK;
+        if rem > 16 && rem <= 32 {
+            // The media header: two blocks, written out for the compiler.
+            return ghash_group::<B>(k, y, p, rem, 2);
         }
-        if rem > 0 {
-            // 1..=8 blocks, the last possibly partial: one aggregated group.
-            let t = rem.div_ceil(16);
-            let mut acc = [B::x_zero(); 3];
-            for i in 0..t {
-                let mut x = B::x_to_ghash(load_padded::<B>(p.add(16 * i), rem - 16 * i));
-                if i == 0 {
-                    x = B::x_xor(x, y);
-                }
-                B::x_mul_acc(&mut acc, x, k, CHUNK_BLOCKS - t + i);
-            }
-            y = B::x_reduce(&acc);
+        while rem >= B::CHUNK {
+            y = B::chunk_ghash(k, y, B::chunk_hold(p));
+            p = p.add(B::CHUNK);
+            rem -= B::CHUNK;
+        }
+        while rem > 0 {
+            let t = rem.div_ceil(16).min(8);
+            y = ghash_group::<B>(k, y, p, rem, t);
+            let taken = rem.min(16 * t);
+            p = p.add(taken);
+            rem -= taken;
         }
     }
     y
@@ -396,104 +500,9 @@ unsafe fn ghash_bytes<B: Backend>(k: &KeyData, y: B::X, p: *const u8, len: usize
 // Counter mode
 // ---------------------------------------------------------------------------
 
-/// One chunk of counter mode: `dst[..128] = src[..128] ^ keystream`. Returns
-/// what was written, still in registers. `src == dst` is allowed.
-///
-/// # Safety
-///
-/// Backend CPU features; `src` valid for reads and `dst` for writes of 128
-/// bytes; the two ranges are identical or disjoint.
-#[inline(always)]
-unsafe fn crypt_chunk<B: Backend>(
-    k: &KeyData,
-    ctr: &mut B::Ctr,
-    src: *const u8,
-    dst: *mut u8,
-) -> [B::V; 8] {
-    // SAFETY: features and 128 readable / writable bytes are the caller's
-    // contract. All of `src` is loaded before any of `dst` is stored, so an
-    // in-place call reads only original bytes.
-    unsafe {
-        let blocks = B::v_ctrs(ctr);
-        let data = load_chunk::<B>(src);
-        let out = B::v_aes_xor(k, &blocks, &data);
-        store_chunk::<B>(dst, &out);
-        out
-    }
-}
-
-/// Counter mode over at most 64 bytes plus, in the same AES batch, the
-/// encryption of `extra` (the caller passes the tag's counter block, or any
-/// block if it does not need one).
-///
-/// Returns `(input, output, n, AES_K(extra))`: the `n <= 4` blocks that were
-/// read and the blocks that were written, both as full 16-byte registers.
-/// A final partial input block is zero-padded; the matching output block
-/// holds keystream after the payload's last byte (only the payload's bytes
-/// are stored), which a caller that hashes it must mask off.
-///
-/// # Safety
-///
-/// Backend CPU features; `rem <= 64`; `src` valid for reads and `dst` for
-/// writes of `rem` bytes; the two ranges are identical or disjoint.
-#[inline(always)]
-unsafe fn crypt_short<B: Backend>(
-    k: &KeyData,
-    ctr: &mut B::Ctr,
-    extra: B::X,
-    src: *const u8,
-    dst: *mut u8,
-    rem: usize,
-) -> ([B::X; 4], [B::X; 4], usize, B::X) {
-    debug_assert!(rem <= 64);
-    let nb = rem / 16;
-    let pb = rem % 16;
-    let n = nb + usize::from(pb > 0);
-    // SAFETY: features are the caller's contract. Full block `i < nb` lies at
-    // `16 * i .. 16 * i + 16 <= rem`; the partial block's `pb` bytes are
-    // copied through a 16-byte stack buffer in both directions, so no access
-    // goes past `src + rem` or `dst + rem`. Every load happens before the
-    // first store (in-place safe). `n <= 4`, so the array indices are in
-    // range.
-    unsafe {
-        let zero = B::x_zero();
-        let mut data = [zero; 4];
-        for (i, slot) in data.iter_mut().enumerate().take(nb) {
-            *slot = B::x_load(src.add(16 * i));
-        }
-        let mut buf = [0u8; 16];
-        if pb > 0 {
-            core::ptr::copy_nonoverlapping(src.add(16 * nb), buf.as_mut_ptr(), pb);
-            data[nb] = B::x_load(buf.as_ptr());
-        }
-        // Two batch sizes: a payload that ends on (or one block past) a chunk
-        // boundary pays for two AES blocks, not five.
-        let (out, extra_out) = if n <= 1 {
-            let [c0] = B::x_ctrs::<1>(ctr);
-            let [o0, e] = B::x_aes_xor::<2>(k, &[c0, extra], &[data[0], zero]);
-            ([o0, zero, zero, zero], e)
-        } else {
-            let c = B::x_ctrs::<4>(ctr);
-            let [o0, o1, o2, o3, e] = B::x_aes_xor::<5>(
-                k,
-                &[c[0], c[1], c[2], c[3], extra],
-                &[data[0], data[1], data[2], data[3], zero],
-            );
-            ([o0, o1, o2, o3], e)
-        };
-        for (i, block) in out.iter().enumerate().take(nb) {
-            B::x_store(dst.add(16 * i), *block);
-        }
-        if pb > 0 {
-            B::x_store(buf.as_mut_ptr(), out[nb]);
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(16 * nb), pb);
-        }
-        (data, out, n, extra_out)
-    }
-}
-
 /// Counter mode over `len` bytes with the generator `ctr` (already past the
-/// tag's block). `src == dst` is allowed.
+/// tag's block). `src == dst` is allowed. Only the failed in-place open uses
+/// it, so the tail takes no trouble to be fast.
 ///
 /// # Safety
 ///
@@ -508,34 +517,74 @@ unsafe fn ctr_xor<B: Backend>(
     len: usize,
 ) {
     let (mut src, mut dst, mut rem) = (src, dst, len);
-    // SAFETY: each step consumes exactly the bytes it is given: 128 while at
-    // least 128 remain, then 64 while more than 64 remain, then the rest
-    // (<= 64) through `crypt_short`. Pointers advance by what was consumed.
+    // SAFETY: each step reads and then writes exactly the bytes it consumes: a
+    // chunk while one remains, 64 bytes while they remain, and then one block
+    // at a time, the last with only the bytes that remain (`1..=15`).
     unsafe {
-        while rem >= CHUNK {
-            crypt_chunk::<B>(k, ctr, src, dst);
-            src = src.add(CHUNK);
-            dst = dst.add(CHUNK);
-            rem -= CHUNK;
+        while rem >= B::CHUNK {
+            B::chunk_crypt(k, ctr, src, dst);
+            src = src.add(B::CHUNK);
+            dst = dst.add(B::CHUNK);
+            rem -= B::CHUNK;
         }
-        if rem > 64 {
-            let c = B::x_ctrs::<4>(ctr);
-            let d = [
-                B::x_load(src),
-                B::x_load(src.add(16)),
-                B::x_load(src.add(32)),
-                B::x_load(src.add(48)),
-            ];
-            let o = B::x_aes_xor::<4>(k, &c, &d);
-            for (i, block) in o.iter().enumerate() {
-                B::x_store(dst.add(16 * i), *block);
-            }
+        while rem >= 64 {
+            let ctrs = B::x_ctrs::<4>(ctr);
+            let out = B::x_aes_xor::<4>(k, &ctrs, &load_four::<B>(src), 4);
+            store_four::<B>(dst, &out);
             src = src.add(64);
             dst = dst.add(64);
             rem -= 64;
         }
-        if rem > 0 {
-            crypt_short::<B>(k, ctr, B::x_zero(), src, dst, rem);
+        while rem > 0 {
+            let ctrs = B::x_ctrs::<1>(ctr);
+            let n = rem.min(16);
+            let data = if n == 16 {
+                B::x_load(src)
+            } else {
+                load_partial::<B>(src, n)
+            };
+            let [out] = B::x_aes_xor::<1>(k, &ctrs, &[data], 1);
+            if n == 16 {
+                B::x_store(dst, out);
+            } else {
+                store_partial::<B>(dst, out, n);
+            }
+            src = src.add(n);
+            dst = dst.add(n);
+            rem -= n;
+        }
+    }
+}
+
+/// Loads four blocks.
+///
+/// # Safety
+///
+/// Backend CPU features; `p` valid for reads of 64 bytes.
+#[inline(always)]
+unsafe fn load_four<B: Backend>(p: *const u8) -> [B::X; 4] {
+    // SAFETY: block `i` is at `16 * i`, `i < 4`.
+    unsafe {
+        [
+            B::x_load(p),
+            B::x_load(p.add(16)),
+            B::x_load(p.add(32)),
+            B::x_load(p.add(48)),
+        ]
+    }
+}
+
+/// Stores four blocks.
+///
+/// # Safety
+///
+/// Backend CPU features; `p` valid for writes of 64 bytes.
+#[inline(always)]
+unsafe fn store_four<B: Backend>(p: *mut u8, blocks: &[B::X; 4]) {
+    // SAFETY: block `i` is at `16 * i`, `i < 4`.
+    unsafe {
+        for (i, block) in blocks.iter().enumerate() {
+            B::x_store(p.add(16 * i), *block);
         }
     }
 }
@@ -543,6 +592,157 @@ unsafe fn ctr_xor<B: Backend>(
 // ---------------------------------------------------------------------------
 // Seal and open
 // ---------------------------------------------------------------------------
+
+/// Four blocks of counter mode and their GHASH (of the output when sealing, of
+/// the input when opening).
+///
+/// # Safety
+///
+/// Backend CPU features; `src` valid for reads and `dst` for writes of 64
+/// bytes; the two ranges are identical or disjoint.
+#[inline(always)]
+unsafe fn four_blocks<B: Backend, const OPEN: bool>(
+    k: &KeyData,
+    ctr: &mut B::Ctr,
+    y: B::X,
+    src: *const u8,
+    dst: *mut u8,
+) -> B::X {
+    // SAFETY: 64 bytes are read, then 64 written. The powers are 4 down to 1.
+    unsafe {
+        let ctrs = B::x_ctrs::<4>(ctr);
+        let data = load_four::<B>(src);
+        let out = B::x_aes_xor::<4>(k, &ctrs, &data, 4);
+        store_four::<B>(dst, &out);
+        let mut acc = [B::x_zero(); 3];
+        for i in 0..4 {
+            let mut x = B::x_to_ghash(if OPEN { data[i] } else { out[i] });
+            if i == 0 {
+                x = B::x_xor(x, y);
+            }
+            B::x_mul_acc(&mut acc, x, k, 4 - i);
+        }
+        B::x_reduce(&acc)
+    }
+}
+
+/// The end of a message: its last `N <= 4` blocks, `rem` bytes, of which the
+/// last block may be partial. The tag's counter block is encrypted in the same
+/// AES batch and the length block is hashed in the same GHASH group. Returns
+/// the tag.
+///
+/// One instance per block count: the blocks then live in registers, not in
+/// arrays on the stack that are indexed at run time.
+///
+/// # Safety
+///
+/// Backend CPU features; `N <= 4` and `N == rem.div_ceil(16)`; `src` valid for
+/// reads and `dst` for writes of `rem` bytes, identical or disjoint.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn last_blocks<B: Backend, const N: usize, const OPEN: bool>(
+    k: &KeyData,
+    ctr: &mut B::Ctr,
+    j0: B::X,
+    y: B::X,
+    lengths: B::X,
+    src: *const u8,
+    dst: *mut u8,
+    rem: usize,
+) -> B::X {
+    debug_assert!(N <= 4 && N == rem.div_ceil(16));
+    // Bytes in the last block, 1..=16 (not used if there is none).
+    let last = rem.wrapping_sub(16 * N).wrapping_add(16);
+    // SAFETY: block `i < N - 1` is whole and lies at `16 * i`; block `N - 1` is
+    // the `last` bytes from there to `rem`. Every load happens before the
+    // first store. The mask is 16 bytes at offset `16 - last` (`0..=15`) of
+    // the 32-byte `MASK`. The powers `N + 1 - i` are in `1..=5`.
+    unsafe {
+        let zero = B::x_zero();
+        let ctrs = B::x_ctrs::<4>(ctr);
+        // Slot 0 is the tag's.
+        let mut blocks = [j0; 5];
+        let mut data = [zero; 5];
+        for i in 0..N {
+            blocks[i + 1] = ctrs[i];
+            data[i + 1] = if i + 1 < N || last == 16 {
+                B::x_load(src.add(16 * i))
+            } else {
+                load_partial::<B>(src.add(16 * i), last)
+            };
+        }
+        let out = B::x_aes_xor::<5>(k, &blocks, &data, N + 1);
+        for i in 0..N {
+            if i + 1 < N || last == 16 {
+                B::x_store(dst.add(16 * i), out[i + 1]);
+            } else {
+                store_partial::<B>(dst.add(16 * i), out[i + 1], last);
+            }
+        }
+        let mut acc = [zero; 3];
+        for i in 0..N {
+            let mut block = if OPEN { data[i + 1] } else { out[i + 1] };
+            if !OPEN && i + 1 == N {
+                // GHASH pads the ciphertext with zeroes; the register holds
+                // keystream after its first `last` bytes. (An input block was
+                // padded when it was loaded.)
+                block = B::x_and(block, B::x_load(MASK.as_ptr().add(16 - last)));
+            }
+            let mut x = B::x_to_ghash(block);
+            if i == 0 {
+                x = B::x_xor(x, y);
+            }
+            B::x_mul_acc(&mut acc, x, k, N + 1 - i);
+        }
+        let lengths = if N == 0 {
+            B::x_xor(lengths, y)
+        } else {
+            lengths
+        };
+        B::x_mul_acc(&mut acc, lengths, k, 1);
+        B::x_xor(B::x_from_ghash(B::x_reduce(&acc)), out[0])
+    }
+}
+
+/// What is left after the chunks: at most 127 bytes. Returns the tag.
+///
+/// # Safety
+///
+/// Backend CPU features; `rem < 128`; `src` valid for reads and `dst` for
+/// writes of `rem` bytes, identical or disjoint.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn tail<B: Backend, const OPEN: bool>(
+    k: &KeyData,
+    ctr: &mut B::Ctr,
+    j0: B::X,
+    y: B::X,
+    lengths: B::X,
+    src: *const u8,
+    dst: *mut u8,
+    rem: usize,
+) -> B::X {
+    debug_assert!(rem < HALF);
+    let (mut y, mut src, mut dst, mut rem) = (y, src, dst, rem);
+    // SAFETY: the four-block step takes 64 bytes if more than 64 remain, which
+    // leaves at most 63 for `last_blocks`; otherwise it gets at most 64. Its
+    // block count is `rem.div_ceil(16)` in every arm.
+    unsafe {
+        if rem > 64 {
+            y = four_blocks::<B, OPEN>(k, ctr, y, src, dst);
+            src = src.add(64);
+            dst = dst.add(64);
+            rem -= 64;
+        }
+        match rem.div_ceil(16) {
+            0 => last_blocks::<B, 0, OPEN>(k, ctr, j0, y, lengths, src, dst, rem),
+            1 => last_blocks::<B, 1, OPEN>(k, ctr, j0, y, lengths, src, dst, rem),
+            2 => last_blocks::<B, 2, OPEN>(k, ctr, j0, y, lengths, src, dst, rem),
+            3 => last_blocks::<B, 3, OPEN>(k, ctr, j0, y, lengths, src, dst, rem),
+            _ => last_blocks::<B, 4, OPEN>(k, ctr, j0, y, lengths, src, dst, rem),
+        }
+    }
+}
 
 /// Encrypts `len` bytes from `src` to `dst` and returns the tag over `aad`
 /// and the ciphertext. One pass; `src == dst` is allowed.
@@ -555,7 +755,7 @@ unsafe fn ctr_xor<B: Backend>(
 #[inline(always)]
 pub(super) unsafe fn seal<B: Backend>(
     k: &KeyData,
-    nonce: &[u8; 12],
+    nonce: Nonce,
     aad: &[u8],
     src: *const u8,
     dst: *mut u8,
@@ -564,110 +764,42 @@ pub(super) unsafe fn seal<B: Backend>(
     let mut tag = [0u8; 16];
     let (mut src, mut dst, mut rem) = (src, dst, len);
     // SAFETY: features and buffer validity are the caller's contract. The
-    // chunk loop consumes 128 bytes while at least 128 remain; the four-block
-    // step consumes 64 while more than 64 remain; `crypt_short` gets the rest
-    // (<= 64). The partial block's mask is 16 bytes at offset `16 - pb` of the
-    // 32-byte `MASK` with `1 <= pb <= 15`. Table indices: see each comment.
+    // chunk loop consumes `CHUNK` bytes while that many remain, the half step
+    // 128 if they remain, and `tail` gets the rest (< 128). What `held` stands
+    // for is output already written, which nothing writes again.
     unsafe {
         let mut ctr = B::ctr_init(nonce);
         let [j0] = B::x_ctrs::<1>(&mut ctr);
         let mut y = ghash_bytes::<B>(k, B::x_zero(), aad.as_ptr(), aad.len());
 
-        if rem >= CHUNK {
+        if rem >= B::CHUNK {
             // The hash runs one chunk behind the cipher: inside the loop the
-            // GHASH of the previous chunk's ciphertext (in registers) and the
-            // AES rounds of the current chunk do not depend on each other.
-            let mut prev = crypt_chunk::<B>(k, &mut ctr, src, dst);
-            src = src.add(CHUNK);
-            dst = dst.add(CHUNK);
-            rem -= CHUNK;
-            while rem >= CHUNK {
-                y = B::v_ghash_chunk(k, y, &prev);
-                prev = crypt_chunk::<B>(k, &mut ctr, src, dst);
-                src = src.add(CHUNK);
-                dst = dst.add(CHUNK);
-                rem -= CHUNK;
+            // GHASH of the previous chunk's ciphertext and the AES rounds of
+            // the current chunk do not depend on each other.
+            let mut held = B::chunk_crypt(k, &mut ctr, src, dst);
+            src = src.add(B::CHUNK);
+            dst = dst.add(B::CHUNK);
+            rem -= B::CHUNK;
+            while rem >= B::CHUNK {
+                (y, held) = B::chunk_crypt_ghash(k, &mut ctr, y, held, src, dst);
+                src = src.add(B::CHUNK);
+                dst = dst.add(B::CHUNK);
+                rem -= B::CHUNK;
             }
-            y = B::v_ghash_chunk(k, y, &prev);
+            y = B::chunk_ghash(k, y, held);
+        }
+        if B::CHUNK > HALF && rem >= HALF {
+            y = B::half_seal(k, &mut ctr, y, src, dst);
+            src = src.add(HALF);
+            dst = dst.add(HALF);
+            rem -= HALF;
         }
 
-        if rem > 64 {
-            // Five to eight blocks left: four full ones now.
-            let c = B::x_ctrs::<4>(&mut ctr);
-            let d = [
-                B::x_load(src),
-                B::x_load(src.add(16)),
-                B::x_load(src.add(32)),
-                B::x_load(src.add(48)),
-            ];
-            let o = B::x_aes_xor::<4>(k, &c, &d);
-            let mut acc = [B::x_zero(); 3];
-            for (i, block) in o.iter().enumerate() {
-                B::x_store(dst.add(16 * i), *block);
-                let mut x = B::x_to_ghash(*block);
-                if i == 0 {
-                    x = B::x_xor(x, y);
-                }
-                // Powers H^4 .. H^1: entries 4..8.
-                B::x_mul_acc(&mut acc, x, k, CHUNK_BLOCKS - 4 + i);
-            }
-            y = B::x_reduce(&acc);
-            src = src.add(64);
-            dst = dst.add(64);
-            rem -= 64;
-        }
-
-        // Zero to four blocks left, the tag's counter block in the same AES
-        // batch, and the length block in the same GHASH group.
-        let pb = rem % 16;
-        let (_, mut out, n, ek_j0) = crypt_short::<B>(k, &mut ctr, j0, src, dst, rem);
-        if pb > 0 {
-            // GHASH pads the ciphertext with zeroes; `out[n - 1]` holds
-            // keystream after its first `pb` bytes.
-            out[n - 1] = B::x_and(out[n - 1], B::x_load(MASK.as_ptr().add(16 - pb)));
-        }
-        let s = ghash_final::<B>(k, y, &out, n, aad.len(), len);
-        B::x_store(tag.as_mut_ptr(), B::x_xor(B::x_from_ghash(s), ek_j0));
+        let lengths = B::x_from_limbs((aad.len() as u64) * 8, (len as u64) * 8);
+        let t = tail::<B, false>(k, &mut ctr, j0, y, lengths, src, dst, rem);
+        B::x_store(tag.as_mut_ptr(), t);
     }
     tag
-}
-
-/// The last GHASH group: `n <= 4` blocks (as bytes, already zero-padded) and
-/// the length block, reduced once.
-///
-/// # Safety
-///
-/// Backend CPU features; `n <= 4`.
-#[inline(always)]
-unsafe fn ghash_final<B: Backend>(
-    k: &KeyData,
-    y: B::X,
-    blocks: &[B::X; 4],
-    n: usize,
-    aad_len: usize,
-    data_len: usize,
-) -> B::X {
-    debug_assert!(n <= 4);
-    // SAFETY: features are the caller's contract. The group has `n + 1 <= 5`
-    // blocks with powers `H^(n+1) .. H^1`, i.e. table entries
-    // `8 - (n + 1) + i` for `i <= n`, all in `0..8`.
-    unsafe {
-        let lengths = B::x_lengths((aad_len as u64) * 8, (data_len as u64) * 8);
-        let mut acc = [B::x_zero(); 3];
-        if n == 0 {
-            B::x_mul_acc(&mut acc, B::x_xor(lengths, y), k, CHUNK_BLOCKS - 1);
-        } else {
-            for (i, block) in blocks.iter().enumerate().take(n) {
-                let mut x = B::x_to_ghash(*block);
-                if i == 0 {
-                    x = B::x_xor(x, y);
-                }
-                B::x_mul_acc(&mut acc, x, k, CHUNK_BLOCKS - (n + 1) + i);
-            }
-            B::x_mul_acc(&mut acc, lengths, k, CHUNK_BLOCKS - 1);
-        }
-        B::x_reduce(&acc)
-    }
 }
 
 /// Decrypts `len` bytes from `src` to `dst` and verifies `tag` over `aad` and
@@ -687,7 +819,7 @@ unsafe fn ghash_final<B: Backend>(
 #[inline(always)]
 pub(super) unsafe fn open<B: Backend>(
     k: &KeyData,
-    nonce: &[u8; 12],
+    nonce: Nonce,
     aad: &[u8],
     src: *const u8,
     dst: *mut u8,
@@ -697,10 +829,9 @@ pub(super) unsafe fn open<B: Backend>(
     let mut expected = [0u8; 16];
     let (mut s, mut d, mut rem) = (src, dst, len);
     // SAFETY: features and buffer validity are the caller's contract. The
-    // steps consume the input exactly as in `seal` (128 bytes while at least
-    // 128 remain, 64 while more than 64 remain, then the rest), and each step
-    // loads all of its input before it stores any output, so an in-place call
-    // hashes and decrypts only original ciphertext.
+    // steps consume the input exactly as in `seal`, and each step reads all of
+    // its input, for the hash and for the cipher, before it stores any output,
+    // so an in-place call hashes and decrypts only original ciphertext.
     unsafe {
         let mut ctr = B::ctr_init(nonce);
         let [j0] = B::x_ctrs::<1>(&mut ctr);
@@ -708,50 +839,22 @@ pub(super) unsafe fn open<B: Backend>(
 
         // The hash is over the ciphertext, which is the input: GHASH and the
         // AES rounds of the same chunk do not depend on each other.
-        while rem >= CHUNK {
-            let blocks = B::v_ctrs(&mut ctr);
-            let data = load_chunk::<B>(s);
-            y = B::v_ghash_chunk(k, y, &data);
-            let out = B::v_aes_xor(k, &blocks, &data);
-            store_chunk::<B>(d, &out);
-            s = s.add(CHUNK);
-            d = d.add(CHUNK);
-            rem -= CHUNK;
+        while rem >= B::CHUNK {
+            (y, _) = B::chunk_crypt_ghash(k, &mut ctr, y, B::chunk_hold(s), s, d);
+            s = s.add(B::CHUNK);
+            d = d.add(B::CHUNK);
+            rem -= B::CHUNK;
+        }
+        if B::CHUNK > HALF && rem >= HALF {
+            y = B::half_open(k, &mut ctr, y, s, d);
+            s = s.add(HALF);
+            d = d.add(HALF);
+            rem -= HALF;
         }
 
-        if rem > 64 {
-            // Five to eight blocks left: four full ones now.
-            let c = B::x_ctrs::<4>(&mut ctr);
-            let data = [
-                B::x_load(s),
-                B::x_load(s.add(16)),
-                B::x_load(s.add(32)),
-                B::x_load(s.add(48)),
-            ];
-            let out = B::x_aes_xor::<4>(k, &c, &data);
-            let mut acc = [B::x_zero(); 3];
-            for (i, block) in data.iter().enumerate() {
-                let mut x = B::x_to_ghash(*block);
-                if i == 0 {
-                    x = B::x_xor(x, y);
-                }
-                // Powers H^4 .. H^1: entries 4..8.
-                B::x_mul_acc(&mut acc, x, k, CHUNK_BLOCKS - 4 + i);
-            }
-            for (i, block) in out.iter().enumerate() {
-                B::x_store(d.add(16 * i), *block);
-            }
-            y = B::x_reduce(&acc);
-            s = s.add(64);
-            d = d.add(64);
-            rem -= 64;
-        }
-
-        // `data` comes back zero-padded, which is how GHASH wants the last
-        // ciphertext block.
-        let (data, _, n, ek_j0) = crypt_short::<B>(k, &mut ctr, j0, s, d, rem);
-        let sum = ghash_final::<B>(k, y, &data, n, aad.len(), len);
-        B::x_store(expected.as_mut_ptr(), B::x_xor(B::x_from_ghash(sum), ek_j0));
+        let lengths = B::x_from_limbs((aad.len() as u64) * 8, (len as u64) * 8);
+        let t = tail::<B, true>(k, &mut ctr, j0, y, lengths, s, d, rem);
+        B::x_store(expected.as_mut_ptr(), t);
     }
 
     if tags_equal(&expected, tag) {
@@ -784,47 +887,72 @@ fn tags_equal(a: &[u8; 16], b: &[u8; 16]) -> bool {
     folded.ct_eq(&0).into()
 }
 
-/// Test support: draws the tag's counter block, `singles` blocks one at a
-/// time and `chunks` eight-block steps from the generator, and returns the 16
-/// blocks that follow: eight as one chunk, four as a group, four one at a
-/// time. Block `j` must be `nonce || be32(2 + singles + 8 * chunks + j)`,
-/// modulo 2^32.
+/// Test support: draws the tag's counter block, `singles` blocks one at a time
+/// and `eights` groups of eight from the generator, and returns the keystream
+/// blocks that every route through the kernel makes from there: a chunk, the
+/// 128-byte step where there is one, a group of four, four single blocks, and
+/// then a stitched chunk. Block `j` must be
+/// `AES_K(nonce || be32(2 + singles + 8 * eights + j))`, modulo 2^32.
 ///
 /// # Safety
 ///
 /// The CPU must support backend `B` (see [`Backend`]).
 #[cfg(test)]
 #[inline(always)]
-pub(super) unsafe fn counter_blocks<B: Backend>(
-    nonce: &[u8; 12],
+pub(super) unsafe fn keystream<B: Backend>(
+    k: &KeyData,
+    nonce: Nonce,
     singles: usize,
-    chunks: u64,
-) -> [[u8; 16]; 16] {
-    let mut out = [[0u8; 16]; 16];
-    let mut wide = [0u8; CHUNK];
-    // SAFETY: features are the caller's contract; the stores write 128 bytes
-    // to `wide` and 16 bytes to one element of `out` each.
+    eights: u64,
+) -> Vec<[u8; 16]> {
+    let half = if B::CHUNK > HALF { HALF } else { 0 };
+    let zeroes = [0u8; 256];
+    let mut out = vec![[0u8; 16]; (2 * B::CHUNK + half) / 16 + 8];
+    // SAFETY: features are the caller's contract. The steps write `CHUNK`,
+    // `half`, 64, 4 x 16 and `CHUNK` bytes one after the other, which is the
+    // length of `out`, and read as many (at most 256 at a time) from `zeroes`.
     unsafe {
         let mut ctr = B::ctr_init(nonce);
         let _ = B::x_ctrs::<1>(&mut ctr);
         for _ in 0..singles {
             let _ = B::x_ctrs::<1>(&mut ctr);
         }
-        for _ in 0..chunks {
-            let _ = B::v_ctrs(&mut ctr);
+        for _ in 0..eights {
+            let _ = B::x_ctrs::<8>(&mut ctr);
         }
-        store_chunk::<B>(wide.as_mut_ptr(), &B::v_ctrs(&mut ctr));
-        for (block, bytes) in out.iter_mut().zip(wide.chunks_exact(16)) {
-            block.copy_from_slice(bytes);
+        let zero = B::x_zero();
+        let mut d = out.as_mut_ptr().cast::<u8>();
+        let held = B::chunk_crypt(k, &mut ctr, zeroes.as_ptr(), d);
+        d = d.add(B::CHUNK);
+        if half > 0 {
+            let _ = B::half_seal(k, &mut ctr, zero, zeroes.as_ptr(), d);
+            d = d.add(half);
         }
-        let four = B::x_ctrs::<4>(&mut ctr);
-        for (block, x) in out[8..12].iter_mut().zip(four) {
-            B::x_store(block.as_mut_ptr(), x);
+        ctr_xor::<B>(k, &mut ctr, zeroes.as_ptr(), d, 64);
+        d = d.add(64);
+        for _ in 0..4 {
+            ctr_xor::<B>(k, &mut ctr, zeroes.as_ptr(), d, 16);
+            d = d.add(16);
         }
-        for block in out[12..].iter_mut() {
-            let [x] = B::x_ctrs::<1>(&mut ctr);
+        let _ = B::chunk_crypt_ghash(k, &mut ctr, zero, held, zeroes.as_ptr(), d);
+    }
+    out
+}
+
+/// Test support: `AES_K` of each block.
+///
+/// # Safety
+///
+/// The CPU must support backend `B` (see [`Backend`]).
+#[cfg(test)]
+#[inline(always)]
+pub(super) unsafe fn encrypt_blocks<B: Backend>(k: &KeyData, blocks: &mut [[u8; 16]]) {
+    for block in blocks {
+        // SAFETY: features are the caller's contract; one 16-byte block is
+        // read and written.
+        unsafe {
+            let [x] = B::x_aes_xor::<1>(k, &[B::x_load(block.as_ptr())], &[B::x_zero()], 1);
             B::x_store(block.as_mut_ptr(), x);
         }
     }
-    out
 }

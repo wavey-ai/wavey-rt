@@ -2,32 +2,46 @@
 //!
 //! Four kernels share this code:
 //!
-//! | kernel                 | needs                                | AES width   | GHASH multiply |
-//! |------------------------|--------------------------------------|-------------|----------------|
-//! | `aesni`                | AES-NI, PCLMULQDQ, SSSE3, SSE4.1     | 8 x 128-bit | 128-bit        |
-//! | `aesni-avx`            | the same and AVX                     | 8 x 128-bit | 128-bit        |
-//! | `vaes-avx2`            | the same and AVX2, VAES              | 4 x 256-bit | 128-bit        |
-//! | `vaes-vpclmulqdq-avx2` | the same and VPCLMULQDQ              | 4 x 256-bit | 256-bit        |
+//! | kernel                 | needs                                | chunk                  | GHASH multiply |
+//! |------------------------|--------------------------------------|------------------------|----------------|
+//! | `vaes-vpclmulqdq-avx2` | AVX2, VAES, VPCLMULQDQ and the below | 256 B, 8 x 256-bit AES | 256-bit        |
+//! | `vaes-avx2`            | AVX2, VAES and the below             | 256 B, 8 x 256-bit AES | 128-bit        |
+//! | `aesni-avx`            | AVX and the below                    | 128 B, 8 x 128-bit AES | 128-bit        |
+//! | `aesni`                | AES-NI, PCLMULQDQ, SSSE3, SSE4.1     | 128 B, 8 x 128-bit AES | 128-bit        |
 //!
+//! `vaes-vpclmulqdq-avx2` is the kernel for AMD Zen 3 and later and for Intel
+//! from Ice Lake and Alder Lake on. No processor is known to have VAES without
+//! VPCLMULQDQ; `vaes-avx2` is for an emulator or hypervisor that offers only
+//! the first (QEMU's user mode does), and lets the VAES code be tested there.
 //! `aesni` and `aesni-avx` are the same Rust code compiled twice; VEX's
-//! three-operand forms save the register copies of the SSE encoding. The two
-//! `vaes` kernels run the AES rounds of a chunk two blocks per instruction and
-//! use the 128-bit code for what is left after the last full chunk; they
-//! differ only in how a chunk is hashed. AES is seven eighths of the
-//! instructions of a chunk, so `vaes-avx2` already has most of what wider
-//! vectors can give.
+//! three-operand forms save the register copies of the SSE encoding. Both
+//! `vaes` kernels use the 128-bit code for the last 127 bytes.
 //!
-//! `vaes-vpclmulqdq-avx2` has never been executed: the emulator this code was
-//! tested under (QEMU user mode; 10.0 and 11.1 were tried) implements VAES
-//! but not VPCLMULQDQ, and no x86 hardware was available. It is therefore never chosen automatically;
-//! `WAVEY_RT_AEAD=vaes-vpclmulqdq-avx2` selects it, and then only if it passes
-//! the known-answer self-test on that machine.
+//! # Why the chunk looks the way it does
+//!
+//! On Zen 3 an AES round instruction has a latency of 4 cycles and two start
+//! per cycle at either vector width, so eight states must be in flight to keep
+//! the units busy; a carry-less multiplication starts every other cycle, also
+//! at either width. Hence:
+//!
+//! * eight vectors per chunk, which with 256-bit vectors is 16 blocks;
+//! * Karatsuba: three multiplications per vector instead of four, for two
+//!   cheap instructions (the sums of the key powers' halves are in the table);
+//! * AES rounds and GHASH steps alternate in program order, so that both are
+//!   always within the window from which the processor issues;
+//! * the ciphertext to hash comes from memory and not from registers: eight
+//!   states, a round key, three sums, two temporaries and the byte-order mask
+//!   already take 15 of the 16 registers.
+//!
+//! With this the loop runs as fast on Zen 3 as the same instructions written
+//! down by hand in the ideal order: what is left is the cost of the AES rounds
+//! and the multiplications themselves.
 //!
 //! GHASH-domain register layout: the block with all 16 bytes reversed, i.e.
 //! `phi(a)` as a plain little-endian 128-bit integer (low limb in the low
 //! quadword). Carry-less products have the same layout.
 
-use super::gcm::{self, Backend, KeyData, POLY};
+use super::gcm::{self, Backend, KeyData, Nonce, POLY, POWERS};
 use core::arch::x86_64::*;
 
 /// `PSHUFB` mask that reverses the 16 bytes of a block.
@@ -41,472 +55,846 @@ unsafe fn bswap128() -> __m128i {
     unsafe { _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15) }
 }
 
-/// 128-bit backend: AES-NI, PCLMULQDQ, SSSE3 (`PSHUFB`). SSE4.1, which every
-/// CPU with AES-NI has, is enabled too so that the compiler may use it to move
-/// integers in and out of vector registers.
+/// Where `KeyData::hx` keeps the entry of table index `i`: the middle two of
+/// every four entries change places. A 256-bit vector of `h` holds entries
+/// `2j` and `2j + 1`, one per 128-bit lane, and a multiplication can take
+/// either quadword of a lane, so in this order one 256-bit load of `hx` serves
+/// two such vectors: `[4m, 4m + 2 | 4m + 1, 4m + 3]`.
+#[inline(always)]
+const fn hx_index(i: usize) -> usize {
+    (i & !3) | ((i & 1) << 1) | ((i >> 1) & 1)
+}
+
+// The kernels load whole vectors from the two tables: both must start at a
+// 32-byte boundary so that no load crosses a cache line.
+const _: () = {
+    assert!(POWERS == 16);
+    assert!(core::mem::align_of::<KeyData>() == 32);
+    assert!(core::mem::offset_of!(KeyData, h) % 32 == 0);
+    assert!(core::mem::offset_of!(KeyData, hx) % 32 == 0);
+};
+
+/// The vector instructions of a stitched chunk, at one width.
+///
+/// # Safety
+///
+/// As [`Backend`]: the CPU must have the instructions, and the methods are
+/// inlined into callers that enable them.
+unsafe trait Simd {
+    type V: Copy;
+    /// Blocks per vector: 1 or 2.
+    const LANES: usize;
+    const BYTES: usize = 16 * Self::LANES;
+
+    unsafe fn zero() -> Self::V;
+    /// Loads `BYTES` bytes from `p` (any alignment).
+    unsafe fn load(p: *const u8) -> Self::V;
+    /// Stores `BYTES` bytes to `p` (any alignment).
+    unsafe fn store(p: *mut u8, v: Self::V);
+    /// `x` in every lane.
+    unsafe fn splat(x: __m128i) -> Self::V;
+    /// `x` in the lowest lane, zero in the others.
+    unsafe fn first(x: __m128i) -> Self::V;
+    /// XOR of all lanes.
+    unsafe fn fold(v: Self::V) -> __m128i;
+    unsafe fn xor(a: Self::V, b: Self::V) -> Self::V;
+    /// `PSHUFB` in each lane.
+    unsafe fn shuffle(v: Self::V, mask: Self::V) -> Self::V;
+    /// Exchanges the two quadwords of each lane.
+    unsafe fn swap(v: Self::V) -> Self::V;
+    /// Shifts each lane left / right by 8 bytes.
+    unsafe fn left8(v: Self::V) -> Self::V;
+    unsafe fn right8(v: Self::V) -> Self::V;
+    unsafe fn aesenc(s: Self::V, rk: Self::V) -> Self::V;
+    unsafe fn aesenclast(s: Self::V, rk: Self::V) -> Self::V;
+    /// Carry-less product of one quadword of each lane: bit 0 of `IMM` picks
+    /// `a`'s, bit 4 `b`'s.
+    unsafe fn clmul<const IMM: i32>(a: Self::V, b: Self::V) -> Self::V;
+    /// The product of `t`'s low quadword(s) with entry `hx` of the table of
+    /// limb sums (`hx_index` of the first block) and, with two lanes, the entry
+    /// that belongs to the block after it. `hx < POWERS`, and with two lanes
+    /// `hx % 4 < 2`.
+    unsafe fn mul_sums(t: Self::V, k: &KeyData, hx: usize) -> Self::V;
+    /// Counter offsets `j * LANES + lane` in the low doubleword of each lane.
+    unsafe fn offsets(j: usize) -> Self::V;
+    /// Lane-wise 32-bit addition.
+    unsafe fn add32(a: Self::V, b: Self::V) -> Self::V;
+}
+
+/// 128-bit vectors: SSE2, SSSE3, AES-NI, PCLMULQDQ.
+struct Xmm;
+
+// SAFETY: exactly the instruction sets named above; the kernels that use this
+// type enable them after run-time detection. Memory accesses are the 16 bytes
+// `load` and `store` document.
+unsafe impl Simd for Xmm {
+    type V = __m128i;
+    const LANES: usize = 1;
+
+    #[inline(always)]
+    unsafe fn zero() -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_setzero_si128() }
+    }
+    #[inline(always)]
+    unsafe fn load(p: *const u8) -> __m128i {
+        // SAFETY: the caller guarantees 16 readable bytes; unaligned load.
+        unsafe { _mm_loadu_si128(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store(p: *mut u8, v: __m128i) {
+        // SAFETY: the caller guarantees 16 writable bytes; unaligned store.
+        unsafe { _mm_storeu_si128(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn splat(x: __m128i) -> __m128i {
+        x
+    }
+    #[inline(always)]
+    unsafe fn first(x: __m128i) -> __m128i {
+        x
+    }
+    #[inline(always)]
+    unsafe fn fold(v: __m128i) -> __m128i {
+        v
+    }
+    #[inline(always)]
+    unsafe fn xor(a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_xor_si128(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn shuffle(v: __m128i, mask: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_shuffle_epi8(v, mask) }
+    }
+    #[inline(always)]
+    unsafe fn swap(v: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_shuffle_epi32::<0x4E>(v) }
+    }
+    #[inline(always)]
+    unsafe fn left8(v: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_slli_si128::<8>(v) }
+    }
+    #[inline(always)]
+    unsafe fn right8(v: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_srli_si128::<8>(v) }
+    }
+    #[inline(always)]
+    unsafe fn aesenc(s: __m128i, rk: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_aesenc_si128(s, rk) }
+    }
+    #[inline(always)]
+    unsafe fn aesenclast(s: __m128i, rk: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_aesenclast_si128(s, rk) }
+    }
+    #[inline(always)]
+    unsafe fn clmul<const IMM: i32>(a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_clmulepi64_si128::<IMM>(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul_sums(t: __m128i, k: &KeyData, hx: usize) -> __m128i {
+        debug_assert!(hx < POWERS);
+        // SAFETY: reads the 8 bytes of element `hx < POWERS`.
+        unsafe { _mm_clmulepi64_si128::<0x00>(t, _mm_loadl_epi64(k.hx.as_ptr().add(hx).cast())) }
+    }
+    #[inline(always)]
+    unsafe fn offsets(j: usize) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_cvtsi32_si128(j as i32) }
+    }
+    #[inline(always)]
+    unsafe fn add32(a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_add_epi32(a, b) }
+    }
+}
+
+/// 256-bit vectors: AVX2, VAES and (for `clmul` only) VPCLMULQDQ.
+struct Ymm;
+
+// SAFETY: exactly the instruction sets named above; the kernels that use this
+// type enable them after run-time detection, and `clmul` is only reached from
+// the kernel that enables VPCLMULQDQ. Memory accesses are the 32 bytes `load`
+// and `store` document.
+unsafe impl Simd for Ymm {
+    type V = __m256i;
+    const LANES: usize = 2;
+
+    #[inline(always)]
+    unsafe fn zero() -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_setzero_si256() }
+    }
+    #[inline(always)]
+    unsafe fn load(p: *const u8) -> __m256i {
+        // SAFETY: the caller guarantees 32 readable bytes; unaligned load.
+        unsafe { _mm256_loadu_si256(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store(p: *mut u8, v: __m256i) {
+        // SAFETY: the caller guarantees 32 writable bytes; unaligned store.
+        unsafe { _mm256_storeu_si256(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn splat(x: __m128i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_broadcastsi128_si256(x) }
+    }
+    #[inline(always)]
+    unsafe fn first(x: __m128i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_zextsi128_si256(x) }
+    }
+    #[inline(always)]
+    unsafe fn fold(v: __m256i) -> __m128i {
+        // SAFETY: register-only.
+        unsafe { _mm_xor_si128(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v)) }
+    }
+    #[inline(always)]
+    unsafe fn xor(a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_xor_si256(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn shuffle(v: __m256i, mask: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_shuffle_epi8(v, mask) }
+    }
+    #[inline(always)]
+    unsafe fn swap(v: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_shuffle_epi32::<0x4E>(v) }
+    }
+    #[inline(always)]
+    unsafe fn left8(v: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_slli_si256::<8>(v) }
+    }
+    #[inline(always)]
+    unsafe fn right8(v: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_srli_si256::<8>(v) }
+    }
+    #[inline(always)]
+    unsafe fn aesenc(s: __m256i, rk: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_aesenc_epi128(s, rk) }
+    }
+    #[inline(always)]
+    unsafe fn aesenclast(s: __m256i, rk: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_aesenclast_epi128(s, rk) }
+    }
+    #[inline(always)]
+    unsafe fn clmul<const IMM: i32>(a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_clmulepi64_epi128::<IMM>(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn mul_sums(t: __m256i, k: &KeyData, hx: usize) -> __m256i {
+        // Entries `hx` and `hx + 2`: the same quadword of both lanes of the
+        // vector that starts at the multiple of four at or below `hx`.
+        debug_assert!(hx < POWERS && hx % 4 < 2);
+        // SAFETY: reads elements `m .. m + 4` with `m = 4 * (hx / 4)`, inside
+        // the 16-element table because `hx < POWERS`; the rest is
+        // register-only.
+        unsafe {
+            let sums = _mm256_loadu_si256(k.hx.as_ptr().add(hx & !3).cast());
+            if hx & 1 == 0 {
+                Self::clmul::<0x00>(t, sums)
+            } else {
+                Self::clmul::<0x10>(t, sums)
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn offsets(j: usize) -> __m256i {
+        let first = 2 * j as i32;
+        // SAFETY: register-only.
+        unsafe { _mm256_set_epi32(0, 0, 0, first + 1, 0, 0, 0, first) }
+    }
+    #[inline(always)]
+    unsafe fn add32(a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: register-only.
+        unsafe { _mm256_add_epi32(a, b) }
+    }
+}
+
+/// Round key `r` in every lane.
+///
+/// # Safety
+///
+/// `S`'s CPU features.
+#[inline(always)]
+unsafe fn round_key<S: Simd>(k: &KeyData, r: usize) -> S::V {
+    // SAFETY: reads the 16 bytes of round key `r` (index checked by the slice
+    // access).
+    unsafe { S::splat(_mm_loadu_si128(k.rk[r].as_ptr().cast())) }
+}
+
+/// The same key, behind a pointer the compiler knows nothing about; called
+/// once per chunk.
+///
+/// Without it the compiler sees that the key does not change from chunk to
+/// chunk, moves all of its loads out of the loop, runs out of registers, and
+/// ends up spilling AES states between rounds (on Zen 3 that made counter mode
+/// 1.4 times slower) and keeping copies of all round keys and key powers on
+/// the stack, where nothing wipes them. Loading a key where it is used costs
+/// nothing.
+#[inline(always)]
+fn fresh(k: &KeyData) -> &KeyData {
+    core::hint::black_box(k)
+}
+
+/// The partial sums of a GHASH group in Karatsuba form: products of the low
+/// limbs, of the limbs' sums, and of the high limbs.
+#[derive(Clone, Copy)]
+struct Sums<V> {
+    lo: V,
+    mid: V,
+    hi: V,
+}
+
+/// Adds the products of vector `j` of a group that ends with `H^1` and is
+/// `count` vectors long: `x * [H^p, H^(p-1)..]` for the powers that belong to
+/// that vector. `x` is in GHASH-domain form.
+///
+/// # Safety
+///
+/// `S`'s CPU features; `j < count <= 16 / S::LANES`.
+#[inline(always)]
+unsafe fn mul_vector<S: Simd>(sums: &mut Sums<S::V>, x: S::V, k: &KeyData, count: usize, j: usize) {
+    // The table index of the vector's first block.
+    debug_assert!(j < count && S::LANES * count <= POWERS);
+    let i = POWERS - S::LANES * (count - j);
+    // SAFETY: by the caller's contract `i + LANES <= POWERS`: the load reads
+    // `16 * LANES` bytes inside `h`, through a pointer to the whole array. The
+    // rest is register-only.
+    unsafe {
+        let h = S::load(k.h.as_ptr().add(i).cast());
+        let t = S::xor(S::swap(x), x);
+        sums.lo = S::xor(sums.lo, S::clmul::<0x00>(x, h));
+        sums.hi = S::xor(sums.hi, S::clmul::<0x11>(x, h));
+        sums.mid = S::xor(sums.mid, S::mul_sums(t, k, hx_index(i)));
+    }
+}
+
+/// Montgomery reduction of the sums, each lane by itself, to a GHASH-domain
+/// block per lane.
+///
+/// # Safety
+///
+/// `S`'s CPU features.
+#[inline(always)]
+unsafe fn reduce<S: Simd>(sums: &Sums<S::V>) -> S::V {
+    // SAFETY: register-only.
+    unsafe {
+        // Karatsuba: the two cross products are `mid ^ lo ^ hi`.
+        let mid = S::xor(sums.mid, S::xor(sums.lo, sums.hi));
+        // T = hi * 2^128 ^ mid * 2^64 ^ lo.
+        let lo = S::xor(sums.lo, S::left8(mid));
+        let hi = S::xor(sums.hi, S::right8(mid));
+        // Montgomery reduction: add `t0 * P` to cancel limb 0, then the
+        // same for the new limb 1 (`P = 2^128 + POLY * 2^64 + 1`); what is
+        // left is limbs 3 and 2. As two folds by POLY:
+        //   v = t0 * POLY;  x = [t1 ^ v.lo, t0 ^ v.hi]
+        //   w = x.low * POLY;  result = hi ^ swap(x) ^ w
+        let poly = S::splat(_mm_set_epi64x(0, POLY as i64));
+        let v = S::clmul::<0x00>(lo, poly);
+        let x = S::xor(S::swap(lo), v);
+        let w = S::clmul::<0x00>(x, poly);
+        S::xor(S::xor(hi, S::swap(x)), w)
+    }
+}
+
+/// GHASH of `count` vectors at `p` (the group's powers end with `H^1`).
+///
+/// # Safety
+///
+/// `S`'s CPU features; `p` valid for reads of `count * S::BYTES` bytes;
+/// `1 <= count <= 8`.
+#[inline(always)]
+unsafe fn ghash_vectors<S: Simd>(k: &KeyData, y: __m128i, p: *const u8, count: usize) -> __m128i {
+    // SAFETY: vector `j < count` is read at `j * BYTES`; `mul_vector`'s bounds
+    // hold because `count * LANES <= 16`.
+    unsafe {
+        let k = fresh(k);
+        let rev = S::splat(bswap128());
+        let z = S::zero();
+        let mut sums = Sums {
+            lo: z,
+            mid: z,
+            hi: z,
+        };
+        for j in 0..count {
+            let mut x = S::shuffle(S::load(p.add(j * S::BYTES)), rev);
+            if j == 0 {
+                x = S::xor(x, S::first(y));
+            }
+            mul_vector::<S>(&mut sums, x, k, count, j);
+        }
+        S::fold(reduce::<S>(&sums))
+    }
+}
+
+/// Counter mode over `count` vectors, `dst = src ^ keystream`.
+///
+/// # Safety
+///
+/// `S`'s CPU features; `src` valid for reads and `dst` for writes of
+/// `count * S::BYTES` bytes, identical or disjoint; `count <= 8`.
+#[inline(always)]
+unsafe fn crypt_vectors<S: Simd>(
+    k: &KeyData,
+    c: &mut __m128i,
+    src: *const u8,
+    dst: *mut u8,
+    count: usize,
+) {
+    // SAFETY: vector `j < count` is read and written at `j * BYTES`; every
+    // vector is read before the first is written.
+    unsafe {
+        let k = fresh(k);
+        let mut s = counters::<S>(k, c, count);
+        for r in 1..14 {
+            let rk = round_key::<S>(k, r);
+            for v in s.iter_mut().take(count) {
+                *v = S::aesenc(*v, rk);
+            }
+        }
+        last_round::<S>(k, &mut s, src, dst, count);
+    }
+}
+
+/// The next `count * LANES` counter blocks with round key 0 added.
+///
+/// # Safety
+///
+/// `S`'s CPU features; `count <= 8`.
+#[inline(always)]
+unsafe fn counters<S: Simd>(k: &KeyData, c: &mut __m128i, count: usize) -> [S::V; 8] {
+    // SAFETY: register-only apart from the round key. PADDD adds to the low
+    // doubleword of each lane only (the others get zero), so the counter wraps
+    // modulo 2^32 as GCM's inc32 does and never carries into the nonce.
+    unsafe {
+        let base = S::splat(*c);
+        let rev = S::splat(bswap128());
+        let k0 = round_key::<S>(k, 0);
+        let mut s = [S::zero(); 8];
+        for (j, v) in s.iter_mut().enumerate().take(count) {
+            *v = S::xor(S::shuffle(S::add32(base, S::offsets(j)), rev), k0);
+        }
+        *c = _mm_add_epi32(*c, _mm_cvtsi32_si128((count * S::LANES) as i32));
+        s
+    }
+}
+
+/// The last AES round and the XOR with the data. AESENCLAST ends with
+/// AddRoundKey, so handing it `key14 ^ data` yields `data ^ AES(block)`.
+///
+/// # Safety
+///
+/// As `crypt_vectors`.
+#[inline(always)]
+unsafe fn last_round<S: Simd>(
+    k: &KeyData,
+    s: &mut [S::V; 8],
+    src: *const u8,
+    dst: *mut u8,
+    count: usize,
+) {
+    // SAFETY: as `crypt_vectors`: all loads, then all stores.
+    unsafe {
+        let k14 = round_key::<S>(k, 14);
+        for (j, v) in s.iter_mut().enumerate().take(count) {
+            *v = S::aesenclast(*v, S::xor(k14, S::load(src.add(j * S::BYTES))));
+        }
+        for (j, v) in s.iter().enumerate().take(count) {
+            S::store(dst.add(j * S::BYTES), *v);
+        }
+    }
+}
+
+/// Eight vectors of counter mode from `src` to `dst` and, between the AES
+/// rounds, GHASH of the eight vectors at `held`.
+///
+/// # Safety
+///
+/// `S`'s CPU features; `held` and `src` valid for reads and `dst` for writes
+/// of `8 * S::BYTES` bytes; `dst` identical to or disjoint from each of the
+/// other two.
+#[inline(always)]
+unsafe fn stitched<S: Simd>(
+    k: &KeyData,
+    c: &mut __m128i,
+    y: __m128i,
+    held: *const u8,
+    src: *const u8,
+    dst: *mut u8,
+) -> __m128i {
+    // SAFETY: `held` and `src` are read at `j * BYTES` for `j < 8`, all of it
+    // before `last_round` writes `dst` at the same offsets. `mul_vector`'s
+    // bounds hold because `8 * LANES <= 16`.
+    unsafe {
+        let k = fresh(k);
+        let mut s = counters::<S>(k, c, 8);
+        let rev = S::splat(bswap128());
+        let z = S::zero();
+        let mut sums = Sums {
+            lo: z,
+            mid: z,
+            hi: z,
+        };
+        macro_rules! round {
+            ($rk:expr) => {
+                let rk = $rk;
+                for v in s.iter_mut() {
+                    *v = S::aesenc(*v, rk);
+                }
+            };
+        }
+        macro_rules! hash {
+            ($j:expr, $first:expr) => {
+                let x = S::shuffle(S::load(held.add($j * S::BYTES)), rev);
+                mul_vector::<S>(&mut sums, S::xor(x, $first), k, 8, $j);
+            };
+        }
+        round!(round_key::<S>(k, 1));
+        hash!(0, S::first(y));
+        round!(round_key::<S>(k, 2));
+        hash!(1, z);
+        // Rounds 3 to 8 and vectors 2 to 7, two of each per turn. The number of
+        // turns is hidden from the compiler: in one straight piece of code it
+        // sorts the instructions into all of the AES and then all of the hash,
+        // and runs out of registers.
+        for pair in 1..core::hint::black_box(4usize) {
+            round!(round_key::<S>(k, 2 * pair + 1));
+            hash!(2 * pair, z);
+            round!(round_key::<S>(k, 2 * pair + 2));
+            hash!(2 * pair + 1, z);
+        }
+        round!(round_key::<S>(k, 9));
+        round!(round_key::<S>(k, 10));
+        let y = reduce::<S>(&sums);
+        round!(round_key::<S>(k, 11));
+        round!(round_key::<S>(k, 12));
+        round!(round_key::<S>(k, 13));
+        last_round::<S>(k, &mut s, src, dst, 8);
+        S::fold(y)
+    }
+}
+
+/// The operations on single blocks, the same for every kernel: AES-NI,
+/// PCLMULQDQ, SSSE3 (`PSHUFB`). SSE4.1, which every CPU with AES-NI has, is
+/// enabled too so that the compiler may use it to move integers in and out of
+/// vector registers.
+macro_rules! block_methods {
+    () => {
+        type X = __m128i;
+        /// The next counter block with its 16 bytes reversed: the 32-bit
+        /// counter is then the low doubleword, in native byte order.
+        type Ctr = __m128i;
+        /// Where the chunk is in memory.
+        type Held = *const u8;
+
+        #[inline(always)]
+        unsafe fn sub_word(w: u32) -> u32 {
+            // SAFETY: register-only. AESENCLAST is ShiftRows, SubBytes,
+            // AddRoundKey. With the word in all four columns every row of the
+            // state is one repeated byte, so ShiftRows changes nothing, and
+            // the round key is zero: each column comes out as SubWord(w).
+            unsafe {
+                let s = _mm_aesenclast_si128(_mm_set1_epi32(w as i32), _mm_setzero_si128());
+                _mm_cvtsi128_si32(s) as u32
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn x_store_power(k: &mut KeyData, p: usize, x: __m128i) {
+            let i = POWERS - p;
+            // SAFETY: writes the 16 bytes of `h[i]` and the 8 bytes of one
+            // element of `hx` (indices checked by the slice accesses).
+            unsafe {
+                _mm_storeu_si128(k.h[i].as_mut_ptr().cast(), x);
+                let sum = _mm_xor_si128(x, _mm_shuffle_epi32::<0x4E>(x));
+                _mm_storel_epi64((&raw mut k.hx[hx_index(i)]).cast(), sum);
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn x_power(k: &KeyData, p: usize) -> __m128i {
+            // SAFETY: reads the 16 bytes of one entry (index checked).
+            unsafe { _mm_loadu_si128(k.h[POWERS - p].as_ptr().cast()) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_zero() -> __m128i {
+            // SAFETY: register-only.
+            unsafe { _mm_setzero_si128() }
+        }
+
+        #[inline(always)]
+        unsafe fn x_load(p: *const u8) -> __m128i {
+            // SAFETY: the caller guarantees 16 readable bytes; unaligned load.
+            unsafe { _mm_loadu_si128(p.cast()) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_store(p: *mut u8, x: __m128i) {
+            // SAFETY: the caller guarantees 16 writable bytes; unaligned store.
+            unsafe { _mm_storeu_si128(p.cast(), x) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_xor(a: __m128i, b: __m128i) -> __m128i {
+            // SAFETY: register-only.
+            unsafe { _mm_xor_si128(a, b) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_and(a: __m128i, b: __m128i) -> __m128i {
+            // SAFETY: register-only.
+            unsafe { _mm_and_si128(a, b) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_to_ghash(x: __m128i) -> __m128i {
+            // SAFETY: register-only.
+            unsafe { _mm_shuffle_epi8(x, bswap128()) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_from_ghash(x: __m128i) -> __m128i {
+            // SAFETY: register-only; the byte reversal is its own inverse.
+            unsafe { _mm_shuffle_epi8(x, bswap128()) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_from_limbs(hi: u64, lo: u64) -> __m128i {
+            // SAFETY: register-only.
+            unsafe { _mm_set_epi64x(hi as i64, lo as i64) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_mul_acc(acc: &mut [__m128i; 3], x: __m128i, k: &KeyData, p: usize) {
+            let mut sums = Sums {
+                lo: acc[0],
+                mid: acc[1],
+                hi: acc[2],
+            };
+            // SAFETY: one vector of a group of `p`; `mul_vector` checks the
+            // table bounds.
+            unsafe { mul_vector::<Xmm>(&mut sums, x, k, p, 0) };
+            *acc = [sums.lo, sums.mid, sums.hi];
+        }
+
+        #[inline(always)]
+        unsafe fn x_reduce(acc: &[__m128i; 3]) -> __m128i {
+            // SAFETY: register-only.
+            unsafe {
+                reduce::<Xmm>(&Sums {
+                    lo: acc[0],
+                    mid: acc[1],
+                    hi: acc[2],
+                })
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn x_aes_xor<const N: usize>(
+            k: &KeyData,
+            blocks: &[__m128i; N],
+            data: &[__m128i; N],
+            count: usize,
+        ) -> [__m128i; N] {
+            // SAFETY: register-only apart from the round keys. The last round
+            // takes `key14 ^ data`, as in `last_round`.
+            unsafe {
+                let mut s = *blocks;
+                let k0 = round_key::<Xmm>(k, 0);
+                for b in s.iter_mut().take(count) {
+                    *b = _mm_xor_si128(*b, k0);
+                }
+                for r in 1..14 {
+                    let rk = round_key::<Xmm>(k, r);
+                    for b in s.iter_mut().take(count) {
+                        *b = _mm_aesenc_si128(*b, rk);
+                    }
+                }
+                let k14 = round_key::<Xmm>(k, 14);
+                for (b, d) in s.iter_mut().zip(data).take(count) {
+                    *b = _mm_aesenclast_si128(*b, _mm_xor_si128(k14, *d));
+                }
+                s
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn ctr_init(nonce: Nonce) -> __m128i {
+            // Bytes 12..16 are the counter, 1, big-endian.
+            let high = u64::from(nonce.1) | (1 << 56);
+            // SAFETY: register-only.
+            unsafe { _mm_shuffle_epi8(_mm_set_epi64x(high as i64, nonce.0 as i64), bswap128()) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_ctrs<const N: usize>(c: &mut __m128i) -> [__m128i; N] {
+            // SAFETY: register-only; the additions are those of `counters`.
+            unsafe {
+                let mut out = [_mm_setzero_si128(); N];
+                for (i, block) in out.iter_mut().enumerate() {
+                    let n = _mm_add_epi32(*c, _mm_cvtsi32_si128(i as i32));
+                    *block = _mm_shuffle_epi8(n, bswap128());
+                }
+                *c = _mm_add_epi32(*c, _mm_cvtsi32_si128(N as i32));
+                out
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn chunk_hold(p: *const u8) -> *const u8 {
+            p
+        }
+    };
+}
+
+/// 128-byte chunks of 128-bit vectors.
 pub(super) struct Sse;
 
 // SAFETY: every method uses only SSE2, SSSE3, SSE4.1, AES-NI and PCLMULQDQ
 // instructions; the entry points below enable exactly those (plus AVX for the
 // VEX-encoded build) and are only called after run-time detection. Memory
-// accesses are the 16 bytes each method documents.
+// accesses are the bytes each method documents.
 unsafe impl Backend for Sse {
-    type X = __m128i;
-    type V = __m128i;
-    /// The next counter block with its 16 bytes reversed: the 32-bit counter
-    /// is then the low doubleword, in native byte order.
-    type Ctr = __m128i;
-    const VECS: usize = 8;
+    const CHUNK: usize = 128;
+    block_methods!();
 
     #[inline(always)]
-    unsafe fn sub_word(w: u32) -> u32 {
-        // SAFETY: register-only. AESENCLAST is ShiftRows, SubBytes,
-        // AddRoundKey. With the word in all four columns every row of the
-        // state is one repeated byte, so ShiftRows changes nothing, and the
-        // round key is zero: each column comes out as SubWord(w).
-        unsafe {
-            let s = _mm_aesenclast_si128(_mm_set1_epi32(w as i32), _mm_setzero_si128());
-            _mm_cvtsi128_si32(s) as u32
-        }
+    unsafe fn chunk_crypt(k: &KeyData, c: &mut __m128i, src: *const u8, dst: *mut u8) -> *const u8 {
+        // SAFETY: forwarded contract, 8 x 16 bytes.
+        unsafe { crypt_vectors::<Xmm>(k, c, src, dst, 8) };
+        dst
     }
 
     #[inline(always)]
-    fn store_power(k: &mut KeyData, i: usize, hi: u64, lo: u64) {
-        k.h[i] = [lo, hi];
+    unsafe fn chunk_ghash(k: &KeyData, y: __m128i, held: *const u8) -> __m128i {
+        // SAFETY: `held` points to 128 readable bytes (`chunk_hold`).
+        unsafe { ghash_vectors::<Xmm>(k, y, held, 8) }
     }
 
     #[inline(always)]
-    unsafe fn x_zero() -> __m128i {
-        // SAFETY: register-only.
-        unsafe { _mm_setzero_si128() }
-    }
-
-    #[inline(always)]
-    unsafe fn x_load(p: *const u8) -> __m128i {
-        // SAFETY: the caller guarantees 16 readable bytes; unaligned load.
-        unsafe { _mm_loadu_si128(p.cast()) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_store(p: *mut u8, x: __m128i) {
-        // SAFETY: the caller guarantees 16 writable bytes; unaligned store.
-        unsafe { _mm_storeu_si128(p.cast(), x) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_xor(a: __m128i, b: __m128i) -> __m128i {
-        // SAFETY: register-only.
-        unsafe { _mm_xor_si128(a, b) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_and(a: __m128i, b: __m128i) -> __m128i {
-        // SAFETY: register-only.
-        unsafe { _mm_and_si128(a, b) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_to_ghash(x: __m128i) -> __m128i {
-        // SAFETY: register-only.
-        unsafe { _mm_shuffle_epi8(x, bswap128()) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_from_ghash(x: __m128i) -> __m128i {
-        // SAFETY: register-only; the byte reversal is its own inverse.
-        unsafe { _mm_shuffle_epi8(x, bswap128()) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_lengths(aad_bits: u64, data_bits: u64) -> __m128i {
-        // SAFETY: register-only. The block is `aad_bits || data_bits`
-        // big-endian: the AAD length is the high limb.
-        unsafe { _mm_set_epi64x(aad_bits as i64, data_bits as i64) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_mul_acc(acc: &mut [__m128i; 3], x: __m128i, k: &KeyData, i: usize) {
-        // SAFETY: the load reads the 16 bytes of table entry `i` (index
-        // checked by the slice access); the rest is register-only. The
-        // immediate picks the quadwords: bit 0 for `x`, bit 4 for `h`.
-        unsafe {
-            let h = _mm_loadu_si128(k.h[i].as_ptr().cast());
-            acc[0] = _mm_xor_si128(acc[0], _mm_clmulepi64_si128::<0x00>(x, h));
-            acc[1] = _mm_xor_si128(
-                acc[1],
-                _mm_xor_si128(
-                    _mm_clmulepi64_si128::<0x01>(x, h),
-                    _mm_clmulepi64_si128::<0x10>(x, h),
-                ),
-            );
-            acc[2] = _mm_xor_si128(acc[2], _mm_clmulepi64_si128::<0x11>(x, h));
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn x_reduce(acc: &[__m128i; 3]) -> __m128i {
-        // SAFETY: register-only.
-        unsafe {
-            // T = hi * 2^128 ^ mid * 2^64 ^ lo.
-            let lo = _mm_xor_si128(acc[0], _mm_slli_si128::<8>(acc[1]));
-            let hi = _mm_xor_si128(acc[2], _mm_srli_si128::<8>(acc[1]));
-            // Montgomery reduction: add `t0 * P` to cancel limb 0, then the
-            // same for the new limb 1 (`P = 2^128 + POLY * 2^64 + 1`); what is
-            // left is limbs 3 and 2. As two folds by POLY:
-            //   v = t0 * POLY;  x = [t1 ^ v.lo, t0 ^ v.hi]
-            //   w = x.low * POLY;  result = hi ^ swap(x) ^ w
-            let poly = _mm_set_epi64x(0, POLY as i64);
-            let v = _mm_clmulepi64_si128::<0x00>(lo, poly);
-            let x = _mm_xor_si128(_mm_shuffle_epi32::<0x4E>(lo), v);
-            let w = _mm_clmulepi64_si128::<0x00>(x, poly);
-            _mm_xor_si128(_mm_xor_si128(hi, _mm_shuffle_epi32::<0x4E>(x)), w)
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn x_aes_xor<const N: usize>(
+    unsafe fn chunk_crypt_ghash(
         k: &KeyData,
-        blocks: &[__m128i; N],
-        data: &[__m128i; N],
-    ) -> [__m128i; N] {
-        // SAFETY: each load reads one 16-byte round key from `k.rk`; the rest
-        // is register-only. AESENCLAST ends with AddRoundKey, so handing it
-        // `key14 ^ data` yields `data ^ AES(block)` with no extra XOR on the
-        // AES path.
-        unsafe {
-            let mut s = *blocks;
-            let k0 = _mm_loadu_si128(k.rk[0].as_ptr().cast());
-            for b in s.iter_mut() {
-                *b = _mm_xor_si128(*b, k0);
-            }
-            for rk in &k.rk[1..14] {
-                let rk = _mm_loadu_si128(rk.as_ptr().cast());
-                for b in s.iter_mut() {
-                    *b = _mm_aesenc_si128(*b, rk);
-                }
-            }
-            let k14 = _mm_loadu_si128(k.rk[14].as_ptr().cast());
-            for (b, d) in s.iter_mut().zip(data) {
-                *b = _mm_aesenclast_si128(*b, _mm_xor_si128(k14, *d));
-            }
-            s
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn ctr_init(nonce: &[u8; 12]) -> __m128i {
-        let mut block = [0u8; 16];
-        block[..12].copy_from_slice(nonce);
-        block[15] = 1;
-        // SAFETY: loads the 16-byte array just built; the shuffle is
-        // register-only.
-        unsafe { _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr().cast()), bswap128()) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_ctrs<const N: usize>(c: &mut __m128i) -> [__m128i; N] {
-        // SAFETY: register-only. PADDD adds to the low doubleword only (the
-        // other three get zero), so the counter wraps modulo 2^32 as GCM's
-        // inc32 does and never carries into the nonce.
-        unsafe {
-            let mut out = [_mm_setzero_si128(); N];
-            for (i, block) in out.iter_mut().enumerate() {
-                let n = _mm_add_epi32(*c, _mm_cvtsi32_si128(i as i32));
-                *block = _mm_shuffle_epi8(n, bswap128());
-            }
-            *c = _mm_add_epi32(*c, _mm_cvtsi32_si128(N as i32));
-            out
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn v_ctrs(c: &mut __m128i) -> [__m128i; 8] {
-        // SAFETY: as `x_ctrs`.
-        unsafe { Self::x_ctrs::<8>(c) }
-    }
-
-    #[inline(always)]
-    unsafe fn v_zero() -> __m128i {
-        // SAFETY: register-only.
-        unsafe { _mm_setzero_si128() }
-    }
-
-    #[inline(always)]
-    unsafe fn v_load(p: *const u8) -> __m128i {
-        // SAFETY: the caller guarantees `VBYTES` = 16 readable bytes.
-        unsafe { _mm_loadu_si128(p.cast()) }
-    }
-
-    #[inline(always)]
-    unsafe fn v_store(p: *mut u8, v: __m128i) {
-        // SAFETY: the caller guarantees `VBYTES` = 16 writable bytes.
-        unsafe { _mm_storeu_si128(p.cast(), v) }
-    }
-
-    #[inline(always)]
-    unsafe fn v_aes_xor(k: &KeyData, blocks: &[__m128i; 8], data: &[__m128i; 8]) -> [__m128i; 8] {
-        // SAFETY: as `x_aes_xor`.
-        unsafe { Self::x_aes_xor::<8>(k, blocks, data) }
-    }
-
-    #[inline(always)]
-    unsafe fn v_ghash_chunk(k: &KeyData, y: __m128i, data: &[__m128i; 8]) -> __m128i {
-        // SAFETY: register-only apart from the table loads in `x_mul_acc`
-        // (entries 0..8).
-        unsafe {
-            let mut acc = [_mm_setzero_si128(); 3];
-            for (i, block) in data.iter().enumerate() {
-                let mut x = _mm_shuffle_epi8(*block, bswap128());
-                if i == 0 {
-                    x = _mm_xor_si128(x, y);
-                }
-                Self::x_mul_acc(&mut acc, x, k, i);
-            }
-            Self::x_reduce(&acc)
-        }
+        c: &mut __m128i,
+        y: __m128i,
+        held: *const u8,
+        src: *const u8,
+        dst: *mut u8,
+    ) -> (__m128i, *const u8) {
+        // SAFETY: forwarded contract, 8 x 16 bytes each.
+        (unsafe { stitched::<Xmm>(k, c, y, held, src, dst) }, dst)
     }
 }
 
-/// 256-bit backend for the chunk loop: VAES on AVX2, two blocks per vector,
-/// and GHASH with VPCLMULQDQ (`VPCLMUL`) or, block by block, with PCLMULQDQ.
-/// Everything on single blocks is [`Sse`]'s code (VEX-encoded here, because
-/// the entry points enable AVX).
+/// 256-byte chunks with VAES on 256-bit vectors, and GHASH on 256-bit vectors
+/// (`VPCLMUL`) or, after the AES rounds and not between them, on 128-bit ones.
 pub(super) struct Vaes256<const VPCLMUL: bool>;
 
-// SAFETY: the single-block methods forward to `Sse` (same contract); the wide
-// ones use AVX, AVX2 and VAES instructions and, only if `VPCLMUL`, VPCLMULQDQ.
-// The entry point of each instantiation enables exactly its set and is only
-// called after run-time detection. Memory accesses are the bytes each method
-// documents.
+// SAFETY: beyond `Sse`'s instructions the methods use AVX, AVX2 and VAES and,
+// only if `VPCLMUL`, VPCLMULQDQ. The entry point of each instantiation enables
+// exactly its set and is only called after run-time detection. Memory accesses
+// are the bytes each method documents.
 unsafe impl<const VPCLMUL: bool> Backend for Vaes256<VPCLMUL> {
-    type X = __m128i;
-    type V = __m256i;
-    type Ctr = __m128i;
-    const VECS: usize = 4;
+    const CHUNK: usize = 256;
+    block_methods!();
 
     #[inline(always)]
-    unsafe fn sub_word(w: u32) -> u32 {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::sub_word(w) }
+    unsafe fn chunk_crypt(k: &KeyData, c: &mut __m128i, src: *const u8, dst: *mut u8) -> *const u8 {
+        // SAFETY: forwarded contract, 8 x 32 bytes.
+        unsafe { crypt_vectors::<Ymm>(k, c, src, dst, 8) };
+        dst
     }
 
     #[inline(always)]
-    fn store_power(k: &mut KeyData, i: usize, hi: u64, lo: u64) {
-        Sse::store_power(k, i, hi, lo);
+    unsafe fn chunk_ghash(k: &KeyData, y: __m128i, held: *const u8) -> __m128i {
+        // SAFETY: `held` points to 256 readable bytes (`chunk_hold`): one
+        // group of 16 blocks, or two of 8.
+        unsafe {
+            if VPCLMUL {
+                ghash_vectors::<Ymm>(k, y, held, 8)
+            } else {
+                let y = ghash_vectors::<Xmm>(k, y, held, 8);
+                ghash_vectors::<Xmm>(k, y, held.add(128), 8)
+            }
+        }
     }
 
     #[inline(always)]
-    unsafe fn x_zero() -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_zero() }
-    }
-
-    #[inline(always)]
-    unsafe fn x_load(p: *const u8) -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_load(p) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_store(p: *mut u8, x: __m128i) {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_store(p, x) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_xor(a: __m128i, b: __m128i) -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_xor(a, b) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_and(a: __m128i, b: __m128i) -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_and(a, b) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_to_ghash(x: __m128i) -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_to_ghash(x) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_from_ghash(x: __m128i) -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_from_ghash(x) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_lengths(aad_bits: u64, data_bits: u64) -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_lengths(aad_bits, data_bits) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_mul_acc(acc: &mut [__m128i; 3], x: __m128i, k: &KeyData, i: usize) {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_mul_acc(acc, x, k, i) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_reduce(acc: &[__m128i; 3]) -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_reduce(acc) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_aes_xor<const N: usize>(
+    unsafe fn chunk_crypt_ghash(
         k: &KeyData,
-        blocks: &[__m128i; N],
-        data: &[__m128i; N],
-    ) -> [__m128i; N] {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_aes_xor::<N>(k, blocks, data) }
-    }
-
-    #[inline(always)]
-    unsafe fn ctr_init(nonce: &[u8; 12]) -> __m128i {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::ctr_init(nonce) }
-    }
-
-    #[inline(always)]
-    unsafe fn x_ctrs<const N: usize>(c: &mut __m128i) -> [__m128i; N] {
-        // SAFETY: forwarded contract.
-        unsafe { Sse::x_ctrs::<N>(c) }
-    }
-
-    #[inline(always)]
-    unsafe fn v_ctrs(c: &mut __m128i) -> [__m256i; 8] {
-        // SAFETY: register-only. Vector `j` holds counters `2j` (low lane) and
-        // `2j + 1` (high lane) past the current one; as in `x_ctrs`, only the
-        // low doubleword of each lane is added to.
+        c: &mut __m128i,
+        y: __m128i,
+        held: *const u8,
+        src: *const u8,
+        dst: *mut u8,
+    ) -> (__m128i, *const u8) {
+        // SAFETY: forwarded contract, 8 x 32 bytes each; `held` is read before
+        // `dst`, which it may be, is written.
         unsafe {
-            let base = _mm256_broadcastsi128_si256(*c);
-            let rev = _mm256_broadcastsi128_si256(bswap128());
-            let mut out = [_mm256_setzero_si256(); 8];
-            for (j, v) in out.iter_mut().enumerate().take(4) {
-                let j = j as i32;
-                let add = _mm256_set_epi32(0, 0, 0, 2 * j + 1, 0, 0, 0, 2 * j);
-                *v = _mm256_shuffle_epi8(_mm256_add_epi32(base, add), rev);
+            if VPCLMUL {
+                (stitched::<Ymm>(k, c, y, held, src, dst), dst)
+            } else {
+                let y = Self::chunk_ghash(k, y, held);
+                (y, Self::chunk_crypt(k, c, src, dst))
             }
-            *c = _mm_add_epi32(*c, _mm_cvtsi32_si128(8));
-            out
         }
     }
 
     #[inline(always)]
-    unsafe fn v_zero() -> __m256i {
-        // SAFETY: register-only.
-        unsafe { _mm256_setzero_si256() }
-    }
-
-    #[inline(always)]
-    unsafe fn v_load(p: *const u8) -> __m256i {
-        // SAFETY: the caller guarantees `VBYTES` = 32 readable bytes; unaligned.
-        unsafe { _mm256_loadu_si256(p.cast()) }
-    }
-
-    #[inline(always)]
-    unsafe fn v_store(p: *mut u8, v: __m256i) {
-        // SAFETY: the caller guarantees `VBYTES` = 32 writable bytes; unaligned.
-        unsafe { _mm256_storeu_si256(p.cast(), v) }
-    }
-
-    #[inline(always)]
-    unsafe fn v_aes_xor(k: &KeyData, blocks: &[__m256i; 8], data: &[__m256i; 8]) -> [__m256i; 8] {
-        // SAFETY: each load reads one 16-byte round key from `k.rk` and
-        // broadcasts it to both lanes; the rest is register-only. The last
-        // round takes `key14 ^ data`, as in `Sse::x_aes_xor`. Only the first
-        // four slots (`VECS`) of the arrays are used.
+    unsafe fn half_seal(
+        k: &KeyData,
+        c: &mut __m128i,
+        y: __m128i,
+        src: *const u8,
+        dst: *mut u8,
+    ) -> __m128i {
+        // SAFETY: forwarded contract: 4 x 32 (or 8 x 16) bytes each. The hash
+        // reads what was just written.
         unsafe {
-            let mut s = [blocks[0], blocks[1], blocks[2], blocks[3]];
-            let k0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(k.rk[0].as_ptr().cast()));
-            for b in s.iter_mut() {
-                *b = _mm256_xor_si256(*b, k0);
+            crypt_vectors::<Ymm>(k, c, src, dst, 4);
+            if VPCLMUL {
+                ghash_vectors::<Ymm>(k, y, dst, 4)
+            } else {
+                ghash_vectors::<Xmm>(k, y, dst, 8)
             }
-            for rk in &k.rk[1..14] {
-                let rk = _mm256_broadcastsi128_si256(_mm_loadu_si128(rk.as_ptr().cast()));
-                for b in s.iter_mut() {
-                    *b = _mm256_aesenc_epi128(*b, rk);
-                }
-            }
-            let k14 = _mm256_broadcastsi128_si256(_mm_loadu_si128(k.rk[14].as_ptr().cast()));
-            let mut out = [_mm256_setzero_si256(); 8];
-            for j in 0..4 {
-                out[j] = _mm256_aesenclast_epi128(s[j], _mm256_xor_si256(k14, data[j]));
-            }
-            out
         }
     }
 
     #[inline(always)]
-    unsafe fn v_ghash_chunk(k: &KeyData, y: __m128i, data: &[__m256i; 8]) -> __m128i {
-        if !VPCLMUL {
-            // SAFETY: register-only apart from the table loads in
-            // `Sse::x_mul_acc` (entries `2j` and `2j + 1`, `j < 4`). Each
-            // vector is byte-reversed per lane and split into its two blocks.
-            return unsafe {
-                let rev = _mm256_broadcastsi128_si256(bswap128());
-                let mut acc = [_mm_setzero_si128(); 3];
-                for (j, block) in data.iter().enumerate().take(4) {
-                    let x = _mm256_shuffle_epi8(*block, rev);
-                    let mut x0 = _mm256_castsi256_si128(x);
-                    let x1 = _mm256_extracti128_si256::<1>(x);
-                    if j == 0 {
-                        x0 = _mm_xor_si128(x0, y);
-                    }
-                    Sse::x_mul_acc(&mut acc, x0, k, 2 * j);
-                    Sse::x_mul_acc(&mut acc, x1, k, 2 * j + 1);
-                }
-                Sse::x_reduce(&acc)
+    unsafe fn half_open(
+        k: &KeyData,
+        c: &mut __m128i,
+        y: __m128i,
+        src: *const u8,
+        dst: *mut u8,
+    ) -> __m128i {
+        // SAFETY: as `half_seal`; the hash reads the input before the cipher
+        // may overwrite it.
+        unsafe {
+            let y = if VPCLMUL {
+                ghash_vectors::<Ymm>(k, y, src, 4)
+            } else {
+                ghash_vectors::<Xmm>(k, y, src, 8)
             };
-        }
-        // SAFETY: vector `j` is multiplied by table entries `2j` and `2j + 1`:
-        // the load reads 32 bytes at byte offset `32 * j` of `k.h`, which is
-        // 128 contiguous bytes (`[[u64; 2]; 8]`), through a pointer to the
-        // whole array, so `j < 4` stays inside it. The rest is register-only.
-        // The two lanes of each accumulator are independent sums; they are
-        // added together before the single reduction.
-        unsafe {
-            let rev = _mm256_broadcastsi128_si256(bswap128());
-            let table = k.h.as_ptr().cast::<u8>();
-            let (mut lo, mut mid, mut hi) = (
-                _mm256_setzero_si256(),
-                _mm256_setzero_si256(),
-                _mm256_setzero_si256(),
-            );
-            for (j, block) in data.iter().enumerate().take(4) {
-                let mut x = _mm256_shuffle_epi8(*block, rev);
-                if j == 0 {
-                    // `y` joins the first block, which is the low lane.
-                    x = _mm256_xor_si256(x, _mm256_zextsi128_si256(y));
-                }
-                let h = _mm256_loadu_si256(table.add(32 * j).cast());
-                lo = _mm256_xor_si256(lo, _mm256_clmulepi64_epi128::<0x00>(x, h));
-                mid = _mm256_xor_si256(
-                    mid,
-                    _mm256_xor_si256(
-                        _mm256_clmulepi64_epi128::<0x01>(x, h),
-                        _mm256_clmulepi64_epi128::<0x10>(x, h),
-                    ),
-                );
-                hi = _mm256_xor_si256(hi, _mm256_clmulepi64_epi128::<0x11>(x, h));
-            }
-            let lo = _mm_xor_si128(
-                _mm256_castsi256_si128(lo),
-                _mm256_extracti128_si256::<1>(lo),
-            );
-            let mid = _mm_xor_si128(
-                _mm256_castsi256_si128(mid),
-                _mm256_extracti128_si256::<1>(mid),
-            );
-            let hi = _mm_xor_si128(
-                _mm256_castsi256_si128(hi),
-                _mm256_extracti128_si256::<1>(hi),
-            );
-            Sse::x_reduce(&[lo, mid, hi])
+            crypt_vectors::<Ymm>(k, c, src, dst, 4);
+            y
         }
     }
 }

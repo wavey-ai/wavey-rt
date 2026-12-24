@@ -12,7 +12,7 @@
 //!
 //! The per-packet AES-256-GCM is this crate's own single-pass implementation
 //! in Rust (`core::arch` intrinsics: ARMv8 AES + PMULL on aarch64, AES-NI or
-//! VAES with PCLMULQDQ on x86_64), chosen once per process by run-time CPU
+//! VAES with (V)PCLMULQDQ on x86_64), chosen once per process by run-time CPU
 //! detection and a known-answer self-test, with RustCrypto `aes-gcm` as the
 //! portable fallback. Every kernel produces the bytes RustCrypto produces.
 //! See the `aead` module for the kernels and for the `WAVEY_RT_AEAD`
@@ -50,17 +50,17 @@ pub const AEAD_TAG_LEN: usize = 16;
 /// kernel runs is decided at run time: see [`aead_kernel`].
 pub const AEAD_BACKEND: &str = "wavey-rt-gcm";
 
-/// Name of the AES-256-GCM kernel this process uses: `"vaes-avx2"`,
-/// `"aesni-avx"` or `"aesni"` on x86_64, `"neon-aes"` on aarch64, or
+/// Name of the AES-256-GCM kernel this process uses: on x86_64
+/// `"vaes-vpclmulqdq-avx2"` (AMD Zen 3, Intel Ice Lake and later),
+/// `"vaes-avx2"`, `"aesni-avx"` or `"aesni"`, on aarch64 `"neon-aes"`, or
 /// `"portable"` (RustCrypto `aes-gcm`) where none of those is supported by
 /// the CPU or passes its self-test.
 ///
 /// The choice is made once, on first use, and can be forced with the
 /// environment variable `WAVEY_RT_AEAD=<name>` (ignored if the CPU cannot run
-/// that kernel or the kernel fails its self-test). Two more kernels exist
-/// only behind that variable: `"neon-aes-eor3"` (no faster than `"neon-aes"`
-/// where measured) and `"vaes-vpclmulqdq-avx2"` (never executed: no emulator
-/// or hardware for it was available when it was written).
+/// that kernel or the kernel fails its self-test). One more kernel exists
+/// only behind that variable: `"neon-aes-eor3"`, no faster than `"neon-aes"`
+/// where measured.
 pub fn aead_kernel() -> &'static str {
     aead::selected().name()
 }
@@ -569,14 +569,14 @@ impl SessionCrypto {
     }
 
     #[inline]
-    fn make_nonce(conn_id: u32, seq: u32, pkt_type: u8, epoch: u8) -> [u8; 12] {
+    fn make_nonce(conn_id: u32, seq: u32, pkt_type: u8, aad: &[u8]) -> [u8; 12] {
         let mut n = [0u8; 12];
         n[0..4].copy_from_slice(&conn_id.to_be_bytes());
         n[4..8].copy_from_slice(&seq.to_be_bytes());
         n[8] = pkt_type;
-        n[9] = epoch;
-        n[10] = 0;
-        n[11] = 0;
+        // n[9], the key epoch, is always 0.
+        // Each authenticated media path has a separate nonce space.
+        n[10] = aad.get(1).copied().unwrap_or(0);
         n
     }
 
@@ -595,8 +595,7 @@ impl SessionCrypto {
         out: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
         assert_eq!(plain.len(), out.len());
-        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
-        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
         self.keys.tx.seal(nonce_bytes, aad, plain, out)
     }
 
@@ -611,9 +610,7 @@ impl SessionCrypto {
         aad: &[u8],
         payload: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
-        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
-        // Each authenticated media path has a separate nonce space.
-        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
         self.keys.tx.seal_in_place(nonce_bytes, aad, payload)
     }
 
@@ -640,8 +637,7 @@ impl SessionCrypto {
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
         assert_eq!(cipher.len(), out.len());
-        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
-        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
         self.keys.rx.open(nonce_bytes, aad, cipher, out, tag)
     }
 
@@ -660,9 +656,7 @@ impl SessionCrypto {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
-        // Each authenticated media path has a separate nonce space.
-        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
         self.keys.rx.open_in_place(nonce_bytes, aad, payload, tag)
     }
 }

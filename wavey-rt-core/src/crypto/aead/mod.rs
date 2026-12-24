@@ -10,8 +10,8 @@
 //!
 //! | name                   | target  | CPU features                              | automatic |
 //! |------------------------|---------|-------------------------------------------|-----------|
-//! | `vaes-vpclmulqdq-avx2` | x86_64  | AVX2, VAES, VPCLMULQDQ                    | no        |
-//! | `vaes-avx2`            | x86_64  | AVX2, VAES, PCLMULQDQ (Zen 3, Ice Lake, later) | yes  |
+//! | `vaes-vpclmulqdq-avx2` | x86_64  | AVX2, VAES, VPCLMULQDQ (Zen 3, Ice Lake, later) | yes |
+//! | `vaes-avx2`            | x86_64  | AVX2, VAES, PCLMULQDQ                     | yes       |
 //! | `aesni-avx`            | x86_64  | AES-NI, PCLMULQDQ, AVX                    | yes       |
 //! | `aesni`                | x86_64  | AES-NI, PCLMULQDQ, SSSE3, SSE4.1          | yes       |
 //! | `neon-aes`             | aarch64 | NEON, AES, PMULL                          | yes       |
@@ -26,10 +26,8 @@
 //! kernel that computes anything but the expected bytes is never used; the
 //! next one is tried, down to `portable`.
 //!
-//! Two kernels are never chosen automatically. `vaes-vpclmulqdq-avx2` could
-//! not be executed where this code was written and tested (see `x86.rs`), and
-//! code that has never run is not a default. `neon-aes-eor3` runs and is
-//! tested, but did not measure faster than `neon-aes` (see `aarch64.rs`).
+//! `neon-aes-eor3` is never chosen automatically: it runs and is tested, but
+//! did not measure faster than `neon-aes` (see `aarch64.rs`).
 //!
 //! The environment variable `WAVEY_RT_AEAD=<name>` forces any kernel in the
 //! table (for tests and lab runs). A name that is unknown, not supported by
@@ -39,6 +37,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::AEAD_TAG_LEN;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use gcm::Nonce;
 use std::sync::atomic::{AtomicU8, Ordering};
 use zeroize::Zeroize;
 
@@ -66,7 +66,7 @@ macro_rules! kernel {
             #[target_feature(enable = $features)]
             pub(in super::super) unsafe fn seal(
                 k: &KeyData,
-                nonce: &[u8; 12],
+                nonce: Nonce,
                 aad: &[u8],
                 src: *const u8,
                 dst: *mut u8,
@@ -82,7 +82,7 @@ macro_rules! kernel {
             #[target_feature(enable = $features)]
             pub(in super::super) unsafe fn open(
                 k: &KeyData,
-                nonce: &[u8; 12],
+                nonce: Nonce,
                 aad: &[u8],
                 src: *const u8,
                 dst: *mut u8,
@@ -93,21 +93,30 @@ macro_rules! kernel {
                 unsafe { gcm::open::<$backend>(k, nonce, aad, src, dst, len, tag) }
             }
 
-            /// Test support; see `gcm::counter_blocks`.
+            /// Test support; see `gcm::keystream` and `gcm::encrypt_blocks`:
+            /// what the kernel's routes make of the counter blocks after the
+            /// skipped ones, and `AES_K` of the blocks in `want`.
             ///
             /// # Safety
             ///
             /// The CPU must support this kernel's features.
             #[cfg(test)]
             #[target_feature(enable = $features)]
-            pub(in super::super) unsafe fn counter_blocks(
-                nonce: &[u8; 12],
+            pub(in super::super) unsafe fn keystream(
+                k: &KeyData,
+                nonce: Nonce,
                 singles: usize,
-                chunks: u64,
-            ) -> [[u8; 16]; 16] {
+                eights: u64,
+                want: &mut Vec<[u8; 16]>,
+            ) -> Vec<[u8; 16]> {
                 // SAFETY: the features are enabled here and present per the
                 // caller's contract.
-                unsafe { gcm::counter_blocks::<$backend>(nonce, singles, chunks) }
+                unsafe {
+                    let got = gcm::keystream::<$backend>(k, nonce, singles, eights);
+                    want.truncate(got.len());
+                    gcm::encrypt_blocks::<$backend>(k, want);
+                    got
+                }
             }
         }
     };
@@ -162,8 +171,10 @@ impl Kernel {
     ];
 
     /// The kernels the automatic choice considers, in order of preference
-    /// (see the module documentation for the two that are left out).
+    /// (see the module documentation for the one that is left out).
     pub(crate) const AUTOMATIC: &'static [Kernel] = &[
+        #[cfg(target_arch = "x86_64")]
+        Kernel::VaesVpclmulAvx2,
         #[cfg(target_arch = "x86_64")]
         Kernel::VaesAvx2,
         #[cfg(target_arch = "x86_64")]
@@ -296,6 +307,8 @@ impl Drop for FastKey {
         self.data.h.zeroize();
         #[cfg(target_arch = "aarch64")]
         self.data.hsw.zeroize();
+        #[cfg(target_arch = "x86_64")]
+        self.data.hx.zeroize();
     }
 }
 
@@ -335,7 +348,7 @@ impl FastKey {
     #[inline]
     unsafe fn seal_raw(
         &self,
-        nonce: &[u8; 12],
+        nonce: Nonce,
         aad: &[u8],
         src: *const u8,
         dst: *mut u8,
@@ -372,7 +385,7 @@ impl FastKey {
     #[inline]
     unsafe fn open_raw(
         &self,
-        nonce: &[u8; 12],
+        nonce: Nonce,
         aad: &[u8],
         src: *const u8,
         dst: *mut u8,
@@ -463,7 +476,15 @@ impl Key {
                 // SAFETY: `plain` is readable and `out` writable for
                 // `plain.len()` bytes (lengths asserted equal), and a shared
                 // and an exclusive slice cannot overlap. Limits asserted.
-                unsafe { k.seal_raw(&nonce, aad, plain.as_ptr(), out.as_mut_ptr(), plain.len()) }
+                unsafe {
+                    k.seal_raw(
+                        gcm::nonce_words(nonce),
+                        aad,
+                        plain.as_ptr(),
+                        out.as_mut_ptr(),
+                        plain.len(),
+                    )
+                }
             }
         }
     }
@@ -485,7 +506,7 @@ impl Key {
                 // SAFETY: source and destination are the same `len` bytes,
                 // readable and writable through the one pointer derived from
                 // the exclusive slice. Limits asserted.
-                unsafe { k.seal_raw(&nonce, aad, p, p, len) }
+                unsafe { k.seal_raw(gcm::nonce_words(nonce), aad, p, p, len) }
             }
         }
     }
@@ -513,7 +534,7 @@ impl Key {
                 // SAFETY: as in `seal`.
                 unsafe {
                     k.open_raw(
-                        &nonce,
+                        gcm::nonce_words(nonce),
                         aad,
                         cipher.as_ptr(),
                         out.as_mut_ptr(),
@@ -545,7 +566,7 @@ impl Key {
                 }
                 let (p, len) = (payload.as_mut_ptr(), payload.len());
                 // SAFETY: as in `seal_in_place`.
-                unsafe { k.open_raw(&nonce, aad, p, p, len, tag) }
+                unsafe { k.open_raw(gcm::nonce_words(nonce), aad, p, p, len, tag) }
             }
         }
     }
@@ -570,38 +591,44 @@ impl Key {
     }
 }
 
-/// Test support: the counter blocks `kernel` generates (see
-/// `gcm::counter_blocks`); `None` for `Portable` or an unsupported kernel.
-#[cfg(test)]
-pub(crate) fn counter_blocks(
-    kernel: Kernel,
-    nonce: &[u8; 12],
-    singles: usize,
-    chunks: u64,
-) -> Option<[[u8; 16]; 16]> {
-    if !kernel.is_supported() {
-        return None;
-    }
-    // SAFETY: `is_supported` has just detected the CPU features of `kernel`.
-    Some(unsafe {
-        match kernel {
-            Kernel::Portable => return None,
-            #[cfg(target_arch = "aarch64")]
-            Kernel::NeonAes => aarch64::neon_aes::counter_blocks(nonce, singles, chunks),
-            #[cfg(target_arch = "aarch64")]
-            Kernel::NeonAesEor3 => aarch64::neon_aes_eor3::counter_blocks(nonce, singles, chunks),
-            #[cfg(target_arch = "x86_64")]
-            Kernel::AesNi => x86::aesni::counter_blocks(nonce, singles, chunks),
-            #[cfg(target_arch = "x86_64")]
-            Kernel::AesNiAvx => x86::aesni_avx::counter_blocks(nonce, singles, chunks),
-            #[cfg(target_arch = "x86_64")]
-            Kernel::VaesAvx2 => x86::vaes_avx2::counter_blocks(nonce, singles, chunks),
-            #[cfg(target_arch = "x86_64")]
-            Kernel::VaesVpclmulAvx2 => {
-                x86::vaes_vpclmul_avx2::counter_blocks(nonce, singles, chunks)
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+impl FastKey {
+    /// Test support: the keystream that every route through the kernel makes
+    /// after `singles + 8 * eights` data blocks (see `gcm::keystream`), and
+    /// what it should be, given the counter blocks `want` (which is cut to the
+    /// same number of blocks).
+    pub(super) fn keystream(
+        &self,
+        nonce: Nonce,
+        singles: usize,
+        eights: u64,
+        mut want: Vec<[u8; 16]>,
+    ) -> (Vec<[u8; 16]>, Vec<[u8; 16]>) {
+        let (k, w) = (&self.data, &mut want);
+        // SAFETY: as in `seal_raw`.
+        let got = unsafe {
+            match self.kernel {
+                Kernel::Portable => unreachable!("FastKey is never portable"),
+                #[cfg(target_arch = "aarch64")]
+                Kernel::NeonAes => aarch64::neon_aes::keystream(k, nonce, singles, eights, w),
+                #[cfg(target_arch = "aarch64")]
+                Kernel::NeonAesEor3 => {
+                    aarch64::neon_aes_eor3::keystream(k, nonce, singles, eights, w)
+                }
+                #[cfg(target_arch = "x86_64")]
+                Kernel::AesNi => x86::aesni::keystream(k, nonce, singles, eights, w),
+                #[cfg(target_arch = "x86_64")]
+                Kernel::AesNiAvx => x86::aesni_avx::keystream(k, nonce, singles, eights, w),
+                #[cfg(target_arch = "x86_64")]
+                Kernel::VaesAvx2 => x86::vaes_avx2::keystream(k, nonce, singles, eights, w),
+                #[cfg(target_arch = "x86_64")]
+                Kernel::VaesVpclmulAvx2 => {
+                    x86::vaes_vpclmul_avx2::keystream(k, nonce, singles, eights, w)
+                }
             }
-        }
-    })
+        };
+        (got, want)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -644,9 +671,9 @@ pub(crate) mod tc16 {
 /// Payload and AAD lengths of the self-test's second part. Between them they
 /// take every route through a kernel: empty, a single partial block, exact
 /// blocks, the two-block and five-block final batches, the four-block step,
-/// one and several full chunks, with and without a partial last block, and
-/// AAD that is empty, partial, a block and a half (the wire's 24 bytes), and
-/// longer than a chunk.
+/// the 128-byte step, one and several full chunks of either size, with and
+/// without a partial last block, and AAD that is empty, partial, a block and
+/// a half (the wire's 24 bytes), and longer than 128 bytes.
 const SELF_TEST_CASES: [(usize, usize); 14] = [
     (0, 24),
     (1, 0),

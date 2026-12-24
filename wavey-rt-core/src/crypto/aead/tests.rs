@@ -580,9 +580,10 @@ fn kernel_names_round_trip() {
     assert!(Kernel::AUTOMATIC.iter().all(|k| Kernel::ALL.contains(k)));
     assert_eq!(Kernel::AUTOMATIC.last(), Some(&Kernel::Portable));
     #[cfg(target_arch = "x86_64")]
-    assert!(
-        !Kernel::AUTOMATIC.contains(&Kernel::VaesVpclmulAvx2),
-        "a kernel that was never executed must not be chosen automatically"
+    assert_eq!(
+        Kernel::AUTOMATIC[0],
+        Kernel::VaesVpclmulAvx2,
+        "the kernel for the production CPU comes first"
     );
 }
 
@@ -854,8 +855,8 @@ fn every_length_matches_rustcrypto() {
 fn every_alignment_matches_rustcrypto() {
     let mut lens: Vec<usize> = (0..=144).collect();
     lens.extend([
-        159, 160, 161, 188, 191, 192, 193, 255, 256, 257, 383, 384, 385, 511, 512, 513, 1023, 1024,
-        1025, 1316, 1448, 2047, 2048,
+        159, 160, 161, 188, 191, 192, 193, 255, 256, 257, 383, 384, 385, 447, 448, 449, 511, 512,
+        513, 639, 640, 641, 767, 768, 769, 1023, 1024, 1025, 1316, 1448, 2047, 2048,
     ]);
     let aad_lens = [
         24usize, 0, 1, 15, 16, 17, 31, 32, 33, 64, 127, 128, 129, 200,
@@ -1102,36 +1103,43 @@ fn plaintext_limit_keeps_the_counter_from_wrapping() {
     assert!(!within_limits(&[], gcm::P_MAX as usize + 1));
 }
 
-/// What the counter generator must yield after `skipped` data blocks.
+/// The counter blocks that follow `skipped` data blocks.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn expected_counter_blocks(nonce: &[u8; 12], skipped: u64) -> [[u8; 16]; 16] {
-    let mut want = [[0u8; 16]; 16];
-    for (j, block) in want.iter_mut().enumerate() {
-        block[..12].copy_from_slice(nonce);
-        // inc32: modulo 2^32, the nonce never changes.
-        let counter = (2 + skipped + j as u64) as u32;
-        block[12..].copy_from_slice(&counter.to_be_bytes());
-    }
-    want
+fn counter_blocks_after(nonce: &[u8; 12], skipped: u64) -> Vec<[u8; 16]> {
+    (0..64u64)
+        .map(|j| {
+            let mut block = [0u8; 16];
+            block[..12].copy_from_slice(nonce);
+            // inc32: modulo 2^32, the nonce never changes.
+            let counter = (2 + skipped + j) as u32;
+            block[12..].copy_from_slice(&counter.to_be_bytes());
+            block
+        })
+        .collect()
 }
 
+/// After `singles + 8 * eights` blocks, every route through each kernel (the
+/// chunk, the 128-byte step, the short batches, the stitched chunk) must use
+/// exactly the next counter blocks: its keystream is compared with AES of the
+/// blocks written out by hand.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn check_counters(chunk_counts: &[u64]) {
+fn check_counters(eight_counts: &[u64]) {
     let nonce: [u8; 12] = [
         0xff, 0xff, 0xff, 0xff, 0x01, 0x23, 0x45, 0x67, 0x89, 0xff, 0xff, 0xff,
     ];
     for kernel in kernels() {
-        if kernel == Kernel::Portable {
+        let Key::Fast(key) = key_for(kernel, &[0x3c; 32]) else {
             continue;
-        }
-        for &chunks in chunk_counts {
+        };
+        for &eights in eight_counts {
             for singles in 0..8usize {
-                let got = counter_blocks(kernel, &nonce, singles, chunks).expect("supported");
-                let want = expected_counter_blocks(&nonce, singles as u64 + 8 * chunks);
+                let blocks = counter_blocks_after(&nonce, singles as u64 + 8 * eights);
+                let (got, want) = key.keystream(gcm::nonce_words(nonce), singles, eights, blocks);
+                assert!(got.len() >= 24, "two chunks and the short batches");
                 assert_eq!(
                     got,
                     want,
-                    "{} singles={singles} chunks={chunks}",
+                    "{} singles={singles} eights={eights}",
                     kernel.name()
                 );
             }
@@ -1149,14 +1157,19 @@ fn counter_blocks_carry_between_bytes() {
         0,
         1,
         2,
+        27,
+        28,
         29,
         30,
         31,
         32,
         33,
+        (1 << 13) - 4,
+        (1 << 13) - 3,
         (1 << 13) - 2,
         (1 << 13) - 1,
         1 << 13,
+        (1 << 21) - 4,
         (1 << 21) - 2,
         (1 << 21) - 1,
         1 << 21,
@@ -1171,7 +1184,7 @@ fn counter_blocks_carry_between_bytes() {
 #[test]
 #[ignore = "slow: cargo test --release -p wavey-rt-core --lib aead::tests::counter_blocks_wrap -- --ignored"]
 fn counter_blocks_wrap_modulo_2_pow_32() {
-    check_counters(&[(1 << 29) - 2, (1 << 29) - 1, 1 << 29]);
+    check_counters(&[(1 << 29) - 4, (1 << 29) - 2, (1 << 29) - 1, 1 << 29]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,7 +1388,7 @@ mod guard {
 
     /// Seal and open, both call shapes, genuine and forged, with the source,
     /// the destination and the AAD each ending at (then beginning at) an
-    /// inaccessible page, for every length from 0 to 420 bytes and the
+    /// inaccessible page, for every length from 0 to 790 bytes and the
     /// transport's packet sizes. A read or write outside a slice is a
     /// segmentation fault, which fails the whole test binary.
     #[test]
@@ -1387,7 +1400,7 @@ mod guard {
             let key_bytes: [u8; 32] = rng.bytes();
             let key = key_for(kernel, &key_bytes);
             let oracle = Oracle::new(&key_bytes);
-            for len in (0..=420usize).chain([511, 512, 513, 1316, 1448, 2048, 4095, 4097]) {
+            for len in (0..=790usize).chain([1316, 1448, 2048, 4095, 4097]) {
                 for at_tail in [true, false] {
                     let aad_len = [24usize, 0, 1, 15, 16, 17, 127, 128, 129, 300][len % 10];
                     let (plain, aad_bytes, nonce) =
