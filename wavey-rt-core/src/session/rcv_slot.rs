@@ -7,6 +7,13 @@
 //! element, so a new ring costs about a microsecond and its pages only become
 //! resident as sequence numbers reach them. An all-zero slot is an empty slot.
 //!
+//! A slot keeps its sequence number after delivery (`occupied`, payload kept
+//! for a while for the FEC decoder, then reclaimed), and a window restart
+//! clears payloads but not sequence numbers. So "this sequence is stored in
+//! the receive window" is [`Slot::present`] (sequence matches and the payload
+//! is there), never [`Slot::holds`] alone: a slot that only `holds` a sequence
+//! inside the window is a leftover from before a restart or a sequence wrap.
+//!
 //! Layout:
 //! - word 0: sequence number
 //! - word 1: frame id
@@ -38,8 +45,11 @@ pub(super) trait Slot {
     /// A packet was stored here (it may since have been delivered; its
     /// payload may since have been reclaimed).
     fn occupied(&self) -> bool;
-    /// `occupied()` and the stored packet is `seq`.
+    /// `occupied()` and the stored packet is `seq` (its payload may be gone:
+    /// use this only for sequences behind the window).
     fn holds(&self, seq: u32) -> bool;
+    /// `holds(seq)` and the payload is still there: the packet is stored.
+    fn present(&self, seq: u32) -> bool;
     /// The slab still holds this slot's payload.
     fn has_payload(&self) -> bool;
     fn seq(&self) -> u32;
@@ -72,6 +82,10 @@ impl Slot for RcvSlot {
     #[inline]
     fn holds(&self, seq: u32) -> bool {
         self[4] & OCCUPIED != 0 && self[0] == seq
+    }
+    #[inline]
+    fn present(&self, seq: u32) -> bool {
+        self[4] & (OCCUPIED | HAS_PAYLOAD) == (OCCUPIED | HAS_PAYLOAD) && self[0] == seq
     }
     #[inline]
     fn has_payload(&self) -> bool {
@@ -169,7 +183,7 @@ mod tests {
         let ring = zeroed_ring(64);
         assert_eq!(ring.len(), 64);
         for s in &ring {
-            assert!(!s.occupied() && !s.has_payload() && !s.holds(0));
+            assert!(!s.occupied() && !s.has_payload() && !s.holds(0) && !s.present(0));
             assert!(!s.fec_recovered() && !s.retransmitted());
             assert!(!s.fec_credit_pending() && !s.fec_loss_confirmed());
             assert_eq!((s.seq(), s.payload_len()), (0, 0));
@@ -203,8 +217,8 @@ mod tests {
                 for (fec, rexmit) in [(false, false), (true, false), (false, true), (true, true)] {
                     let mut s: RcvSlot = [u32::MAX; SLOT_WORDS];
                     s.store(seq, meta, fec, rexmit);
-                    assert!(s.occupied() && s.has_payload() && s.holds(seq));
-                    assert!(!s.holds(seq.wrapping_add(1)));
+                    assert!(s.occupied() && s.has_payload() && s.holds(seq) && s.present(seq));
+                    assert!(!s.holds(seq.wrapping_add(1)) && !s.present(seq.wrapping_add(1)));
                     assert_eq!(s.seq(), seq);
                     assert_eq!(s.meta(), meta);
                     assert_eq!(s.payload_len(), meta.payload_len as usize);
@@ -241,6 +255,8 @@ mod tests {
 
         s.clear_payload();
         assert!(s.occupied() && !s.has_payload() && s.holds(41));
+        // Without its payload the packet no longer counts as stored.
+        assert!(!s.present(41));
         // Nothing else moved.
         assert_eq!(s.meta(), meta);
         assert!(s.fec_recovered() && !s.retransmitted() && s.fec_loss_confirmed());

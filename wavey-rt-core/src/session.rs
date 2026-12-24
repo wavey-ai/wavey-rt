@@ -1973,7 +1973,10 @@ impl Session {
         }
         let idx = (seq as usize) & self.rcv_mask;
         let slot = &mut self.rcv_ring[idx];
-        if slot.holds(seq) {
+        // `present`, not `holds`: inside the window a slot that carries this
+        // sequence without a payload is a leftover from before a window
+        // restart (or a sequence wrap), not a stored packet.
+        if slot.present(seq) {
             self.stats.pkts_dup += 1;
             return false;
         }
@@ -2079,7 +2082,7 @@ impl Session {
 
         // Advance contiguous ACK point.
         while {
-            self.rcv_ring[(self.rcv_contig as usize) & self.rcv_mask].holds(self.rcv_contig)
+            self.rcv_ring[(self.rcv_contig as usize) & self.rcv_mask].present(self.rcv_contig)
         } {
             self.rcv_contig = self.rcv_contig.wrapping_add(1);
         }
@@ -2959,7 +2962,9 @@ impl Session {
             self.fb_pkts_since = self.fb_pkts_since.max(1);
             self.rcv_contig = self.rcv_start;
             loop {
-                if !self.rcv_ring[self.rcv_contig as usize & self.rcv_mask].holds(self.rcv_contig) {
+                if !self.rcv_ring[self.rcv_contig as usize & self.rcv_mask]
+                    .present(self.rcv_contig)
+                {
                     break;
                 }
                 self.rcv_contig = self.rcv_contig.wrapping_add(1);
@@ -3042,7 +3047,8 @@ impl Session {
             self.expire_head(now_us);
         }
         let idx = (self.rcv_start as usize) & self.rcv_mask;
-        let head_present = self.rcv_ring[idx].holds(self.rcv_start);
+        // A leftover slot (sequence without payload) is not a packet.
+        let head_present = self.rcv_ring[idx].present(self.rcv_start);
         if head_present {
             let immediate = self.is_immediate_now();
             let s = &self.rcv_ring[idx];
@@ -3093,7 +3099,7 @@ impl Session {
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
 
         if self.is_immediate_now() && self.buffered > 0 {
-            if self.rcv_ring[self.rcv_start as usize & self.rcv_mask].holds(self.rcv_start) {
+            if self.rcv_ring[self.rcv_start as usize & self.rcv_mask].present(self.rcv_start) {
                 return Some(now_us);
             }
         }
@@ -3157,7 +3163,7 @@ impl Session {
             // Next delivery deadline (immediate when head is ready in Immediate mode).
             let idx = (self.rcv_start as usize) & self.rcv_mask;
             let s = &self.rcv_ring[idx];
-            if s.holds(self.rcv_start) {
+            if s.present(self.rcv_start) {
                 min(self.playout.delivery_time_us(s.timestamp_us()).max(0) as u64);
             } else if let Some((_, h)) = self.holes.first() {
                 min(h.deadline_us.max(0) as u64);

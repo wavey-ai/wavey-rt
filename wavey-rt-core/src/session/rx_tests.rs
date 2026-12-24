@@ -453,3 +453,163 @@ fn batch_delivery_respects_tsbpd_release_time() {
     assert_eq!(rx.recv_batch_with(due2, 4, |_, _| ()), 2);
     assert!(!rx.has_buffered_media());
 }
+
+/// A cleartext single-fragment source datagram for connection 2, built by
+/// hand so a test can pick any sequence number.
+fn source_dgram(seq: u32, ts: u32, fill: u8, len: usize) -> Vec<u8> {
+    let mut d = vec![fill; MEDIA_HDR_LEN + len];
+    SourceHeader {
+        common: CommonHeader {
+            pkt_type: PacketType::SourceData,
+            flags: 0,
+            path_id: 0,
+            payload_len: len as u16,
+            conn_id: 2,
+            seq,
+            timestamp_us: ts,
+        },
+        frame_id: seq,
+        frag_idx: 0,
+        frag_count: 1,
+    }
+    .encode(&mut d)
+    .unwrap();
+    d
+}
+
+/// Delivers everything ready at `now` as `(seq, payload)`.
+fn drain_media(rx: &mut Session, now: u64) -> Vec<(u32, Vec<u8>)> {
+    let mut got = Vec::new();
+    rx.on_timer(now);
+    while rx
+        .recv_packet_with(now, |m, d| got.push((m.seq, d.to_vec())))
+        .is_some()
+    {}
+    drain(rx, now);
+    got
+}
+
+/// A receiver that delivered sequences 0..=9, was then pulled 2^31 ahead by
+/// one stray datagram and came back to sequence 4: `rcv_start == 4`, nothing
+/// buffered, and the ring slots of 5..=9 still carry their old (delivered)
+/// sequence numbers without a payload.
+fn receiver_retired_back_to_4() -> Session {
+    let cfg = SessionConfig {
+        fec_mode: FecMode::Off,
+        max_bw_bps: 0,
+        latency_us: 20_000,
+        ring_slots: 64,
+        ..SessionConfig::default()
+    };
+    let (_, mut rx) = pair(cfg, false);
+    for seq in 0..10u32 {
+        assert!(rx.on_datagram(10_000, &mut source_dgram(seq, 1_000, seq as u8 + 1, 100)));
+    }
+    let got = drain_media(&mut rx, 1_000_000);
+    assert_eq!(got.len(), 10);
+    assert_eq!((rx.rcv_start, rx.buffered), (10, 0));
+
+    // The window is idle, so a sequence half the number space ahead retires
+    // it forward (a forged datagram, or an old one with a flipped top bit).
+    // 2^31 - 6 ahead of 10 is the furthest "ahead" that still leaves 4 ahead
+    // of it in turn.
+    assert!(rx.on_datagram(2_000_000, &mut source_dgram(0x8000_0004, 2_000_000, 0xEE, 100)));
+    assert_eq!(rx.rcv_start, 0x8000_0004);
+    assert_eq!(drain_media(&mut rx, 3_000_000).len(), 1);
+    assert_eq!(rx.buffered, 0);
+
+    // A real retransmission now looks 2^31 ahead again: the window retires
+    // back, below sequences that were stored before the excursion.
+    assert!(rx.on_datagram(4_000_000, &mut source_dgram(4, 4_000_000, 0x44, 100)));
+    assert_eq!(rx.rcv_start, 4);
+    for seq in 5..10u32 {
+        let s = &rx.rcv_ring[seq as usize];
+        assert!(s.holds(seq) && !s.has_payload(), "slot {seq} is stale");
+    }
+    rx
+}
+
+/// Slots left over from before a window restart must not count as stored:
+/// base delivered them (a slice panic, or `buffered` underflow and stale slab
+/// bytes) and rejected the real packets for those sequences as duplicates.
+#[test]
+fn backward_window_retire_does_not_resurrect_delivered_slots() {
+    let mut rx = receiver_retired_back_to_4();
+    // The packet that retired the window was stored, not dropped as a
+    // duplicate of the stale slot.
+    assert_eq!((rx.buffered, rx.stats().pkts_dup), (1, 0));
+    assert_eq!(rx.rcv_contig, 5, "stale slots 5..=9 are not acknowledged");
+    assert_eq!(rx.next_timeout_us(4_000_000), Some(4_000_000), "feedback due");
+    drain(&mut rx, 4_000_000);
+
+    // Only sequence 4 is deliverable; the stale 5..=9 are not.
+    let got = drain_media(&mut rx, 5_000_000);
+    assert_eq!(got, vec![(4, vec![0x44; 100])]);
+    assert_eq!((rx.rcv_start, rx.buffered), (5, 0));
+    assert!(!rx.has_buffered_media());
+    assert_eq!(rx.next_timeout_us(5_000_000), None, "no phantom head packet");
+
+    // The sender retransmits 5..=9 with new contents: every one is accepted
+    // and delivered as sent.
+    for seq in 5..10u32 {
+        let mut d = source_dgram(seq, 5_000_000, 0x50 + seq as u8, 60 + seq as usize);
+        assert!(rx.on_datagram(5_000_100, &mut d));
+    }
+    assert_eq!((rx.buffered, rx.stats().pkts_dup), (5, 0));
+    assert_eq!(rx.rcv_contig, 10);
+    let got = drain_media(&mut rx, 6_000_000);
+    let want: Vec<(u32, Vec<u8>)> = (5..10u32)
+        .map(|seq| (seq, vec![0x50 + seq as u8; 60 + seq as usize]))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!((rx.rcv_start, rx.buffered), (10, 0));
+}
+
+/// The sequence space wraps onto a slot that was never rewritten (every
+/// packet for that ring index was lost for 2^32 sequences; no window retire
+/// involved): the old packet must not be delivered a second time.
+/// `cargo test --release -p wavey-rt-core --lib wrap_onto -- --ignored`
+#[test]
+#[ignore = "walks 2^32 sequences (67 million steps)"]
+fn sequence_wrap_onto_a_never_rewritten_slot_is_not_delivered_again() {
+    let cfg = SessionConfig {
+        fec_mode: FecMode::Off,
+        max_bw_bps: 0,
+        latency_us: 1_000,
+        ring_slots: 64,
+        delivery_mode: DeliveryMode::Immediate,
+        ..SessionConfig::default()
+    };
+    let (_, mut rx) = pair(cfg, false);
+    let mut now = 10_000u64;
+    for seq in 0..6u32 {
+        assert!(rx.on_datagram(now, &mut source_dgram(seq, now as u32, 0x11, 50)));
+    }
+    assert_eq!(drain_media(&mut rx, now).len(), 6);
+    // From here only ring index 4 is ever written; index 5 keeps sequence 5.
+    let mut seq = rx.rcv_start.wrapping_add(62);
+    let mut delivered = 6u64;
+    loop {
+        now += 5_000;
+        assert_eq!(seq & 63, 4);
+        assert!(rx.on_datagram(now, &mut source_dgram(seq, now as u32, 0x22, 50)));
+        now += 5_000;
+        // The 62 or 63 sequences below it expire, then it is delivered.
+        for (s, d) in drain_media(&mut rx, now) {
+            assert_eq!((s, d.len(), d[0]), (seq, 50, 0x22), "old packet delivered again");
+            delivered += 1;
+        }
+        assert_eq!(rx.buffered, 0);
+        assert_eq!(rx.rcv_start, seq.wrapping_add(1));
+        if seq == 4 {
+            break;
+        }
+        seq = seq.wrapping_add(64);
+    }
+    // Back at sequence 5 after a full wrap: its slot still says "5".
+    assert_eq!(rx.rcv_start, 5);
+    assert!(rx.rcv_ring[5].holds(5) && !rx.rcv_ring[5].has_payload());
+    assert!(drain_media(&mut rx, now + 1_000_000).is_empty());
+    assert_eq!(delivered, 6 + (1u64 << 32) / 64);
+    assert_eq!((rx.rcv_start, rx.buffered, rx.stats().pkts_dup), (5, 0, 0));
+}
