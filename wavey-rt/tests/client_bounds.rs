@@ -89,33 +89,52 @@ fn the_receive_queue_is_bounded_in_bytes_too() {
     assert_eq!(kept, [SENT - 3, SENT - 2, SENT - 1]);
 }
 
-/// Nobody accepts: the backlog holds what it is configured to hold and
-/// further connections are closed and counted.
+/// Nobody accepts for a while and more callers connect than the backlog
+/// holds. `Sender::connect` has returned for every one of them, so every
+/// one of them must be a working connection: those over the backlog wait
+/// in line, are handed over as `accept` makes room, in the order they
+/// connected, and deliver what their callers sent meanwhile. The listener
+/// used to close them after the handshake: the callers went on sending
+/// into nothing and were never told.
 #[test]
-fn the_accept_queue_is_bounded() {
+fn connections_over_the_accept_backlog_wait_in_line_and_are_not_closed() {
+    const WAITED: Duration = Duration::from_secs(10);
     let cfg = ClientConfig::for_lane(MediaLane::AudioOpus1ms, 30).with_accept_backlog(1);
     let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), cfg.clone()).unwrap();
     let senders: Vec<Sender> = (0..3)
-        .map(|_| Sender::connect(listener.local_addr(), cfg.clone()).unwrap())
+        .map(|i| {
+            let sender = Sender::connect(listener.local_addr(), cfg.clone()).unwrap();
+            sender.send_audio(vec![i as u8; 40]).unwrap();
+            sender
+        })
         .collect();
-    wait_for("two refused connections", || {
-        listener.refused_connections() == 2
+    // Two of them found the queue full; their first frames are in before
+    // anybody accepts.
+    wait_for("two connections in line", || {
+        listener.backlogged_connections() == 2
     });
-    let first = listener.try_accept().expect("the first is kept");
+    thread::sleep(Duration::from_millis(100));
+
+    let mut seen = HashSet::new();
+    for n in 0..3 {
+        let receiver = listener
+            .accept_timeout(WAITED)
+            .unwrap()
+            .unwrap_or_else(|| panic!("connection {n} was never handed to accept"));
+        let first = receiver
+            .recv_frame_timeout(WAITED)
+            .unwrap()
+            .unwrap_or_else(|| panic!("connection {n} delivered nothing"));
+        assert_eq!(first.payload.len(), 40);
+        let who = first.payload[0] as usize;
+        assert!(seen.insert(who), "caller {who} was handed over twice");
+        // And it stays a working connection.
+        senders[who].send_audio(vec![0xEE; 8]).unwrap();
+        let next = receiver.recv_frame_timeout(WAITED).unwrap().expect("a second frame");
+        assert_eq!(next.payload, [0xEE; 8]);
+    }
     assert!(listener.try_accept().is_none());
-    // The kept connection is the first caller's, and it works.
-    senders[0].send_audio(b"first".to_vec()).unwrap();
-    let obj = first.recv_frame_timeout(GENEROUS).unwrap().unwrap();
-    assert_eq!(obj.payload, b"first");
-    // With room again, a new caller is accepted.
-    let late = Sender::connect(listener.local_addr(), cfg).unwrap();
-    let second = listener.accept_timeout(GENEROUS).unwrap().expect("accepted");
-    late.send_audio(b"late".to_vec()).unwrap();
-    assert_eq!(
-        second.recv_frame_timeout(GENEROUS).unwrap().unwrap().payload,
-        b"late"
-    );
-    assert_eq!(listener.refused_connections(), 2);
+    assert_eq!(listener.backlogged_connections(), 2);
 }
 
 /// One `Sender` shared by four threads, one `Receiver` read by two: every

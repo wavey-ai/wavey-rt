@@ -20,11 +20,13 @@
 //!   and counted in [`Receiver::dropped_frames`]: a real-time receiver
 //!   wants the frame that just arrived, not a backlog, and the I/O thread
 //!   must never stall or grow without limit behind a slow reader.
-//! * Accepted connections wait in a bounded queue too
-//!   ([`ClientConfig::accept_backlog`]); when it is full the newest
-//!   connection is closed and counted in
-//!   [`Listener::refused_connections`].
-//! * Statistics are published through a lock-free snapshot.
+//! * Accepted connections wait for [`Listener::accept`] in a queue of
+//!   [`ClientConfig::accept_backlog`] places. A connection that finds it
+//!   full is **not** closed (its caller's `connect` has already returned):
+//!   it stays connected and waits in line for a place, counted in
+//!   [`Listener::backlogged_connections`].
+//! * Statistics are published through a lock-free snapshot; reading them
+//!   never waits for an I/O thread.
 //!
 //! # Quick Start
 //!
@@ -100,8 +102,22 @@ pub struct ClientConfig {
     /// the oldest frames are dropped (default 64 MiB). The newest frame is
     /// always kept, whatever its size.
     pub max_queued_bytes: usize,
-    /// Most accepted connections a [`Listener`] holds for
-    /// [`Listener::accept`] before it closes further ones (default 1,024).
+    /// Places in the queue of accepted connections [`Listener::accept`]
+    /// takes from (default 1,024).
+    ///
+    /// A connection is accepted when its handshake completes, which is
+    /// when the caller's [`Sender::connect`] returns; the listener cannot
+    /// decline it before that. A connection that finds the queue full is
+    /// therefore kept, not closed: it stays connected, waits in line
+    /// behind the queue in the order it arrived and is handed to `accept`
+    /// when there is a place ([`Listener::backlogged_connections`] counts
+    /// them). For the caller nothing differs: its frames are received and
+    /// held under [`max_queued_frames`](Self::max_queued_frames) /
+    /// [`max_queued_bytes`](Self::max_queued_bytes) until the application
+    /// accepts and reads, as for any slow reader. The number of
+    /// connections a listener carries is not bounded here; an application
+    /// that must bound it accepts and drops the receivers it does not
+    /// want (dropping a [`Receiver`] closes its session).
     pub accept_backlog: usize,
     /// [`Listener`]: run the key exchange of incoming connections on a
     /// worker thread instead of the I/O thread, so a burst of new
@@ -189,7 +205,9 @@ impl ClientConfig {
         self
     }
 
-    /// Sets how many accepted connections wait for [`Listener::accept`].
+    /// Sets how many accepted connections are queued for
+    /// [`Listener::accept`]; see [`accept_backlog`](Self::accept_backlog)
+    /// for what happens to those beyond.
     pub fn with_accept_backlog(mut self, connections: usize) -> Self {
         self.accept_backlog = connections.max(1);
         self
@@ -625,13 +643,15 @@ struct ListenerShared {
     stop: AtomicBool,
     /// A [`Receiver`] was dropped: its session is to be closed.
     abandoned: AtomicBool,
+    /// Connections wait in line for a place in the accept queue.
+    accept_line: AtomicBool,
     /// A reader found the statistics older than [`STATS_PERIOD`].
     stats_wanted: AtomicBool,
     /// When the statistics of all sessions were last published, in
     /// microseconds since `epoch` (0: never).
     stats_at_us: AtomicU64,
     epoch: Instant,
-    refused: AtomicU64,
+    backlogged: AtomicU64,
 }
 
 impl ListenerShared {
@@ -782,10 +802,11 @@ impl Listener {
             gate: WakeGate::new(waker),
             stop: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
+            accept_line: AtomicBool::new(false),
             stats_wanted: AtomicBool::new(false),
             stats_at_us: AtomicU64::new(0),
             epoch: Instant::now(),
-            refused: AtomicU64::new(0),
+            backlogged: AtomicU64::new(0),
         });
         let limits = QueueLimits {
             reassembly: cfg.max_reassembly_frames,
@@ -825,15 +846,21 @@ impl Listener {
 
     /// Blocks until a new contributor connects and completes its 1-RTT handshake.
     pub fn accept(&self) -> io::Result<Receiver> {
-        self.accepted
+        let receiver = self
+            .accepted
             .pop_wait(None)
-            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed"))?;
+        self.made_room();
+        Ok(receiver)
     }
 
     /// Waits up to `timeout` for a new contributor connection.
     pub fn accept_timeout(&self, timeout: Duration) -> io::Result<Option<Receiver>> {
         match self.accepted.pop_wait(Some(timeout)) {
-            Ok(r) => Ok(Some(r)),
+            Ok(r) => {
+                self.made_room();
+                Ok(Some(r))
+            }
             Err(Empty::Timeout) => Ok(None),
             Err(Empty::Closed) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -844,13 +871,25 @@ impl Listener {
 
     /// Non-blocking check for a newly accepted contributor.
     pub fn try_accept(&self) -> Option<Receiver> {
-        self.accepted.try_pop()
+        let receiver = self.accepted.try_pop()?;
+        self.made_room();
+        Some(receiver)
     }
 
-    /// Connections closed because [`ClientConfig::accept_backlog`] accepted
-    /// ones were already waiting for [`accept`](Self::accept).
-    pub fn refused_connections(&self) -> u64 {
-        self.shared.refused.load(Ordering::Relaxed)
+    /// A place in the accept queue came free: if connections wait in line
+    /// for one, the I/O thread is told (a system call only if it sleeps).
+    fn made_room(&self) {
+        if self.shared.accept_line.load(Ordering::SeqCst) {
+            self.shared.gate.notify();
+        }
+    }
+
+    /// Connections that completed their handshake while
+    /// [`ClientConfig::accept_backlog`] others were already queued for
+    /// [`accept`](Self::accept). They were not closed: each stayed
+    /// connected and waited in line for a place in the queue.
+    pub fn backlogged_connections(&self) -> u64 {
+        self.shared.backlogged.load(Ordering::Relaxed)
     }
 
     /// Stops the listener and joins its background I/O thread.
@@ -995,8 +1034,10 @@ fn listener_loop(
 ) {
     let mut waiter = Waiter::new(128);
     let mut peers = Peers::default();
-    // Connections not yet in the accept queue (its lock was busy).
-    let mut unaccepted: VecDeque<Receiver> = VecDeque::new();
+    // Connections not yet in the accept queue, oldest first: its lock was
+    // busy, or it is full and they wait in line for a place. The flag says
+    // the connection has been counted as backlogged.
+    let mut unaccepted: VecDeque<(Receiver, bool)> = VecDeque::new();
     // Slots whose peer has frames left over from an earlier pass.
     let mut late: Vec<usize> = Vec::new();
     let mut evicted: Vec<ReassembledObject> = Vec::new();
@@ -1020,28 +1061,45 @@ fn listener_loop(
                 spare: Arc::clone(&spare),
                 late: VecDeque::new(),
             });
-            unaccepted.push_back(Receiver {
-                conn_id: cid,
-                frames,
-                stats,
-                spare,
-                listener: Arc::clone(&shared),
-            });
+            unaccepted.push_back((
+                Receiver {
+                    conn_id: cid,
+                    frames,
+                    stats,
+                    spare,
+                    listener: Arc::clone(&shared),
+                },
+                false,
+            ));
         }
-        while let Some(receiver) = unaccepted.pop_front() {
+        // True when a consumer held the queue's lock: try again shortly.
+        let mut accept_busy = false;
+        while let Some((receiver, counted)) = unaccepted.pop_front() {
             match accepted.push_or_refuse(receiver) {
                 Ok(()) => {}
                 Err(Refused::Full(receiver)) => {
-                    // Nobody is accepting: the newest connection is closed
-                    // (dropping the handle marks it for the sweep below).
-                    shared.refused.fetch_add(1, Ordering::Relaxed);
-                    drop(receiver);
+                    // Nobody is accepting. The callers believe they are
+                    // connected, so the connections are kept: they wait
+                    // here, receiving, until `accept` makes room (and
+                    // wakes this thread: see `Listener::made_room`).
+                    unaccepted.push_front((receiver, counted));
+                    for waiting in unaccepted.iter_mut().filter(|w| !w.1) {
+                        waiting.1 = true;
+                        shared.backlogged.fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
                 }
                 Err(Refused::Busy(receiver)) => {
-                    unaccepted.push_front(receiver);
+                    unaccepted.push_front((receiver, counted));
+                    accept_busy = true;
                     break;
                 }
             }
+        }
+        if shared.accept_line.load(Ordering::Relaxed) == unaccepted.is_empty() {
+            shared
+                .accept_line
+                .store(!unaccepted.is_empty(), Ordering::SeqCst);
         }
 
         // Frames left over from the last pass go first, to keep the order.
@@ -1094,14 +1152,18 @@ fn listener_loop(
         }
 
         let mut wait = engine.next_timeout(Instant::now());
-        if !late.is_empty() || !unaccepted.is_empty() {
+        if !late.is_empty() || accept_busy {
             // A consumer held a queue's lock: come back shortly.
             wait = at_most(wait, Duration::from_micros(200));
         }
         let mut armed = false;
         if wait != Some(Duration::ZERO) {
             shared.gate.arm();
-            if shared.abandoned.load(Ordering::SeqCst) || shared.stats_wanted.load(Ordering::SeqCst)
+            // The second look (see `wake`): a receiver dropped, statistics
+            // asked for, or a place in the accept queue for the line.
+            if shared.abandoned.load(Ordering::SeqCst)
+                || shared.stats_wanted.load(Ordering::SeqCst)
+                || (!unaccepted.is_empty() && !accept_busy && accepted.has_room())
             {
                 shared.gate.disarm();
                 wait = Some(Duration::ZERO);

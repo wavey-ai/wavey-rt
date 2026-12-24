@@ -21,7 +21,7 @@
 //! polling consumer costs no system call.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,9 @@ pub(crate) struct Mailbox<T> {
     ready: Condvar,
     max_items: usize,
     max_bytes: usize,
+    /// Items queued, written under the lock after every change, so the
+    /// producer can tell without the lock whether there is room.
+    queued: AtomicUsize,
     /// Items dropped by `push_evicting` (or by the producer on its behalf).
     dropped: AtomicU64,
     /// The consuming handle was dropped: the producer should stop.
@@ -79,6 +82,7 @@ impl<T> Mailbox<T> {
             ready: Condvar::new(),
             max_items: max_items.max(1),
             max_bytes,
+            queued: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
             abandoned: AtomicBool::new(false),
         }
@@ -128,6 +132,7 @@ impl<T> Mailbox<T> {
         }
         inner.queue.push_back((item, weight));
         inner.bytes += weight;
+        self.queued.store(inner.queue.len(), Ordering::SeqCst);
         let wake = inner.waiting != 0;
         drop(inner);
         let n = (evicted.len() - before) as u64;
@@ -149,6 +154,7 @@ impl<T> Mailbox<T> {
             return Err(Refused::Full(item));
         }
         inner.queue.push_back((item, 0));
+        self.queued.store(inner.queue.len(), Ordering::SeqCst);
         let wake = inner.waiting != 0;
         drop(inner);
         if wake {
@@ -187,11 +193,19 @@ impl<T> Mailbox<T> {
         self.consumer_lock().queue.len()
     }
 
+    /// True when `push_or_refuse` would find room. Lock-free; a pop that
+    /// has returned is seen by a later call (`SeqCst`, see `wake`).
+    #[inline]
+    pub(crate) fn has_room(&self) -> bool {
+        self.queued.load(Ordering::SeqCst) < self.max_items
+    }
+
     /// Consumer: the next item, if one is queued.
     pub(crate) fn try_pop(&self) -> Option<T> {
         let mut inner = self.consumer_lock();
         let (item, w) = inner.queue.pop_front()?;
         inner.bytes -= w;
+        self.queued.store(inner.queue.len(), Ordering::SeqCst);
         Some(item)
     }
 
@@ -203,6 +217,7 @@ impl<T> Mailbox<T> {
         loop {
             if let Some((item, w)) = inner.queue.pop_front() {
                 inner.bytes -= w;
+                self.queued.store(inner.queue.len(), Ordering::SeqCst);
                 return Ok(item);
             }
             if inner.closed {
@@ -256,10 +271,16 @@ mod tests {
     fn refuses_the_newest_when_asked_to() {
         let m = Mailbox::new(2, usize::MAX);
         assert!(m.push_or_refuse(1).is_ok());
+        assert!(m.has_room());
         assert!(m.push_or_refuse(2).is_ok());
+        assert!(!m.has_room());
         assert!(matches!(m.push_or_refuse(3), Err(Refused::Full(3))));
         assert_eq!(m.len(), 2);
         assert_eq!(m.dropped(), 0);
+        assert_eq!(m.try_pop(), Some(1));
+        assert!(m.has_room());
+        assert_eq!(m.pop_wait(Some(Duration::ZERO)), Ok(2));
+        assert!(m.has_room() && m.push_or_refuse(3).is_ok());
     }
 
     #[test]
