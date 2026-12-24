@@ -25,6 +25,7 @@ use mio::{Events, Interest, Poll, Token};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::env;
 use std::fs;
+use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
@@ -171,12 +172,49 @@ fn us_since(t: Instant, t0: Instant) -> u64 {
 // Datapath
 // ---------------------------------------------------------------------------
 
-/// Datagrams and bytes handed to the kernel, and sends it refused.
-#[derive(Clone, Copy, Debug, Default)]
+/// Datagrams and bytes handed to the kernel, and what it refused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct IoCounters {
     wire_pkts: u64,
     wire_bytes: u64,
+    /// Sends (datagrams or GSO trains) that did not leave.
     send_errors: u64,
+    /// GSO trains the kernel would not cut; the ring sent them again as
+    /// plain datagrams.
+    gso_resent: u64,
+    /// Receives that ended in an error. The socket goes on receiving (else
+    /// the run ends, see [`Io::wait`]).
+    recv_errors: u64,
+}
+
+impl IoCounters {
+    fn add(&mut self, o: &IoCounters) {
+        self.wire_pkts += o.wire_pkts;
+        self.wire_bytes += o.wire_bytes;
+        self.send_errors += o.send_errors;
+        self.gso_resent += o.gso_resent;
+        self.recv_errors += o.recv_errors;
+    }
+
+    /// What went wrong, one line on stderr for each kind (none normally).
+    fn report(&self, role: &str) {
+        for (n, what) in [
+            (self.send_errors, "sends refused by the kernel"),
+            (self.gso_resent, "GSO trains refused, sent again as plain datagrams"),
+            (self.recv_errors, "receive errors"),
+        ] {
+            if n != 0 {
+                eprintln!("wan_bench {role}: {n} {what}");
+            }
+        }
+    }
+}
+
+/// The text of a run that ended because its datapath failed. (The caller
+/// prints it and exits with a non-zero status: no JSON line, which would
+/// look like a result.)
+fn io_failed(role: &str, e: &io::Error) -> String {
+    format!("wan_bench {role}: the datapath failed: {e}")
 }
 
 /// The sockets of one loop (one thread): receive, send and the wait between
@@ -216,8 +254,10 @@ trait Io {
     fn kick(&mut self);
 
     /// Flushes every send and sleeps until a socket is readable or
-    /// `timeout` has passed (zero: flush and look, do not sleep).
-    fn wait(&mut self, timeout: Duration);
+    /// `timeout` has passed (zero: flush and look, do not sleep). An error
+    /// means that the datapath no longer works (the wait itself fails, or a
+    /// socket has stopped receiving): a loop that went on would only spin.
+    fn wait(&mut self, timeout: Duration) -> io::Result<()>;
 
     /// A send was refused since the last `wait`.
     fn blocked(&self) -> bool;
@@ -665,7 +705,7 @@ impl Io for PollIo {
         self.flush_batch();
     }
 
-    fn wait(&mut self, timeout: Duration) {
+    fn wait(&mut self, timeout: Duration) -> io::Result<()> {
         self.kick();
         self.blocked = false;
         // Datagrams left in the kernel by a capped read raise no new edge:
@@ -675,9 +715,7 @@ impl Io for PollIo {
         } else {
             timeout
         };
-        if self.waiter.wait(&mut self.poll, Some(timeout)).unwrap_or(0) == 0 {
-            return;
-        }
+        self.waiter.wait(&mut self.poll, Some(timeout))?;
         for r in self.waiter.iter() {
             if r.readable {
                 if let Some(s) = self.socks.get_mut(r.token.0) {
@@ -685,6 +723,7 @@ impl Io for PollIo {
                 }
             }
         }
+        Ok(())
     }
 
     #[inline]
@@ -719,9 +758,62 @@ struct UringIo {
     unsub: usize,
     kicked: bool,
     blocked: bool,
+    log: UringLog,
+}
+
+/// What [`UringIo`] has sent, and what its ring reported besides datagrams.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct UringLog {
     /// Largest datagram sent (to turn a failed train's bytes into packets).
     max_dgram: usize,
     c: IoCounters,
+    /// The datapath has stopped working: the next wait returns this.
+    failed: Option<io::Error>,
+}
+
+#[cfg(target_os = "linux")]
+impl UringLog {
+    /// A send of `bytes` bytes counted as sent did not leave.
+    fn lost(&mut self, bytes: u32) {
+        let pkts = (bytes as usize).div_ceil(self.max_dgram.max(1));
+        self.c.send_errors += 1;
+        self.c.wire_bytes = self.c.wire_bytes.saturating_sub(u64::from(bytes));
+        self.c.wire_pkts = self.c.wire_pkts.saturating_sub(pkts as u64);
+    }
+
+    /// Accounts for a completion that is not a datagram.
+    #[cold]
+    fn note(&mut self, ev: &wavey_rt_mio::uring::Event<'_>) {
+        use wavey_rt_mio::uring::Event;
+        match *ev {
+            Event::SendError { bytes, .. }
+            | Event::GsoRefused {
+                resent: false,
+                bytes,
+                ..
+            } => self.lost(bytes),
+            // The event does not say how long the lost train was.
+            Event::GsoDisabled { resent: false, .. } => self.c.send_errors += 1,
+            Event::GsoDisabled { .. } | Event::GsoRefused { .. } => self.c.gso_resent += 1,
+            Event::RecvError {
+                token,
+                errno,
+                rearmed,
+                ..
+            } => {
+                self.c.recv_errors += 1;
+                if !rearmed {
+                    let e = io::Error::from_raw_os_error(errno);
+                    self.failed.get_or_insert(io::Error::new(
+                        e.kind(),
+                        format!("socket {token} stopped receiving: {e}"),
+                    ));
+                }
+            }
+            Event::Recv { .. } | Event::Wake => {}
+        }
+    }
 }
 
 /// Queued datagrams that count as a finished batch for [`UringIo`]: a full
@@ -741,13 +833,14 @@ impl UringIo {
             unsub: 0,
             kicked: false,
             blocked: false,
-            max_dgram: 1,
-            c: IoCounters::default(),
+            log: UringLog::default(),
         })
     }
 
     fn submit_now(&mut self) {
-        let _ = self.ring.submit();
+        if let Err(e) = self.ring.submit() {
+            self.log.failed.get_or_insert(e);
+        }
         self.unsub = 0;
         self.kicked = false;
     }
@@ -791,17 +884,10 @@ impl Io for UringIo {
                     f(now, token as usize, addr, data);
                     n += 1;
                 }
-                Some(Event::SendError { bytes, .. }) => {
-                    self.blocked = true;
-                    self.c.send_errors += 1;
-                    let bytes = bytes as usize;
-                    self.c.wire_bytes = self.c.wire_bytes.saturating_sub(bytes as u64);
-                    self.c.wire_pkts = self
-                        .c
-                        .wire_pkts
-                        .saturating_sub(bytes.div_ceil(self.max_dgram) as u64);
+                Some(ev) => {
+                    self.blocked |= matches!(ev, Event::SendError { .. });
+                    self.log.note(&ev);
                 }
-                Some(_) => {}
                 None => break,
             }
         }
@@ -845,12 +931,13 @@ impl Io for UringIo {
                         buf.commit(len)
                     };
                     if queued.is_err() {
-                        self.c.send_errors += 1;
+                        self.log.c.send_errors += 1;
                         return false;
                     }
-                    self.max_dgram = self.max_dgram.max(if pkts > 1 { seg } else { len });
-                    self.c.wire_pkts += pkts as u64;
-                    self.c.wire_bytes += len as u64;
+                    let log = &mut self.log;
+                    log.max_dgram = log.max_dgram.max(if pkts > 1 { seg } else { len });
+                    log.c.wire_pkts += pkts as u64;
+                    log.c.wire_bytes += len as u64;
                     self.unsub += pkts;
                     return true;
                 }
@@ -858,7 +945,7 @@ impl Io for UringIo {
                 Err(_) => break,
             }
         }
-        self.c.send_errors += 1;
+        self.log.c.send_errors += 1;
         false
     }
 
@@ -869,13 +956,17 @@ impl Io for UringIo {
         }
     }
 
-    fn wait(&mut self, timeout: Duration) {
+    fn wait(&mut self, timeout: Duration) -> io::Result<()> {
+        if let Some(e) = self.log.failed.take() {
+            return Err(e);
+        }
         // Submits every queued send and waits for one completion (a
         // datagram, a send error) or the deadline, in one system call.
-        let _ = self.ring.submit_and_wait(1, Some(timeout));
+        self.ring.submit_and_wait(1, Some(timeout))?;
         self.unsub = 0;
         self.kicked = false;
         self.blocked = false;
+        Ok(())
     }
 
     #[inline]
@@ -884,7 +975,7 @@ impl Io for UringIo {
     }
 
     fn counters(&self) -> IoCounters {
-        self.c
+        self.log.c
     }
 }
 
@@ -1236,14 +1327,15 @@ struct TxPlan {
 }
 
 /// The sender loop of `wan-tx`: one connected socket and one session per
-/// destination. Returns the number of frames queued.
+/// destination. Returns the number of frames queued, or why the datapath
+/// failed (as every loop here does).
 fn tx_loop<I: Io>(
     io: &mut I,
     socks: Vec<mio::net::UdpSocket>,
     sessions: &mut [Session],
     frame_payload: &mut [u8],
     plan: &TxPlan,
-) -> u32 {
+) -> io::Result<u32> {
     for s in socks {
         io.add(s, true);
     }
@@ -1314,12 +1406,12 @@ fn tx_loop<I: Io>(
 
         let now2_us = us_since(Instant::now(), t0);
         let wait_us = earliest.saturating_sub(now2_us).min(5_000);
-        io.wait(Duration::from_micros(wait_us));
+        io.wait(Duration::from_micros(wait_us))?;
     }
-    next_fid
+    Ok(next_fid)
 }
 
-fn run_tx(args: &[String]) -> String {
+fn run_tx(args: &[String]) -> Result<String, String> {
     let dest_str = arg_str(args, "--dest", "127.0.0.1:9500");
     let rate_mbps = arg_f64(args, "--rate-mbps", 80.0);
     let fps = arg_u64(args, "--fps", 24);
@@ -1341,7 +1433,7 @@ fn run_tx(args: &[String]) -> String {
         .filter_map(|s| s.trim().parse().ok())
         .collect();
     if dests.is_empty() {
-        return "{\"error\":\"invalid --dest\"}".to_string();
+        return Ok("{\"error\":\"invalid --dest\"}".to_string());
     }
     let kind = choose_io(args, "wan-tx");
 
@@ -1403,7 +1495,8 @@ fn run_tx(args: &[String]) -> String {
     let cpu0 = read_proc_cpu_ms();
     let t0 = Instant::now();
     let (next_fid, io_c) = with_io!(io, io => {
-        let fid = tx_loop(io, socks, &mut sessions, &mut frame_payload, &plan);
+        let fid = tx_loop(io, socks, &mut sessions, &mut frame_payload, &plan)
+            .map_err(|e| io_failed("wan-tx", &e))?;
         (fid, io.counters())
     });
 
@@ -1433,12 +1526,10 @@ fn run_tx(args: &[String]) -> String {
     let srtt_avg = srtt_sum / n_dests as f64;
     let rttvar_avg = rttvar_sum / n_dests as f64;
     let rss = rss_mb();
-    if io_c.send_errors != 0 {
-        eprintln!("wan_bench wan-tx: {} sends refused by the kernel", io_c.send_errors);
-    }
-    format!(
+    io_c.report("wan-tx");
+    Ok(format!(
         "{{\"impl\":\"rust\",\"role\":\"tx\",\"dests\":{n_dests},\"frames\":{next_fid},\"pkts_sent\":{tot_sent},\"pkts_rexmit\":{tot_rxm},\"repairs_pro\":{tot_pro},\"repairs_arq\":{tot_carq},\"overhead_pct\":{ovh_pct:.4},\"wire_pkts\":{wire_pkts},\"wire_mbps\":{wire_mbps:.3},\"srtt_ms\":{srtt_avg:.3},\"rttvar_ms\":{rttvar_avg:.3},\"loss_pct\":{loss_max:.4},\"wall_s\":{wall_s:.4},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}"
-    )
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1463,7 +1554,7 @@ fn rx_loop<I: Io>(
     rx: &mut Session,
     log: &mut FrameLog,
     run: &RxRun,
-) -> (u64, u64) {
+) -> io::Result<(u64, u64)> {
     let tok = io.add(sock, run.connected);
     let t0 = run.t0;
     let mut last_rx = t0;
@@ -1503,12 +1594,12 @@ fn rx_loop<I: Io>(
             .next_timeout_us(cur_us)
             .map(|t| t.saturating_sub(cur_us).min(5_000))
             .unwrap_or(5_000);
-        io.wait(Duration::from_micros(wait_us));
+        io.wait(Duration::from_micros(wait_us))?;
     }
-    (delivered_pkts, bad_stamps)
+    Ok((delivered_pkts, bad_stamps))
 }
 
-fn run_rx(args: &[String]) -> String {
+fn run_rx(args: &[String]) -> Result<String, String> {
     let listen_str = arg_str(args, "--listen", "0.0.0.0:9500");
     let rate_mbps = arg_f64(args, "--rate-mbps", 80.0);
     let fps = arg_u64(args, "--fps", 24);
@@ -1578,7 +1669,12 @@ fn run_rx(args: &[String]) -> String {
             max_run: Duration::from_secs(secs + 6),
         };
         (delivered_pkts, bad_stamps) =
-            with_io!(io, io => rx_loop(io, sock, &mut rx, &mut log, &run));
+            with_io!(io, io => {
+                let r = rx_loop(io, sock, &mut rx, &mut log, &run)
+                    .map_err(|e| io_failed("wan-rx", &e))?;
+                io.counters().report("wan-rx");
+                r
+            });
         cpu_ms = read_proc_cpu_ms() - cpu0;
     }
 
@@ -1591,10 +1687,10 @@ fn run_rx(args: &[String]) -> String {
     let srtt_ms = sr.srtt_us as f64 / 1000.0;
     let rttvar_ms = sr.rttvar_us as f64 / 1000.0;
     let rss = rss_mb();
-    format!(
+    Ok(format!(
         "{{\"impl\":\"rust\",\"role\":\"rx\",\"frames_total\":{total_frames},\"frames_ok\":{frames_ok},\"frames_bad\":{frames_bad},\"bad_stamps\":{bad_stamps},\"delivered_pkts\":{delivered_pkts},\"pkts_recv\":{},\"pkts_fec_recovered\":{},\"pkts_dropped\":{},\"tail_naks\":{},\"srtt_ms\":{srtt_ms:.3},\"rttvar_ms\":{rttvar_ms:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}",
         sr.pkts_recv, sr.pkts_fec_recovered, sr.pkts_dropped, sr.tail_naks_triggered
-    )
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,7 +1715,7 @@ fn relay_loop<I: Io>(
     in_sess: &mut Session,
     out_sess: &mut Session,
     run: &RelayRun,
-) -> u64 {
+) -> io::Result<u64> {
     let tok_in = io.add(sock_in, run.in_connected);
     let tok_out = io.add(sock_out, true);
     let t0 = run.t0;
@@ -1682,12 +1778,12 @@ fn relay_loop<I: Io>(
         if let Some(t) = out_sess.next_timeout_us(cur_us) {
             earliest = earliest.min(t);
         }
-        io.wait(Duration::from_micros(earliest.saturating_sub(cur_us)));
+        io.wait(Duration::from_micros(earliest.saturating_sub(cur_us)))?;
     }
-    forwarded
+    Ok(forwarded)
 }
 
-fn run_relay(args: &[String]) -> String {
+fn run_relay(args: &[String]) -> Result<String, String> {
     let listen_addr: SocketAddr = arg_str(args, "--listen", "0.0.0.0:9500").parse().unwrap();
     let dest_addr: SocketAddr = arg_str(args, "--dest", "127.0.0.1:9501").parse().unwrap();
     let secs = arg_u64(args, "--secs", 10);
@@ -1760,7 +1856,10 @@ fn run_relay(args: &[String]) -> String {
             gso,
         };
         forwarded = with_io!(io, io => {
-            relay_loop(io, sock_in, sock_out, &mut in_sess, &mut out_sess, &run)
+            let n = relay_loop(io, sock_in, sock_out, &mut in_sess, &mut out_sess, &run)
+                .map_err(|e| io_failed("wan-relay", &e))?;
+            io.counters().report("wan-relay");
+            n
         });
         cpu_ms = read_proc_cpu_ms() - cpu0;
     }
@@ -1768,10 +1867,10 @@ fn run_relay(args: &[String]) -> String {
     let si = in_sess.stats();
     let so = out_sess.stats();
     let rss = rss_mb();
-    format!(
+    Ok(format!(
         "{{\"impl\":\"rust\",\"role\":\"relay\",\"forwarded\":{forwarded},\"in_fec_rec\":{},\"in_drop\":{},\"out_rxm\":{},\"out_pro\":{},\"out_carq\":{},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}",
         si.pkts_fec_recovered, si.pkts_dropped, so.pkts_rexmit, so.repairs_proactive_sent, so.repairs_coded_arq_sent
-    )
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1800,9 +1899,7 @@ struct SwarmTxRes {
     rexmit: u64,
     pro: u64,
     carq: u64,
-    wire_pkts: u64,
-    wire_bytes: u64,
-    send_errors: u64,
+    io: IoCounters,
 }
 
 /// The loop of one `wan-swarm-tx` thread. Token `gi` is group `gi`'s
@@ -1814,7 +1911,7 @@ fn swarm_tx_loop<I: Io>(
     frame_payload: &mut [u8],
     plan: &TxPlan,
     conn_offset: usize,
-) {
+) -> io::Result<()> {
     for s in socks {
         io.add(s, true);
     }
@@ -1922,8 +2019,9 @@ fn swarm_tx_loop<I: Io>(
 
         let now2_us = us_since(Instant::now(), t0);
         let wait_us = earliest.saturating_sub(now2_us).min(2_000);
-        io.wait(Duration::from_micros(wait_us));
+        io.wait(Duration::from_micros(wait_us))?;
     }
+    Ok(())
 }
 
 /// High-concurrency multi-core TX swarm (`wan-swarm-tx`):
@@ -1935,7 +2033,7 @@ fn swarm_tx_loop<I: Io>(
 /// Threads share nothing while they run: each owns its sockets, sessions,
 /// datapath and counters (locals of the thread), and hands its totals back
 /// through `join`.
-fn run_swarm_tx(args: &[String]) -> String {
+fn run_swarm_tx(args: &[String]) -> Result<String, String> {
     let dests_str = arg_str(args, "--dests", "127.0.0.1:10100:16");
     let workers = arg_u64(args, "--workers", 4).max(1) as usize;
     let rate_mbps = arg_f64(args, "--rate-mbps", 10.0);
@@ -1982,7 +2080,7 @@ fn run_swarm_tx(args: &[String]) -> String {
     let cpu0 = read_proc_cpu_ms();
     let t0_all = Instant::now();
 
-    let worker_res: Vec<SwarmTxRes> = std::thread::scope(|sc| {
+    let worker_res: io::Result<Vec<SwarmTxRes>> = std::thread::scope(|sc| {
         let mut handles = Vec::with_capacity(workers);
         for wid in 0..workers {
             let specs = groups.clone();
@@ -2031,14 +2129,12 @@ fn run_swarm_tx(args: &[String]) -> String {
                 }
 
                 let io_c = with_io!(make_io(kind), io => {
-                    swarm_tx_loop(io, socks, &mut tx_groups, &mut frame_payload, plan, conn_offset);
+                    swarm_tx_loop(io, socks, &mut tx_groups, &mut frame_payload, plan, conn_offset)?;
                     io.counters()
                 });
 
                 let mut res = SwarmTxRes {
-                    wire_pkts: io_c.wire_pkts,
-                    wire_bytes: io_c.wire_bytes,
-                    send_errors: io_c.send_errors,
+                    io: io_c,
                     ..SwarmTxRes::default()
                 };
                 for g in &tx_groups {
@@ -2050,7 +2146,7 @@ fn run_swarm_tx(args: &[String]) -> String {
                         res.carq += st.repairs_coded_arq_sent;
                     }
                 }
-                res
+                Ok(res)
             }));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -2060,24 +2156,20 @@ fn run_swarm_tx(args: &[String]) -> String {
     let cpu_ms = read_proc_cpu_ms() - cpu0;
     let rss = rss_mb();
     let mut tot = SwarmTxRes::default();
-    for r in worker_res {
+    for r in worker_res.map_err(|e| io_failed("wan-swarm-tx", &e))? {
         tot.sent += r.sent;
         tot.rexmit += r.rexmit;
         tot.pro += r.pro;
         tot.carq += r.carq;
-        tot.wire_pkts += r.wire_pkts;
-        tot.wire_bytes += r.wire_bytes;
-        tot.send_errors += r.send_errors;
+        tot.io.add(&r.io);
     }
-    if tot.send_errors != 0 {
-        eprintln!("wan_bench wan-swarm-tx: {} sends refused by the kernel", tot.send_errors);
-    }
-    let (sent, rxm, pro, carq, wpkts) = (tot.sent, tot.rexmit, tot.pro, tot.carq, tot.wire_pkts);
+    tot.io.report("wan-swarm-tx");
+    let (sent, rxm, pro, carq, wpkts) = (tot.sent, tot.rexmit, tot.pro, tot.carq, tot.io.wire_pkts);
     let ovh_pct = 100.0 * (rxm + pro + carq) as f64 / sent.max(1) as f64;
-    let wire_mbps = (tot.wire_bytes as f64 * 8.0) / (secs as f64 * 1_000_000.0);
-    format!(
+    let wire_mbps = (tot.io.wire_bytes as f64 * 8.0) / (secs as f64 * 1_000_000.0);
+    Ok(format!(
         "{{\"impl\":\"rust\",\"role\":\"swarm-tx\",\"streams\":{total_streams},\"workers\":{workers},\"pkts_sent\":{sent},\"pkts_rexmit\":{rxm},\"repairs_pro\":{pro},\"repairs_arq\":{carq},\"overhead_pct\":{ovh_pct:.4},\"wire_pkts\":{wpkts},\"wire_mbps\":{wire_mbps:.3},\"wall_s\":{wall_s:.4},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}"
-    )
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2098,7 +2190,7 @@ fn swarm_rx_loop<I: Io>(
     sessions: &mut [Session],
     logs: &mut [FrameLog],
     run: &SwarmRxRun,
-) -> u64 {
+) -> io::Result<u64> {
     let tok = io.add(sock, false);
     let per_w = sessions.len();
     let mut peers: Vec<Option<SocketAddr>> = vec![None; per_w];
@@ -2141,7 +2233,7 @@ fn swarm_rx_loop<I: Io>(
         });
 
         let Some(t0) = first_rx else {
-            io.wait(Duration::from_millis(5));
+            io.wait(Duration::from_millis(5))?;
             continue;
         };
         let cur_us = us_since(Instant::now(), t0);
@@ -2171,9 +2263,9 @@ fn swarm_rx_loop<I: Io>(
         }
         let now2_us = us_since(Instant::now(), t0);
         let wait_us = earliest.saturating_sub(now2_us).min(2_000);
-        io.wait(Duration::from_micros(wait_us));
+        io.wait(Duration::from_micros(wait_us))?;
     }
-    bad_stamps
+    Ok(bad_stamps)
 }
 
 /// High-concurrency multi-core RX swarm (`wan-swarm-rx`):
@@ -2182,7 +2274,7 @@ fn swarm_rx_loop<I: Io>(
 ///
 /// As in `wan-swarm-tx`, a thread's socket, sessions, frame logs and
 /// counters are its own; totals come back through `join`.
-fn run_swarm_rx(args: &[String]) -> String {
+fn run_swarm_rx(args: &[String]) -> Result<String, String> {
     let listen_ip = arg_str(args, "--listen-ip", "0.0.0.0");
     let base_port = arg_u64(args, "--base-port", 10100) as u16;
     let streams = arg_u64(args, "--streams", 16) as usize;
@@ -2211,7 +2303,8 @@ fn run_swarm_rx(args: &[String]) -> String {
     let cpu0 = read_proc_cpu_ms();
     let t0_all = Instant::now();
 
-    let worker_res: Vec<(u64, u64, u64, u64, u64, Vec<u64>)> = std::thread::scope(|sc| {
+    #[allow(clippy::type_complexity)]
+    let worker_res: io::Result<Vec<(u64, u64, u64, u64, u64, Vec<u64>, IoCounters)>> = std::thread::scope(|sc| {
         let mut handles = Vec::with_capacity(workers);
         for wid in 0..workers {
             let listen_ip = listen_ip.clone();
@@ -2248,8 +2341,9 @@ fn run_swarm_rx(args: &[String]) -> String {
                     .map(|_| FrameLog::new(total_frames, expected_frags_default))
                     .collect();
 
-                let bad_stamps = with_io!(make_io(kind), io => {
-                    swarm_rx_loop(io, sock, &mut sessions, &mut logs, run)
+                let (bad_stamps, io_c) = with_io!(make_io(kind), io => {
+                    let bad = swarm_rx_loop(io, sock, &mut sessions, &mut logs, run)?;
+                    (bad, io.counters())
                 });
 
                 let mut frames_ok = 0u64;
@@ -2264,7 +2358,7 @@ fn run_swarm_rx(args: &[String]) -> String {
                     fec_rec += st.pkts_fec_recovered;
                     pkts_drop += st.pkts_dropped;
                 }
-                ((per_w * total_frames) as u64, frames_ok, bad_stamps, fec_rec, pkts_drop, jitters)
+                Ok(((per_w * total_frames) as u64, frames_ok, bad_stamps, fec_rec, pkts_drop, jitters, io_c))
             }));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -2275,19 +2369,22 @@ fn run_swarm_rx(args: &[String]) -> String {
     let rss = rss_mb();
     let (mut f_tot, mut f_ok, mut bad_s, mut fec_r, mut p_drop) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut all_jit = Vec::with_capacity(streams * total_frames);
-    for (a, b, c, d, e, j) in worker_res {
+    let mut io_tot = IoCounters::default();
+    for (a, b, c, d, e, j, io_c) in worker_res.map_err(|e| io_failed("wan-swarm-rx", &e))? {
         f_tot += a; f_ok += b; bad_s += c; fec_r += d; p_drop += e; all_jit.extend(j);
+        io_tot.add(&io_c);
     }
+    io_tot.report("wan-swarm-rx");
     let (p50, p95, p99, pmax) = percentiles_ms(&mut all_jit);
     let f_bad = f_tot.saturating_sub(f_ok);
-    format!(
+    Ok(format!(
         "{{\"impl\":\"rust\",\"role\":\"swarm-rx\",\"streams\":{streams},\"workers\":{workers},\"frames_total\":{f_tot},\"frames_ok\":{f_ok},\"frames_bad\":{f_bad},\"bad_stamps\":{bad_s},\"pkts_fec_recovered\":{fec_r},\"pkts_dropped\":{p_drop},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.4},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}"
-    )
+    ))
 }
 
-/// Runs subcommand `cmd` and returns its JSON line, or `None` for an
-/// unknown subcommand.
-fn run(cmd: &str, args: &[String]) -> Option<String> {
+/// Runs subcommand `cmd` and returns its JSON line, or what made the run
+/// fail; `None` for an unknown subcommand.
+fn run(cmd: &str, args: &[String]) -> Option<Result<String, String>> {
     Some(match cmd {
         "wan-tx" => run_tx(args),
         "wan-rx" => run_rx(args),
@@ -2305,7 +2402,11 @@ fn main() {
         std::process::exit(2);
     }
     match run(&args[1], &args[2..]) {
-        Some(line) => println!("{line}"),
+        Some(Ok(line)) => println!("{line}"),
+        Some(Err(why)) => {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
         None => {
             eprintln!("unknown subcommand: {}", args[1]);
             std::process::exit(2);
@@ -2327,6 +2428,9 @@ mod tests {
         /// Refuse every send after this many.
         refuse_after: Option<usize>,
         blocked: bool,
+        waits: usize,
+        /// The wait that fails (and every one after it).
+        fail_at: Option<usize>,
     }
 
     impl Io for MockIo {
@@ -2358,8 +2462,13 @@ mod tests {
         fn kick(&mut self) {
             self.kicks += 1;
         }
-        fn wait(&mut self, _timeout: Duration) {
+        fn wait(&mut self, _timeout: Duration) -> io::Result<()> {
             self.blocked = false;
+            self.waits += 1;
+            if self.fail_at.is_some_and(|n| self.waits >= n) {
+                return Err(io::Error::other("broken wait"));
+            }
+            Ok(())
         }
         fn blocked(&self) -> bool {
             self.blocked
@@ -2488,6 +2597,89 @@ mod tests {
         assert!(io.sent.len() >= 10, "the rest follows: {}", io.sent.len());
     }
 
+    fn small_session(cid: u32) -> Session {
+        Session::new(SessionConfig {
+            local_conn_id: cid,
+            peer_conn_id: cid ^ 3,
+            ring_slots: 64,
+            ..SessionConfig::default()
+        })
+    }
+
+    /// A datapath whose wait fails ends every loop with that error, at once:
+    /// going on would be a busy spin that ends in a normal-looking result.
+    #[test]
+    fn a_failing_datapath_ends_every_loop() {
+        let broken = || MockIo {
+            fail_at: Some(3),
+            ..MockIo::default()
+        };
+        let sock = || bind_udp("127.0.0.1:0".parse().unwrap());
+        let hour = Duration::from_secs(3_600);
+        let t0 = Instant::now();
+        let mut frame = vec![1u8; 3 * MTU];
+        let plan = TxPlan {
+            fps: 24,
+            total_frames: 24 * 3_600,
+            frame_interval_us: 41_666,
+            end_us: 3_600_000_000,
+            gso: false,
+        };
+        let check = |what: &str, io: &MockIo, err: Option<io::Error>| {
+            assert_eq!(err.expect(what).to_string(), "broken wait", "{what}");
+            assert_eq!(io.waits, 3, "{what}");
+        };
+
+        let mut io = broken();
+        let mut two = [small_session(1), small_session(5)];
+        let r = tx_loop(&mut io, vec![], &mut two, &mut frame, &plan);
+        check("tx", &io, r.err());
+
+        let mut io = broken();
+        let mut groups = [TxGroup {
+            sessions: vec![small_session(1)],
+            gate: Gate::new(1),
+        }];
+        let r = swarm_tx_loop(&mut io, vec![], &mut groups, &mut frame, &plan, 0);
+        check("swarm tx", &io, r.err());
+
+        let mut io = broken();
+        let run = RxRun {
+            t0,
+            to: None,
+            connected: true,
+            idle_stop: hour,
+            max_run: hour,
+        };
+        let mut log = FrameLog::new(1, 1);
+        let r = rx_loop(&mut io, sock(), &mut small_session(2), &mut log, &run);
+        check("rx", &io, r.err());
+
+        let mut io = broken();
+        let run = RelayRun {
+            t0,
+            to_in: None,
+            in_connected: true,
+            idle_stop: hour,
+            max_run: hour,
+            gso: false,
+        };
+        let (mut a, mut b) = (small_session(2), small_session(1));
+        let r = relay_loop(&mut io, sock(), sock(), &mut a, &mut b, &run);
+        check("relay", &io, r.err());
+
+        let mut io = broken();
+        let run = SwarmRxRun {
+            wait: hour,
+            idle_stop: hour,
+            max_run: hour,
+        };
+        let (mut one, mut logs) = ([small_session(2)], [FrameLog::new(1, 1)]);
+        let r = swarm_rx_loop(&mut io, sock(), &mut one, &mut logs, &run);
+        check("swarm rx", &io, r.err());
+        assert!(t0.elapsed() < hour / 2);
+    }
+
     /// When each datagram of a paced sender leaves (µs, length): frames of
     /// 40 packets every 40 ms to a peer that never answers, so the tail
     /// stays open between frames. `every_wake`: polled at least every
@@ -2595,9 +2787,9 @@ mod tests {
                 }
                 tx.kick();
             }
-            tx.wait(Duration::ZERO);
+            tx.wait(Duration::ZERO).unwrap();
             for _ in 0..4 {
-                rx.wait(Duration::from_millis(2));
+                rx.wait(Duration::from_millis(2)).unwrap();
                 let now = Instant::now();
                 rx.drain(now, true, 1024, |ts, tok, peer, d| {
                     assert_eq!(tok, 0);
@@ -2650,11 +2842,11 @@ mod tests {
                 (3, 0)
             }));
         }
-        tx.wait(Duration::ZERO);
+        tx.wait(Duration::ZERO).unwrap();
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while got.len() < 5 && Instant::now() < deadline {
-            rx.wait(Duration::from_millis(2));
+            rx.wait(Duration::from_millis(2)).unwrap();
             rx.drain(Instant::now(), false, 64, |_, _, peer, d| {
                 assert_eq!(peer, Some(a_addr));
                 got.push(d.to_vec());
@@ -2740,17 +2932,67 @@ mod tests {
             }));
             assert!(tx.unsub <= MAX_GSO_SEGS);
         }
-        tx.wait(Duration::ZERO);
+        tx.wait(Duration::ZERO).unwrap();
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while got.len() < 200 && Instant::now() < deadline {
-            rx.wait(Duration::from_millis(2));
+            rx.wait(Duration::from_millis(2)).unwrap();
             rx.drain(Instant::now(), false, 64, |_, _, peer, d| {
                 assert_eq!(peer, Some(a_addr));
                 got.push(d.to_vec());
             });
         }
         assert_eq!(got, (0..200u8).map(|i| vec![i; 3]).collect::<Vec<_>>());
+    }
+
+    /// A receive the ring does not arm again is the end of the run; one it
+    /// does is counted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_receive_that_stopped_fails_the_uring_datapath() {
+        use wavey_rt_mio::uring::Event;
+        let Some(mut io) = uring_io() else { return };
+        let (a, _b) = pair();
+        io.add(a, true);
+        let sock = io.ids[0];
+        let error = |errno, rearmed| Event::RecvError {
+            sock,
+            token: 0,
+            errno,
+            rearmed,
+        };
+        io.log.note(&error(libc::ECONNREFUSED, true));
+        io.wait(Duration::ZERO).unwrap();
+        assert_eq!(io.counters().recv_errors, 1);
+        io.log.note(&error(libc::EBADF, false));
+        let e = io.wait(Duration::ZERO).unwrap_err();
+        assert!(e.to_string().contains("socket 0 stopped receiving"), "{e}");
+        assert_eq!(io.counters().recv_errors, 2);
+    }
+
+    /// The ring belongs to the thread that first submitted; elsewhere every
+    /// submit fails. That is an error to report, not a wait of no time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_ring_that_cannot_submit_fails_the_wait() {
+        let Some(mut io) = uring_io() else { return };
+        let (a, _b) = pair();
+        io.add(a, true);
+        io.wait(Duration::ZERO).unwrap();
+        std::thread::spawn(move || {
+            assert!(io.wait(Duration::ZERO).is_err());
+            // Also when a submit in the middle of a turn was the first to fail.
+            for _ in 0..=MAX_GSO_SEGS {
+                io.send_with(0, None, DGRAM_CAP, |b| {
+                    b[0] = 1;
+                    (1, 0)
+                });
+            }
+            assert!(io.log.failed.is_some());
+            assert!(io.wait(Duration::ZERO).is_err());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -2780,6 +3022,10 @@ mod tests {
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    fn run_ok(cmd: &str, args: &[String]) -> String {
+        run(cmd, args).expect("a known subcommand").expect("a run that works")
     }
 
     fn field(json: &str, key: &str) -> f64 {
@@ -2813,13 +3059,12 @@ mod tests {
         let port = free_ports(1);
         let common = format!("--rate-mbps 6 --secs 1 --latency-ms 400 --rtt-ms 5 --mode {mode} --encrypt 1");
         let rx_args = argv(&format!("--listen 127.0.0.1:{port} --wait-s 30 --io {rx_io} {common}"));
-        let rx = std::thread::spawn(move || run("wan-rx", &rx_args).unwrap());
+        let rx = std::thread::spawn(move || run_ok("wan-rx", &rx_args));
         std::thread::sleep(Duration::from_millis(150));
-        let tx = run(
+        let tx = run_ok(
             "wan-tx",
             &argv(&format!("--dest 127.0.0.1:{port} --gso {gso} --io {tx_io} {common}")),
-        )
-        .unwrap();
+        );
         let rx = rx.join().unwrap();
         assert_eq!(field(&tx, "frames"), 24.0, "{tx}");
         assert!(field(&tx, "wire_pkts") >= field(&tx, "pkts_sent"), "{tx}");
@@ -2860,16 +3105,15 @@ mod tests {
                         2 + 2 * i,
                         1 + 2 * i
                     ));
-                    std::thread::spawn(move || run("wan-rx", &args).unwrap())
+                    std::thread::spawn(move || run_ok("wan-rx", &args))
                 })
                 .collect();
             std::thread::sleep(Duration::from_millis(150));
             let dests: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
-            let tx = run(
+            let tx = run_ok(
                 "wan-tx",
                 &argv(&format!("--dest {} --gso 1 --io {io} {common}", dests.join(","))),
-            )
-            .unwrap();
+            );
             assert_eq!(field(&tx, "dests"), 3.0, "{tx}");
             for rx in rxs {
                 assert_delivered(&rx.join().unwrap());
@@ -2888,16 +3132,15 @@ mod tests {
                 let rel_args = argv(&format!(
                     "--listen 127.0.0.1:{p_rel} --dest 127.0.0.1:{p_rx} --secs 1 --latency-in-ms 300 --latency-out-ms 500 --rtt-in-ms 5 --rtt-out-ms 5 --encrypt 1 --gso {gso} --wait-s 30 --io {io}"
                 ));
-                let rx = std::thread::spawn(move || run("wan-rx", &rx_args).unwrap());
-                let rel = std::thread::spawn(move || run("wan-relay", &rel_args).unwrap());
+                let rx = std::thread::spawn(move || run_ok("wan-rx", &rx_args));
+                let rel = std::thread::spawn(move || run_ok("wan-relay", &rel_args));
                 std::thread::sleep(Duration::from_millis(150));
-                let _tx = run(
+                let _tx = run_ok(
                     "wan-tx",
                     &argv(&format!(
                         "--dest 127.0.0.1:{p_rel} --rate-mbps 6 --secs 1 --latency-ms 300 --rtt-ms 5 --mode immediate --encrypt 1 --gso {gso} --io {io}"
                     )),
-                )
-                .unwrap();
+                );
                 let rel = rel.join().unwrap();
                 let rx = rx.join().unwrap();
                 assert!(field(&rel, "forwarded") >= 24.0 * 23.0 * 0.9, "{rel}");
@@ -2917,7 +3160,7 @@ mod tests {
                 let rx_args = argv(&format!(
                     "--listen-ip 127.0.0.1 --base-port {base} --streams 6 --workers 2 --rate-mbps 2 --secs 1 --latency-ms 500 --rtt-ms 5 --mode tsbpd --encrypt 1 --wait-s 30 --io {io}"
                 ));
-                let rx = std::thread::spawn(move || run("wan-swarm-rx", &rx_args).unwrap());
+                let rx = std::thread::spawn(move || run_ok("wan-swarm-rx", &rx_args));
                 std::thread::sleep(Duration::from_millis(150));
                 let tx_cmd = |streams: usize, offset: usize| {
                     argv(&format!(
@@ -2925,8 +3168,8 @@ mod tests {
                     ))
                 };
                 let (a, b) = (tx_cmd(4, 0), tx_cmd(2, 2));
-                let tx_b = std::thread::spawn(move || run("wan-swarm-tx", &b).unwrap());
-                let tx_a = run("wan-swarm-tx", &a).unwrap();
+                let tx_b = std::thread::spawn(move || run_ok("wan-swarm-tx", &b));
+                let tx_a = run_ok("wan-swarm-tx", &a);
                 let tx_b = tx_b.join().unwrap();
                 let rx = rx.join().unwrap();
                 assert_eq!(field(&tx_a, "streams"), 4.0, "{tx_a}");
