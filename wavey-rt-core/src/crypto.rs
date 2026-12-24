@@ -191,16 +191,31 @@ mod aead_portable {
 mod aead_ring {
     use super::AEAD_TAG_LEN;
     use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
+    use std::mem::ManuallyDrop;
 
     pub(super) const NAME: &str = "ring";
 
-    pub(super) struct Key(LessSafeKey);
+    /// `ring` (0.17) neither wipes its AEAD keys on drop nor offers an API to
+    /// do so, so this wrapper overwrites the whole `LessSafeKey` (AES round
+    /// keys and GHASH key table, held inline) when it is dropped.
+    pub(super) struct Key(ManuallyDrop<LessSafeKey>);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is not used after this (it is `ManuallyDrop`,
+            // and `self` is being dropped). `LessSafeKey` has no `Drop` and
+            // owns no allocation: it is the inline key state plus a `&'static`
+            // to the algorithm descriptor, so skipping its destructor leaks
+            // nothing, and the zeroed reference is never read.
+            unsafe { super::wipe_key(&mut self.0) }
+        }
+    }
 
     impl Key {
         pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self(LessSafeKey::new(
+            Self(ManuallyDrop::new(LessSafeKey::new(
                 UnboundKey::new(&AES_256_GCM, key).expect("AES-256-GCM key"),
-            ))
+            )))
         }
 
         #[inline]
@@ -929,11 +944,10 @@ fn derive_hybrid_aes256(
 /// keys are wiped when the last clone drops. `Clone + Send + Sync`; any number
 /// of threads may seal and open through clones at once.
 ///
-/// What is wiped: the pure-Rust key schedule and GHASH key (overwritten by
-/// this crate), the AWS-LC context (cleansed by AWS-LC when it is freed) and
-/// the two hello keys. The `ring` backend (x86_64) does NOT wipe its key and
-/// has no API for it, so there the AES-256 key schedule and GHASH key stay in
-/// freed memory. Nothing is wiped per packet.
+/// The wipe covers every backend: the pure-Rust and `ring` key schedules and
+/// GHASH keys are overwritten by this crate (neither library does it in this
+/// configuration), AWS-LC cleanses its own context when it is freed, and the
+/// two hello keys are zeroized. Nothing is wiped per packet.
 #[derive(Clone)]
 pub struct SessionCrypto {
     keys: std::sync::Arc<SessionKeys>,
@@ -950,9 +964,9 @@ struct SessionKeys {
 
 impl Drop for SessionKeys {
     fn drop(&mut self) {
-        // The AEAD keys are dropped right after this: the pure-Rust wrapper
-        // overwrites its key in place and AWS-LC cleanses its context on
-        // free. `ring` keys (x86_64) are not wiped.
+        // The AEAD keys are wiped by their own `Drop` right after this: the
+        // pure-Rust and `ring` wrappers overwrite the key in place (neither
+        // library wipes it), and AWS-LC cleanses its context on free.
         self.tx_hello.zeroize();
         self.rx_hello.zeroize();
     }
@@ -2425,11 +2439,28 @@ mod tests {
         );
     }
 
+    /// `ring` never wipes its keys; the x86_64 wrapper does it on drop.
+    #[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
+    #[test]
+    fn ring_aead_key_is_wiped_on_drop() {
+        let (k1, _) = test_keys();
+        let key = aead_ring::Key::new(&k1);
+        let mut buf = [0x5au8; 64];
+        let tag = key.seal_in_place([7; 12], b"aad", &mut buf);
+        assert_ne!(buf, [0x5au8; 64]);
+        assert!(key.open_in_place([7; 12], b"aad", &mut buf, &tag));
+        assert_eq!(buf, [0x5au8; 64]);
+
+        let after = bytes_after_drop(key);
+        assert!(after.len() >= 240 + 16, "schedule and GHASH key: {} B", after.len());
+        assert!(after.iter().all(|&b| b == 0), "ring key bytes survive the drop");
+    }
+
     /// Dropping the last `SessionCrypto` clone leaves no key material in the
     /// shared block: both hello keys and both AEAD keys are zero. With
     /// aws-lc-rs the block also holds one pointer per direction to the AWS-LC
     /// context (cleansed by AWS-LC when freed); that pointer is not a secret
-    /// and is not checked here. `ring` keys (x86_64) are not wiped.
+    /// and is the only part not checked here.
     #[test]
     fn session_keys_are_wiped_when_the_last_clone_drops() {
         use std::mem::{offset_of, size_of};
@@ -2472,13 +2503,10 @@ mod tests {
             );
             #[cfg(not(all(
                 feature = "fast-aead",
-                any(
-                    target_arch = "x86_64",
-                    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
-                )
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "macos")
             )))]
             zero(name, off, size_of::<aead::Key>());
-            let _ = (name, off);
         }
     }
 }
