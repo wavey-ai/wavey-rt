@@ -38,6 +38,10 @@ KNOWN_HOSTS = str(DATA_DIR / "known_hosts")
 
 RUST_BIN = "/root/wavey-rt/target/release/examples/fanout_bench"
 BLOOD_BIN = "/root/wavey-rt-blood-fanout"
+# The server binary of the engine rust-mio-base: an earlier build of
+# fanout_bench, to compare a change with in the same interleaved run
+# (--variant base=rust-mio-base). The peers are always RUST_BIN's.
+RUST_BASE_BIN = os.environ.get("FANOUT_RUST_BASE_BIN", "/root/wavey-rt-base/target/release/examples/fanout_bench")
 # Extra server-uring options for the rust-uring engines (default: none), to
 # try its variants without a new engine name, e.g.
 #   FANOUT_RUST_URING_ARGS="--uring-sock connected"   a connected socket per viewer
@@ -179,6 +183,8 @@ def server_cmd_for(
     )
     if engine == "rust-mio":
         return f"{RUST_BIN} server-mio --shard-mode contiguous {common}"
+    if engine == "rust-mio-base":
+        return f"{RUST_BASE_BIN} server-mio --shard-mode contiguous {common}"
     if engine == "rust-mio-striped":
         return f"{RUST_BIN} server-mio --shard-mode striped {common}"
     if engine == "rust-mio-split":
