@@ -1302,15 +1302,9 @@ struct ServerOpts {
     /// they overflow the viewer sockets); on a busy machine frames were
     /// lost at both sizes. Turn it on together with a real pacing rate.
     continue_capped: bool,
-    /// `--join-workers N` (default: one per shard, at most
-    /// [`MAX_DEFAULT_JOIN_WORKERS`]): threads that do the key exchange for
-    /// a viewer that re-keys (WVJN). They sleep while nobody does. `0` does
-    /// it in the shard loop, as it was. What they buy is a shard turn
-    /// without a key exchange in it, not a measured gain for the viewers
-    /// that do not re-key: with 256 re-keying in one instant the delay of
-    /// 256 others was level with 0, 1 and 4 threads. One thread for many
-    /// shards is slower than none for the re-keying viewers (1,024 at once,
-    /// 8 shards: join p99 about 150 ms, against 50 ms with 0 or 4).
+    /// `--join-workers N` (default [`default_join_workers`]): threads that
+    /// do the key exchange for a viewer that re-keys (WVJN). They sleep
+    /// while nobody does. `0` does it in the shard loop, as it was.
     join_workers: usize,
     /// `--uring-sock shared|connected` (server-uring; default `shared`):
     /// one unconnected socket per shard that names the viewer in every
@@ -1346,10 +1340,30 @@ struct ServerOpts {
     no_uring: bool,
 }
 
-/// A key exchange takes about 0.12 ms on the lab's CPU, so four threads
-/// clear a mass join of 1,024 viewers in some 30 ms, well inside the 80 ms
-/// after which a viewer asks again.
-const MAX_DEFAULT_JOIN_WORKERS: usize = 4;
+/// `--join-workers` when the option is not given: one per four shards, at
+/// least two (but no more than shards).
+///
+/// Too few leave the viewers that re-key waiting: a key exchange takes 0.12
+/// ms, so 1,024 at once are 120 ms of work for one thread and 60 for two. Too
+/// many take the cores the shards run on from the viewers that do not re-key,
+/// and from the frames of those that do. Measured with 512 of
+/// 1,024 viewers re-keying in the same instant, 8 shards and all peers on 8
+/// cores (Zen 3, 6 runs; ms, range):
+///
+/// ```text
+/// join threads     exchange in the shard (0)          1          2          4
+/// others, p99                        1.5-3.8    1.3-1.8    1.4-2.0    3.1-6.6
+/// join, p99                            33-45      63-91      41-51      33-44
+/// ```
+///
+/// With cores to spare (peers on others, 4 shards) all four are level. When
+/// all 1,024 ask at once two threads take longer than exchanges in 8 shards
+/// (join p99 82 ms against 58), and a few viewers ask twice, which costs one
+/// more WVJA; their frames wait 0.8 ms at p95 instead of 8.4. More than 8
+/// shards have not been measured.
+fn default_join_workers(shards: usize) -> usize {
+    (shards / 4).max(2).min(shards)
+}
 
 /// `--shard-mode` when the option is not given.
 const DEFAULT_SHARD_MODE: &str = "split";
@@ -2697,7 +2711,7 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         encrypt: arg_u64(args, "--encrypt", 1) != 0,
         use_gso: arg_u64(args, "--gso", 1) != 0,
         continue_capped: arg_u64(args, "--continue-capped", 0) != 0,
-        join_workers: arg_u64(args, "--join-workers", workers.min(MAX_DEFAULT_JOIN_WORKERS) as u64) as usize,
+        join_workers: arg_u64(args, "--join-workers", default_join_workers(workers) as u64) as usize,
         uring_shared_sock: match arg_str(args, "--uring-sock", "shared").as_str() {
             "shared" => true,
             "connected" => false,
@@ -3708,7 +3722,8 @@ mod tests {
     #[test]
     fn every_viewer_may_rekey_at_once_and_none_is_refused() {
         let (o, viewers) = parse_server_opts(&argv("--contribs 8 --workers 8 --aud-groups 127.0.0.1:10000:1024:2:80".into()), DEFAULT_SHARD_MODE);
-        assert_eq!(o.join_workers, 4, "the default grows with the shards, up to four");
+        assert_eq!(o.join_workers, 2, "8 shards");
+        assert_eq!([1, 2, 4, 16, 64].map(default_join_workers), [1, 2, 2, 4, 16], "it grows with the shards");
         let mut shards: Vec<ShardState> = assign_shards(&viewers, o.workers, &o.shard_mode).into_iter().map(|sv| ShardState::new(sv, &o)).collect();
         let sizes: Vec<usize> = shards.iter().map(|st| st.specs.len()).collect();
         let kps: Vec<HybridKeypair> = viewers.iter().map(|_| HybridKeypair::generate()).collect();
