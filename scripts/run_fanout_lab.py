@@ -2,12 +2,14 @@
 """High-Concurrency Multi-Contributor -> Massive Audience Fanout & Work-Stealing Lab.
 
 Saturates 5 server engines head-to-head on dedicated 8-core AMD EPYC Arch Linux Linodes:
-  - rust-mio      (Rust mio thread-per-core sharded: contiguous & striped)
+  - rust-mio      (Rust mio thread-per-core sharded: contiguous, striped & split; split is the server's
+                   default and, for uniform audiences, the same assignment as contiguous)
   - rust-uring    (Rust io_uring thread-per-core sharded: the rust-mio server with viewer feedback
                    through multishot receive (no epoll, no recvmmsg) and GSO trains built in the
-                   ring's send arena, one unconnected socket per shard; contiguous & striped.
+                   ring's send arena, one unconnected socket per shard; contiguous, striped & split.
                    Serves through rust-mio's epoll path, and says so in its JSON line's "datapath",
-                   where the kernel has no usable io_uring)
+                   where the kernel has no usable io_uring: such a run is reported under the engine
+                   name "<engine>[epoll]", with a warning)
   - rust-tokio    (Rust tokio multi-threaded work-stealing async tasks + broadcast + exact timers)
   - blood-uring   (Pure Blood io_uring thread-per-core sharded + push_recvmsg_mshot + push_send_to_gso + UringWake)
   - blood-pool    (Pure Blood PoolTasks dynamic atomic chunk work-stealing + per-chunk fds + recvmmsg + send_to_gso)
@@ -41,6 +43,9 @@ BLOOD_BIN = "/root/wavey-rt-blood-fanout"
 #   FANOUT_RUST_URING_ARGS="--uring-sock connected"   a connected socket per viewer
 #   FANOUT_RUST_URING_ARGS="--uring-batch-kb 256"     one syscall per loop turn, later sends
 RUST_URING_EXTRA = os.environ.get("FANOUT_RUST_URING_ARGS", "").strip()
+# Engines defined on the command line (--variant NAME=ENGINE:ARGS): a known
+# engine with further server options, run beside the others in every scenario.
+VARIANTS: dict[str, tuple[str, str]] = {}
 
 
 def load_ips() -> dict[str, str]:
@@ -160,6 +165,11 @@ def server_cmd_for(
     contrib_rtt: int = 14,
     contrib_lat: int = 50,
 ) -> str:
+    if engine in VARIANTS:
+        base, extra = VARIANTS[engine]
+        kw = dict(heavy_viewers=heavy_viewers, ring_slots=ring_slots, mode=mode, fec=fec, encrypt=encrypt, gso=gso,
+                  chunk_size=chunk_size, contrib_rtt=contrib_rtt, contrib_lat=contrib_lat)
+        return f"{server_cmd_for(base, contribs, aud_groups_arg, workers, secs, **kw)} {extra}".rstrip()
     common = (
         f"--listen-ip 0.0.0.0 --contrib-base 19000 --contribs {contribs} "
         f"--aud-groups {aud_groups_arg} --heavy-viewers {heavy_viewers} "
@@ -171,10 +181,14 @@ def server_cmd_for(
         return f"{RUST_BIN} server-mio --shard-mode contiguous {common}"
     if engine == "rust-mio-striped":
         return f"{RUST_BIN} server-mio --shard-mode striped {common}"
+    if engine == "rust-mio-split":
+        return f"{RUST_BIN} server-mio --shard-mode split {common}"
     if engine == "rust-uring":
         return f"{RUST_BIN} server-uring --shard-mode contiguous {common} {RUST_URING_EXTRA}".rstrip()
     if engine == "rust-uring-striped":
         return f"{RUST_BIN} server-uring --shard-mode striped {common} {RUST_URING_EXTRA}".rstrip()
+    if engine == "rust-uring-split":
+        return f"{RUST_BIN} server-uring --shard-mode split {common} {RUST_URING_EXTRA}".rstrip()
     if engine == "rust-tokio":
         return f"{RUST_BIN} server-tokio {common}"
     if engine == "blood-uring":
@@ -184,6 +198,18 @@ def server_cmd_for(
     if engine == "blood-pool":
         return f"BLOOD_THREADS={workers} {BLOOD_BIN} server-pool --chunk-size {chunk_size} {common}"
     raise ValueError(f"unknown engine: {engine}")
+
+
+def server_problem(engine: str, srv_j: dict) -> str:
+    """Why a run must not be read as a result of `engine`, or ""."""
+    if not srv_j.get("role"):
+        return f"the server printed no result: {srv_j.get('raw', '')!r}"
+    base = VARIANTS.get(engine, (engine, ""))[0]
+    if base.startswith("rust-uring") and srv_j.get("datapath") != "io_uring":
+        return f"served through {srv_j.get('datapath', 'an unknown datapath')}, not io_uring"
+    if srv_j.get("ring_errors", 0):
+        return f"{srv_j['ring_errors']} failed io_uring_enter calls, ran {srv_j.get('wall_s')} s"
+    return ""
 
 
 def run_fanout_case(
@@ -206,6 +232,7 @@ def run_fanout_case(
     gso: int = 1,
     chunk_size: int = 8,
     contrib_netem: str | None = None,
+    delay_stats: int = 1,
 ) -> dict:
     """Execute one full multi-region fanout benchmark run across all 3 Linodes.
 
@@ -219,6 +246,7 @@ def run_fanout_case(
         "lat_ms": 180,
         "churn_viewers": 0,
         "churn_ms": 250,
+        "churn_align": 0,
         "tiers": [(0x5080, 0xffc0, "loss 5% 25%"), ...],
         "aud_workers": 8,
       }
@@ -257,6 +285,7 @@ def run_fanout_case(
                 f"--base-port {ah['base_port']} --viewers {ah['viewers']} --viewer-offset {ah['viewer_offset']} "
                 f"--contribs {contribs} --heavy-viewers {heavy_viewers} "
                 f"--churn-viewers {ah.get('churn_viewers', 0)} --churn-ms {ah.get('churn_ms', 250)} "
+                f"--churn-align {ah.get('churn_align', 0)} --delay-stats {delay_stats} "
                 f"--fps {fps} --secs {secs} --wait-s {secs + 5} "
                 f"--rtt-ms {ah['rtt_ms']} --latency-ms {ah['lat_ms']} --ring-slots {ring_slots} "
                 f"--mode {mode} --fec {fec} --encrypt {encrypt} --workers {aw}' "
@@ -290,7 +319,7 @@ def run_fanout_case(
             f"--contribs {contribs} --rate-mbps {rate_mbps} --heavy-viewers {heavy_viewers} --heavy-mult {heavy_mult} "
             f"--fps {fps} --secs {secs} "
             f"--rtt-ms 14 --latency-ms 50 --mode {mode} --fec {fec} "
-            f"--encrypt {encrypt} --gso 1 --workers {tx_workers}"
+            f"--encrypt {encrypt} --gso 1 --workers {tx_workers} --delay-stats {delay_stats}"
         )
         tx_res = ssh(lon_ip, tx_cmd, timeout=secs + 40, check=False)
 
@@ -331,6 +360,19 @@ def run_fanout_case(
         jn_p99 = max((a.get("churn_join_p99_ms", 0.0) for a in aud_js), default=0.0)
         aud_cpu = sum(a.get("cpu_ms", 0.0) for a in aud_js)
 
+        # How far a viewer is behind the first viewer of its host to have the
+        # same frame: the worst host's figures, over viewers that do not
+        # re-key (None: there are no such viewers, or --delay-stats 0).
+        # delay_*, in "audiences", has the offset between the clocks of two
+        # hosts in it: compare engines by it, do not read it as a latency.
+        measured = [a for a in aud_js if a.get("steady_frames_ok") and "last_p50_ms" in a]
+        behind = {k: max((a[k] for a in measured), default=None) for k in ("behind_p50_ms", "behind_p95_ms", "last_p50_ms", "last_p95_ms")}
+        last = f"{behind['last_p50_ms']:5.2f}ms" if measured else "-"
+
+        problem = server_problem(engine, srv_j)
+        # Whatever groups the results by engine must not mix these in.
+        ran_as = f"{engine}[epoll]" if srv_j.get("impl") == "rust-uring" and srv_j.get("datapath") == "epoll" else engine
+
         wcpus = srv_j.get("per_worker_cpu_ms", [])
         skew = (max(wcpus) / max(min(wcpus), 0.1)) if wcpus and min(wcpus) > 0 else 0.0
         dlv_pct = (100.0 * ok_f / tot_f) if tot_f > 0 else 0.0
@@ -338,15 +380,19 @@ def run_fanout_case(
         print(
             f"  [{label:<24} {engine:<19}] "
             f"ok={ok_f}/{tot_f} ({dlv_pct:6.2f}%) bad={bad_f:<4} bs={bs} "
-            f"out={srv_j.get('out_wire_mbps', 0):6.1f}M p99={p99:6.2f}ms "
+            f"out={srv_j.get('out_wire_mbps', 0):6.1f}M p99={p99:6.2f}ms last={last:>7} "
             f"srv_cpu={srv_j.get('cpu_ms', 0):6.0f}ms(u={srv_j.get('user_ms', 0):5.0f} s={srv_j.get('sys_ms', 0):5.0f}) "
             f"rss={srv_j.get('rss_mb', 0):5.1f}M skew={skew:4.2f}x "
             f"hs={srv_j.get('churn_handshakes', 0)}/{joins} aud_cpu={aud_cpu:5.0f}ms",
             flush=True,
         )
+        if problem:
+            print(f"  WARNING: this is not a {engine} result: {problem}", flush=True)
         return {
             "label": label,
-            "engine": engine,
+            "engine": ran_as,
+            "engine_requested": engine,
+            "problem": problem,
             "contribs": contribs,
             "viewers": sum(a["viewers"] for a in aud_hosts),
             "workers": workers,
@@ -379,6 +425,10 @@ def run_fanout_case(
                 "srv_vol_ctx": srv_j.get("vol_ctx", 0),
                 "srv_invol_ctx": srv_j.get("invol_ctx", 0),
                 "worker_skew": round(skew, 3),
+                "datapath": srv_j.get("datapath", ""),
+                "uring_sock": srv_j.get("uring_sock", ""),
+                "ring_errors": srv_j.get("ring_errors", 0),
+                **behind,
                 "aud_cpu_ms": aud_cpu,
             },
         }
@@ -561,7 +611,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
             #     Tests contiguous static vs striped static vs Tokio work-stealing vs Blood PoolTasks work-stealing!
             {
                 "label": "F4-512v-skew-15pct",
-                "engines": ["rust-mio", "rust-mio-striped", "rust-uring", "rust-uring-striped", "rust-tokio", "blood-uring", "blood-uring-striped", "blood-pool"],
+                "engines": ["rust-mio", "rust-mio-striped", "rust-mio-split", "rust-uring", "rust-uring-striped", "rust-uring-split", "rust-tokio", "blood-uring", "blood-uring-striped", "blood-pool"],
                 "reps": 2,
                 "contribs": 8,
                 "fps": 24,
@@ -602,6 +652,28 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                         "node": "new-aud", "base_port": 20480, "viewers": 256, "viewer_offset": 256,
                         "rtt_ms": 92, "lat_ms": 180, "aud_workers": 8,
                         "churn_viewers": 128, "churn_ms": 250,
+                    },
+                ],
+            },
+            # F5m: MASS RE-KEY: all 512 viewers ask for new keys in the same instant, every 2 s
+            {
+                "label": "F5m-512v-mass-rekey",
+                "engines": ["rust-mio", "rust-uring", "rust-tokio", "blood-uring", "blood-pool"],
+                "reps": 2,
+                "contribs": 4,
+                "fps": 24,
+                "secs": 8,
+                "frame_bytes": 12000,
+                "aud_hosts": [
+                    {
+                        "node": "lon-tx", "base_port": 20480, "viewers": 256, "viewer_offset": 0,
+                        "rtt_ms": 14, "lat_ms": 80, "aud_workers": 6,
+                        "churn_viewers": 256, "churn_ms": 2000, "churn_align": 1,
+                    },
+                    {
+                        "node": "new-aud", "base_port": 20480, "viewers": 256, "viewer_offset": 256,
+                        "rtt_ms": 92, "lat_ms": 180, "aud_workers": 8,
+                        "churn_viewers": 256, "churn_ms": 2000, "churn_align": 1,
                     },
                 ],
             },
@@ -747,7 +819,22 @@ def main() -> None:
     ap.add_argument("--only", default=None, help="comma-separated label substrings to run")
     ap.add_argument("--engines", default=None, help="comma-separated engine filter")
     ap.add_argument("--reps", type=int, default=None)
+    ap.add_argument("--variant", action="append", default=[], metavar="NAME=ENGINE:ARGS",
+                    help="also run ENGINE with the further server options ARGS, as engine NAME, in every selected scenario "
+                         "(repeatable), e.g. --variant 'uring-b256=rust-uring:--uring-batch-kb 256'; "
+                         "--engines, if given, must name it too")
+    ap.add_argument("--delay-stats", type=int, default=1, choices=[0, 1],
+                    help="have aud-rx report the frames' age and how far each viewer is behind the first (default 1)")
     args = ap.parse_args()
+    for spec in args.variant:
+        name, sep, rest = spec.partition("=")
+        base, _, extra = rest.partition(":")
+        if not (name and sep and base):
+            ap.error(f"--variant {spec!r}: expected NAME=ENGINE:ARGS")
+        VARIANTS[name] = (base, extra.strip())
+    for name, (base, _) in VARIANTS.items():
+        if base in VARIANTS:
+            ap.error(f"--variant {name}: {base} is itself a variant")
 
     ips = load_ips()
     if args.phase == "setup":
@@ -767,7 +854,7 @@ def main() -> None:
     for sc in scenarios:
         if only and not any(tok in sc["label"] for tok in only):
             continue
-        engines = [e for e in sc["engines"] if not eng_filter or e in eng_filter]
+        engines = [e for e in [*sc["engines"], *VARIANTS] if not eng_filter or e in eng_filter]
         reps = args.reps if args.reps is not None else sc["reps"]
         print(f"\n=== {sc['label']} (contribs={sc['contribs']}, viewers={sum(a['viewers'] for a in sc['aud_hosts'])}, reps={reps}) ===", flush=True)
         for rep in range(reps):
@@ -791,6 +878,7 @@ def main() -> None:
                     ring_slots=sc.get("ring_slots", 1024),
                     chunk_size=sc.get("chunk_size", 8),
                     contrib_netem=sc.get("contrib_netem"),
+                    delay_stats=args.delay_stats,
                 )
                 r["rep"] = rep + 1
                 results.append(r)
@@ -806,6 +894,11 @@ def main() -> None:
     }
     out_path.write_text(json.dumps(payload, indent=2))
     print(f"\nSaved verbatim results -> {out_path}", flush=True)
+    bad = [r for r in results if r["problem"]]
+    if bad:
+        print(f"WARNING: {len(bad)} of {len(results)} runs are not results of the engine they were started as:", flush=True)
+        for r in bad:
+            print(f"  {r['label']} {r['engine_requested']} rep {r['rep']}: {r['problem']}", flush=True)
 
 
 if __name__ == "__main__":

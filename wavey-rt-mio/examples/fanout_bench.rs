@@ -920,6 +920,8 @@ fn run_aud_rx(args: &[String]) -> String {
     let heavy_viewers = arg_u64(args, "--heavy-viewers", 0) as usize;
     let churn_viewers = arg_u64(args, "--churn-viewers", 0) as usize;
     let churn_ms = arg_u64(args, "--churn-ms", 300);
+    // All of them ask in the same instant instead of one after the other.
+    let churn_align = arg_u64(args, "--churn-align", 0) != 0;
     let fps = arg_u64(args, "--fps", 24);
     let secs = arg_u64(args, "--secs", 8);
     let wait_s = arg_u64(args, "--wait-s", secs + 3);
@@ -1007,7 +1009,8 @@ fn run_aud_rx(args: &[String]) -> String {
                     let ch = churn_viewers > 0 && li >= viewers.saturating_sub(churn_viewers);
                     is_churn.push(ch);
                     if ch {
-                        next_churn_us[k] = 1_500_000 + ((vid as u64 * 17) % churn_ms.max(50)) * 1_000;
+                        let stagger_ms = if churn_align { 0 } else { (vid as u64 * 17) % churn_ms.max(50) };
+                        next_churn_us[k] = 1_500_000 + stagger_ms * 1_000;
                     }
                 }
 
@@ -3425,6 +3428,25 @@ mod tests {
         let lab = Lab::default();
         let out = run_lab(&lab, run_server_mio, "");
         assert_eq!(jstr(&out.server, "shard_mode"), "split");
+    }
+
+    /// The mass re-key end to end: every viewer asks in the same instant
+    /// (`--churn-align 1`), twice. Each request is answered with one key
+    /// exchange and none is refused.
+    #[test]
+    fn a_mass_rekey_is_served_whole_by_every_server() {
+        let lab = Lab { contribs: 4, viewers: 160, churn: 160, shards: 4, secs: 3, ..Lab::default() };
+        for server in [run_server_mio as fn(&[String]) -> String, run_server_uring] {
+            let out = run_lab_with(&lab, server, "", "--churn-align 1");
+            assert_eq!(jnum(&out.aud, "bad_stamps"), 0.0, "{}", out.aud);
+            assert_eq!(jnum(&out.server, "joins_refused"), 0.0, "{}", out.server);
+            let joins = jnum(&out.aud, "churn_joins");
+            assert!(joins >= 160.0, "{}", out.aud);
+            // One exchange per re-key (a WVJA lost on a busy machine leaves
+            // an exchange without its join).
+            let exchanges = jnum(&out.server, "churn_handshakes");
+            assert!(exchanges >= joins && exchanges <= joins * 1.05, "{} / {}", out.server, out.aud);
+        }
     }
 
     /// `--delay-stats 1` adds the frames' age and the spread between a
