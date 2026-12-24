@@ -177,3 +177,44 @@ fn reordered_original_after_fec_recovery_undoes_loss_credit() {
     assert!(!slot.fec_loss_confirmed() && !slot.fec_credit_pending());
     assert_eq!(rx.stats().pkts_dup, 1);
 }
+
+/// The receive direction takes its memory on first use; `prealloc_rx` is the
+/// opt-in that takes it up front (ring, slab chunks, FEC decoder rows).
+#[test]
+fn receive_side_memory_is_taken_by_use_or_by_prealloc_rx() {
+    let (_, mut rx) = pair(SessionConfig::default(), false);
+    assert!(rx.rcv_ring.is_empty());
+    assert!(rx.rcv_fec_detected_us.is_empty());
+    assert!(rx.holes.is_empty());
+    rx.prealloc_rx();
+    assert_eq!(rx.rcv_ring.len(), DEFAULT_RING_SLOTS);
+    // Idempotent: a second call keeps the ring.
+    rx.rcv_ring[7].store(7, SourceMeta::default(), false, false);
+    rx.prealloc_rx();
+    assert!(rx.rcv_ring[7].holds(7));
+
+    // A session that never calls it still receives and recovers with FEC.
+    let cfg = SessionConfig {
+        fec_mode: FecMode::FixedPpm(500_000),
+        fec_window: 8,
+        max_bw_bps: 0,
+        ..SessionConfig::default()
+    };
+    let (mut tx, mut rx) = pair(cfg, false);
+    let pkts = emit(&mut tx, 4, 8);
+    let skip = pkts
+        .iter()
+        .position(|p| p.0 == PacketType::SourceData && p.1 == 5)
+        .unwrap();
+    let mut now = 50_000;
+    for (i, (_, _, d)) in pkts.iter().enumerate() {
+        if i != skip {
+            now += 100;
+            rx.on_datagram(now, &mut d.clone());
+        }
+    }
+    assert_eq!(rx.stats().pkts_fec_recovered, 1);
+    let mut n = 0;
+    while rx.recv_packet_with(10_000_000, |_, _| n += 1).is_some() {}
+    assert_eq!(n, 32);
+}

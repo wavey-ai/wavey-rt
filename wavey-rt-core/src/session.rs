@@ -652,9 +652,14 @@ impl Session {
         self.snd_slab.prealloc(4);
     }
 
+    /// Creates the receive ring and pre-warms what a receiver uses under
+    /// loss (slab chunks, FEC decoder rows) so the first packets and the
+    /// first repair allocate nothing. Optional: without it the same memory
+    /// is taken on first use.
     pub fn prealloc_rx(&mut self) {
         self.ensure_rcv_init();
         self.rcv_slab.prealloc(4);
+        self.fec_dec.warm_up();
     }
 
     /// Seeds RTT from the 1-RTT handshake so timers and adaptive FEC start accurate.
