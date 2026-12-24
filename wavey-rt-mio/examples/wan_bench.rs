@@ -1,9 +1,13 @@
 //! Real-UDP WAN benchmark & cut-through relay CLI for Rust `wavey-rt`
-//! (`wan-tx`, `wan-rx`, `wan-relay`).
+//! (`wan-tx`, `wan-rx`, `wan-relay`, `wan-swarm-tx`, `wan-swarm-rx`).
 //!
-//! 100% wire-compatible and AES-256-GCM-compatible with `wavey-rt-blood/wan_lab.blood`,
-//! using Linux `recvmmsg(64)` / `sendmmsg(64)` batching + `mio` + `poll_deadline`
-//! so the Rust baseline runs at full production speed!
+//! 100% wire-compatible and AES-256-GCM-compatible with `wavey-rt-blood/wan_lab.blood`.
+//!
+//! Every loop drives `wavey_rt_core::Session` directly and is written once,
+//! over a datapath ([`Io`]): `recvmmsg(64)` / `sendmmsg(64)` / `sendmsg` +
+//! `UDP_SEGMENT` control message on Linux, one call per datagram elsewhere,
+//! with a single-syscall wait ([`wavey_rt_mio::Waiter`]) whose readiness
+//! report decides whether a socket is read at all.
 
 use mio::{Events, Interest, Poll, Token};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -14,12 +18,18 @@ use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{CommonHeader, COMMON_HDR_LEN};
 use wavey_rt_core::{
-    DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
+    DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
     DEFAULT_MTU_PAYLOAD as MTU,
 };
-use wavey_rt_mio::poll_deadline;
+use wavey_rt_mio::Waiter;
 
 const BUF_BYTES: usize = 32 * 1024 * 1024;
+/// Room for one datagram in a receive or send slot.
+const DGRAM_CAP: usize = MAX_DATAGRAM_LEN + 64;
+/// Most bytes of one GSO train.
+const MAX_GSO_BYTES: usize = 60_000;
+/// Most datagrams of one GSO train (`UDP_MAX_SEGMENTS` is 64 up to Linux 6.8).
+const MAX_GSO_SEGS: usize = 64;
 
 fn arg_str(args: &[String], flag: &str, def: &str) -> String {
     args.iter()
@@ -140,10 +150,65 @@ fn check_stamp(fid: u32, fidx: u16, data: &[u8]) -> bool {
     data[..lim] == bytes[..lim]
 }
 
-#[cfg(target_os = "linux")]
-const UDP_SEGMENT_OPT: libc::c_int = 103;
-#[cfg(target_os = "linux")]
-const MAX_GSO_BYTES: usize = 60_000;
+#[inline]
+fn us_since(t: Instant, t0: Instant) -> u64 {
+    t.saturating_duration_since(t0).as_micros() as u64
+}
+
+// ---------------------------------------------------------------------------
+// Datapath
+// ---------------------------------------------------------------------------
+
+/// Datagrams and bytes handed to the kernel, and sends it refused.
+#[derive(Clone, Copy, Debug, Default)]
+struct IoCounters {
+    wire_pkts: u64,
+    wire_bytes: u64,
+    send_errors: u64,
+}
+
+/// The sockets of one loop (one thread): receive, send and the wait between
+/// turns. A loop turn is `drain` (what arrived), the sessions' work with
+/// `send_with` for every datagram or train they produce, then `wait`.
+trait Io {
+    /// Adds a socket and returns its token (0, 1, ... in the order added).
+    /// A `connected` socket receives without source addresses.
+    fn add(&mut self, sock: mio::net::UdpSocket, connected: bool) -> usize;
+
+    /// Hands every datagram that has arrived, at most `max` per socket, to
+    /// `f(arrival, token, source, datagram)`. `arrival` is `now` (the
+    /// caller's clock read of this turn), unless `restamp` is set and the
+    /// datapath reads datagrams from the kernel after `now` was taken: then
+    /// it is a clock read made after each batch came back from the kernel,
+    /// so it is never earlier than a datagram's arrival.
+    fn drain<F>(&mut self, now: Instant, restamp: bool, max: usize, f: F)
+    where
+        F: FnMut(Instant, usize, Option<SocketAddr>, &mut [u8]);
+
+    /// Sends what `fill` writes into a buffer of `cap` bytes on socket
+    /// `tok` (to `to`, or to the connected peer). `fill` returns
+    /// `(len, segment)`: `len` bytes, as a GSO train of `segment`-byte
+    /// datagrams (the last may be shorter) when `segment != 0` and
+    /// `len > segment`, else as one datagram; `len == 0` sends nothing.
+    /// Trains need `cap > DGRAM_CAP`. Returns `false` when the kernel
+    /// refuses sends for now.
+    fn send_with<F>(&mut self, tok: usize, to: Option<SocketAddr>, cap: usize, fill: F) -> bool
+    where
+        F: FnOnce(&mut [u8]) -> (usize, usize);
+
+    /// Marks the end of a batch of sends: what has been queued must not wait
+    /// for the next batch to be built.
+    fn kick(&mut self);
+
+    /// Flushes every send and sleeps until a socket is readable or
+    /// `timeout` has passed (zero: flush and look, do not sleep).
+    fn wait(&mut self, timeout: Duration);
+
+    /// A send was refused since the last `wait`.
+    fn blocked(&self) -> bool;
+
+    fn counters(&self) -> IoCounters;
+}
 
 /// Sends `buf` on a connected socket in one `sendmsg`. With `seg != 0` the
 /// kernel cuts it into datagrams of `seg` bytes (UDP GSO), asked for with a
@@ -153,6 +218,7 @@ const MAX_GSO_BYTES: usize = 60_000;
 /// shorter datagram or follows a single one).
 #[cfg(target_os = "linux")]
 fn send_train(fd: libc::c_int, buf: &[u8], seg: usize) -> bool {
+    const UDP_SEGMENT: libc::c_int = 103;
     // cmsghdr (16 bytes on 64-bit) + u16 segment size, padded to 24.
     #[repr(C, align(8))]
     struct Ctl([u8; 24]);
@@ -167,13 +233,14 @@ fn send_train(fd: libc::c_int, buf: &[u8], seg: usize) -> bool {
     msg.msg_iovlen = 1;
     if seg != 0 {
         msg.msg_control = ctl.0.as_mut_ptr().cast();
+        // SAFETY: `CMSG_SPACE` is arithmetic on its argument.
         msg.msg_controllen = unsafe { libc::CMSG_SPACE(2) } as _;
         // SAFETY: `ctl` is aligned for a `cmsghdr` and holds CMSG_SPACE(2)
         // bytes, so the header and its two data bytes are in bounds.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             (*cmsg).cmsg_level = libc::SOL_UDP;
-            (*cmsg).cmsg_type = UDP_SEGMENT_OPT;
+            (*cmsg).cmsg_type = UDP_SEGMENT;
             (*cmsg).cmsg_len = libc::CMSG_LEN(2) as _;
             std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), seg as u16);
         }
@@ -185,175 +252,13 @@ fn send_train(fd: libc::c_int, buf: &[u8], seg: usize) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-struct LinuxGsoTx {
-    buf: Vec<u8>,
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxGsoTx {
-    fn new() -> Self {
-        Self {
-            buf: vec![0u8; MAX_GSO_BYTES + MAX_DATAGRAM_LEN + 64],
-        }
-    }
-
-    fn flush_session(
-        &mut self,
-        sess: &mut Session,
-        now_us: u64,
-        sock: &mio::net::UdpSocket,
-        cur_gso: &mut i32,
-        max_pkts: usize,
-    ) -> (u64, u64) {
-        use std::os::fd::AsRawFd;
-        let fd = sock.as_raw_fd();
-        let mut tot_pkts = 0u64;
-        let mut tot_bytes = 0u64;
-        let mut pos = 0usize;
-        let mut seg_len = 0usize;
-        let mut batch_pkts = 0u64;
-        let mut rem = max_pkts;
-
-        let send_buf = |buf: &[u8], n_pkts: u64, seg: usize, _cur: &mut i32| -> bool {
-            send_train(fd, buf, if n_pkts > 1 { seg } else { 0 })
-        };
-
-        while rem > 0 {
-            if pos + MAX_DATAGRAM_LEN > MAX_GSO_BYTES && batch_pkts > 0 {
-                if !send_buf(&self.buf[..pos], batch_pkts, seg_len, cur_gso) {
-                    break;
-                }
-                tot_pkts += batch_pkts;
-                tot_bytes += pos as u64;
-                pos = 0;
-                seg_len = 0;
-                batch_pkts = 0;
-                continue;
-            }
-            let Some((_, wlen)) = sess.poll_transmit(now_us, &mut self.buf[pos..pos + MAX_DATAGRAM_LEN]) else {
-                break;
-            };
-            rem -= 1;
-            if batch_pkts == 0 {
-                seg_len = wlen;
-                pos = wlen;
-                batch_pkts = 1;
-            } else if wlen == seg_len {
-                pos += wlen;
-                batch_pkts += 1;
-            } else if wlen < seg_len {
-                pos += wlen;
-                batch_pkts += 1;
-                if !send_buf(&self.buf[..pos], batch_pkts, seg_len, cur_gso) {
-                    return (tot_pkts, tot_bytes);
-                }
-                tot_pkts += batch_pkts;
-                tot_bytes += pos as u64;
-                pos = 0;
-                seg_len = 0;
-                batch_pkts = 0;
-            } else {
-                if !send_buf(&self.buf[..pos], batch_pkts, seg_len, cur_gso) {
-                    return (tot_pkts, tot_bytes);
-                }
-                tot_pkts += batch_pkts;
-                tot_bytes += pos as u64;
-                self.buf.copy_within(pos..pos + wlen, 0);
-                seg_len = wlen;
-                pos = wlen;
-                batch_pkts = 1;
-            }
-        }
-        if batch_pkts > 0 && send_buf(&self.buf[..pos], batch_pkts, seg_len, cur_gso) {
-            tot_pkts += batch_pkts;
-            tot_bytes += pos as u64;
-        }
-        (tot_pkts, tot_bytes)
-    }
-
-    fn flush_group(
-        &mut self,
-        gs: &mut [Session],
-        now_us: u64,
-        sock: &mio::net::UdpSocket,
-        cur_gso: &mut i32,
-        max_per_sess: usize,
-    ) -> (u64, u64) {
-        use std::os::fd::AsRawFd;
-        let fd = sock.as_raw_fd();
-        let mut tot_pkts = 0u64;
-        let mut tot_bytes = 0u64;
-        let mut pos = 0usize;
-        let mut seg_len = 0usize;
-        let mut batch_pkts = 0u64;
-
-        let send_buf = |buf: &[u8], n_pkts: u64, seg: usize, _cur: &mut i32| -> bool {
-            send_train(fd, buf, if n_pkts > 1 { seg } else { 0 })
-        };
-
-        for sess in gs.iter_mut() {
-            sess.on_timer(now_us);
-            let mut rem = max_per_sess;
-            while rem > 0 {
-                if pos + MAX_DATAGRAM_LEN > MAX_GSO_BYTES && batch_pkts > 0 {
-                    if !send_buf(&self.buf[..pos], batch_pkts, seg_len, cur_gso) {
-                        return (tot_pkts, tot_bytes);
-                    }
-                    tot_pkts += batch_pkts;
-                    tot_bytes += pos as u64;
-                    pos = 0;
-                    seg_len = 0;
-                    batch_pkts = 0;
-                    continue;
-                }
-                let Some((_, wlen)) = sess.poll_transmit(now_us, &mut self.buf[pos..pos + MAX_DATAGRAM_LEN]) else {
-                    break;
-                };
-                rem -= 1;
-                if batch_pkts == 0 {
-                    seg_len = wlen;
-                    pos = wlen;
-                    batch_pkts = 1;
-                } else if wlen == seg_len {
-                    pos += wlen;
-                    batch_pkts += 1;
-                } else if wlen < seg_len {
-                    pos += wlen;
-                    batch_pkts += 1;
-                    if !send_buf(&self.buf[..pos], batch_pkts, seg_len, cur_gso) {
-                        return (tot_pkts, tot_bytes);
-                    }
-                    tot_pkts += batch_pkts;
-                    tot_bytes += pos as u64;
-                    pos = 0;
-                    seg_len = 0;
-                    batch_pkts = 0;
-                } else {
-                    if !send_buf(&self.buf[..pos], batch_pkts, seg_len, cur_gso) {
-                        return (tot_pkts, tot_bytes);
-                    }
-                    tot_pkts += batch_pkts;
-                    tot_bytes += pos as u64;
-                    self.buf.copy_within(pos..pos + wlen, 0);
-                    seg_len = wlen;
-                    pos = wlen;
-                    batch_pkts = 1;
-                }
-            }
-        }
-        if batch_pkts > 0 && send_buf(&self.buf[..pos], batch_pkts, seg_len, cur_gso) {
-            tot_pkts += batch_pkts;
-            tot_bytes += pos as u64;
-        }
-        (tot_pkts, tot_bytes)
-    }
-}
+const BATCH: usize = 64;
 
 // Fast Linux recvmmsg(64) batch helper: initializes descriptors once and resets
 // only `0..last_cnt` on subsequent calls, with `msg_name = null` when connected!
 #[cfg(target_os = "linux")]
 struct LinuxBatchRx {
-    bufs: Vec<[u8; MAX_DATAGRAM_LEN + 64]>,
+    bufs: Vec<[u8; DGRAM_CAP]>,
     iovs: Vec<libc::iovec>,
     addrs: Vec<libc::sockaddr_in>,
     msgs: Vec<libc::mmsghdr>,
@@ -364,32 +269,29 @@ struct LinuxBatchRx {
 #[cfg(target_os = "linux")]
 impl LinuxBatchRx {
     fn new() -> Self {
-        const N: usize = 64;
+        // SAFETY (all three): all-zero is a valid value of these plain C structs.
         Self {
-            bufs: vec![[0u8; MAX_DATAGRAM_LEN + 64]; N],
-            iovs: vec![unsafe { std::mem::zeroed() }; N],
-            addrs: vec![unsafe { std::mem::zeroed() }; N],
-            msgs: vec![unsafe { std::mem::zeroed() }; N],
-            last_cnt: N,
+            bufs: vec![[0u8; DGRAM_CAP]; BATCH],
+            iovs: vec![unsafe { std::mem::zeroed() }; BATCH],
+            addrs: vec![unsafe { std::mem::zeroed() }; BATCH],
+            msgs: vec![unsafe { std::mem::zeroed() }; BATCH],
+            last_cnt: BATCH,
             last_connected: false,
         }
     }
 
-    fn recv_batch<F>(&mut self, sock: &mio::net::UdpSocket, connected: bool, mut f: F) -> usize
-    where
-        F: FnMut(SocketAddr, &mut [u8]),
-    {
-        use std::os::fd::AsRawFd;
-        const N: usize = 64;
+    /// One `recvmmsg`: the number of datagrams now in `bufs[..n]` (lengths
+    /// in `msgs[i].msg_len`), 0 when the socket is empty.
+    fn recv(&mut self, fd: libc::c_int, connected: bool) -> usize {
         let reset_n = if connected != self.last_connected {
             self.last_connected = connected;
-            N
+            BATCH
         } else {
             self.last_cnt
         };
         for i in 0..reset_n {
             self.iovs[i].iov_base = self.bufs[i].as_mut_ptr() as *mut libc::c_void;
-            self.iovs[i].iov_len = MAX_DATAGRAM_LEN + 64;
+            self.iovs[i].iov_len = DGRAM_CAP;
             if connected {
                 self.msgs[i].msg_hdr.msg_name = std::ptr::null_mut();
                 self.msgs[i].msg_hdr.msg_namelen = 0;
@@ -406,11 +308,13 @@ impl LinuxBatchRx {
             self.msgs[i].msg_hdr.msg_flags = 0;
             self.msgs[i].msg_len = 0;
         }
+        // SAFETY: `msgs` holds BATCH headers whose iovecs and name slots
+        // point into `bufs` and `addrs`, which live as long as `self`.
         let n = unsafe {
             libc::recvmmsg(
-                sock.as_raw_fd(),
+                fd,
                 self.msgs.as_mut_ptr(),
-                N as libc::c_uint,
+                BATCH as libc::c_uint,
                 libc::MSG_DONTWAIT,
                 std::ptr::null_mut(),
             )
@@ -419,29 +323,23 @@ impl LinuxBatchRx {
             self.last_cnt = 0;
             return 0;
         }
-        let cnt = n as usize;
-        self.last_cnt = cnt;
-        let dummy = SocketAddr::from(([0, 0, 0, 0], 0));
-        for i in 0..cnt {
-            let len = self.msgs[i].msg_len as usize;
-            let addr = if connected {
-                dummy
-            } else {
-                let sa = self.addrs[i];
-                let ip = std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
-                let port = u16::from_be(sa.sin_port);
-                SocketAddr::from((ip, port))
-            };
-            f(addr, &mut self.bufs[i][..len]);
-        }
-        cnt
+        self.last_cnt = n as usize;
+        n as usize
+    }
+
+    #[inline]
+    fn peer(&self, i: usize) -> SocketAddr {
+        let sa = self.addrs[i];
+        let ip = std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+        SocketAddr::from((ip, u16::from_be(sa.sin_port)))
     }
 }
 
 #[cfg(target_os = "linux")]
 struct LinuxBatchTx {
-    bufs: Vec<[u8; MAX_DATAGRAM_LEN + 64]>,
+    bufs: Vec<[u8; DGRAM_CAP]>,
     lens: Vec<usize>,
+    named: Vec<bool>,
     addrs: Vec<libc::sockaddr_in>,
     iovs: Vec<libc::iovec>,
     msgs: Vec<libc::mmsghdr>,
@@ -451,51 +349,54 @@ struct LinuxBatchTx {
 #[cfg(target_os = "linux")]
 impl LinuxBatchTx {
     fn new() -> Self {
-        const N: usize = 64;
+        // SAFETY (all three): all-zero is a valid value of these plain C structs.
         Self {
-            bufs: vec![[0u8; MAX_DATAGRAM_LEN + 64]; N],
-            lens: vec![0; N],
-            addrs: vec![unsafe { std::mem::zeroed() }; N],
-            iovs: vec![unsafe { std::mem::zeroed() }; N],
-            msgs: vec![unsafe { std::mem::zeroed() }; N],
+            bufs: vec![[0u8; DGRAM_CAP]; BATCH],
+            lens: vec![0; BATCH],
+            named: vec![false; BATCH],
+            addrs: vec![unsafe { std::mem::zeroed() }; BATCH],
+            iovs: vec![unsafe { std::mem::zeroed() }; BATCH],
+            msgs: vec![unsafe { std::mem::zeroed() }; BATCH],
             count: 0,
         }
     }
 
     #[inline]
-    fn slot_mut(&mut self) -> Option<&mut [u8]> {
-        if self.count >= 64 {
-            return None;
-        }
-        Some(&mut self.bufs[self.count])
-    }
-
-    #[inline]
-    fn commit(&mut self, len: usize, peer: SocketAddr) {
+    fn commit(&mut self, len: usize, peer: Option<SocketAddr>) {
         let i = self.count;
         self.lens[i] = len;
-        if let SocketAddr::V4(v4) = peer {
+        self.named[i] = false;
+        if let Some(SocketAddr::V4(v4)) = peer {
+            // SAFETY: all-zero is a valid `sockaddr_in`.
             let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             sa.sin_family = libc::AF_INET as libc::sa_family_t;
             sa.sin_port = v4.port().to_be();
             sa.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
             self.addrs[i] = sa;
+            self.named[i] = true;
         }
         self.count += 1;
     }
 
-    fn flush_connected(&mut self, sock: &mio::net::UdpSocket) -> (u64, u64) {
-        use std::os::fd::AsRawFd;
+    /// One `sendmmsg` of everything committed: `(datagrams, bytes)` taken by
+    /// the kernel.
+    fn flush(&mut self, fd: libc::c_int) -> (usize, u64) {
         if self.count == 0 {
             return (0, 0);
         }
         let n = self.count;
-        let mut bytes = 0u64;
         for i in 0..n {
             self.iovs[i].iov_base = self.bufs[i].as_mut_ptr() as *mut libc::c_void;
             self.iovs[i].iov_len = self.lens[i];
-            self.msgs[i].msg_hdr.msg_name = std::ptr::null_mut();
-            self.msgs[i].msg_hdr.msg_namelen = 0;
+            if self.named[i] {
+                self.msgs[i].msg_hdr.msg_name =
+                    &mut self.addrs[i] as *mut libc::sockaddr_in as *mut libc::c_void;
+                self.msgs[i].msg_hdr.msg_namelen =
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            } else {
+                self.msgs[i].msg_hdr.msg_name = std::ptr::null_mut();
+                self.msgs[i].msg_hdr.msg_namelen = 0;
+            }
             self.msgs[i].msg_hdr.msg_iov = &mut self.iovs[i];
             self.msgs[i].msg_hdr.msg_iovlen = 1;
             self.msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
@@ -503,180 +404,556 @@ impl LinuxBatchTx {
             self.msgs[i].msg_hdr.msg_flags = 0;
             self.msgs[i].msg_len = 0;
         }
+        // SAFETY: the first `n` headers point at iovecs, buffers and
+        // addresses owned by `self`; the kernel only reads them.
         let sent = unsafe {
-            libc::sendmmsg(
-                sock.as_raw_fd(),
-                self.msgs.as_mut_ptr(),
-                n as libc::c_uint,
-                libc::MSG_DONTWAIT,
-            )
+            libc::sendmmsg(fd, self.msgs.as_mut_ptr(), n as libc::c_uint, libc::MSG_DONTWAIT)
         };
         let ok = if sent > 0 { sent as usize } else { 0 };
-        for i in 0..ok {
-            bytes += self.lens[i] as u64;
-        }
+        let bytes = self.lens[..ok].iter().map(|&l| l as u64).sum();
         self.count = 0;
-        (ok as u64, bytes)
-    }
-
-    fn flush(&mut self, sock: &mio::net::UdpSocket) -> (u64, u64) {
-        use std::os::fd::AsRawFd;
-        if self.count == 0 {
-            return (0, 0);
-        }
-        let n = self.count;
-        let mut bytes = 0u64;
-        for i in 0..n {
-            self.iovs[i].iov_base = self.bufs[i].as_mut_ptr() as *mut libc::c_void;
-            self.iovs[i].iov_len = self.lens[i];
-            self.msgs[i].msg_hdr.msg_name = &mut self.addrs[i] as *mut libc::sockaddr_in as *mut libc::c_void;
-            self.msgs[i].msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            self.msgs[i].msg_hdr.msg_iov = &mut self.iovs[i];
-            self.msgs[i].msg_hdr.msg_iovlen = 1;
-            self.msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
-            self.msgs[i].msg_hdr.msg_controllen = 0;
-            self.msgs[i].msg_hdr.msg_flags = 0;
-            self.msgs[i].msg_len = 0;
-        }
-        let sent = unsafe {
-            libc::sendmmsg(
-                sock.as_raw_fd(),
-                self.msgs.as_mut_ptr(),
-                n as libc::c_uint,
-                libc::MSG_DONTWAIT,
-            )
-        };
-        let ok = if sent > 0 { sent as usize } else { 0 };
-        for i in 0..ok {
-            bytes += self.lens[i] as u64;
-        }
-        self.count = 0;
-        (ok as u64, bytes)
+        (ok, bytes)
     }
 }
 
-fn drain_rx<F>(
-    sock: &mio::net::UdpSocket,
+struct PollSock {
+    sock: mio::net::UdpSocket,
     connected: bool,
-    #[cfg(target_os = "linux")] batch: &mut LinuxBatchRx,
-    max_pkts: usize,
-    mut f: F,
-) where
-    F: FnMut(SocketAddr, &mut [u8]),
-{
+    /// The kernel may hold datagrams for this socket: set by a readiness
+    /// report (and at registration), cleared by a read that came back short.
+    ready: bool,
+}
+
+/// The portable datapath: `mio` readiness plus `recvmmsg` / `sendmmsg` /
+/// `sendmsg(UDP_SEGMENT)` on Linux, one `recv` / `send` per datagram
+/// elsewhere.
+///
+/// A socket is read only after the wait reported it readable (registration
+/// is edge-triggered, so the flag stays up until a read comes back short),
+/// and the wait is one system call ([`Waiter`]: `epoll_pwait2` with a
+/// nanosecond timeout). A turn woken by a timer therefore costs one call
+/// where it cost `ppoll` + `recvmmsg`, and one woken by a datagram two
+/// where it cost `ppoll` + `epoll_wait` + `recvmmsg`.
+struct PollIo {
+    poll: Poll,
+    waiter: Waiter,
+    socks: Vec<PollSock>,
     #[cfg(target_os = "linux")]
-    {
-        let mut total = 0;
-        while total < max_pkts {
-            let n = batch.recv_batch(sock, connected, &mut f);
-            total += n;
-            if n < 64 {
-                break;
-            }
+    rx: LinuxBatchRx,
+    #[cfg(target_os = "linux")]
+    tx: LinuxBatchTx,
+    /// Socket of the datagrams waiting in `tx`.
+    #[cfg(target_os = "linux")]
+    tx_tok: usize,
+    /// Train buffer on Linux (taken on the first train), the one datagram
+    /// buffer elsewhere.
+    scratch: Vec<u8>,
+    blocked: bool,
+    c: IoCounters,
+}
+
+impl PollIo {
+    fn new() -> Self {
+        Self {
+            poll: Poll::new().expect("poll"),
+            waiter: Waiter::new(16),
+            socks: Vec::new(),
+            #[cfg(target_os = "linux")]
+            rx: LinuxBatchRx::new(),
+            #[cfg(target_os = "linux")]
+            tx: LinuxBatchTx::new(),
+            #[cfg(target_os = "linux")]
+            tx_tok: 0,
+            scratch: if cfg!(target_os = "linux") {
+                Vec::new()
+            } else {
+                vec![0u8; DGRAM_CAP]
+            },
+            blocked: false,
+            c: IoCounters::default(),
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut buf = [0u8; MAX_DATAGRAM_LEN + 64];
-        let dummy = SocketAddr::from(([0, 0, 0, 0], 0));
-        for _ in 0..max_pkts {
-            if connected {
-                match sock.recv(&mut buf) {
-                    Ok(n) => f(dummy, &mut buf[..n]),
-                    Err(_) => break,
-                }
-            } else {
-                match sock.recv_from(&mut buf) {
-                    Ok((n, peer)) => f(peer, &mut buf[..n]),
-                    Err(_) => break,
-                }
-            }
+
+    #[cfg(target_os = "linux")]
+    fn flush_batch(&mut self) {
+        use std::os::fd::AsRawFd;
+        let n = self.tx.count;
+        if n == 0 {
+            return;
+        }
+        let (ok, bytes) = self.tx.flush(self.socks[self.tx_tok].sock.as_raw_fd());
+        self.c.wire_pkts += ok as u64;
+        self.c.wire_bytes += bytes;
+        if ok < n {
+            self.blocked = true;
+            self.c.send_errors += (n - ok) as u64;
         }
     }
 }
 
-fn flush_session_tx(
-    sess: &mut Session,
-    now_us: u64,
-    sock: &mio::net::UdpSocket,
-    peer: Option<SocketAddr>,
-    #[cfg(target_os = "linux")] batch_tx: &mut LinuxBatchTx,
-    #[cfg(target_os = "linux")] gso_tx: &mut LinuxGsoTx,
-    gso: bool,
-    cur_gso: &mut i32,
-    max_pkts: usize,
-) -> (u64, u64) {
-    #[cfg(target_os = "linux")]
+impl Io for PollIo {
+    fn add(&mut self, mut sock: mio::net::UdpSocket, connected: bool) -> usize {
+        let tok = self.socks.len();
+        self.poll
+            .registry()
+            .register(&mut sock, Token(tok), Interest::READABLE)
+            .expect("register");
+        self.socks.push(PollSock {
+            sock,
+            connected,
+            ready: true,
+        });
+        tok
+    }
+
+    fn drain<F>(&mut self, now: Instant, restamp: bool, max: usize, mut f: F)
+    where
+        F: FnMut(Instant, usize, Option<SocketAddr>, &mut [u8]),
     {
-        if gso && peer.is_none() {
-            return gso_tx.flush_session(sess, now_us, sock, cur_gso, max_pkts);
-        }
-        let mut tot_pkts = 0u64;
-        let mut tot_bytes = 0u64;
-        let mut rem = max_pkts;
-        while rem > 0 {
-            let mut produced = 0;
-            while rem > 0 {
-                let Some(slot) = batch_tx.slot_mut() else {
-                    break;
-                };
-                if let Some((_, wlen)) = sess.poll_transmit(now_us, slot) {
-                    if let Some(p) = peer {
-                        batch_tx.commit(wlen, p);
-                    } else {
-                        let i = batch_tx.count;
-                        batch_tx.lens[i] = wlen;
-                        batch_tx.count += 1;
+        for i in 0..self.socks.len() {
+            if !self.socks[i].ready {
+                continue;
+            }
+            let connected = self.socks[i].connected;
+            let mut total = 0usize;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let fd = self.socks[i].sock.as_raw_fd();
+                loop {
+                    let n = self.rx.recv(fd, connected);
+                    if n == 0 {
+                        self.socks[i].ready = false;
+                        break;
                     }
-                    produced += 1;
-                    rem -= 1;
-                } else {
-                    break;
+                    // One clock read per batch, taken once the kernel has
+                    // handed the batch over: not before any arrival in it.
+                    let ts = if restamp { Instant::now() } else { now };
+                    for j in 0..n {
+                        let peer = if connected { None } else { Some(self.rx.peer(j)) };
+                        let len = self.rx.msgs[j].msg_len as usize;
+                        f(ts, i, peer, &mut self.rx.bufs[j][..len]);
+                    }
+                    total += n;
+                    if n < BATCH {
+                        self.socks[i].ready = false;
+                        break;
+                    }
+                    if total >= max {
+                        break;
+                    }
                 }
             }
-            if produced == 0 {
-                break;
-            }
-            let (p, b) = if peer.is_some() {
-                batch_tx.flush(sock)
-            } else {
-                batch_tx.flush_connected(sock)
-            };
-            tot_pkts += p;
-            tot_bytes += b;
-            if (p as usize) < produced {
-                break;
+            #[cfg(not(target_os = "linux"))]
+            while total < max {
+                let s = &self.socks[i].sock;
+                let res = if connected {
+                    s.recv(&mut self.scratch).map(|n| (n, None))
+                } else {
+                    s.recv_from(&mut self.scratch).map(|(n, p)| (n, Some(p)))
+                };
+                match res {
+                    Ok((len, peer)) => {
+                        // No batch receive here: one read per datagram keeps
+                        // the stamp at or after its arrival.
+                        let ts = if restamp { Instant::now() } else { now };
+                        f(ts, i, peer, &mut self.scratch[..len]);
+                        total += 1;
+                    }
+                    Err(_) => {
+                        self.socks[i].ready = false;
+                        break;
+                    }
+                }
             }
         }
-        (tot_pkts, tot_bytes)
     }
-    #[cfg(not(target_os = "linux"))]
+
+    fn send_with<F>(&mut self, tok: usize, to: Option<SocketAddr>, cap: usize, fill: F) -> bool
+    where
+        F: FnOnce(&mut [u8]) -> (usize, usize),
     {
-        let _ = (gso, cur_gso);
-        let mut tot_pkts = 0u64;
-        let mut tot_bytes = 0u64;
-        let mut buf = [0u8; MAX_DATAGRAM_LEN + 64];
-        for _ in 0..max_pkts {
-            let Some((_, wlen)) = sess.poll_transmit(now_us, &mut buf) else {
-                break;
-            };
-            let res = match peer {
-                Some(p) => sock.send_to(&buf[..wlen], p),
-                None => sock.send(&buf[..wlen]),
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            if cap > DGRAM_CAP {
+                // A train: built in the scratch buffer, sent at once.
+                self.flush_batch();
+                if self.scratch.len() < cap {
+                    self.scratch.resize(cap, 0);
+                }
+                let (len, seg) = fill(&mut self.scratch[..cap]);
+                if len == 0 {
+                    return !self.blocked;
+                }
+                let pkts = if seg != 0 && len > seg {
+                    len.div_ceil(seg)
+                } else {
+                    1
+                };
+                let fd = self.socks[tok].sock.as_raw_fd();
+                if send_train(fd, &self.scratch[..len], if pkts > 1 { seg } else { 0 }) {
+                    self.c.wire_pkts += pkts as u64;
+                    self.c.wire_bytes += len as u64;
+                } else {
+                    self.blocked = true;
+                    self.c.send_errors += 1;
+                }
+                return !self.blocked;
+            }
+            if self.tx.count != 0 && (self.tx.count == BATCH || self.tx_tok != tok) {
+                self.flush_batch();
+            }
+            self.tx_tok = tok;
+            let i = self.tx.count;
+            let (len, _) = fill(&mut self.tx.bufs[i][..cap]);
+            if len != 0 {
+                self.tx.commit(len, to);
+            }
+            !self.blocked
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let cap = cap.min(self.scratch.len());
+            let (len, _) = fill(&mut self.scratch[..cap]);
+            if len == 0 {
+                return !self.blocked;
+            }
+            let s = &self.socks[tok].sock;
+            let res = match to {
+                Some(p) => s.send_to(&self.scratch[..len], p),
+                None => s.send(&self.scratch[..len]),
             };
             match res {
                 Ok(_) => {
-                    tot_pkts += 1;
-                    tot_bytes += wlen as u64;
+                    self.c.wire_pkts += 1;
+                    self.c.wire_bytes += len as u64;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    self.blocked = true;
+                    self.c.send_errors += 1;
+                }
+            }
+            !self.blocked
+        }
+    }
+
+    #[inline]
+    fn kick(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.flush_batch();
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        self.kick();
+        self.blocked = false;
+        // Datagrams left in the kernel by a capped read raise no new edge:
+        // look, do not sleep.
+        let timeout = if self.socks.iter().any(|s| s.ready) {
+            Duration::ZERO
+        } else {
+            timeout
+        };
+        if self.waiter.wait(&mut self.poll, Some(timeout)).unwrap_or(0) == 0 {
+            return;
+        }
+        for r in self.waiter.iter() {
+            if r.readable {
+                if let Some(s) = self.socks.get_mut(r.token.0) {
+                    s.ready = true;
+                }
             }
         }
-        (tot_pkts, tot_bytes)
+    }
+
+    #[inline]
+    fn blocked(&self) -> bool {
+        self.blocked
+    }
+
+    fn counters(&self) -> IoCounters {
+        self.c
     }
 }
 
-fn run_tx(args: &[String]) {
+/// A datagram that did not fit the train it was produced for (it is longer
+/// than that train's segment size) and opens the next one.
+struct Carry {
+    len: usize,
+    buf: Box<[u8; MAX_DATAGRAM_LEN]>,
+}
+
+impl Carry {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            buf: Box::new([0u8; MAX_DATAGRAM_LEN]),
+        }
+    }
+}
+
+/// Sends every datagram `produce` yields now on connected socket `tok` as
+/// GSO trains: datagrams of one size back to back, a shorter one closes its
+/// train, a longer one opens the next. `produce(out)` writes the next
+/// datagram into `out` and returns its length, or `None` when there is none
+/// for now. Each train is built in place in the datapath's send buffer.
+fn flush_trains<I: Io>(
+    io: &mut I,
+    tok: usize,
+    carry: &mut Carry,
+    mut produce: impl FnMut(&mut [u8]) -> Option<usize>,
+) {
+    carry.len = 0;
+    let mut more = true;
+    while more {
+        let ok = io.send_with(tok, None, MAX_GSO_BYTES, |buf| {
+            let (mut pos, mut seg, mut pkts) = (0usize, 0usize, 0usize);
+            if carry.len != 0 {
+                buf[..carry.len].copy_from_slice(&carry.buf[..carry.len]);
+                (pos, seg, pkts) = (carry.len, carry.len, 1);
+                carry.len = 0;
+            }
+            while pkts < MAX_GSO_SEGS && pos + MAX_DATAGRAM_LEN <= MAX_GSO_BYTES {
+                let Some(w) = produce(&mut buf[pos..pos + MAX_DATAGRAM_LEN]) else {
+                    more = false;
+                    break;
+                };
+                if pkts == 0 {
+                    seg = w;
+                } else if w > seg {
+                    carry.buf[..w].copy_from_slice(&buf[pos..pos + w]);
+                    carry.len = w;
+                    break;
+                }
+                pos += w;
+                pkts += 1;
+                if w < seg {
+                    break;
+                }
+            }
+            (pos, if pkts > 1 { seg } else { 0 })
+        });
+        io.kick();
+        if !ok {
+            break;
+        }
+    }
+}
+
+/// Sends every datagram `produce` yields now on socket `tok`, one datagram
+/// per send (batched by the datapath). The caller ends the batch with
+/// [`Io::kick`].
+fn flush_dgrams<I: Io>(
+    io: &mut I,
+    tok: usize,
+    to: Option<SocketAddr>,
+    mut produce: impl FnMut(&mut [u8]) -> Option<usize>,
+) {
+    loop {
+        let mut got = false;
+        let ok = io.send_with(tok, to, DGRAM_CAP, |buf| match produce(buf) {
+            Some(w) => {
+                got = true;
+                (w, 0)
+            }
+            None => (0, 0),
+        });
+        if !got || !ok {
+            break;
+        }
+    }
+}
+
+/// At most `max` datagrams of `sess` that are ready at `now_us`.
+#[inline]
+fn limited<'a>(
+    sess: &'a mut Session,
+    now_us: u64,
+    max: usize,
+) -> impl FnMut(&mut [u8]) -> Option<usize> + 'a {
+    let mut rem = max;
+    move |out| {
+        if rem == 0 {
+            return None;
+        }
+        let (_, w) = sess.poll_transmit(now_us, out)?;
+        rem -= 1;
+        Some(w)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Receive-side frame accounting
+// ---------------------------------------------------------------------------
+
+struct FrameLog {
+    got: Vec<u16>,
+    exp: Vec<u16>,
+    sender_ts: Vec<u32>,
+    done_us: Vec<u64>,
+}
+
+impl FrameLog {
+    fn new(total_frames: usize, expected_frags: u16) -> Self {
+        Self {
+            got: vec![0; total_frames],
+            exp: vec![expected_frags; total_frames],
+            sender_ts: vec![0; total_frames],
+            done_us: vec![0; total_frames],
+        }
+    }
+
+    /// Notes one delivered packet; `false` when its stamp is wrong.
+    #[inline]
+    fn note(&mut self, m: &DeliveredPacket, data: &[u8], cur_us: u64) -> bool {
+        let fidx = m.frame_id as usize;
+        if fidx < self.got.len() {
+            self.exp[fidx] = m.frag_count;
+            self.got[fidx] += 1;
+            self.sender_ts[fidx] = m.sender_ts_us;
+            self.done_us[fidx] = cur_us;
+        }
+        check_stamp(m.frame_id, m.frag_idx, data)
+    }
+
+    /// Complete frames, and their jitter (delay above the stream's smallest)
+    /// appended to `jitters`.
+    fn summarize(&self, jitters: &mut Vec<u64>) -> u64 {
+        let mut frames_ok = 0u64;
+        let mut deltas = Vec::with_capacity(self.got.len());
+        let mut min_delta = i64::MAX;
+        for f in 0..self.got.len() {
+            if self.got[f] == self.exp[f] && self.exp[f] > 0 {
+                frames_ok += 1;
+                let d = self.done_us[f] as i64 - self.sender_ts[f] as i64;
+                deltas.push(d);
+                min_delta = min_delta.min(d);
+            }
+        }
+        jitters.extend(deltas.into_iter().map(|d| (d - min_delta).max(0) as u64));
+        frames_ok
+    }
+}
+
+/// p50, p95, p99 and max of `jitters` (sorted here), in milliseconds.
+fn percentiles_ms(jitters: &mut [u64]) -> (f64, f64, f64, f64) {
+    jitters.sort_unstable();
+    let at = |i: usize| jitters.get(i).copied().unwrap_or(0) as f64 / 1000.0;
+    (
+        at(jitters.len() / 2),
+        at((jitters.len() * 95) / 100),
+        at((jitters.len() * 99) / 100),
+        jitters.last().copied().unwrap_or(0) as f64 / 1000.0,
+    )
+}
+
+/// Waits up to `wait` for the first datagram on an unconnected socket:
+/// `(length, sender, arrival)`.
+fn wait_first(
+    sock: &mut mio::net::UdpSocket,
+    wait: Duration,
+    buf: &mut [u8],
+) -> Option<(usize, SocketAddr, Instant)> {
+    let mut poll = Poll::new().expect("poll");
+    let mut events = Events::with_capacity(4);
+    poll.registry()
+        .register(sock, Token(0), Interest::READABLE)
+        .expect("register");
+    let start = Instant::now();
+    let got = loop {
+        if let Ok((n, peer)) = sock.recv_from(buf) {
+            break Some((n, peer, Instant::now()));
+        }
+        if start.elapsed() > wait {
+            break None;
+        }
+        let _ = poll.poll(&mut events, Some(Duration::from_millis(5)));
+    };
+    let _ = poll.registry().deregister(sock);
+    got
+}
+
+// ---------------------------------------------------------------------------
+// wan-tx
+// ---------------------------------------------------------------------------
+
+struct TxPlan {
+    fps: u64,
+    total_frames: u64,
+    frame_interval_us: u64,
+    end_us: u64,
+    gso: bool,
+}
+
+/// The sender loop of `wan-tx`: one connected socket and one session per
+/// destination. Returns the number of frames queued.
+fn tx_loop<I: Io>(
+    io: &mut I,
+    socks: Vec<mio::net::UdpSocket>,
+    sessions: &mut [Session],
+    frame_payload: &mut [u8],
+    plan: &TxPlan,
+) -> u32 {
+    for s in socks {
+        io.add(s, true);
+    }
+    let mut carry = Carry::new();
+    let mut next_fid = 0u32;
+    let t0 = Instant::now();
+
+    loop {
+        let now = Instant::now();
+        let now_us = us_since(now, t0);
+        if now_us >= plan.end_us {
+            break;
+        }
+
+        io.drain(now, false, 256, |_, tok, _, dgram| {
+            if dgram.len() >= COMMON_HDR_LEN {
+                sessions[tok].on_datagram(now_us, dgram);
+            }
+        });
+
+        while (next_fid as u64) < plan.total_frames
+            && (next_fid as u64) * plan.frame_interval_us <= now_us
+        {
+            let prio = if (next_fid as u64) % plan.fps == 0 {
+                Priority::Idr
+            } else {
+                Priority::Ref
+            };
+            stamp(frame_payload, next_fid);
+            for s in sessions.iter_mut() {
+                let _ = s.send_frame(now_us, next_fid, prio, frame_payload);
+            }
+            next_fid += 1;
+        }
+
+        let mut earliest = plan.end_us;
+        if (next_fid as u64) < plan.total_frames {
+            earliest = earliest.min((next_fid as u64) * plan.frame_interval_us);
+        }
+        for (k, s) in sessions.iter_mut().enumerate() {
+            s.on_timer(now_us);
+            if plan.gso {
+                flush_trains(io, k, &mut carry, limited(s, now_us, 256));
+            } else {
+                flush_dgrams(io, k, None, limited(s, now_us, 256));
+                io.kick();
+            }
+            if let Some(t) = s.next_timeout_us(now_us) {
+                earliest = earliest.min(t);
+            }
+        }
+
+        let now2_us = us_since(Instant::now(), t0);
+        let wait_us = earliest.saturating_sub(now2_us).min(5_000);
+        io.wait(Duration::from_micros(wait_us));
+    }
+    next_fid
+}
+
+fn run_tx(args: &[String]) -> String {
     let dest_str = arg_str(args, "--dest", "127.0.0.1:9500");
     let rate_mbps = arg_f64(args, "--rate-mbps", 80.0);
     let fps = arg_u64(args, "--fps", 24);
@@ -689,7 +966,7 @@ fn run_tx(args: &[String]) {
     let mode = parse_mode(&arg_str(args, "--mode", "tsbpd"));
     let fec = parse_fec(&arg_str(args, "--fec", "adaptive"));
     let encrypt = arg_u64(args, "--encrypt", 0) != 0;
-    let gso = arg_u64(args, "--gso", 0) != 0;
+    let gso = arg_u64(args, "--gso", 0) != 0 && cfg!(target_os = "linux");
     let conn_id = arg_u64(args, "--conn-id", 1) as u32;
     let peer_id = arg_u64(args, "--peer-id", 2) as u32;
 
@@ -698,8 +975,7 @@ fn run_tx(args: &[String]) {
         .filter_map(|s| s.trim().parse().ok())
         .collect();
     if dests.is_empty() {
-        println!("{{\"error\":\"invalid --dest\"}}");
-        return;
+        return "{\"error\":\"invalid --dest\"}".to_string();
     }
 
     let n_dests = dests.len();
@@ -713,18 +989,14 @@ fn run_tx(args: &[String]) {
         .collect();
 
     // One connected UDP socket per destination -> kernel caches sk_dst_cache + supports GSO!
-    let mut socks: Vec<mio::net::UdpSocket> = Vec::with_capacity(n_dests);
-    let mut gso_sizes: Vec<i32> = vec![0; n_dests];
-    let mut poll = Poll::new().unwrap();
-    let mut events = Events::with_capacity(16);
-    for (si, &dest) in dests.iter().enumerate() {
-        let mut s = bind_udp("0.0.0.0:0".parse().unwrap());
-        s.connect(dest).expect("connect udp");
-        poll.registry()
-            .register(&mut s, Token(si + 1), Interest::READABLE)
-            .unwrap();
-        socks.push(s);
-    }
+    let socks: Vec<mio::net::UdpSocket> = dests
+        .iter()
+        .map(|&dest| {
+            let s = bind_udp("0.0.0.0:0".parse().unwrap());
+            s.connect(dest).expect("connect udp");
+            s
+        })
+        .collect();
 
     let mut sessions: Vec<Session> = (0..n_dests)
         .map(|i| {
@@ -752,86 +1024,18 @@ fn run_tx(args: &[String]) {
         })
         .collect();
 
-    #[cfg(target_os = "linux")]
-    let mut rx_batch = LinuxBatchRx::new();
-    #[cfg(target_os = "linux")]
-    let mut tx_batch = LinuxBatchTx::new();
-    #[cfg(target_os = "linux")]
-    let mut gso_tx = LinuxGsoTx::new();
-
-    let mut wire_pkts = 0u64;
-    let mut wire_bytes = 0u64;
-    let mut next_fid = 0u32;
+    let plan = TxPlan {
+        fps,
+        total_frames,
+        frame_interval_us,
+        end_us: total_frames * frame_interval_us + drain_us,
+        gso,
+    };
     let cpu0 = read_proc_cpu_ms();
     let t0 = Instant::now();
-    let end_us = total_frames * frame_interval_us + drain_us;
-
-    loop {
-        let now_us = t0.elapsed().as_micros() as u64;
-        if now_us >= end_us {
-            break;
-        }
-
-        for (si, sock) in socks.iter().enumerate() {
-            drain_rx(
-                sock,
-                true,
-                #[cfg(target_os = "linux")]
-                &mut rx_batch,
-                256,
-                |_peer, dgram| {
-                    if dgram.len() >= COMMON_HDR_LEN {
-                        sessions[si].on_datagram(now_us, dgram);
-                    }
-                },
-            );
-        }
-
-        while (next_fid as u64) < total_frames && (next_fid as u64) * frame_interval_us <= now_us {
-            let prio = if (next_fid as u64) % fps == 0 {
-                Priority::Idr
-            } else {
-                Priority::Ref
-            };
-            stamp(&mut frame_payload, next_fid);
-            for s in &mut sessions {
-                let _ = s.send_frame(now_us, next_fid, prio, &frame_payload);
-            }
-            next_fid += 1;
-        }
-
-        let mut earliest = end_us;
-        if (next_fid as u64) < total_frames {
-            earliest = earliest.min((next_fid as u64) * frame_interval_us);
-        }
-        for (si, s) in sessions.iter_mut().enumerate() {
-            s.on_timer(now_us);
-            let (p, b) = flush_session_tx(
-                s,
-                now_us,
-                &socks[si],
-                None,
-                #[cfg(target_os = "linux")]
-                &mut tx_batch,
-                #[cfg(target_os = "linux")]
-                &mut gso_tx,
-                gso,
-                &mut gso_sizes[si],
-                256,
-            );
-            wire_pkts += p;
-            wire_bytes += b;
-            if let Some(t) = s.next_timeout_us(now_us) {
-                earliest = earliest.min(t);
-            }
-        }
-
-        let now2_us = t0.elapsed().as_micros() as u64;
-        if earliest > now2_us {
-            let wait_us = (earliest - now2_us).min(5_000);
-            let _ = poll_deadline(&mut poll, &mut events, Duration::from_micros(wait_us));
-        }
-    }
+    let mut io = PollIo::new();
+    let next_fid = tx_loop(&mut io, socks, &mut sessions, &mut frame_payload, &plan);
+    let io_c = io.counters();
 
     let wall_s = t0.elapsed().as_secs_f64();
     let cpu_ms = read_proc_cpu_ms() - cpu0;
@@ -854,16 +1058,86 @@ fn run_tx(args: &[String]) {
     }
     let extra = tot_rxm + tot_pro + tot_carq;
     let ovh_pct = 100.0 * extra as f64 / tot_sent.max(1) as f64;
-    let wire_mbps = (wire_bytes as f64 * 8.0) / (secs as f64 * 1_000_000.0);
+    let wire_pkts = io_c.wire_pkts;
+    let wire_mbps = (io_c.wire_bytes as f64 * 8.0) / (secs as f64 * 1_000_000.0);
     let srtt_avg = srtt_sum / n_dests as f64;
     let rttvar_avg = rttvar_sum / n_dests as f64;
     let rss = rss_mb();
-    println!(
+    if io_c.send_errors != 0 {
+        eprintln!("wan_bench wan-tx: {} sends refused by the kernel", io_c.send_errors);
+    }
+    format!(
         "{{\"impl\":\"rust\",\"role\":\"tx\",\"dests\":{n_dests},\"frames\":{next_fid},\"pkts_sent\":{tot_sent},\"pkts_rexmit\":{tot_rxm},\"repairs_pro\":{tot_pro},\"repairs_arq\":{tot_carq},\"overhead_pct\":{ovh_pct:.4},\"wire_pkts\":{wire_pkts},\"wire_mbps\":{wire_mbps:.3},\"srtt_ms\":{srtt_avg:.3},\"rttvar_ms\":{rttvar_avg:.3},\"loss_pct\":{loss_max:.4},\"wall_s\":{wall_s:.4},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}"
-    );
+    )
 }
 
-fn run_rx(args: &[String]) {
+// ---------------------------------------------------------------------------
+// wan-rx
+// ---------------------------------------------------------------------------
+
+struct RxRun {
+    /// Arrival of the first datagram: zero of the session's clock.
+    t0: Instant,
+    /// Where feedback goes when the socket could not be connected.
+    to: Option<SocketAddr>,
+    connected: bool,
+    idle_stop: Duration,
+    max_run: Duration,
+}
+
+/// The receiver loop of `wan-rx`, entered once the first datagram has named
+/// the sender. Returns `(delivered packets, bad stamps)`.
+fn rx_loop<I: Io>(
+    io: &mut I,
+    sock: mio::net::UdpSocket,
+    rx: &mut Session,
+    log: &mut FrameLog,
+    run: &RxRun,
+) -> (u64, u64) {
+    let tok = io.add(sock, run.connected);
+    let t0 = run.t0;
+    let mut last_rx = t0;
+    let mut delivered_pkts = 0u64;
+    let mut bad_stamps = 0u64;
+
+    loop {
+        let now = Instant::now();
+        if now.saturating_duration_since(last_rx) > run.idle_stop
+            || now.saturating_duration_since(t0) > run.max_run
+        {
+            break;
+        }
+
+        io.drain(now, true, 1024, |ts, _, _, dgram| {
+            last_rx = ts;
+            if dgram.len() >= COMMON_HDR_LEN {
+                rx.on_datagram(us_since(ts, t0), dgram);
+            }
+        });
+
+        let cur_us = us_since(Instant::now(), t0);
+        rx.on_timer(cur_us);
+
+        while let Some(ok) = rx.recv_packet_with(cur_us, |m, data| log.note(&m, data, cur_us)) {
+            delivered_pkts += 1;
+            if !ok {
+                bad_stamps += 1;
+            }
+        }
+
+        flush_dgrams(io, tok, run.to, limited(rx, cur_us, 64));
+        io.kick();
+
+        let wait_us = rx
+            .next_timeout_us(cur_us)
+            .map(|t| t.saturating_sub(cur_us).min(5_000))
+            .unwrap_or(5_000);
+        io.wait(Duration::from_micros(wait_us));
+    }
+    (delivered_pkts, bad_stamps)
+}
+
+fn run_rx(args: &[String]) -> String {
     let listen_str = arg_str(args, "--listen", "0.0.0.0:9500");
     let rate_mbps = arg_f64(args, "--rate-mbps", 80.0);
     let fps = arg_u64(args, "--fps", 24);
@@ -884,11 +1158,6 @@ fn run_rx(args: &[String]) {
     let expected_frags_default = frame_bytes.div_ceil(MTU) as u16;
 
     let mut sock = bind_udp(listen_addr);
-    let mut poll = Poll::new().unwrap();
-    let mut events = Events::with_capacity(16);
-    poll.registry()
-        .register(&mut sock, Token(1), Interest::READABLE)
-        .unwrap();
 
     let mut rx = Session::new(SessionConfig {
         local_conn_id: conn_id,
@@ -911,159 +1180,142 @@ fn run_rx(args: &[String]) {
         rx.seed_rtt_us(rtt_ms * 1_000);
     }
 
-    #[cfg(target_os = "linux")]
-    let mut rx_batch = LinuxBatchRx::new();
-    #[cfg(target_os = "linux")]
-    let mut tx_batch = LinuxBatchTx::new();
-    #[cfg(target_os = "linux")]
-    let mut gso_tx = LinuxGsoTx::new();
-    let mut rx_gso_cur = 0i32;
-
-    let mut frame_got = vec![0u16; total_frames];
-    let mut frame_exp = vec![expected_frags_default; total_frames];
-    let mut frame_sender_ts = vec![0u32; total_frames];
-    let mut frame_done_us = vec![0u64; total_frames];
+    let mut log = FrameLog::new(total_frames, expected_frags_default);
     let mut bad_stamps = 0u64;
     let mut delivered_pkts = 0u64;
-    let mut peer_addr: Option<SocketAddr> = None;
-    let mut connected = false;
-    let mut first_rx: Option<Instant> = None;
-    let mut last_rx = Instant::now();
-    let mut cpu0 = 0.0;
-    let t_start = Instant::now();
-    let idle_stop = Duration::from_millis(latency_ms + 900);
+    let mut cpu_ms = 0.0;
 
-    loop {
-        if let Some(t0) = first_rx {
-            if last_rx.elapsed() > idle_stop {
-                break;
-            }
-            if t0.elapsed() > Duration::from_secs(secs + 6) {
-                break;
-            }
-        } else if t_start.elapsed() > Duration::from_secs(wait_s) {
-            break;
+    // The first datagram names the sender; the socket is then connected to
+    // it, so the kernel filters by source and the loop receives without
+    // addresses.
+    let mut first = [0u8; DGRAM_CAP];
+    if let Some((n, peer, t0)) = wait_first(&mut sock, Duration::from_secs(wait_s), &mut first) {
+        let cpu0 = read_proc_cpu_ms();
+        let connected = sock.connect(peer).is_ok();
+        if n >= COMMON_HDR_LEN {
+            rx.on_datagram(0, &mut first[..n]);
         }
-
-        drain_rx(
-            &sock,
+        let run = RxRun {
+            t0,
+            to: if connected { None } else { Some(peer) },
             connected,
-            #[cfg(target_os = "linux")]
-            &mut rx_batch,
-            1024,
-            |peer, dgram| {
-                let now = Instant::now();
-                let t0 = *first_rx.get_or_insert_with(|| {
-                    cpu0 = read_proc_cpu_ms();
-                    now
-                });
-                last_rx = now;
-                if peer_addr.is_none() {
-                    peer_addr = Some(peer);
-                    connected = sock.connect(peer).is_ok();
-                }
-                if dgram.len() >= COMMON_HDR_LEN {
-                    rx.on_datagram(now.duration_since(t0).as_micros() as u64, dgram);
-                }
-            },
-        );
-
-        if let Some(t0) = first_rx {
-            let cur_us = t0.elapsed().as_micros() as u64;
-            rx.on_timer(cur_us);
-
-            while let Some((fid, fcnt, sts, ok)) = rx.recv_packet_with(cur_us, |m, data| {
-                let ok = check_stamp(m.frame_id, m.frag_idx, data);
-                (m.frame_id, m.frag_count, m.sender_ts_us, ok)
-            }) {
-                delivered_pkts += 1;
-                if !ok {
-                    bad_stamps += 1;
-                }
-                let fidx = fid as usize;
-                if fidx < total_frames {
-                    frame_exp[fidx] = fcnt;
-                    frame_got[fidx] += 1;
-                    frame_sender_ts[fidx] = sts;
-                    frame_done_us[fidx] = cur_us;
-                }
-            }
-
-            if let Some(peer) = peer_addr {
-                let _ = flush_session_tx(
-                    &mut rx,
-                    cur_us,
-                    &sock,
-                    if connected { None } else { Some(peer) },
-                    #[cfg(target_os = "linux")]
-                    &mut tx_batch,
-                    #[cfg(target_os = "linux")]
-                    &mut gso_tx,
-                    false,
-                    &mut rx_gso_cur,
-                    64,
-                );
-            }
-
-            let wait_us = rx
-                .next_timeout_us(cur_us)
-                .map(|t| t.saturating_sub(cur_us).min(5_000))
-                .unwrap_or(5_000);
-            if wait_us > 0 {
-                let _ = poll_deadline(&mut poll, &mut events, Duration::from_micros(wait_us));
-            }
-        } else {
-            let _ = poll_deadline(&mut poll, &mut events, Duration::from_millis(5));
-        }
+            idle_stop: Duration::from_millis(latency_ms + 900),
+            max_run: Duration::from_secs(secs + 6),
+        };
+        (delivered_pkts, bad_stamps) =
+            rx_loop(&mut PollIo::new(), sock, &mut rx, &mut log, &run);
+        cpu_ms = read_proc_cpu_ms() - cpu0;
     }
 
-    let cpu_ms = if first_rx.is_some() {
-        read_proc_cpu_ms() - cpu0
-    } else {
-        0.0
-    };
-
-    let mut frames_ok = 0u64;
-    let mut deltas = Vec::with_capacity(total_frames);
-    let mut min_delta = i64::MAX;
-    for f in 0..total_frames {
-        if frame_got[f] == frame_exp[f] && frame_exp[f] > 0 {
-            frames_ok += 1;
-            let d = frame_done_us[f] as i64 - frame_sender_ts[f] as i64;
-            deltas.push(d);
-            min_delta = min_delta.min(d);
-        }
-    }
-    let mut jitters: Vec<u64> = deltas
-        .into_iter()
-        .map(|d| (d - min_delta).max(0) as u64)
-        .collect();
-    jitters.sort_unstable();
-    let p50 = jitters.get(jitters.len() / 2).copied().unwrap_or(0) as f64 / 1000.0;
-    let p95 = jitters
-        .get((jitters.len() * 95) / 100)
-        .copied()
-        .unwrap_or(0) as f64
-        / 1000.0;
-    let p99 = jitters
-        .get((jitters.len() * 99) / 100)
-        .copied()
-        .unwrap_or(0) as f64
-        / 1000.0;
-    let pmax = jitters.last().copied().unwrap_or(0) as f64 / 1000.0;
+    let mut jitters = Vec::with_capacity(total_frames);
+    let frames_ok = log.summarize(&mut jitters);
+    let (p50, p95, p99, pmax) = percentiles_ms(&mut jitters);
 
     let sr = rx.stats();
     let frames_bad = (total_frames as u64).saturating_sub(frames_ok);
     let srtt_ms = sr.srtt_us as f64 / 1000.0;
     let rttvar_ms = sr.rttvar_us as f64 / 1000.0;
     let rss = rss_mb();
-    println!(
+    format!(
         "{{\"impl\":\"rust\",\"role\":\"rx\",\"frames_total\":{total_frames},\"frames_ok\":{frames_ok},\"frames_bad\":{frames_bad},\"bad_stamps\":{bad_stamps},\"delivered_pkts\":{delivered_pkts},\"pkts_recv\":{},\"pkts_fec_recovered\":{},\"pkts_dropped\":{},\"tail_naks\":{},\"srtt_ms\":{srtt_ms:.3},\"rttvar_ms\":{rttvar_ms:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}",
         sr.pkts_recv, sr.pkts_fec_recovered, sr.pkts_dropped, sr.tail_naks_triggered
-    );
+    )
 }
 
-fn run_relay(args: &[String]) {
+// ---------------------------------------------------------------------------
+// wan-relay
+// ---------------------------------------------------------------------------
+
+struct RelayRun {
+    t0: Instant,
+    to_in: Option<SocketAddr>,
+    in_connected: bool,
+    idle_stop: Duration,
+    max_run: Duration,
+    gso: bool,
+}
+
+/// The cut-through loop of `wan-relay`: token 0 is the ingress socket,
+/// token 1 the egress socket. Returns the number of units forwarded.
+fn relay_loop<I: Io>(
+    io: &mut I,
+    sock_in: mio::net::UdpSocket,
+    sock_out: mio::net::UdpSocket,
+    in_sess: &mut Session,
+    out_sess: &mut Session,
+    run: &RelayRun,
+) -> u64 {
+    let tok_in = io.add(sock_in, run.in_connected);
+    let tok_out = io.add(sock_out, true);
+    let t0 = run.t0;
+    let mut last_rx = t0;
+    let mut forwarded = 0u64;
+    let mut carry = Carry::new();
+
+    loop {
+        let now = Instant::now();
+        if now.saturating_duration_since(last_rx) > run.idle_stop
+            || now.saturating_duration_since(t0) > run.max_run
+        {
+            break;
+        }
+
+        io.drain(now, true, 1024, |ts, tok, _, dgram| {
+            if tok == tok_in {
+                last_rx = ts;
+                in_sess.on_datagram(us_since(ts, t0), dgram);
+            } else {
+                out_sess.on_datagram(us_since(ts, t0), dgram);
+            }
+        });
+
+        let cur_us = us_since(Instant::now(), t0);
+        in_sess.on_timer(cur_us);
+        out_sess.on_timer(cur_us);
+
+        // Each unit is copied once, from the ingress session's receive slab
+        // into the egress session's send slab. `send_unit_shared` would not
+        // remove that copy here: a unit only exists as a borrow of the
+        // receive slab, so it would first have to be copied into a shared
+        // buffer, and with a single next hop nothing shares it.
+        while in_sess
+            .recv_packet_with(cur_us, |m, data| {
+                let _ = out_sess.send_unit(
+                    cur_us,
+                    m.frame_id,
+                    m.frag_idx,
+                    m.frag_count,
+                    m.priority,
+                    data,
+                );
+            })
+            .is_some()
+        {
+            forwarded += 1;
+        }
+
+        flush_dgrams(io, tok_in, run.to_in, limited(in_sess, cur_us, 64));
+        io.kick();
+        if run.gso {
+            flush_trains(io, tok_out, &mut carry, limited(out_sess, cur_us, 256));
+        } else {
+            flush_dgrams(io, tok_out, None, limited(out_sess, cur_us, 256));
+            io.kick();
+        }
+
+        let mut earliest = cur_us + 5_000;
+        if let Some(t) = in_sess.next_timeout_us(cur_us) {
+            earliest = earliest.min(t);
+        }
+        if let Some(t) = out_sess.next_timeout_us(cur_us) {
+            earliest = earliest.min(t);
+        }
+        io.wait(Duration::from_micros(earliest.saturating_sub(cur_us)));
+    }
+    forwarded
+}
+
+fn run_relay(args: &[String]) -> String {
     let listen_addr: SocketAddr = arg_str(args, "--listen", "0.0.0.0:9500").parse().unwrap();
     let dest_addr: SocketAddr = arg_str(args, "--dest", "127.0.0.1:9501").parse().unwrap();
     let secs = arg_u64(args, "--secs", 10);
@@ -1073,19 +1325,11 @@ fn run_relay(args: &[String]) {
     let rtt_in_ms = arg_u64(args, "--rtt-in-ms", 0);
     let rtt_out_ms = arg_u64(args, "--rtt-out-ms", 0);
     let encrypt = arg_u64(args, "--encrypt", 0) != 0;
-    let gso = arg_u64(args, "--gso", 0) != 0;
+    let gso = arg_u64(args, "--gso", 0) != 0 && cfg!(target_os = "linux");
 
     let mut sock_in = bind_udp(listen_addr);
-    let mut sock_out = bind_udp("0.0.0.0:0".parse().unwrap());
+    let sock_out = bind_udp("0.0.0.0:0".parse().unwrap());
     sock_out.connect(dest_addr).expect("connect relay out");
-    let mut poll = Poll::new().unwrap();
-    let mut events = Events::with_capacity(16);
-    poll.registry()
-        .register(&mut sock_in, Token(1), Interest::READABLE)
-        .unwrap();
-    poll.registry()
-        .register(&mut sock_out, Token(2), Interest::READABLE)
-        .unwrap();
 
     let mut in_sess = Session::new(SessionConfig {
         local_conn_id: 2,
@@ -1126,145 +1370,181 @@ fn run_relay(args: &[String]) {
         out_sess.seed_rtt_us(rtt_out_ms * 1_000);
     }
 
-    #[cfg(target_os = "linux")]
-    let mut rx_batch = LinuxBatchRx::new();
-    #[cfg(target_os = "linux")]
-    let mut tx_batch = LinuxBatchTx::new();
-    #[cfg(target_os = "linux")]
-    let mut gso_tx = LinuxGsoTx::new();
-    let mut in_gso_cur = 0i32;
-    let mut out_gso_cur = 0i32;
-
-    let mut src_addr: Option<SocketAddr> = None;
-    let mut in_connected = false;
-    let mut first_rx: Option<Instant> = None;
-    let mut last_rx = Instant::now();
     let mut forwarded = 0u64;
-    let mut cpu0 = 0.0;
-    let t_start = Instant::now();
-
-    loop {
-        if let Some(t0) = first_rx {
-            if last_rx.elapsed() > Duration::from_millis(latency_out_ms + 1200) {
-                break;
-            }
-            if t0.elapsed() > Duration::from_secs(secs + 8) {
-                break;
-            }
-        } else if t_start.elapsed() > Duration::from_secs(wait_s) {
-            break;
-        }
-
-        drain_rx(
-            &sock_in,
+    let mut cpu_ms = 0.0;
+    let mut first = [0u8; DGRAM_CAP];
+    if let Some((n, src, t0)) = wait_first(&mut sock_in, Duration::from_secs(wait_s), &mut first) {
+        let cpu0 = read_proc_cpu_ms();
+        let in_connected = sock_in.connect(src).is_ok();
+        in_sess.on_datagram(0, &mut first[..n]);
+        let run = RelayRun {
+            t0,
+            to_in: if in_connected { None } else { Some(src) },
             in_connected,
-            #[cfg(target_os = "linux")]
-            &mut rx_batch,
-            1024,
-            |peer, dgram| {
-                let now = Instant::now();
-                let t0 = *first_rx.get_or_insert_with(|| {
-                    cpu0 = read_proc_cpu_ms();
-                    now
-                });
-                last_rx = now;
-                if src_addr.is_none() {
-                    src_addr = Some(peer);
-                    in_connected = sock_in.connect(peer).is_ok();
-                }
-                in_sess.on_datagram(now.duration_since(t0).as_micros() as u64, dgram);
-            },
+            idle_stop: Duration::from_millis(latency_out_ms + 1200),
+            max_run: Duration::from_secs(secs + 8),
+            gso,
+        };
+        forwarded = relay_loop(
+            &mut PollIo::new(),
+            sock_in,
+            sock_out,
+            &mut in_sess,
+            &mut out_sess,
+            &run,
         );
-        drain_rx(
-            &sock_out,
-            true,
-            #[cfg(target_os = "linux")]
-            &mut rx_batch,
-            512,
-            |_peer, dgram| {
-                if let Some(t0) = first_rx {
-                    out_sess.on_datagram(t0.elapsed().as_micros() as u64, dgram);
-                }
-            },
-        );
-
-        if let Some(t0) = first_rx {
-            let cur_us = t0.elapsed().as_micros() as u64;
-            in_sess.on_timer(cur_us);
-            out_sess.on_timer(cur_us);
-
-            while in_sess
-                .recv_packet_with(cur_us, |m, data| {
-                    let _ = out_sess.send_unit(
-                        cur_us,
-                        m.frame_id,
-                        m.frag_idx,
-                        m.frag_count,
-                        m.priority,
-                        data,
-                    );
-                })
-                .is_some()
-            {
-                forwarded += 1;
-            }
-
-            if let Some(src) = src_addr {
-                let _ = flush_session_tx(
-                    &mut in_sess,
-                    cur_us,
-                    &sock_in,
-                    if in_connected { None } else { Some(src) },
-                    #[cfg(target_os = "linux")]
-                    &mut tx_batch,
-                    #[cfg(target_os = "linux")]
-                    &mut gso_tx,
-                    false,
-                    &mut in_gso_cur,
-                    64,
-                );
-            }
-            let _ = flush_session_tx(
-                &mut out_sess,
-                cur_us,
-                &sock_out,
-                None,
-                #[cfg(target_os = "linux")]
-                &mut tx_batch,
-                #[cfg(target_os = "linux")]
-                &mut gso_tx,
-                gso,
-                &mut out_gso_cur,
-                256,
-            );
-
-            let mut earliest = cur_us + 5_000;
-            if let Some(t) = in_sess.next_timeout_us(cur_us) {
-                earliest = earliest.min(t);
-            }
-            if let Some(t) = out_sess.next_timeout_us(cur_us) {
-                earliest = earliest.min(t);
-            }
-            if earliest > cur_us {
-                let _ = poll_deadline(&mut poll, &mut events, Duration::from_micros(earliest - cur_us));
-            }
-        } else {
-            let _ = poll_deadline(&mut poll, &mut events, Duration::from_millis(5));
-        }
+        cpu_ms = read_proc_cpu_ms() - cpu0;
     }
 
-    let cpu_ms = if first_rx.is_some() {
-        read_proc_cpu_ms() - cpu0
-    } else {
-        0.0
-    };
     let si = in_sess.stats();
     let so = out_sess.stats();
     let rss = rss_mb();
-    println!(
+    format!(
         "{{\"impl\":\"rust\",\"role\":\"relay\",\"forwarded\":{forwarded},\"in_fec_rec\":{},\"in_drop\":{},\"out_rxm\":{},\"out_pro\":{},\"out_carq\":{},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}",
         si.pkts_fec_recovered, si.pkts_dropped, so.pkts_rexmit, so.repairs_proactive_sent, so.repairs_coded_arq_sent
-    );
+    )
+}
+
+// ---------------------------------------------------------------------------
+// wan-swarm-tx
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct GroupSpec {
+    ip: String,
+    base_port: u16,
+    streams: usize,
+    rtt_ms: u64,
+    lat_ms: u64,
+}
+
+/// One destination group of a swarm sender thread.
+struct TxGroup {
+    sessions: Vec<Session>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SwarmTxRes {
+    sent: u64,
+    rexmit: u64,
+    pro: u64,
+    carq: u64,
+    wire_pkts: u64,
+    wire_bytes: u64,
+    send_errors: u64,
+}
+
+/// The loop of one `wan-swarm-tx` thread. Token `gi` is group `gi`'s
+/// connected socket; everything here belongs to the calling thread.
+fn swarm_tx_loop<I: Io>(
+    io: &mut I,
+    socks: Vec<mio::net::UdpSocket>,
+    groups: &mut [TxGroup],
+    frame_payload: &mut [u8],
+    plan: &TxPlan,
+    conn_offset: usize,
+) {
+    for s in socks {
+        io.add(s, true);
+    }
+    let mut carry = Carry::new();
+    let mut next_fid = 0u32;
+    let t0 = Instant::now();
+
+    loop {
+        let now = Instant::now();
+        let now_us = us_since(now, t0);
+        if now_us >= plan.end_us {
+            break;
+        }
+
+        io.drain(now, false, 512, |_, tok, _, dgram| {
+            if dgram.len() >= COMMON_HDR_LEN {
+                if let Some(cid) = CommonHeader::peek_conn_id(dgram) {
+                    if cid >= 1 && (cid & 1) == 1 {
+                        let idx = ((cid - 1) >> 1) as usize;
+                        let g = &mut groups[tok];
+                        if idx >= conn_offset && idx - conn_offset < g.sessions.len() {
+                            g.sessions[idx - conn_offset].on_datagram(now_us, dgram);
+                        }
+                    }
+                }
+            }
+        });
+
+        while (next_fid as u64) < plan.total_frames
+            && (next_fid as u64) * plan.frame_interval_us <= now_us
+        {
+            let prio = if (next_fid as u64) % plan.fps == 0 {
+                Priority::Idr
+            } else {
+                Priority::Ref
+            };
+            stamp(frame_payload, next_fid);
+            for g in groups.iter_mut() {
+                for s in g.sessions.iter_mut() {
+                    let _ = s.send_frame(now_us, next_fid, prio, frame_payload);
+                }
+            }
+            next_fid += 1;
+        }
+
+        let mut earliest = plan.end_us;
+        if (next_fid as u64) < plan.total_frames {
+            earliest = earliest.min((next_fid as u64) * plan.frame_interval_us);
+        }
+        for (gi, g) in groups.iter_mut().enumerate() {
+            {
+                // Walks the group's sessions: runs each one's timers and
+                // yields up to 64 of its datagrams.
+                let sessions = &mut g.sessions;
+                let earliest = &mut earliest;
+                let mut k = 0usize;
+                let mut rem = 0usize;
+                let mut open = false;
+                let produce = |out: &mut [u8]| -> Option<usize> {
+                    loop {
+                        if !open {
+                            if k == sessions.len() {
+                                return None;
+                            }
+                            sessions[k].on_timer(now_us);
+                            rem = 64;
+                            open = true;
+                        }
+                        if rem > 0 {
+                            if let Some((_, w)) = sessions[k].poll_transmit(now_us, out) {
+                                rem -= 1;
+                                return Some(w);
+                            }
+                        }
+                        if let Some(t) = sessions[k].next_timeout_us(now_us) {
+                            *earliest = (*earliest).min(t);
+                        }
+                        open = false;
+                        k += 1;
+                    }
+                };
+                if plan.gso {
+                    // Cross-stream GSO trains.
+                    flush_trains(io, gi, &mut carry, produce);
+                } else {
+                    // Cross-stream connected sendmmsg(64) batching!
+                    flush_dgrams(io, gi, None, produce);
+                    io.kick();
+                }
+            }
+            if io.blocked() {
+                // A refused send ended the walk early: the sessions it did
+                // not reach are looked at next turn.
+                earliest = earliest.min(now_us);
+            }
+        }
+
+        let now2_us = us_since(Instant::now(), t0);
+        let wait_us = earliest.saturating_sub(now2_us).min(2_000);
+        io.wait(Duration::from_micros(wait_us));
+    }
 }
 
 /// High-concurrency multi-core TX swarm (`wan-swarm-tx`):
@@ -1272,7 +1552,11 @@ fn run_relay(args: &[String]) {
 /// Each of `W` threads connects 1 UDP socket per destination group `(IP, BASE_PORT + wid)`,
 /// multiplexes `STREAMS / W` encrypted `Session`s by `conn_id` (`1 + 2*k -> 2 + 2*k`),
 /// and uses cross-stream Linux `UDP_SEGMENT` GSO (or connected `sendmmsg(64)`).
-fn run_swarm_tx(args: &[String]) {
+///
+/// Threads share nothing while they run: each owns its sockets, sessions,
+/// datapath and counters (locals of the thread), and hands its totals back
+/// through `join`.
+fn run_swarm_tx(args: &[String]) -> String {
     let dests_str = arg_str(args, "--dests", "127.0.0.1:10100:16");
     let workers = arg_u64(args, "--workers", 4).max(1) as usize;
     let rate_mbps = arg_f64(args, "--rate-mbps", 10.0);
@@ -1285,17 +1569,9 @@ fn run_swarm_tx(args: &[String]) {
     let mode = parse_mode(&arg_str(args, "--mode", "tsbpd"));
     let fec = parse_fec(&arg_str(args, "--fec", "adaptive"));
     let encrypt = arg_u64(args, "--encrypt", 1) != 0;
-    let gso = arg_u64(args, "--gso", 0) != 0;
+    let gso = arg_u64(args, "--gso", 0) != 0 && cfg!(target_os = "linux");
     let conn_offset = arg_u64(args, "--conn-offset", 0) as usize;
 
-    #[derive(Clone)]
-    struct GroupSpec {
-        ip: String,
-        base_port: u16,
-        streams: usize,
-        rtt_ms: u64,
-        lat_ms: u64,
-    }
     let mut groups = Vec::new();
     for raw in dests_str.split(',') {
         let p: Vec<&str> = raw.trim().split(':').collect();
@@ -1315,31 +1591,34 @@ fn run_swarm_tx(args: &[String]) {
     let frame_bytes = ((rate_mbps * 1_000_000.0 / 8.0) / fps as f64).round() as usize;
     let total_frames = secs * fps;
     let drain_us = max_lat_ms * 1_000 + max_rtt_ms * 2_000 + 400_000;
-    let end_us = total_frames * frame_interval_us + drain_us;
+    let plan = TxPlan {
+        fps,
+        total_frames,
+        frame_interval_us,
+        end_us: total_frames * frame_interval_us + drain_us,
+        gso,
+    };
 
     let cpu0 = read_proc_cpu_ms();
     let t0_all = Instant::now();
 
-    let worker_res: Vec<(u64, u64, u64, u64, u64, u64)> = std::thread::scope(|sc| {
+    let worker_res: Vec<SwarmTxRes> = std::thread::scope(|sc| {
         let mut handles = Vec::with_capacity(workers);
         for wid in 0..workers {
-            let groups = groups.clone();
+            let specs = groups.clone();
+            let plan = &plan;
             handles.push(sc.spawn(move || {
                 let mut frame_payload: Vec<u8> = (0..frame_bytes)
                     .map(|i| ((i * 37 + i / 7) % 251) as u8)
                     .collect();
-                let mut poll = Poll::new().unwrap();
-                let mut events = Events::with_capacity(16);
-                let mut socks = Vec::with_capacity(groups.len());
-                let mut gso_cur = vec![0i32; groups.len()];
-                let mut sess_by_grp: Vec<Vec<Session>> = Vec::with_capacity(groups.len());
+                let mut socks = Vec::with_capacity(specs.len());
+                let mut tx_groups: Vec<TxGroup> = Vec::with_capacity(specs.len());
 
-                for (gi, g) in groups.iter().enumerate() {
+                for g in &specs {
                     let per_w = g.streams / workers + usize::from(wid < (g.streams % workers));
                     let dest: SocketAddr = format!("{}:{}", g.ip, g.base_port + wid as u16).parse().unwrap();
-                    let mut sock = bind_udp("0.0.0.0:0".parse().unwrap());
+                    let sock = bind_udp("0.0.0.0:0".parse().unwrap());
                     sock.connect(dest).expect("connect swarm tx");
-                    poll.registry().register(&mut sock, Token(gi + 1), Interest::READABLE).unwrap();
                     socks.push(sock);
                     let mut gs = Vec::with_capacity(per_w);
                     for k in 0..per_w {
@@ -1365,133 +1644,29 @@ fn run_swarm_tx(args: &[String]) {
                         if g.rtt_ms > 0 { s.seed_rtt_us(g.rtt_ms * 1_000); }
                         gs.push(s);
                     }
-                    sess_by_grp.push(gs);
+                    tx_groups.push(TxGroup { sessions: gs });
                 }
 
-                #[cfg(target_os = "linux")]
-                let mut rx_batch = LinuxBatchRx::new();
-                #[cfg(target_os = "linux")]
-                let mut tx_batch = LinuxBatchTx::new();
-                #[cfg(target_os = "linux")]
-                let mut gso_tx = LinuxGsoTx::new();
+                let mut io = PollIo::new();
+                swarm_tx_loop(&mut io, socks, &mut tx_groups, &mut frame_payload, plan, conn_offset);
+                let io_c = io.counters();
 
-                let mut wire_pkts = 0u64;
-                let mut wire_bytes = 0u64;
-                let mut next_fid = 0u32;
-                let t0 = Instant::now();
-
-                loop {
-                    let now_us = t0.elapsed().as_micros() as u64;
-                    if now_us >= end_us { break; }
-
-                    for (gi, sock) in socks.iter().enumerate() {
-                        let gs = &mut sess_by_grp[gi];
-                        drain_rx(
-                            sock,
-                            true,
-                            #[cfg(target_os = "linux")]
-                            &mut rx_batch,
-                            512,
-                            |_peer, dgram| {
-                                if dgram.len() >= COMMON_HDR_LEN {
-                                    if let Some(cid) = CommonHeader::peek_conn_id(dgram) {
-                                        if cid >= 1 && (cid & 1) == 1 {
-                                            let idx = ((cid - 1) >> 1) as usize;
-                                            if idx >= conn_offset && idx - conn_offset < gs.len() {
-                                                gs[idx - conn_offset].on_datagram(now_us, dgram);
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                        );
-                    }
-
-                    while (next_fid as u64) < total_frames && (next_fid as u64) * frame_interval_us <= now_us {
-                        let prio = if (next_fid as u64) % fps == 0 { Priority::Idr } else { Priority::Ref };
-                        stamp(&mut frame_payload, next_fid);
-                        for gs in &mut sess_by_grp {
-                            for s in gs.iter_mut() {
-                                let _ = s.send_frame(now_us, next_fid, prio, &frame_payload);
-                            }
-                        }
-                        next_fid += 1;
-                    }
-
-                    let mut earliest = end_us;
-                    if (next_fid as u64) < total_frames {
-                        earliest = earliest.min((next_fid as u64) * frame_interval_us);
-                    }
-                    for (gi, gs) in sess_by_grp.iter_mut().enumerate() {
-                        #[cfg(target_os = "linux")]
-                        if gso {
-                            let (p, b) = gso_tx.flush_group(gs, now_us, &socks[gi], &mut gso_cur[gi], 64);
-                            wire_pkts += p;
-                            wire_bytes += b;
-                        } else {
-                            // Cross-stream connected sendmmsg(64) batching!
-                            for s in gs.iter_mut() {
-                                s.on_timer(now_us);
-                                let mut rem = 64usize;
-                                while rem > 0 {
-                                    if tx_batch.count >= 64 {
-                                        let (p, b) = tx_batch.flush_connected(&socks[gi]);
-                                        wire_pkts += p;
-                                        wire_bytes += b;
-                                        if p < 64 { break; }
-                                    }
-                                    let Some(slot) = tx_batch.slot_mut() else { break; };
-                                    if let Some((_, wlen)) = s.poll_transmit(now_us, slot) {
-                                        let i = tx_batch.count;
-                                        tx_batch.lens[i] = wlen;
-                                        tx_batch.count += 1;
-                                        rem -= 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                            if tx_batch.count > 0 {
-                                let (p, b) = tx_batch.flush_connected(&socks[gi]);
-                                wire_pkts += p;
-                                wire_bytes += b;
-                            }
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        for s in gs.iter_mut() {
-                            s.on_timer(now_us);
-                            let (p, b) = flush_session_tx(s, now_us, &socks[gi], None, gso, &mut gso_cur[gi], 64);
-                            wire_pkts += p;
-                            wire_bytes += b;
-                        }
-                        for s in gs.iter() {
-                            if let Some(t) = s.next_timeout_us(now_us) {
-                                earliest = earliest.min(t);
-                            }
-                        }
-                    }
-
-                    let now2_us = t0.elapsed().as_micros() as u64;
-                    if earliest > now2_us {
-                        let wait_us = (earliest - now2_us).min(2_000);
-                        let _ = poll_deadline(&mut poll, &mut events, Duration::from_micros(wait_us));
-                    }
-                }
-
-                let mut sent = 0u64;
-                let mut rxm = 0u64;
-                let mut pro = 0u64;
-                let mut carq = 0u64;
-                for gs in &sess_by_grp {
-                    for s in gs {
+                let mut res = SwarmTxRes {
+                    wire_pkts: io_c.wire_pkts,
+                    wire_bytes: io_c.wire_bytes,
+                    send_errors: io_c.send_errors,
+                    ..SwarmTxRes::default()
+                };
+                for g in &tx_groups {
+                    for s in &g.sessions {
                         let st = s.stats();
-                        sent += st.pkts_sent;
-                        rxm += st.pkts_rexmit;
-                        pro += st.repairs_proactive_sent;
-                        carq += st.repairs_coded_arq_sent;
+                        res.sent += st.pkts_sent;
+                        res.rexmit += st.pkts_rexmit;
+                        res.pro += st.repairs_proactive_sent;
+                        res.carq += st.repairs_coded_arq_sent;
                     }
                 }
-                (sent, rxm, pro, carq, wire_pkts, wire_bytes)
+                res
             }));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1500,21 +1675,128 @@ fn run_swarm_tx(args: &[String]) {
     let wall_s = t0_all.elapsed().as_secs_f64();
     let cpu_ms = read_proc_cpu_ms() - cpu0;
     let rss = rss_mb();
-    let (mut sent, mut rxm, mut pro, mut carq, mut wpkts, mut wbytes) = (0, 0, 0, 0, 0, 0);
-    for (a, b, c, d, e, f) in worker_res {
-        sent += a; rxm += b; pro += c; carq += d; wpkts += e; wbytes += f;
+    let mut tot = SwarmTxRes::default();
+    for r in worker_res {
+        tot.sent += r.sent;
+        tot.rexmit += r.rexmit;
+        tot.pro += r.pro;
+        tot.carq += r.carq;
+        tot.wire_pkts += r.wire_pkts;
+        tot.wire_bytes += r.wire_bytes;
+        tot.send_errors += r.send_errors;
     }
+    if tot.send_errors != 0 {
+        eprintln!("wan_bench wan-swarm-tx: {} sends refused by the kernel", tot.send_errors);
+    }
+    let (sent, rxm, pro, carq, wpkts) = (tot.sent, tot.rexmit, tot.pro, tot.carq, tot.wire_pkts);
     let ovh_pct = 100.0 * (rxm + pro + carq) as f64 / sent.max(1) as f64;
-    let wire_mbps = (wbytes as f64 * 8.0) / (secs as f64 * 1_000_000.0);
-    println!(
+    let wire_mbps = (tot.wire_bytes as f64 * 8.0) / (secs as f64 * 1_000_000.0);
+    format!(
         "{{\"impl\":\"rust\",\"role\":\"swarm-tx\",\"streams\":{total_streams},\"workers\":{workers},\"pkts_sent\":{sent},\"pkts_rexmit\":{rxm},\"repairs_pro\":{pro},\"repairs_arq\":{carq},\"overhead_pct\":{ovh_pct:.4},\"wire_pkts\":{wpkts},\"wire_mbps\":{wire_mbps:.3},\"wall_s\":{wall_s:.4},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}"
-    );
+    )
+}
+
+// ---------------------------------------------------------------------------
+// wan-swarm-rx
+// ---------------------------------------------------------------------------
+
+struct SwarmRxRun {
+    wait: Duration,
+    idle_stop: Duration,
+    max_run: Duration,
+}
+
+/// The loop of one `wan-swarm-rx` thread: one unconnected socket, sessions
+/// found by connection id. Returns the number of bad stamps.
+fn swarm_rx_loop<I: Io>(
+    io: &mut I,
+    sock: mio::net::UdpSocket,
+    sessions: &mut [Session],
+    logs: &mut [FrameLog],
+    run: &SwarmRxRun,
+) -> u64 {
+    let tok = io.add(sock, false);
+    let per_w = sessions.len();
+    let mut peers: Vec<Option<SocketAddr>> = vec![None; per_w];
+    let mut dirty: Vec<bool> = vec![false; per_w];
+    let mut due_us: Vec<u64> = vec![0; per_w];
+    let mut bad_stamps = 0u64;
+    let mut first_rx: Option<Instant> = None;
+    let t_start = Instant::now();
+    let mut last_rx = t_start;
+
+    loop {
+        let now = Instant::now();
+        if let Some(t0) = first_rx {
+            if now.saturating_duration_since(last_rx) > run.idle_stop
+                || now.saturating_duration_since(t0) > run.max_run
+            {
+                break;
+            }
+        } else if now.saturating_duration_since(t_start) > run.wait {
+            break;
+        }
+
+        io.drain(now, true, 1024, |ts, _, peer, dgram| {
+            if dgram.len() >= COMMON_HDR_LEN {
+                if let Some(cid) = CommonHeader::peek_conn_id(dgram) {
+                    if cid >= 2 && (cid & 1) == 0 {
+                        let k = ((cid - 2) >> 1) as usize;
+                        if k < per_w {
+                            let t0 = *first_rx.get_or_insert(ts);
+                            last_rx = ts;
+                            if peer.is_some() {
+                                peers[k] = peer;
+                            }
+                            sessions[k].on_datagram(us_since(ts, t0), dgram);
+                            dirty[k] = true;
+                        }
+                    }
+                }
+            }
+        });
+
+        let Some(t0) = first_rx else {
+            io.wait(Duration::from_millis(5));
+            continue;
+        };
+        let cur_us = us_since(Instant::now(), t0);
+        let mut earliest = cur_us + 2_000;
+        for k in 0..per_w {
+            let Some(peer) = peers[k] else { continue };
+            if !dirty[k] && cur_us < due_us[k] {
+                earliest = earliest.min(due_us[k]);
+                continue;
+            }
+            dirty[k] = false;
+            let rx = &mut sessions[k];
+            rx.on_timer(cur_us);
+            let log = &mut logs[k];
+            while let Some(ok) = rx.recv_packet_with(cur_us, |m, data| log.note(&m, data, cur_us)) {
+                if !ok {
+                    bad_stamps += 1;
+                }
+            }
+            flush_dgrams(io, tok, Some(peer), limited(rx, cur_us, 32));
+            io.kick();
+            let next_d = rx.next_timeout_us(cur_us).unwrap_or(cur_us + 2_000);
+            due_us[k] = next_d;
+            earliest = earliest.min(next_d);
+        }
+        let now2_us = us_since(Instant::now(), t0);
+        let wait_us = earliest.saturating_sub(now2_us).min(2_000);
+        io.wait(Duration::from_micros(wait_us));
+    }
+    bad_stamps
 }
 
 /// High-concurrency multi-core RX swarm (`wan-swarm-rx`):
 /// Spawns `W` threads binding `0.0.0.0:(base_port + wid)`, each demuxing `streams / W`
 /// concurrent encrypted sessions by `conn_id` (`2 + 2*k -> 1 + 2*k`).
-fn run_swarm_rx(args: &[String]) {
+///
+/// As in `wan-swarm-tx`, a thread's socket, sessions, frame logs and
+/// counters are its own; totals come back through `join`.
+fn run_swarm_rx(args: &[String]) -> String {
     let listen_ip = arg_str(args, "--listen-ip", "0.0.0.0");
     let base_port = arg_u64(args, "--base-port", 10100) as u16;
     let streams = arg_u64(args, "--streams", 16) as usize;
@@ -1533,6 +1815,11 @@ fn run_swarm_rx(args: &[String]) {
     let total_frames = (secs * fps) as usize;
     let frame_bytes = ((rate_mbps * 1_000_000.0 / 8.0) / fps as f64).round() as usize;
     let expected_frags_default = frame_bytes.div_ceil(MTU) as u16;
+    let run = SwarmRxRun {
+        wait: Duration::from_secs(wait_s),
+        idle_stop: Duration::from_millis(latency_ms + 1100),
+        max_run: Duration::from_secs(secs + 7),
+    };
 
     let cpu0 = read_proc_cpu_ms();
     let t0_all = Instant::now();
@@ -1541,13 +1828,11 @@ fn run_swarm_rx(args: &[String]) {
         let mut handles = Vec::with_capacity(workers);
         for wid in 0..workers {
             let listen_ip = listen_ip.clone();
+            let run = &run;
             handles.push(sc.spawn(move || {
                 let per_w = streams / workers + usize::from(wid < (streams % workers));
                 let addr: SocketAddr = format!("{listen_ip}:{}", base_port + wid as u16).parse().unwrap();
-                let mut sock = bind_udp(addr);
-                let mut poll = Poll::new().unwrap();
-                let mut events = Events::with_capacity(16);
-                poll.registry().register(&mut sock, Token(1), Interest::READABLE).unwrap();
+                let sock = bind_udp(addr);
 
                 let mut sessions: Vec<Session> = (0..per_w)
                     .map(|k| {
@@ -1572,128 +1857,17 @@ fn run_swarm_rx(args: &[String]) {
                         rx
                     })
                     .collect();
+                let mut logs: Vec<FrameLog> = (0..per_w)
+                    .map(|_| FrameLog::new(total_frames, expected_frags_default))
+                    .collect();
 
-                let mut frame_got = vec![vec![0u16; total_frames]; per_w];
-                let mut frame_exp = vec![vec![expected_frags_default; total_frames]; per_w];
-                let mut frame_sts = vec![vec![0u32; total_frames]; per_w];
-                let mut frame_done = vec![vec![0u64; total_frames]; per_w];
-                let mut peers: Vec<Option<SocketAddr>> = vec![None; per_w];
-                let mut dirty: Vec<bool> = vec![false; per_w];
-                let mut due_us: Vec<u64> = vec![0; per_w];
-
-                #[cfg(target_os = "linux")]
-                let mut rx_batch = LinuxBatchRx::new();
-                #[cfg(target_os = "linux")]
-                let mut tx_batch = LinuxBatchTx::new();
-                #[cfg(target_os = "linux")]
-                let mut gso_tx = LinuxGsoTx::new();
-                let mut dummy_gso = 0i32;
-
-                let mut bad_stamps = 0u64;
-                let mut first_rx: Option<Instant> = None;
-                let mut last_rx = Instant::now();
-                let t_start = Instant::now();
-                let idle_stop = Duration::from_millis(latency_ms + 1100);
-
-                loop {
-                    if let Some(t0) = first_rx {
-                        if last_rx.elapsed() > idle_stop { break; }
-                        if t0.elapsed() > Duration::from_secs(secs + 7) { break; }
-                    } else if t_start.elapsed() > Duration::from_secs(wait_s) {
-                        break;
-                    }
-
-                    drain_rx(
-                        &sock,
-                        false,
-                        #[cfg(target_os = "linux")]
-                        &mut rx_batch,
-                        1024,
-                        |peer, dgram| {
-                            if dgram.len() >= COMMON_HDR_LEN {
-                                if let Some(cid) = CommonHeader::peek_conn_id(dgram) {
-                                    if cid >= 2 && (cid & 1) == 0 {
-                                        let k = ((cid - 2) >> 1) as usize;
-                                        if k < per_w {
-                                            let now = Instant::now();
-                                            let t0 = *first_rx.get_or_insert(now);
-                                            last_rx = now;
-                                            peers[k] = Some(peer);
-                                            sessions[k].on_datagram(now.duration_since(t0).as_micros() as u64, dgram);
-                                            dirty[k] = true;
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                    );
-
-                    if let Some(t0) = first_rx {
-                        let cur_us = t0.elapsed().as_micros() as u64;
-                        let mut earliest = cur_us + 2_000;
-                        for k in 0..per_w {
-                            let Some(peer) = peers[k] else { continue };
-                            if !dirty[k] && cur_us < due_us[k] {
-                                earliest = earliest.min(due_us[k]);
-                                continue;
-                            }
-                            dirty[k] = false;
-                            let rx = &mut sessions[k];
-                            rx.on_timer(cur_us);
-                            while let Some((fid, fcnt, sts, ok)) = rx.recv_packet_with(cur_us, |m, data| {
-                                (m.frame_id, m.frag_count, m.sender_ts_us, check_stamp(m.frame_id, m.frag_idx, data))
-                            }) {
-                                if !ok { bad_stamps += 1; }
-                                let fidx = fid as usize;
-                                if fidx < total_frames {
-                                    frame_exp[k][fidx] = fcnt;
-                                    frame_got[k][fidx] += 1;
-                                    frame_sts[k][fidx] = sts;
-                                    frame_done[k][fidx] = cur_us;
-                                }
-                            }
-                            let _ = flush_session_tx(
-                                rx,
-                                cur_us,
-                                &sock,
-                                Some(peer),
-                                #[cfg(target_os = "linux")]
-                                &mut tx_batch,
-                                #[cfg(target_os = "linux")]
-                                &mut gso_tx,
-                                false,
-                                &mut dummy_gso,
-                                32,
-                            );
-                            let next_d = rx.next_timeout_us(cur_us).unwrap_or(cur_us + 2_000);
-                            due_us[k] = next_d;
-                            earliest = earliest.min(next_d);
-                        }
-                        let now2_us = t0.elapsed().as_micros() as u64;
-                        if earliest > now2_us {
-                            let _ = poll_deadline(&mut poll, &mut events, Duration::from_micros((earliest - now2_us).min(2_000)));
-                        }
-                    } else {
-                        let _ = poll_deadline(&mut poll, &mut events, Duration::from_millis(5));
-                    }
-                }
+                let bad_stamps =
+                    swarm_rx_loop(&mut PollIo::new(), sock, &mut sessions, &mut logs, run);
 
                 let mut frames_ok = 0u64;
                 let mut jitters = Vec::with_capacity(per_w * total_frames);
-                for k in 0..per_w {
-                    let mut deltas = Vec::with_capacity(total_frames);
-                    let mut min_d = i64::MAX;
-                    for f in 0..total_frames {
-                        if frame_got[k][f] == frame_exp[k][f] && frame_exp[k][f] > 0 {
-                            frames_ok += 1;
-                            let d = frame_done[k][f] as i64 - frame_sts[k][f] as i64;
-                            deltas.push(d);
-                            min_d = min_d.min(d);
-                        }
-                    }
-                    for d in deltas {
-                        jitters.push((d - min_d).max(0) as u64);
-                    }
+                for log in &logs {
+                    frames_ok += log.summarize(&mut jitters);
                 }
                 let mut fec_rec = 0u64;
                 let mut pkts_drop = 0u64;
@@ -1716,15 +1890,24 @@ fn run_swarm_rx(args: &[String]) {
     for (a, b, c, d, e, j) in worker_res {
         f_tot += a; f_ok += b; bad_s += c; fec_r += d; p_drop += e; all_jit.extend(j);
     }
-    all_jit.sort_unstable();
-    let p50 = all_jit.get(all_jit.len() / 2).copied().unwrap_or(0) as f64 / 1000.0;
-    let p95 = all_jit.get((all_jit.len() * 95) / 100).copied().unwrap_or(0) as f64 / 1000.0;
-    let p99 = all_jit.get((all_jit.len() * 99) / 100).copied().unwrap_or(0) as f64 / 1000.0;
-    let pmax = all_jit.last().copied().unwrap_or(0) as f64 / 1000.0;
+    let (p50, p95, p99, pmax) = percentiles_ms(&mut all_jit);
     let f_bad = f_tot.saturating_sub(f_ok);
-    println!(
+    format!(
         "{{\"impl\":\"rust\",\"role\":\"swarm-rx\",\"streams\":{streams},\"workers\":{workers},\"frames_total\":{f_tot},\"frames_ok\":{f_ok},\"frames_bad\":{f_bad},\"bad_stamps\":{bad_s},\"pkts_fec_recovered\":{fec_r},\"pkts_dropped\":{p_drop},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.4},\"cpu_ms\":{cpu_ms:.2},\"rss_mb\":{rss:.2}}}"
-    );
+    )
+}
+
+/// Runs subcommand `cmd` and returns its JSON line, or `None` for an
+/// unknown subcommand.
+fn run(cmd: &str, args: &[String]) -> Option<String> {
+    Some(match cmd {
+        "wan-tx" => run_tx(args),
+        "wan-rx" => run_rx(args),
+        "wan-relay" => run_relay(args),
+        "wan-swarm-tx" => run_swarm_tx(args),
+        "wan-swarm-rx" => run_swarm_rx(args),
+        _ => return None,
+    })
 }
 
 fn main() {
@@ -1733,15 +1916,481 @@ fn main() {
         eprintln!("usage: wan_bench <wan-tx|wan-rx|wan-relay|wan-swarm-tx|wan-swarm-rx> [flags...]");
         std::process::exit(2);
     }
-    match args[1].as_str() {
-        "wan-tx" => run_tx(&args[2..]),
-        "wan-rx" => run_rx(&args[2..]),
-        "wan-relay" => run_relay(&args[2..]),
-        "wan-swarm-tx" => run_swarm_tx(&args[2..]),
-        "wan-swarm-rx" => run_swarm_rx(&args[2..]),
-        other => {
-            eprintln!("unknown subcommand: {other}");
+    match run(&args[1], &args[2..]) {
+        Some(line) => println!("{line}"),
+        None => {
+            eprintln!("unknown subcommand: {}", args[1]);
             std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Records what the flush helpers hand to a datapath.
+    #[derive(Default)]
+    struct MockIo {
+        /// `(token, bytes, segment)` per send.
+        sent: Vec<(usize, Vec<u8>, usize)>,
+        kicks: usize,
+        /// Refuse every send after this many.
+        refuse_after: Option<usize>,
+        blocked: bool,
+    }
+
+    impl Io for MockIo {
+        fn add(&mut self, _sock: mio::net::UdpSocket, _connected: bool) -> usize {
+            0
+        }
+        fn drain<F>(&mut self, _now: Instant, _restamp: bool, _max: usize, _f: F)
+        where
+            F: FnMut(Instant, usize, Option<SocketAddr>, &mut [u8]),
+        {
+        }
+        fn send_with<F>(&mut self, tok: usize, _to: Option<SocketAddr>, cap: usize, fill: F) -> bool
+        where
+            F: FnOnce(&mut [u8]) -> (usize, usize),
+        {
+            let mut buf = vec![0u8; cap];
+            let (len, seg) = fill(&mut buf);
+            if len != 0 {
+                if self.refuse_after.is_some_and(|n| self.sent.len() >= n) {
+                    self.blocked = true;
+                } else {
+                    buf.truncate(len);
+                    self.sent.push((tok, buf, seg));
+                }
+            }
+            !self.blocked
+        }
+        fn kick(&mut self) {
+            self.kicks += 1;
+        }
+        fn wait(&mut self, _timeout: Duration) {
+            self.blocked = false;
+        }
+        fn blocked(&self) -> bool {
+            self.blocked
+        }
+        fn counters(&self) -> IoCounters {
+            IoCounters::default()
+        }
+    }
+
+    /// Yields datagrams of the given lengths, datagram `i` filled with byte `i`.
+    fn scripted(lens: &[usize]) -> impl FnMut(&mut [u8]) -> Option<usize> + '_ {
+        let mut i = 0usize;
+        move |out| {
+            let w = *lens.get(i)?;
+            out[..w].fill(i as u8);
+            i += 1;
+            Some(w)
+        }
+    }
+
+    /// The datagram lengths a recorded send puts on the wire.
+    fn wire_lens(sent: &[(usize, Vec<u8>, usize)]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (_, bytes, seg) in sent {
+            if *seg == 0 {
+                out.push(bytes.len());
+            } else {
+                out.extend(bytes.chunks(*seg).map(<[u8]>::len));
+            }
+        }
+        out
+    }
+
+    /// The fill byte of every datagram a recorded send puts on the wire.
+    fn wire_marks(sent: &[(usize, Vec<u8>, usize)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (_, bytes, seg) in sent {
+            if *seg == 0 {
+                out.push(bytes[0]);
+            } else {
+                out.extend(bytes.chunks(*seg).map(|d| d[0]));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn trains_keep_every_datagram_in_order_and_follow_the_gso_rules() {
+        // Full-size run, a short tail, a small datagram followed by larger
+        // ones, then a single.
+        let lens: Vec<usize> = [vec![1356; 50], vec![700, 60, 1356, 1356, 900, 1356]].concat();
+        let mut io = MockIo::default();
+        let mut carry = Carry::new();
+        flush_trains(&mut io, 3, &mut carry, scripted(&lens));
+
+        assert_eq!(wire_lens(&io.sent), lens, "every datagram, same sizes, same order");
+        assert_eq!(wire_marks(&io.sent), (0..lens.len() as u8).collect::<Vec<_>>());
+        for (tok, bytes, seg) in &io.sent {
+            assert_eq!(*tok, 3);
+            assert!(bytes.len() <= MAX_GSO_BYTES);
+            if *seg != 0 {
+                let n = bytes.len().div_ceil(*seg);
+                assert!((2..=MAX_GSO_SEGS).contains(&n), "train of {n} segments");
+                // Only the last datagram of a train may be shorter.
+                assert!(bytes.len() > (n - 1) * seg);
+            }
+        }
+        // 44 full datagrams fill 60,000 bytes; the other 6 take the 700-byte
+        // tail with them; 60 opens a train that the longer 1356 ends.
+        let shape: Vec<(usize, usize)> = io.sent.iter().map(|(_, b, s)| (b.len(), *s)).collect();
+        assert_eq!(
+            shape,
+            vec![
+                (44 * 1356, 1356),
+                (6 * 1356 + 700, 1356),
+                (60, 0),
+                (2 * 1356 + 900, 1356),
+                (1356, 0),
+            ]
+        );
+        assert_eq!(io.kicks, io.sent.len(), "every train is a batch of its own");
+    }
+
+    #[test]
+    fn a_train_never_exceeds_64_segments() {
+        let lens = vec![100usize; 150];
+        let mut io = MockIo::default();
+        flush_trains(&mut io, 0, &mut Carry::new(), scripted(&lens));
+        let shape: Vec<(usize, usize)> = io.sent.iter().map(|(_, b, s)| (b.len(), *s)).collect();
+        assert_eq!(shape, vec![(6400, 100), (6400, 100), (2200, 100)]);
+    }
+
+    #[test]
+    fn flushes_stop_when_the_kernel_refuses() {
+        let lens = vec![1356usize; 200];
+        let mut io = MockIo {
+            refuse_after: Some(2),
+            ..MockIo::default()
+        };
+        flush_trains(&mut io, 0, &mut Carry::new(), scripted(&lens));
+        assert_eq!(io.sent.len(), 2);
+        assert!(io.blocked());
+
+        let mut io = MockIo {
+            refuse_after: Some(5),
+            ..MockIo::default()
+        };
+        flush_dgrams(&mut io, 1, None, scripted(&lens));
+        assert_eq!(io.sent.len(), 5);
+        assert!(io.sent.iter().all(|(tok, b, seg)| *tok == 1 && b.len() == 1356 && *seg == 0));
+    }
+
+    #[test]
+    fn limited_caps_a_session_flush() {
+        let mut s = Session::new(SessionConfig {
+            local_conn_id: 1,
+            peer_conn_id: 2,
+            max_bw_bps: 0,
+            ..SessionConfig::default()
+        });
+        assert!(s.send_frame(0, 0, Priority::Ref, &[7u8; 10 * MTU]).is_some());
+        let mut io = MockIo::default();
+        flush_dgrams(&mut io, 0, None, limited(&mut s, 0, 4));
+        assert_eq!(io.sent.len(), 4);
+        flush_dgrams(&mut io, 0, None, limited(&mut s, 0, 64));
+        assert!(io.sent.len() >= 10, "the rest follows: {}", io.sent.len());
+    }
+
+    fn pair() -> (mio::net::UdpSocket, mio::net::UdpSocket) {
+        let a = bind_udp("127.0.0.1:0".parse().unwrap());
+        let b = bind_udp("127.0.0.1:0".parse().unwrap());
+        a.connect(b.local_addr().unwrap()).unwrap();
+        b.connect(a.local_addr().unwrap()).unwrap();
+        (a, b)
+    }
+
+    /// Sends `n` numbered datagrams from `tx` (as plain datagrams, or as
+    /// GSO trains of 40) and collects them on `rx`, turn by turn.
+    fn roundtrip<A: Io, B: Io>(tx: &mut A, rx: &mut B, n: usize, trains: bool) -> Vec<u32> {
+        const LEN: usize = 200;
+        let before = tx.counters();
+        let mut next = 0usize;
+        let mut got: Vec<u32> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while got.len() < n && Instant::now() < deadline {
+            // A paced sender: a slice of the stream per turn, so the
+            // receiver's wait sees many separate arrivals.
+            let until = (next + 120).min(n);
+            if trains {
+                while next < until {
+                    let end = (next + 40).min(until);
+                    let ok = tx.send_with(0, None, MAX_GSO_BYTES, |buf| {
+                        for (j, id) in (next..end).enumerate() {
+                            buf[j * LEN..(j + 1) * LEN].fill(0xab);
+                            buf[j * LEN..j * LEN + 4].copy_from_slice(&(id as u32).to_le_bytes());
+                        }
+                        ((end - next) * LEN, LEN)
+                    });
+                    assert!(ok);
+                    tx.kick();
+                    next = end;
+                }
+            } else {
+                while next < until {
+                    let ok = tx.send_with(0, None, DGRAM_CAP, |buf| {
+                        buf[..LEN].fill(0xab);
+                        buf[..4].copy_from_slice(&(next as u32).to_le_bytes());
+                        (LEN, 0)
+                    });
+                    assert!(ok);
+                    next += 1;
+                }
+                tx.kick();
+            }
+            tx.wait(Duration::ZERO);
+            for _ in 0..4 {
+                rx.wait(Duration::from_millis(2));
+                let now = Instant::now();
+                rx.drain(now, true, 1024, |ts, tok, peer, d| {
+                    assert_eq!(tok, 0);
+                    assert!(peer.is_none(), "connected sockets report no source");
+                    assert!(ts >= now);
+                    assert_eq!(d.len(), LEN);
+                    assert!(d[4..].iter().all(|&b| b == 0xab));
+                    got.push(u32::from_le_bytes(d[..4].try_into().unwrap()));
+                });
+            }
+        }
+        let after = tx.counters();
+        assert_eq!(after.wire_pkts - before.wire_pkts, next as u64);
+        assert_eq!(after.wire_bytes - before.wire_bytes, (next * LEN) as u64);
+        got
+    }
+
+    fn assert_complete(got: &[u32], n: usize) {
+        // Loopback keeps order and, at this pace, every datagram.
+        assert_eq!(got.len(), n);
+        assert!(got.iter().enumerate().all(|(i, &id)| id == i as u32));
+    }
+
+    #[test]
+    fn poll_datapath_delivers_every_datagram() {
+        let (a, b) = pair();
+        let (mut tx, mut rx) = (PollIo::new(), PollIo::new());
+        tx.add(a, true);
+        rx.add(b, true);
+        let got = roundtrip(&mut tx, &mut rx, 1500, false);
+        assert_complete(&got, 1500);
+        // The receiver's flag is down once a read came back short, and a
+        // later arrival raises it again.
+        assert!(!rx.socks[0].ready);
+        let got = roundtrip(&mut tx, &mut rx, 70, false);
+        assert_complete(&got, 70);
+    }
+
+    #[test]
+    fn poll_datapath_reports_sources_on_unconnected_sockets() {
+        let a = bind_udp("127.0.0.1:0".parse().unwrap());
+        let b = bind_udp("127.0.0.1:0".parse().unwrap());
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let (mut tx, mut rx) = (PollIo::new(), PollIo::new());
+        tx.add(a, false);
+        rx.add(b, false);
+        for i in 0..5u8 {
+            assert!(tx.send_with(0, Some(b_addr), DGRAM_CAP, |buf| {
+                buf[..3].fill(i);
+                (3, 0)
+            }));
+        }
+        tx.wait(Duration::ZERO);
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while got.len() < 5 && Instant::now() < deadline {
+            rx.wait(Duration::from_millis(2));
+            rx.drain(Instant::now(), false, 64, |_, _, peer, d| {
+                assert_eq!(peer, Some(a_addr));
+                got.push(d.to_vec());
+            });
+        }
+        assert_eq!(got, (0..5u8).map(|i| vec![i; 3]).collect::<Vec<_>>());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_datapath_sends_gso_trains() {
+        let (a, b) = pair();
+        let (mut tx, mut rx) = (PollIo::new(), PollIo::new());
+        tx.add(a, true);
+        rx.add(b, true);
+        let got = roundtrip(&mut tx, &mut rx, 1000, true);
+        assert_complete(&got, 1000);
+    }
+
+    // ---- whole runs over loopback ------------------------------------------
+
+    /// `n` consecutive UDP ports that were free a moment ago, below the
+    /// ranges the systems hand out for unbound sockets.
+    fn free_ports(n: u16) -> u16 {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..500 {
+            let slot = NEXT.fetch_add(1, Ordering::Relaxed);
+            let base = 21_000 + ((std::process::id() as usize * 13 + slot * 8) % 9_000) as u16;
+            if (0..n).all(|i| std::net::UdpSocket::bind(("127.0.0.1", base + i)).is_ok()) {
+                return base;
+            }
+        }
+        panic!("no free UDP ports");
+    }
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    fn field(json: &str, key: &str) -> f64 {
+        let pat = format!("\"{key}\":");
+        let at = json.find(&pat).unwrap_or_else(|| panic!("no {key} in {json}")) + pat.len();
+        let rest = &json[at..];
+        let end = rest.find([',', '}']).unwrap();
+        rest[..end].parse().unwrap_or_else(|_| panic!("{key} in {json}"))
+    }
+
+    /// The datapaths to exercise here.
+    fn io_names() -> Vec<&'static str> {
+        vec!["epoll"]
+    }
+
+    /// No tight timing here: the machine may be busy. A run must deliver
+    /// nearly every frame intact (a stalled thread can cost a frame its
+    /// deadline) and never a wrong byte.
+    fn assert_delivered(rx: &str) {
+        let (total, ok) = (field(rx, "frames_total"), field(rx, "frames_ok"));
+        assert!(total > 0.0 && ok >= total * 0.9, "{rx}");
+        assert_eq!(field(rx, "bad_stamps"), 0.0, "{rx}");
+    }
+
+    fn single_stream(tx_io: &str, rx_io: &str, gso: u8, mode: &str) {
+        let port = free_ports(1);
+        let common = format!("--rate-mbps 6 --secs 1 --latency-ms 400 --rtt-ms 5 --mode {mode} --encrypt 1");
+        let rx_args = argv(&format!("--listen 127.0.0.1:{port} --wait-s 30 --io {rx_io} {common}"));
+        let rx = std::thread::spawn(move || run("wan-rx", &rx_args).unwrap());
+        std::thread::sleep(Duration::from_millis(150));
+        let tx = run(
+            "wan-tx",
+            &argv(&format!("--dest 127.0.0.1:{port} --gso {gso} --io {tx_io} {common}")),
+        )
+        .unwrap();
+        let rx = rx.join().unwrap();
+        assert_eq!(field(&tx, "frames"), 24.0, "{tx}");
+        assert!(field(&tx, "wire_pkts") >= field(&tx, "pkts_sent"), "{tx}");
+        assert_eq!(field(&rx, "frames_total"), 24.0, "{rx}");
+        assert_delivered(&rx);
+        assert!(field(&rx, "delivered_pkts") >= field(&rx, "frames_ok") * 23.0, "{rx}");
+    }
+
+    #[test]
+    fn single_stream_runs_on_every_datapath() {
+        for io in io_names() {
+            single_stream(io, io, 0, "tsbpd");
+            single_stream(io, io, 1, "immediate");
+        }
+    }
+
+    #[test]
+    fn datapaths_interoperate_on_the_wire() {
+        let ios = io_names();
+        if ios.len() < 2 {
+            return;
+        }
+        single_stream(ios[0], ios[1], 1, "tsbpd");
+        single_stream(ios[1], ios[0], 0, "immediate");
+    }
+
+    #[test]
+    fn several_destinations_are_served_from_one_sender() {
+        for io in io_names() {
+            let ports: Vec<u16> = (0..3).map(|_| free_ports(1)).collect();
+            let common = "--rate-mbps 4 --secs 1 --latency-ms 400 --rtt-ms 5 --mode tsbpd --encrypt 1";
+            let rxs: Vec<_> = ports
+                .iter()
+                .enumerate()
+                .map(|(i, port)| {
+                    let args = argv(&format!(
+                        "--listen 127.0.0.1:{port} --wait-s 30 --io {io} --conn-id {} --peer-id {} {common}",
+                        2 + 2 * i,
+                        1 + 2 * i
+                    ));
+                    std::thread::spawn(move || run("wan-rx", &args).unwrap())
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(150));
+            let dests: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+            let tx = run(
+                "wan-tx",
+                &argv(&format!("--dest {} --gso 1 --io {io} {common}", dests.join(","))),
+            )
+            .unwrap();
+            assert_eq!(field(&tx, "dests"), 3.0, "{tx}");
+            for rx in rxs {
+                assert_delivered(&rx.join().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn relay_forwards_on_every_datapath() {
+        for io in io_names() {
+            for gso in [0, 1] {
+                let (p_rel, p_rx) = (free_ports(1), free_ports(1));
+                let rx_args = argv(&format!(
+                    "--listen 127.0.0.1:{p_rx} --rate-mbps 6 --secs 1 --latency-ms 500 --rtt-ms 5 --mode tsbpd --encrypt 1 --wait-s 30 --io {io}"
+                ));
+                let rel_args = argv(&format!(
+                    "--listen 127.0.0.1:{p_rel} --dest 127.0.0.1:{p_rx} --secs 1 --latency-in-ms 300 --latency-out-ms 500 --rtt-in-ms 5 --rtt-out-ms 5 --encrypt 1 --gso {gso} --wait-s 30 --io {io}"
+                ));
+                let rx = std::thread::spawn(move || run("wan-rx", &rx_args).unwrap());
+                let rel = std::thread::spawn(move || run("wan-relay", &rel_args).unwrap());
+                std::thread::sleep(Duration::from_millis(150));
+                let _tx = run(
+                    "wan-tx",
+                    &argv(&format!(
+                        "--dest 127.0.0.1:{p_rel} --rate-mbps 6 --secs 1 --latency-ms 300 --rtt-ms 5 --mode immediate --encrypt 1 --gso {gso} --io {io}"
+                    )),
+                )
+                .unwrap();
+                let rel = rel.join().unwrap();
+                let rx = rx.join().unwrap();
+                assert!(field(&rel, "forwarded") >= 24.0 * 23.0 * 0.9, "{rel}");
+                assert_delivered(&rx);
+            }
+        }
+    }
+
+    #[test]
+    fn swarm_runs_on_every_datapath() {
+        for io in io_names() {
+            for gso in [0, 1] {
+                let base = free_ports(2);
+                // 6 streams over 2 threads; the sender is two processes'
+                // worth of streams (`--conn-offset`), so each receiving
+                // socket serves sessions of two different peers.
+                let rx_args = argv(&format!(
+                    "--listen-ip 127.0.0.1 --base-port {base} --streams 6 --workers 2 --rate-mbps 2 --secs 1 --latency-ms 500 --rtt-ms 5 --mode tsbpd --encrypt 1 --wait-s 30 --io {io}"
+                ));
+                let rx = std::thread::spawn(move || run("wan-swarm-rx", &rx_args).unwrap());
+                std::thread::sleep(Duration::from_millis(150));
+                let tx_cmd = |streams: usize, offset: usize| {
+                    argv(&format!(
+                        "--dests 127.0.0.1:{base}:{streams}:5:500 --workers 2 --rate-mbps 2 --secs 1 --mode tsbpd --encrypt 1 --gso {gso} --conn-offset {offset} --io {io}"
+                    ))
+                };
+                let (a, b) = (tx_cmd(4, 0), tx_cmd(2, 2));
+                let tx_b = std::thread::spawn(move || run("wan-swarm-tx", &b).unwrap());
+                let tx_a = run("wan-swarm-tx", &a).unwrap();
+                let tx_b = tx_b.join().unwrap();
+                let rx = rx.join().unwrap();
+                assert_eq!(field(&tx_a, "streams"), 4.0, "{tx_a}");
+                assert_eq!(field(&tx_b, "streams"), 2.0, "{tx_b}");
+                assert_eq!(field(&rx, "frames_total"), 6.0 * 24.0, "{rx}");
+                assert_delivered(&rx);
+            }
         }
     }
 }
