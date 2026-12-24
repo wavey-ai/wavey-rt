@@ -155,8 +155,12 @@ struct SlotEntry {
     hs_reply_due: bool,
     /// Ephemeral caller hybrid X25519 + ML-KEM-768 keypair (dropped once handshake finishes).
     hybrid_kp: Option<Box<HybridKeypair>>,
-    /// Cached server `(x25519_pub, mlkem768_ct)` for idempotent ServerHello replies.
-    server_pqc: Option<([u8; 32], Box<[u8; MLKEM768_CT_LEN]>)>,
+    /// Listener side of a post-quantum handshake: the ServerHello's key
+    /// share, kept while the caller may still ask for it again (see
+    /// [`ServerPqc`]; read it through [`SlotEntry::pqc`]).
+    pqc_reply: Option<Box<PqcReply>>,
+    /// The caller proved it holds the session keys: `pqc_reply` was freed.
+    pqc_confirmed: bool,
     /// Boxed: a slot is about 200 bytes, so growing or scanning the slot
     /// table does not move or touch 2.8 KB of session state per entry.
     session: Option<Box<Session>>,
@@ -174,6 +178,30 @@ struct SlotEntry {
     rejected: u64,
 }
 
+/// `(x25519_pub, mlkem768_ct)` of a post-quantum ServerHello: one
+/// allocation of 1,120 bytes.
+type PqcReply = ([u8; 32], [u8; MLKEM768_CT_LEN]);
+
+/// What a listener session keeps to answer a retransmitted ClientHello
+/// (a view of `SlotEntry::pqc_reply` and `SlotEntry::pqc_confirmed`, which
+/// take 9 bytes of the slot instead of the 48 an owning enum would).
+enum ServerPqc<'a> {
+    /// Not a post-quantum listener session (pre-shared keys, a caller, a
+    /// static pairing): a retransmitted hello gets the signed plain
+    /// ServerHello, rebuilt from the session configuration.
+    Never,
+    /// The key share of the ServerHello that was sent, so a retransmitted
+    /// ClientHello gets the same bytes again (1,088 bytes of ciphertext,
+    /// held only until the caller is confirmed).
+    Cached(&'a [u8; 32], &'a [u8; MLKEM768_CT_LEN]),
+    /// The caller has sent a packet that passed AEAD verification, so it
+    /// holds the session keys and therefore received the ServerHello: the
+    /// ciphertext is freed. A ClientHello copy that still turns up is a
+    /// stale duplicate and gets no answer (never the plain hello, which
+    /// such a session cannot sign).
+    Confirmed,
+}
+
 impl SlotEntry {
     fn vacant(gen: u16, peer: SocketAddr) -> Self {
         Self {
@@ -188,7 +216,8 @@ impl SlotEntry {
             hs_reply_ts32: 0,
             hs_reply_due: false,
             hybrid_kp: None,
-            server_pqc: None,
+            pqc_reply: None,
+            pqc_confirmed: false,
             session: None,
             due: None,
             in_tree: None,
@@ -204,11 +233,22 @@ impl SlotEntry {
     fn reuse(&mut self, peer: SocketAddr) {
         self.peer = peer;
         self.hybrid_kp = None;
-        self.server_pqc = None;
+        self.pqc_reply = None;
+        self.pqc_confirmed = false;
         self.hs_reply_due = false;
         self.sent = 0;
         self.dropped = 0;
         self.rejected = 0;
+    }
+
+    /// The listener's post-quantum handshake state.
+    #[inline]
+    fn pqc(&self) -> ServerPqc<'_> {
+        match &self.pqc_reply {
+            Some(reply) => ServerPqc::Cached(&reply.0, &reply.1),
+            None if self.pqc_confirmed => ServerPqc::Confirmed,
+            None => ServerPqc::Never,
+        }
     }
 }
 
@@ -1462,7 +1502,8 @@ impl Engine {
         } else {
             None
         };
-        entry.server_pqc = None;
+        entry.pqc_reply = None;
+        entry.pqc_confirmed = false;
         entry.session = Some(sess);
         self.send_client_hello(slot_idx, now_us);
         // The first hello leaves now, not at the caller's next service().
@@ -2171,11 +2212,11 @@ impl Engine {
             .latency_us
             .max(latency_us as u64)
             .min(u32::MAX as u64);
-        let server_pqc = if let Some((srv_x, ct, crypto)) = pqc {
+        let pqc_reply = if let Some((srv_x, ct, crypto)) = pqc {
             cfg.crypto = Some(crypto);
             let buf = server_hello_pqc(&cfg, echo_ts32, &srv_x, &ct);
             self.queue_hello(now_us, from, &buf);
-            Some((srv_x, ct))
+            Some(Box::new((srv_x, *ct)))
         } else {
             let buf = hello(&cfg, HandshakeKind::ServerHello, echo_ts32);
             self.queue_hello(now_us, from, &buf);
@@ -2189,7 +2230,8 @@ impl Engine {
         e.peer_id = peer_conn_id;
         e.connected = true;
         e.is_caller = false;
-        e.server_pqc = server_pqc;
+        e.pqc_reply = pqc_reply;
+        e.pqc_confirmed = false;
         e.session = Some(sess);
         self.index_listener(idx);
         self.accepted.push_back(id);
@@ -2210,12 +2252,17 @@ impl Engine {
                 continue;
             };
             let (cfg, ts) = (sess.config(), e.hs_reply_ts32);
-            if let Some((srv_x, ct)) = e.server_pqc.as_ref() {
-                let buf = server_hello_pqc(cfg, ts, srv_x, ct);
-                self.queue_hello(now_us, to, &buf);
-            } else {
-                let buf = hello(cfg, HandshakeKind::ServerHello, ts);
-                self.queue_hello(now_us, to, &buf);
+            match e.pqc() {
+                ServerPqc::Cached(srv_x, ct) => {
+                    let buf = server_hello_pqc(cfg, ts, srv_x, ct);
+                    self.queue_hello(now_us, to, &buf);
+                }
+                ServerPqc::Never => {
+                    let buf = hello(cfg, HandshakeKind::ServerHello, ts);
+                    self.queue_hello(now_us, to, &buf);
+                }
+                // Confirmed between the hello's arrival and this point.
+                ServerPqc::Confirmed => continue,
             }
             self.hello_stats.reanswered += 1;
         }
@@ -2421,6 +2468,11 @@ impl Engine {
                         // turn only refresh the timestamp to echo.
                         let idx = at.slot;
                         let e = &mut self.slots[idx as usize];
+                        if e.pqc_confirmed {
+                            // The caller already holds the keys: a stale
+                            // copy, nothing is owed.
+                            return;
+                        }
                         e.hs_reply_ts32 = common.timestamp_us;
                         if !e.hs_reply_due {
                             if self.hello_replies.len() < HELLO_REPLIES_PER_TURN {
@@ -2506,6 +2558,21 @@ impl Engine {
                 return;
             }
             if s.on_datagram(now_us, data) {
+                if e.pqc_reply.is_some()
+                    && matches!(
+                        common.pkt_type,
+                        PacketType::SourceData | PacketType::CodedRepair | PacketType::Feedback
+                    )
+                {
+                    // These three types are accepted only after their AEAD
+                    // tag verified under the session keys (a post-quantum
+                    // session always has keys), so the caller decapsulated
+                    // the ServerHello: its ciphertext can go. Probes and
+                    // handshake packets are accepted unauthenticated and
+                    // prove nothing.
+                    e.pqc_reply = None;
+                    e.pqc_confirmed = true;
+                }
                 s.paths_mut().on_rx(common.path_id, from, now_us);
                 if common.path_id == 0 && e.peer != from {
                     // Path 0 moved (NAT rebinding): re-key the hello index
@@ -3057,5 +3124,177 @@ mod service_error_tests {
             lst.service(now).expect("nor is a refused retransmit reply");
         }
         assert_eq!(lst.io_stats().send_packets, 0);
+    }
+}
+
+#[cfg(test)]
+mod server_pqc_tests {
+    use super::*;
+
+    const ANY: &str = "127.0.0.1:0";
+
+    fn pqc_state(lst: &Engine) -> ServerPqc<'_> {
+        lst.slots
+            .iter()
+            .find(|e| e.session.is_some())
+            .expect("the listener has one session")
+            .pqc()
+    }
+
+    /// A listener keeps the ServerHello's ML-KEM ciphertext only until its
+    /// caller has sent a packet that passed AEAD verification.
+    ///
+    /// The caller talks to a plain socket (`relay`) that stands for the
+    /// network: what it reads is handed to the listener by hand and the
+    /// listener's answers come back to it, so the test decides which
+    /// datagrams arrive, in which order and how often.
+    #[test]
+    fn ciphertext_is_freed_after_an_authenticated_packet_and_not_before() {
+        let cfg = SessionConfig::default();
+        let relay = std::net::UdpSocket::bind(ANY).unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let mut lst = Engine::bind(poll.registry(), Token(1), ANY.parse().unwrap(), false).unwrap();
+        lst.set_listen_config(cfg.clone());
+        let mut caller =
+            Engine::bind(poll.registry(), Token(2), ANY.parse().unwrap(), false).unwrap();
+        let caller_addr = caller.local_addr();
+
+        let mut buf = [0u8; 2048];
+        let mut from_relay = |what: &str| -> Vec<u8> {
+            let (n, _) = relay.recv_from(&mut buf).unwrap_or_else(|e| panic!("{what}: {e}"));
+            buf[..n].to_vec()
+        };
+        let give = |lst: &mut Engine, dgram: &[u8]| {
+            let now = Instant::now();
+            let now_us = lst.now_us(now);
+            let mut copy = dgram.to_vec();
+            lst.handle_incoming_dgram(now_us, relay_addr, &mut copy);
+            lst.service(now).unwrap();
+        };
+
+        // First hello: a session, and a ServerHello with the ciphertext.
+        let id = caller.connect(Instant::now(), relay_addr, cfg.clone());
+        let hello = from_relay("the ClientHello");
+        give(&mut lst, &hello);
+        let first = from_relay("the ServerHello");
+        assert_eq!(first.len(), HELLO_LEN + MLKEM768_CT_LEN);
+        assert!(matches!(pqc_state(&lst), ServerPqc::Cached(..)));
+
+        // The caller has not seen it yet: a retransmitted hello gets the
+        // same bytes again.
+        give(&mut lst, &hello);
+        let again = from_relay("the repeated ServerHello");
+        assert_eq!(again, first, "a retransmit is answered with the cached reply");
+        assert_eq!(lst.io_stats().hello_reanswered, 1);
+
+        // The ServerHello reaches the caller, which starts sending media.
+        relay.send_to(&first, caller_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !caller.is_connected(id) {
+            assert!(Instant::now() < deadline, "the caller never connected");
+            std::thread::sleep(Duration::from_millis(1));
+            caller.service(Instant::now()).unwrap();
+        }
+        assert!(caller.is_encrypted(id));
+        caller
+            .send_frame(Instant::now(), id, 1, Priority::Idr, &[7u8; 600])
+            .expect("the frame is queued");
+        caller.service(Instant::now()).unwrap();
+        // Whatever the caller sends ahead of its media (a path probe) is
+        // accepted by the session without authentication: it must not
+        // count as proof.
+        let media = loop {
+            let dgram = from_relay("the first media datagram");
+            match CommonHeader::decode(&dgram).map(|h| h.pkt_type) {
+                Some(PacketType::SourceData) => break dgram,
+                Some(PacketType::PathProbe) => {
+                    give(&mut lst, &dgram);
+                    assert!(matches!(pqc_state(&lst), ServerPqc::Cached(..)));
+                }
+                other => panic!("unexpected {other:?} from the caller"),
+            }
+        };
+
+        // A forged copy (one payload bit flipped) fails its tag: it proves
+        // nothing, the ciphertext stays and a hello is still answered.
+        let mut forged = media.clone();
+        let at = forged.len() - 20;
+        forged[at] ^= 1;
+        give(&mut lst, &forged);
+        assert!(matches!(pqc_state(&lst), ServerPqc::Cached(..)));
+        give(&mut lst, &hello);
+        assert_eq!(lst.io_stats().hello_reanswered, 2);
+        loop {
+            let dgram = from_relay("the third ServerHello");
+            if CommonHeader::decode(&dgram).map(|h| h.pkt_type) == Some(PacketType::Handshake) {
+                assert_eq!(dgram, first);
+                break;
+            }
+        }
+
+        // The genuine datagram verifies: confirmed, ciphertext freed.
+        give(&mut lst, &media);
+        assert!(matches!(pqc_state(&lst), ServerPqc::Confirmed));
+        let accepted = lst.pop_accepted().unwrap();
+        assert_eq!(lst.stats(accepted).unwrap().pkts_recv, 1);
+
+        // A stale hello copy now gets no answer at all: neither the cached
+        // reply nor a plain hello (this session has no pre-shared key).
+        let sent_hellos = |lst: &Engine| lst.io_stats().hello_reanswered;
+        let before = sent_hellos(&lst);
+        for _ in 0..3 {
+            give(&mut lst, &hello);
+        }
+        assert_eq!(sent_hellos(&lst), before);
+        assert!(lst.hello_replies.is_empty());
+        relay
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut seen = [0u8; 2048];
+        while let Ok((n, _)) = relay.recv_from(&mut seen) {
+            let kind = CommonHeader::decode(&seen[..n]).map(|h| h.pkt_type);
+            assert_ne!(kind, Some(PacketType::Handshake), "a hello was answered");
+        }
+    }
+
+    /// A pre-shared-key listener never holds a ciphertext and keeps
+    /// answering retransmitted hellos with the signed plain ServerHello.
+    #[test]
+    fn pre_shared_key_sessions_keep_answering_hellos() {
+        let (k1, k2) = ([9u8; 32], [3u8; 32]);
+        let side = |tx, rx| SessionConfig {
+            crypto: Some(wavey_rt_core::SessionCrypto::from_keys(tx, rx)),
+            ..SessionConfig::default()
+        };
+        let (cfg, listen) = (side(k1, k2), side(k2, k1));
+        let relay = std::net::UdpSocket::bind(ANY).unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let mut lst = Engine::bind(poll.registry(), Token(1), ANY.parse().unwrap(), false).unwrap();
+        lst.set_listen_config(listen);
+        let mut caller =
+            Engine::bind(poll.registry(), Token(2), ANY.parse().unwrap(), false).unwrap();
+        caller.connect(Instant::now(), relay_addr, cfg);
+        let mut buf = [0u8; 2048];
+        let (n, _) = relay.recv_from(&mut buf).expect("the ClientHello");
+        let hello = buf[..n].to_vec();
+        for round in 1..=3u64 {
+            let now = Instant::now();
+            let now_us = lst.now_us(now);
+            let mut copy = hello.clone();
+            lst.handle_incoming_dgram(now_us, relay_addr, &mut copy);
+            lst.service(now).unwrap();
+            let (n, _) = relay.recv_from(&mut buf).expect("a ServerHello");
+            assert_eq!(n, HELLO_LEN);
+            assert!(matches!(pqc_state(&lst), ServerPqc::Never));
+            assert_eq!(lst.io_stats().hello_reanswered, round - 1);
+        }
     }
 }

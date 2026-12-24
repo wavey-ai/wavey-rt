@@ -516,11 +516,36 @@ fn single_listener_accepts_one_upstream_until_it_is_removed() {
 /// The listener's view of a caller moves to a new source address (NAT
 /// rebinding). A hello retransmitted from the new address must find the
 /// existing session, not create a second one.
+///
+/// What it is answered with depends on the handshake. A pre-shared-key
+/// session rebuilds its signed ServerHello whenever asked. A post-quantum
+/// session keeps its ServerHello (with the ML-KEM ciphertext) only until
+/// the caller has sent a packet that verified under the session keys; the
+/// media that moved the path is such a packet, so the stale hello finds the
+/// session and is owed nothing.
 #[test]
 fn hello_after_path_migration_finds_the_session() {
+    hello_after_path_migration(false);
+}
+
+#[test]
+fn hello_after_path_migration_is_answered_on_a_pre_shared_key_session() {
+    hello_after_path_migration(true);
+}
+
+fn hello_after_path_migration(pre_shared: bool) {
     let mut poll = Poll::new().unwrap();
     let mut events = Events::with_capacity(16);
-    let mut lst = listener(&poll);
+    let (k1, k2) = ([0x11u8; 32], [0x22u8; 32]);
+    let side = |tx, rx| {
+        let mut cfg = session_cfg();
+        if pre_shared {
+            cfg.crypto = Some(wavey_rt_core::SessionCrypto::from_keys(tx, rx));
+        }
+        cfg
+    };
+    let mut lst = Engine::bind(poll.registry(), RX_TOKEN, ANY.parse().unwrap(), false).unwrap();
+    lst.set_listen_config(side(k2, k1));
     let mut caller = Engine::bind(poll.registry(), TX_TOKEN, ANY.parse().unwrap(), false).unwrap();
     // The caller talks to `near`; a relay re-sends its datagrams to the
     // listener from `far_a`, later from `far_b`, and carries replies back.
@@ -548,7 +573,7 @@ fn hello_after_path_migration_finds_the_session() {
             }
         }
     };
-    let id = caller.connect(Instant::now(), near.local_addr().unwrap(), session_cfg());
+    let id = caller.connect(Instant::now(), near.local_addr().unwrap(), side(k1, k2));
     let mut accepted = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !(caller.is_connected(id) && accepted.is_some()) {
@@ -590,10 +615,24 @@ fn hello_after_path_migration_finds_the_session() {
     service_for(&mut lst, 10);
     assert!(lst.pop_accepted().is_none(), "no duplicate session after rebinding");
     let replies = recv_all(&far_b);
-    assert!(
-        replies.iter().any(|r| r.len() > 1_000),
-        "the existing session's ServerHello is resent to the new address"
-    );
+    // Version and packet type sit in the top five bits of the first byte.
+    let hellos = replies
+        .iter()
+        .filter(|r| r.first().is_some_and(|b| b >> 3 == hello[0] >> 3))
+        .count();
+    if pre_shared {
+        assert_eq!(
+            lst.io_stats().hello_reanswered,
+            1,
+            "the existing session's ServerHello is resent to the new address"
+        );
+        assert!(hellos >= 1, "{} datagrams, none a ServerHello", replies.len());
+    } else {
+        // The caller proved it holds the keys: nothing is owed, and the
+        // 1,088-byte ciphertext is no longer kept to answer with.
+        assert_eq!(lst.io_stats().hello_reanswered, 0);
+        assert!(!replies.iter().any(|r| r.len() > 1_000));
+    }
     assert!(lst.is_connected(accepted));
 }
 
