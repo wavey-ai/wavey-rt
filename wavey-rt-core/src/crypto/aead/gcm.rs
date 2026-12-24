@@ -109,7 +109,8 @@ static MASK: [u8; 32] = [
 ];
 
 /// One direction's key: the GHASH key powers and the AES-256 encryption
-/// schedule. Plain data, no pointers; wiped by its owner when dropped.
+/// schedule. Plain data, no pointers; wiped by its owner when dropped. All
+/// zeroes is a valid value (of no use as a key).
 ///
 /// The tables come first so that they start at the struct's alignment.
 #[cfg_attr(target_arch = "x86_64", repr(C, align(32)))]
@@ -129,19 +130,6 @@ pub(super) struct KeyData {
     pub(super) hx: [u64; POWERS],
     /// Round keys 0..=14 in FIPS 197 byte order.
     pub(super) rk: [[u8; 16]; ROUND_KEYS],
-}
-
-impl KeyData {
-    const fn zeroed() -> Self {
-        Self {
-            h: [[0; 2]; POWERS],
-            #[cfg(target_arch = "aarch64")]
-            hsw: [[0; 2]; POWERS],
-            #[cfg(target_arch = "x86_64")]
-            hx: [0; POWERS],
-            rk: [[0; 16]; ROUND_KEYS],
-        }
-    }
 }
 
 /// SIMD primitives for one instruction set.
@@ -195,6 +183,8 @@ pub(super) unsafe trait Backend {
     unsafe fn x_from_ghash(x: Self::X) -> Self::X;
     /// The GHASH-domain form of the 128-bit integer `hi * 2^64 + lo`.
     unsafe fn x_from_limbs(hi: u64, lo: u64) -> Self::X;
+    /// The inverse of `x_from_limbs`: `(hi, lo)`.
+    unsafe fn x_limbs(x: Self::X) -> (u64, u64);
     /// `acc += x * H^p` as an unreduced product, `1 <= p <= 8`; `acc` holds the
     /// backend's partial sums `[low, middle, high]`.
     unsafe fn x_mul_acc(acc: &mut [Self::X; 3], x: Self::X, k: &KeyData, p: usize);
@@ -273,54 +263,62 @@ pub(super) unsafe trait Backend {
 // Key setup
 // ---------------------------------------------------------------------------
 
-/// Expands `key` into the round keys and the GHASH key powers.
+/// Expands `key` into the round keys and the GHASH key powers, in place: the
+/// tables are only ever written where they stay. A `KeyData` returned by value
+/// would be copied from one stack frame to the next, and nothing wipes those
+/// copies.
 ///
 /// # Safety
 ///
 /// The CPU must support backend `B` (see [`Backend`]).
 #[inline(always)]
-pub(super) unsafe fn key_setup<B: Backend>(key: &[u8; 32]) -> KeyData {
-    let mut k = KeyData::zeroed();
-
+pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
     // FIPS 197 §5.2 key expansion for Nk = 8, on little-endian words: the
     // first byte of a word is its low byte, so RotWord is a right rotation
-    // and Rcon lands in the low byte.
-    let mut w = [0u32; 4 * ROUND_KEYS];
+    // and Rcon lands in the low byte. `w` holds the last eight words, which
+    // is as far back as the recurrence `w[i] = w[i - 8] ^ f(w[i - 1])` looks.
+    let mut w = [0u32; 8];
     for (word, bytes) in w.iter_mut().zip(key.chunks_exact(4)) {
         *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     }
-    let mut rcon = 1u32;
-    for i in 8..4 * ROUND_KEYS {
-        let mut t = w[i - 1];
-        if i % 8 == 0 {
-            // SAFETY: the caller guarantees the backend's CPU features.
-            t = unsafe { B::sub_word(t.rotate_right(8)) } ^ rcon;
-            rcon <<= 1;
-        } else if i % 8 == 4 {
-            // SAFETY: as above.
-            t = unsafe { B::sub_word(t) };
-        }
-        w[i] = w[i - 8] ^ t;
-    }
-    for (rk, words) in k.rk.iter_mut().zip(w.chunks_exact(4)) {
+    let store = |rk: &mut [u8; 16], words: &[u32]| {
         for (dst, word) in rk.chunks_exact_mut(4).zip(words) {
             dst.copy_from_slice(&word.to_le_bytes());
         }
+    };
+    store(&mut k.rk[0], &w[..4]);
+    store(&mut k.rk[1], &w[4..]);
+    let mut rcon = 1u32;
+    for r in 2..ROUND_KEYS {
+        // Round keys come from the two halves in turn; the word before the
+        // first of a half is the last of the other.
+        let (new, before) = if r % 2 == 0 { (0, 7) } else { (4, 3) };
+        // SAFETY: the caller guarantees the backend's CPU features.
+        let mut t = unsafe {
+            if new == 0 {
+                B::sub_word(w[before].rotate_right(8)) ^ rcon
+            } else {
+                B::sub_word(w[before])
+            }
+        };
+        for word in &mut w[new..new + 4] {
+            t ^= *word;
+            *word = t;
+        }
+        if new == 0 {
+            rcon <<= 1;
+        }
+        store(&mut k.rk[r], &w[new..new + 4]);
     }
     w.zeroize();
 
-    // H = AES_K(0^128).
-    let mut hb = [0u8; 16];
-    // SAFETY: the caller guarantees the backend's CPU features; `hb` is 16
-    // writable bytes.
-    unsafe {
+    // H = AES_K(0^128), as the limbs of phi(H).
+    // SAFETY: the caller guarantees the backend's CPU features.
+    let (mut hi, mut lo) = unsafe {
         let zero = B::x_zero();
-        let [h] = B::x_aes_xor::<1>(&k, &[zero], &[zero], 1);
-        B::x_store(hb.as_mut_ptr(), h);
-    }
-    let mut hi = u64::from_be_bytes([hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7]]);
-    let mut lo = u64::from_be_bytes([hb[8], hb[9], hb[10], hb[11], hb[12], hb[13], hb[14], hb[15]]);
-    hb.zeroize();
+        let [h] = B::x_aes_xor::<1>(k, &[zero], &[zero], 1);
+        B::x_limbs(B::x_to_ghash(h))
+    };
     // phi(H) * y (mod P): shift left by one; the bit shifted out is reduced
     // with P's low 128 bits, selected by a mask and not by a branch.
     let carry = 0u64.wrapping_sub(hi >> 63);
@@ -339,16 +337,15 @@ pub(super) unsafe fn key_setup<B: Backend>(key: &[u8; 32]) -> KeyData {
     // read (`p / 2` and `p - p / 2`, both in `1..p` and at most 8) has been
     // written before.
     unsafe {
-        B::x_store_power(&mut k, 1, B::x_from_limbs(hi, lo));
+        B::x_store_power(k, 1, B::x_from_limbs(hi, lo));
         for p in 2..=B::POWERS_USED {
             let mut acc = [B::x_zero(); 3];
-            B::x_mul_acc(&mut acc, B::x_power(&k, p / 2), &k, p - p / 2);
-            B::x_store_power(&mut k, p, B::x_reduce(&acc));
+            B::x_mul_acc(&mut acc, B::x_power(k, p / 2), k, p - p / 2);
+            B::x_store_power(k, p, B::x_reduce(&acc));
         }
     }
     hi.zeroize();
     lo.zeroize();
-    k
 }
 
 // ---------------------------------------------------------------------------

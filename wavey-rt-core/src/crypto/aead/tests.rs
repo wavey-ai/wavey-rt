@@ -1128,9 +1128,10 @@ fn check_counters(eight_counts: &[u64]) {
         0xff, 0xff, 0xff, 0xff, 0x01, 0x23, 0x45, 0x67, 0x89, 0xff, 0xff, 0xff,
     ];
     for kernel in kernels() {
-        let Key::Fast(key) = key_for(kernel, &[0x3c; 32]) else {
+        if kernel == Kernel::Portable {
             continue;
-        };
+        }
+        let key = key_for(kernel, &[0x3c; 32]);
         for &eights in eight_counts {
             for singles in 0..8usize {
                 let blocks = counter_blocks_after(&nonce, singles as u64 + 8 * eights);
@@ -1221,40 +1222,52 @@ fn mismatched_lengths_are_refused_loudly() {
 // Key wipe
 // ---------------------------------------------------------------------------
 
-/// After a key is dropped, every byte of its round keys and GHASH key powers
-/// is zero, on every kernel.
+/// After a key is dropped, every byte of it is zero, on every kernel.
 #[test]
 fn key_material_is_wiped_on_drop() {
     for kernel in kernels() {
-        let mut slot = std::mem::MaybeUninit::new(key_for(kernel, &[0x42; 32]));
-        // SAFETY: `slot` holds a valid `Key`.
-        let (ptr, len) = unsafe { slot.assume_init_ref() }.secret_storage();
-        assert!(
-            len >= 240 + 16,
-            "{}: schedule and GHASH key, {len} B",
-            kernel.name()
-        );
-        // SAFETY: `ptr .. ptr + len` is the key's own storage inside `slot`,
-        // initialised plain bytes (`secret_storage`), and nothing else
-        // borrows it.
-        let before = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        assert!(
-            before.iter().filter(|&&b| b != 0).count() > len / 2,
-            "{}: the storage holds key material",
-            kernel.name()
-        );
-        // SAFETY: the value is valid and is dropped exactly once; `slot`
-        // keeps owning the storage, and the drop wrote every byte of the
-        // secret range, which is then read as plain bytes.
-        let after = unsafe {
-            std::ptr::drop_in_place(slot.as_mut_ptr());
-            std::slice::from_raw_parts(ptr, len).to_vec()
+        let mut slot = MaybeUninit::uninit();
+        assert!(Key::init(&mut slot, kernel, &[0x42; 32]));
+        let len = std::mem::size_of::<Key>();
+        let bytes = |slot: &MaybeUninit<Key>| {
+            // SAFETY: `init` has written every byte of `slot`, padding too.
+            unsafe { std::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), len) }.to_vec()
         };
+        let before = bytes(&slot).iter().filter(|&&b| b != 0).count();
+        // The schedule and at least one 16-byte GHASH key.
         assert!(
-            after.iter().all(|&b| b == 0),
+            before > (240 + 16) * 9 / 10,
+            "{}: {before} B of key material",
+            kernel.name()
+        );
+        // SAFETY: `init` returned `true`, so `slot` holds a key; it is dropped
+        // exactly once, and only read as bytes afterwards.
+        unsafe { slot.assume_init_drop() };
+        assert!(
+            bytes(&slot).iter().all(|&b| b == 0),
             "{}: key bytes survive the drop",
             kernel.name()
         );
+    }
+}
+
+/// `Key::init` replaces whatever was in the slot, and refuses a kernel the
+/// CPU does not have.
+#[test]
+fn a_key_is_built_over_anything() {
+    for &kernel in Kernel::ALL {
+        let mut slot = MaybeUninit::<Key>::uninit();
+        // SAFETY: writes the bytes of `slot`, which admits any.
+        unsafe { slot.as_mut_ptr().cast::<u8>().write_bytes(0xEE, std::mem::size_of::<Key>()) };
+        let built = Key::init(&mut slot, kernel, &tc16::KEY);
+        assert_eq!(built, kernel.is_supported(), "{}", kernel.name());
+        if built {
+            // SAFETY: `init` returned `true`.
+            let key = unsafe { slot.assume_init() };
+            let mut out = [0u8; 60];
+            let tag = key.seal(tc16::NONCE, &tc16::AAD, &tc16::PLAIN, &mut out);
+            assert_eq!((out, tag), (tc16::CIPHER, tc16::TAG), "{}", kernel.name());
+        }
     }
 }
 

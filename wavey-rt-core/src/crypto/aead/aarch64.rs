@@ -183,6 +183,15 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
     }
 
     #[inline(always)]
+    unsafe fn x_limbs(x: uint8x16_t) -> (u64, u64) {
+        // SAFETY: register-only; the high limb is lane 0.
+        unsafe {
+            let x = vreinterpretq_u64_u8(x);
+            (vgetq_lane_u64::<0>(x), vgetq_lane_u64::<1>(x))
+        }
+    }
+
+    #[inline(always)]
     unsafe fn x_mul_acc(acc: &mut [uint8x16_t; 3], x: uint8x16_t, k: &KeyData, p: usize) {
         let i = POWERS - p;
         // SAFETY: the two loads read one `[u64; 2]` table entry each (index

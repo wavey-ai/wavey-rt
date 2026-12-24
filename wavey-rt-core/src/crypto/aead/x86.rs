@@ -683,6 +683,17 @@ macro_rules! block_methods {
         }
 
         #[inline(always)]
+        unsafe fn x_limbs(x: __m128i) -> (u64, u64) {
+            // SAFETY: register-only; the low limb is the low quadword.
+            unsafe {
+                (
+                    _mm_cvtsi128_si64(_mm_unpackhi_epi64(x, x)) as u64,
+                    _mm_cvtsi128_si64(x) as u64,
+                )
+            }
+        }
+
+        #[inline(always)]
         unsafe fn x_mul_acc(acc: &mut [__m128i; 3], x: __m128i, k: &KeyData, p: usize) {
             let mut sums = Sums {
                 lo: acc[0],

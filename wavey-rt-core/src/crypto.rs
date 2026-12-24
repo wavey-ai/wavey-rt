@@ -41,6 +41,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aead;
 mod blake3;
+mod wipe;
+
+use wipe::wipe;
 
 /// AES-256-GCM authentication tag size in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
@@ -500,9 +503,10 @@ fn derive_hybrid_aes256(
 /// keys are wiped when the last clone drops. `Clone + Send + Sync`; any number
 /// of threads may seal and open through clones at once.
 ///
-/// The AES key schedules and GHASH keys are overwritten by this crate when the
-/// last clone drops (`aes-gcm` does not do it in this configuration), and the
-/// two hello keys are zeroized. Nothing is wiped per packet.
+/// When the last clone drops, every byte of that allocation is zero before it
+/// goes back to the allocator: the AES key schedules, the GHASH keys, the two
+/// hello keys, and the padding between and before them. Nothing is wiped per
+/// packet.
 #[derive(Clone)]
 pub struct SessionCrypto {
     keys: std::sync::Arc<SessionKeys>,
@@ -519,10 +523,54 @@ struct SessionKeys {
 
 impl Drop for SessionKeys {
     fn drop(&mut self) {
-        // The AEAD keys are wiped by their own `Drop` right after this (the
-        // wrapper overwrites the key in place; `aes-gcm` does not wipe it).
-        self.tx_hello.zeroize();
-        self.rx_hello.zeroize();
+        // The AEAD keys wipe themselves right after this.
+        wipe(&mut self.tx_hello);
+        wipe(&mut self.rx_hello);
+    }
+}
+
+impl SessionKeys {
+    /// Builds the keys inside the allocation they stay in.
+    ///
+    /// `Arc::new(SessionKeys { .. })` would build them on the stack and copy
+    /// the whole block into the heap: that leaves a second set of keys on the
+    /// stack, and it takes along the stale stack bytes in the block's padding
+    /// (there are 16 bytes of it between the reference counts and a 32-byte
+    /// aligned key table), which no destructor can reach. So the block starts
+    /// as zeroes and each field is written in place.
+    ///
+    /// Panics if this CPU does not support `kernel`.
+    fn build(kernel: aead::Kernel, tx: &[u8; 32], rx: &[u8; 32]) -> std::sync::Arc<Self> {
+        use std::mem::MaybeUninit;
+        let mut keys = std::sync::Arc::<Self>::new_zeroed();
+        let slot = std::sync::Arc::get_mut(&mut keys).expect("not shared yet");
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` points to the allocation's zeroed, exclusively borrowed
+        // `SessionKeys`; the projections are to four disjoint fields of it.
+        // `MaybeUninit<aead::Key>` has the layout of `aead::Key` and admits
+        // any bytes; all zeroes is a valid `[u8; 32]`.
+        let (tx_slot, rx_slot, tx_hello, rx_hello) = unsafe {
+            (
+                &mut *(&raw mut (*p).tx).cast::<MaybeUninit<aead::Key>>(),
+                &mut *(&raw mut (*p).rx).cast::<MaybeUninit<aead::Key>>(),
+                &mut (*p).tx_hello,
+                &mut (*p).rx_hello,
+            )
+        };
+        // Bind both configured directions to a distinct handshake context.
+        let hello = |a: &[u8; 32], b: &[u8; 32], out: &mut [u8; 32]| {
+            let mut hash = blake3::Hasher::new_derive_key("wavey-rt v1 hello confirmation");
+            hash.update(a).update(b);
+            hash.finalize_xof().fill(out);
+        };
+        hello(tx, rx, tx_hello);
+        hello(rx, tx, rx_hello);
+        let built =
+            aead::Key::init(tx_slot, kernel, tx) && aead::Key::init(rx_slot, kernel, rx);
+        assert!(built, "the CPU does not support the AEAD kernel {}", kernel.name());
+        // SAFETY: all four fields are initialised: both `init`s returned
+        // `true`, and the hello keys are plain bytes.
+        unsafe { keys.assume_init() }
     }
 }
 
@@ -534,26 +582,10 @@ impl std::fmt::Debug for SessionCrypto {
 
 impl SessionCrypto {
     pub fn from_keys(mut tx_key: [u8; 32], mut rx_key: [u8; 32]) -> Self {
-        // Bind both configured directions to a distinct handshake context.
-        let hello = |a: &[u8; 32], b: &[u8; 32]| {
-            let mut hash = blake3::Hasher::new_derive_key("wavey-rt v1 hello confirmation");
-            hash.update(a).update(b);
-            *hash.finalize().as_bytes()
-        };
-        let tx_hello = hello(&tx_key, &rx_key);
-        let rx_hello = hello(&rx_key, &tx_key);
-        let tx = aead::Key::new(&tx_key);
-        let rx = aead::Key::new(&rx_key);
+        let keys = SessionKeys::build(aead::selected(), &tx_key, &rx_key);
         tx_key.zeroize();
         rx_key.zeroize();
-        Self {
-            keys: std::sync::Arc::new(SessionKeys {
-                tx,
-                rx,
-                tx_hello,
-                rx_hello,
-            }),
-        }
+        Self { keys }
     }
 
     /// Authenticate the canonical hello bytes (confirmation field zeroed).
@@ -1589,8 +1621,9 @@ mod tests {
                 assert_eq!(buf, plain);
             }};
         }
-        check!(aead::Key::new(&key));
-        check!(aead::portable::Key::new(&key));
+        for kernel in [aead::selected(), aead::Kernel::Portable] {
+            check!(aead::Key::with_kernel(kernel, &key).unwrap());
+        }
     }
 
     /// Selected backend vs the pure-Rust reference over many lengths, both AAD
@@ -1602,7 +1635,7 @@ mod tests {
         let (k1, k2) = test_keys();
         let tx = SessionCrypto::from_keys(k1, k2);
         let rx = SessionCrypto::from_keys(k2, k1);
-        let reference = aead::portable::Key::new(&k1);
+        let reference = aead::Key::with_kernel(aead::Kernel::Portable, &k1).unwrap();
 
         for (n, &len) in AEAD_TEST_LENS.iter().enumerate() {
             for aad_len in [0usize, 1, 16, 24] {
@@ -1897,11 +1930,12 @@ mod tests {
     fn session_keys_hold_no_handshake_material() {
         use std::mem::size_of;
         assert_eq!(size_of::<SessionKeys>(), 2 * size_of::<aead::Key>() + 64);
-        // The pure-Rust key carries the encryption schedule only.
+        // The RustCrypto key carries the encryption schedule only.
+        type Portable = aes_gcm::AesGcm<aes_gcm::aes::Aes256Enc, aes_gcm::aead::consts::U12>;
         assert!(
-            size_of::<aead::portable::Key>() < size_of::<aes_gcm::Aes256Gcm>(),
+            size_of::<Portable>() < size_of::<aes_gcm::Aes256Gcm>(),
             "{} vs {}",
-            size_of::<aead::portable::Key>(),
+            size_of::<Portable>(),
             size_of::<aes_gcm::Aes256Gcm>()
         );
         // The client's transient handshake state: X25519 key, cached ek, ML-KEM dk.
@@ -1912,42 +1946,10 @@ mod tests {
     // Key wipe: once per session, never per packet
     // ------------------------------------------------------------------
 
-    /// Drops `value` in place and returns the bytes its storage holds
-    /// afterwards. Only for types whose `Drop` writes every byte (the wiped
-    /// key wrappers), so that all bytes read back are initialised.
-    fn bytes_after_drop<T>(value: T) -> Vec<u8> {
-        let mut slot = std::mem::MaybeUninit::new(value);
-        // SAFETY: `slot` holds a valid `T`, dropped exactly once here; the
-        // storage stays owned by `slot`, and the caller's `T` has written all
-        // `size_of::<T>()` bytes in its `Drop`, so they may be read as `u8`.
-        unsafe {
-            std::ptr::drop_in_place(slot.as_mut_ptr());
-            std::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), std::mem::size_of::<T>())
-                .to_vec()
-        }
-    }
-
-    /// The pure-Rust key (the whole AES-256 encryption schedule and the GHASH
-    /// key) is all zeroes after it is dropped, and it worked before that.
-    #[test]
-    fn portable_aead_key_is_wiped_on_drop() {
-        let (k1, _) = test_keys();
-        let key = aead::portable::Key::new(&k1);
-        let mut buf = [0x5au8; 64];
-        let tag = key.seal_in_place([7; 12], b"aad", &mut buf);
-        assert_ne!(buf, [0x5au8; 64]);
-        assert!(key.open_in_place([7; 12], b"aad", &mut buf, &tag));
-        assert_eq!(buf, [0x5au8; 64]);
-
-        let after = bytes_after_drop(key);
-        assert!(after.len() >= 240 + 16, "schedule and GHASH key: {} B", after.len());
-        assert!(after.iter().all(|&b| b == 0), "key bytes survive the drop");
-    }
-
     /// `aes-gcm` clones its GHASH state on every seal and open; with its
     /// `zeroize` feature each clone is volatile-wiped as it drops, 6-12 ns per
     /// packet. The feature must stay off in this workspace: the key is wiped
-    /// once by `aead::portable::Key` instead (test above).
+    /// once by `aead::Key` instead (`key_material_is_wiped_on_drop`).
     ///
     /// `needs_drop` cannot tell: `aes` and `polyval` always have a `Drop` impl
     /// and only its body depends on the feature. `ZeroizeOnDrop` is implemented
@@ -1979,46 +1981,49 @@ mod tests {
     }
 
     /// Dropping the last `SessionCrypto` clone leaves no key material in the
-    /// shared block: both hello keys and both AEAD keys are zero.
+    /// shared block, on any kernel: every byte of it is zero, from the first
+    /// one after the reference counts to the last, padding included.
+    ///
+    /// A `Weak` keeps the block allocated after the keys in it have been
+    /// dropped, so it can be read. (`tests/key_wipe.rs` checks the same of the
+    /// process's own kernel, from the allocator's side.)
     #[test]
     fn session_keys_are_wiped_when_the_last_clone_drops() {
-        use std::mem::{offset_of, size_of};
+        use std::mem::{align_of, size_of};
         let (k1, k2) = test_keys();
-        let c = SessionCrypto::from_keys(k1, k2);
-        assert_ne!(c.keys.tx_hello, [0u8; 32]);
-        assert_ne!(c.keys.rx_hello, [0u8; 32]);
-        let clone = c.clone();
-        drop(clone);
-        let keys = std::sync::Arc::try_unwrap(c.keys).ok().expect("last clone");
+        for &kernel in aead::Kernel::ALL.iter().filter(|k| k.is_supported()) {
+            let name = kernel.name();
+            let c = SessionCrypto { keys: SessionKeys::build(kernel, &k1, &k2) };
+            assert_eq!((c.keys.tx.kernel(), c.keys.rx.kernel()), (kernel, kernel));
+            let block = std::sync::Arc::downgrade(&c.keys);
 
-        let mut slot = std::mem::MaybeUninit::new(keys);
-        let base = slot.as_ptr().cast::<u8>();
-        // Where each AEAD key keeps its round keys and GHASH key powers (the
-        // rest of an `aead::Key` is the kernel's number and padding).
-        // SAFETY: `slot` holds a valid `SessionKeys`.
-        let live = unsafe { slot.assume_init_ref() };
-        let aead_storage = [("tx", live.tx.secret_storage()), ("rx", live.rx.secret_storage())];
-        for (name, (ptr, len)) in aead_storage {
-            assert!(len >= 240 + 16, "{name}: schedule and GHASH key, {len} B");
-            // SAFETY: the range is the key's own initialised storage in `slot`.
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-            assert!(bytes.iter().any(|&b| b != 0), "{name} holds key material");
-        }
-        // SAFETY: `slot` holds a valid `SessionKeys`, dropped exactly once.
-        unsafe { std::ptr::drop_in_place(slot.as_mut_ptr()) };
-        let range = |off: usize, len: usize| {
-            assert!(off + len <= size_of::<SessionKeys>());
-            // SAFETY: the range lies inside `slot` (asserted), which still
-            // owns the storage, and the drop above wrote every byte of it.
-            unsafe { std::slice::from_raw_parts(base.add(off), len).to_vec() }
-        };
-        let zero = |name: &str, off: usize, len: usize| {
-            assert!(range(off, len).iter().all(|&b| b == 0), "{name} survives the drop");
-        };
-        zero("tx_hello", offset_of!(SessionKeys, tx_hello), 32);
-        zero("rx_hello", offset_of!(SessionKeys, rx_hello), 32);
-        for (name, (ptr, len)) in aead_storage {
-            zero(name, ptr as usize - base as usize, len);
+            // `Arc` lays its block out in C order: two counts, padding up to
+            // the value's alignment, the value.
+            let counts = 2 * size_of::<usize>();
+            let value_at = counts.next_multiple_of(align_of::<SessionKeys>());
+            let base = block.as_ptr().cast::<u8>().wrapping_sub(value_at);
+            // SAFETY: the counts are there (or this assertion fails): the block
+            // is allocated as long as `block` lives. Nothing else uses it now.
+            let refs = unsafe { base.cast::<[usize; 2]>().read_volatile() };
+            assert_eq!(refs, [1, 2], "one strong reference, one weak and the implicit one");
+            let read = || {
+                // SAFETY: as above; the block was allocated zeroed, so all of
+                // its bytes may be read, padding too. Volatile: as they are.
+                let at = |i: usize| unsafe { base.add(i).read_volatile() };
+                (counts..value_at + size_of::<SessionKeys>()).map(at).collect::<Vec<u8>>()
+            };
+
+            let live = read();
+            assert!(live[..value_at - counts].iter().all(|&b| b == 0), "{name}: stale padding");
+            let material = live.iter().filter(|&&b| b != 0).count();
+            assert!(material > 2 * (240 + 16 + 32) * 9 / 10, "{name}: {material} B of keys");
+
+            let clone = c.clone();
+            drop(c);
+            assert_eq!(read(), live, "{name}: a clone still holds the keys");
+            drop(clone);
+            let left = read().iter().filter(|&&b| b != 0).count();
+            assert_eq!(left, 0, "{name}: bytes that survive the drop");
         }
     }
 }

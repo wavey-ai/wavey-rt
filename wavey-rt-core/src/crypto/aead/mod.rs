@@ -39,7 +39,10 @@
 use super::AEAD_TAG_LEN;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use gcm::Nonce;
+use super::wipe::wipe_value;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use zeroize::Zeroize;
 
 /// Defines the `#[target_feature]` entry points of one kernel: the generic
@@ -54,10 +57,10 @@ macro_rules! kernel {
             ///
             /// The CPU must support this kernel's features.
             #[target_feature(enable = $features)]
-            pub(in super::super) unsafe fn key_setup(key: &[u8; 32]) -> KeyData {
+            pub(in super::super) unsafe fn key_setup(k: &mut KeyData, key: &[u8; 32]) {
                 // SAFETY: the features are enabled here and present per the
                 // caller's contract.
-                unsafe { gcm::key_setup::<$backend>(key) }
+                unsafe { gcm::key_setup::<$backend>(k, key) }
             }
 
             /// # Safety
@@ -126,7 +129,7 @@ macro_rules! kernel {
 mod aarch64;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod gcm;
-pub(super) mod portable;
+mod portable;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -291,60 +294,129 @@ fn choose_with(forced: Option<&str>, usable: impl Fn(Kernel) -> bool) -> Kernel 
         .unwrap_or(Kernel::Portable)
 }
 
-/// One direction's AEAD key for one of this crate's kernels: the kernel, the
-/// AES-256 encryption schedule and the GHASH key powers. Wiped on drop.
+/// GCM's input limits (SP 800-38D §5.2.1.1), as `aes-gcm` enforces them.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(super) struct FastKey {
-    /// Invariant: not `Portable`, and supported by this CPU (checked in `new`).
-    kernel: Kernel,
-    data: gcm::KeyData,
+#[inline(always)]
+fn within_limits(aad: &[u8], len: usize) -> bool {
+    len as u64 <= gcm::P_MAX && aad.len() as u64 <= gcm::A_MAX
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-impl Drop for FastKey {
+/// One direction's AES-256-GCM key: a kernel and its key tables, in one flat
+/// piece of memory that owns nothing else. Wiped whole on drop.
+///
+/// A key is built where it is to stay ([`Key::init`]), not moved there: a move
+/// copies the tables and leaves the original behind on the stack.
+#[repr(C, align(16))]
+pub(super) struct Key {
+    /// The field that belongs to `kernel` is initialised.
+    store: Store,
+    /// Invariant: supported by this CPU (checked in `init`).
+    kernel: Kernel,
+}
+
+/// The key material: `portable` for [`Kernel::Portable`], `fast` for the rest.
+#[repr(C)]
+union Store {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fast: ManuallyDrop<gcm::KeyData>,
+    portable: ManuallyDrop<portable::Key>,
+}
+
+impl Drop for Key {
     fn drop(&mut self) {
-        self.data.rk.zeroize();
-        self.data.h.zeroize();
-        #[cfg(target_arch = "aarch64")]
-        self.data.hsw.zeroize();
-        #[cfg(target_arch = "x86_64")]
-        self.data.hx.zeroize();
+        // SAFETY: `self` is being dropped, so nothing uses it again; it has no
+        // field with a destructor that would run after this one (`Kernel` is
+        // plain data and `Store` holds `ManuallyDrop`s) and owns nothing:
+        // `KeyData` is plain data, and so is an `aes_gcm::AesGcm` (inline round
+        // keys and GHASH key powers).
+        unsafe { wipe_value(self) }
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-impl FastKey {
-    /// `None` for `Portable` or a kernel this CPU does not support.
-    fn new(kernel: Kernel, key: &[u8; 32]) -> Option<Self> {
+impl Key {
+    /// Builds a key in `slot`, all of which is overwritten (padding and the
+    /// unused rest of the union with zeroes). Returns `false`, and leaves no
+    /// key there, if this CPU does not support `kernel`.
+    #[must_use]
+    pub(super) fn init(slot: &mut MaybeUninit<Self>, kernel: Kernel, key: &[u8; 32]) -> bool {
         if !kernel.is_supported() {
-            return None;
+            return false;
         }
-        // SAFETY: `is_supported` has just detected, at run time, every CPU
-        // feature that the entry point of `kernel` enables.
-        let data = unsafe {
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` is valid for writes of a whole `Key`. `store.fast` is
+        // borrowed after the zeroes are written, and all zeroes is a valid
+        // `KeyData`. `is_supported` has just detected, at run time, every CPU
+        // feature that the entry point of `kernel` enables. At the end the
+        // store matches `kernel`, which makes the `Key` complete.
+        unsafe {
+            p.write_bytes(0, 1);
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            let k = (&raw mut (*p).store.fast).cast::<gcm::KeyData>();
             match kernel {
-                Kernel::Portable => return None,
+                Kernel::Portable => {
+                    (&raw mut (*p).store.portable)
+                        .write(ManuallyDrop::new(portable::Key::new(key)));
+                }
                 #[cfg(target_arch = "aarch64")]
-                Kernel::NeonAes => aarch64::neon_aes::key_setup(key),
+                Kernel::NeonAes => aarch64::neon_aes::key_setup(&mut *k, key),
                 #[cfg(target_arch = "aarch64")]
-                Kernel::NeonAesEor3 => aarch64::neon_aes_eor3::key_setup(key),
+                Kernel::NeonAesEor3 => aarch64::neon_aes_eor3::key_setup(&mut *k, key),
                 #[cfg(target_arch = "x86_64")]
-                Kernel::AesNi => x86::aesni::key_setup(key),
+                Kernel::AesNi => x86::aesni::key_setup(&mut *k, key),
                 #[cfg(target_arch = "x86_64")]
-                Kernel::AesNiAvx => x86::aesni_avx::key_setup(key),
+                Kernel::AesNiAvx => x86::aesni_avx::key_setup(&mut *k, key),
                 #[cfg(target_arch = "x86_64")]
-                Kernel::VaesAvx2 => x86::vaes_avx2::key_setup(key),
+                Kernel::VaesAvx2 => x86::vaes_avx2::key_setup(&mut *k, key),
                 #[cfg(target_arch = "x86_64")]
-                Kernel::VaesVpclmulAvx2 => x86::vaes_vpclmul_avx2::key_setup(key),
+                Kernel::VaesVpclmulAvx2 => x86::vaes_vpclmul_avx2::key_setup(&mut *k, key),
             }
-        };
-        Some(Self { kernel, data })
+            (&raw mut (*p).kernel).write(kernel);
+        }
+        true
+    }
+
+    /// A key on a specific kernel, by value; `None` if this CPU does not
+    /// support it. For the self-test and the unit tests, whose keys are no
+    /// secret: returning the key copies its tables.
+    pub(crate) fn with_kernel(kernel: Kernel, key: &[u8; 32]) -> Option<Self> {
+        let mut slot = MaybeUninit::uninit();
+        // SAFETY: `init` returned `true`, so `slot` holds a key.
+        Self::init(&mut slot, kernel, key).then(|| unsafe { slot.assume_init() })
+    }
+
+    /// The kernel this key runs on.
+    #[cfg(test)]
+    pub(crate) fn kernel(&self) -> Kernel {
+        self.kernel
+    }
+
+    /// The key material of the RustCrypto implementation, if that is what
+    /// this key runs on.
+    #[inline(always)]
+    fn portable(&self) -> Option<&portable::Key> {
+        // SAFETY: `init` writes `store.portable` exactly for this kernel.
+        (self.kernel == Kernel::Portable).then(|| unsafe { &*self.store.portable })
+    }
+
+    /// The key tables of this crate's kernels.
+    ///
+    /// # Safety
+    ///
+    /// `self.kernel` is not `Portable`.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[inline(always)]
+    unsafe fn tables(&self) -> &gcm::KeyData {
+        debug_assert!(self.kernel != Kernel::Portable);
+        // SAFETY: `init` writes `store.fast` for every kernel but `Portable`.
+        unsafe { &self.store.fast }
     }
 
     /// # Safety
     ///
-    /// `src` valid for reads and `dst` for writes of `len` bytes; the two
-    /// ranges identical or disjoint; `len <= P_MAX`, `aad.len() <= A_MAX`.
+    /// `self.kernel` is not `Portable`; `src` valid for reads and `dst` for
+    /// writes of `len` bytes; the two ranges identical or disjoint;
+    /// `len <= P_MAX`, `aad.len() <= A_MAX`.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[inline]
     unsafe fn seal_raw(
         &self,
@@ -354,13 +426,13 @@ impl FastKey {
         dst: *mut u8,
         len: usize,
     ) -> [u8; AEAD_TAG_LEN] {
-        let k = &self.data;
         // SAFETY: `self.kernel` was detected as supported when the key was
-        // built (`new`), so its entry point's CPU features are present; the
-        // buffer contract is the caller's.
+        // built (`init`), so its entry point's CPU features are present; the
+        // rest is the caller's contract.
         unsafe {
+            let k = self.tables();
             match self.kernel {
-                Kernel::Portable => unreachable!("FastKey is never portable"),
+                Kernel::Portable => unreachable!("the caller has excluded it"),
                 #[cfg(target_arch = "aarch64")]
                 Kernel::NeonAes => aarch64::neon_aes::seal(k, nonce, aad, src, dst, len),
                 #[cfg(target_arch = "aarch64")]
@@ -382,6 +454,7 @@ impl FastKey {
     /// # Safety
     ///
     /// As [`Self::seal_raw`].
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[inline]
     unsafe fn open_raw(
         &self,
@@ -392,11 +465,11 @@ impl FastKey {
         len: usize,
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        let k = &self.data;
         // SAFETY: as in `seal_raw`.
         unsafe {
+            let k = self.tables();
             match self.kernel {
-                Kernel::Portable => unreachable!("FastKey is never portable"),
+                Kernel::Portable => unreachable!("the caller has excluded it"),
                 #[cfg(target_arch = "aarch64")]
                 Kernel::NeonAes => aarch64::neon_aes::open(k, nonce, aad, src, dst, len, tag),
                 #[cfg(target_arch = "aarch64")]
@@ -416,47 +489,6 @@ impl FastKey {
             }
         }
     }
-}
-
-/// GCM's input limits (SP 800-38D §5.2.1.1), as `aes-gcm` enforces them.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[inline(always)]
-fn within_limits(aad: &[u8], len: usize) -> bool {
-    len as u64 <= gcm::P_MAX && aad.len() as u64 <= gcm::A_MAX
-}
-
-/// One direction's AES-256-GCM key, on the kernel chosen for this process.
-pub(super) enum Key {
-    Portable(portable::Key),
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    Fast(FastKey),
-}
-
-impl Key {
-    /// A key on the process-wide kernel (see the module documentation).
-    pub(super) fn new(key: &[u8; 32]) -> Self {
-        Self::with_kernel(selected(), key).expect("the selected kernel is supported")
-    }
-
-    /// A key on a specific kernel; `None` if this CPU does not support it.
-    /// Used by the self-test and by the tests, which run every kernel.
-    pub(crate) fn with_kernel(kernel: Kernel, key: &[u8; 32]) -> Option<Self> {
-        match kernel {
-            Kernel::Portable => Some(Key::Portable(portable::Key::new(key))),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            _ => FastKey::new(kernel, key).map(Key::Fast),
-        }
-    }
-
-    /// The kernel this key runs on.
-    #[cfg(test)]
-    pub(crate) fn kernel(&self) -> Kernel {
-        match self {
-            Key::Portable(_) => Kernel::Portable,
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            Key::Fast(k) => k.kernel,
-        }
-    }
 
     /// Encrypts `plain` into `out` (equal lengths) and returns the tag.
     #[inline]
@@ -467,26 +499,28 @@ impl Key {
         plain: &[u8],
         out: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
-        match self {
-            Key::Portable(k) => k.seal(nonce, aad, plain, out),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            Key::Fast(k) => {
-                assert_eq!(plain.len(), out.len(), "len match");
-                assert!(within_limits(aad, plain.len()), "AES-256-GCM encrypt");
-                // SAFETY: `plain` is readable and `out` writable for
-                // `plain.len()` bytes (lengths asserted equal), and a shared
-                // and an exclusive slice cannot overlap. Limits asserted.
-                unsafe {
-                    k.seal_raw(
-                        gcm::nonce_words(nonce),
-                        aad,
-                        plain.as_ptr(),
-                        out.as_mut_ptr(),
-                        plain.len(),
-                    )
-                }
+        if let Some(k) = self.portable() {
+            return k.seal(nonce, aad, plain, out);
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            assert_eq!(plain.len(), out.len(), "len match");
+            assert!(within_limits(aad, plain.len()), "AES-256-GCM encrypt");
+            // SAFETY: not `Portable` (above). `plain` is readable and `out`
+            // writable for `plain.len()` bytes (lengths asserted equal), and a
+            // shared and an exclusive slice cannot overlap. Limits asserted.
+            unsafe {
+                self.seal_raw(
+                    gcm::nonce_words(nonce),
+                    aad,
+                    plain.as_ptr(),
+                    out.as_mut_ptr(),
+                    plain.len(),
+                )
             }
         }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        unreachable!("only `portable` exists here")
     }
 
     /// Encrypts `payload` in place and returns the tag.
@@ -497,18 +531,20 @@ impl Key {
         aad: &[u8],
         payload: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
-        match self {
-            Key::Portable(k) => k.seal_in_place(nonce, aad, payload),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            Key::Fast(k) => {
-                assert!(within_limits(aad, payload.len()), "AES-256-GCM encrypt");
-                let (p, len) = (payload.as_mut_ptr(), payload.len());
-                // SAFETY: source and destination are the same `len` bytes,
-                // readable and writable through the one pointer derived from
-                // the exclusive slice. Limits asserted.
-                unsafe { k.seal_raw(gcm::nonce_words(nonce), aad, p, p, len) }
-            }
+        if let Some(k) = self.portable() {
+            return k.seal_in_place(nonce, aad, payload);
         }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            assert!(within_limits(aad, payload.len()), "AES-256-GCM encrypt");
+            let (p, len) = (payload.as_mut_ptr(), payload.len());
+            // SAFETY: not `Portable` (above). Source and destination are the
+            // same `len` bytes, readable and writable through the one pointer
+            // derived from the exclusive slice. Limits asserted.
+            unsafe { self.seal_raw(gcm::nonce_words(nonce), aad, p, p, len) }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        unreachable!("only `portable` exists here")
     }
 
     /// Decrypts `cipher` into `out` (equal lengths) and verifies `tag` over
@@ -523,27 +559,29 @@ impl Key {
         out: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        match self {
-            Key::Portable(k) => k.open(nonce, aad, cipher, out, tag),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            Key::Fast(k) => {
-                assert_eq!(cipher.len(), out.len(), "len match");
-                if !within_limits(aad, cipher.len()) {
-                    return false;
-                }
-                // SAFETY: as in `seal`.
-                unsafe {
-                    k.open_raw(
-                        gcm::nonce_words(nonce),
-                        aad,
-                        cipher.as_ptr(),
-                        out.as_mut_ptr(),
-                        cipher.len(),
-                        tag,
-                    )
-                }
+        if let Some(k) = self.portable() {
+            return k.open(nonce, aad, cipher, out, tag);
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            assert_eq!(cipher.len(), out.len(), "len match");
+            if !within_limits(aad, cipher.len()) {
+                return false;
+            }
+            // SAFETY: as in `seal`.
+            unsafe {
+                self.open_raw(
+                    gcm::nonce_words(nonce),
+                    aad,
+                    cipher.as_ptr(),
+                    out.as_mut_ptr(),
+                    cipher.len(),
+                    tag,
+                )
             }
         }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        unreachable!("only `portable` exists here")
     }
 
     /// Decrypts `payload` in place and verifies `tag` over `aad` and the
@@ -557,46 +595,29 @@ impl Key {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        match self {
-            Key::Portable(k) => k.open_in_place(nonce, aad, payload, tag),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            Key::Fast(k) => {
-                if !within_limits(aad, payload.len()) {
-                    return false;
-                }
-                let (p, len) = (payload.as_mut_ptr(), payload.len());
-                // SAFETY: as in `seal_in_place`.
-                unsafe { k.open_raw(gcm::nonce_words(nonce), aad, p, p, len, tag) }
+        if let Some(k) = self.portable() {
+            return k.open_in_place(nonce, aad, payload, tag);
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            if !within_limits(aad, payload.len()) {
+                return false;
             }
+            let (p, len) = (payload.as_mut_ptr(), payload.len());
+            // SAFETY: as in `seal_in_place`.
+            unsafe { self.open_raw(gcm::nonce_words(nonce), aad, p, p, len, tag) }
         }
-    }
-}
-
-#[cfg(test)]
-impl Key {
-    /// Where this key's secret material (round keys and GHASH key powers) is
-    /// stored inside `self`: every byte of it must be zero after the drop.
-    pub(crate) fn secret_storage(&self) -> (*const u8, usize) {
-        match self {
-            Key::Portable(k) => (
-                (k as *const portable::Key).cast(),
-                std::mem::size_of::<portable::Key>(),
-            ),
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            Key::Fast(k) => (
-                (&k.data as *const gcm::KeyData).cast(),
-                std::mem::size_of::<gcm::KeyData>(),
-            ),
-        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        unreachable!("only `portable` exists here")
     }
 }
 
 #[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
-impl FastKey {
+impl Key {
     /// Test support: the keystream that every route through the kernel makes
     /// after `singles + 8 * eights` data blocks (see `gcm::keystream`), and
     /// what it should be, given the counter blocks `want` (which is cut to the
-    /// same number of blocks).
+    /// same number of blocks). Not for `portable`.
     pub(super) fn keystream(
         &self,
         nonce: Nonce,
@@ -604,11 +625,12 @@ impl FastKey {
         eights: u64,
         mut want: Vec<[u8; 16]>,
     ) -> (Vec<[u8; 16]>, Vec<[u8; 16]>) {
-        let (k, w) = (&self.data, &mut want);
-        // SAFETY: as in `seal_raw`.
+        assert_ne!(self.kernel, Kernel::Portable);
+        // SAFETY: not `Portable`; otherwise as in `seal_raw`.
         let got = unsafe {
+            let (k, w) = (self.tables(), &mut want);
             match self.kernel {
-                Kernel::Portable => unreachable!("FastKey is never portable"),
+                Kernel::Portable => unreachable!("asserted above"),
                 #[cfg(target_arch = "aarch64")]
                 Kernel::NeonAes => aarch64::neon_aes::keystream(k, nonce, singles, eights, w),
                 #[cfg(target_arch = "aarch64")]
