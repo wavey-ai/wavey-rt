@@ -1,6 +1,7 @@
 //! Several engines on one UDP port (`ShardGroup`): connection ids are
 //! partitioned per shard, the kernel steers by connection id on Linux, and
 //! the engines forward among themselves everywhere else.
+#![cfg(unix)] // several sockets on one port need SO_REUSEPORT
 
 use mio::{Poll, Token, Waker};
 use std::collections::HashSet;

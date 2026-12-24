@@ -25,6 +25,15 @@ fn session_cfg() -> SessionConfig {
 }
 
 /// CPU time consumed so far by the calling thread, in microseconds.
+#[cfg(not(unix))]
+fn thread_cpu_us() -> u64 {
+    // No per-thread CPU clock here: wall time stands in.
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// CPU time consumed so far by the calling thread, in microseconds.
+#[cfg(unix)]
 fn thread_cpu_us() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
