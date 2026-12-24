@@ -210,6 +210,65 @@ fn shared_handles_deliver_every_frame_once_with_coalesced_wake_ups() {
     drop(listener);
 }
 
+/// `Receiver::stats` is a read: it returns what is published and never
+/// waits for the I/O thread. Nobody has read this connection's statistics
+/// yet, so what is published is the snapshot taken when it was accepted;
+/// the first call returns that (and asks for a refresh), later calls find
+/// the statistics current, and a reader that keeps reading finds them
+/// kept current. The call used to wake the I/O thread and sleep-poll for
+/// up to 2 ms whenever the snapshot was more than 20 ms old.
+#[test]
+fn reading_statistics_never_waits_for_the_io_thread() {
+    let cfg = ClientConfig::for_lane(MediaLane::AudioOpus1ms, 30);
+    let (listener, sender, receiver) = connect(&cfg);
+    sender.send_audio(body(0, 120)).unwrap();
+    receiver.recv_frame_timeout(GENEROUS).unwrap().expect("the frame");
+    thread::sleep(Duration::from_millis(40));
+
+    let first = receiver.stats().expect("published at accept");
+    assert_eq!(
+        first.pkts_recv, 0,
+        "the call waited for the I/O thread to bring the statistics up to date"
+    );
+    wait_for("the refresh the first call asked for", || {
+        receiver.stats().unwrap().pkts_recv >= 1
+    });
+
+    // While somebody reads, the I/O thread keeps the snapshot current on
+    // its own: a later frame shows up without the reader asking in time.
+    for f in 1..=20 {
+        sender.send_audio(body(f, 120)).unwrap();
+        receiver.recv_frame_timeout(GENEROUS).unwrap().expect("a frame");
+        thread::sleep(Duration::from_millis(5));
+    }
+    wait_for("current statistics", || {
+        receiver.stats().unwrap().pkts_recv >= 21
+    });
+    drop(listener);
+    // The last word is published when the listener closes.
+    assert!(receiver.stats().unwrap().pkts_recv >= 21);
+}
+
+/// A caller that looks at the statistics once gets current ones from
+/// `stats_now`, and is not held longer than it asked for.
+#[test]
+fn a_single_look_at_the_statistics_can_wait_for_current_ones() {
+    let cfg = ClientConfig::for_lane(MediaLane::AudioOpus1ms, 30);
+    let (listener, sender, receiver) = connect(&cfg);
+    for f in 0..5 {
+        sender.send_audio(body(f, 120)).unwrap();
+        receiver.recv_frame_timeout(GENEROUS).unwrap().expect("a frame");
+    }
+    // Every frame above was counted before it was handed over.
+    let stats = receiver.stats_now(GENEROUS).expect("published at accept");
+    assert!(stats.pkts_recv >= 5, "{} packets", stats.pkts_recv);
+    // The listener is gone: the last word, without waiting.
+    drop(listener);
+    let began = Instant::now();
+    assert!(receiver.stats_now(GENEROUS).unwrap().pkts_recv >= 5);
+    assert!(began.elapsed() < GENEROUS / 2);
+}
+
 /// Two threads wait in `accept`, two callers arrive: one each. A reader
 /// blocked on a receiver is released when the listener closes.
 #[test]

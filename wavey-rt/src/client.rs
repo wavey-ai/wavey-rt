@@ -298,6 +298,9 @@ fn at_most(wait: Option<Duration>, cap: Duration) -> Option<Duration> {
 /// Statistics older than this are refreshed (as often as the I/O threads
 /// published them before snapshots became lock-free).
 const STATS_PERIOD: Duration = Duration::from_millis(20);
+/// How long after the last [`Receiver::stats`] call a listener goes on
+/// refreshing the statistics by itself.
+const STATS_INTEREST: Duration = Duration::from_secs(2);
 
 /// Outbound `wavey-rt` contributor client.
 ///
@@ -647,6 +650,8 @@ struct ListenerShared {
     accept_line: AtomicBool,
     /// A reader found the statistics older than [`STATS_PERIOD`].
     stats_wanted: AtomicBool,
+    /// When statistics were last read, in microseconds since `epoch`.
+    stats_read_us: AtomicU64,
     /// When the statistics of all sessions were last published, in
     /// microseconds since `epoch` (0: never).
     stats_at_us: AtomicU64,
@@ -736,25 +741,49 @@ impl Receiver {
         }
     }
 
-    /// Returns the latest [`SessionStats`] snapshot for this contributor session.
+    /// Returns the latest published [`SessionStats`] snapshot for this
+    /// contributor session.
     ///
-    /// Lock-free while the snapshot is under 20 ms old. An older one is
-    /// refreshed first: the call asks the I/O thread and waits for it, for
-    /// 2 ms at most, then returns what is published.
+    /// A read: lock-free, and it never waits for the I/O thread, so it is
+    /// safe on a real-time thread. The I/O thread publishes statistics on
+    /// demand: a call that finds the snapshot more than 20 ms old asks for
+    /// a new one (for the next reader; it returns the one it found), and
+    /// for two seconds after any call the I/O thread keeps the snapshot
+    /// under 20 ms old by itself whenever it runs. So a reader that polls
+    /// sees current figures, and the first call after a long silence sees
+    /// the figures as of the previous call (or of the accept). A caller
+    /// that looks only once wants [`stats_now`](Self::stats_now).
     pub fn stats(&self) -> Option<SessionStats> {
         let shared = &self.listener;
-        let asked_at = shared.now_us();
+        let now = shared.now_us();
+        shared.stats_read_us.store(now, Ordering::Relaxed);
         let published = shared.stats_at_us.load(Ordering::Acquire);
-        if asked_at.saturating_sub(published) >= STATS_PERIOD.as_micros() as u64 {
-            shared.stats_wanted.store(true, Ordering::SeqCst);
+        if now.saturating_sub(published) >= STATS_PERIOD.as_micros() as u64
+            && !shared.stats_wanted.swap(true, Ordering::SeqCst)
+        {
+            // One request per refresh, however many readers ask; a system
+            // call only if the I/O thread is asleep.
             shared.gate.notify();
-            let give_up = Instant::now() + Duration::from_millis(2);
-            while shared.stats_at_us.load(Ordering::Acquire) < asked_at
-                && !shared.stop.load(Ordering::Acquire)
-                && Instant::now() < give_up
-            {
-                thread::sleep(Duration::from_micros(20));
-            }
+        }
+        self.stats.read()
+    }
+
+    /// [`stats`](Self::stats) as of this call: asks the I/O thread for
+    /// current figures and waits for them, for at most `timeout`; after
+    /// that it returns the latest published. For a caller that looks once,
+    /// such as at the end of a session. It blocks (tens of microseconds as
+    /// a rule), so it is not for a real-time thread.
+    pub fn stats_now(&self, timeout: Duration) -> Option<SessionStats> {
+        let shared = &self.listener;
+        let asked_at = shared.now_us();
+        shared.stats_wanted.store(true, Ordering::SeqCst);
+        shared.gate.notify();
+        let began = Instant::now();
+        while shared.stats_at_us.load(Ordering::Acquire) < asked_at
+            && !shared.stop.load(Ordering::Acquire)
+            && began.elapsed() < timeout
+        {
+            thread::sleep(Duration::from_micros(20));
         }
         self.stats.read()
     }
@@ -804,6 +833,7 @@ impl Listener {
             abandoned: AtomicBool::new(false),
             accept_line: AtomicBool::new(false),
             stats_wanted: AtomicBool::new(false),
+            stats_read_us: AtomicU64::new(0),
             stats_at_us: AtomicU64::new(0),
             epoch: Instant::now(),
             backlogged: AtomicU64::new(0),
@@ -1142,13 +1172,25 @@ fn listener_loop(
             late.retain(|&at| peers.slots[at].is_some());
         }
 
-        if shared.stats_wanted.swap(false, Ordering::SeqCst) {
+        // Statistics: when a reader asked, and every 20 ms while readers
+        // have been around lately. Nothing is published for nobody.
+        let stats_now = shared.now_us();
+        let asked = shared.stats_wanted.load(Ordering::Relaxed)
+            && shared.stats_wanted.swap(false, Ordering::SeqCst);
+        let due = stats_now.saturating_sub(shared.stats_at_us.load(Ordering::Relaxed))
+            >= STATS_PERIOD.as_micros() as u64;
+        let read_us = shared.stats_read_us.load(Ordering::Relaxed);
+        let watched =
+            read_us != 0 && stats_now.saturating_sub(read_us) <= STATS_INTEREST.as_micros() as u64;
+        if asked || (due && watched) {
             for peer in peers.slots.iter().flatten() {
                 if let Some(s) = engine.stats(peer.conn_id) {
                     peer.stats.publish(&s);
                 }
             }
-            shared.stats_at_us.store(shared.now_us(), Ordering::Release);
+            // The time the figures were taken at, not the time they were
+            // out: `stats_now` waits for figures younger than its call.
+            shared.stats_at_us.store(stats_now, Ordering::Release);
         }
 
         let mut wait = engine.next_timeout(Instant::now());
