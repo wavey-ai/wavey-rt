@@ -11,7 +11,8 @@
 //!   iteration, four sources in one pass;
 //! - x86 GFNI: one `vgf2p8affineqb` per source vector against a
 //!   per-coefficient 8x8 bit matrix (256-bit, or 512-bit with masked tails),
-//!   eight sources in one pass;
+//!   eight sources in one pass; opt-in, because it has never run on real
+//!   hardware (see [`detect`]);
 //! - a branchless split-nibble scalar fallback everywhere else.
 //!
 //! The implementation ([`Level`]) is detected once and cached. The window
@@ -165,9 +166,11 @@ pub enum Level {
     Ssse3 = 3,
     /// x86 AVX2 `vpshufb` kernels, 32 bytes per vector.
     Avx2 = 4,
-    /// x86 GFNI `vgf2p8affineqb` on 256-bit vectors (AVX2 encoding).
+    /// x86 GFNI `vgf2p8affineqb` on 256-bit vectors (AVX2 encoding). Opt-in:
+    /// see [`detect`].
     Gfni = 5,
-    /// x86 GFNI on 512-bit vectors with masked tails (AVX-512F/BW/VL).
+    /// x86 GFNI on 512-bit vectors with masked tails (AVX-512F/BW/VL). Opt-in:
+    /// see [`detect`].
     Gfni512 = 6,
     /// [`Level::Neon`] plus a carry-less-multiply kernel with deferred
     /// reduction for windows of 20 or more sources of 512 bytes or more
@@ -256,10 +259,19 @@ pub fn supported_levels() -> impl Iterator<Item = Level> {
 /// The level chosen for this CPU when nothing overrides it: the fastest
 /// supported one that also passes [`self_test`].
 ///
-/// `Gfni512` is never chosen automatically. It could not be executed, let
-/// alone measured, on any machine available during development, and 512-bit
-/// vectors can cost clock frequency on some Intel parts; it is opt-in through
-/// [`set_level`] or `WAVEY_RT_GF256=gfni512`.
+/// `Gfni` and `Gfni512` are never chosen automatically. Neither could be
+/// executed, let alone measured, on any machine available during development
+/// (QEMU does not emulate GFNI; a bit-exact software model of the instruction
+/// is what the tests run), so a CPU that has GFNI (Zen 4 and later, Ice Lake
+/// and later) keeps the AVX2 kernels until someone opts in with [`set_level`]
+/// or `WAVEY_RT_GF256=gfni` / `gfni512`. Opting in is safe: [`self_test`]
+/// refuses a level that computes anything but the reference result. To
+/// promote `Gfni` to the default, run on such a machine
+/// `cargo test --release -p wavey-rt-core gf256 -- --nocapture` and
+/// `cargo run --release -p wavey-rt-core --example gf_bench` with and
+/// without `WAVEY_RT_GF256=gfni`, and add it in front of `Avx2` below with
+/// the measured numbers. `Gfni512` additionally uses 512-bit vectors, which
+/// can cost clock frequency on some Intel parts.
 ///
 /// `NeonClmul` is chosen on Apple targets only, the one aarch64 core family
 /// it was measured on (other cores have different multiplier and table-lookup
@@ -273,7 +285,7 @@ pub fn detect() -> Level {
     } else {
         Level::Neon
     };
-    [Level::Gfni, Level::Avx2, Level::Ssse3, neon]
+    [Level::Avx2, Level::Ssse3, neon]
         .into_iter()
         .find(|&l| l.is_supported() && self_test(l))
         .unwrap_or(Level::Scalar)
@@ -2923,6 +2935,32 @@ mod tests {
         );
         assert_eq!(all[0], Level::Scalar);
         assert!(all.contains(&detect()));
+        // Levels that were never run on real hardware, or only measured on
+        // one core family, are opt-in: detection never picks them by itself.
+        assert!(!matches!(detect(), Level::Gfni | Level::Gfni512));
+        #[cfg(not(target_vendor = "apple"))]
+        assert_ne!(detect(), Level::NeonClmul);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(
+            detect(),
+            if cfg!(target_vendor = "apple") {
+                Level::NeonClmul
+            } else {
+                Level::Neon
+            }
+        );
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            let want = [Level::Avx2, Level::Ssse3]
+                .into_iter()
+                .find(|l| l.is_supported())
+                .unwrap_or(Level::Scalar);
+            assert_eq!(detect(), want, "the best table level, GFNI or not");
+            // Opting in still works wherever the CPU has it.
+            for lv in [Level::Gfni, Level::Gfni512] {
+                assert_eq!(self_test(lv), lv.is_supported());
+            }
+        }
         assert!(level().is_supported());
         // Forcing an unsupported level is refused (other tests may switch
         // between supported levels concurrently, which is harmless).
