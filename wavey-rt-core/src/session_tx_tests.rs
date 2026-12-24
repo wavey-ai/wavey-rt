@@ -1558,3 +1558,39 @@ fn echo_memo_matches_a_per_packet_model() {
         assert!(seq.wrapping_sub(start) > 30_000, "the sequence space was walked");
     }
 }
+
+#[test]
+fn a_latency_set_after_the_first_send_turns_age_reclaim_on() {
+    // An engine builds the session before the handshake and sets the
+    // negotiated latency afterwards. With no latency bound the first send
+    // parks the age gate; the new latency must un-park it.
+    let mut s = Session::new(SessionConfig {
+        latency_us: 0,
+        ..clear_cfg(8192)
+    });
+    s.seed_rtt_us(30_000);
+    s.send_frame(1_000, 0, Priority::Ref, &[1; 100]).unwrap();
+    drain(&mut s, 1_000);
+    assert_eq!(s.snd_reclaim_at_us, u64::MAX, "no latency bound: left to the ring-full path");
+    s.set_latency_us(120_000);
+    // 250 packets/s for 10 s to a receiver that never answers.
+    for i in 1..2_500u64 {
+        let now = 1_000 + i * 4_000;
+        s.on_timer(now);
+        s.try_send_unit(now, i as u32, 0, 1, Priority::Ref, &[i as u8; 1200]).unwrap();
+        drain(&mut s, now);
+    }
+    // keep = 500 ms = 125 packets, as for a session built with that latency.
+    assert!((125..=127).contains(&window(&s)), "window {}", window(&s));
+    assert!(live_storage(&s).1 <= 3);
+    // And back: without a bound nothing is released by age any more.
+    s.set_latency_us(0);
+    let floor = s.snd_first;
+    for i in 2_500..3_000u64 {
+        let now = 1_000 + i * 4_000;
+        s.on_timer(now);
+        s.try_send_unit(now, i as u32, 0, 1, Priority::Ref, &[i as u8; 1200]).unwrap();
+        drain(&mut s, now);
+    }
+    assert_eq!(s.snd_first, floor);
+}

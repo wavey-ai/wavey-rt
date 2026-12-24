@@ -1386,6 +1386,9 @@ impl Session {
     pub fn set_latency_us(&mut self, us: u64) {
         self.cfg.latency_us = us;
         self.playout.set_latency_us(us);
+        // The age-reclaim deadline was computed for the old latency (never,
+        // if there was none): have the next send or timer work it out again.
+        self.snd_reclaim_at_us = 0;
     }
 
     pub fn paths_mut(&mut self) -> &mut PathManager {
@@ -1793,12 +1796,14 @@ impl Session {
     ///   ring-full reclaim passes it, or it is too old to give a sample.
     /// - NAKs. One for a packet this old is refused as late either way.
     ///
-    /// Two things can still tell the difference, both needing a peer that
-    /// left a packet unacknowledged past its keep time and then returned: a
-    /// NAK for it after the RTT estimate has grown past the keep time (the
-    /// lateness limit grows with it), and a tail-loss probe that had lapsed
-    /// and is re-armed by a much smaller RTT estimate. Both would retransmit
-    /// a packet whose deadline passed long before.
+    /// Three things can still tell the difference, all needing a peer that
+    /// left a packet unacknowledged past its keep time: a NAK for it after
+    /// the RTT estimate has grown past the keep time (the lateness limit
+    /// grows with it); a tail-loss probe that had lapsed and is re-armed by a
+    /// much smaller RTT estimate (both would retransmit a packet whose
+    /// deadline passed long before); and a latency raised by
+    /// `set_latency_us` in the meantime, which lengthens what ring-full
+    /// reclaim keeps when the ring next fills.
     /// Streams with no latency bound (`latency_us == 0`) are left to the
     /// ring-full path, because their FEC window is not age-bounded.
     ///
