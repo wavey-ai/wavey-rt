@@ -592,6 +592,24 @@ fn make_session(
     s
 }
 
+/// The server's session for a viewer. It sends from the shared batches only,
+/// so it is prepared without the payload chunks a copying sender needs
+/// (368 KiB): harmless in a session built at the start, whose chunks are
+/// fresh pages nobody touches, but one built at a re-key gets memory a
+/// replaced session has used, has to clear it, and keeps it resident.
+fn make_viewer_session(
+    v: &ViewerSpec,
+    ring_slots: usize,
+    fec_win: u16,
+    mode: DeliveryMode,
+    fec: FecMode,
+    crypto: Option<SessionCrypto>,
+) -> Session {
+    let mut s = make_session((10_000 + v.id) as u32, v.rtt_ms, v.lat_ms, ring_slots, fec_win, mode, fec, crypto, false, false);
+    s.prealloc_tx_shared();
+    s
+}
+
 fn parse_aud_groups(
     spec: &str,
     contribs: usize,
@@ -646,18 +664,7 @@ fn handle_churn_join_server(
         return false;
     };
     let crypto_opt = if encrypt { Some(new_crypto) } else { None };
-    *sess = make_session(
-        (10_000 + v.id) as u32,
-        v.rtt_ms,
-        v.lat_ms,
-        ring_slots,
-        fec_win,
-        mode,
-        fec,
-        crypto_opt,
-        true,
-        false,
-    );
+    *sess = make_viewer_session(v, ring_slots, fec_win, mode, fec, crypto_opt);
     let mut ack = vec![0u8; CHURN_ACK_LEN];
     ack[0..4].copy_from_slice(&CHURN_ACK_MAGIC);
     ack[4..8].copy_from_slice(&(v.id as u32).to_le_bytes());
@@ -1307,18 +1314,7 @@ impl ShardState {
         let mut by_contrib: Vec<Vec<usize>> = (0..o.contribs).map(|_| Vec::new()).collect();
         for (k, v) in specs.iter().enumerate() {
             let crypto = make_viewer_crypto(v.id, true, o.encrypt);
-            sessions.push(make_session(
-                (10_000 + v.id) as u32,
-                v.rtt_ms,
-                v.lat_ms,
-                o.ring_slots,
-                o.fec_win,
-                o.mode,
-                o.fec,
-                crypto,
-                true,
-                false,
-            ));
+            sessions.push(make_viewer_session(v, o.ring_slots, o.fec_win, o.mode, o.fec, crypto));
             by_contrib[v.contrib_id].push(k);
         }
         Self {
@@ -2148,18 +2144,7 @@ fn do_join(job: &JoinJob, o: &ServerOpts) -> JoinDone {
         return JoinDone { k: job.k, res: None };
     };
     let crypto = if o.encrypt { Some(new_crypto) } else { None };
-    let sess = make_session(
-        (10_000 + job.spec.id) as u32,
-        job.spec.rtt_ms,
-        job.spec.lat_ms,
-        o.ring_slots,
-        o.fec_win,
-        o.mode,
-        o.fec,
-        crypto,
-        true,
-        false,
-    );
+    let sess = make_viewer_session(&job.spec, o.ring_slots, o.fec_win, o.mode, o.fec, crypto);
     let mut ack = [0u8; CHURN_ACK_LEN];
     ack[0..4].copy_from_slice(&CHURN_ACK_MAGIC);
     ack[4..8].copy_from_slice(&(job.spec.id as u32).to_le_bytes());
@@ -2816,7 +2801,7 @@ fn run_server_tokio(args: &[String]) -> String {
                 let std_s = bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER);
                 let sock = tokio::net::UdpSocket::from_std(std_s).expect("tokio viewer sock");
                 let crypto = make_viewer_crypto(v.id, true, encrypt);
-                let mut sess = make_session((10_000 + v.id) as u32, v.rtt_ms, v.lat_ms, ring_slots, fec_win, mode, fec, crypto, true, false);
+                let mut sess = make_viewer_session(&v, ring_slots, fec_win, mode, fec, crypto);
                 let mut flusher = GsoFlusher::new();
                 let mut fb_buf = [0u8; MAX_DATAGRAM_LEN];
                 let mut local_wp = 0u64;
@@ -3280,7 +3265,10 @@ mod tests {
                     false,
                 )
             };
-            let (mut by_copy, mut by_ref) = (mk(), mk());
+            let spec = ViewerSpec { id: 7, addr: "127.0.0.1:30007".parse().unwrap(), rtt_ms: 2, lat_ms: 80, contrib_id: 0 };
+            // By reference as the servers build it: no payload chunks of its own.
+            let mut by_ref = make_viewer_session(&spec, ring_slots, 48, DeliveryMode::Immediate, FecMode::Adaptive, make_viewer_crypto(7, true, encrypt));
+            let mut by_copy = mk();
             let (mut sent_copy, mut sent_ref) = (Vec::new(), Vec::new());
             let (mut refused_copy, mut refused_ref) = (0u64, 0u64);
             let mut now = 1_000u64;

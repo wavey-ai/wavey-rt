@@ -1357,6 +1357,23 @@ impl Session {
         self.snd.prealloc(4);
     }
 
+    /// [`prealloc_tx`](Self::prealloc_tx) for a session that sends from
+    /// shared buffers only ([`send_frame_shared`](Self::send_frame_shared),
+    /// [`try_send_unit_shared`](Self::try_send_unit_shared)): the same slot
+    /// tables, slot blocks and queues, and room for 32 buffers in flight, but
+    /// not the four payload chunks (368 KiB), which such a session never
+    /// writes to. They cost no memory while the allocator serves them from
+    /// fresh pages; a session built in memory that was used before (one that
+    /// replaces another, as at a re-key) clears them, and then all of it is
+    /// resident. A copying send still works: it takes its chunk when it
+    /// needs one.
+    pub fn prealloc_tx_shared(&mut self) {
+        self.ensure_snd_init();
+        self.reserve_snd_queues(128);
+        self.snd.prealloc(0);
+        self.snd.runs.reserve(32);
+    }
+
     /// Takes, ahead of the first datagram, the memory a receiver otherwise
     /// takes on first use: the receive ring, four payload chunks (256
     /// packets), the FEC decoder's rows, the FEC loss-credit table, room for

@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{CommonHeader, Feedback, PacketType, COMMON_HDR_LEN};
-use wavey_rt_core::{FecMode, Priority, Session, SessionConfig};
+use wavey_rt_core::{FecMode, Priority, Session, SessionConfig, SharedPayload};
 
 thread_local! {
     // Per-thread so tests running in parallel do not see each other.
@@ -357,4 +357,64 @@ fn the_first_frames_after_prealloc_tx_do_not_allocate() {
     });
     assert!(packets >= 40 * 190 && s.stats().repairs_proactive_sent > 0);
     assert_eq!(calls, 0, "{calls} allocator calls ({bytes} B) in the first 40 frames");
+}
+
+/// What the fan-out server does for every viewer: a session that only sends
+/// from shared buffers. Its preallocation holds no payload chunk, and with it
+/// the first frames (and copies of the handle, repairs, feedback) still do
+/// not touch the allocator.
+#[test]
+fn prealloc_tx_shared_takes_no_payload_chunks_and_covers_the_first_shared_frames() {
+    let new = || {
+        let mut s = Session::new(SessionConfig {
+            fec_mode: FecMode::FixedPpm(100_000),
+            ..cfg(1024)
+        });
+        s.warm_up();
+        s.seed_rtt_us(20_000);
+        s
+    };
+    let mut copying = new();
+    let (_, _, copying_bytes) = counted(|| copying.prealloc_tx());
+    let mut s = new();
+    let (_, _, bytes) = counted(|| s.prealloc_tx_shared());
+    assert!(bytes < 40_000, "prealloc_tx_shared took {bytes} B");
+    assert!(copying_bytes > bytes + 4 * 64 * 1316, "prealloc_tx took {copying_bytes} B");
+    let (_, calls, _) = counted(|| s.prealloc_tx_shared());
+    assert_eq!(calls, 0, "idempotent");
+
+    let frames: Vec<SharedPayload> = (0..40u8).map(|f| SharedPayload::from_vec(vec![f; 100 * 1316])).collect();
+    let mut out = [0u8; MAX_DATAGRAM_LEN];
+    let mut fb = [0u8; 256];
+    let (mut now, mut sent, mut packets) = (1_000u64, 0u32, 0u32);
+    let (_, calls, bytes) = counted(|| {
+        for (f, frame) in frames.iter().enumerate() {
+            if f > 0 {
+                let n = feedback(&mut fb, f as u32, now, sent, &[]);
+                assert!(s.on_datagram(now, &mut fb[..n]));
+            }
+            s.on_timer(now);
+            sent += s.send_frame_shared(now, f as u32, Priority::Ref, frame).unwrap() as u32;
+            let mut t = now;
+            loop {
+                while s.poll_transmit(t, &mut out).is_some() {
+                    packets += 1;
+                }
+                match s.next_timeout_us(t) {
+                    Some(nx) if nx > t && nx < now + 30_000 => {
+                        t = nx;
+                        s.on_timer(t);
+                    }
+                    _ => break,
+                }
+            }
+            now += 33_333;
+        }
+    });
+    assert!(packets >= 40 * 100 && s.stats().repairs_proactive_sent > 0);
+    assert_eq!(calls, 0, "{calls} allocator calls ({bytes} B) in the first 40 frames");
+
+    // It is a preallocation, not a mode: a copying send still works.
+    assert!(s.send_frame(now, 40, Priority::Ref, &[9u8; 3_000]).is_some());
+    assert!(s.poll_transmit(now, &mut out).is_some());
 }
