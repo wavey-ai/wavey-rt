@@ -697,8 +697,16 @@ impl ShardLink {
     /// is a matter of the sender's address, not of this shard. (Hellos do
     /// not count, or one burst of joins would end it for everybody.)
     fn check_trains(&self, before: u64) {
-        if self.strays != before && self.group.kernel {
-            self.group.gro_off.store(true, Ordering::Relaxed);
+        if self.strays == before || !self.group.kernel {
+            return;
+        }
+        if !self.group.gro_off.swap(true, Ordering::Relaxed) {
+            // An idle shard's socket counts as well: wake its engine.
+            for mailbox in &self.group.mailboxes {
+                if let Some(waker) = mailbox.waker.get() {
+                    let _ = waker.wake();
+                }
+            }
         }
     }
 
@@ -2676,7 +2684,7 @@ impl Engine {
         // A socket error must not cost the other sessions this pass: it is
         // returned once timers and sends are done.
         let mut failed = None;
-        if self.rx_ready || !self.rx_gated {
+        if self.rx_ready || !self.rx_gated || self.gro_must_end() {
             failed = self.drain_rx(now_us).err();
         }
         if self.shard.is_some() {
@@ -2718,11 +2726,17 @@ impl Engine {
         pass_result(failed, &mut self.send_error)
     }
 
+    /// The shard group gave up `UDP_GRO` and this socket still has it.
+    fn gro_must_end(&self) -> bool {
+        self.shard.as_ref().is_some_and(|l| l.group.gro_off.load(Ordering::Relaxed))
+            && self.rx_batch.as_ref().is_some_and(|rx| rx.gro())
+    }
+
     /// One receive call per readable burst: it is repeated only while the
     /// kernel fills every message offered (Linux `recvmmsg`; one datagram
-    /// per call elsewhere), up to `MAX_READ_PER_PASS` datagrams. What a
-    /// train holds beyond that is kept for the next pass, like what is left
-    /// in the socket.
+    /// per call elsewhere), until `MAX_READ_PER_PASS` datagrams were read;
+    /// each one of a train counts. What the last trains hold beyond that is
+    /// kept for the next pass, like what is left in the socket.
     fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
         let Some(mut rx) = self.rx_batch.take() else {
             return Ok(());
@@ -2764,10 +2778,13 @@ impl Engine {
         // the socket stays marked readable until a read comes back short.
         self.rx_ready = !drained;
         self.read_again = !drained && res.is_ok();
-        if rx.gro() && self.shard.as_ref().is_some_and(|l| l.group.gro_off.load(Ordering::Relaxed)) {
-            rx.try_disable_gro(&self.sock);
-        }
         self.rx_batch = Some(rx);
+        if self.gro_must_end() {
+            // Refused while datagrams are queued: the next pass tries again.
+            if let Some(rx) = self.rx_batch.as_mut() {
+                rx.try_disable_gro(&self.sock);
+            }
+        }
         if let Some(link) = self.shard.as_mut() {
             if link.dirty {
                 link.post_all();
