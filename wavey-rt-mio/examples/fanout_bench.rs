@@ -1182,6 +1182,9 @@ struct ServerOpts {
     join_workers: usize,
 }
 
+/// `--shard-mode` when the option is not given.
+const DEFAULT_SHARD_MODE: &str = "striped";
+
 /// Packets one flush may send after a batch or feedback, and from the
 /// timer sweep. With `--continue-capped 1` a flush that stops at its cap
 /// is continued when the session's pacer allows the next burst (see
@@ -1993,9 +1996,11 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
     (o, viewers)
 }
 
-/// Viewers to shards: `striped` deals them out in turn; `contiguous` cuts
+/// Viewers to shards. `striped` (the default since the fan-out lab's F4:
+/// delivery 94.6% -> 99.99%, p99 230 -> 56 ms under skew) deals them out
+/// in turn. `contiguous` (`--shard-mode contiguous`, the old default) cuts
 /// the list into runs, which puts neighbours (in the lab: all the heavy,
-/// lossy viewers) on the same shard.
+/// lossy viewers) on the same shards.
 fn assign_shards(viewers: &[ViewerSpec], workers: usize, shard_mode: &str) -> Vec<Vec<ViewerSpec>> {
     let total = viewers.len();
     let mut shard_viewers: Vec<Vec<ViewerSpec>> = (0..workers).map(|_| Vec::new()).collect();
@@ -2007,7 +2012,7 @@ fn assign_shards(viewers: &[ViewerSpec], workers: usize, shard_mode: &str) -> Ve
 }
 
 fn run_server_mio(args: &[String]) -> String {
-    let (o, viewers) = parse_server_opts(args, "contiguous");
+    let (o, viewers) = parse_server_opts(args, DEFAULT_SHARD_MODE);
     let o = Arc::new(o);
     let workers = o.workers;
     let total_viewers = viewers.len();
@@ -2562,6 +2567,32 @@ mod tests {
             assert_eq!(jstr(&out.server, "shard_mode"), mode);
             assert_delivered(&out, &lab);
         }
+    }
+
+    /// runtime-fanout-7: striped is the default, and it spreads a block of
+    /// neighbouring viewers (the lab's heavy ones are the first N) over
+    /// all shards where contiguous puts them on the first.
+    #[test]
+    fn striped_is_the_default_and_spreads_neighbours_over_the_shards() {
+        let args = argv("--contribs 4 --workers 4 --aud-groups 127.0.0.1:30000:64:2:80".into());
+        let (o, viewers) = parse_server_opts(&args, DEFAULT_SHARD_MODE);
+        assert_eq!(o.shard_mode, "striped");
+        let first_16_per_shard = |mode: &str| -> Vec<usize> {
+            assign_shards(&viewers, 4, mode).iter().map(|sv| sv.iter().filter(|v| v.id < 16).count()).collect()
+        };
+        assert_eq!(first_16_per_shard("striped"), vec![4, 4, 4, 4]);
+        assert_eq!(first_16_per_shard("contiguous"), vec![16, 0, 0, 0]);
+        for mode in ["striped", "contiguous"] {
+            let shards = assign_shards(&viewers, 4, mode);
+            assert_eq!(shards.iter().map(Vec::len).sum::<usize>(), 64);
+            assert!(shards.iter().all(|sv| sv.len() == 16), "{mode}");
+        }
+        let (o, _) = parse_server_opts(&argv("--shard-mode contiguous".into()), DEFAULT_SHARD_MODE);
+        assert_eq!(o.shard_mode, "contiguous");
+        // And the server reports what it used.
+        let lab = Lab::default();
+        let out = run_lab(&lab, run_server_mio, "");
+        assert_eq!(jstr(&out.server, "shard_mode"), "striped");
     }
 
     /// Re-keying viewers get their new session whether the key exchange
