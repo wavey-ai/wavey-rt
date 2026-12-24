@@ -452,6 +452,8 @@ mod linux {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{RecvBatch, Sender};
+#[cfg(target_os = "linux")]
+pub use linux::{GSO_DENY_MAX, GSO_RETRY_US};
 
 /// Sets an `int` socket option at `SOL_SOCKET`.
 #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -1,0 +1,1381 @@
+//! The io_uring backend of [`Engine`] (Linux): the same datagram handling,
+//! timers and train rules as the epoll backend, with the socket I/O going
+//! through one [`uring::Ring`].
+//!
+//! * **Receive**: a multishot `RECVMSG` over provided buffers; each
+//!   datagram is handled where the kernel put it.
+//! * **Send**: what a pass produces is staged here, back to back, and
+//!   handed to the ring as `SEND` / `SENDMSG`+`UDP_SEGMENT` requests that
+//!   the next `io_uring_enter` carries out. The staging is what lets a send
+//!   the kernel could not take (a full socket buffer) be offered again:
+//!   the ring itself forgets a send once it was submitted.
+//! * **One system call**: that `io_uring_enter` submits the sends and waits
+//!   for the next datagram, wake or deadline ([`Engine::turn`]).
+
+use super::*;
+use crate::uring::{self, Event, Ring, SockId};
+use std::net::IpAddr;
+
+/// Datagrams staged before they are submitted in the middle of a pass:
+/// the epoll backend's send batch. A larger figure saves enters in a pass
+/// that serves many sessions, and makes the first of them wait for the
+/// rest to be sealed (measured at 64 sessions with 256 KiB staged per
+/// submit: about 40 microseconds on the median frame).
+const STAGE_DATAGRAMS: usize = batch::BATCH;
+/// Bytes of datagrams staged between two submits (more than
+/// `STAGE_DATAGRAMS` full ones, for what a full socket leaves behind).
+/// The ring copies them into its own arena of the same size when they
+/// are pushed.
+const STAGE_BYTES: usize = 128 << 10;
+/// Messages (datagrams or trains) staged between two submits. A send's tag
+/// holds its index here in `TAG_INDEX_BITS` bits.
+const STAGE_RECS: usize = 1 << TAG_INDEX_BITS;
+const TAG_INDEX_BITS: u32 = 10;
+/// Batch numbers go round below this, so no tag equals [`uring::NO_TAG`].
+const TAG_BATCHES: u16 = (1 << (16 - TAG_INDEX_BITS)) - 1;
+/// How long an engine that waits in its ring leaves a full socket buffer
+/// alone before it offers the kept datagrams again (microseconds). The
+/// ring has no "writable" wake-up; an epoll loop gets one when half the
+/// buffer has drained, which at a gigabit and the default buffer takes
+/// longer than this.
+const RETRY_US: u64 = 250;
+
+const _: () = assert!(MAX_DATAGRAM_LEN + uring::RECVMSG_OVERHEAD <= RECV_BUFFER_LEN as usize);
+const _: () = assert!(STAGE_RECS <= u16::MAX as usize);
+const RECV_BUFFER_LEN: u32 = 2048;
+
+/// The message is complete: nothing more may join it.
+const CLOSED: u8 = 1;
+/// The kernel had no room for it (`EAGAIN`, `ENOBUFS`): offer it again.
+const RETRY: u8 = 2;
+/// The kernel refused it as a train.
+const REFUSED: u8 = 4;
+/// It was counted in the train statistics when it was pushed.
+const COUNTED: u8 = 8;
+
+/// One staged message: a datagram, or a run of datagrams that leaves as a
+/// GSO train.
+#[derive(Clone, Copy)]
+struct TxRec {
+    off: u32,
+    /// Bytes of the whole message.
+    len: u32,
+    /// Size of its first datagram (the segment size of a train).
+    seg: u16,
+    /// Datagrams in it.
+    count: u16,
+    /// Of those, datagrams the kernel refused for good.
+    lost: u16,
+    flags: u8,
+    owner: usize,
+    id: u32,
+    dst: SocketAddr,
+    expires: u64,
+}
+
+/// Send-side counters of a ring-backed engine.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RingTxStats {
+    pub packets: u64,
+    pub gso_trains: u64,
+    pub gso_segments: u64,
+    pub gso_rejects: u64,
+    /// Failures reported after their batch had been settled (the kernel
+    /// held completions back): counted, attributed to no session.
+    pub late_errors: u64,
+}
+
+/// What a pass staged and the ring has not confirmed yet.
+pub(crate) struct RingTx {
+    buf: Box<[u8]>,
+    pos: usize,
+    recs: Vec<TxRec>,
+    /// `recs[..pushed]` are with the ring since the last [`RingTx::settle`].
+    pushed: usize,
+    /// Datagrams in `recs[pushed..]`.
+    staged: usize,
+    /// Number of the current batch, part of every tag.
+    batch: u16,
+    /// Not before this time are kept datagrams offered again.
+    pub retry_at: u64,
+    /// How long a blocked engine waits before the next offer.
+    retry_us: u64,
+    gso: bool,
+    /// No trains before this time (see `batch::Sender`).
+    gso_off_until: u64,
+    /// The ring switched this socket to plain sends: ask it for trains
+    /// again once `gso_off_until` has passed.
+    gso_reenable: bool,
+    /// Hosts that refused a train, and when each entry lapses.
+    deny: Vec<(IpAddr, u64)>,
+    /// The engine's clock at the last push or settle (microseconds).
+    now: u64,
+    first_error: Option<io::Error>,
+    pub stats: RingTxStats,
+}
+
+impl RingTx {
+    fn new(gso: bool, retry_us: u64) -> Self {
+        Self {
+            buf: vec![0u8; STAGE_BYTES].into_boxed_slice(),
+            pos: 0,
+            recs: Vec::with_capacity(STAGE_RECS),
+            pushed: 0,
+            staged: 0,
+            batch: 0,
+            retry_at: 0,
+            retry_us,
+            gso,
+            gso_off_until: 0,
+            gso_reenable: false,
+            deny: Vec::new(),
+            now: 0,
+            first_error: None,
+            stats: RingTxStats::default(),
+        }
+    }
+
+    /// Room for one more datagram of any size before the next submit.
+    #[inline]
+    fn has_room(&self) -> bool {
+        self.staged < STAGE_DATAGRAMS
+            && self.pos + MAX_DATAGRAM_LEN <= self.buf.len()
+            && self.recs.len() < STAGE_RECS
+    }
+
+    /// Where the next datagram is written.
+    #[inline]
+    fn slot(&mut self) -> &mut [u8] {
+        &mut self.buf[self.pos..self.pos + MAX_DATAGRAM_LEN]
+    }
+
+    #[inline]
+    fn has_unpushed(&self) -> bool {
+        self.pushed < self.recs.len()
+    }
+
+    fn set_gso(&mut self, on: bool) {
+        self.gso = on;
+        self.gso_off_until = 0;
+        self.gso_reenable = on;
+        self.deny.clear();
+    }
+
+    #[inline]
+    fn gso_active(&self, now: u64) -> bool {
+        self.gso && now >= self.gso_off_until
+    }
+
+    #[inline]
+    fn trains_to(&self, dst: &SocketAddr, now: u64) -> bool {
+        self.gso_active(now)
+            && (self.deny.is_empty() || !self.deny.iter().any(|&(host, _)| host == dst.ip()))
+    }
+
+    /// Takes in the `len` bytes just written to [`slot`](Self::slot). The
+    /// rule for joining the message before it is `batch::train_len`'s (one
+    /// destination, one non-zero connection id, equal sizes with an
+    /// optional shorter last one, the kernel's segment and byte limits),
+    /// plus: one session.
+    #[inline]
+    fn commit(
+        &mut self,
+        len: usize,
+        dst: SocketAddr,
+        owner: usize,
+        id: u32,
+        expires: u64,
+        now: u64,
+    ) {
+        let off = self.pos;
+        self.pos += len;
+        self.staged += 1;
+        let conn = [
+            self.buf[off + 4],
+            self.buf[off + 5],
+            self.buf[off + 6],
+            self.buf[off + 7],
+        ];
+        if self.recs.len() > self.pushed {
+            let last = self.recs.last_mut().unwrap();
+            let at = last.off as usize;
+            if last.flags & CLOSED == 0
+                && last.owner == owner
+                && last.dst == dst
+                && len != 0
+                && len <= last.seg as usize
+                && (last.count as usize) < batch::GSO_MAX_SEGMENTS
+                && last.len as usize + len <= batch::GSO_MAX_BYTES
+                && self.buf[at + 4..at + 8] == conn
+            {
+                last.len += len as u32;
+                last.count += 1;
+                last.expires = last.expires.min(expires);
+                if len < last.seg as usize {
+                    last.flags |= CLOSED;
+                }
+                return;
+            }
+        }
+        // A datagram with connection id 0 is a ClientHello: always alone.
+        let alone = conn == [0; 4] || !self.trains_to(&dst, now);
+        self.recs.push(TxRec {
+            off: off as u32,
+            len: len as u32,
+            seg: len as u16,
+            count: 1,
+            lost: 0,
+            flags: if alone { CLOSED } else { 0 },
+            owner,
+            id,
+            dst,
+            expires,
+        });
+    }
+
+    /// A session is gone: what it still has staged is not sent.
+    fn cancel(&mut self, owner: usize) {
+        for r in &mut self.recs[self.pushed..] {
+            if r.owner == owner {
+                r.expires = 0;
+            }
+        }
+    }
+
+    /// Earliest expiry of what is staged and not yet with the ring.
+    fn deadline(&self) -> Option<u64> {
+        self.recs[self.pushed..].iter().map(|r| r.expires).min()
+    }
+
+    #[inline]
+    fn tag(&self, index: usize) -> u16 {
+        self.batch << TAG_INDEX_BITS | index as u16
+    }
+
+    /// Hands every staged message to the ring, in order. When the ring's
+    /// queue or arena fills, what it holds is submitted (no wait) and the
+    /// push goes on. Returns early, with the rest still staged, only when
+    /// the kernel takes no submissions (its completion queue is backed up).
+    fn push(&mut self, ring: &mut Ring, sock: SockId, now: u64) -> io::Result<()> {
+        self.now = now;
+        if self.gso_reenable && self.gso && now >= self.gso_off_until {
+            self.gso_reenable = false;
+            let _ = ring.set_gso(sock, true);
+        }
+        let trains = ring.gso_enabled(sock);
+        while self.pushed < self.recs.len() {
+            let i = self.pushed;
+            let tag = self.tag(i);
+            let r = &mut self.recs[i];
+            if r.expires <= now {
+                // Cancelled, or kept past its latency budget.
+                r.lost = r.count;
+                self.pushed += 1;
+                self.staged -= r.count as usize;
+                continue;
+            }
+            let bytes = &self.buf[r.off as usize..(r.off + r.len) as usize];
+            ring.set_send_tag(tag);
+            let mut flushed = false;
+            loop {
+                let res = if r.count > 1 {
+                    ring.push_send_gso(sock, Some(r.dst), bytes, r.seg as usize)
+                } else {
+                    ring.push_send_to(sock, r.dst, bytes)
+                };
+                match res {
+                    Ok(()) => {
+                        if r.count > 1 && trains {
+                            r.flags |= COUNTED;
+                            self.stats.gso_trains += 1;
+                            self.stats.gso_segments += u64::from(r.count);
+                        }
+                        break;
+                    }
+                    Err(e) if e.is_backpressure() && !flushed => {
+                        ring.submit()?;
+                        if ring.pending_sqes() != 0 {
+                            return Ok(());
+                        }
+                        flushed = true;
+                    }
+                    // Cannot be queued even on an empty ring.
+                    Err(_) => {
+                        r.lost = r.count;
+                        break;
+                    }
+                }
+            }
+            self.pushed += 1;
+            self.staged -= r.count as usize;
+        }
+        Ok(())
+    }
+
+    /// The staged message a failed send's tag names, if it is one of the
+    /// batch that is with the ring now.
+    #[inline]
+    fn rec_of(&mut self, tag: u16) -> Option<&mut TxRec> {
+        let index = (tag & (STAGE_RECS as u16 - 1)) as usize;
+        if tag == uring::NO_TAG || tag >> TAG_INDEX_BITS != self.batch || index >= self.pushed {
+            self.stats.late_errors += 1;
+            return None;
+        }
+        Some(&mut self.recs[index])
+    }
+
+    /// A send failed: the message itself, or one of the plain datagrams a
+    /// refused train was sent again as.
+    fn note_error(&mut self, tag: u16, errno: i32, bytes: u32) {
+        let Some(r) = self.rec_of(tag) else {
+            return;
+        };
+        let transient = matches!(errno, libc::EAGAIN | libc::ENOBUFS);
+        if r.count == 1 || bytes == r.len {
+            if transient {
+                // Nothing of it left: it can be offered again as it is.
+                r.flags |= RETRY;
+                return;
+            }
+            r.lost = r.count;
+        } else {
+            // One datagram of a train that went out singly. Which one is
+            // not known, so it cannot be kept for another try.
+            r.lost = (r.lost + 1).min(r.count);
+        }
+        if !transient && r.owner != NO_OWNER && self.first_error.is_none() {
+            self.first_error = Some(io::Error::from_raw_os_error(errno));
+        }
+    }
+
+    /// The kernel refused a message as a train. `resent`: the ring queued
+    /// its datagrams again singly (their failures follow as errors).
+    /// `socket`: the ring stopped building trains on the socket.
+    fn note_refused(&mut self, tag: u16, resent: bool, socket: bool, now: u64) {
+        if socket {
+            // Singly for a minute, then trains are asked for again.
+            self.gso_off_until = now.saturating_add(batch::GSO_RETRY_US);
+            self.gso_reenable = true;
+            self.deny.clear();
+        }
+        let Some(r) = self.rec_of(tag) else {
+            return;
+        };
+        r.flags |= REFUSED;
+        if !resent {
+            r.lost = r.count;
+        }
+    }
+
+    /// Closes the batch that is with the ring, once the kernel has taken
+    /// all of it: `account(owner, id, sent, dropped)` for every message,
+    /// except those the kernel had no room for, which stay staged (in
+    /// order, ahead of anything staged since) for the next offer. Returns
+    /// whether any did.
+    fn settle(&mut self, now: u64, mut account: impl FnMut(usize, u32, u64, u64)) -> bool {
+        self.now = now;
+        if !self.deny.is_empty() {
+            self.deny.retain(|&(_, until)| until > now);
+        }
+        let mut blocked = false;
+        let (mut keep, mut pos, mut staged) = (0usize, 0usize, 0usize);
+        for i in 0..self.recs.len() {
+            let mut r = self.recs[i];
+            if i < self.pushed {
+                if r.flags & REFUSED != 0 {
+                    if r.flags & COUNTED != 0 {
+                        self.stats.gso_trains -= 1;
+                        self.stats.gso_segments -= u64::from(r.count);
+                    }
+                    if r.lost == 0 {
+                        // The same datagrams left singly: it is the train
+                        // this path refuses, not the destination.
+                        self.stats.gso_rejects += 1;
+                        let until = now.saturating_add(batch::GSO_RETRY_US);
+                        if self.deny.len() < batch::GSO_DENY_MAX {
+                            self.deny.push((r.dst.ip(), until));
+                        } else {
+                            self.gso_off_until = until;
+                            self.deny.clear();
+                        }
+                    }
+                }
+                if r.flags & RETRY == 0 || r.expires <= now {
+                    let lost = if r.flags & RETRY != 0 { r.count } else { r.lost };
+                    let sent = u64::from(r.count - lost);
+                    self.stats.packets += sent;
+                    account(r.owner, r.id, sent, u64::from(lost));
+                    continue;
+                }
+                blocked = true;
+                r.flags = CLOSED;
+                r.lost = 0;
+            }
+            let (off, len) = (r.off as usize, r.len as usize);
+            if off != pos {
+                self.buf.copy_within(off..off + len, pos);
+                r.off = pos as u32;
+            }
+            pos += len;
+            staged += r.count as usize;
+            self.recs[keep] = r;
+            keep += 1;
+        }
+        self.recs.truncate(keep);
+        self.pos = pos;
+        self.pushed = 0;
+        self.staged = staged;
+        self.batch = (self.batch + 1) % TAG_BATCHES;
+        if blocked {
+            self.retry_at = now.saturating_add(self.retry_us);
+        }
+        blocked
+    }
+}
+
+/// A ring that is only ever touched through `&mut Engine`.
+struct RingCell(Ring);
+// SAFETY: `Ring` is `Send` and not `Sync` because its methods must not run
+// on two threads at once. `RingCell` is private to this module and every
+// use of the ring inside goes through `&mut RingIo`, reached from
+// `&mut Engine` only; no `&self` method of `Engine` or `RingIo` touches it
+// (the counters `Engine::io_stats` reports are copied into plain fields of
+// `RingIo` after each submit). A shared `&Engine` therefore cannot reach
+// the ring at all.
+unsafe impl Sync for RingCell {}
+
+/// The ring side of a ring-backed [`Engine`].
+pub(crate) struct RingIo {
+    ring: RingCell,
+    sock: SockId,
+    /// For engines that wait in the ring ([`Engine::open`]).
+    pub waker: Option<uring::Waker>,
+    pub tx: RingTx,
+    /// A waker fired since the flag was last taken.
+    pub woken: bool,
+    /// `io_uring_enter` calls so far.
+    pub enters: u64,
+    /// Datagrams received through the ring so far.
+    pub datagrams: u64,
+    rest: Rest,
+    /// The last enter left deferred work behind: its receive yielded with
+    /// datagrams still in the socket. Sampled as the enter returns, before
+    /// anything that arrives later can set the same flag.
+    yielded: bool,
+}
+
+/// How the rest of a burst is taken when a receive yielded in the middle
+/// of it (see `Engine::ring_take_rest`).
+#[derive(Clone, Copy, PartialEq)]
+enum Rest {
+    /// There is none: the kernel carries on within the enter.
+    Whole,
+    /// Straight from the socket.
+    Direct,
+    /// By further enters.
+    Enters,
+}
+
+/// Whether one enter takes a burst of any length on this kernel. A
+/// multishot receive yields after every 33rd datagram (since Linux 6.8).
+/// Some kernels run it on within the same enter (7.3 does), others leave
+/// the rest of the burst to the next one (6.8 does). Tried once per
+/// process, on a loopback socket; `false` when in doubt, which costs a
+/// read that may find nothing.
+fn enter_takes_whole_bursts() -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    const PORTION: usize = 33;
+    const BURST: usize = 40;
+    let taken = || -> io::Result<usize> {
+        let mut ring = Ring::new(&uring::Config {
+            sq_entries: 8,
+            cq_entries: 128,
+            recv_buffers: 64,
+            recv_buffer_len: 256,
+            send_arena_bytes: 4096,
+            send_slots: 1,
+            max_sockets: 1,
+            ..uring::Config::default()
+        })?;
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let rx = std::net::UdpSocket::bind(any)?;
+        let tx = std::net::UdpSocket::bind(any)?;
+        let id = ring.register_socket(&rx, 0)?;
+        ring.arm_recv_from(id)?;
+        // The receive is with the kernel before the burst comes, as in an
+        // engine: one that starts on a full socket runs differently.
+        ring.submit()?;
+        let to = rx.local_addr()?;
+        for _ in 0..BURST {
+            tx.send_to(&[0; 8], to)?;
+        }
+        ring.submit_and_wait(1, Some(Duration::from_millis(20)))?;
+        let mut got = 0;
+        let mut cq = ring.completions();
+        while let Some(ev) = cq.next() {
+            got += usize::from(matches!(ev, Event::Recv { .. }));
+        }
+        Ok(got)
+    };
+    *KNOWN.get_or_init(|| {
+        // Any other count: the burst had not arrived in full (a loaded
+        // machine delivers loopback datagrams late), or this kernel yields
+        // elsewhere.
+        for _ in 0..8 {
+            match taken() {
+                Ok(BURST) => return true,
+                Ok(PORTION) | Err(_) => return false,
+                Ok(_) => {}
+            }
+        }
+        false
+    })
+}
+
+impl RingIo {
+    /// A ring with `sock` registered and its receive armed (the kernel
+    /// sees both at the first submit, on the thread that makes it).
+    pub fn new(sock: &UdpSocket, gso: bool, own_wait: bool) -> io::Result<Self> {
+        uring::probe().map_err(io::Error::from)?;
+        let mut ring = Ring::new(&uring::Config {
+            recv_buffer_len: RECV_BUFFER_LEN,
+            send_arena_bytes: STAGE_BYTES,
+            // One socket for the ring's whole life.
+            max_sockets: 2,
+            ..uring::Config::default()
+        })?;
+        let id = ring.register_socket(sock, 0)?;
+        ring.arm_recv_from(id)?;
+        let waker = if own_wait {
+            Some(ring.waker()?)
+        } else {
+            None
+        };
+        // An engine in the caller's poller keeps to the ring: the kernel's
+        // unfinished receive would otherwise call it straight back for a
+        // pass that finds nothing.
+        let rest = if !(own_wait && ring.defer_taskrun()) {
+            Rest::Enters
+        } else if enter_takes_whole_bursts() {
+            Rest::Whole
+        } else {
+            Rest::Direct
+        };
+        Ok(Self {
+            ring: RingCell(ring),
+            sock: id,
+            waker,
+            tx: RingTx::new(gso, if own_wait { RETRY_US } else { 0 }),
+            woken: false,
+            enters: 0,
+            datagrams: 0,
+            rest,
+            yielded: false,
+        })
+    }
+}
+
+impl Engine {
+    /// See [`Engine::set_gso`].
+    pub(crate) fn ring_set_gso(&mut self, on: bool) {
+        if let Some(io) = self.ring.as_mut() {
+            io.tx.set_gso(on);
+        }
+    }
+
+    /// True while trains are built (as of the last submit).
+    pub(crate) fn ring_gso_active(&self) -> bool {
+        self.ring
+            .as_ref()
+            .is_some_and(|io| io.tx.gso_active(io.tx.now))
+    }
+
+    pub(crate) fn ring_cancel(&mut self, owner: usize) {
+        if let Some(io) = self.ring.as_mut() {
+            io.tx.cancel(owner);
+        }
+    }
+
+    /// Earliest time the staged datagrams need attention: an expiry, and
+    /// while the socket is full, the next offer.
+    pub(crate) fn ring_deadline(&self) -> Option<u64> {
+        let io = self.ring.as_ref()?;
+        // What a pass has just staged leaves with the next submit: only
+        // datagrams kept for a full socket wait for a time.
+        if !self.blocked || !io.tx.has_unpushed() {
+            return None;
+        }
+        let expiry = io.tx.deadline();
+        if io.tx.retry_us == 0 {
+            // The caller's poller reports when the socket has room.
+            return expiry;
+        }
+        Some(expiry.map_or(io.tx.retry_at, |e| e.min(io.tx.retry_at)))
+    }
+
+    /// When a blocked engine may run its due sessions again.
+    pub(crate) fn ring_retry_at(&self, now: u64) -> u64 {
+        match self.ring.as_ref() {
+            Some(io) if io.tx.retry_us != 0 => io.tx.retry_at.max(now),
+            _ => now.saturating_add(1_000),
+        }
+    }
+
+    /// The ring's `stage`: the session writes its datagrams straight into
+    /// the staging area.
+    pub(crate) fn stage_ring(&mut self, idx: usize, now: u64) -> io::Result<()> {
+        for _ in 0..MAX_SEND_PER_SESSION {
+            if !self.ring.as_ref().is_some_and(|io| io.tx.has_room()) {
+                self.ring_flush(now)?;
+                if self.blocked || !self.ring.as_ref().is_some_and(|io| io.tx.has_room()) {
+                    break;
+                }
+            }
+            let Some(io) = self.ring.as_mut() else {
+                break;
+            };
+            let e = &mut self.slots[idx];
+            let s = e.session.as_mut().unwrap();
+            let Some((path, n)) = s.poll_transmit(now, io.tx.slot()) else {
+                break;
+            };
+            let dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
+            let expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+            io.tx.commit(n, dst, idx, e.local_id, expires, now);
+        }
+        Ok(())
+    }
+
+    /// The ring's `queue_hello`.
+    pub(crate) fn queue_hello_ring(&mut self, now: u64, dst: SocketAddr, bytes: &[u8]) {
+        if self.hello_direct {
+            // Outside a pass (`connect`): the hello leaves now, with a
+            // plain send, and the ring is left for its own thread.
+            if self.sock.send_to(bytes, dst).is_ok() {
+                if let Some(io) = self.ring.as_mut() {
+                    io.tx.stats.packets += 1;
+                }
+            }
+            return;
+        }
+        if !self.ring.as_ref().is_some_and(|io| io.tx.has_room()) {
+            if !self.blocked {
+                let _ = self.ring_flush(now);
+            }
+            if !self.ring.as_ref().is_some_and(|io| io.tx.has_room()) {
+                return;
+            }
+        }
+        let Some(io) = self.ring.as_mut() else {
+            return;
+        };
+        io.tx.slot()[..bytes.len()].copy_from_slice(bytes);
+        io.tx.commit(
+            bytes.len(),
+            dst,
+            NO_OWNER,
+            0,
+            now.saturating_add(HELLO_EXPIRY_US),
+            now,
+        );
+    }
+
+    /// One `io_uring_enter` (or none, when there is nothing to submit and
+    /// the kernel holds nothing): submits what is staged and waits.
+    /// `wait`: `Some(0)` does not wait, `None` waits without limit.
+    fn ring_enter(&mut self, now_us: u64, wait: Option<Duration>) -> io::Result<()> {
+        let Some(io) = self.ring.as_mut() else {
+            return Ok(());
+        };
+        if io.tx.has_unpushed() && !(self.blocked && now_us < io.tx.retry_at) {
+            io.tx.push(&mut io.ring.0, io.sock, now_us)?;
+        }
+        let res = match wait {
+            Some(d) if d.is_zero() => io.ring.0.submit_and_wait(0, None),
+            wait => io.ring.0.submit_and_wait(1, wait),
+        };
+        io.enters = io.ring.0.stats().enters;
+        io.yielded = io.ring.0.kernel_has_work();
+        res.map(drop)
+    }
+
+    /// Handles every completion the ring holds: datagrams, failed sends,
+    /// wakes. Returns the number of datagrams.
+    fn ring_harvest(&mut self, now_us: u64, failed: &mut Option<io::Error>) -> usize {
+        // Out of `self` while datagram handlers borrow the engine. Nothing
+        // they call sends (output is staged by the pass that follows).
+        let Some(mut io) = self.ring.take() else {
+            return 0;
+        };
+        let mut got = 0usize;
+        let mut any = false;
+        {
+            let RingIo {
+                ring, tx, woken, ..
+            } = &mut *io;
+            let mut cq = ring.0.completions();
+            while let Some(ev) = cq.next() {
+                any = true;
+                match ev {
+                    Event::Recv {
+                        addr: Some(from),
+                        data,
+                        truncated: false,
+                        ..
+                    } => {
+                        got += 1;
+                        self.handle_incoming_dgram(now_us, from, data);
+                    }
+                    // Longer than any datagram of ours.
+                    Event::Recv { .. } => got += 1,
+                    Event::SendError {
+                        errno, bytes, tag, ..
+                    } => tx.note_error(tag, errno, bytes),
+                    Event::GsoRefused { resent, tag, .. } => {
+                        tx.note_refused(tag, resent, false, now_us);
+                    }
+                    Event::GsoDisabled { resent, tag, .. } => {
+                        tx.note_refused(tag, resent, true, now_us);
+                    }
+                    Event::RecvError { errno, rearmed, .. } => {
+                        if !rearmed && failed.is_none() {
+                            *failed = Some(io::Error::from_raw_os_error(errno));
+                        }
+                    }
+                    Event::Wake => *woken = true,
+                }
+            }
+        }
+        io.datagrams += got as u64;
+        // The ring must be submitted to before it receives again (its
+        // buffers ran out, say). A loop that sleeps in its own poller has
+        // to come straight back for that; one that waits in the ring
+        // submits with its next wait anyway. After an enter that brought
+        // nothing the kernel's flag is not believed: that enter ran all
+        // there was to run, a datagram that came later rings the caller's
+        // poller, and the flag can be stale (`Ring::kernel_has_work`), which
+        // would keep the caller spinning.
+        self.read_again = self.registry.is_some()
+            && (io.ring.0.wants_submit() || (any && io.ring.0.kernel_has_work()));
+        self.ring = Some(io);
+        if let Some(link) = self.shard.as_mut() {
+            if link.dirty {
+                link.post_all();
+            }
+        }
+        got
+    }
+
+    /// One enter with `wait`, then everything it brought.
+    fn ring_take(
+        &mut self,
+        now_us: u64,
+        wait: Option<Duration>,
+        failed: &mut Option<io::Error>,
+    ) -> io::Result<usize> {
+        self.ring_enter(now_us, wait)?;
+        let got = self.ring_harvest(now_us, failed);
+        self.ring_settle(now_us)?;
+        Ok(got + self.ring_take_rest(now_us, got, failed)?)
+    }
+
+    /// The rest of a burst, after an enter that brought `last` datagrams.
+    ///
+    /// Where a multishot receive that yields carries on at the next enter
+    /// only (`enter_takes_whole_bursts`), the rest is read straight from
+    /// the socket, 64 datagrams a call, while batches come back full: the
+    /// epoll backend's read and its rule. That is safe for the order of
+    /// datagrams because this ring only receives inside an enter
+    /// (`DEFER_TASKRUN`): what the socket holds now is newer than every
+    /// completion already taken, and the kernel's own receive finds an
+    /// empty socket, or later datagrams, when it runs again.
+    ///
+    /// A ring without `DEFER_TASKRUN` (before Linux 6.1) may receive at
+    /// any system call. There, and in an engine that sleeps in its caller's
+    /// poller, the rest is taken by further enters, until one brings
+    /// nothing.
+    fn ring_take_rest(
+        &mut self,
+        now_us: u64,
+        last: usize,
+        failed: &mut Option<io::Error>,
+    ) -> io::Result<usize> {
+        let Some(io) = self.ring.as_ref() else {
+            return Ok(0);
+        };
+        if last == 0 || !io.yielded || io.rest == Rest::Whole {
+            return Ok(0);
+        }
+        let mut got = 0usize;
+        if io.rest == Rest::Enters {
+            while got < MAX_READ_PER_PASS
+                && self
+                    .ring
+                    .as_ref()
+                    .is_some_and(|io| io.ring.0.kernel_has_work())
+            {
+                self.ring_enter(now_us, Some(Duration::ZERO))?;
+                let more = self.ring_harvest(now_us, failed);
+                self.ring_settle(now_us)?;
+                if more == 0 {
+                    break;
+                }
+                got += more;
+            }
+            return Ok(got);
+        }
+        let Some(mut rx) = self.rx_batch.take() else {
+            return Ok(0);
+        };
+        while got < MAX_READ_PER_PASS {
+            match rx.fill(&self.sock) {
+                Ok(n) => {
+                    for i in 0..n {
+                        if let Some((from, slice)) = rx.item_mut(i) {
+                            self.handle_incoming_dgram(now_us, from, slice);
+                        }
+                    }
+                    got += n;
+                    if n < batch::RecvBatch::CAP {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failed.get_or_insert(e);
+                    break;
+                }
+            }
+        }
+        self.rx_batch = Some(rx);
+        if let Some(link) = self.shard.as_mut() {
+            if link.dirty {
+                link.post_all();
+            }
+        }
+        Ok(got)
+    }
+
+    /// Books the sends of the batch the kernel has taken and keeps what it
+    /// had no room for.
+    fn ring_settle(&mut self, now_us: u64) -> io::Result<()> {
+        let Some(io) = self.ring.as_mut() else {
+            return Ok(());
+        };
+        if io.tx.pushed == 0 || io.ring.0.pending_sqes() != 0 {
+            return Ok(());
+        }
+        let slots = &mut self.slots;
+        let blocked = io.tx.settle(now_us, |owner, id, sent, lost| {
+            if let Some(e) = slots.get_mut(owner) {
+                if e.local_id == id {
+                    e.sent += sent;
+                    e.dropped += lost;
+                }
+            }
+        });
+        if let Some(e) = io.tx.first_error.take() {
+            self.send_error.get_or_insert(e);
+        }
+        if blocked != self.blocked {
+            self.blocked = blocked;
+            if let Some(registry) = self.registry.as_ref() {
+                // The caller's poller reports when the socket has room.
+                let interest = if blocked {
+                    Interest::READABLE | Interest::WRITABLE
+                } else {
+                    Interest::READABLE
+                };
+                registry.reregister(&mut self.sock, self.token, interest)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits what is staged now, without waiting, and takes the results:
+    /// used when the staging area is full in the middle of a pass and at
+    /// the end of a pass that has no wait behind it.
+    pub(crate) fn ring_flush(&mut self, now_us: u64) -> io::Result<()> {
+        let mut failed = None;
+        self.ring_enter(now_us, Some(Duration::ZERO))?;
+        self.ring_harvest(now_us, &mut failed);
+        self.ring_settle(now_us)?;
+        if let Some(e) = failed {
+            // Reported when the pass is complete, like a refused send.
+            self.send_error.get_or_insert(e);
+        }
+        Ok(())
+    }
+
+    fn ring_unpushed(&self) -> bool {
+        self.ring.as_ref().is_some_and(|io| io.tx.has_unpushed())
+    }
+
+    /// Before a pass computes something long (key exchanges): what it has
+    /// staged so far leaves now instead of waiting for the pass's submit.
+    pub(crate) fn ring_flush_staged(&mut self, now_us: u64) {
+        if !self.blocked && self.ring_unpushed() {
+            if let Err(e) = self.ring_flush(now_us) {
+                self.send_error.get_or_insert(e);
+            }
+        }
+    }
+
+    /// Datagrams read so far, by enters and by direct reads.
+    fn ring_read(&self) -> u64 {
+        self.ring.as_ref().map_or(0, |io| io.datagrams)
+            + self.rx_batch.as_ref().map_or(0, |rx| rx.stats.packets)
+    }
+
+    /// Whether a waker fired since the last call. Any enter may bring the
+    /// wake, also one that only submits in the middle of a pass.
+    fn ring_take_woken(&mut self) -> bool {
+        self.ring
+            .as_mut()
+            .is_some_and(|io| std::mem::take(&mut io.woken))
+    }
+
+    /// [`Engine::service`] on the ring: take what arrived, run the pass,
+    /// submit what it staged. No wait.
+    pub(crate) fn service_ring(&mut self, now: Instant) -> io::Result<()> {
+        let now_us = self.now_us(now);
+        self.turns += 1;
+        let mut failed = None;
+        self.ring_take(now_us, Some(Duration::ZERO), &mut failed)?;
+        self.run_pass(now_us)?;
+        if !self.blocked && self.ring_unpushed() {
+            self.ring_enter(now_us, Some(Duration::ZERO))?;
+            self.ring_harvest(now_us, &mut failed);
+            self.ring_settle(now_us)?;
+        }
+        pass_result(failed, &mut self.send_error)
+    }
+
+    /// [`Engine::turn`] on the ring.
+    pub(crate) fn turn_ring(
+        &mut self,
+        mut now: Instant,
+        deadline: Option<Instant>,
+    ) -> io::Result<Turn> {
+        let seen = (self.media_ticks, self.hello_stats.accepted);
+        let read0 = self.ring_read();
+        let mut failed: Option<io::Error> = None;
+        let mut woken = false;
+        loop {
+            let mut now_us = self.now_us(now);
+            self.turns += 1;
+            // Due timers, what the application queued, handshake work:
+            // staged, not yet submitted.
+            if let Err(e) = self.run_pass(now_us) {
+                failed.get_or_insert(e);
+            }
+            // A submit in the middle of the pass brings what has arrived,
+            // like any other: datagrams, and the wake this turn must not
+            // sleep through.
+            woken |= self.ring_take_woken();
+            let visible = self.ring_read() != read0
+                || woken
+                || seen != (self.media_ticks, self.hello_stats.accepted)
+                || failed.is_some()
+                || self.send_error.is_some();
+            let expired = deadline.is_some_and(|d| d <= now);
+            let wait = if visible || expired {
+                Some(Duration::ZERO)
+            } else {
+                let until = deadline.map(|d| d.saturating_duration_since(now));
+                match (self.next_timeout(now), until) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            };
+            // This turn's one system call: the staged sends leave and the
+            // thread sleeps until a datagram, a wake or the deadline.
+            self.ring_enter(now_us, wait)?;
+            if wait != Some(Duration::ZERO) {
+                now = Instant::now();
+                now_us = self.now_us(now);
+            }
+            let got = self.ring_harvest(now_us, &mut failed);
+            self.ring_settle(now_us)?;
+            // The rest of a long burst, before anything is answered.
+            self.ring_take_rest(now_us, got, &mut failed)?;
+            woken |= self.ring_take_woken();
+            let arrived = self.ring_read() != read0;
+            if arrived || woken {
+                // What the datagrams call for (feedback, NAKs, repairs,
+                // handshake answers) leaves before the caller gets the
+                // thread back, as it does in `service`.
+                if let Err(e) = self.run_pass(now_us) {
+                    failed.get_or_insert(e);
+                }
+                if !self.blocked && self.ring_unpushed() {
+                    self.ring_enter(now_us, Some(Duration::ZERO))?;
+                    self.ring_harvest(now_us, &mut failed);
+                    self.ring_settle(now_us)?;
+                }
+            }
+            if visible
+                || expired
+                || arrived
+                || woken
+                || deadline.is_some_and(|d| d <= now)
+                || seen != (self.media_ticks, self.hello_stats.accepted)
+            {
+                break;
+            }
+            // Only an engine timer ran out: the next pass stages what it
+            // calls for and the next enter submits it and waits again.
+        }
+        let datagrams = (self.ring_read() - read0) as usize;
+        let ready = !self.ready.is_empty() || !self.accepted.is_empty();
+        match pass_result(failed, &mut self.send_error) {
+            Ok(()) => Ok(Turn {
+                datagrams,
+                woken,
+                ready,
+                timed_out: datagrams == 0 && !woken && !ready,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dst(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// Stages one datagram of `len` bytes with connection id `conn`.
+    fn put(tx: &mut RingTx, len: usize, conn: u32, to: SocketAddr, owner: usize) {
+        let slot = tx.slot();
+        slot[..len].fill(owner as u8);
+        slot[4..8].copy_from_slice(&conn.to_be_bytes());
+        tx.commit(len, to, owner, 7, 1_000_000, 10);
+    }
+
+    fn shape(tx: &RingTx) -> Vec<(u16, u32)> {
+        tx.recs.iter().map(|r| (r.count, r.len)).collect()
+    }
+
+    /// The same cases as `batch::tests::train_groups_equal_sizes...`: the
+    /// ring's staging groups datagrams by the rule the epoll sender uses.
+    #[test]
+    fn staging_builds_trains_by_the_engine_rule() {
+        let mut tx = RingTx::new(true, 0);
+        // Equal sizes join; a shorter one joins and ends the train.
+        for len in [1200, 1200, 1200, 700, 1200] {
+            put(&mut tx, len, 9, dst(1), 0);
+        }
+        assert_eq!(shape(&tx), [(4, 4300), (1, 1200)]);
+        // A longer one never joins.
+        put(&mut tx, 1300, 9, dst(1), 0);
+        assert_eq!(shape(&tx)[2], (1, 1300));
+        // Another destination, connection id or session starts a new one.
+        put(&mut tx, 1300, 9, dst(2), 0);
+        put(&mut tx, 1300, 8, dst(2), 0);
+        put(&mut tx, 1300, 8, dst(2), 1);
+        assert_eq!(tx.recs.len(), 6);
+        // Hellos (connection id 0) travel alone.
+        put(&mut tx, 100, 0, dst(3), 2);
+        put(&mut tx, 100, 0, dst(3), 2);
+        assert_eq!(shape(&tx)[6..], [(1, 100), (1, 100)]);
+        // The kernel's limits: 64 segments, 65,507 bytes.
+        let mut tx = RingTx::new(true, 0);
+        for _ in 0..70 {
+            put(&mut tx, 100, 5, dst(4), 0);
+        }
+        assert_eq!(shape(&tx), [(64, 6400), (6, 600)]);
+        let mut tx = RingTx::new(true, 0);
+        for _ in 0..50 {
+            put(&mut tx, 1400, 5, dst(4), 0);
+        }
+        assert_eq!(shape(&tx), [(46, 64_400), (4, 5600)]);
+        // The bytes lie back to back, in order.
+        assert_eq!(tx.recs[1].off, 64_400);
+        // GSO off, or a host on the deny list: one message per datagram.
+        let mut tx = RingTx::new(false, 0);
+        put(&mut tx, 1200, 9, dst(1), 0);
+        put(&mut tx, 1200, 9, dst(1), 0);
+        assert_eq!(shape(&tx), [(1, 1200), (1, 1200)]);
+        let mut tx = RingTx::new(true, 0);
+        tx.deny.push((dst(1).ip(), u64::MAX));
+        put(&mut tx, 1200, 9, dst(1), 0);
+        put(&mut tx, 1200, 9, dst(1), 0);
+        assert_eq!(tx.recs.len(), 2);
+    }
+
+    /// What the kernel reports for a batch decides, message by message:
+    /// sent, dropped for good (an error for the session), or kept for the
+    /// next offer in the original order.
+    #[test]
+    fn settle_books_sends_drops_and_keeps_what_found_no_room() {
+        let mut tx = RingTx::new(true, 250);
+        put(&mut tx, 1000, 1, dst(1), 0); // sent
+        put(&mut tx, 1000, 2, dst(2), 1); // refused for good
+        put(&mut tx, 1000, 3, dst(3), 2); // no room
+        for _ in 0..3 {
+            put(&mut tx, 1000, 4, dst(4), 3); // train: refused, re-sent, one lost
+        }
+        for _ in 0..2 {
+            put(&mut tx, 1000, 5, dst(5), 4); // train: no room
+        }
+        for _ in 0..2 {
+            put(&mut tx, 1000, 6, dst(6), 5); // train: refused, re-sent whole
+        }
+        put(&mut tx, 100, 0, dst(7), NO_OWNER); // hello: refused for good
+        assert_eq!(tx.recs.len(), 7);
+        tx.pushed = 7;
+        let t = |i: usize| tx.tag(i);
+        let tags: Vec<u16> = (0..7).map(t).collect();
+        tx.note_error(tags[1], libc::EINVAL, 1000);
+        tx.note_error(tags[2], libc::EAGAIN, 1000);
+        tx.note_refused(tags[3], true, false, 10);
+        tx.note_error(tags[3], libc::EMSGSIZE, 1000);
+        tx.note_error(tags[4], libc::ENOBUFS, 2000);
+        tx.note_refused(tags[5], true, false, 10);
+        tx.note_error(tags[6], libc::EPERM, 100);
+        // Staged after the batch went to the ring.
+        put(&mut tx, 500, 9, dst(9), 9);
+
+        let mut booked = Vec::new();
+        let blocked = tx.settle(20, |owner, _, sent, lost| booked.push((owner, sent, lost)));
+        assert!(blocked);
+        assert_eq!(
+            booked,
+            [
+                (0, 1, 0),
+                (1, 0, 1),
+                (3, 2, 1),
+                (5, 2, 0),
+                (NO_OWNER, 0, 1)
+            ]
+        );
+        // The first failure that belongs to a session; never a hello's.
+        assert_eq!(
+            tx.first_error.take().and_then(|e| e.raw_os_error()),
+            Some(libc::EINVAL)
+        );
+        // Kept: the datagram and the train without room, then the new one.
+        assert_eq!(shape(&tx), [(1, 1000), (2, 2000), (1, 500)]);
+        assert_eq!(
+            tx.recs.iter().map(|r| r.off).collect::<Vec<_>>(),
+            [0, 1000, 3000]
+        );
+        assert_eq!((tx.buf[0], tx.buf[1000], tx.buf[3000]), (2, 4, 9));
+        assert_eq!((tx.pushed, tx.pos, tx.retry_at), (0, 3500, 270));
+        // Only the host whose train left singly without loss is denied.
+        assert_eq!(tx.deny.len(), 1);
+        assert_eq!(tx.deny[0].0, dst(6).ip());
+        assert_eq!(tx.stats.gso_rejects, 1);
+        assert_eq!(tx.stats.packets, 5);
+
+        // A failure that names the batch already settled is not booked
+        // against whatever holds that index now.
+        tx.pushed = 3;
+        tx.note_error(tags[0], libc::EINVAL, 1000);
+        tx.note_error(uring::NO_TAG, libc::EINVAL, 1000);
+        assert_eq!(tx.stats.late_errors, 2);
+        assert!(tx.first_error.is_none());
+
+        // Offered again and taken: nothing is kept. One that outlived its
+        // latency budget is dropped instead of being kept again.
+        tx.note_error(tx.tag(1), libc::EAGAIN, 2000);
+        let mut booked = Vec::new();
+        let blocked = tx.settle(2_000_000, |owner, _, sent, lost| {
+            booked.push((owner, sent, lost));
+        });
+        assert!(!blocked);
+        assert_eq!(booked, [(2, 1, 0), (4, 0, 2), (9, 1, 0)]);
+        assert_eq!((tx.recs.len(), tx.pos), (0, 0));
+    }
+
+    /// A full socket buffer on a ring-backed engine: the datagrams the
+    /// kernel had no room for stay staged and are offered again (the
+    /// engine asks to be called back within a quarter millisecond, and
+    /// stages nothing new meanwhile); those still waiting when their
+    /// latency budget is spent are dropped and counted, without an error.
+    ///
+    /// The buffer is filled the way `tests/uring_nowait.rs` does it: a
+    /// minimal `SO_SNDBUF` and a neighbour that does not answer ARP, whose
+    /// queued datagrams stay charged to the socket. Needs a non-loopback
+    /// IPv4 route; skips without one.
+    #[test]
+    fn a_full_socket_keeps_datagrams_for_the_next_offer() {
+        use std::os::fd::AsRawFd;
+        if let Err(e) = uring::probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let scout = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let local = match scout
+            .connect("192.0.2.1:9")
+            .and_then(|()| scout.local_addr())
+        {
+            Ok(SocketAddr::V4(a)) if !a.ip().is_loopback() => *a.ip(),
+            other => {
+                eprintln!("SKIP: no non-loopback IPv4 route ({other:?})");
+                return;
+            }
+        };
+        let o = local.octets();
+        let last = if o[3] == 250 { 251 } else { 250 };
+        let hole = SocketAddr::from(([o[0], o[1], o[2], last], 9));
+
+        let cfg = EngineConfig {
+            io: IoBackend::Uring,
+            ..EngineConfig::default()
+        };
+        let mut eng = Engine::open(SocketAddr::from((local, 0)), &cfg).unwrap();
+        let tiny: libc::c_int = 1; // the kernel raises this to its minimum
+        // SAFETY: plain setsockopt with a live int.
+        let rc = unsafe {
+            libc::setsockopt(
+                eng.sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const tiny).cast(),
+                4,
+            )
+        };
+        assert_eq!(rc, 0);
+        let id = eng.add_session(
+            hole,
+            SessionConfig {
+                peer_conn_id: 0x4000_0001,
+                latency_us: 20_000,
+                fec_mode: FecMode::Off,
+                ..SessionConfig::default()
+            },
+            None,
+        );
+        // The first send finds the buffer empty and is taken whatever its
+        // size (the kernel checks before it charges); it then stays
+        // charged to the socket while the neighbour is unresolved.
+        let start = Instant::now();
+        for unit in 0..4 {
+            eng.send_unit(start, id, unit, 0, 1, Priority::Ref, &[0x5a; 1200])
+                .expect("unit queued");
+        }
+        eng.service(start).unwrap();
+        assert!(!eng.blocked);
+        let t0 = start + Duration::from_millis(1);
+        for unit in 4..24 {
+            eng.send_unit(t0, id, unit, 0, 1, Priority::Ref, &[0x5a; 1200])
+                .expect("unit queued");
+        }
+        eng.service(t0).expect("a full buffer is not an error");
+        let st = eng.stats(id).unwrap();
+        let staged = |eng: &Engine| -> u64 {
+            let tx = &eng.ring.as_ref().unwrap().tx;
+            tx.recs.iter().map(|r| u64::from(r.count)).sum()
+        };
+        let kept = staged(&eng);
+        assert!(eng.blocked, "the socket filled: {st:?}");
+        assert!(kept > 0 && st.wire_sent > 0, "kept {kept}, {st:?}");
+        assert_eq!(st.wire_dropped, 0, "nothing is given up yet");
+        // The engine asks for a turn soon, not at once and not never.
+        let wait = eng.next_timeout(t0).expect("a retry is due");
+        assert!(wait <= Duration::from_micros(RETRY_US), "{wait:?}");
+        // Offered again a little later: still no room, still kept, in order.
+        let t1 = t0 + Duration::from_millis(1);
+        eng.service(t1).unwrap();
+        assert!(eng.blocked);
+        assert_eq!(staged(&eng), kept);
+        assert_eq!(eng.stats(id).unwrap().wire_dropped, 0);
+        // Past the latency budget they are dropped, counted, and the
+        // engine is free to stage again (which fills the socket again).
+        let t2 = t0 + Duration::from_millis(25);
+        eng.service(t2).expect("an expired datagram is not an error");
+        let st = eng.stats(id).unwrap();
+        assert!(st.wire_dropped >= kept, "{st:?}");
+        // A turn in this state sleeps, it does not spin: a handful of
+        // enters for 5 ms, not thousands.
+        let before = eng.io_stats().uring_enters;
+        let now = Instant::now();
+        let _ = eng.turn(now, Some(now + Duration::from_millis(5)));
+        let enters = eng.io_stats().uring_enters - before;
+        assert!(enters <= 5_000 / RETRY_US + 8, "{enters} enters in 5 ms");
+    }
+
+    /// Media that a pass staged is with the kernel before the same pass
+    /// starts on a key exchange, as it is on the epoll backend: a submit of
+    /// its own, ahead of the one that carries the answer to the hello.
+    #[test]
+    fn staged_media_does_not_wait_for_a_key_exchange() {
+        if let Err(e) = uring::probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let cfg = EngineConfig {
+            io: IoBackend::Uring,
+            ..EngineConfig::default()
+        };
+        let mut eng = Engine::open(any, &cfg).unwrap();
+        eng.set_listen_config(SessionConfig::default());
+        let sink = std::net::UdpSocket::bind(any).unwrap();
+        let id = eng.add_session(
+            sink.local_addr().unwrap(),
+            SessionConfig {
+                peer_conn_id: 0x4000_0001,
+                fec_mode: FecMode::Off,
+                ..SessionConfig::default()
+            },
+            None,
+        );
+        let now = Instant::now();
+        eng.turn(now, Some(now)).unwrap();
+        // A post-quantum hello waits in the socket, media in the session.
+        let mut caller = Engine::open(any, &cfg).unwrap();
+        caller.connect(Instant::now(), eng.local_addr(), SessionConfig::default());
+        std::thread::sleep(Duration::from_millis(5));
+        let now = Instant::now();
+        eng.send_unit(now, id, 0, 0, 1, Priority::Ref, &[1; 500])
+            .expect("unit queued");
+        let before = eng.io_stats();
+        eng.service(now).unwrap();
+        let after = eng.io_stats();
+        assert_eq!(after.hello_accepted - before.hello_accepted, 1);
+        assert_eq!(after.send_packets - before.send_packets, 2);
+        // The hello's read, the media, the ServerHello.
+        assert_eq!(after.uring_enters - before.uring_enters, 3);
+        // Without a handshake in the pass the media costs no extra enter.
+        let now = Instant::now();
+        eng.send_unit(now, id, 1, 0, 1, Priority::Ref, &[1; 500])
+            .expect("unit queued");
+        eng.service(now).unwrap();
+        let last = eng.io_stats();
+        assert_eq!(last.send_packets - after.send_packets, 1);
+        assert_eq!(last.uring_enters - after.uring_enters, 1);
+    }
+
+    #[test]
+    fn a_cancelled_session_is_not_sent() {
+        let mut tx = RingTx::new(true, 0);
+        put(&mut tx, 1000, 1, dst(1), 0);
+        put(&mut tx, 1000, 2, dst(2), 1);
+        tx.cancel(1);
+        assert_eq!(tx.deadline(), Some(0));
+        if let Err(e) = uring::probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let mut ring = Ring::new(&uring::Config::default()).unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        tx.recs[0].dst = sink.local_addr().unwrap();
+        tx.recs[1].dst = sink.local_addr().unwrap();
+        let id = ring.register_socket(&sock, 0).unwrap();
+        tx.push(&mut ring, id, 10).unwrap();
+        ring.submit().unwrap();
+        let mut booked = Vec::new();
+        tx.settle(10, |owner, _, sent, lost| booked.push((owner, sent, lost)));
+        assert_eq!(booked, [(0, 1, 0), (1, 0, 1)]);
+        let mut buf = [0u8; 2048];
+        assert_eq!(sink.recv(&mut buf).unwrap(), 1000);
+        assert!(sink.recv(&mut buf).is_err(), "the cancelled one stayed");
+    }
+}

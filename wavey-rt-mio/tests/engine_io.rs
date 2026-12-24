@@ -4,7 +4,7 @@ use mio::{Events, Poll, Token};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, EngineStats, Waiter};
+use wavey_rt_mio::{Engine, EngineConfig, EngineStats, IoBackend, Waiter};
 
 const ANY: &str = "127.0.0.1:0";
 
@@ -139,6 +139,13 @@ const TX_TOKEN: Token = Token(2);
 /// Linux batches with recvmmsg/sendmmsg; elsewhere it is one call per datagram.
 const BATCHED: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
+/// True when `eng` runs on io_uring (`WAVEY_RT_ENGINE_IO=uring`): it then
+/// makes no receive or send calls, and its system calls are counted in
+/// `uring_enters` (one enter submits the sends and reads the datagrams).
+fn on_ring(eng: &Engine) -> bool {
+    eng.io_backend() == IoBackend::Uring
+}
+
 fn delta(after: EngineStats, before: EngineStats) -> (u64, u64, u64, u64) {
     (
         after.recv_syscalls - before.recv_syscalls,
@@ -193,6 +200,11 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
         assert_eq!(recv_calls, 0, "no receive call when the socket is not readable");
         assert_eq!(recv_pkts, 0);
         assert_eq!((send_calls, send_pkts), (0, 0), "nothing due, nothing sent");
+        assert_eq!(
+            eng.io_stats().uring_enters - before.uring_enters,
+            0,
+            "an idle turn makes no system call on the ring either"
+        );
     }
 
     // Send-only turn: one frame of a dozen fragments leaves in one sendmmsg.
@@ -206,7 +218,12 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
     let (recv_calls, _, send_calls, send_pkts) = delta(p.tx.io_stats(), before);
     assert_eq!(recv_calls, 0, "send-only turn must not touch the receive path");
     assert_eq!(send_pkts, frags);
-    assert_eq!(send_calls, if BATCHED { 1 } else { frags });
+    if on_ring(&p.tx) {
+        let enters = p.tx.io_stats().uring_enters - before.uring_enters;
+        assert_eq!((send_calls, enters), (0, 1), "one enter for the frame");
+    } else {
+        assert_eq!(send_calls, if BATCHED { 1 } else { frags });
+    }
 
     // Receive-only turn: one wait, one receive call for the whole burst.
     let w0 = waiter.stats();
@@ -228,10 +245,18 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
     p.rx.service(Instant::now()).unwrap();
     let (recv_calls, recv_pkts, send_calls, send_pkts) = delta(p.rx.io_stats(), before);
     assert_eq!(recv_pkts, frags);
-    assert_eq!(recv_calls, if BATCHED { 1 } else { frags + 1 });
-    // Feedback, if any is due in this turn, costs at most one more call.
-    assert!(send_calls <= 1, "{send_calls} send calls for {send_pkts} packets");
-    assert_eq!(send_calls == 0, send_pkts == 0);
+    if on_ring(&p.rx) {
+        // One enter reads the burst; feedback, if any is due in this turn,
+        // costs one more.
+        let enters = p.rx.io_stats().uring_enters - before.uring_enters;
+        assert_eq!((recv_calls, send_calls), (0, 0));
+        assert_eq!(enters, 1 + u64::from(send_pkts != 0), "{send_pkts} packets sent");
+    } else {
+        assert_eq!(recv_calls, if BATCHED { 1 } else { frags + 1 });
+        // Feedback, if any is due in this turn, costs at most one more call.
+        assert!(send_calls <= 1, "{send_calls} send calls for {send_pkts} packets");
+        assert_eq!(send_calls == 0, send_pkts == 0);
+    }
 
     // With nothing new the next turn makes no receive call at all.
     assert_eq!(waiter.wait(&mut p.poll, Some(Duration::ZERO)).unwrap_or(0) * 0, 0);
@@ -242,6 +267,7 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
     let (recv_calls, recv_pkts, _, _) = delta(p.rx.io_stats(), before);
     assert_eq!(recv_pkts, 0);
     assert!(recv_calls <= u64::from(fired));
+    assert_eq!(p.rx.io_stats().uring_enters, before.uring_enters);
 }
 
 #[test]
@@ -265,7 +291,16 @@ fn receive_repeats_only_while_batches_come_back_full() {
         eng.service(Instant::now()).unwrap();
         let (recv_calls, recv_pkts, send_calls, _) = delta(eng.io_stats(), before);
         assert_eq!(recv_pkts, burst);
-        assert_eq!(recv_calls, if BATCHED { calls } else { burst + 1 });
+        if on_ring(&eng) {
+            // The kernel hands a burst over in portions of up to 33
+            // datagrams, one enter each (Linux 6.8) or all in one enter
+            // (7.3), and the last enter finds nothing.
+            let enters = eng.io_stats().uring_enters - before.uring_enters;
+            assert_eq!(recv_calls, 0);
+            assert!((1..=burst / 32 + 2).contains(&enters), "{enters} enters for {burst}");
+        } else {
+            assert_eq!(recv_calls, if BATCHED { calls } else { burst + 1 });
+        }
         assert_eq!(send_calls, 0);
         assert!(eng.next_timeout(Instant::now()).is_none());
     }
@@ -273,7 +308,14 @@ fn receive_repeats_only_while_batches_come_back_full() {
     eng.set_rx_gating(false);
     let before = eng.io_stats();
     eng.service(Instant::now()).unwrap();
-    assert_eq!(eng.io_stats().recv_syscalls - before.recv_syscalls, 1);
+    // (The ring is never gated: a flag in shared memory tells it whether the
+    // kernel holds anything. Linux 7.3 leaves that flag set after a long
+    // burst, which costs one enter that finds nothing.)
+    let ring = u64::from(on_ring(&eng));
+    assert_eq!(eng.io_stats().recv_syscalls - before.recv_syscalls, 1 - ring);
+    assert!(eng.io_stats().uring_enters - before.uring_enters <= ring);
+    // Either way the caller is not told to come straight back.
+    assert!(eng.next_timeout(Instant::now()).is_none());
 }
 
 #[test]
@@ -724,7 +766,7 @@ fn refused_client_hello_keeps_service_ok() {
     assert!(!a.is_connected(id));
     // The retries were attempted (and refused): nothing left, nothing sent.
     let st = a.io_stats();
-    assert!(st.send_syscalls >= 4, "{st:?}");
+    assert!(st.send_syscalls + st.uring_enters >= 4, "{st:?}");
     assert_eq!(st.send_packets, 0, "{st:?}");
     // The engine still works for a session whose destination is fine, and
     // a refused media datagram is still an error (see the test above).

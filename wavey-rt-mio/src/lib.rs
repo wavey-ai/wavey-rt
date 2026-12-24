@@ -6,11 +6,16 @@
 //! - **Direct Linux `libc::recvmmsg(64)` / `libc::sendmmsg(64)`** batching
 //!   (zero wrapper overhead, zero per-call heap allocations), with clean
 //!   portable fallback on macOS/BSD.
+//! - **io_uring on Linux** for engines that wait by themselves
+//!   ([`Engine::open`] + [`Engine::turn`]): one `io_uring_enter` sends,
+//!   receives and sleeps; the poller where io_uring is not usable.
 //! - **1-RTT `ClientHello` ↔ `ServerHello` connection setup** with automatic
 //!   RTT seeding from packet 1 and idempotent retransmission handling.
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
 
 mod batch;
+#[cfg(target_os = "linux")]
+mod ring_io;
 #[cfg(target_os = "linux")]
 pub mod uring;
 
@@ -308,7 +313,23 @@ pub struct Engine {
     work: VecDeque<usize>,
     outbox: batch::Outbox,
     sender: Box<batch::Sender>,
-    registry: Registry,
+    /// The poll the socket is registered with: the caller's, or the
+    /// engine's own (`own`). `None` for an engine that waits in its ring.
+    registry: Option<Registry>,
+    /// The engine's own poll, for one built by [`Engine::open`] on the
+    /// epoll backend.
+    own: Option<Box<OwnPoll>>,
+    /// The io_uring backend, when this engine uses it.
+    #[cfg(target_os = "linux")]
+    ring: Option<Box<ring_io::RingIo>>,
+    /// True for an engine on the io_uring backend (never elsewhere).
+    ring_mode: bool,
+    /// Handshake datagrams leave with a plain send instead of being
+    /// staged for the ring (only inside `connect`).
+    hello_direct: bool,
+    /// Times a pass served a session that holds received media: each may
+    /// have made some of it deliverable (a playout time was reached).
+    media_ticks: u64,
     blocked: bool,
     read_again: bool,
     /// False once a receive found the socket queue empty; set again when
@@ -399,7 +420,7 @@ struct HelloInbox {
     /// Set by the worker after a push; the engine checks it once per turn
     /// and takes the lock only when it is set.
     ready: AtomicBool,
-    waker: Arc<mio::Waker>,
+    waker: EngineWaker,
 }
 
 /// A pool of threads that run the post-quantum key exchange of incoming
@@ -488,8 +509,8 @@ struct ShardMailbox {
     /// Set by a sender after it queued a batch; the first to set it fires
     /// the waker. Cleared by the owner before it empties the queue.
     pending: AtomicBool,
-    /// The owner's poll waker, known once its engine was built.
-    waker: OnceLock<Arc<mio::Waker>>,
+    /// The owner's waker, known once its engine was built.
+    waker: OnceLock<EngineWaker>,
 }
 
 /// What [`ShardGroup::bind`] prepared for a shard no engine has taken yet.
@@ -683,27 +704,62 @@ impl ShardGroup {
                     "no such shard, or its engine was already built",
                 )
             })?;
-        let count = self.count();
-        let _ = self.0.mailboxes[index].waker.set(waker);
-        let link = Box::new(ShardLink {
-            group: Arc::clone(&self.0),
-            index: index as u32,
-            count: count as u32,
-            inbox: Mutex::new(seat.inbox),
-            out: (0..count).map(|_| ForwardBatch::new()).collect(),
-            dirty: false,
-            forwarded: 0,
-            received: 0,
-            dropped: 0,
-        });
+        let _ = self.0.mailboxes[index].waker.set(waker.into());
+        let link = self.link(index, seat.inbox);
         Engine::from_socket(
-            registry,
-            token,
+            WaitSource::Caller(registry, token),
             seat.socket,
             seat.tuning,
             &self.0.config,
             Some(link),
         )
+    }
+
+    /// Builds the engine of shard `index` (once per index) as an engine
+    /// that waits by itself, like [`Engine::open`]: drive it with
+    /// [`Engine::turn`] on the thread that is to own the shard. The other
+    /// shards wake it through its own [`Engine::waker`] after forwarding
+    /// datagrams to it.
+    pub fn open_engine(&self, index: usize) -> io::Result<Engine> {
+        let seat = self
+            .0
+            .seats
+            .lock()
+            .ok()
+            .and_then(|mut seats| seats.get_mut(index).and_then(Option::take))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no such shard, or its engine was already built",
+                )
+            })?;
+        let link = self.link(index, seat.inbox);
+        let engine = Engine::from_socket(
+            WaitSource::Own,
+            seat.socket,
+            seat.tuning,
+            &self.0.config,
+            Some(link),
+        )?;
+        if let Some(waker) = engine.waker() {
+            let _ = self.0.mailboxes[index].waker.set(waker);
+        }
+        Ok(engine)
+    }
+
+    fn link(&self, index: usize, inbox: Receiver<ForwardBatch>) -> Box<ShardLink> {
+        let count = self.count();
+        Box::new(ShardLink {
+            group: Arc::clone(&self.0),
+            index: index as u32,
+            count: count as u32,
+            inbox: Mutex::new(inbox),
+            out: (0..count).map(|_| ForwardBatch::new()).collect(),
+            dirty: false,
+            forwarded: 0,
+            received: 0,
+            dropped: 0,
+        })
     }
 }
 
@@ -1047,6 +1103,46 @@ pub struct EngineConfig {
     /// (the DSCP is its upper six bits, e.g. `0xB8` for EF). Default
     /// `None`: left as the OS sets it.
     pub tos: Option<u8>,
+    /// Which system interface carries the socket I/O. Default
+    /// [`IoBackend::Auto`].
+    pub io: IoBackend,
+}
+
+/// The system interface an [`Engine`]'s socket I/O goes through
+/// ([`EngineConfig::io`]). Sessions, timers, pacing and what goes on the
+/// wire are the same on both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IoBackend {
+    /// io_uring where it pays and works, the poller otherwise.
+    ///
+    /// An engine that waits by itself ([`Engine::open`],
+    /// [`ShardGroup::open_engine`]) gets io_uring when
+    /// `uring::probe` passes (Linux 6.0+, not under
+    /// Docker's default seccomp profile). An engine registered with its
+    /// caller's poll ([`Engine::bind_with`], [`ShardGroup::engine`]) gets
+    /// the poller: there the ring cannot fold the wait into its one system
+    /// call, and it would tie the engine to the first thread that calls
+    /// `service`.
+    ///
+    /// The environment variable `WAVEY_RT_ENGINE_IO` (`epoll` or `uring`)
+    /// replaces this choice for every engine configured with `Auto`, as if
+    /// the configuration named that backend.
+    #[default]
+    Auto,
+    /// The readiness poller (epoll on Linux, kqueue on macOS and the BSDs)
+    /// with `recvmmsg` / `sendmmsg` where the system has them.
+    Epoll,
+    /// io_uring (Linux): multishot receive into provided buffers, sends
+    /// carried out by the same `io_uring_enter` that waits. Building the
+    /// engine fails with [`io::ErrorKind::Unsupported`] where io_uring
+    /// cannot be used.
+    ///
+    /// A ring belongs to one thread: the first that calls
+    /// [`Engine::service`] or [`Engine::turn`]. The engine can be built
+    /// elsewhere and moved there before that; afterwards those calls fail
+    /// on any other thread.
+    Uring,
 }
 
 impl Default for EngineConfig {
@@ -1061,8 +1157,136 @@ impl Default for EngineConfig {
             force_send_buffer: false,
             busy_poll_us: 0,
             tos: None,
+            io: IoBackend::Auto,
         }
     }
+}
+
+/// What [`EngineConfig::io`] comes to for one engine.
+enum Chosen {
+    Epoll,
+    /// `required`: the configuration (or the environment) named io_uring,
+    /// so a ring that cannot be built is an error instead of a fallback.
+    #[cfg(target_os = "linux")]
+    Ring { required: bool },
+}
+
+fn choose_backend(io: IoBackend, own_wait: bool) -> io::Result<Chosen> {
+    static FORCED: OnceLock<Option<IoBackend>> = OnceLock::new();
+    let io = match io {
+        IoBackend::Auto => FORCED
+            .get_or_init(
+                || match std::env::var("WAVEY_RT_ENGINE_IO").ok()?.as_str() {
+                    "epoll" => Some(IoBackend::Epoll),
+                    "uring" => Some(IoBackend::Uring),
+                    _ => None,
+                },
+            )
+            .unwrap_or(IoBackend::Auto),
+        named => named,
+    };
+    match io {
+        IoBackend::Epoll => Ok(Chosen::Epoll),
+        IoBackend::Uring => {
+            #[cfg(target_os = "linux")]
+            {
+                uring::probe().map_err(io::Error::from)?;
+                Ok(Chosen::Ring { required: true })
+            }
+            #[cfg(not(target_os = "linux"))]
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "io_uring is a Linux interface",
+            ))
+        }
+        IoBackend::Auto => {
+            #[cfg(target_os = "linux")]
+            if own_wait && uring::is_available() {
+                return Ok(Chosen::Ring { required: false });
+            }
+            let _ = own_wait;
+            Ok(Chosen::Epoll)
+        }
+    }
+}
+
+/// Who waits for the socket.
+enum WaitSource<'a> {
+    /// The caller's poll: the socket is registered there under the token.
+    Caller(&'a Registry, Token),
+    /// The engine itself ([`Engine::turn`]).
+    Own,
+}
+
+/// The poll of an engine that waits by itself on the epoll backend.
+struct OwnPoll {
+    poll: mio::Poll,
+    waiter: Waiter,
+    waker: Arc<mio::Waker>,
+}
+
+const OWN_SOCKET: Token = Token(0);
+const OWN_WAKER: Token = Token(1);
+
+/// Wakes the thread that waits in an engine's [`Engine::turn`], from any
+/// thread. Cheap to clone; several wakes before the engine runs cost one
+/// system call on the io_uring backend.
+#[derive(Clone)]
+pub struct EngineWaker(WakerKind);
+
+#[derive(Clone)]
+enum WakerKind {
+    Poll(Arc<mio::Waker>),
+    #[cfg(target_os = "linux")]
+    Ring(uring::Waker),
+}
+
+impl EngineWaker {
+    /// Ends the engine's current wait, or its next one if it is not
+    /// waiting ([`Turn::woken`]).
+    pub fn wake(&self) -> io::Result<()> {
+        match &self.0 {
+            WakerKind::Poll(w) => w.wake(),
+            #[cfg(target_os = "linux")]
+            WakerKind::Ring(w) => {
+                w.wake();
+                Ok(())
+            }
+        }
+    }
+}
+
+impl From<Arc<mio::Waker>> for EngineWaker {
+    fn from(waker: Arc<mio::Waker>) -> Self {
+        Self(WakerKind::Poll(waker))
+    }
+}
+
+impl std::fmt::Debug for EngineWaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            WakerKind::Poll(_) => "EngineWaker(poll)",
+            #[cfg(target_os = "linux")]
+            WakerKind::Ring(_) => "EngineWaker(ring)",
+        })
+    }
+}
+
+/// What ended an [`Engine::turn`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Turn {
+    /// Datagrams read from the socket during the turn.
+    pub datagrams: usize,
+    /// The engine's [`EngineWaker`] fired (by the application, the
+    /// handshake worker or another shard).
+    pub woken: bool,
+    /// Sessions hold received media, or a session was accepted: call
+    /// [`Engine::drain_ready`] / [`Engine::pop_accepted`]. (Media held for
+    /// its playout time counts: `drain_ready` then delivers what is due.)
+    pub ready: bool,
+    /// None of the above: the deadline passed.
+    pub timed_out: bool,
 }
 
 /// Cumulative I/O counters of one [`Engine`] (see [`Engine::io_stats`]).
@@ -1126,6 +1350,14 @@ pub struct EngineStats {
     pub shard_received: u64,
     /// Datagrams for another shard dropped because its queue was full.
     pub shard_dropped: u64,
+    /// `io_uring_enter` calls (io_uring backend: one enter submits the
+    /// sends, reads the datagrams and waits, so `send_syscalls` stays 0
+    /// there and `recv_syscalls` counts only the direct reads that take the
+    /// rest of a burst longer than the kernel hands over in one enter).
+    pub uring_enters: u64,
+    /// System calls [`Engine::turn`] spent waiting on the engine's own
+    /// poll (epoll backend; the io_uring backend waits in its enters).
+    pub wait_syscalls: u64,
 }
 
 const HELLO_LEN: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
@@ -1266,12 +1498,48 @@ impl Engine {
         config: &EngineConfig,
     ) -> io::Result<Self> {
         let (s2, tuning) = open_socket(bind_addr, config.reuse_port, config)?;
-        Self::from_socket(registry, token, s2, tuning, config, None)
+        Self::from_socket(
+            WaitSource::Caller(registry, token),
+            s2,
+            tuning,
+            config,
+            None,
+        )
+    }
+
+    /// Binds a non-blocking UDP socket for an engine that waits by itself:
+    /// no poll to create, register with or wake. The loop is
+    ///
+    /// ```no_run
+    /// # use std::time::Instant;
+    /// # use wavey_rt_mio::{Engine, EngineConfig};
+    /// # fn main() -> std::io::Result<()> {
+    /// let mut engine = Engine::open("0.0.0.0:7000".parse().unwrap(), &EngineConfig::default())?;
+    /// loop {
+    ///     // Queue media with send_frame / send_unit here; it leaves in
+    ///     // the system call that then waits.
+    ///     let turn = engine.turn(Instant::now(), None)?;
+    ///     if turn.ready {
+    ///         let now = Instant::now();
+    ///         while engine.drain_ready(now, 64, usize::MAX, |_conn, _meta, _bytes| {}) != 0 {}
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// With [`IoBackend::Auto`] such an engine runs on io_uring where that
+    /// works and on the poller elsewhere; the loop is the same. Other
+    /// threads end a wait through [`Engine::waker`]. The engine may be
+    /// built on one thread and moved to another, but once
+    /// [`turn`](Self::turn) or [`service`](Self::service) has been called
+    /// it stays with that thread (see [`IoBackend::Uring`]).
+    pub fn open(bind_addr: SocketAddr, config: &EngineConfig) -> io::Result<Self> {
+        let (s2, tuning) = open_socket(bind_addr, config.reuse_port, config)?;
+        Self::from_socket(WaitSource::Own, s2, tuning, config, None)
     }
 
     fn from_socket(
-        registry: &Registry,
-        token: Token,
+        wait: WaitSource<'_>,
         s2: Socket,
         tuning: SocketTuning,
         config: &EngineConfig,
@@ -1280,14 +1548,57 @@ impl Engine {
         let std_sock: std::net::UdpSocket = s2.into();
         let local_addr = std_sock.local_addr()?;
         let mut sock = UdpSocket::from_std(std_sock);
-        registry.register(&mut sock, token, Interest::READABLE)?;
+        let own_wait = matches!(wait, WaitSource::Own);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let gso = config.gso && batch::Sender::probe_gso(&sock);
+        #[cfg(target_os = "linux")]
+        let ring = match choose_backend(config.io, own_wait)? {
+            Chosen::Epoll => None,
+            Chosen::Ring { required } => match ring_io::RingIo::new(&sock, gso, own_wait) {
+                Ok(io) => Some(Box::new(io)),
+                Err(e) if required => return Err(e),
+                // The probe passed but this ring could not be had (memory
+                // limits, say): the poller does the same job.
+                Err(_) => None,
+            },
+        };
+        #[cfg(target_os = "linux")]
+        let ring_mode = ring.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let ring_mode = match choose_backend(config.io, own_wait)? {
+            Chosen::Epoll => false,
+        };
+        // The socket joins a poll before the ring arms its receive (that
+        // happens at the ring's first submit). A datagram then reaches the
+        // ring's notification ahead of the poll's, so a caller woken by
+        // its poll finds the ring already marked as having work.
+        let (registry, token, own) = match wait {
+            WaitSource::Caller(registry, token) => {
+                registry.register(&mut sock, token, Interest::READABLE)?;
+                (Some(registry.try_clone()?), token, None)
+            }
+            WaitSource::Own if ring_mode => (None, OWN_SOCKET, None),
+            WaitSource::Own => {
+                let poll = mio::Poll::new()?;
+                poll.registry()
+                    .register(&mut sock, OWN_SOCKET, Interest::READABLE)?;
+                let waker = Arc::new(mio::Waker::new(poll.registry(), OWN_WAKER)?);
+                let registry = poll.registry().try_clone()?;
+                let own = Box::new(OwnPoll {
+                    poll,
+                    waiter: Waiter::new(8),
+                    waker,
+                });
+                (Some(registry), OWN_SOCKET, Some(own))
+            }
+        };
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "android")),
             allow(unused_mut)
         )]
         let mut sender = Box::new(batch::Sender::new());
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        sender.set_gso(config.gso && batch::Sender::probe_gso(&sock));
+        sender.set_gso(gso);
 
         Ok(Self {
             epoch: Instant::now(),
@@ -1320,12 +1631,21 @@ impl Engine {
             work: VecDeque::new(),
             outbox: batch::Outbox::new(),
             sender,
-            registry: registry.try_clone()?,
+            registry,
+            // An engine with its own poll sees every wait: it reads the
+            // socket only after the poll reported it readable.
+            rx_gated: own.is_some(),
+            own,
+            #[cfg(target_os = "linux")]
+            ring,
+            ring_mode,
+            hello_direct: false,
+            media_ticks: 0,
             blocked: false,
             read_again: false,
             rx_ready: true,
-            rx_gated: false,
             turns: 0,
+            // (A ring-backed engine reads the rest of a long burst with it.)
             rx_batch: Some(Box::new(batch::RecvBatch::new())),
             // A shard looks into its mailbox on its first turn.
             shard_again: shard.is_some(),
@@ -1358,6 +1678,8 @@ impl Engine {
     /// Turns GSO trains on or off at run time. Turning it on has no effect
     /// where the kernel lacks `UDP_SEGMENT`.
     pub fn set_gso(&mut self, on: bool) {
+        #[cfg(target_os = "linux")]
+        self.ring_set_gso(on && batch::Sender::probe_gso(&self.sock));
         #[cfg(any(target_os = "linux", target_os = "android"))]
         self.sender
             .set_gso(on && batch::Sender::probe_gso(&self.sock));
@@ -1403,6 +1725,24 @@ impl Engine {
     pub fn io_stats(&self) -> EngineStats {
         let tx = &self.sender.stats;
         let rx = self.rx_batch.as_ref().map(|r| r.stats).unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        if let Some(io) = self.ring.as_ref() {
+            let tx = &io.tx.stats;
+            return EngineStats {
+                turns: self.turns,
+                // The rest of a long burst, read straight from the socket.
+                recv_syscalls: rx.syscalls,
+                recv_empty: rx.empty,
+                recv_packets: io.datagrams + rx.packets,
+                send_packets: tx.packets,
+                gso_trains: tx.gso_trains,
+                gso_segments: tx.gso_segments,
+                gso_rejects: tx.gso_rejects,
+                gso_active: self.ring_gso_active(),
+                uring_enters: io.enters,
+                ..self.hello_and_shard_stats()
+            };
+        }
         EngineStats {
             turns: self.turns,
             recv_syscalls: rx.syscalls,
@@ -1414,6 +1754,14 @@ impl Engine {
             gso_segments: tx.gso_segments,
             gso_rejects: tx.gso_rejects,
             gso_active: self.sender.gso(),
+            wait_syscalls: self.own.as_ref().map_or(0, |o| o.waiter.stats().syscalls),
+            ..self.hello_and_shard_stats()
+        }
+    }
+
+    /// The counters that do not depend on the I/O backend.
+    fn hello_and_shard_stats(&self) -> EngineStats {
+        EngineStats {
             hello_accepted: self.hello_stats.accepted,
             hello_deferred: self.hello_stats.deferred,
             hello_offloaded: self.hello_stats.offloaded,
@@ -1427,7 +1775,31 @@ impl Engine {
             shard_forwarded: self.shard.as_ref().map_or(0, |l| l.forwarded),
             shard_received: self.shard.as_ref().map_or(0, |l| l.received),
             shard_dropped: self.shard.as_ref().map_or(0, |l| l.dropped),
+            ..EngineStats::default()
         }
+    }
+
+    /// The backend this engine runs on: [`IoBackend::Uring`] or
+    /// [`IoBackend::Epoll`], never `Auto`.
+    pub fn io_backend(&self) -> IoBackend {
+        if self.ring_mode {
+            IoBackend::Uring
+        } else {
+            IoBackend::Epoll
+        }
+    }
+
+    /// A handle that ends this engine's wait in [`turn`](Self::turn) from
+    /// another thread. `None` for an engine registered with its caller's
+    /// poll ([`bind_with`](Self::bind_with)): wake that poll instead.
+    pub fn waker(&self) -> Option<EngineWaker> {
+        #[cfg(target_os = "linux")]
+        if let Some(waker) = self.ring.as_ref().and_then(|io| io.waker.clone()) {
+            return Some(EngineWaker(WakerKind::Ring(waker)));
+        }
+        self.own
+            .as_ref()
+            .map(|own| EngineWaker(WakerKind::Poll(Arc::clone(&own.waker))))
     }
 
     /// The socket buffer sizes and options the OS actually granted at bind.
@@ -1454,6 +1826,13 @@ impl Engine {
     /// worker has no room for are handled on this thread under the
     /// per-turn budget ([`EngineConfig::handshakes_per_turn`]).
     pub fn set_handshake_worker(&mut self, worker: &HandshakeWorker, waker: Arc<mio::Waker>) {
+        self.set_handshake_worker_with(worker, waker.into());
+    }
+
+    /// [`set_handshake_worker`](Self::set_handshake_worker) with any
+    /// waker: for an engine that waits by itself, pass its own
+    /// ([`Engine::waker`]).
+    pub fn set_handshake_worker_with(&mut self, worker: &HandshakeWorker, waker: EngineWaker) {
         let inbox = Arc::new(HelloInbox {
             done: Mutex::new(Vec::new()),
             ready: AtomicBool::new(false),
@@ -1505,8 +1884,10 @@ impl Engine {
         entry.pqc_reply = None;
         entry.pqc_confirmed = false;
         entry.session = Some(sess);
-        self.send_client_hello(slot_idx, now_us);
         // The first hello leaves now, not at the caller's next service().
+        self.hello_direct = self.ring_mode;
+        self.send_client_hello(slot_idx, now_us);
+        self.hello_direct = false;
         let _ = self.flush_pending(now_us);
         self.schedule(slot_idx, Some(now_us + HS_RETRY_US));
         conn_id
@@ -1842,6 +2223,8 @@ impl Engine {
             self.ready.retain(|&i| i != idx);
             self.work.retain(|&i| i != idx);
             self.outbox.cancel(idx);
+            #[cfg(target_os = "linux")]
+            self.ring_cancel(idx);
             let (peer, peer_id, is_caller) = {
                 let e = &self.slots[idx];
                 (e.peer, e.peer_id, e.is_caller)
@@ -2032,6 +2415,10 @@ impl Engine {
     /// leaves in the same `sendmmsg` as the rest of this turn's output.
     /// Best effort, like every handshake send: the peer retries.
     fn queue_hello(&mut self, now: u64, dst: SocketAddr, bytes: &[u8]) {
+        #[cfg(target_os = "linux")]
+        if self.ring_mode {
+            return self.queue_hello_ring(now, dst, bytes);
+        }
         if self.outbox.full() {
             // Make room with one batched send of what is queued, rather
             // than a system call for this datagram alone.
@@ -2314,6 +2701,11 @@ impl Engine {
         }
         if self.hello_done.is_empty() && self.hello_fifo.is_empty() {
             return;
+        }
+        // On the ring this pass's media is only staged so far.
+        #[cfg(target_os = "linux")]
+        if self.ring_mode {
+            self.ring_flush_staged(now_us);
         }
         let started = Instant::now();
         let budget = Duration::from_micros(self.hello_budget_us.into());
@@ -2619,7 +3011,130 @@ impl Engine {
     /// usual. Handshake datagrams (ClientHello, ServerHello) are best
     /// effort: one the kernel refuses is dropped without an error, so a
     /// hello from an unanswerable address never fails a listener's pass.
+    ///
+    /// On an engine that waits by itself ([`Engine::open`]) this is a pass
+    /// without a wait: what was queued leaves now.
     pub fn service(&mut self, now: Instant) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.ring_mode {
+            return self.service_ring(now);
+        }
+        if self.own.is_some() {
+            // No wait has reported on the socket: read it.
+            self.rx_ready = true;
+        }
+        self.service_poll(now)
+    }
+
+    /// One wait and everything around it: the single loop call of an
+    /// engine built by [`Engine::open`] or [`ShardGroup::open_engine`].
+    ///
+    /// A turn runs the timers that are due, hands the kernel what the
+    /// application queued since the last turn, then sleeps until a
+    /// datagram arrives, the engine's [`waker`](Self::waker) fires or
+    /// `deadline` passes (`None`: no limit), and handles what arrived.
+    /// What arriving datagrams call for (feedback, retransmissions,
+    /// handshake answers) has left before the call returns. The engine's
+    /// own timers (pacing, feedback, retransmission) do not end a turn:
+    /// they are served inside it, and it goes back to sleep. The exception
+    /// is a timer of a session that holds received media (its playout time
+    /// may have come): the turn then returns with [`Turn::ready`] so the
+    /// caller can take what is due.
+    ///
+    /// On the io_uring backend the sleep, the sends and the receives are
+    /// one `io_uring_enter`; a second one follows only when datagrams
+    /// arrived that had to be answered at once. On the epoll backend a
+    /// turn is `service`, a wait on the engine's own poll, `service`.
+    ///
+    /// Errors are those of [`service`](Self::service), reported when the
+    /// turn's work is done; the engine carries on with the next call.
+    /// `Unsupported` for an engine registered with its caller's poll.
+    pub fn turn(&mut self, now: Instant, deadline: Option<Instant>) -> io::Result<Turn> {
+        #[cfg(target_os = "linux")]
+        if self.ring_mode {
+            if self.registry.is_some() {
+                return Err(Self::not_own_wait());
+            }
+            return self.turn_ring(now, deadline);
+        }
+        let Some(mut own) = self.own.take() else {
+            return Err(Self::not_own_wait());
+        };
+        let res = self.turn_poll(&mut own, now, deadline);
+        self.own = Some(own);
+        res
+    }
+
+    fn not_own_wait() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "turn() needs an engine built by Engine::open; this one waits on its caller's poll",
+        )
+    }
+
+    fn turn_poll(
+        &mut self,
+        own: &mut OwnPoll,
+        mut now: Instant,
+        deadline: Option<Instant>,
+    ) -> io::Result<Turn> {
+        let seen = (self.media_ticks, self.hello_stats.accepted);
+        let read = |eng: &Self| eng.rx_batch.as_ref().map_or(0, |r| r.stats.packets);
+        let read0 = read(self);
+        let mut failed: Option<io::Error> = None;
+        let mut woken = false;
+        // The poll has been asked for readiness during this turn.
+        let mut asked = false;
+        loop {
+            if let Err(e) = self.service_poll(now) {
+                failed.get_or_insert(e);
+            }
+            let visible = read(self) != read0
+                || woken
+                || seen != (self.media_ticks, self.hello_stats.accepted)
+                || failed.is_some();
+            let expired = deadline.is_some_and(|d| d <= now);
+            if visible || (expired && asked) {
+                break;
+            }
+            asked = true;
+            let wait = if expired {
+                // No sleep, but the poll is asked once what is ready.
+                Some(Duration::ZERO)
+            } else {
+                let until = deadline.map(|d| d.saturating_duration_since(now));
+                match (self.next_timeout(now), until) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            };
+            own.waiter.wait(&mut own.poll, wait)?;
+            self.observe(&own.waiter);
+            woken |= own.waiter.fired(OWN_WAKER);
+            if expired {
+                if self.rx_ready || woken {
+                    if let Err(e) = self.service_poll(now) {
+                        failed.get_or_insert(e);
+                    }
+                }
+                break;
+            }
+            now = Instant::now();
+        }
+        let datagrams = (read(self) - read0) as usize;
+        let ready = !self.ready.is_empty() || !self.accepted.is_empty();
+        failed.map_or(
+            Ok(Turn {
+                datagrams,
+                woken,
+                ready,
+                timed_out: datagrams == 0 && !woken && !ready,
+            }),
+            Err,
+        )
+    }
+
+    fn service_poll(&mut self, now: Instant) -> io::Result<()> {
         let now_us = self.now_us(now);
         self.turns += 1;
 
@@ -2631,6 +3146,13 @@ impl Engine {
         if self.rx_ready || !self.rx_gated {
             failed = self.drain_rx(now_us).err();
         }
+        self.run_pass(now_us)?;
+        pass_result(failed, &mut self.send_error)
+    }
+
+    /// Everything of a pass but the socket reads: datagrams other shards
+    /// handed over, due timers, staging and sending, handshakes.
+    fn run_pass(&mut self, now_us: u64) -> io::Result<()> {
         if self.shard.is_some() {
             self.drain_shard_inbox(now_us);
         }
@@ -2645,7 +3167,9 @@ impl Engine {
             if !self.slots[idx].connected {
                 self.send_client_hello(idx, now_us);
             } else {
-                self.slots[idx].session.as_mut().unwrap().on_timer(now_us);
+                let s = self.slots[idx].session.as_mut().unwrap();
+                s.on_timer(now_us);
+                self.media_ticks += u64::from(s.has_buffered_media());
                 if !self.blocked {
                     if let Err(e) = self.stage(idx, now_us) {
                         self.schedule(idx, Some(0));
@@ -2667,7 +3191,7 @@ impl Engine {
         if !self.blocked && !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
         }
-        pass_result(failed, &mut self.send_error)
+        Ok(())
     }
 
     /// One receive call per readable burst: it is repeated only while
@@ -2718,6 +3242,10 @@ impl Engine {
     }
 
     fn flush_pending(&mut self, now: u64) -> io::Result<()> {
+        if self.ring_mode {
+            // Staged for the ring: it leaves with the pass's submit.
+            return Ok(());
+        }
         let entries = &mut self.slots;
         let result = self.outbox.flush(
             now,
@@ -2745,8 +3273,9 @@ impl Engine {
             } else {
                 Interest::READABLE | Interest::WRITABLE
             };
-            self.registry
-                .reregister(&mut self.sock, self.token, interest)?;
+            if let Some(registry) = self.registry.as_ref() {
+                registry.reregister(&mut self.sock, self.token, interest)?;
+            }
             self.blocked = !flushed;
         }
         if let Err(e) = result {
@@ -2760,6 +3289,10 @@ impl Engine {
     }
 
     fn stage(&mut self, idx: usize, now: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.ring_mode {
+            return self.stage_ring(idx, now);
+        }
         for _ in 0..MAX_SEND_PER_SESSION {
             if self.outbox.full() {
                 self.flush_pending(now)?;
@@ -2803,12 +3336,21 @@ impl Engine {
         // Writable readiness wakes the poller. Bound the fallback retry rate
         // when an immediately sendable packet is behind a blocked batch.
         let due = if self.blocked {
-            due.map(|d| if d <= t { t.saturating_add(1_000) } else { d })
+            #[cfg(target_os = "linux")]
+            let retry = self.ring_retry_at(t);
+            #[cfg(not(target_os = "linux"))]
+            let retry = t.saturating_add(1_000);
+            due.map(|d| if d <= t { retry } else { d })
         } else {
             due
         };
+        #[cfg(target_os = "linux")]
+        let staged = self.ring_deadline();
+        #[cfg(not(target_os = "linux"))]
+        let staged = None;
         due.into_iter()
             .chain(self.outbox.deadline())
+            .chain(staged)
             .min()
             .map(|d| Duration::from_micros(d.saturating_sub(t)))
     }
@@ -3138,7 +3680,10 @@ mod service_error_tests {
         assert!(lst.pop_accepted().is_some());
         let st = lst.io_stats();
         assert_eq!((st.hello_accepted, st.send_packets), (1, 0), "{st:?}");
-        assert!(st.send_syscalls >= 1, "the reply was attempted: {st:?}");
+        assert!(
+            st.send_syscalls + st.uring_enters >= 1,
+            "the reply was attempted: {st:?}"
+        );
         for _ in 0..3 {
             lst.handle_incoming_dgram(now_us, from, &mut hello);
             lst.service(now).expect("nor is a refused retransmit reply");

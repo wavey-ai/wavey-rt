@@ -3170,11 +3170,30 @@ impl Ring {
     /// True when the kernel has work that only an `io_uring_enter` will
     /// turn into completions (deferred task work, CQ overflow). One atomic
     /// load; lets a busy loop skip a syscall that would find nothing.
+    ///
+    /// It can be true with nothing pending: Linux 7.3 leaves the flag set
+    /// after an enter in which a multishot receive yielded (it does after
+    /// every 33rd datagram) and carried on, until it next runs deferred
+    /// work. So do not loop on it alone: an enter that brought no
+    /// completion has run everything there was.
     #[inline]
     pub fn kernel_has_work(&self) -> bool {
         // SAFETY: `sq_kflags` points into the ring mapping.
         let kflags = unsafe { (*self.sq_kflags).load(Ordering::Relaxed) };
         kflags & (sys::SQ_TASKRUN | sys::SQ_CQ_OVERFLOW) != 0
+    }
+
+    /// True when the ring has something of its own to hand to the kernel
+    /// at the next submit: a multishot receive to arm again (the kernel
+    /// ended it: buffers ran out, an empty datagram, a socket error), a
+    /// waker to arm, a socket to let go, or submissions the kernel did not
+    /// take. Until then the affected socket receives nothing, so a loop
+    /// that does not wait inside [`Ring::submit_and_wait`] (it sleeps in
+    /// its own poller and only submits when it has sends) must come back
+    /// and submit when this is true.
+    #[inline]
+    pub fn wants_submit(&self) -> bool {
+        self.rx.hk || !self.closing.is_empty() || self.tx.sq_pending() != 0
     }
 
     // ---- introspection ----------------------------------------------------

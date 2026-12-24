@@ -601,7 +601,17 @@ fn duplicate_hellos_get_one_reply_per_session_and_a_bounded_number_per_turn() {
     assert_eq!(st.hello_reply_dropped - before.hello_reply_dropped, N as u64 - 64);
     assert_eq!(st.send_packets - before.send_packets, 64);
     if cfg!(any(target_os = "linux", target_os = "android")) {
-        assert_eq!(st.send_syscalls - before.send_syscalls, 1, "one sendmmsg");
+        // On io_uring (`WAVEY_RT_ENGINE_IO=uring`): the enters that read
+        // the hellos (a burst comes in portions of 32 or more) and one
+        // that submits all the answers.
+        let calls = (
+            st.send_syscalls - before.send_syscalls,
+            st.uring_enters - before.uring_enters,
+        );
+        assert!(
+            calls == (1, 0) || (calls.0 == 0 && (2..=N as u64 / 32 + 3).contains(&calls.1)),
+            "one batched send: {calls:?}"
+        );
     }
     assert_eq!(replies(&client), order[..64], "the first 64 to arrive, in order");
     // Nothing is owed after the pass; the others retry and are answered.
@@ -636,7 +646,13 @@ fn accept_burst_sends_its_replies_in_batches() {
     assert_eq!(st.hello_accepted, 80);
     assert_eq!(st.send_packets, 80);
     if cfg!(any(target_os = "linux", target_os = "android")) {
-        assert_eq!(st.send_syscalls, 2, "64 + 16: {st:?}");
+        // sendmmsg takes 64 + 16; the ring reads the hellos with one or
+        // two enters (a burst comes in portions) and sends all 80 answers
+        // with one more.
+        assert!(
+            st.send_syscalls == 2 || (st.send_syscalls == 0 && st.uring_enters <= 4),
+            "{st:?}"
+        );
     }
     std::thread::sleep(Duration::from_millis(20));
     client.set_nonblocking(true).unwrap();
