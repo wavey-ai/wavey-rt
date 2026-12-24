@@ -50,8 +50,8 @@ const CLOSED: u8 = 1;
 const RETRY: u8 = 2;
 /// The kernel refused it as a train.
 const REFUSED: u8 = 4;
-/// It was counted in the train statistics when it was pushed.
-const COUNTED: u8 = 8;
+/// It went to the kernel as a train (not split by the ring).
+const TRAIN: u8 = 8;
 
 /// One staged message: a datagram, or a run of datagrams that leaves as a
 /// GSO train.
@@ -262,7 +262,6 @@ impl RingTx {
             self.gso_reenable = false;
             let _ = ring.set_gso(sock, true);
         }
-        let trains = ring.gso_enabled(sock);
         while self.pushed < self.recs.len() {
             let i = self.pushed;
             let tag = self.tag(i);
@@ -285,10 +284,8 @@ impl RingTx {
                 };
                 match res {
                     Ok(()) => {
-                        if r.count > 1 && trains {
-                            r.flags |= COUNTED;
-                            self.stats.gso_trains += 1;
-                            self.stats.gso_segments += u64::from(r.count);
+                        if r.count > 1 && ring.gso_enabled(sock) {
+                            r.flags |= TRAIN;
                         }
                         break;
                     }
@@ -383,10 +380,6 @@ impl RingTx {
             let mut r = self.recs[i];
             if i < self.pushed {
                 if r.flags & REFUSED != 0 {
-                    if r.flags & COUNTED != 0 {
-                        self.stats.gso_trains -= 1;
-                        self.stats.gso_segments -= u64::from(r.count);
-                    }
                     if r.lost == 0 {
                         // The same datagrams left singly: it is the train
                         // this path refuses, not the destination.
@@ -404,6 +397,12 @@ impl RingTx {
                     let lost = if r.flags & RETRY != 0 { r.count } else { r.lost };
                     let sent = u64::from(r.count - lost);
                     self.stats.packets += sent;
+                    if r.flags & (TRAIN | REFUSED) == TRAIN && sent != 0 {
+                        // Counted here, when it has left: a train may be
+                        // offered to a full socket many times.
+                        self.stats.gso_trains += 1;
+                        self.stats.gso_segments += sent;
+                    }
                     account(r.owner, r.id, sent, u64::from(lost));
                     continue;
                 }
@@ -1343,6 +1342,54 @@ mod tests {
         assert!(!eng.blocked && !eng.ring_unpushed(), "nothing is kept");
     }
 
+    /// Trains are counted when they have left, once, however often a full
+    /// socket made the engine offer them.
+    #[test]
+    fn only_trains_that_left_are_counted() {
+        let mut tx = RingTx::new(true, 250);
+        for _ in 0..3 {
+            put(&mut tx, 1000, 1, dst(1), 0);
+        }
+        for _ in 0..4 {
+            put(&mut tx, 1000, 2, dst(2), 1);
+        }
+        put(&mut tx, 1000, 3, dst(3), 2); // not a train
+        let counted = |tx: &RingTx| (tx.stats.gso_trains, tx.stats.gso_segments);
+        let offer = |tx: &mut RingTx| {
+            tx.pushed = tx.recs.len();
+            for r in &mut tx.recs {
+                if r.count > 1 {
+                    r.flags |= TRAIN;
+                }
+            }
+        };
+        // The second train finds no room, three times.
+        offer(&mut tx);
+        for round in 0..3 {
+            let index = usize::from(round == 0);
+            tx.note_error(tx.tag(index), libc::EAGAIN, 4000);
+            assert!(tx.settle(20, |_, _, _, _| {}));
+            assert_eq!(shape(&tx), [(4, 4000)]);
+            assert_eq!(counted(&tx), (1, 3), "offer {round}");
+            offer(&mut tx);
+        }
+        // It leaves.
+        assert!(!tx.settle(30, |_, _, _, _| {}));
+        assert_eq!(counted(&tx), (2, 7));
+        assert_eq!(tx.stats.packets, 8);
+        // One that expires waiting, and one the kernel turns down.
+        for conn in [4, 5] {
+            put(&mut tx, 1000, conn, dst(4), 3);
+            put(&mut tx, 1000, conn, dst(4), 3);
+        }
+        offer(&mut tx);
+        tx.note_error(tx.tag(0), libc::EAGAIN, 2000);
+        tx.note_error(tx.tag(1), libc::ENETUNREACH, 2000);
+        assert!(!tx.settle(2_000_000, |_, _, sent, lost| assert_eq!((sent, lost), (0, 2))));
+        assert_eq!(counted(&tx), (2, 7));
+        assert_eq!(tx.stats.packets, 8);
+    }
+
     /// A full socket buffer on a ring-backed engine: the datagrams the
     /// kernel had no room for stay staged and are offered again (the
     /// engine asks to be called back within a quarter millisecond, and
@@ -1393,6 +1440,9 @@ mod tests {
         eng.service(t2).expect("an expired datagram is not an error");
         let st = eng.stats(id).unwrap();
         assert!(st.wire_dropped >= kept, "{st:?}");
+        // A train offered several times was counted once at most.
+        let io = eng.io_stats();
+        assert!(io.gso_segments <= io.send_packets, "{io:?}");
         // A turn in this state sleeps, it does not spin: a handful of
         // enters for 5 ms, not thousands.
         let before = eng.io_stats().uring_enters;
