@@ -596,8 +596,10 @@ impl Engine {
         }
     }
 
-    /// Earliest time the staged datagrams need attention: an expiry, and
-    /// while the socket is full, the next offer.
+    /// When datagrams kept for a full socket need attention: at the next
+    /// offer, which also drops those that have expired. Nothing is offered
+    /// before that time, so an expiry ahead of it is no deadline of its own:
+    /// a turn that woke for one could do nothing but ask again.
     pub(crate) fn ring_deadline(&self) -> Option<u64> {
         let io = self.ring.as_ref()?;
         // What a pass has just staged leaves with the next submit: only
@@ -605,12 +607,12 @@ impl Engine {
         if !self.blocked || !io.tx.has_unpushed() {
             return None;
         }
-        let expiry = io.tx.deadline();
         if io.tx.retry_us == 0 {
-            // The caller's poller reports when the socket has room.
-            return expiry;
+            // The caller's poller reports when the socket has room, and
+            // every `service` offers.
+            return io.tx.deadline();
         }
-        Some(expiry.map_or(io.tx.retry_at, |e| e.min(io.tx.retry_at)))
+        Some(io.tx.retry_at)
     }
 
     /// When a blocked engine may run its due sessions again.
@@ -990,10 +992,10 @@ impl Engine {
             // This turn's one system call: the staged sends leave and the
             // thread sleeps until a datagram, a wake or the deadline.
             self.ring_enter(now_us, wait)?;
-            if wait != Some(Duration::ZERO) {
-                now = Instant::now();
-                now_us = self.now_us(now);
-            }
+            // Whatever the wait was: the loop must never go round on a
+            // clock that stands still.
+            now = Instant::now();
+            now_us = self.now_us(now);
             let got = self.ring_harvest(now_us, &mut failed);
             self.ring_settle(now_us)?;
             // The rest of a long burst, before anything is answered.
@@ -1191,22 +1193,15 @@ mod tests {
         assert_eq!((tx.recs.len(), tx.pos), (0, 0));
     }
 
-    /// A full socket buffer on a ring-backed engine: the datagrams the
-    /// kernel had no room for stay staged and are offered again (the
-    /// engine asks to be called back within a quarter millisecond, and
-    /// stages nothing new meanwhile); those still waiting when their
-    /// latency budget is spent are dropped and counted, without an error.
-    ///
-    /// The buffer is filled the way `tests/uring_nowait.rs` does it: a
-    /// minimal `SO_SNDBUF` and a neighbour that does not answer ARP, whose
-    /// queued datagrams stay charged to the socket. Needs a non-loopback
-    /// IPv4 route; skips without one.
-    #[test]
-    fn a_full_socket_keeps_datagrams_for_the_next_offer() {
+    /// A ring-backed engine with a minimal send buffer and one session to
+    /// a neighbour that does not answer ARP, whose queued datagrams stay
+    /// charged to the socket (the way `tests/uring_nowait.rs` fills one).
+    /// Needs a non-loopback IPv4 route; `None` (skip) without one.
+    fn engine_into_a_hole(latency_us: u64) -> Option<(Engine, u32)> {
         use std::os::fd::AsRawFd;
         if let Err(e) = uring::probe() {
             eprintln!("SKIP: {e}");
-            return;
+            return None;
         }
         let scout = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let local = match scout
@@ -1216,7 +1211,7 @@ mod tests {
             Ok(SocketAddr::V4(a)) if !a.ip().is_loopback() => *a.ip(),
             other => {
                 eprintln!("SKIP: no non-loopback IPv4 route ({other:?})");
-                return;
+                return None;
             }
         };
         let o = local.octets();
@@ -1244,12 +1239,116 @@ mod tests {
             hole,
             SessionConfig {
                 peer_conn_id: 0x4000_0001,
-                latency_us: 20_000,
+                latency_us,
+                max_bw_bps: 0, // no pacing: what is queued is offered at once
                 fec_mode: FecMode::Off,
                 ..SessionConfig::default()
             },
             None,
         );
+        Some((eng, id))
+    }
+
+    /// Fills the socket of [`engine_into_a_hole`] so that datagrams are
+    /// kept for another offer, each staged on its own.
+    fn blocked_engine(latency_us: u64) -> Option<(Engine, u32)> {
+        let (mut eng, id) = engine_into_a_hole(latency_us)?;
+        eng.set_gso(false);
+        let now = Instant::now();
+        for unit in 0..24 {
+            eng.send_unit(now, id, unit, 0, 1, Priority::Ref, &[0x5a; 1200])
+                .expect("unit queued");
+        }
+        eng.service(now).expect("a full buffer is not an error");
+        assert!(eng.blocked, "the socket filled");
+        Some((eng, id))
+    }
+
+    /// Passes one turn of `limit` takes on a full socket, under a watchdog:
+    /// an engine that hangs is woken after two seconds and fails the test.
+    fn passes_of_a_blocked_turn(eng: &mut Engine, limit: Duration, what: &str) -> u64 {
+        let waker = eng.waker().unwrap();
+        let (done, hung) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            let hung = hung.recv_timeout(Duration::from_secs(2)).is_err();
+            if hung {
+                waker.wake().unwrap();
+            }
+            hung
+        });
+        let before = eng.turns;
+        let now = Instant::now();
+        let turn = eng.turn(now, Some(now + limit)).unwrap();
+        let (took, passes) = (now.elapsed(), eng.turns - before);
+        let _ = done.send(());
+        let hung = watchdog.join().unwrap();
+        assert!(
+            !hung && turn.timed_out,
+            "{what}: a {limit:?} turn hung for {took:?}, {passes} passes, {turn:?}"
+        );
+        assert!(took >= limit, "{what}: back after {took:?}");
+        passes
+    }
+
+    /// Two passes per retry period: one that finds it over and offers, one
+    /// that sleeps until the next. The rest is allowance for early timers.
+    fn blocked_turn_budget(limit: Duration) -> u64 {
+        3 * (limit.as_micros() as u64 / RETRY_US) + 16
+    }
+
+    /// Kept datagrams run out of latency budget at any moment between two
+    /// offers. The turn must neither hang on that (it once computed "wait
+    /// zero" from a clock that stood still) nor spin until the next offer.
+    #[test]
+    fn expiries_between_two_offers_do_not_stall_a_turn() {
+        let Some((mut eng, id)) = blocked_engine(50_000) else {
+            return;
+        };
+        let now = eng.now_us(Instant::now());
+        let tx = &mut eng.ring.as_mut().unwrap().tx;
+        assert!(tx.recs.len() >= 8, "{} kept", tx.recs.len());
+        // One every 0.3 of a period: some fall into every phase of it.
+        for (k, r) in tx.recs.iter_mut().enumerate() {
+            r.expires = now + 3_000 + k as u64 * RETRY_US * 3 / 10;
+        }
+        let kept: u64 = tx.recs.iter().map(|r| u64::from(r.count)).sum();
+        let dropped = eng.stats(id).unwrap().wire_dropped;
+        let limit = Duration::from_millis(20);
+        let passes = passes_of_a_blocked_turn(&mut eng, limit, "expiry");
+        assert!(passes <= blocked_turn_budget(limit), "{passes} passes");
+        // All of them were given up in time and counted.
+        let dropped = eng.stats(id).unwrap().wire_dropped - dropped;
+        assert!(dropped >= kept, "{dropped} of {kept} dropped");
+    }
+
+    /// The same for a session that is removed while its datagrams wait:
+    /// they are due to be dropped at once, before the next offer.
+    #[test]
+    fn removing_a_session_with_kept_datagrams_does_not_stall_a_turn() {
+        let Some((mut eng, id)) = blocked_engine(50_000) else {
+            return;
+        };
+        // Begin right behind an offer: a whole period until the next.
+        std::thread::sleep(Duration::from_micros(2 * RETRY_US));
+        eng.service(Instant::now()).unwrap();
+        assert!(eng.blocked);
+        assert!(eng.remove_session(id));
+        let limit = Duration::from_millis(20);
+        let passes = passes_of_a_blocked_turn(&mut eng, limit, "remove_session");
+        assert!(passes <= blocked_turn_budget(limit), "{passes} passes");
+        assert!(!eng.blocked && !eng.ring_unpushed(), "nothing is kept");
+    }
+
+    /// A full socket buffer on a ring-backed engine: the datagrams the
+    /// kernel had no room for stay staged and are offered again (the
+    /// engine asks to be called back within a quarter millisecond, and
+    /// stages nothing new meanwhile); those still waiting when their
+    /// latency budget is spent are dropped and counted, without an error.
+    #[test]
+    fn a_full_socket_keeps_datagrams_for_the_next_offer() {
+        let Some((mut eng, id)) = engine_into_a_hole(20_000) else {
+            return;
+        };
         // The first send finds the buffer empty and is taken whatever its
         // size (the kernel checks before it charges); it then stays
         // charged to the socket while the neighbour is unresolved.
