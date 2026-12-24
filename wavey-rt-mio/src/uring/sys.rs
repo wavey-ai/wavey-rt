@@ -53,11 +53,15 @@ pub const FEAT_SINGLE_MMAP: u32 = 1 << 0;
 pub const FEAT_NODROP: u32 = 1 << 1;
 pub const FEAT_EXT_ARG: u32 = 1 << 8;
 pub const FEAT_CQE_SKIP: u32 = 1 << 11;
+/// Linux 6.12, the release that also brought `ENTER_ABS_TIMER`.
+pub const FEAT_MIN_TIMEOUT: u32 = 1 << 15;
 
 // ---- io_uring_enter flags ------------------------------------------------
 pub const ENTER_GETEVENTS: u32 = 1 << 0;
 pub const ENTER_EXT_ARG: u32 = 1 << 3;
 pub const ENTER_REGISTERED_RING: u32 = 1 << 4;
+/// The `ENTER_EXT_ARG` timespec is a point on `CLOCK_MONOTONIC` (6.12+).
+pub const ENTER_ABS_TIMER: u32 = 1 << 5;
 
 // ---- sq ring flags -------------------------------------------------------
 pub const SQ_CQ_OVERFLOW: u32 = 1 << 1;

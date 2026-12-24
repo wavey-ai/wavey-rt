@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Suite 8: Extreme Contended Stress (Dual-Continent 32-Contributor Ingest + 64-Aud 5% Loss + 128-Aud 512M)."""
+"""Suite 8: Extreme Contended Stress (Dual-Continent 32-Contributor Ingest + 64-Aud 5% Loss + 128-Aud 512M).
+
+The Rust harness picks its datapath itself (io_uring where the kernel allows
+it, else epoll). Set WRT_RUST_IO=epoll or WRT_RUST_IO=uring to pin it.
+"""
 from __future__ import annotations
 
 import json
