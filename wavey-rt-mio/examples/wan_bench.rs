@@ -168,6 +168,12 @@ fn us_since(t: Instant, t0: Instant) -> u64 {
     t.saturating_duration_since(t0).as_micros() as u64
 }
 
+/// The moment `us` on the clock that started at `t0`.
+#[inline]
+fn at_us(t0: Instant, us: u64) -> Instant {
+    t0 + Duration::from_micros(us)
+}
+
 // ---------------------------------------------------------------------------
 // Datapath
 // ---------------------------------------------------------------------------
@@ -255,11 +261,13 @@ trait Io {
     /// for the next batch to be built.
     fn kick(&mut self);
 
-    /// Flushes every send and sleeps until a socket is readable or
-    /// `timeout` has passed (zero: flush and look, do not sleep). An error
+    /// Flushes every send and sleeps until a socket is readable or `until`
+    /// has come (if it has already: flush and look, do not sleep). A point in
+    /// time and not a duration, because what the loop does between working it
+    /// out and sleeping, the sends above all, must not move it. An error
     /// means that the datapath no longer works (the wait itself fails, or a
     /// socket has stopped receiving): a loop that went on would only spin.
-    fn wait(&mut self, timeout: Duration) -> io::Result<()>;
+    fn wait(&mut self, until: Instant) -> io::Result<()>;
 
     /// A send on socket `tok` was refused since the last `wait`. Always so
     /// after a `send_with` that returned `false`.
@@ -791,7 +799,7 @@ impl Io for PollIo {
         self.flush_batch();
     }
 
-    fn wait(&mut self, timeout: Duration) -> io::Result<()> {
+    fn wait(&mut self, until: Instant) -> io::Result<()> {
         if let Some(e) = self.failed.take() {
             return Err(e);
         }
@@ -803,7 +811,12 @@ impl Io for PollIo {
             s.blocked = false;
             look |= s.ready;
         }
-        let timeout = if look { Duration::ZERO } else { timeout };
+        // The clock is read here, with the sends done.
+        let timeout = if look {
+            Duration::ZERO
+        } else {
+            until.saturating_duration_since(Instant::now())
+        };
         self.waiter.wait(&mut self.poll, Some(timeout))?;
         for r in self.waiter.iter() {
             if r.readable {
@@ -1069,13 +1082,15 @@ impl Io for UringIo {
         }
     }
 
-    fn wait(&mut self, timeout: Duration) -> io::Result<()> {
+    fn wait(&mut self, until: Instant) -> io::Result<()> {
         if let Some(e) = self.log.failed.take() {
             return Err(e);
         }
         // Submits every queued send and waits for one completion (a
-        // datagram, a send error) or the deadline, in one system call.
-        self.ring.submit_and_wait(1, Some(timeout))?;
+        // datagram, a send error) or the deadline, in one system call. (Two
+        // before Linux 6.12 when a burst goes out: its timer could only
+        // start after the sends.)
+        self.ring.submit_and_wait_until(1, until)?;
         self.unsub = 0;
         self.kicked = false;
         self.blocked.fill(false);
@@ -1518,9 +1533,7 @@ fn tx_loop<I: Io>(
             }
         }
 
-        let now2_us = us_since(Instant::now(), t0);
-        let wait_us = earliest.saturating_sub(now2_us).min(5_000);
-        io.wait(Duration::from_micros(wait_us))?;
+        io.wait(at_us(t0, earliest.min(now_us + 5_000)))?;
     }
     Ok(next_fid)
 }
@@ -1704,11 +1717,8 @@ fn rx_loop<I: Io>(
             io.kick();
         }
 
-        let wait_us = rx
-            .next_timeout_us(cur_us)
-            .map(|t| t.saturating_sub(cur_us).min(5_000))
-            .unwrap_or(5_000);
-        io.wait(Duration::from_micros(wait_us))?;
+        let next = rx.next_timeout_us(cur_us).unwrap_or(u64::MAX);
+        io.wait(at_us(t0, next.min(cur_us + 5_000)))?;
     }
     Ok((delivered_pkts, bad_stamps))
 }
@@ -1895,7 +1905,7 @@ fn relay_loop<I: Io>(
         if io.blocked(tok_out) {
             earliest = cur_us;
         }
-        io.wait(Duration::from_micros(earliest.saturating_sub(cur_us)))?;
+        io.wait(at_us(t0, earliest))?;
     }
     Ok(forwarded)
 }
@@ -2134,9 +2144,7 @@ fn swarm_tx_loop<I: Io>(
             }
         }
 
-        let now2_us = us_since(Instant::now(), t0);
-        let wait_us = earliest.saturating_sub(now2_us).min(2_000);
-        io.wait(Duration::from_micros(wait_us))?;
+        io.wait(at_us(t0, earliest.min(now_us + 2_000)))?;
     }
     Ok(())
 }
@@ -2350,7 +2358,7 @@ fn swarm_rx_loop<I: Io>(
         });
 
         let Some(t0) = first_rx else {
-            io.wait(Duration::from_millis(5))?;
+            io.wait(now + Duration::from_millis(5))?;
             continue;
         };
         let cur_us = us_since(Instant::now(), t0);
@@ -2378,9 +2386,7 @@ fn swarm_rx_loop<I: Io>(
             due_us[k] = next_d;
             earliest = earliest.min(next_d);
         }
-        let now2_us = us_since(Instant::now(), t0);
-        let wait_us = earliest.saturating_sub(now2_us).min(2_000);
-        io.wait(Duration::from_micros(wait_us))?;
+        io.wait(at_us(t0, earliest))?;
     }
     Ok(bad_stamps)
 }
@@ -2595,8 +2601,9 @@ mod tests {
         fn kick(&mut self) {
             self.kicks += 1;
         }
-        fn wait(&mut self, timeout: Duration) -> io::Result<()> {
+        fn wait(&mut self, until: Instant) -> io::Result<()> {
             self.blocked = false;
+            let timeout = until.saturating_duration_since(Instant::now());
             self.slept.push(timeout);
             if self.sleep {
                 std::thread::sleep(timeout);
@@ -2731,7 +2738,7 @@ mod tests {
         flush_trains(&mut io, 0, &mut carry, scripted(&[60, 1356]));
         assert_eq!(wire_lens(&io.sent), [60]);
         assert!(io.blocked(0));
-        io.wait(Duration::ZERO).unwrap();
+        io.wait(Instant::now()).unwrap();
         io.closed_after = None;
         flush_trains(&mut io, 0, &mut carry, scripted(&[1000]));
         assert_eq!(wire_lens(&io.sent), [60, 1356, 1000]);
@@ -2825,7 +2832,7 @@ mod tests {
                         (4, 0)
                     }));
                 }
-                io.wait(Duration::ZERO).unwrap();
+                io.wait(Instant::now()).unwrap();
                 assert!(!io.blocked(dead), "a new turn tries again");
                 io.drain(Instant::now(), false, 4096, |_, _, _, _| {});
                 if stops {
@@ -2877,7 +2884,7 @@ mod tests {
         let tok = io.add(a, true);
         assert!(!io.send_with(tok, None, 1 << 20, |_| panic!("no room to fill")));
         assert!(io.blocked(tok));
-        io.wait(Duration::ZERO).unwrap();
+        io.wait(Instant::now()).unwrap();
         assert!(!io.blocked(tok));
     }
 
@@ -2895,6 +2902,51 @@ mod tests {
         assert_eq!(io.sent.len(), 4);
         flush_dgrams(&mut io, 0, None, limited(&mut s, 0, 64));
         assert!(io.sent.len() >= 10, "the rest follows: {}", io.sent.len());
+    }
+
+    /// The time a turn's sends take comes out of its wait. No fixed bound:
+    /// the best turn of many is compared with the best time the same burst
+    /// takes to send, which a wait that starts after the sends is late by
+    /// every time. `slack` is what the kernel may add to the timer.
+    fn keeps_its_deadline<I: Io>(mut io: I, slack: Duration) {
+        let (a, _b) = pair();
+        io.add(a, true);
+        // Nobody reads `_b`: the kernel drops what does not fit its buffer.
+        let burst = |io: &mut I| {
+            io.drain(Instant::now(), false, 64, |_, _, _, _| panic!("nothing arrives here"));
+            // Fewer than a full batch: all of them leave with the wait.
+            let lens = [1200usize; 60];
+            flush_dgrams(io, 0, None, scripted(&lens));
+        };
+        let mut send = Duration::MAX;
+        for _ in 0..300 {
+            let t = Instant::now();
+            burst(&mut io);
+            io.wait(t).unwrap();
+            send = send.min(t.elapsed());
+        }
+        let mut late = Duration::MAX;
+        for _ in 0..300 {
+            let until = Instant::now() + send * 8;
+            burst(&mut io);
+            io.wait(until).unwrap();
+            let now = Instant::now();
+            assert!(now >= until, "{}: {:?} early", I::NAME, until - now);
+            late = late.min(now - until);
+        }
+        assert_eq!(io.counters().send_errors, 0);
+        eprintln!("{}: burst {send:?}, best wake {late:?} late", I::NAME);
+        assert!(late < send / 2 + slack, "{late:?} late, burst {send:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_burst_does_not_move_the_deadline_of_its_turn() {
+        // An epoll wait has the 50 us timer slack of a normal thread.
+        keeps_its_deadline(PollIo::new(), Duration::from_micros(100));
+        if let Some(io) = uring_io() {
+            keeps_its_deadline(io, Duration::ZERO);
+        }
     }
 
     fn small_session(cid: u32) -> Session {
@@ -3087,9 +3139,9 @@ mod tests {
                 }
                 tx.kick();
             }
-            tx.wait(Duration::ZERO).unwrap();
+            tx.wait(Instant::now()).unwrap();
             for _ in 0..4 {
-                rx.wait(Duration::from_millis(2)).unwrap();
+                rx.wait(Instant::now() + Duration::from_millis(2)).unwrap();
                 let now = Instant::now();
                 rx.drain(now, true, 1024, |ts, tok, peer, d| {
                     assert_eq!(tok, 0);
@@ -3142,11 +3194,11 @@ mod tests {
                 (3, 0)
             }));
         }
-        tx.wait(Duration::ZERO).unwrap();
+        tx.wait(Instant::now()).unwrap();
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while got.len() < 5 && Instant::now() < deadline {
-            rx.wait(Duration::from_millis(2)).unwrap();
+            rx.wait(Instant::now() + Duration::from_millis(2)).unwrap();
             rx.drain(Instant::now(), false, 64, |_, _, peer, d| {
                 assert_eq!(peer, Some(a_addr));
                 got.push(d.to_vec());
@@ -3198,7 +3250,7 @@ mod tests {
         io.add(socket_with_an_error_before_its_datagrams(), true);
         let mut got = Vec::new();
         for turn in 0..2 {
-            io.wait(Duration::ZERO).unwrap();
+            io.wait(Instant::now()).unwrap();
             io.drain(Instant::now(), true, 1024, |_, _, _, d| got.push(d.to_vec()));
             assert_eq!(got, [[0u8; 5], [1; 5], [2; 5]], "turn {turn}");
         }
@@ -3216,7 +3268,7 @@ mod tests {
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while got.len() < 3 && Instant::now() < deadline {
-            io.wait(Duration::from_millis(2)).unwrap();
+            io.wait(Instant::now() + Duration::from_millis(2)).unwrap();
             io.drain(Instant::now(), true, 1024, |_, _, _, d| got.push(d.to_vec()));
         }
         assert_eq!(got, [[0u8; 5], [1; 5], [2; 5]]);
@@ -3289,11 +3341,11 @@ mod tests {
             }));
             assert!(tx.unsub <= MAX_GSO_SEGS);
         }
-        tx.wait(Duration::ZERO).unwrap();
+        tx.wait(Instant::now()).unwrap();
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(20);
         while got.len() < 200 && Instant::now() < deadline {
-            rx.wait(Duration::from_millis(2)).unwrap();
+            rx.wait(Instant::now() + Duration::from_millis(2)).unwrap();
             rx.drain(Instant::now(), false, 64, |_, _, peer, d| {
                 assert_eq!(peer, Some(a_addr));
                 got.push(d.to_vec());
@@ -3323,9 +3375,9 @@ mod tests {
         let again = (0..100).take_while(|_| io.recv_failed(0, &refused, &mut errors)).count();
         assert_eq!(again, MAX_RECV_ERRORS - 1);
         assert!(io.socks[0].ready);
-        io.wait(Duration::from_secs(60)).unwrap();
+        io.wait(Instant::now() + Duration::from_secs(60)).unwrap();
         assert!(!io.recv_failed(0, &io::Error::from_raw_os_error(libc::EBADF), &mut 0));
-        let e = io.wait(Duration::from_secs(60)).unwrap_err();
+        let e = io.wait(Instant::now() + Duration::from_secs(60)).unwrap_err();
         assert!(e.to_string().contains("socket 0 stopped receiving"), "{e}");
     }
 
@@ -3346,10 +3398,10 @@ mod tests {
             rearmed,
         };
         io.log.note(&error(libc::ECONNREFUSED, true));
-        io.wait(Duration::ZERO).unwrap();
+        io.wait(Instant::now()).unwrap();
         assert_eq!(io.counters().recv_errors, 1);
         io.log.note(&error(libc::EBADF, false));
-        let e = io.wait(Duration::ZERO).unwrap_err();
+        let e = io.wait(Instant::now()).unwrap_err();
         assert!(e.to_string().contains("socket 0 stopped receiving"), "{e}");
         assert_eq!(io.counters().recv_errors, 2);
     }
@@ -3362,9 +3414,9 @@ mod tests {
         let Some(mut io) = uring_io() else { return };
         let (a, _b) = pair();
         io.add(a, true);
-        io.wait(Duration::ZERO).unwrap();
+        io.wait(Instant::now()).unwrap();
         std::thread::spawn(move || {
-            assert!(io.wait(Duration::ZERO).is_err());
+            assert!(io.wait(Instant::now()).is_err());
             // Also when a submit in the middle of a turn was the first to fail.
             for _ in 0..=MAX_GSO_SEGS {
                 io.send_with(0, None, DGRAM_CAP, |b| {
@@ -3373,7 +3425,7 @@ mod tests {
                 });
             }
             assert!(io.log.failed.is_some());
-            assert!(io.wait(Duration::ZERO).is_err());
+            assert!(io.wait(Instant::now()).is_err());
         })
         .join()
         .unwrap();
