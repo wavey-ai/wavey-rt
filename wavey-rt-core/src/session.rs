@@ -1413,6 +1413,12 @@ impl Session {
         &self.cfg
     }
 
+    /// Changes the latency bound (µs; 0 for none) in both directions.
+    ///
+    /// On the send side the new bound applies to packets still held. Packets
+    /// the peer left unacknowledged for so long under the earlier bound that
+    /// their storage was already released stay released: a larger bound does
+    /// not bring them back for a tail-loss probe or a repair window.
     pub fn set_latency_us(&mut self, us: u64) {
         self.cfg.latency_us = us;
         self.playout.set_latency_us(us);
@@ -1845,8 +1851,14 @@ impl Session {
     /// grows with it); a tail-loss probe that had lapsed and is re-armed by a
     /// much smaller RTT estimate (both would retransmit a packet whose
     /// deadline passed long before); and a latency raised by
-    /// `set_latency_us` in the meantime, which lengthens what ring-full
-    /// reclaim keeps when the ring next fills.
+    /// `set_latency_us` after the release. The new latency moves every
+    /// deadline the keep time was worked out from, so a session that still
+    /// held the packet would probe it again (a later tail-probe deadline),
+    /// cover it in the next proactive repair (latency 0 lifts the FEC
+    /// window's age bound) and keep it longer when the ring next fills. A
+    /// released packet stays released. Differential fuzzing against the code
+    /// before age reclaim finds only this last one: 2 cases in 4,000, both
+    /// with a pause, lost feedback and then a latency change.
     /// Streams with no latency bound (`latency_us == 0`) are left to the
     /// ring-full path, because their FEC window is not age-bounded.
     ///

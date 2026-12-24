@@ -1744,3 +1744,83 @@ fn an_engine_that_sleeps_until_the_reclaim_deadline_frees_a_silent_peers_packets
     assert!(wakes <= 40, "{wakes} wake-ups");
     assert!((10_000_000..12_000_000).contains(&stopped), "stopped at {stopped}");
 }
+
+#[test]
+fn a_latency_raised_after_a_release_does_not_bring_released_packets_back() {
+    // The one place age reclaim shows on the wire against a session without
+    // it (found by differential fuzzing, 2 cases in 4,000): packets go
+    // unacknowledged through a pause longer than their keep time and are
+    // released, and only then the latency is raised (here to 0, no bound).
+    // Under the new latency a session that still held them would use them
+    // again: with no bound the FEC window has no age limit, so the first
+    // repair after the pause reaches back over them. They stay released.
+    // Returns the source datagrams and each repair's (first packet, count).
+    let run = |age_reclaim: bool| {
+        let mut s = Session::new(SessionConfig {
+            latency_us: 40_000,
+            fec_mode: FecMode::FixedPpm(500_000),
+            fec_window: 8,
+            ..clear_cfg(64)
+        });
+        s.seed_rtt_us(20_000);
+        let park = |s: &mut Session| {
+            if !age_reclaim {
+                s.snd_reclaim_at_us = u64::MAX;
+            }
+        };
+        park(&mut s);
+        let (mut sources, mut repairs) = (Vec::new(), Vec::new());
+        let mut flush = |s: &mut Session, now: u64| {
+            for d in drain(s, now) {
+                match CommonHeader::decode(&d).unwrap().pkt_type {
+                    PacketType::SourceData => sources.push(d),
+                    PacketType::CodedRepair => repairs.push((
+                        u32::from_be_bytes([d[16], d[17], d[18], d[19]]),
+                        u16::from_be_bytes([d[20], d[21]]),
+                    )),
+                    _ => {}
+                }
+            }
+        };
+        let mut now = 1_000u64;
+        for f in 0..4u32 {
+            s.on_timer(now);
+            s.send_frame(now, f, Priority::Ref, &[f as u8; 60]).unwrap();
+            flush(&mut s, now);
+            now += 10_000;
+        }
+        // Four seconds of silence in both directions; the timer keeps running.
+        while now < 4_000_000 {
+            s.on_timer(now);
+            flush(&mut s, now);
+            now += 10_000;
+        }
+        let held = window(&s);
+        s.set_latency_us(0);
+        park(&mut s);
+        for f in 4..10u32 {
+            s.on_timer(now);
+            s.send_frame(now, f, Priority::Ref, &[f as u8; 60]).unwrap();
+            flush(&mut s, now);
+            now += 10_000;
+        }
+        (held, sources, repairs)
+    };
+    let (ref_held, ref_sources, ref_repairs) = run(false);
+    let (held, sources, repairs) = run(true);
+    assert_eq!((ref_held, held), (4, 0), "packets held through the pause");
+    // Every source packet and retransmission is the same, and as many
+    // repairs are sent at the same places in the stream.
+    assert_eq!(sources, ref_sources);
+    assert_eq!(repairs.len(), ref_repairs.len());
+    assert!(repairs.len() >= 4, "{repairs:?}");
+    // The reference's repairs after the pause start in the four old
+    // packets; with age reclaim they start at the first packet still held
+    // and end at the same packet.
+    let after: Vec<_> = repairs.iter().zip(&ref_repairs).filter(|(a, b)| a != b).collect();
+    assert!(!after.is_empty(), "{repairs:?} against {ref_repairs:?}");
+    for (&(base, len), &(ref_base, ref_len)) in after {
+        assert!(ref_base < 4 && base >= 4, "{repairs:?} against {ref_repairs:?}");
+        assert_eq!(base + u32::from(len), ref_base + u32::from(ref_len));
+    }
+}
