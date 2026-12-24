@@ -261,6 +261,7 @@ pub struct Engine {
     rx_batch: Option<Box<batch::RecvBatch>>,
     /// First send the kernel refused for good since the last report.
     send_error: Option<io::Error>,
+    tuning: SocketTuning,
     /// Membership of a [`ShardGroup`] (several engines on one port).
     shard: Option<Box<ShardLink>>,
     /// The shard mailbox holds more than one pass takes: come straight back.
@@ -430,6 +431,7 @@ struct ShardMailbox {
 /// What [`ShardGroup::bind`] prepared for a shard no engine has taken yet.
 struct ShardSeat {
     socket: Socket,
+    tuning: SocketTuning,
     inbox: Receiver<ForwardBatch>,
 }
 
@@ -534,12 +536,16 @@ impl ShardGroup {
         let mut mailboxes = Vec::with_capacity(count);
         for _ in 0..count {
             // Bind order is the kernel's socket numbering.
-            let socket = open_socket(local_addr, true)?;
+            let (socket, tuning) = open_socket(local_addr, true, &config)?;
             if let Some(bound) = socket.local_addr()?.as_socket() {
                 local_addr = bound;
             }
             let (tx, inbox) = sync_channel(FORWARD_QUEUE);
-            seats.push(Some(ShardSeat { socket, inbox }));
+            seats.push(Some(ShardSeat {
+                socket,
+                tuning,
+                inbox,
+            }));
             mailboxes.push(ShardMailbox {
                 tx,
                 pending: AtomicBool::new(false),
@@ -621,7 +627,14 @@ impl ShardGroup {
             received: 0,
             dropped: 0,
         });
-        Engine::from_socket(registry, token, seat.socket, &self.0.config, Some(link))
+        Engine::from_socket(
+            registry,
+            token,
+            seat.socket,
+            seat.tuning,
+            &self.0.config,
+            Some(link),
+        )
     }
 }
 
@@ -722,8 +735,42 @@ impl std::fmt::Display for ShardMismatch {
 
 impl std::error::Error for ShardMismatch {}
 
-/// A bound, non-blocking UDP socket with the engine's buffer sizes.
-fn open_socket(bind_addr: SocketAddr, reuse_port: bool) -> io::Result<Socket> {
+/// The socket options an engine ended up with, as the OS reports them
+/// after bind (see [`Engine::socket_tuning`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SocketTuning {
+    /// Receive buffer the OS granted, in usable bytes (`SO_RCVBUF` read
+    /// back; halved on Linux, which reports twice the usable size).
+    pub recv_buffer: usize,
+    /// Send buffer the OS granted, likewise.
+    pub send_buffer: usize,
+    /// What the engine asked for ([`DEFAULT_UDP_BUF_BYTES`]). On Linux the
+    /// grant is capped by `net.core.rmem_max` / `wmem_max` unless the
+    /// process has `CAP_NET_ADMIN`.
+    pub requested_buffer: usize,
+    /// `SO_BUSY_POLL` in microseconds (0: off or not supported).
+    pub busy_poll_us: u32,
+    /// The IP TOS / IPv6 traffic-class byte in force, if it can be read.
+    pub tos: Option<u8>,
+}
+
+impl SocketTuning {
+    /// True when the receive buffer is under a quarter of the request: at
+    /// media bitrates a stall of a few milliseconds then overflows it (on
+    /// Linux raise `net.core.rmem_max`).
+    pub fn recv_buffer_is_small(&self) -> bool {
+        self.recv_buffer < self.requested_buffer / 4
+    }
+}
+
+/// A bound, non-blocking UDP socket with the engine's buffer sizes and the
+/// opt-in options of `config`.
+fn open_socket(
+    bind_addr: SocketAddr,
+    reuse_port: bool,
+    config: &EngineConfig,
+) -> io::Result<(Socket, SocketTuning)> {
     let domain = if bind_addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -737,6 +784,15 @@ fn open_socket(bind_addr: SocketAddr, reuse_port: bool) -> io::Result<Socket> {
             let _ = s2.set_reuse_port(true);
         }
     }
+    // With CAP_NET_ADMIN, Linux grants the full size whatever rmem_max and
+    // wmem_max say; otherwise the ladder below applies.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (rcv_forced, snd_forced) = {
+        use std::os::fd::AsRawFd;
+        batch::force_buffer_sizes(s2.as_raw_fd(), DEFAULT_UDP_BUF_BYTES)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let (rcv_forced, snd_forced) = (false, false);
     // Step down from `DEFAULT_UDP_BUF_BYTES` (32 MiB) so macOS/BSD (where
     // `setsockopt` fails with ENOBUFS above `kern.ipc.maxsockbuf` instead of
     // clamping, leaving SO_SNDBUF at 9 KiB and SO_RCVBUF at 768 KiB!) and
@@ -751,18 +807,69 @@ fn open_socket(bind_addr: SocketAddr, reuse_port: bool) -> io::Result<Socket> {
         1024 * 1024,
         512 * 1024,
     ];
-    for sz in BUF_LADDER {
-        if s2.set_recv_buffer_size(sz).is_ok() {
-            break;
+    if !rcv_forced {
+        for sz in BUF_LADDER {
+            if s2.set_recv_buffer_size(sz).is_ok() {
+                break;
+            }
         }
     }
-    for sz in BUF_LADDER {
-        if s2.set_send_buffer_size(sz).is_ok() {
-            break;
+    if !snd_forced {
+        for sz in BUF_LADDER {
+            if s2.set_send_buffer_size(sz).is_ok() {
+                break;
+            }
         }
+    }
+    // Opt-in options: best effort, the readback below says what took.
+    if let Some(tos) = config.tos {
+        if bind_addr.is_ipv4() {
+            let _ = s2.set_tos_v4(u32::from(tos));
+        } else {
+            #[cfg(unix)]
+            let _ = s2.set_tclass_v6(u32::from(tos));
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if config.busy_poll_us != 0 {
+        use std::os::fd::AsRawFd;
+        let _ = batch::set_busy_poll(s2.as_raw_fd(), config.busy_poll_us);
     }
     s2.bind(&bind_addr.into())?;
-    Ok(s2)
+
+    // Linux reports twice the usable size (the other half is bookkeeping).
+    let usable = |reported: io::Result<usize>| {
+        let bytes = reported.unwrap_or(0);
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            bytes / 2
+        } else {
+            bytes
+        }
+    };
+    let tos = if bind_addr.is_ipv4() {
+        s2.tos_v4().ok()
+    } else {
+        #[cfg(unix)]
+        let class = s2.tclass_v6().ok();
+        #[cfg(not(unix))]
+        let class = None;
+        class
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let busy_poll_us = {
+        use std::os::fd::AsRawFd;
+        batch::busy_poll(s2.as_raw_fd())
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let busy_poll_us = 0;
+    let tuning = SocketTuning {
+        recv_buffer: usable(s2.recv_buffer_size()),
+        send_buffer: usable(s2.send_buffer_size()),
+        requested_buffer: DEFAULT_UDP_BUF_BYTES,
+        busy_poll_us,
+        tos: tos.map(|t| t as u8),
+    };
+    Ok((s2, tuning))
 }
 
 /// A hello the worker has held this long is taken back by the I/O thread
@@ -809,6 +916,15 @@ pub struct EngineConfig {
     /// owning engine (`SO_ATTACH_REUSEPORT_CBPF`). Default true; false
     /// keeps the engines' own forwarding only (for tests and comparison).
     pub shard_kernel_steering: bool,
+    /// Linux `SO_BUSY_POLL` in microseconds: an empty receive call polls
+    /// the network device queue itself for up to this long instead of
+    /// waiting for the interrupt. Lower receive latency for more CPU, on a
+    /// dedicated core only; needs `CAP_NET_ADMIN`. Default 0 (off).
+    pub busy_poll_us: u32,
+    /// IP TOS / IPv6 traffic-class byte for everything the socket sends
+    /// (the DSCP is its upper six bits, e.g. `0xB8` for EF). Default
+    /// `None`: left as the OS sets it.
+    pub tos: Option<u8>,
 }
 
 impl Default for EngineConfig {
@@ -820,6 +936,8 @@ impl Default for EngineConfig {
             handshake_budget_us: 250,
             handshake_queue: 1_024,
             shard_kernel_steering: true,
+            busy_poll_us: 0,
+            tos: None,
         }
     }
 }
@@ -997,14 +1115,15 @@ impl Engine {
         bind_addr: SocketAddr,
         config: &EngineConfig,
     ) -> io::Result<Self> {
-        let s2 = open_socket(bind_addr, config.reuse_port)?;
-        Self::from_socket(registry, token, s2, config, None)
+        let (s2, tuning) = open_socket(bind_addr, config.reuse_port, config)?;
+        Self::from_socket(registry, token, s2, tuning, config, None)
     }
 
     fn from_socket(
         registry: &Registry,
         token: Token,
         s2: Socket,
+        tuning: SocketTuning,
         config: &EngineConfig,
         shard: Option<Box<ShardLink>>,
     ) -> io::Result<Self> {
@@ -1060,6 +1179,7 @@ impl Engine {
             // A shard looks into its mailbox on its first turn.
             shard_again: shard.is_some(),
             send_error: None,
+            tuning,
             shard,
         })
     }
@@ -1153,6 +1273,13 @@ impl Engine {
             shard_received: self.shard.as_ref().map_or(0, |l| l.received),
             shard_dropped: self.shard.as_ref().map_or(0, |l| l.dropped),
         }
+    }
+
+    /// The socket buffer sizes and options the OS actually granted at bind.
+    /// Check [`SocketTuning::recv_buffer_is_small`] at start-up: a small
+    /// receive buffer drops datagrams silently whenever the loop stalls.
+    pub fn socket_tuning(&self) -> SocketTuning {
+        self.tuning
     }
 
     /// `(index, count)` when this engine is a shard of a [`ShardGroup`].

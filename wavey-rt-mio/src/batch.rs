@@ -375,6 +375,70 @@ mod linux {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{RecvBatch, Sender};
 
+/// Sets an `int` socket option at `SOL_SOCKET`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_socket_int(fd: std::os::fd::RawFd, name: libc::c_int, value: libc::c_int) -> io::Result<()> {
+    // SAFETY: the option value is a live `c_int` of the length passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            name,
+            (&raw const value).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Sets `SO_RCVBUF` and `SO_SNDBUF` to `bytes` past the `rmem_max` /
+/// `wmem_max` limits (`SO_RCVBUFFORCE` / `SO_SNDBUFFORCE`), which needs
+/// `CAP_NET_ADMIN`. Returns which of the two (receive, send) took effect.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn force_buffer_sizes(fd: std::os::fd::RawFd, bytes: usize) -> (bool, bool) {
+    let bytes = bytes.min(libc::c_int::MAX as usize / 2) as libc::c_int;
+    (
+        set_socket_int(fd, libc::SO_RCVBUFFORCE, bytes).is_ok(),
+        set_socket_int(fd, libc::SO_SNDBUFFORCE, bytes).is_ok(),
+    )
+}
+
+/// Sets `SO_BUSY_POLL` (microseconds; raising it needs `CAP_NET_ADMIN`)
+/// and, best effort, `SO_PREFER_BUSY_POLL` (Linux 5.11+).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn set_busy_poll(fd: std::os::fd::RawFd, micros: u32) -> io::Result<()> {
+    let micros = micros.min(libc::c_int::MAX as u32) as libc::c_int;
+    set_socket_int(fd, libc::SO_BUSY_POLL, micros)?;
+    let _ = set_socket_int(fd, libc::SO_PREFER_BUSY_POLL, 1);
+    Ok(())
+}
+
+/// `SO_BUSY_POLL` as the kernel reports it (0 when off or unreadable).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn busy_poll(fd: std::os::fd::RawFd) -> u32 {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` and `len` are live and `len` is `value`'s size.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BUSY_POLL,
+            (&raw mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 {
+        value.max(0) as u32
+    } else {
+        0
+    }
+}
+
 /// Makes the kernel pick the socket of a `SO_REUSEPORT` group from each
 /// datagram's bytes: socket number `key % shards` in bind order, where
 /// `key` is the connection id (bytes 4..8, big-endian) or, when that is 0

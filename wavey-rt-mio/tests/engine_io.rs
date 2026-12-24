@@ -792,3 +792,79 @@ fn drain_ready_budget_of_zero_and_mixed_calls() {
     }
     assert_eq!(n, 3 * 6 * 20);
 }
+
+#[test]
+fn socket_tuning_reports_what_the_os_granted() {
+    let poll = Poll::new().unwrap();
+    let any: SocketAddr = ANY.parse().unwrap();
+    let plain = Engine::bind(poll.registry(), Token(1), any, false).unwrap();
+    let t = plain.socket_tuning();
+    println!("default: {t:?}");
+    assert_eq!(t.requested_buffer, wavey_rt_mio::DEFAULT_UDP_BUF_BYTES);
+    // Whatever the host allows, the readback is a real size and never more
+    // than was asked for.
+    assert!(t.recv_buffer >= 64 * 1024 && t.recv_buffer <= t.requested_buffer, "{t:?}");
+    assert!(t.send_buffer >= 64 * 1024 && t.send_buffer <= t.requested_buffer, "{t:?}");
+    assert_eq!(t.recv_buffer_is_small(), t.recv_buffer < t.requested_buffer / 4);
+    // Options are off unless asked for.
+    assert_eq!(t.busy_poll_us, 0);
+    assert_eq!(t.tos, Some(0));
+
+    // DSCP EF on IPv4 and on IPv6.
+    let mut cfg = EngineConfig::default();
+    cfg.tos = Some(0xB8);
+    let ef = Engine::bind_with(poll.registry(), Token(2), any, &cfg).unwrap();
+    assert_eq!(ef.socket_tuning().tos, Some(0xB8));
+    if let Ok(ef6) = Engine::bind_with(poll.registry(), Token(3), "[::1]:0".parse().unwrap(), &cfg)
+    {
+        assert_eq!(ef6.socket_tuning().tos, Some(0xB8));
+    }
+    // A marked socket still carries a session.
+    let mut marked = connected_pair(&cfg, &cfg);
+    assert_eq!(pump_frames(&mut marked, 3, 20_000), 3 * 20_000);
+    assert_eq!(marked.tx.socket_tuning().tos, Some(0xB8));
+}
+
+/// The privileged options: with `CAP_NET_ADMIN` the full buffer request is
+/// granted past `rmem_max` and busy polling can be switched on; without it
+/// the engine binds all the same and reports what it got.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn privileged_socket_options_apply_when_allowed() {
+    use std::os::fd::AsRawFd;
+    // Find out what this process may do, on a socket of its own.
+    let scratch = std::net::UdpSocket::bind(ANY).unwrap();
+    let set = |name: libc::c_int, value: libc::c_int| {
+        // SAFETY: the option value is a live `c_int` of the length passed.
+        unsafe {
+            libc::setsockopt(
+                scratch.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw const value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0
+        }
+    };
+    let may_force = set(libc::SO_RCVBUFFORCE, 1 << 20);
+    let may_busy_poll = set(libc::SO_BUSY_POLL, 50);
+    let poll = Poll::new().unwrap();
+    let mut cfg = EngineConfig::default();
+    cfg.busy_poll_us = 50;
+    let eng = Engine::bind_with(poll.registry(), Token(1), ANY.parse().unwrap(), &cfg).unwrap();
+    let t = eng.socket_tuning();
+    println!("may_force={may_force} may_busy_poll={may_busy_poll} {t:?}");
+    if may_force {
+        assert_eq!(t.recv_buffer, t.requested_buffer);
+        assert_eq!(t.send_buffer, t.requested_buffer);
+        assert!(!t.recv_buffer_is_small());
+    } else {
+        assert!(t.recv_buffer > 0 && t.send_buffer > 0);
+    }
+    assert_eq!(t.busy_poll_us, if may_busy_poll { 50 } else { 0 });
+    // Every shard of a group gets the same treatment.
+    let group = wavey_rt_mio::ShardGroup::bind(ANY.parse().unwrap(), 2, &cfg).unwrap();
+    let waker = std::sync::Arc::new(mio::Waker::new(poll.registry(), Token(9)).unwrap());
+    let shard = group.engine(1, poll.registry(), Token(2), waker).unwrap();
+    assert_eq!(shard.socket_tuning(), t);
+}
