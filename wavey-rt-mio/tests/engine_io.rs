@@ -360,9 +360,11 @@ fn gated_loop_reads_every_datagram() {
     let (tx, rx) = (p.tx.io_stats(), p.rx.io_stats());
     assert_eq!(rx.recv_packets, tx.send_packets, "media left unread");
     assert_eq!(tx.recv_packets, rx.send_packets, "feedback left unread");
-    // Gating: a receive call needs a readable event; a burst costs at most
-    // one call that reads it and one that finds the queue empty.
-    assert!(tx.recv_syscalls <= 2 * tx.recv_packets + 2, "{tx:?}");
+    // Gating: a receive call needs a readable event. Where one call reads
+    // one datagram, a datagram costs the call that reads it, the call that
+    // finds the queue empty after it, and at most one more empty call for
+    // an edge that fired while the datagram was already being read.
+    assert!(tx.recv_syscalls <= 3 * tx.recv_packets + 2, "{tx:?}");
     if BATCHED {
         assert!(tx.recv_syscalls < tx.turns / 2, "{tx:?}");
     }
