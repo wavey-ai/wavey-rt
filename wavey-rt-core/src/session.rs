@@ -7,7 +7,9 @@
 //! - Native Connection-ID multipath bonding & zero-copy `recv_with` delivery
 
 use crate::crypto::{SessionCrypto, AEAD_TAG_LEN};
-use crate::fec::{encode_repair, seq_lt, FecDecoder, SourceMeta, MAX_PAYLOAD_LEN, MAX_SYMBOL_LEN};
+use crate::fec::{
+    encode_repair, seq_lt, FecDecoder, SourceMeta, MAX_PAYLOAD_LEN, MAX_SYMBOL_LEN, META_PREFIX_LEN,
+};
 use crate::pacer::{Pacer, DEFAULT_QUANTUM_US};
 use crate::payload::SharedPayload;
 use crate::path::{PathManager, PathPolicy};
@@ -928,6 +930,46 @@ struct SmallCtrl {
     buf: [u8; SMALL_CTRL_LEN],
 }
 
+/// Hints the CPU to load the cache line at `p`, which need not be valid.
+#[inline(always)]
+fn prefetch<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: SSE is part of x86-64, and a prefetch reads nothing: it has
+        // no effect on the program for any address.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(p.cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+/// Control datagrams with their path.
+type CtrlQueue = VecDeque<(u8, Vec<u8>)>;
+
+/// Queues a control datagram of `len` bytes, all written by `fill`, behind
+/// those already waiting in `small` and `queue`.
+#[inline]
+fn queue_ctrl(
+    (small, queue, spare): (&mut SmallCtrl, &mut CtrlQueue, &mut Vec<Vec<u8>>),
+    path: u8,
+    len: usize,
+    fill: impl FnOnce(&mut [u8]),
+) {
+    if len <= SMALL_CTRL_LEN && small.len == 0 && queue.is_empty() {
+        fill(&mut small.buf[..len]);
+        small.path = path;
+        small.len = len as u8;
+        return;
+    }
+    let mut buf = spare
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(len.max(96)));
+    buf.resize(len, 0);
+    fill(&mut buf);
+    queue.push_back((path, buf));
+}
+
 /// Complete sans-I/O `wavey-rt` session.
 ///
 /// Laid out by use, not by subject: an engine with thousands of sessions finds
@@ -995,7 +1037,7 @@ pub struct Session {
     /// Control datagrams ready to leave immediately: the first small one, then
     /// the queue. `ctrl_small` is only filled while the queue is empty, so it
     /// is always the oldest.
-    ctrl_queue: VecDeque<(u8, Vec<u8>)>,
+    ctrl_queue: CtrlQueue,
     win_start_us: u64,
     clean_windows: u16,
     rcv_burst_fp8: u16,
@@ -1274,7 +1316,7 @@ impl Session {
         if self.fec_recovered_slab.capacity() < 4 * MAX_PAYLOAD_LEN {
             self.fec_recovered_slab.reserve(4 * MAX_PAYLOAD_LEN);
         }
-        self.credits.reserve(WARM_CREDITS);
+        self.credits.reserve(WARM_CREDITS, self.ring_slots);
     }
 
     #[inline]
@@ -1331,24 +1373,6 @@ impl Session {
         self.ctrl_small.len != 0 || !self.ctrl_queue.is_empty()
     }
 
-    /// Queues a control datagram of `len` bytes, all written by `fill`.
-    #[inline]
-    fn queue_ctrl(&mut self, path: u8, len: usize, fill: impl FnOnce(&mut [u8])) {
-        if len <= SMALL_CTRL_LEN && !self.has_ctrl() {
-            fill(&mut self.ctrl_small.buf[..len]);
-            self.ctrl_small.path = path;
-            self.ctrl_small.len = len as u8;
-            return;
-        }
-        let mut buf = self
-            .ctrl_spare
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(len.max(96)));
-        buf.resize(len, 0);
-        fill(&mut buf);
-        self.ctrl_queue.push_back((path, buf));
-    }
-
     /// Creates the send direction's state now instead of at the first send:
     /// slot tables, four parked payload chunks (256 packets) with eight
     /// parked slot blocks (512 packets, 16 KiB), and queues large enough for
@@ -1362,25 +1386,28 @@ impl Session {
     }
 
     /// Takes, ahead of the first datagram, the memory a receiver otherwise
-    /// takes on first use: the receive ring, four payload chunks (256
-    /// packets), the FEC decoder's rows, the FEC loss-credit table, room for
-    /// 64 simultaneous holes, the NAK-copy queue and eight feedback buffers
-    /// (counting any that [`warm_up`](Self::warm_up) already made). The credit table is reserved, not written, so it
-    /// costs address space until used; the ring and the chunks are zeroed
-    /// memory, which is untouched where the allocator hands out fresh pages.
-    /// Optional: without it the same memory is taken on first use.
+    /// takes on first use, and keeps it for this session: slots and payload
+    /// pages for 256 packets of `max_payload` bytes, the FEC decoder's rows,
+    /// room for 224 FEC loss credits, for 64 simultaneous holes, the NAK-copy
+    /// queue and eight feedback buffers (counting any that
+    /// [`warm_up`](Self::warm_up) already made). The pages (16 KiB each) are
+    /// zeroed memory, which is untouched where the allocator hands out fresh
+    /// pages. Optional: without it the same memory is taken on first use, from
+    /// a pool that the sessions of a thread share.
     ///
-    /// What can still allocate on the receive path afterwards: a payload
-    /// chunk (92 KiB) whenever more chunks are in use than ever before, the
-    /// hole table beyond 64 holes at once, the deferred FEC-credit queue
-    /// beyond 64 entries (reordering paths only), and the FEC decoder when a
-    /// repair cannot be solved at once and is kept as an equation.
+    /// What can still allocate on the receive path afterwards: a payload page
+    /// or a block of 64 slots when more than 256 packets are held and the
+    /// thread's pool is empty, the hole table beyond 64 holes at once, the
+    /// credit table beyond 224 packets recovered by FEC within one lap of the
+    /// ring, the deferred FEC-credit queue beyond 64 entries (reordering paths
+    /// only), and the FEC decoder when a repair cannot be solved at once and
+    /// is kept as an equation.
     pub fn prealloc_rx(&mut self) {
         self.reserve_rcv_scratch();
         self.ensure_rcv_init();
         self.rcv.prealloc(PREALLOC_RCV_PACKETS, self.cfg.max_payload);
         self.fec_dec.warm_up();
-        self.credits.reserve(PREALLOC_CREDITS);
+        self.credits.reserve(PREALLOC_CREDITS, self.ring_slots);
         self.holes.reserve(PREALLOC_HOLES);
         // `emit_feedback` stops queueing copies at 256.
         self.nak_copies
@@ -2715,7 +2742,7 @@ impl Session {
             let direct_ok = self.rcv_init
                 && !seq_lt(seq, self.rcv_start)
                 && (seq.wrapping_sub(self.rcv_start) as usize) < self.ring_slots / 2
-                && !self.rcv.present(seq);
+                && !self.rcv_stored(seq);
             if direct_ok {
                 let dst = self.rcv.reserve(plen);
                 if !crypto.decrypt_into(
@@ -2877,6 +2904,13 @@ impl Session {
         self.ensure_rcv_init();
 
         let rcv = &self.rcv;
+        // Most repairs find nothing missing: see that from the slots alone.
+        if (META_PREFIX_LEN..=MAX_SYMBOL_LEN).contains(&sym_len)
+            && rcv.holds_run(rh.win_base, u32::from(rh.win_len), sym_len - META_PREFIX_LEN)
+        {
+            self.fec_dec.note_redundant_repair();
+            return true;
+        }
         let expire_floor = self.rcv_start.wrapping_sub(self.fec_keep_back() as u32);
         self.fec_recovered_meta.clear();
         self.fec_recovered_slab.clear();
@@ -2887,7 +2921,7 @@ impl Session {
             rh.win_len,
             rh.seed,
             &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + sym_len],
-            |seq| rcv.source(seq),
+            rcv.sources(),
             |seq| seq_lt(seq, expire_floor),
             |rseq, rmeta, rpay| {
                 let off = slab.len();
@@ -3039,6 +3073,40 @@ impl Session {
         self.insert_rcv_packet_impl(now_us, seq, meta, plen, None, fec_recovered, retransmitted)
     }
 
+    /// Hints the CPU to load what receiving a datagram touches of the session
+    /// itself. Changes nothing and never blocks.
+    ///
+    /// For an engine with many sessions that has a batch of datagrams in hand:
+    /// call it for the session a few datagrams (6 to 12) ahead of the one being
+    /// processed, and [`prefetch_rx_buffers`](Self::prefetch_rx_buffers) for
+    /// the one 2 to 4 ahead. With a few sessions, all in cache, it gains
+    /// nothing. Does nothing on other CPUs than x86-64.
+    #[inline]
+    pub fn prefetch_rx(&self) {
+        const HOT_LINES: usize = std::mem::offset_of!(Session, ring_slots).div_ceil(64);
+        let first = std::ptr::from_ref(self).cast::<[u8; 64]>();
+        for line in 0..HOT_LINES {
+            prefetch(first.wrapping_add(line));
+        }
+    }
+
+    /// Hints the CPU to load the slots of the next packet to arrive in order
+    /// and of the next one to deliver, and the place of the next payload.
+    /// Reads the session, so call [`prefetch_rx`](Self::prefetch_rx) first,
+    /// some datagrams earlier.
+    #[inline]
+    pub fn prefetch_rx_buffers(&self) {
+        self.rcv
+            .prefetch(self.rcv_highest.wrapping_add(1), self.rcv_start);
+    }
+
+    /// Packet `seq`, not behind the window, is stored. Nothing is stored above
+    /// `rcv_highest`, so a packet that arrives in order is not looked up.
+    #[inline]
+    fn rcv_stored(&self, seq: u32) -> bool {
+        !seq_lt(self.rcv_highest, seq) && self.rcv.present(seq)
+    }
+
     #[inline]
     fn insert_rcv_packet(
         &mut self,
@@ -3094,13 +3162,15 @@ impl Session {
         // delivered in Immediate mode!). That proves the packet was reordered,
         // NOT lost — undo any FEC loss credit and update observed_reorder_us!
         let idx = self.rcv_index(seq);
-        let mut credit = None;
-        if self.lossy && !self.credits.is_empty() {
-            credit = self.credits.get(idx);
-            if let Some(c) = credit.filter(|c| !retransmitted && !fec_recovered && c.seq == seq) {
-                self.credits.remove(idx);
-                credit = None;
-                self.note_reordered_original(now_us, c.detected_us, c.confirmed);
+        let mut old_credit = false;
+        if self.lossy {
+            if let Some(c) = self.credits.get(idx) {
+                if !retransmitted && !fec_recovered && c.seq == seq {
+                    self.credits.remove(idx);
+                    self.note_reordered_original(now_us, c.detected_us, c.confirmed);
+                } else {
+                    old_credit = true;
+                }
             }
         }
 
@@ -3136,7 +3206,7 @@ impl Session {
             self.stats.out_of_window += 1;
             return false;
         }
-        if self.rcv.present(seq) {
+        if self.rcv_stored(seq) {
             self.stats.pkts_dup += 1;
             return false;
         }
@@ -3147,7 +3217,7 @@ impl Session {
             self.rcv
                 .store_reserved(seq, meta, fec_recovered, retransmitted);
         }
-        if credit.is_some() {
+        if old_credit {
             // It belonged to the packet a full ring earlier.
             self.credits.remove(idx);
         }
@@ -3250,7 +3320,7 @@ impl Session {
         // above `rcv_highest`.
         if seq == self.rcv_contig {
             let mut contig = seq.wrapping_add(1);
-            while !seq_lt(self.rcv_highest, contig) && self.rcv.present(contig) {
+            while self.rcv_stored(contig) {
                 contig = contig.wrapping_add(1);
             }
             self.rcv_contig = contig;
@@ -4035,12 +4105,9 @@ impl Session {
             // leaves behind in the ring are not packets, below `rcv_highest`
             // or above it.
             let span = self.rcv_highest.wrapping_sub(self.rcv_contig);
-            for bit in 0..span.min(64) {
-                let seq = self.rcv_contig.wrapping_add(1 + bit);
-                if self.rcv.present(seq) {
-                    sack |= 1u64 << bit;
-                }
-            }
+            sack = self
+                .rcv
+                .present_bits(self.rcv_contig.wrapping_add(1), span.min(64));
         }
         let used = self
             .rcv_highest
@@ -4074,9 +4141,13 @@ impl Session {
             .min(u32::MAX as u64) as u32;
         let (contig, echo) = (self.rcv_contig, self.last_echo_ts_us);
         let (loss, burst) = (self.rcv_loss_ppm, self.rcv_burst_fp8);
-        // One pointer: the closure below must not borrow the session.
-        let crypto = self.cfg.crypto.clone();
-        self.queue_ctrl(self.last_rx_path, wire_len, |buf| {
+        let crypto = &self.cfg.crypto;
+        let ctrl = (
+            &mut self.ctrl_small,
+            &mut self.ctrl_queue,
+            &mut self.ctrl_spare,
+        );
+        queue_ctrl(ctrl, self.last_rx_path, wire_len, |buf| {
             hdr.encode(buf);
             let written = Feedback::encode_parts(
                 contig,
@@ -4090,7 +4161,7 @@ impl Session {
                 &mut buf[COMMON_HDR_LEN..],
             );
             debug_assert_eq!(written, Some(body_len));
-            if let Some(crypto) = &crypto {
+            if let Some(crypto) = crypto {
                 let mut aad = [0u8; COMMON_HDR_LEN];
                 aad.copy_from_slice(&buf[..COMMON_HDR_LEN]);
                 let tag = crypto.encrypt_in_place(
@@ -4118,7 +4189,12 @@ impl Session {
             seq: self.rtt.srtt_us(),
             timestamp_us: self.rtt.rttvar_us(),
         };
-        self.queue_ctrl(0, COMMON_HDR_LEN, |buf| {
+        let ctrl = (
+            &mut self.ctrl_small,
+            &mut self.ctrl_queue,
+            &mut self.ctrl_spare,
+        );
+        queue_ctrl(ctrl, 0, COMMON_HDR_LEN, |buf| {
             hdr.encode(buf);
         });
     }

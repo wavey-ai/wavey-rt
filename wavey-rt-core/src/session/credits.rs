@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use super::rcv_store::BLOCK_SLOTS;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Credit {
     /// When the hole was noticed (µs).
@@ -42,39 +44,62 @@ impl Hasher for IndexHasher {
 }
 
 #[derive(Default)]
-pub(super) struct Credits(HashMap<u32, Credit, BuildHasherDefault<IndexHasher>>);
+pub(super) struct Credits {
+    map: HashMap<u32, Credit, BuildHasherDefault<IndexHasher>>,
+    /// One bit per ring index with a credit, so that a packet stored anywhere
+    /// else (nearly all of them) costs a bit test and not a hash lookup.
+    marks: Vec<u64>,
+}
 
 impl Credits {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.map.is_empty()
     }
 
-    /// Room for `n` credits without growing.
-    pub fn reserve(&mut self, n: usize) {
-        self.0.reserve(n.saturating_sub(self.0.len()));
+    /// Room for `n` credits without growing, for a ring of `slots`.
+    pub fn reserve(&mut self, n: usize, slots: usize) {
+        self.map.reserve(n.saturating_sub(self.map.len()));
+        if self.marks.is_empty() {
+            self.marks = vec![0; slots.div_ceil(BLOCK_SLOTS)];
+        }
+    }
+
+    #[inline]
+    fn marked(&self, idx: u32) -> bool {
+        self.marks
+            .get(idx as usize / 64)
+            .is_some_and(|m| m >> (idx % 64) & 1 != 0)
     }
 
     /// The credit at ring index `idx`.
     #[inline]
     pub fn get(&self, idx: u32) -> Option<Credit> {
-        self.0.get(&idx).copied()
+        if !self.marked(idx) {
+            return None;
+        }
+        self.map.get(&idx).copied()
     }
 
+    /// Needs a `reserve` before the first call.
     #[inline]
     pub fn set(&mut self, idx: u32, credit: Credit) {
-        self.0.insert(idx, credit);
+        self.marks[idx as usize / 64] |= 1 << (idx % 64);
+        self.map.insert(idx, credit);
     }
 
     #[inline]
     pub fn remove(&mut self, idx: u32) {
-        self.0.remove(&idx);
+        if self.marked(idx) {
+            self.marks[idx as usize / 64] &= !(1 << (idx % 64));
+            self.map.remove(&idx);
+        }
     }
 
     /// Turns the pending credit of packet `seq` into a counted loss; false if
     /// it has none.
     pub fn confirm(&mut self, idx: u32, seq: u32) -> bool {
-        match self.0.get_mut(&idx) {
+        match self.map.get_mut(&idx) {
             Some(c) if c.seq == seq && !c.confirmed => {
                 c.confirmed = true;
                 true
@@ -85,11 +110,15 @@ impl Credits {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.0.len()
+        debug_assert_eq!(
+            self.marks.iter().map(|m| m.count_ones()).sum::<u32>() as usize,
+            self.map.len()
+        );
+        self.map.len()
     }
 
     #[cfg(test)]
     pub fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.map.capacity()
     }
 }

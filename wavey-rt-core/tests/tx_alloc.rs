@@ -300,14 +300,16 @@ fn a_receiver_that_only_warmed_up_does_not_allocate_its_recovery_scratch_under_l
     // An engine calls warm_up() on every session and does not know which
     // will receive. The first media datagram must set up what loss recovery
     // needs (FEC decoder rows, NAK and recovery scratch), as prealloc_rx
-    // does, so the recovery path itself finds it ready. What is left to both
-    // is payload chunks as the buffer grows (prealloc_rx parks four).
+    // does, so the recovery path itself finds it ready. What is left to it is
+    // storage as the buffer grows (prealloc_rx parks 256 packets' worth: 23
+    // pages of 16 KiB and 5 blocks of slots) and the doublings of the credit
+    // table from 14 to the 224 entries prealloc_rx takes (4).
     let (lazy_calls, lazy_bytes, lazy_recovered) = lossy_receive_allocations(false);
     let (pre_calls, pre_bytes, pre_recovered) = lossy_receive_allocations(true);
     assert_eq!(lazy_recovered, pre_recovered);
     assert!(lazy_recovered > 500, "FEC repaired {lazy_recovered} packets");
     assert!(
-        lazy_calls <= pre_calls + 4,
+        lazy_calls <= pre_calls + 23 + 5 + 4,
         "warm_up only: {lazy_calls} calls / {lazy_bytes} B after the first datagram; \
          prealloc_rx: {pre_calls} calls / {pre_bytes} B"
     );

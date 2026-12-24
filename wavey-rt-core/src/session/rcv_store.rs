@@ -24,6 +24,7 @@
 //! ever names bytes its own packet wrote, and a packet that fails
 //! authentication gets no slot.
 
+use super::prefetch;
 use super::rcv_slot::{RcvSlot, Slot, EMPTY_SLOT};
 use crate::fec::{seq_lt, SourceMeta, MAX_PAYLOAD_LEN};
 use std::cell::RefCell;
@@ -161,7 +162,7 @@ impl RcvStore {
             blocks: Vec::new(),
             pages: VecDeque::new(),
             tail_used: PAGE_BYTES as u32,
-            tail_no: u32::MAX & PAGE_NO_MASK,
+            tail_no: PAGE_NO_MASK,
             tail_max: 0,
             front_max: 0,
             floor: 0,
@@ -209,14 +210,52 @@ impl RcvStore {
         self.pages.reserve(own.keep_pages);
     }
 
+    /// The block with the slot for `seq`.
+    #[inline]
+    fn block(&self, seq: u32) -> Option<&Block> {
+        self.blocks
+            .get(((seq >> BLOCK_SHIFT) & self.block_mask) as usize)?
+            .as_deref()
+    }
+
     /// The slot for `seq`, whatever it holds; `None` if its block is empty.
     #[inline]
     pub fn slot(&self, seq: u32) -> Option<&RcvSlot> {
-        let block = self
-            .blocks
-            .get(((seq >> BLOCK_SHIFT) & self.block_mask) as usize)?
-            .as_deref()?;
-        Some(&block[seq as usize & (BLOCK_SLOTS - 1)])
+        Some(&self.block(seq)?[seq as usize & (BLOCK_SLOTS - 1)])
+    }
+
+    /// Prefetches the slots of `next` and `head`, and where the next payload
+    /// will go.
+    #[inline]
+    pub fn prefetch(&self, next: u32, head: u32) {
+        for slot in [self.slot(next), self.slot(head)].into_iter().flatten() {
+            prefetch(slot);
+        }
+        if let Some(last) = self.pages.back() {
+            let at = last.buf.as_ptr().wrapping_add(self.tail_used as usize);
+            prefetch(at);
+            prefetch(at.wrapping_add(64));
+        }
+    }
+
+    /// Bit `i` says whether `first + i` is stored, for `i < n` (at most 64).
+    pub fn present_bits(&self, first: u32, n: u32) -> u64 {
+        debug_assert!(n <= 64);
+        let (mut bits, mut done) = (0u64, 0u32);
+        while done < n {
+            let seq = first.wrapping_add(done);
+            let at = seq as usize & (BLOCK_SLOTS - 1);
+            let run = (BLOCK_SLOTS - at).min((n - done) as usize);
+            if let Some(block) = self.block(seq) {
+                let mut part = 0u64;
+                for (i, s) in block[at..at + run].iter().enumerate() {
+                    part |= u64::from(s.present(seq.wrapping_add(i as u32))) << i;
+                }
+                bits |= part << done;
+            }
+            done += run as u32;
+        }
+        bits
     }
 
     /// The slot of the stored packet `seq` (`seq` not below the floor).
@@ -230,32 +269,79 @@ impl RcvStore {
         self.slot(seq).is_some_and(|s| s.present(seq))
     }
 
-    /// The packet `seq` for the FEC decoder, which may ask for any sequence.
+    /// Every one of the `n` packets from `first` on is stored and has at most
+    /// `max_len` payload bytes. False when any is below the floor.
+    pub fn holds_run(&self, first: u32, n: u32, max_len: usize) -> bool {
+        if seq_lt(first, self.floor) {
+            return false;
+        }
+        let mut done = 0u32;
+        while done < n {
+            let seq = first.wrapping_add(done);
+            let at = seq as usize & (BLOCK_SLOTS - 1);
+            let run = (BLOCK_SLOTS - at).min((n - done) as usize);
+            let Some(block) = self.block(seq) else {
+                return false;
+            };
+            let mut want = seq;
+            for s in &block[at..at + run] {
+                if !s.present(want) || s.payload_len() > max_len {
+                    return false;
+                }
+                want = want.wrapping_add(1);
+            }
+            done += run as u32;
+        }
+        true
+    }
+
+    /// Looks packets up for the FEC decoder, which may ask for any sequence
+    /// and asks for a repair's window in order: a block or page is found once
+    /// for all the packets that share it.
     #[inline]
-    pub fn source(&self, seq: u32) -> Option<(SourceMeta, &[u8])> {
-        let s = self.get(seq).filter(|_| !seq_lt(seq, self.floor))?;
-        Some((s.meta(), self.payload(s)))
+    pub fn sources<'a>(&'a self) -> impl FnMut(u32) -> Option<(SourceMeta, &'a [u8])> {
+        const NONE: u32 = u32::MAX; // neither a block nor a page number
+        static NO_BLOCK: Block = [EMPTY_SLOT; BLOCK_SLOTS];
+        let (mut block_no, mut block) = (NONE, &NO_BLOCK);
+        let (mut page_no, mut page) = (NONE, &[][..]);
+        move |seq| {
+            if seq >> BLOCK_SHIFT != block_no {
+                block_no = seq >> BLOCK_SHIFT;
+                block = self.block(seq).unwrap_or(&NO_BLOCK);
+            }
+            let s = &block[seq as usize & (BLOCK_SLOTS - 1)];
+            if !s.present(seq) || seq_lt(seq, self.floor) {
+                return None;
+            }
+            let at = s.payload_at();
+            if at >> OFF_BITS != page_no {
+                page_no = at >> OFF_BITS;
+                page = &self.page(page_no)[..];
+            }
+            let off = (at & OFF_MASK) as usize * PAYLOAD_ALIGN;
+            Some((s.meta(), page.get(off..off + s.payload_len())?))
+        }
+    }
+
+    /// Page number `no`, which holds a stored packet's payload.
+    #[inline]
+    fn page(&self, no: u32) -> &PageBuf {
+        let first_no = self.tail_no.wrapping_sub(self.pages.len() as u32 - 1);
+        &self.pages[(no.wrapping_sub(first_no) & PAGE_NO_MASK) as usize].buf
     }
 
     /// The payload bytes of a stored packet's slot.
     #[inline]
     pub fn payload(&self, s: &RcvSlot) -> &[u8] {
-        let len = s.payload_len();
-        if len == 0 {
-            return &[];
-        }
         let at = s.payload_at();
-        let first_no = self.tail_no.wrapping_sub(self.pages.len() as u32 - 1);
-        let page = (at >> OFF_BITS).wrapping_sub(first_no) & PAGE_NO_MASK;
         let off = (at & OFF_MASK) as usize * PAYLOAD_ALIGN;
-        &self.pages[page as usize].buf[off..off + len]
+        &self.page(at >> OFF_BITS)[off..off + s.payload_len()]
     }
 
     /// Room for a payload of `len` bytes, not yet belonging to a packet:
     /// `store_reserved` keeps it, anything else abandons it.
     #[inline]
     pub fn reserve(&mut self, len: usize) -> &mut [u8] {
-        // An empty payload still needs a page to point into.
         if self.tail_used as usize + len.max(1) > PAGE_BYTES {
             self.open_page();
         }
@@ -278,8 +364,11 @@ impl RcvStore {
         if off == 0 || seq_lt(self.tail_max, seq) {
             self.tail_max = seq;
         }
-        let at = self.tail_no << OFF_BITS | off / PAYLOAD_ALIGN as u32;
-        self.tail_used = off + u32::from(meta.payload_len).next_multiple_of(PAYLOAD_ALIGN as u32);
+        let at = (self.tail_no << OFF_BITS) | (off / PAYLOAD_ALIGN as u32);
+        // An empty payload takes a step too: the packet at the start of a page
+        // is then always the first one in it, which `tail_max` relies on.
+        let step = u32::from(meta.payload_len.max(1)) + (PAYLOAD_ALIGN as u32 - 1);
+        self.tail_used = off + (step & !(PAYLOAD_ALIGN as u32 - 1));
         let i = ((seq >> BLOCK_SHIFT) & self.block_mask) as usize;
         let block = match &mut self.blocks[i] {
             Some(block) => block,
@@ -493,6 +582,10 @@ mod tests {
         }
     }
 
+    fn lookup(s: &RcvStore, seq: u32) -> Option<(SourceMeta, &[u8])> {
+        s.sources()(seq)
+    }
+
     fn body(seq: u32, len: usize) -> Vec<u8> {
         (0..len as u32)
             .map(|i| (seq.wrapping_mul(31) ^ i) as u8)
@@ -517,18 +610,27 @@ mod tests {
         s.advance(1_000, 0);
         s.init(1_024);
         assert!(s.is_init());
-        assert_eq!((s.blocks.len(), s.in_use(), s.parked()), (16, (0, 0), (0, 0)));
-        // An empty payload needs no bytes, but the packet is there.
+        assert_eq!(
+            (s.blocks.len(), s.in_use(), s.parked()),
+            (16, (0, 0), (0, 0))
+        );
+        // An empty payload is a packet like any other.
         s.start_at(700);
         s.store(700, meta(0, 1), &[], false, false);
         assert!(s.present(700));
-        assert_eq!(s.source(700), Some((meta(0, 1), &[][..])));
+        assert_eq!(lookup(&s, 700), Some((meta(0, 1), &[][..])));
         assert_eq!(s.in_use(), (1, 1));
     }
 
     #[test]
     fn small_packets_share_a_page_and_large_ones_fill_it() {
-        for (len, per_page) in [(1usize, 256u32), (64, 256), (100, 128), (1_316, 12), (1_456, 11)] {
+        for (len, per_page) in [
+            (1usize, 256u32),
+            (64, 256),
+            (100, 128),
+            (1_316, 12),
+            (1_456, 11),
+        ] {
             let mut s = RcvStore::new();
             s.init(4_096);
             for seq in 0..per_page {
@@ -538,9 +640,29 @@ mod tests {
             s.store(per_page, meta(len, 0), &body(per_page, len), false, false);
             assert_eq!(s.in_use().1, 2, "{len}");
             for seq in 0..=per_page {
-                assert_eq!(s.source(seq).unwrap().1, body(seq, len));
+                assert_eq!(lookup(&s, seq).unwrap().1, body(seq, len));
             }
         }
+    }
+
+    #[test]
+    fn an_empty_packet_keeps_its_page_like_any_other() {
+        // 40 is empty and the first in its page, then older packets fill the
+        // page and others: it may go only once 40 itself is out of use.
+        let mut s = RcvStore::new();
+        s.init(256);
+        s.store(40, meta(0, 40), &[], false, false);
+        for seq in 0..40 {
+            s.store(seq, meta(1_456, seq), &body(seq, 1_456), false, false);
+        }
+        assert_eq!(s.in_use().1, 4);
+        s.advance(40, 40);
+        assert_eq!(lookup(&s, 40), Some((meta(0, 40), &[][..])));
+        assert_eq!(s.payload(s.get(40).unwrap()), &[] as &[u8]);
+        s.store(41, meta(1_456, 41), &body(41, 1_456), false, false);
+        s.advance(41, 41);
+        assert_eq!(lookup(&s, 41).unwrap().1, body(41, 1_456));
+        assert!(lookup(&s, 40).is_none());
     }
 
     #[test]
@@ -551,8 +673,8 @@ mod tests {
         s.reserve(1_456).fill(0xEE);
         s.reserve(20).copy_from_slice(&body(1, 20));
         s.store_reserved(1, meta(20, 1), false, true);
-        assert_eq!(s.source(0).unwrap().1, body(0, 10));
-        assert_eq!(s.source(1).unwrap().1, body(1, 20));
+        assert_eq!(lookup(&s, 0).unwrap().1, body(0, 10));
+        assert_eq!(lookup(&s, 1).unwrap().1, body(1, 20));
         assert_eq!((s.in_use(), s.tail_used), ((1, 1), 128));
     }
 
@@ -576,7 +698,10 @@ mod tests {
             }
             // Everything the window ever needed, and no more, was allocated.
             let (used, free) = (s.in_use(), pooled());
-            assert!(used.0 + free.0 <= 5 && used.1 + free.1 <= 15, "{used:?} {free:?}");
+            assert!(
+                used.0 + free.0 <= 5 && used.1 + free.1 <= 15,
+                "{used:?} {free:?}"
+            );
             drop(s);
             assert_eq!(pooled(), (used.0 + free.0, used.1 + free.1));
             let mut t = RcvStore::new();
@@ -625,10 +750,14 @@ mod tests {
             for s in &mut all {
                 s.advance(121, 263);
             }
-            assert_eq!(parked(), (40, 256.max(40 * 13 / 2)));
+            assert_eq!(parked(), (40, 40 * 13 / 2));
             // They close: what stays parked falls to the floor.
             drop(all);
-            assert!(parked().0 <= POOL_MIN && parked().1 <= POOL_MIN + 40, "{:?}", parked());
+            assert!(
+                parked().0 <= POOL_MIN && parked().1 <= POOL_MIN + 40,
+                "{:?}",
+                parked()
+            );
 
             let mut s = RcvStore::new();
             s.init(65_536);
@@ -656,7 +785,11 @@ mod tests {
             let keep = 80 + r.below(64) as u32;
             let mut s = RcvStore::new();
             s.init(ring as usize);
-            let mut start = if case % 3 == 0 { u32::MAX - 500 } else { r.below(1 << 32) as u32 };
+            let mut start = if case % 3 == 0 {
+                u32::MAX - 500
+            } else {
+                r.below(1 << 32) as u32
+            };
             s.start_at(start.wrapping_sub(keep));
             // Ring index -> (sequence, payload); entries below the floor go.
             let mut model: BTreeMap<u32, (u32, Vec<u8>)> = BTreeMap::new();
@@ -688,11 +821,30 @@ mod tests {
                     model.clear();
                 }
                 if step % 16 == 0 {
+                    // In window order, as the decoder asks, and as a bitmap.
+                    let from = start.wrapping_sub(r.below(64) as u32);
+                    let n = 1 + r.below(64) as u32;
+                    let mut want = 0u64;
+                    let mut sources = s.sources();
+                    for i in 0..n {
+                        let q = from.wrapping_add(i);
+                        want |= u64::from(s.present(q)) << i;
+                        let got = sources(q);
+                        assert_eq!(got, lookup(&s, q));
+                        assert_eq!(got.is_some(), s.present(q));
+                    }
+                    assert_eq!(s.present_bits(from, n), want);
+                    let max = r.below(1_500) as usize;
+                    let all = (0..n).all(|i| {
+                        lookup(&s, from.wrapping_add(i)).is_some_and(|(_, p)| p.len() <= max)
+                    });
+                    assert_eq!(s.holds_run(from, n, max), all);
+                    assert_eq!(s.present_bits(from, 0), 0);
                     for off in 0..keep + ring {
                         let q = start.wrapping_sub(keep).wrapping_add(off);
                         let want = model.get(&(q & (ring - 1))).filter(|e| e.0 == q);
                         assert_eq!(
-                            s.source(q).map(|(_, p)| p),
+                            lookup(&s, q).map(|(_, p)| p),
                             want.map(|e| &e.1[..]),
                             "case {case} step {step} seq {q}"
                         );

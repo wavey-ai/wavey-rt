@@ -202,7 +202,10 @@ impl PathManager {
 
     #[inline]
     pub fn peer_of(&self, path_id: u8) -> Option<SocketAddr> {
-        self.paths().iter().find(|p| p.id == path_id).map(|p| p.peer)
+        self.paths()
+            .iter()
+            .find(|p| p.id == path_id)
+            .map(|p| p.peer)
     }
 
     #[inline]

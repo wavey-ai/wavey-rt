@@ -20,6 +20,8 @@
 //!   MEAS=n       datagrams per session measured (512)
 //!   BATCH=n      datagrams per receive batch (64)
 //!   PREALLOC=1   call prealloc_rx
+//!   PF1=k PF2=j  call prefetch_rx for the session k datagrams ahead, and
+//!                prefetch_rx_buffers for the one j ahead (0: off)
 //!   PHASE=1      time on_datagram and the session turn apart
 //!   PERF_CTL=fifo PERF_ACK=fifo   bracket the measured part for
 //!                `perf stat -D -1 --control fifo:ctl,ack`
@@ -176,6 +178,7 @@ fn main() {
     let mut bufs = vec![0u8; batch * 2048];
     let mut out = vec![0u8; MAX_DATAGRAM_LEN];
     let mut perf = Perf::open();
+    let (pf1, pf2) = (env("PF1", 0usize), env("PF2", 0usize));
 
     let (_, rss0) = proc_mem();
     // Boxed, as the engine holds them.
@@ -219,7 +222,17 @@ fn main() {
                 b[..len].copy_from_slice(d);
             }
             let a = phase.then(Instant::now);
-            for (&s, b) in group.iter().zip(bufs.chunks_exact_mut(2048)) {
+            for (i, (&s, b)) in group.iter().zip(bufs.chunks_exact_mut(2048)).enumerate() {
+                if pf1 > 0 {
+                    if let Some(&next) = group.get(i + pf1) {
+                        ss[next as usize].prefetch_rx();
+                    }
+                }
+                if pf2 > 0 {
+                    if let Some(&next) = group.get(i + pf2) {
+                        ss[next as usize].prefetch_rx_buffers();
+                    }
+                }
                 let s = &mut ss[s as usize];
                 let from = std::hint::black_box(peer);
                 if s.paths_mut().peer_of(0) == Some(from) && s.on_datagram(now, &mut b[..len]) {
