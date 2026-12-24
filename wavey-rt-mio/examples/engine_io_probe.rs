@@ -15,7 +15,7 @@ use mio::{Events, Poll, Token};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{poll_deadline, Engine, EngineConfig};
+use wavey_rt_mio::{poll_deadline, Engine, EngineConfig, Waiter};
 
 #[derive(Clone, Copy, Default)]
 struct Usage {
@@ -90,6 +90,42 @@ fn engine_cfg(args: &Args) -> EngineConfig {
     cfg
 }
 
+/// `wait=waiter` (default): one-syscall wait plus readiness gating.
+/// `wait=legacy`: `poll_deadline` and a receive call on every turn.
+struct Wait {
+    poll: Poll,
+    events: Events,
+    waiter: Option<Waiter>,
+}
+
+impl Wait {
+    fn new(args: &Args, poll: Poll) -> Self {
+        let legacy = args.get("wait", String::from("waiter")) == "legacy";
+        Self {
+            poll,
+            events: Events::with_capacity(64),
+            waiter: (!legacy).then(|| Waiter::new(64)),
+        }
+    }
+    fn wait(&mut self, eng: &mut Engine, wait: Duration) {
+        match self.waiter.as_mut() {
+            Some(w) => {
+                let _ = w.wait(&mut self.poll, Some(wait));
+                eng.observe(w);
+            }
+            None => {
+                let _ = poll_deadline(&mut self.poll, &mut self.events, wait);
+            }
+        }
+    }
+    fn stats(&self) -> String {
+        self.waiter
+            .as_ref()
+            .map(|w| format!("{:?}", w.stats()))
+            .unwrap_or_default()
+    }
+}
+
 fn report(side: &str, pkts: u64, wall: Duration, a: Usage, b: Usage, extra: &str) {
     let user = b.user_us - a.user_us;
     let sys = b.sys_us - a.sys_us;
@@ -108,12 +144,12 @@ fn report(side: &str, pkts: u64, wall: Duration, a: Usage, b: Usage, extra: &str
 fn run_rx(args: &Args) {
     let port: u16 = args.get("port", 39_000);
     let secs: f64 = args.get("secs", 6.0);
-    let mut poll = Poll::new().unwrap();
-    let mut events = Events::with_capacity(64);
+    let poll = Poll::new().unwrap();
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let mut eng =
         Engine::bind_with(poll.registry(), Token(1), addr, &engine_cfg(args)).unwrap();
     eng.set_listen_config(session_cfg(args));
+    let mut io = Wait::new(args, poll);
     let end = Instant::now() + Duration::from_secs_f64(secs);
     let (mut pkts, mut bytes, mut turns) = (0u64, 0u64, 0u64);
     let mut first: Option<(Instant, Usage)> = None;
@@ -144,7 +180,7 @@ fn run_rx(args: &Args) {
             .next_timeout(Instant::now())
             .unwrap_or(Duration::from_millis(50))
             .min(Duration::from_millis(50));
-        let _ = poll_deadline(&mut poll, &mut events, wait);
+        io.wait(&mut eng, wait);
     }
     let (t0, u0) = first.unwrap_or((Instant::now(), usage()));
     report(
@@ -153,7 +189,11 @@ fn run_rx(args: &Args) {
         last_rx.duration_since(t0),
         u0,
         usage(),
-        &format!("bytes={bytes} turns={turns} {:?}", eng.io_stats()),
+        &format!(
+            "bytes={bytes} turns={turns} {:?} {}",
+            eng.io_stats(),
+            io.stats()
+        ),
     );
 }
 
@@ -163,8 +203,7 @@ fn run_tx(args: &Args) {
     let mbps: f64 = args.get("mbps", 40.0);
     let fps: f64 = args.get("fps", 30.0);
     let secs: f64 = args.get("secs", 5.0);
-    let mut poll = Poll::new().unwrap();
-    let mut events = Events::with_capacity(64);
+    let poll = Poll::new().unwrap();
     let mut eng = Engine::bind_with(
         poll.registry(),
         Token(1),
@@ -172,6 +211,7 @@ fn run_tx(args: &Args) {
         &engine_cfg(args),
     )
     .unwrap();
+    let mut io = Wait::new(args, poll);
     let cfg = session_cfg(args);
     let ids: Vec<u32> = (0..sessions)
         .map(|_| eng.connect(Instant::now(), peer, cfg.clone()))
@@ -180,7 +220,7 @@ fn run_tx(args: &Args) {
     while !ids.iter().all(|&id| eng.is_connected(id)) {
         assert!(Instant::now() < hs_deadline, "handshake timed out");
         let _ = eng.service(Instant::now());
-        let _ = poll_deadline(&mut poll, &mut events, Duration::from_millis(1));
+        io.wait(&mut eng, Duration::from_millis(1));
     }
     let frame = vec![0x5Au8; ((mbps * 1e6 / 8.0 / fps) as usize).max(1)];
     let interval = Duration::from_secs_f64(1.0 / fps);
@@ -214,7 +254,7 @@ fn run_tx(args: &Args) {
             .next_timeout(now)
             .unwrap_or(Duration::from_millis(50))
             .min(next_frame.saturating_duration_since(now));
-        let _ = poll_deadline(&mut poll, &mut events, wait);
+        io.wait(&mut eng, wait);
     }
     let u1 = usage();
     let wall = start.elapsed();
@@ -233,9 +273,61 @@ fn run_tx(args: &Args) {
         u0,
         u1,
         &format!(
-            "frames={fid} dropped={dropped} feedback_recv={fb} turns={turns} {:?}",
-            eng.io_stats()
+            "frames={fid} dropped={dropped} feedback_recv={fb} turns={turns} {:?} {}",
+            eng.io_stats(),
+            io.stats()
         ),
+    );
+}
+
+/// Cost of one loop turn with nothing else going on: `kind=idle` (wait
+/// returns with no event) or `kind=rx` (one stray datagram arrives per turn).
+fn run_turns(args: &Args) {
+    let n: u64 = args.get("n", 200_000);
+    let kind = args.get("kind", String::from("idle"));
+    let poll = Poll::new().unwrap();
+    let mut eng = Engine::bind_with(
+        poll.registry(),
+        Token(1),
+        "127.0.0.1:0".parse().unwrap(),
+        &engine_cfg(args),
+    )
+    .unwrap();
+    let mut io = Wait::new(args, poll);
+    let src = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut stray = [0u8; 64];
+    stray[4..8].copy_from_slice(&0x2BAD_F00Du32.to_be_bytes());
+    let dst = eng.local_addr();
+    // Warm up, and measure the cost of the stray send alone.
+    let t = Instant::now();
+    for _ in 0..n {
+        if kind == "rx" {
+            src.send_to(&stray, dst).unwrap();
+        }
+    }
+    let send_ns = t.elapsed().as_nanos() as f64 / n as f64;
+    for _ in 0..1_000 {
+        io.wait(&mut eng, Duration::ZERO);
+        let _ = eng.service(Instant::now());
+    }
+    let s0 = eng.io_stats();
+    let now = Instant::now();
+    let t = Instant::now();
+    for _ in 0..n {
+        if kind == "rx" {
+            src.send_to(&stray, dst).unwrap();
+        }
+        io.wait(&mut eng, Duration::ZERO);
+        let _ = eng.service(now);
+    }
+    let ns = t.elapsed().as_nanos() as f64 / n as f64;
+    let s1 = eng.io_stats();
+    println!(
+        "TURN kind={kind} ns_per_turn={:.0} (stray send {send_ns:.0} ns excluded) recv_calls_per_turn={:.2} pkts={} {}",
+        ns - send_ns,
+        (s1.recv_syscalls - s0.recv_syscalls) as f64 / n as f64,
+        s1.recv_packets - s0.recv_packets,
+        io.stats()
     );
 }
 
@@ -244,6 +336,7 @@ fn main() {
     match mode.as_str() {
         "rx" => run_rx(&args),
         "tx" => run_tx(&args),
-        _ => eprintln!("usage: engine_io_probe rx|tx key=value ..."),
+        "turns" => run_turns(&args),
+        _ => eprintln!("usage: engine_io_probe rx|tx|turns key=value ..."),
     }
 }

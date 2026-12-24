@@ -12,6 +12,8 @@
 
 mod batch;
 
+pub use batch::{Ready, WaitStats, Waiter};
+
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -20,7 +22,6 @@ use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{
     CommonHeader, HandshakeKind, HandshakePayload, PacketType, COMMON_HDR_LEN,
@@ -175,9 +176,22 @@ pub struct Engine {
     registry: Registry,
     blocked: bool,
     read_again: bool,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// False once a receive found the socket queue empty; set again when
+    /// the poller reports the socket readable (see [`Engine::observe`]).
+    rx_ready: bool,
+    /// True once the caller reports readiness, so `service` may skip the
+    /// receive call while `rx_ready` is false.
+    rx_gated: bool,
+    turns: u64,
     rx_batch: Option<Box<batch::RecvBatch>>,
 }
+
+/// Outbox owner of datagrams that belong to no session slot (handshakes).
+const NO_OWNER: usize = usize::MAX;
+/// How long a queued handshake datagram may wait for a blocked socket.
+const HELLO_EXPIRY_US: u64 = 100_000;
+const _: () = assert!(HELLO_LEN + MLKEM768_EK_LEN <= MAX_DATAGRAM_LEN);
+const _: () = assert!(HELLO_LEN + MLKEM768_CT_LEN <= MAX_DATAGRAM_LEN);
 
 /// Socket and datapath options for [`Engine::bind_with`].
 ///
@@ -208,6 +222,14 @@ impl Default for EngineConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EngineStats {
+    /// Calls to [`Engine::service`] (loop turns).
+    pub turns: u64,
+    /// Receive system calls (`recvmmsg` on Linux, `recvfrom` elsewhere).
+    pub recv_syscalls: u64,
+    /// Of those, calls that found nothing to read.
+    pub recv_empty: u64,
+    /// Datagrams read from the socket.
+    pub recv_packets: u64,
     /// Send system calls (`sendmmsg` on Linux, `sendto` elsewhere).
     pub send_syscalls: u64,
     /// Datagrams handed to the kernel by those calls.
@@ -284,6 +306,42 @@ fn matches_pqc_params(cfg: &SessionConfig, body: &HandshakePayload) -> bool {
                 .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN)
         && body.fec_enabled == (cfg.fec_mode != FecMode::Off)
         && body.cookie[0] == cfg.delivery_mode.wire_tag()
+}
+
+fn server_hello_pqc(
+    cfg: &SessionConfig,
+    echo_ts32: u32,
+    srv_x: &[u8; 32],
+    ct: &[u8; MLKEM768_CT_LEN],
+) -> [u8; HELLO_LEN + MLKEM768_CT_LEN] {
+    let total_payload = HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN;
+    let hdr = CommonHeader {
+        pkt_type: PacketType::Handshake,
+        flags: HandshakeKind::ServerHello as u8,
+        path_id: 0,
+        payload_len: total_payload as u16,
+        conn_id: cfg.peer_conn_id,
+        seq: 0,
+        timestamp_us: echo_ts32,
+    };
+    let mut cookie = [0u8; 32];
+    cookie[0] = cfg.delivery_mode.wire_tag();
+    let body = HandshakePayload {
+        pubkey: *srv_x,
+        cookie,
+        latency_us: cfg.latency_us.min(u32::MAX as u64) as u32,
+        max_payload: cfg
+            .max_payload
+            .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN) as u16,
+        fec_enabled: cfg.fec_mode != FecMode::Off,
+        encrypted: true,
+        peer_conn_id: cfg.local_conn_id,
+    };
+    let mut buf = [0u8; HELLO_LEN + MLKEM768_CT_LEN];
+    hdr.encode(&mut buf);
+    body.encode(&mut buf[COMMON_HDR_LEN..]);
+    buf[HELLO_LEN..].copy_from_slice(ct);
+    buf
 }
 
 impl Engine {
@@ -383,7 +441,9 @@ impl Engine {
             registry: registry.try_clone()?,
             blocked: false,
             read_again: false,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            rx_ready: true,
+            rx_gated: false,
+            turns: 0,
             rx_batch: Some(Box::new(batch::RecvBatch::new())),
         })
     }
@@ -418,10 +478,49 @@ impl Engine {
         let _ = on;
     }
 
+    /// Reports the events of a [`Waiter::wait`] on the poll this engine is
+    /// registered with.
+    ///
+    /// From the first call on, [`service`](Self::service) issues a receive
+    /// system call only after the poller reported the socket readable (and
+    /// keeps reading while batches come back full), instead of on every
+    /// turn. The caller must then report **every** wait; use
+    /// [`note_readable`](Self::note_readable) after polling by other means,
+    /// or [`set_rx_gating(false)`](Self::set_rx_gating) to go back.
+    pub fn observe(&mut self, waiter: &Waiter) {
+        if !self.rx_gated {
+            // An earlier, unreported poll may have consumed the edge of a
+            // datagram that is still queued: read once before trusting edges.
+            self.rx_gated = true;
+            self.rx_ready = true;
+        }
+        let token = self.token;
+        if waiter.iter().any(|r| r.token == token && r.readable) {
+            self.rx_ready = true;
+        }
+    }
+
+    /// Marks the socket readable: the next `service` reads it.
+    pub fn note_readable(&mut self) {
+        self.rx_ready = true;
+    }
+
+    /// Turns readiness gating on or off (off: `service` reads the socket on
+    /// every call, the behaviour without [`observe`](Self::observe)).
+    pub fn set_rx_gating(&mut self, on: bool) {
+        self.rx_gated = on;
+        self.rx_ready = true;
+    }
+
     /// Cumulative I/O counters of this engine's socket.
     pub fn io_stats(&self) -> EngineStats {
         let tx = &self.sender.stats;
+        let rx = self.rx_batch.as_ref().map(|r| r.stats).unwrap_or_default();
         EngineStats {
+            turns: self.turns,
+            recv_syscalls: rx.syscalls,
+            recv_empty: rx.empty,
+            recv_packets: rx.packets,
             send_syscalls: tx.syscalls,
             send_packets: tx.packets,
             gso_trains: tx.gso_trains,
@@ -468,6 +567,8 @@ impl Engine {
         entry.server_pqc = None;
         entry.session = Some(sess);
         self.send_client_hello(slot_idx, now_us);
+        // The first hello leaves now, not at the caller's next service().
+        let _ = self.flush_pending(now_us);
         self.schedule(slot_idx, Some(now_us + HS_RETRY_US));
         conn_id
     }
@@ -743,6 +844,27 @@ impl Engine {
         None
     }
 
+    /// Queues a handshake datagram behind the media already staged, so it
+    /// leaves in the same `sendmmsg` as the rest of this turn's output.
+    fn queue_hello(&mut self, now: u64, dst: SocketAddr, bytes: &[u8]) {
+        if self.outbox.full() {
+            // No room this turn: send it directly rather than delay it.
+            self.sender.stats.syscalls += 1;
+            if self.sock.send_to(bytes, dst).is_ok() {
+                self.sender.stats.packets += 1;
+            }
+            return;
+        }
+        let p = self.outbox.slot();
+        p.bytes[..bytes.len()].copy_from_slice(bytes);
+        p.len = bytes.len();
+        p.dst = dst;
+        p.owner = NO_OWNER;
+        p.id = 0;
+        p.expires = now.saturating_add(HELLO_EXPIRY_US);
+        self.outbox.advance();
+    }
+
     fn send_client_hello(&mut self, idx: usize, now: u64) {
         let e = &mut self.slots[idx];
         let Some(sess) = e.session.as_ref() else {
@@ -751,6 +873,7 @@ impl Engine {
         e.last_hs_us = now;
         e.hs_sent_ts32 = now as u32;
         let cfg = sess.config();
+        let peer = e.peer;
         if let Some(kp) = e.hybrid_kp.as_ref() {
             let x25519_pub = kp.x25519_public_bytes();
             let mlkem_ek = kp.mlkem_ek_bytes();
@@ -782,49 +905,11 @@ impl Engine {
             hdr.encode(&mut buf);
             body.encode(&mut buf[COMMON_HDR_LEN..]);
             buf[HELLO_LEN..].copy_from_slice(&mlkem_ek);
-            let _ = self.sock.send_to(&buf, e.peer);
+            self.queue_hello(now, peer, &buf);
         } else {
             let bytes = hello(cfg, HandshakeKind::ClientHello, e.hs_sent_ts32);
-            let _ = self.sock.send_to(&bytes, e.peer);
+            self.queue_hello(now, peer, &bytes);
         }
-    }
-
-    fn send_server_hello_pqc(
-        &self,
-        peer: SocketAddr,
-        cfg: &SessionConfig,
-        echo_ts32: u32,
-        srv_x: &[u8; 32],
-        ct: &[u8; MLKEM768_CT_LEN],
-    ) {
-        let total_payload = HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN;
-        let hdr = CommonHeader {
-            pkt_type: PacketType::Handshake,
-            flags: HandshakeKind::ServerHello as u8,
-            path_id: 0,
-            payload_len: total_payload as u16,
-            conn_id: cfg.peer_conn_id,
-            seq: 0,
-            timestamp_us: echo_ts32,
-        };
-        let mut cookie = [0u8; 32];
-        cookie[0] = cfg.delivery_mode.wire_tag();
-        let body = HandshakePayload {
-            pubkey: *srv_x,
-            cookie,
-            latency_us: cfg.latency_us.min(u32::MAX as u64) as u32,
-            max_payload: cfg
-                .max_payload
-                .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN) as u16,
-            fec_enabled: cfg.fec_mode != FecMode::Off,
-            encrypted: true,
-            peer_conn_id: cfg.local_conn_id,
-        };
-        let mut buf = [0u8; HELLO_LEN + MLKEM768_CT_LEN];
-        hdr.encode(&mut buf);
-        body.encode(&mut buf[COMMON_HDR_LEN..]);
-        buf[HELLO_LEN..].copy_from_slice(ct);
-        let _ = self.sock.send_to(&buf, peer);
     }
 
     fn handle_incoming_dgram(&mut self, now_us: u64, from: SocketAddr, data: &mut [u8]) {
@@ -872,22 +957,16 @@ impl Engine {
                     }) {
                         let existing_cfg = e.session.as_ref().unwrap().config();
                         if let Some((srv_x, ct)) = e.server_pqc.as_ref() {
-                            self.send_server_hello_pqc(
-                                from,
-                                existing_cfg,
-                                common.timestamp_us,
-                                srv_x,
-                                ct,
-                            );
+                            let buf =
+                                server_hello_pqc(existing_cfg, common.timestamp_us, srv_x, ct);
+                            self.queue_hello(now_us, from, &buf);
                         } else {
-                            let _ = self.sock.send_to(
-                                &hello(
-                                    existing_cfg,
-                                    HandshakeKind::ServerHello,
-                                    common.timestamp_us,
-                                ),
-                                from,
+                            let buf = hello(
+                                existing_cfg,
+                                HandshakeKind::ServerHello,
+                                common.timestamp_us,
                             );
+                            self.queue_hello(now_us, from, &buf);
                         }
                         return;
                     }
@@ -920,13 +999,12 @@ impl Engine {
                         .min(u32::MAX as u64);
                     let server_pqc = if let Some((srv_x, ct, crypto)) = pqc_res {
                         cfg.crypto = Some(crypto);
-                        self.send_server_hello_pqc(from, &cfg, common.timestamp_us, &srv_x, &ct);
+                        let buf = server_hello_pqc(&cfg, common.timestamp_us, &srv_x, &ct);
+                        self.queue_hello(now_us, from, &buf);
                         Some((srv_x, Box::new(ct)))
                     } else {
-                        let _ = self.sock.send_to(
-                            &hello(&cfg, HandshakeKind::ServerHello, common.timestamp_us),
-                            from,
-                        );
+                        let buf = hello(&cfg, HandshakeKind::ServerHello, common.timestamp_us);
+                        self.queue_hello(now_us, from, &buf);
                         None
                     };
                     let mut sess = Session::new(cfg);
@@ -1024,9 +1102,13 @@ impl Engine {
     /// timers, and flushes paced outgoing datagrams (via `sendmmsg(64)` on Linux).
     pub fn service(&mut self, now: Instant) -> io::Result<()> {
         let now_us = self.now_us(now);
+        self.turns += 1;
 
-        // 1. Drain readable UDP socket.
-        self.drain_rx(now_us)?;
+        // 1. Drain the UDP socket: always, or once the caller reports
+        // readiness (`observe`), only while the kernel may hold datagrams.
+        if self.rx_ready || !self.rx_gated {
+            self.drain_rx(now_us)?;
+        }
 
         // Retry the retained suffix first. Each session gets at most one
         // turn per pass even if its next deadline is already due.
@@ -1064,18 +1146,22 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// One receive call per readable burst: it is repeated only while
+    /// batches come back full (Linux `recvmmsg(64)`; one datagram per call
+    /// elsewhere), up to `MAX_READ_PER_PASS` datagrams.
     fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let fd = self.sock.as_raw_fd();
         let Some(mut rx) = self.rx_batch.take() else {
             return Ok(());
         };
         let mut total = 0usize;
+        let mut drained = false;
         let mut res = Ok(());
         while total < MAX_READ_PER_PASS {
-            match rx.fill(fd) {
-                Ok(0) => break,
+            match rx.fill(&self.sock) {
+                Ok(0) => {
+                    drained = true;
+                    break;
+                }
                 Ok(n) => {
                     for i in 0..n {
                         if let Some((from, slice)) = rx.item_mut(i) {
@@ -1083,7 +1169,8 @@ impl Engine {
                         }
                     }
                     total += n;
-                    if n < batch::BATCH {
+                    if n < batch::RecvBatch::CAP {
+                        drained = true;
                         break;
                     }
                 }
@@ -1093,28 +1180,12 @@ impl Engine {
                 }
             }
         }
-        self.read_again = total >= MAX_READ_PER_PASS;
+        // The poller is edge-triggered: only an empty queue re-arms it, so
+        // the socket stays marked readable until a read comes back short.
+        self.rx_ready = !drained;
+        self.read_again = !drained && res.is_ok();
         self.rx_batch = Some(rx);
         res
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
-        self.read_again = true;
-        let mut buf = [0; MAX_DATAGRAM_LEN + 64];
-        for _ in 0..MAX_READ_PER_PASS {
-            match self.sock.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    self.handle_incoming_dgram(now_us, from, &mut buf[..n]);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.read_again = false;
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
     }
 
     fn flush_pending(&mut self, now: u64) -> io::Result<()> {
@@ -1123,7 +1194,9 @@ impl Engine {
             now,
             |packets| self.sender.submit(&self.sock, packets),
             |p, sent| {
-                let e = &mut entries[p.owner];
+                let Some(e) = entries.get_mut(p.owner) else {
+                    return;
+                };
                 if e.local_id == p.id {
                     if sent {
                         e.sent += 1;

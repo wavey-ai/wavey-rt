@@ -18,6 +18,7 @@ mod linux {
         iovs: [libc::iovec; BATCH],
         addrs: [libc::sockaddr_storage; BATCH],
         hdrs: [libc::mmsghdr; BATCH],
+        pub stats: super::RxStats,
     }
 
     // SAFETY: `RecvBatch` exclusively owns its `slab`, `iovs`, `addrs`, and
@@ -50,12 +51,19 @@ mod linux {
                 iovs,
                 addrs,
                 hdrs,
+                stats: super::RxStats::default(),
             }
         }
 
+        /// Most datagrams one [`fill`](Self::fill) returns. A shorter batch
+        /// means the socket queue was empty when the call returned.
+        pub const CAP: usize = BATCH;
+
         /// Receives up to [`BATCH`] datagrams into the internal slab in one
         /// `recvmmsg(MSG_DONTWAIT)`. Access each datagram via [`item_mut`](Self::item_mut).
-        pub fn fill(&mut self, fd: RawFd) -> io::Result<usize> {
+        pub fn fill(&mut self, socket: &mio::net::UdpSocket) -> io::Result<usize> {
+            use std::os::fd::AsRawFd;
+            let fd: RawFd = socket.as_raw_fd();
             // Re-pin pointers (in case Self moved on stack/heap) and reset namelen.
             let base = self.slab.as_mut_ptr();
             for i in 0..BATCH {
@@ -79,14 +87,18 @@ mod linux {
                     std::ptr::null_mut(),
                 )
             };
+            self.stats.syscalls += 1;
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::WouldBlock {
+                    self.stats.empty += 1;
                     return Ok(0);
                 }
                 return Err(err);
             }
-            Ok((n as usize).min(BATCH))
+            let n = (n as usize).min(BATCH);
+            self.stats.packets += n as u64;
+            Ok(n)
         }
 
         /// Returns `(sender_addr, mutable_payload_slice)` for item `i` of the
@@ -391,6 +403,17 @@ pub struct TxStats {
     pub gso_rejects: u64,
 }
 
+/// Receive-side counters kept by the socket backend.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RxStats {
+    /// Receive system calls issued (`recvmmsg`, or `recvfrom` elsewhere).
+    pub syscalls: u64,
+    /// Of those, calls that found the socket queue empty.
+    pub empty: u64,
+    /// Datagrams read.
+    pub packets: u64,
+}
+
 /// A send the kernel refused for good.
 #[derive(Debug)]
 pub struct SubmitError {
@@ -426,6 +449,55 @@ pub fn train_len(packets: &[Packet]) -> usize {
     n
 }
 
+/// Portable receive side: one `recvfrom` per datagram.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub struct RecvBatch {
+    buf: Box<[u8; MAX_DATAGRAM_LEN + 64]>,
+    from: Option<SocketAddr>,
+    len: usize,
+    pub stats: RxStats,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl RecvBatch {
+    /// See the Linux `RecvBatch::CAP`: a batch of one is never "short".
+    pub const CAP: usize = 1;
+
+    pub fn new() -> Self {
+        Self {
+            buf: Box::new([0; MAX_DATAGRAM_LEN + 64]),
+            from: None,
+            len: 0,
+            stats: RxStats::default(),
+        }
+    }
+
+    pub fn fill(&mut self, socket: &mio::net::UdpSocket) -> io::Result<usize> {
+        self.stats.syscalls += 1;
+        match socket.recv_from(&mut self.buf[..]) {
+            Ok((n, from)) => {
+                self.from = Some(from);
+                self.len = n;
+                self.stats.packets += 1;
+                Ok(1)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.stats.empty += 1;
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[inline]
+    pub fn item_mut(&mut self, i: usize) -> Option<(SocketAddr, &mut [u8])> {
+        if i != 0 {
+            return None;
+        }
+        Some((self.from?, &mut self.buf[..self.len]))
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub struct Sender {
     pub stats: TxStats,
@@ -455,6 +527,187 @@ impl Sender {
             }
             Err(error) => Err(SubmitError { error, failed: 1 }),
         }
+    }
+}
+
+/// One readiness report from [`Waiter::wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ready {
+    pub token: mio::Token,
+    pub readable: bool,
+    pub writable: bool,
+}
+
+/// Counters of a [`Waiter`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaitStats {
+    /// Calls to [`Waiter::wait`].
+    pub waits: u64,
+    /// System calls those waits issued. One each on Linux 5.11+
+    /// (`epoll_pwait2`); the older fallback needs two for a sub-millisecond
+    /// wait that ends in an event.
+    pub syscalls: u64,
+    /// Waits that ended with no event (deadline reached).
+    pub timeouts: u64,
+}
+
+/// True once `epoll_pwait2` turned out to be missing (kernel before 5.11) or
+/// filtered (old container seccomp profiles answer EPERM).
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+static PWAIT2_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits on a [`mio::Poll`] for readiness or a deadline with **one system
+/// call** and reports which tokens fired.
+///
+/// `mio::Poll::poll` rounds waits up to a millisecond on Linux, and
+/// [`poll_deadline`](crate::poll_deadline) works around that with `ppoll`
+/// followed by a zero-timeout `epoll_wait` to collect the events. `Waiter`
+/// calls `epoll_pwait2` (nanosecond timeout, Linux 5.11+) on the poll's own
+/// descriptor instead, and falls back to `poll_deadline` where that call is
+/// missing or on other systems.
+///
+/// Pair it with [`Engine::observe`](crate::Engine::observe) so the engine
+/// reads its socket only after the kernel reported it readable.
+pub struct Waiter {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    raw: Vec<libc::epoll_event>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    raw_len: usize,
+    events: mio::Events,
+    use_events: bool,
+    stats: WaitStats,
+}
+
+impl Waiter {
+    /// `capacity` is the most events one wait reports (further ones are
+    /// reported by the next wait).
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            raw: vec![libc::epoll_event { events: 0, u64: 0 }; capacity],
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            raw_len: 0,
+            events: mio::Events::with_capacity(capacity),
+            use_events: true,
+            stats: WaitStats::default(),
+        }
+    }
+
+    /// Blocks until a registered source is ready, a waker fires or
+    /// `timeout` passes (`None` waits without limit). Returns the number of
+    /// events; a signal interruption is reported as zero events.
+    pub fn wait(
+        &mut self,
+        poll: &mut mio::Poll,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<usize> {
+        self.stats.waits += 1;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if !PWAIT2_MISSING.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::os::fd::AsRawFd;
+            // `struct __kernel_timespec`: two 64-bit fields on every ABI,
+            // which is `libc::timespec` on 64-bit targets.
+            let ts = timeout.map(|d| libc::timespec {
+                tv_sec: d.as_secs().try_into().unwrap_or(libc::time_t::MAX),
+                tv_nsec: d.subsec_nanos().into(),
+            });
+            let ts_ptr = ts
+                .as_ref()
+                .map_or(std::ptr::null(), std::ptr::from_ref::<libc::timespec>);
+            self.stats.syscalls += 1;
+            // SAFETY: `raw` holds `raw.len()` writable events, `ts_ptr` is
+            // null or points at a live timespec, and no signal mask is passed.
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_epoll_pwait2,
+                    poll.as_raw_fd(),
+                    self.raw.as_mut_ptr(),
+                    self.raw.len() as libc::c_int,
+                    ts_ptr,
+                    std::ptr::null::<libc::sigset_t>(),
+                    8usize,
+                )
+            };
+            if n >= 0 {
+                self.raw_len = n as usize;
+                self.use_events = false;
+                self.stats.timeouts += u64::from(n == 0);
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => {
+                    self.raw_len = 0;
+                    self.use_events = false;
+                    return Ok(0);
+                }
+                Some(libc::ENOSYS | libc::EPERM) => {
+                    PWAIT2_MISSING.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.stats.syscalls -= 1;
+                }
+                _ => return Err(err),
+            }
+        }
+        self.use_events = true;
+        let wait = timeout.unwrap_or(std::time::Duration::from_secs(3_600));
+        let sub_ms = cfg!(any(target_os = "linux", target_os = "android"))
+            && !wait.subsec_nanos().is_multiple_of(1_000_000);
+        self.stats.syscalls += 1;
+        match crate::poll_deadline(poll, &mut self.events, wait) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => self.events.clear(),
+            Err(e) => return Err(e),
+        }
+        let n = self.events.iter().count();
+        // ppoll, then a zero-timeout epoll_wait to collect the events.
+        self.stats.syscalls += u64::from(sub_ms && n != 0);
+        self.stats.timeouts += u64::from(n == 0);
+        Ok(n)
+    }
+
+    /// The events of the last [`wait`](Self::wait).
+    pub fn iter(&self) -> impl Iterator<Item = Ready> + '_ {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let raw = {
+            let live = if self.use_events { 0 } else { self.raw_len };
+            self.raw[..live].iter().map(|ev| {
+                // mio registers every source with its token in the event's
+                // user data (checked by `waiter_reports_mio_tokens`).
+                let (bits, data) = (ev.events, ev.u64);
+                let readable = (libc::EPOLLIN
+                    | libc::EPOLLPRI
+                    | libc::EPOLLERR
+                    | libc::EPOLLHUP
+                    | libc::EPOLLRDHUP) as u32;
+                Ready {
+                    token: mio::Token(data as usize),
+                    readable: bits & readable != 0,
+                    writable: bits & libc::EPOLLOUT as u32 != 0,
+                }
+            })
+        };
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let raw = std::iter::empty();
+        let live = if self.use_events {
+            Some(self.events.iter())
+        } else {
+            None
+        };
+        raw.chain(live.into_iter().flatten().map(|ev| Ready {
+            token: ev.token(),
+            readable: ev.is_readable() || ev.is_error() || ev.is_read_closed(),
+            writable: ev.is_writable(),
+        }))
+    }
+
+    /// True when `token` is among the events of the last wait.
+    pub fn fired(&self, token: mio::Token) -> bool {
+        self.iter().any(|r| r.token == token)
+    }
+
+    pub fn stats(&self) -> WaitStats {
+        self.stats
     }
 }
 

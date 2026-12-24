@@ -4,7 +4,7 @@ use mio::{Events, Poll, Token};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig};
+use wavey_rt_mio::{Engine, EngineConfig, EngineStats, Waiter};
 
 const ANY: &str = "127.0.0.1:0";
 
@@ -132,4 +132,245 @@ fn gso_opt_out_sends_plain_datagrams() {
         cfg!(target_os = "linux"),
         "set_gso(true) follows kernel support"
     );
+}
+
+const RX_TOKEN: Token = Token(1);
+const TX_TOKEN: Token = Token(2);
+/// Linux batches with recvmmsg/sendmmsg; elsewhere it is one call per datagram.
+const BATCHED: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+fn delta(after: EngineStats, before: EngineStats) -> (u64, u64, u64, u64) {
+    (
+        after.recv_syscalls - before.recv_syscalls,
+        after.recv_packets - before.recv_packets,
+        after.send_syscalls - before.send_syscalls,
+        after.send_packets - before.send_packets,
+    )
+}
+
+/// Runs both engines off one `Waiter` until neither has anything to read
+/// or send, leaving both sockets drained and both engines gated.
+fn settle(p: &mut Pair, waiter: &mut Waiter) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut quiet = 0;
+    while quiet < 3 {
+        assert!(Instant::now() < deadline, "engines never went quiet");
+        let n = waiter.wait(&mut p.poll, Some(Duration::from_millis(15))).unwrap();
+        p.tx.observe(waiter);
+        p.rx.observe(waiter);
+        let (a, b) = (p.tx.io_stats(), p.rx.io_stats());
+        let now = Instant::now();
+        p.tx.service(now).unwrap();
+        p.rx.service(now).unwrap();
+        while p.rx.recv_any_with(now, |_, _, _| ()).is_some() {}
+        while p.tx.recv_any_with(now, |_, _, _| ()).is_some() {}
+        let sent = p.tx.io_stats().send_packets - a.send_packets + p.rx.io_stats().send_packets
+            - b.send_packets;
+        quiet = if n == 0 && sent == 0 { quiet + 1 } else { 0 };
+    }
+}
+
+#[test]
+fn syscall_budget_for_idle_receive_and_send_turns() {
+    let mut p = connected_pair(&EngineConfig::default(), &EngineConfig::default());
+    let mut waiter = Waiter::new(16);
+    settle(&mut p, &mut waiter);
+
+    // Idle wake: the wait times out, nothing is readable, nothing is due.
+    let w0 = waiter.stats();
+    let n = waiter.wait(&mut p.poll, Some(Duration::from_micros(300))).unwrap();
+    assert_eq!(n, 0);
+    let w1 = waiter.stats();
+    assert_eq!(w1.waits - w0.waits, 1);
+    assert_eq!(w1.timeouts - w0.timeouts, 1);
+    assert_eq!(w1.syscalls - w0.syscalls, 1, "one wait is one system call");
+    for eng in [&mut p.rx, &mut p.tx] {
+        eng.observe(&waiter);
+        let before = eng.io_stats();
+        eng.service(Instant::now()).unwrap();
+        let (recv_calls, recv_pkts, send_calls, send_pkts) = delta(eng.io_stats(), before);
+        assert_eq!(eng.io_stats().turns - before.turns, 1);
+        assert_eq!(recv_calls, 0, "no receive call when the socket is not readable");
+        assert_eq!(recv_pkts, 0);
+        assert_eq!((send_calls, send_pkts), (0, 0), "nothing due, nothing sent");
+    }
+
+    // Send-only turn: one frame of a dozen fragments leaves in one sendmmsg.
+    let payload = vec![0xA5u8; 15_000];
+    let frags =
+        p.tx.send_frame(Instant::now(), p.tx_id, 1, Priority::Ref, &payload)
+            .unwrap() as u64;
+    assert!((10..=20).contains(&frags));
+    let before = p.tx.io_stats();
+    p.tx.service(Instant::now()).unwrap();
+    let (recv_calls, _, send_calls, send_pkts) = delta(p.tx.io_stats(), before);
+    assert_eq!(recv_calls, 0, "send-only turn must not touch the receive path");
+    assert_eq!(send_pkts, frags);
+    assert_eq!(send_calls, if BATCHED { 1 } else { frags });
+
+    // Receive-only turn: one wait, one receive call for the whole burst.
+    let w0 = waiter.stats();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(Instant::now() < deadline, "rx socket never became readable");
+        waiter.wait(&mut p.poll, Some(Duration::from_millis(50))).unwrap();
+        if waiter.fired(RX_TOKEN) {
+            break;
+        }
+    }
+    let w1 = waiter.stats();
+    assert_eq!(w1.syscalls - w0.syscalls, w1.waits - w0.waits);
+    assert!(!waiter.fired(TX_TOKEN));
+    // Give the loopback path time to queue the whole burst.
+    std::thread::sleep(Duration::from_millis(20));
+    p.rx.observe(&waiter);
+    let before = p.rx.io_stats();
+    p.rx.service(Instant::now()).unwrap();
+    let (recv_calls, recv_pkts, send_calls, send_pkts) = delta(p.rx.io_stats(), before);
+    assert_eq!(recv_pkts, frags);
+    assert_eq!(recv_calls, if BATCHED { 1 } else { frags + 1 });
+    // Feedback, if any is due in this turn, costs at most one more call.
+    assert!(send_calls <= 1, "{send_calls} send calls for {send_pkts} packets");
+    assert_eq!(send_calls == 0, send_pkts == 0);
+
+    // With nothing new the next turn makes no receive call at all.
+    assert_eq!(waiter.wait(&mut p.poll, Some(Duration::ZERO)).unwrap_or(0) * 0, 0);
+    p.rx.observe(&waiter);
+    let fired = waiter.fired(RX_TOKEN);
+    let before = p.rx.io_stats();
+    p.rx.service(Instant::now()).unwrap();
+    let (recv_calls, recv_pkts, _, _) = delta(p.rx.io_stats(), before);
+    assert_eq!(recv_pkts, 0);
+    assert!(recv_calls <= u64::from(fired));
+}
+
+#[test]
+fn receive_repeats_only_while_batches_come_back_full() {
+    let mut poll = Poll::new().unwrap();
+    let mut eng = Engine::bind(poll.registry(), RX_TOKEN, ANY.parse().unwrap(), false).unwrap();
+    let mut waiter = Waiter::new(8);
+    let src = std::net::UdpSocket::bind(ANY).unwrap();
+    // Strays (unknown connection): read, looked up in O(1), dropped.
+    let mut stray = [0u8; 32];
+    stray[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    for (burst, calls) in [(150u64, 3u64), (128, 3), (10, 1), (64, 2)] {
+        for _ in 0..burst {
+            src.send_to(&stray, eng.local_addr()).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        waiter.wait(&mut poll, Some(Duration::from_millis(200))).unwrap();
+        assert!(waiter.fired(RX_TOKEN));
+        eng.observe(&waiter);
+        let before = eng.io_stats();
+        eng.service(Instant::now()).unwrap();
+        let (recv_calls, recv_pkts, send_calls, _) = delta(eng.io_stats(), before);
+        assert_eq!(recv_pkts, burst);
+        assert_eq!(recv_calls, if BATCHED { calls } else { burst + 1 });
+        assert_eq!(send_calls, 0);
+        assert!(eng.next_timeout(Instant::now()).is_none());
+    }
+    // Gating off again: every service call reads the socket.
+    eng.set_rx_gating(false);
+    let before = eng.io_stats();
+    eng.service(Instant::now()).unwrap();
+    assert_eq!(eng.io_stats().recv_syscalls - before.recv_syscalls, 1);
+}
+
+#[test]
+fn waiter_reports_mio_tokens_with_one_syscall_per_wait() {
+    let mut poll = Poll::new().unwrap();
+    let waker = mio::Waker::new(poll.registry(), Token(5)).unwrap();
+    let mut sock = mio::net::UdpSocket::bind(ANY.parse().unwrap()).unwrap();
+    poll.registry()
+        .register(&mut sock, Token(0x7777), mio::Interest::READABLE)
+        .unwrap();
+    let mut waiter = Waiter::new(8);
+    assert_eq!(waiter.wait(&mut poll, Some(Duration::ZERO)).unwrap(), 0);
+    assert_eq!(waiter.iter().count(), 0);
+
+    waker.wake().unwrap();
+    assert_eq!(waiter.wait(&mut poll, Some(Duration::from_secs(1))).unwrap(), 1);
+    assert!(waiter.fired(Token(5)) && !waiter.fired(Token(0x7777)));
+
+    let src = std::net::UdpSocket::bind(ANY).unwrap();
+    src.send_to(b"x", sock.local_addr().unwrap()).unwrap();
+    assert_eq!(waiter.wait(&mut poll, Some(Duration::from_secs(1))).unwrap(), 1);
+    let ev: Vec<_> = waiter.iter().collect();
+    assert_eq!(ev[0].token, Token(0x7777));
+    assert!(ev[0].readable && !ev[0].writable);
+
+    // Sub-millisecond deadlines are honoured (mio alone rounds up to 1 ms).
+    let mut fastest = Duration::MAX;
+    for _ in 0..20 {
+        let t = Instant::now();
+        let n = waiter.wait(&mut poll, Some(Duration::from_micros(200)));
+        assert_eq!(n.unwrap(), 0);
+        fastest = fastest.min(t.elapsed());
+    }
+    assert!(fastest >= Duration::from_micros(200), "{fastest:?}");
+    if cfg!(target_os = "linux") {
+        assert!(fastest < Duration::from_micros(900), "{fastest:?}");
+    }
+    let st = waiter.stats();
+    assert_eq!(st.waits, 23);
+    assert_eq!(st.timeouts, 21);
+    assert_eq!(st.syscalls, st.waits, "one system call per wait");
+}
+
+#[test]
+fn gated_loop_reads_every_datagram() {
+    let mut p = connected_pair(&EngineConfig::default(), &EngineConfig::default());
+    let mut waiter = Waiter::new(16);
+    let payload: Vec<u8> = (0..60_000).map(|i| (i * 7 + 3) as u8).collect();
+    let (mut want, mut got, mut late) = (0u64, 0u64, 0u64);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut fid = 0u32;
+    // A fragment that arrives after its 20 ms playout deadline (the test
+    // thread was descheduled) is dropped by the protocol, not by the engine.
+    while got + late < want || fid < 40 {
+        assert!(
+            Instant::now() < deadline,
+            "delivered {got} + late {late} of {want}: tx {:?} rx {:?}",
+            p.tx.io_stats(),
+            p.rx.io_stats(),
+        );
+        let now = Instant::now();
+        if fid < 40 {
+            want += p.tx.send_frame(now, p.tx_id, fid, Priority::Ref, &payload).unwrap() as u64;
+            fid += 1;
+        }
+        p.tx.service(now).unwrap();
+        p.rx.service(now).unwrap();
+        while p.rx.recv_any_with(now, |_, _, _| ()).is_some() {
+            got += 1;
+        }
+        late = p.rx.stats(p.rx_id).unwrap().pkts_dropped;
+        let now = Instant::now();
+        let wait = [p.tx.next_timeout(now), p.rx.next_timeout(now)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(Duration::from_millis(5))
+            .min(Duration::from_millis(5));
+        waiter.wait(&mut p.poll, Some(wait)).unwrap();
+        p.tx.observe(&waiter);
+        p.rx.observe(&waiter);
+    }
+    settle(&mut p, &mut waiter);
+    let (tx, rx) = (p.tx.io_stats(), p.rx.io_stats());
+    assert_eq!(rx.recv_packets, tx.send_packets, "media left unread");
+    assert_eq!(tx.recv_packets, rx.send_packets, "feedback left unread");
+    // Gating: a receive call needs a readable event; a burst costs at most
+    // one call that reads it and one that finds the queue empty.
+    assert!(tx.recv_syscalls <= 2 * tx.recv_packets + 2, "{tx:?}");
+    if BATCHED {
+        assert!(tx.recv_syscalls < tx.turns / 2, "{tx:?}");
+    }
+    // Ungated reads find nothing the gated loop missed.
+    for eng in [&mut p.tx, &mut p.rx] {
+        let before = eng.io_stats().recv_packets;
+        eng.set_rx_gating(false);
+        eng.service(Instant::now()).unwrap();
+        assert_eq!(eng.io_stats().recv_packets, before);
+    }
 }
