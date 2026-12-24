@@ -1482,7 +1482,7 @@ mod tests {
             "7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20"
         );
         assert_eq!(
-            hex(&"aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9"[..]),
+            hex("aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9"),
             prod_ss.to_vec()
         );
         assert_eq!(MLKEM768_EK_LEN, ml_kem_768::EK_LEN);
