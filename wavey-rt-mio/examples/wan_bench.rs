@@ -309,6 +309,38 @@ fn send_train(fd: libc::c_int, buf: &[u8], seg: usize) -> bool {
     rc > 0
 }
 
+/// Most receive errors taken from one socket in one turn. Each read reports
+/// (and clears) one pending error; what lies behind it is still there.
+const MAX_RECV_ERRORS: usize = 8;
+
+/// What a receive that returned an error says about its socket.
+enum RecvFailure {
+    /// No datagram is waiting.
+    Empty,
+    /// A signal came first: read again.
+    Interrupted,
+    /// A pending error was reported, such as the ICMP answer to an earlier
+    /// send. Datagrams may be waiting behind it, and no new edge will say so.
+    Reported,
+    /// The descriptor cannot receive (the errors after which the ring does
+    /// not re-arm a receive either).
+    Broken,
+}
+
+fn recv_failure(e: &io::Error) -> RecvFailure {
+    match e.kind() {
+        io::ErrorKind::WouldBlock => RecvFailure::Empty,
+        io::ErrorKind::Interrupted => RecvFailure::Interrupted,
+        _ => match e.raw_os_error() {
+            Some(
+                libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EOPNOTSUPP | libc::EFAULT,
+            )
+            | None => RecvFailure::Broken,
+            Some(_) => RecvFailure::Reported,
+        },
+    }
+}
+
 #[cfg(target_os = "linux")]
 const BATCH: usize = 64;
 
@@ -339,8 +371,8 @@ impl LinuxBatchRx {
     }
 
     /// One `recvmmsg`: the number of datagrams now in `bufs[..n]` (lengths
-    /// in `msgs[i].msg_len`), 0 when the socket is empty.
-    fn recv(&mut self, fd: libc::c_int, connected: bool) -> usize {
+    /// in `msgs[i].msg_len`), at least one.
+    fn recv(&mut self, fd: libc::c_int, connected: bool) -> io::Result<usize> {
         let reset_n = if connected != self.last_connected {
             self.last_connected = connected;
             BATCH
@@ -378,11 +410,13 @@ impl LinuxBatchRx {
             )
         };
         if n <= 0 {
+            // Read first: nothing below may touch errno.
+            let e = io::Error::last_os_error();
             self.last_cnt = 0;
-            return 0;
+            return Err(e);
         }
         self.last_cnt = n as usize;
-        n as usize
+        Ok(n as usize)
     }
 
     #[inline]
@@ -478,7 +512,8 @@ struct PollSock {
     sock: mio::net::UdpSocket,
     connected: bool,
     /// The kernel may hold datagrams for this socket: set by a readiness
-    /// report (and at registration), cleared by a read that came back short.
+    /// report (and at registration), cleared by a read that came back short
+    /// or found nothing (not by one that only reported an error).
     ready: bool,
     /// The kernel refused a send in this turn.
     blocked: bool,
@@ -509,6 +544,8 @@ struct PollIo {
     /// buffer elsewhere.
     scratch: Vec<u8>,
     c: IoCounters,
+    /// A socket has stopped receiving: the next wait returns this.
+    failed: Option<io::Error>,
 }
 
 impl PollIo {
@@ -529,6 +566,36 @@ impl PollIo {
                 vec![0u8; DGRAM_CAP]
             },
             c: IoCounters::default(),
+            failed: None,
+        }
+    }
+
+    /// Accounts for a receive on socket `i` that returned `e`, the
+    /// `errors`-th of this turn. `true`: read the socket again.
+    #[cold]
+    fn recv_failed(&mut self, i: usize, e: &io::Error, errors: &mut usize) -> bool {
+        match recv_failure(e) {
+            RecvFailure::Empty => {
+                self.socks[i].ready = false;
+                false
+            }
+            RecvFailure::Interrupted => true,
+            RecvFailure::Reported => {
+                self.c.recv_errors += 1;
+                *errors += 1;
+                // At the limit the socket stays marked and the next turn,
+                // which then does not sleep, goes on.
+                *errors < MAX_RECV_ERRORS
+            }
+            RecvFailure::Broken => {
+                self.c.recv_errors += 1;
+                self.socks[i].ready = false;
+                self.failed.get_or_insert(io::Error::new(
+                    e.kind(),
+                    format!("socket {i} stopped receiving: {e}"),
+                ));
+                false
+            }
         }
     }
 
@@ -581,16 +648,21 @@ impl Io for PollIo {
             }
             let connected = self.socks[i].connected;
             let mut total = 0usize;
+            let mut errors = 0usize;
             #[cfg(target_os = "linux")]
             {
                 use std::os::fd::AsRawFd;
                 let fd = self.socks[i].sock.as_raw_fd();
                 loop {
-                    let n = self.rx.recv(fd, connected);
-                    if n == 0 {
-                        self.socks[i].ready = false;
-                        break;
-                    }
+                    let n = match self.rx.recv(fd, connected) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            if self.recv_failed(i, &e, &mut errors) {
+                                continue;
+                            }
+                            break;
+                        }
+                    };
                     // One clock read per batch, taken once the kernel has
                     // handed the batch over: not before any arrival in it.
                     let ts = if restamp { Instant::now() } else { now };
@@ -625,9 +697,10 @@ impl Io for PollIo {
                         f(ts, i, peer, &mut self.scratch[..len]);
                         total += 1;
                     }
-                    Err(_) => {
-                        self.socks[i].ready = false;
-                        break;
+                    Err(e) => {
+                        if !self.recv_failed(i, &e, &mut errors) {
+                            break;
+                        }
                     }
                 }
             }
@@ -719,6 +792,9 @@ impl Io for PollIo {
     }
 
     fn wait(&mut self, timeout: Duration) -> io::Result<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
         self.kick();
         // Datagrams left in the kernel by a capped read raise no new edge:
         // look, do not sleep.
@@ -3090,6 +3166,63 @@ mod tests {
         assert_complete(&got, 1000);
     }
 
+    /// A connected socket with a refused send to report and three datagrams
+    /// queued behind that report.
+    fn socket_with_an_error_before_its_datagrams() -> mio::net::UdpSocket {
+        for _ in 0..100 {
+            let (a, b) = pair();
+            let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+            drop(b);
+            // Nobody there: the answer is an ICMP error on `a`.
+            let _ = a.send(b"anyone?");
+            std::thread::sleep(Duration::from_millis(20));
+            // The peer comes back on the same port (unless it was taken).
+            let Ok(b) = std::net::UdpSocket::bind(b_addr) else {
+                continue;
+            };
+            for i in 0..3u8 {
+                b.send_to(&[i; 5], a_addr).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            return a;
+        }
+        panic!("the peer's port was taken every time");
+    }
+
+    /// A read that reports an error (here the refusal of an earlier send)
+    /// says nothing about the datagrams behind it. They are read in the same
+    /// turn: no further arrival would raise an edge for them.
+    #[test]
+    fn a_receive_error_does_not_hide_the_datagrams_behind_it() {
+        let mut io = PollIo::new();
+        io.add(socket_with_an_error_before_its_datagrams(), true);
+        let mut got = Vec::new();
+        for turn in 0..2 {
+            io.wait(Duration::ZERO).unwrap();
+            io.drain(Instant::now(), true, 1024, |_, _, _, d| got.push(d.to_vec()));
+            assert_eq!(got, [[0u8; 5], [1; 5], [2; 5]], "turn {turn}");
+        }
+        assert_eq!(io.counters().recv_errors, 1);
+        assert!(!io.socks[0].ready, "an empty socket is left alone");
+    }
+
+    /// The same on the ring, which ends the receive with the error and arms
+    /// it again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_receive_error_does_not_stop_the_uring_datapath() {
+        let Some(mut io) = uring_io() else { return };
+        io.add(socket_with_an_error_before_its_datagrams(), true);
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while got.len() < 3 && Instant::now() < deadline {
+            io.wait(Duration::from_millis(2)).unwrap();
+            io.drain(Instant::now(), true, 1024, |_, _, _, d| got.push(d.to_vec()));
+        }
+        assert_eq!(got, [[0u8; 5], [1; 5], [2; 5]]);
+        assert_eq!(io.counters().recv_errors, 1);
+    }
+
     /// `None` where io_uring is not usable (seccomp, old kernel): the
     /// harness then runs on the epoll path, which the tests above cover.
     #[cfg(target_os = "linux")]
@@ -3167,6 +3300,33 @@ mod tests {
             });
         }
         assert_eq!(got, (0..200u8).map(|i| vec![i; 3]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn receive_errors_are_told_apart() {
+        let of = |errno| recv_failure(&io::Error::from_raw_os_error(errno));
+        assert!(matches!(of(libc::EAGAIN), RecvFailure::Empty));
+        assert!(matches!(of(libc::EINTR), RecvFailure::Interrupted));
+        for errno in [libc::ECONNREFUSED, libc::EHOSTUNREACH, libc::ENETDOWN, libc::ENOMEM] {
+            assert!(matches!(of(errno), RecvFailure::Reported), "{errno}");
+        }
+        for errno in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL] {
+            assert!(matches!(of(errno), RecvFailure::Broken), "{errno}");
+        }
+        // A socket that keeps reporting errors costs a bounded look a turn
+        // and stays marked; a broken one ends the run.
+        let mut io = PollIo::new();
+        let (a, _b) = pair();
+        io.add(a, true);
+        let refused = io::Error::from_raw_os_error(libc::ECONNREFUSED);
+        let mut errors = 0;
+        let again = (0..100).take_while(|_| io.recv_failed(0, &refused, &mut errors)).count();
+        assert_eq!(again, MAX_RECV_ERRORS - 1);
+        assert!(io.socks[0].ready);
+        io.wait(Duration::from_secs(60)).unwrap();
+        assert!(!io.recv_failed(0, &io::Error::from_raw_os_error(libc::EBADF), &mut 0));
+        let e = io.wait(Duration::from_secs(60)).unwrap_err();
+        assert!(e.to_string().contains("socket 0 stopped receiving"), "{e}");
     }
 
     /// A receive the ring does not arm again is the end of the run; one it
