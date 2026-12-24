@@ -15,7 +15,7 @@ use crate::wire::{
     CommonHeader, Feedback, PacketType, Priority, RepairHeader, SourceHeader, COMMON_HDR_LEN,
     DEFAULT_MTU_PAYLOAD, MAX_FEEDBACK_NAKS, MEDIA_HDR_LEN,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 /// Default ring buffer slots (power of 2; holds ~680 ms at 160 Mbit/s or ~1.35 s at 80 Mbit/s).
 pub const DEFAULT_RING_SLOTS: usize = 16_384;
@@ -429,17 +429,8 @@ struct PendingRepair {
     priority: Priority,
 }
 
-/// Pending hole record on the receiver.
-#[derive(Clone, Copy, Debug)]
-struct Hole {
-    // Inclusive unwrapped end. A range shares one retry and delivery schedule.
-    end: u64,
-    detected_us: u64,
-    last_nak_us: u64,
-    deadline_us: i64,
-    naks_sent: u16,
-    is_outage: bool,
-}
+mod holes;
+use holes::{DueKeys, HoleTab};
 
 /// Complete sans-I/O `wavey-rt` session.
 pub struct Session {
@@ -495,7 +486,7 @@ pub struct Session {
     rcv_contig: u32,
     rcv_highest: u32,
     /// Active missing sequence holes keyed by unwrapped monotonic seq.
-    holes: BTreeMap<u64, Hole>,
+    holes: HoleTab,
     holes_max_key: u64,
     holes_min_due_us: u64,
     holes_due_dirty: bool,
@@ -608,7 +599,7 @@ impl Session {
             rcv_reclaim_seq: 0,
             rcv_contig: 0,
             rcv_highest: 0,
-            holes: BTreeMap::new(),
+            holes: HoleTab::new(),
             holes_max_key: 0,
             holes_min_due_us: u64::MAX,
             holes_due_dirty: false,
@@ -1780,24 +1771,9 @@ impl Session {
         }
     }
 
-    fn take_hole(&mut self, key: u64) -> Option<Hole> {
-        let (&start, &hole) = self.holes.range(..=key).next_back()?;
-        if key > hole.end {
-            return None;
-        }
-        self.holes.remove(&start);
-        if start < key {
-            self.holes.insert(
-                start,
-                Hole {
-                    end: key - 1,
-                    ..hole
-                },
-            );
-        }
-        if key < hole.end {
-            self.holes.insert(key + 1, hole);
-        }
+    #[inline]
+    fn take_hole(&mut self, key: u64) -> Option<holes::Hole> {
+        let hole = self.holes.take(key)?;
         self.holes_due_dirty = true;
         Some(hole)
     }
@@ -2230,7 +2206,7 @@ impl Session {
             }
             self.holes.insert(
                 first_key + u64::from(i),
-                Hole {
+                holes::Hole {
                     end: end_k,
                     detected_us: now_us,
                     last_nak_us: first_nak_at,
@@ -2701,32 +2677,16 @@ impl Session {
         (srtt / 2 + 2 * rttvar + margin).max(MIN_RENAK_US)
     }
 
+    /// Parameters the hole table's NAK schedule depends on.
     #[inline]
-    fn hole_due_us(&self, h: &Hole, iv: u64) -> u64 {
-        if h.naks_sent == 0 {
-            let rw = self.reorder_wait_us();
-            if rw > 0 {
-                h.last_nak_us.max(h.detected_us.saturating_add(rw))
-            } else {
-                h.last_nak_us
-            }
-        } else {
-            let left = (h.deadline_us - h.last_nak_us as i64).max(0) as u64;
-            let srtt = self.rtt.srtt_us() as u64;
-            // On tight budgets (e.g. 1.5x RTT), `left / 3` can exceed remaining
-            // actionable slack `left - srtt`, preventing NAK #2 from ever firing
-            // before the hopeless cutoff when NAK #1 is lost to a reverse burst!
-            // Capping by `slack / 2` fires rescue NAK #2 inside the actionable
-            // window (absorbed at 0% media overhead by sender 0.85*RTT holdoff
-            // whenever NAK #1 succeeded!).
-            let slack = left.saturating_sub(srtt);
-            let tight_cap = if self.cfg.latency_us <= srtt * 2 + 5_000 && slack > MIN_RENAK_US {
-                (slack / 2).max(MIN_RENAK_US)
-            } else {
-                u64::MAX
-            };
-            let capped_iv = iv.min((left / 3).max(MIN_RENAK_US)).min(tight_cap);
-            h.last_nak_us.saturating_add(capped_iv)
+    fn due_keys(&self, iv: u64, min_rtt: i64, rw: u64) -> DueKeys {
+        let srtt = self.rtt.srtt_us() as u64;
+        DueKeys {
+            iv,
+            rw,
+            srtt,
+            min_rtt,
+            tight: self.cfg.latency_us <= srtt * 2 + 5_000,
         }
     }
 
@@ -2747,14 +2707,8 @@ impl Session {
         {
             return;
         }
-        let mut best = u64::MAX;
-        for h in self.holes.values() {
-            let due = self.hole_due_us(h, iv);
-            if now_us.max(due) as i64 + min_rtt <= h.deadline_us && due < best {
-                best = due;
-            }
-        }
-        self.holes_min_due_us = best;
+        let keys = self.due_keys(iv, min_rtt, rw);
+        self.holes_min_due_us = self.holes.min_due_at(now_us, &keys);
         self.holes_due_iv = iv;
         self.holes_due_min_rtt = min_rtt;
         self.holes_due_rw = rw;
@@ -2778,12 +2732,7 @@ impl Session {
             }
             self.nak_copies.pop_front();
             let k = self.unwrap_rcv_seq(seq);
-            if !self
-                .holes
-                .range(..=k)
-                .next_back()
-                .is_some_and(|(_, h)| k <= h.end)
-            {
+            if !self.holes.contains(k) {
                 continue; // Already recovered by FEC or first NAK!
             }
             if let Some(last) = ranges.last_mut() {
@@ -2816,54 +2765,38 @@ impl Session {
             let min_rtt = self.rtt.min_rtt_us() as i64;
             let tight_copy = self.cfg.latency_us <= srtt * 3 + 10_000;
             let copy_gap = (srtt / 20).clamp(1_000, 5_000).min((srtt / 2).max(200));
+            let keys = self.due_keys(iv, min_rtt, self.reorder_wait_us());
 
             // Pack up to 4 Feedback datagrams if > MAX_FEEDBACK_NAKS (64) isolated
             // holes are simultaneously due (e.g. 324 Mbit/s 4K @ 1-5% loss!), and
             // NEVER mutate a hole that didn't fit into a packet!
+            //
+            // `take_due` yields, in sequence order, exactly the holes a scan of
+            // the whole table would NAK now: due, and not hopeless (a
+            // retransmission could still arrive before TSBPD playout).
             let mut naks = std::mem::take(&mut self.naks_scratch);
-            let rw = self.reorder_wait_us();
-            let tight_budget = self.cfg.latency_us <= srtt * 2 + 5_000;
+            let due = self.holes.take_due(now_us, &keys);
+            let mut next = 0;
             let mut sent_any = false;
             for _pkt in 0..4 {
                 naks.clear();
-                for (&k, h) in self.holes.iter_mut() {
-                    if now_us as i64 + min_rtt > h.deadline_us {
-                        continue; // Hopeless: cannot arrive before TSBPD playout.
-                    }
-                    let due_at = if h.naks_sent == 0 {
-                        if rw > 0 {
-                            h.last_nak_us.max(h.detected_us.saturating_add(rw))
-                        } else {
-                            h.last_nak_us
-                        }
-                    } else {
-                        let left = (h.deadline_us - h.last_nak_us as i64).max(0) as u64;
-                        let slack = left.saturating_sub(srtt);
-                        let tight_cap = if tight_budget && slack > MIN_RENAK_US {
-                            (slack / 2).max(MIN_RENAK_US)
-                        } else {
-                            u64::MAX
-                        };
-                        h.last_nak_us
-                            .saturating_add(iv.min((left / 3).max(MIN_RENAK_US)).min(tight_cap))
-                    };
-                    if now_us < due_at {
-                        continue;
-                    }
+                while next < due.len() && naks.len() < MAX_FEEDBACK_NAKS {
+                    let (k, idx) = due[next];
+                    next += 1;
+                    let h = self.holes.hole_mut(idx);
                     let seq = self
                         .rcv_unwrap_base_seq
                         .wrapping_add((k.wrapping_sub(self.rcv_unwrap_base_u64)) as u32);
                     let count = (h.end - k + 1) as u32;
-                    if naks.len() == MAX_FEEDBACK_NAKS {
-                        break;
-                    }
                     if h.naks_sent == 0 && !h.is_outage {
                         self.win_net_lost += count as i32;
                     }
                     h.last_nak_us = now_us;
                     h.naks_sent = h.naks_sent.saturating_add(1);
+                    let naks_sent = h.naks_sent;
+                    self.holes.renaked(idx);
                     if tight_copy {
-                        let copies = if (h.naks_sent >= 2 && self.rcv_loss_ppm >= 35_000)
+                        let copies = if (naks_sent >= 2 && self.rcv_loss_ppm >= 35_000)
                             || (self.rcv_burst_fp8 >= 768 && self.rcv_loss_ppm >= 20_000)
                         {
                             2u64
@@ -2891,6 +2824,7 @@ impl Session {
                     break;
                 }
             }
+            self.holes.finish_due(due, next);
             naks.clear();
             self.naks_scratch = naks;
             if sent_any {
@@ -3015,7 +2949,7 @@ impl Session {
             return;
         }
         let mut advanced = false;
-        while let Some((&first, h)) = self.holes.first_key_value() {
+        while let Some(&(first, h)) = self.holes.first() {
             if h.deadline_us > now_us as i64 {
                 break;
             }
@@ -3185,11 +3119,10 @@ impl Session {
                         min(self.holes_min_due_us);
                     }
                 } else {
-                    for h in self.holes.values() {
-                        let due = self.hole_due_us(h, iv);
-                        if now_us.max(due) as i64 + min_rtt <= h.deadline_us {
-                            min(due);
-                        }
+                    let keys = self.due_keys(iv, min_rtt, rw);
+                    let due = self.holes.peek_min_due(now_us, &keys);
+                    if due < u64::MAX {
+                        min(due);
                     }
                 }
             }
@@ -3198,7 +3131,7 @@ impl Session {
             let s = &self.rcv_ring[idx];
             if s.occupied && !s.dropped && s.seq == self.rcv_start {
                 min(self.playout.delivery_time_us(s.meta.timestamp_us).max(0) as u64);
-            } else if let Some(h) = self.holes.values().next() {
+            } else if let Some((_, h)) = self.holes.first() {
                 min(h.deadline_us.max(0) as u64);
             }
         }
