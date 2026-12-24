@@ -25,8 +25,10 @@ default = ["fast-aead"]
 fast-aead = ["dep:ring", "dep:aws-lc-rs"]
 
 [dependencies]
-# `zeroize`: the cached key schedule and GHASH key are wiped when a session drops.
-aes-gcm = { version = "0.11", features = ["zeroize"] }
+# Not with `zeroize`: that feature volatile-wipes a clone of the GHASH state on
+# every seal and open (6-12 ns per packet). `crypto.rs` wipes the cached key
+# once instead, when the session's keys drop.
+aes-gcm = "0.11"
 blake3 = "1"
 fips204 = "0.5"
 fips205 = "0.5"

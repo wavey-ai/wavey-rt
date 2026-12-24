@@ -48,6 +48,36 @@ pub const AEAD_TAG_LEN: usize = 16;
 /// `"ring"`, `"aws-lc-rs"` or `"aes-gcm"` (pure Rust).
 pub const AEAD_BACKEND: &str = aead::NAME;
 
+/// Overwrites every byte of `*slot` with zero (through `zeroize`, so the
+/// stores cannot be optimised away), so that an AEAD key (AES round keys and
+/// GHASH key powers) does not stay readable in freed memory. This runs once
+/// per session, when the last `SessionCrypto` clone drops; nothing is wiped
+/// per packet.
+///
+/// # Safety
+///
+/// The value in `slot` must never be used again in any way: not read, not
+/// called and not dropped. Call this only from `Drop::drop` of the type that
+/// owns `slot` (a `ManuallyDrop` field has no drop glue, so nothing touches the
+/// zeroed bytes afterwards). `T` must own no heap allocation or other
+/// resource, since its destructor is skipped.
+unsafe fn wipe_key<T>(slot: &mut std::mem::ManuallyDrop<T>) {
+    use std::mem::{size_of, ManuallyDrop, MaybeUninit};
+    // SAFETY: `slot` is a live, exclusive borrow of `size_of::<T>()` bytes;
+    // `MaybeUninit<u8>` has alignment 1 and admits any byte, padding
+    // included, and `slot` is not touched again while `bytes` is alive.
+    // Zeroing creates no value of type `T`, and the zeroed bytes are never
+    // interpreted as a `T` again (caller's contract), so it does not matter
+    // that all zeroes may be an invalid `T` (references, enum tags).
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            (slot as *mut ManuallyDrop<T>).cast::<MaybeUninit<u8>>(),
+            size_of::<T>(),
+        )
+    };
+    bytes.zeroize();
+}
+
 /// Pure-Rust AES-256-GCM (RustCrypto `aes-gcm`): the fallback backend, and the
 /// reference the assembly backends are cross-checked against in the tests.
 #[cfg_attr(
@@ -67,17 +97,32 @@ mod aead_portable {
     use aes_gcm::aead::KeyInit;
     use aes_gcm::aes::Aes256Enc;
     use aes_gcm::{AeadInOut, AesGcm};
+    use std::mem::ManuallyDrop;
 
     pub(super) const NAME: &str = "aes-gcm";
 
     /// GCM only ever runs the block cipher forwards, so the key holds the
     /// encryption schedule alone (`Aes256Gcm` also carries 240 B of decryption
-    /// round keys that are never read). Zeroized on drop (`zeroize` feature).
-    pub(super) struct Key(AesGcm<Aes256Enc, U12>);
+    /// round keys that are never read).
+    ///
+    /// Wiped once, when the key is dropped. `aes-gcm`'s own `zeroize` feature
+    /// is deliberately off: `aes-gcm` clones its GHASH state for every seal
+    /// and open, and with that feature each clone is volatile-wiped when it
+    /// drops, which costs 6-12 ns per packet (measured, Apple M4).
+    pub(super) struct Key(ManuallyDrop<AesGcm<Aes256Enc, U12>>);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is not used after this (it is `ManuallyDrop`,
+            // and `self` is being dropped); `AesGcm<Aes256Enc, _>` is plain
+            // inline data (round keys and GHASH key powers), no allocation.
+            unsafe { super::wipe_key(&mut self.0) }
+        }
+    }
 
     impl Key {
         pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self(AesGcm::new(key.into()))
+            Self(ManuallyDrop::new(AesGcm::new(key.into())))
         }
 
         #[inline]
@@ -249,11 +294,12 @@ mod aead_aws_lc {
     /// pure-Rust backend (see the module comment for the measurement).
     pub(super) const FAST_MIN_LEN: usize = 768;
 
-    /// `LessSafeKey` owns a heap `EVP_AEAD_CTX` (cleansed when freed); it is
-    /// immutable and `Send + Sync`.
+    /// `LessSafeKey` owns a heap `EVP_AEAD_CTX`, which AWS-LC cleanses when
+    /// it is freed (`OPENSSL_free`); it is immutable and `Send + Sync`. The
+    /// pure-Rust key wipes itself on drop.
     pub(super) struct Key {
-        fast: LessSafeKey,
-        small: super::aead_portable::Key,
+        pub(super) fast: LessSafeKey,
+        pub(super) small: super::aead_portable::Key,
     }
 
     impl Key {
@@ -882,6 +928,12 @@ fn derive_hybrid_aes256(
 /// state instead of 1.3 KB, cloning is a reference-count increment, and the
 /// keys are wiped when the last clone drops. `Clone + Send + Sync`; any number
 /// of threads may seal and open through clones at once.
+///
+/// What is wiped: the pure-Rust key schedule and GHASH key (overwritten by
+/// this crate), the AWS-LC context (cleansed by AWS-LC when it is freed) and
+/// the two hello keys. The `ring` backend (x86_64) does NOT wipe its key and
+/// has no API for it, so there the AES-256 key schedule and GHASH key stay in
+/// freed memory. Nothing is wiped per packet.
 #[derive(Clone)]
 pub struct SessionCrypto {
     keys: std::sync::Arc<SessionKeys>,
@@ -898,7 +950,9 @@ struct SessionKeys {
 
 impl Drop for SessionKeys {
     fn drop(&mut self) {
-        // The AEAD keys wipe themselves (aes-gcm `zeroize`, AWS-LC cleanse).
+        // The AEAD keys are dropped right after this: the pure-Rust wrapper
+        // overwrites its key in place and AWS-LC cleanses its context on
+        // free. `ring` keys (x86_64) are not wiped.
         self.tx_hello.zeroize();
         self.rx_hello.zeroize();
     }
@@ -2299,5 +2353,132 @@ mod tests {
         );
         // The client's transient handshake state: X25519 key, cached ek, ML-KEM dk.
         assert!(size_of::<HybridKeypair>() <= 32 + 32 + MLKEM768_EK_LEN + 2400 + 16);
+    }
+
+    // ------------------------------------------------------------------
+    // Key wipe: once per session, never per packet
+    // ------------------------------------------------------------------
+
+    /// Drops `value` in place and returns the bytes its storage holds
+    /// afterwards. Only for types whose `Drop` writes every byte (the wiped
+    /// key wrappers), so that all bytes read back are initialised.
+    fn bytes_after_drop<T>(value: T) -> Vec<u8> {
+        let mut slot = std::mem::MaybeUninit::new(value);
+        // SAFETY: `slot` holds a valid `T`, dropped exactly once here; the
+        // storage stays owned by `slot`, and the caller's `T` has written all
+        // `size_of::<T>()` bytes in its `Drop`, so they may be read as `u8`.
+        unsafe {
+            std::ptr::drop_in_place(slot.as_mut_ptr());
+            std::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), std::mem::size_of::<T>())
+                .to_vec()
+        }
+    }
+
+    /// The pure-Rust key (the whole AES-256 encryption schedule and the GHASH
+    /// key) is all zeroes after it is dropped, and it worked before that.
+    #[test]
+    fn portable_aead_key_is_wiped_on_drop() {
+        let (k1, _) = test_keys();
+        let key = aead_portable::Key::new(&k1);
+        let mut buf = [0x5au8; 64];
+        let tag = key.seal_in_place([7; 12], b"aad", &mut buf);
+        assert_ne!(buf, [0x5au8; 64]);
+        assert!(key.open_in_place([7; 12], b"aad", &mut buf, &tag));
+        assert_eq!(buf, [0x5au8; 64]);
+
+        let after = bytes_after_drop(key);
+        assert!(after.len() >= 240 + 16, "schedule and GHASH key: {} B", after.len());
+        assert!(after.iter().all(|&b| b == 0), "key bytes survive the drop");
+    }
+
+    /// `aes-gcm` clones its GHASH state on every seal and open; with its
+    /// `zeroize` feature each clone is volatile-wiped as it drops, 6-12 ns per
+    /// packet. The feature must stay off in this workspace: the key is wiped
+    /// once by `aead_portable::Key` instead (test above).
+    ///
+    /// `needs_drop` cannot tell: `aes` and `polyval` always have a `Drop` impl
+    /// and only its body depends on the feature. `ZeroizeOnDrop` is implemented
+    /// exactly when the feature is on, so that is what is probed (an inherent
+    /// associated const shadows the blanket trait one when its bound holds).
+    #[test]
+    fn portable_aead_pays_no_wipe_per_packet() {
+        use aes_gcm::aead::consts::U12;
+        struct Probe<T>(std::marker::PhantomData<T>);
+        trait Fallback {
+            const WIPES_ON_DROP: bool = false;
+        }
+        impl<T> Fallback for Probe<T> {}
+        #[allow(dead_code)]
+        impl<T: zeroize::ZeroizeOnDrop> Probe<T> {
+            const WIPES_ON_DROP: bool = true;
+        }
+        // The probe itself works: `Zeroizing` is `ZeroizeOnDrop`, `u8` is not.
+        let (yes, no, aes_gcm_wipes) = (
+            <Probe<Zeroizing<[u8; 4]>>>::WIPES_ON_DROP,
+            <Probe<u8>>::WIPES_ON_DROP,
+            <Probe<aes_gcm::AesGcm<aes_gcm::aes::Aes256Enc, U12>>>::WIPES_ON_DROP,
+        );
+        assert!(yes && !no, "probe broken: {yes} {no}");
+        assert!(
+            !aes_gcm_wipes,
+            "aes-gcm is built with `zeroize`: the per-packet GHASH wipe is back"
+        );
+    }
+
+    /// Dropping the last `SessionCrypto` clone leaves no key material in the
+    /// shared block: both hello keys and both AEAD keys are zero. With
+    /// aws-lc-rs the block also holds one pointer per direction to the AWS-LC
+    /// context (cleansed by AWS-LC when freed); that pointer is not a secret
+    /// and is not checked here. `ring` keys (x86_64) are not wiped.
+    #[test]
+    fn session_keys_are_wiped_when_the_last_clone_drops() {
+        use std::mem::{offset_of, size_of};
+        let (k1, k2) = test_keys();
+        let c = SessionCrypto::from_keys(k1, k2);
+        assert_ne!(c.keys.tx_hello, [0u8; 32]);
+        assert_ne!(c.keys.rx_hello, [0u8; 32]);
+        let clone = c.clone();
+        drop(clone);
+        let keys = std::sync::Arc::try_unwrap(c.keys).ok().expect("last clone");
+
+        let mut slot = std::mem::MaybeUninit::new(keys);
+        let base = slot.as_ptr().cast::<u8>();
+        // SAFETY: `slot` holds a valid `SessionKeys`, dropped exactly once.
+        unsafe { std::ptr::drop_in_place(slot.as_mut_ptr()) };
+        // SAFETY (each call): the range lies inside `slot`, which still owns
+        // the storage, and the drop above wrote every byte of that range.
+        let range = |off: usize, len: usize| unsafe {
+            assert!(off + len <= size_of::<SessionKeys>());
+            std::slice::from_raw_parts(base.add(off), len).to_vec()
+        };
+        let zero = |name: &str, off: usize, len: usize| {
+            assert!(range(off, len).iter().all(|&b| b == 0), "{name} survives the drop");
+        };
+        zero("tx_hello", offset_of!(SessionKeys, tx_hello), 32);
+        zero("rx_hello", offset_of!(SessionKeys, rx_hello), 32);
+        for (name, off) in [
+            ("tx", offset_of!(SessionKeys, tx)),
+            ("rx", offset_of!(SessionKeys, rx)),
+        ] {
+            #[cfg(all(
+                feature = "fast-aead",
+                target_arch = "aarch64",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            zero(
+                name,
+                off + offset_of!(aead_aws_lc::Key, small),
+                size_of::<aead_portable::Key>(),
+            );
+            #[cfg(not(all(
+                feature = "fast-aead",
+                any(
+                    target_arch = "x86_64",
+                    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+                )
+            )))]
+            zero(name, off, size_of::<aead::Key>());
+            let _ = (name, off);
+        }
     }
 }
