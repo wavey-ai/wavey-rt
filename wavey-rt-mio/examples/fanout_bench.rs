@@ -548,7 +548,7 @@ fn handle_churn_join_server(
 // 1. LIVE CONTRIBUTOR GENERATOR (`contrib-tx`)
 // =============================================================================
 
-fn run_contrib_tx(args: &[String]) {
+fn run_contrib_tx(args: &[String]) -> String {
     let dest_ip = arg_str(args, "--dest-ip", "127.0.0.1");
     let base_port = arg_u64(args, "--base-port", 19000) as u16;
     let contribs = arg_u64(args, "--contribs", 4) as usize;
@@ -673,18 +673,18 @@ fn run_contrib_tx(args: &[String]) {
     let u1 = read_proc_usage();
     let (wp, wb): (u64, u64) = res.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let mbps = (wb as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
-    println!(
+    format!(
         "{{\"role\":\"contrib-tx\",\"contribs\":{contribs},\"wire_pkts\":{wp},\"wire_mbps\":{mbps:.2},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}}}",
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
         u1.rss_mb
-    );
+    )
 }
 
 // =============================================================================
 // 2. MASSIVE AUDIENCE RECEIVER SIMULATOR (`aud-rx`, 128..512+ viewers per host)
 // =============================================================================
 
-fn run_aud_rx(args: &[String]) {
+fn run_aud_rx(args: &[String]) -> String {
     let listen_ip = arg_str(args, "--listen-ip", "127.0.0.1");
     let base_port = arg_u64(args, "--base-port", 20480) as u16;
     let viewers = arg_u64(args, "--viewers", 128) as usize;
@@ -1013,20 +1013,20 @@ fn run_aud_rx(args: &[String]) {
     let steady_p99 = pct(&mut steady_jits, 99);
     let heavy_p99 = pct(&mut heavy_jits, 99);
     let join_p99 = pct(&mut join_lats, 99);
-    println!(
+    format!(
         "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}}}",
         all_tot.saturating_sub(all_ok),
         steady_tot.saturating_sub(steady_ok),
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
         u1.rss_mb
-    );
+    )
 }
 
 // =============================================================================
 // 3. RUST `mio` THREAD-PER-CORE SHARDED FANOUT SERVER (`server-mio`)
 // =============================================================================
 
-fn run_server_mio(args: &[String]) {
+fn run_server_mio(args: &[String]) -> String {
     let listen_ip = arg_str(args, "--listen-ip", "0.0.0.0");
     let contrib_base = arg_u64(args, "--contrib-base", 19000) as u16;
     let contribs = arg_u64(args, "--contribs", 4) as usize;
@@ -1332,7 +1332,7 @@ fn run_server_mio(args: &[String]) {
     let mbps = (wb as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
     let wcpus = worker_cpus.lock().unwrap().clone();
     let wcpus_json: Vec<String> = wcpus.iter().map(|v| format!("{v:.1}")).collect();
-    println!(
+    format!(
         "{{\"impl\":\"rust-mio\",\"role\":\"fanout-server\",\"shard_mode\":\"{shard_mode}\",\"contribs\":{contribs},\"viewers\":{total_viewers},\"workers\":{workers},\"gso\":{},\"in_pkts\":{},\"in_fec_rec\":{},\"out_wire_pkts\":{wp},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}]}}",
         usize::from(use_gso),
         in_pkts.load(Ordering::Relaxed),
@@ -1345,14 +1345,14 @@ fn run_server_mio(args: &[String]) {
         u1.invol_ctx.saturating_sub(u0.invol_ctx),
         u1.rss_mb,
         wcpus_json.join(",")
-    );
+    )
 }
 
 // =============================================================================
 // 4. RUST `tokio` MULTI-THREADED WORK-STEALING ASYNC FANOUT SERVER (`server-tokio`)
 // =============================================================================
 
-fn run_server_tokio(args: &[String]) {
+fn run_server_tokio(args: &[String]) -> String {
     let listen_ip = arg_str(args, "--listen-ip", "0.0.0.0");
     let contrib_base = arg_u64(args, "--contrib-base", 19000) as u16;
     let contribs = arg_u64(args, "--contribs", 4) as usize;
@@ -1624,7 +1624,7 @@ fn run_server_tokio(args: &[String]) {
     let mbps = (wb as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
     let wcpus = worker_cpus.lock().unwrap().clone();
     let wcpus_json: Vec<String> = wcpus.iter().map(|v| format!("{v:.1}")).collect();
-    println!(
+    format!(
         "{{\"impl\":\"rust-tokio\",\"role\":\"fanout-server\",\"shard_mode\":\"work-stealing\",\"contribs\":{contribs},\"viewers\":{total_viewers},\"workers\":{workers},\"gso\":{},\"in_pkts\":{},\"in_fec_rec\":{},\"out_wire_pkts\":{wp},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}]}}",
         usize::from(use_gso),
         in_pkts.load(Ordering::Relaxed),
@@ -1637,7 +1637,7 @@ fn run_server_tokio(args: &[String]) {
         u1.invol_ctx.saturating_sub(u0.invol_ctx),
         u1.rss_mb,
         wcpus_json.join(",")
-    );
+    )
 }
 
 fn main() {
@@ -1646,7 +1646,7 @@ fn main() {
         eprintln!("usage: fanout_bench <contrib-tx|aud-rx|server-mio|server-tokio> [flags...]");
         std::process::exit(2);
     }
-    match args[1].as_str() {
+    let line = match args[1].as_str() {
         "contrib-tx" => run_contrib_tx(&args[2..]),
         "aud-rx" => run_aud_rx(&args[2..]),
         "server-mio" => run_server_mio(&args[2..]),
@@ -1655,5 +1655,163 @@ fn main() {
             eprintln!("unknown subcommand: {other}");
             std::process::exit(2);
         }
+    };
+    println!("{line}");
+}
+
+// =============================================================================
+// TESTS (run by `cargo test` through wavey-rt-mio/tests/fanout_bench.rs)
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    /// Hands out UDP port ranges on 127.0.0.1 that are free right now and
+    /// that no other test of this process was given.
+    fn free_ports(n: u16) -> u16 {
+        static NEXT: StdMutex<u16> = StdMutex::new(0);
+        let mut next = NEXT.lock().unwrap();
+        if *next == 0 {
+            *next = 24_000 + (std::process::id() % 97) as u16 * 256;
+        }
+        loop {
+            let base = *next;
+            *next = if base > 60_000 { 24_000 } else { base + n };
+            let free = (0..n).all(|i| std::net::UdpSocket::bind(("127.0.0.1", base + i)).is_ok());
+            if free {
+                return base;
+            }
+        }
+    }
+
+    /// A number out of one of the harness's JSON lines.
+    fn jnum(line: &str, key: &str) -> f64 {
+        let pat = format!("\"{key}\":");
+        let at = line.find(&pat).unwrap_or_else(|| panic!("no {key} in {line}")) + pat.len();
+        let rest = &line[at..];
+        let end = rest.find([',', '}']).unwrap();
+        rest[..end].trim().parse().unwrap_or_else(|_| panic!("{key} is not a number in {line}"))
+    }
+
+    fn jstr<'a>(line: &'a str, key: &str) -> &'a str {
+        let pat = format!("\"{key}\":\"");
+        let at = line.find(&pat).unwrap_or_else(|| panic!("no {key} in {line}")) + pat.len();
+        let rest = &line[at..];
+        &rest[..rest.find('"').unwrap()]
+    }
+
+    fn argv(s: String) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    struct Lab {
+        contribs: usize,
+        viewers: usize,
+        shards: usize,
+        churn: usize,
+        rate_mbps: f64,
+        fps: u64,
+        secs: u64,
+    }
+
+    impl Default for Lab {
+        fn default() -> Self {
+            Lab { contribs: 2, viewers: 12, shards: 2, churn: 0, rate_mbps: 0.5, fps: 24, secs: 2 }
+        }
+    }
+
+    struct LabOut {
+        server: String,
+        aud: String,
+    }
+
+    /// contrib-tx -> the server mode under test -> aud-rx, all in this
+    /// process over loopback: the three roles exactly as the lab starts them.
+    fn run_lab(lab: &Lab, server: fn(&[String]) -> String, extra: &str) -> LabOut {
+        let Lab { contribs, viewers, shards, churn, rate_mbps, fps, secs } = *lab;
+        let cbase = free_ports(contribs as u16);
+        let vbase = free_ports(viewers as u16);
+        let aud_args = argv(format!(
+            "--listen-ip 127.0.0.1 --base-port {vbase} --viewers {viewers} --contribs {contribs} \
+             --churn-viewers {churn} --churn-ms 250 --fps {fps} --secs {secs} --wait-s {} --rtt-ms 2 \
+             --latency-ms 200 --workers 2",
+            secs + 3
+        ));
+        let srv_args = argv(format!(
+            "--listen-ip 127.0.0.1 --contrib-base {cbase} --contribs {contribs} \
+             --aud-groups 127.0.0.1:{vbase}:{viewers}:2:200 --workers {shards} --secs {} \
+             --contrib-rtt-ms 2 {extra}",
+            secs + 2
+        ));
+        let tx_args = argv(format!(
+            "--dest-ip 127.0.0.1 --base-port {cbase} --contribs {contribs} --rate-mbps {rate_mbps} \
+             --fps {fps} --secs {secs} --rtt-ms 2 --workers 1"
+        ));
+        std::thread::scope(|sc| {
+            let aud = sc.spawn(move || run_aud_rx(&aud_args));
+            std::thread::sleep(Duration::from_millis(100));
+            let srv = sc.spawn(move || server(&srv_args));
+            std::thread::sleep(Duration::from_millis(400));
+            let tx = sc.spawn(move || run_contrib_tx(&tx_args));
+            let _ = tx.join().unwrap();
+            LabOut { server: srv.join().unwrap(), aud: aud.join().unwrap() }
+        })
+    }
+
+    /// What every server mode owes the audience on a clean loopback: the
+    /// stream arrives, intact. The delivery bound is loose on purpose (the
+    /// machine running the tests may be busy); a wrong byte never is.
+    fn assert_delivered(out: &LabOut, lab: &Lab) {
+        let total = jnum(&out.aud, "frames_total");
+        let ok = jnum(&out.aud, "frames_ok");
+        assert_eq!(total, (lab.viewers as u64 * lab.fps * lab.secs) as f64, "{}", out.aud);
+        assert_eq!(jnum(&out.aud, "bad_stamps"), 0.0, "{}", out.aud);
+        assert!(jnum(&out.server, "in_pkts") > 0.0, "{}", out.server);
+        assert!(jnum(&out.server, "out_wire_pkts") > 0.0, "{}", out.server);
+        if lab.churn == 0 {
+            assert!(ok >= total * 0.9, "delivered {ok} of {total}: {} / {}", out.aud, out.server);
+        } else {
+            // Viewers that re-key lose what was in flight; the steady ones do not.
+            let st_total = jnum(&out.aud, "steady_frames_total");
+            let st_ok = jnum(&out.aud, "steady_frames_ok");
+            assert!(st_ok >= st_total * 0.9, "steady {st_ok} of {st_total}: {}", out.aud);
+        }
+    }
+
+    #[test]
+    fn server_mio_delivers_every_frame_over_loopback() {
+        let lab = Lab::default();
+        let out = run_lab(&lab, run_server_mio, "");
+        assert_eq!(jstr(&out.server, "impl"), "rust-mio");
+        assert_delivered(&out, &lab);
+    }
+
+    #[test]
+    fn server_mio_contiguous_and_striped_shards_both_deliver() {
+        let lab = Lab::default();
+        for mode in ["contiguous", "striped"] {
+            let out = run_lab(&lab, run_server_mio, &format!("--shard-mode {mode}"));
+            assert_eq!(jstr(&out.server, "shard_mode"), mode);
+            assert_delivered(&out, &lab);
+        }
+    }
+
+    #[test]
+    fn server_mio_rekeys_churning_viewers_and_keeps_the_steady_ones() {
+        let lab = Lab { viewers: 16, churn: 8, secs: 3, ..Lab::default() };
+        let out = run_lab(&lab, run_server_mio, "");
+        assert_delivered(&out, &lab);
+        assert!(jnum(&out.server, "churn_handshakes") > 0.0, "{}", out.server);
+        assert!(jnum(&out.aud, "churn_joins") > 0.0, "{}", out.aud);
+    }
+
+    #[test]
+    fn server_tokio_delivers_every_frame_over_loopback() {
+        let lab = Lab::default();
+        let out = run_lab(&lab, run_server_tokio, "");
+        assert_eq!(jstr(&out.server, "impl"), "rust-tokio");
+        assert_delivered(&out, &lab);
     }
 }
