@@ -468,6 +468,74 @@ fn a_wake_that_arrives_in_the_middle_of_a_pass_ends_the_turn() {
     }
 }
 
+/// A turn's work comes out of its deadline, not on top of it: after a pass
+/// that took long (many sessions to seal and send for) the engine sleeps
+/// only for what is left. The same clock times the engine's own timers.
+#[test]
+fn a_long_pass_does_not_push_the_deadline_back() {
+    const SESSIONS: u32 = 384;
+    for io in backends() {
+        let sink = std::net::UdpSocket::bind(ANY).unwrap();
+        let mut eng = open(io);
+        let ids: Vec<u32> = (0..SESSIONS)
+            .map(|k| {
+                let cfg = SessionConfig {
+                    peer_conn_id: 0x4000_0001 + k,
+                    crypto: Some(wavey_rt_core::SessionCrypto::from_keys([1; 32], [2; 32])),
+                    max_bw_bps: 0,
+                    latency_us: 1_000_000,
+                    ring_slots: 4096,
+                    ..session_cfg()
+                };
+                eng.add_session(sink.local_addr().unwrap(), cfg, None)
+            })
+            .collect();
+        let quiet = |eng: &mut Engine| {
+            let now = Instant::now();
+            eng.turn(now, Some(now + Duration::from_millis(3))).unwrap();
+        };
+        quiet(&mut eng);
+        let mut frame = 0u32;
+        let mut queue = |eng: &mut Engine| {
+            let now = Instant::now();
+            for &id in &ids {
+                eng.send_frame(now, id, frame, Priority::Ref, &[7; 6000])
+                    .expect("frame queued");
+            }
+            frame += 1;
+        };
+        // What the pass alone takes, on this machine and under its load.
+        let mut passes = Vec::new();
+        let mut late = Vec::new();
+        for _ in 0..12 {
+            queue(&mut eng);
+            let t = Instant::now();
+            eng.service(t).unwrap();
+            let pass = t.elapsed();
+            passes.push(pass);
+            quiet(&mut eng);
+            queue(&mut eng);
+            let t = Instant::now();
+            let deadline = t + pass * 3;
+            let turn = eng.turn(t, Some(deadline)).unwrap();
+            let end = Instant::now();
+            assert!(end >= deadline || !turn.timed_out, "{io:?} {turn:?}");
+            if turn.timed_out {
+                late.push(end - deadline);
+            }
+            quiet(&mut eng);
+        }
+        // A sleep measured from before the pass ends a whole pass late
+        // every time. The best of a dozen is what a busy machine leaves
+        // undisturbed.
+        let (pass, best) = (passes.iter().min().unwrap(), late.iter().min().unwrap());
+        assert!(
+            best < &(*pass / 2),
+            "{io:?}: turns end {best:?} late or more; the pass takes {pass:?}"
+        );
+    }
+}
+
 /// An engine's own timers do not end a turn: a caller whose listener
 /// never answers retries every 50 ms inside one long turn.
 #[test]

@@ -3093,6 +3093,9 @@ impl Engine {
                 || woken
                 || seen != (self.media_ticks, self.hello_stats.accepted)
                 || failed.is_some();
+            // The pass took its time (sealing, sending, key exchanges): the
+            // deadline and the engine's timers count from here.
+            now = Instant::now();
             let expired = deadline.is_some_and(|d| d <= now);
             if visible || (expired && asked) {
                 break;
