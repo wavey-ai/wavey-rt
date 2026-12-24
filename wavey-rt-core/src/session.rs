@@ -148,6 +148,11 @@ const ECHO_MAX_RTT_US: u64 = 10_000_000;
 /// Shortest time (µs) age reclaim keeps an unacknowledged packet after its
 /// last transmission; see `Session::reclaim_send_by_age`.
 const SND_MIN_KEEP_US: u64 = 500_000;
+/// Control buffers `warm_up` parks: one feedback burst is at most 4 datagrams.
+const WARM_CTRL_BUFS: usize = 4;
+/// Capacity of a control buffer: the largest feedback datagram
+/// (header + 28 fixed + 64 NAK ranges + AEAD tag), so it never regrows.
+const CTRL_BUF_CAP: usize = COMMON_HDR_LEN + 28 + MAX_FEEDBACK_NAKS * 8 + AEAD_TAG_LEN;
 /// Fast feedback every N packets received.
 const FAST_FEEDBACK_PKTS: u32 = 64;
 /// Frame tail grace period before declaring trailing fragments missing (µs).
@@ -156,11 +161,6 @@ const TAIL_GRACE_US: u64 = 4_000;
 const MIN_RENAK_US: u64 = 4_000;
 /// Maximum pending proactive/reactive repairs queued.
 const MAX_PENDING_REPAIRS: usize = 512;
-/// Control buffers `warm_up` parks: one feedback burst is at most 4 datagrams.
-const WARM_CTRL_BUFS: usize = 4;
-/// Capacity of a control buffer: the largest feedback datagram
-/// (header + 28 fixed + 64 NAK ranges + AEAD tag), so it never regrows.
-const CTRL_BUF_CAP: usize = COMMON_HDR_LEN + 28 + MAX_FEEDBACK_NAKS * 8 + AEAD_TAG_LEN;
 
 /// Receiver packet release policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1263,11 +1263,14 @@ impl Session {
     ///
     /// `Session::new` allocates nothing for either direction and this call adds
     /// about 2.5 KiB, so a session costs the same whether it will send, receive
-    /// or both. Everything direction-specific (slot tables, payload chunks,
-    /// retransmit and repair queues, the FEC decoder's equation pool) is created
-    /// when that direction is first used. Callers that would rather pay up front
-    /// than on the first packet (benchmarks, latency-critical single streams)
-    /// call [`prealloc_tx`](Self::prealloc_tx) and/or
+    /// or both. Everything direction-specific is created when that direction
+    /// is first used: the first send builds the slot tables and the
+    /// retransmit and repair queues, and the first media datagram received
+    /// builds the receive ring and the loss-recovery scratch (the FEC
+    /// decoder's equation pool, NAK and recovery buffers), so neither a NAK
+    /// nor a repair is the first to allocate them. Callers that would rather
+    /// pay before the first packet than on it (benchmarks, latency-critical
+    /// single streams) call [`prealloc_tx`](Self::prealloc_tx) and/or
     /// [`prealloc_rx`](Self::prealloc_rx).
     pub fn warm_up(&mut self) {
         if self.ctrl_queue.capacity() < WARM_CTRL_BUFS {
@@ -1329,6 +1332,12 @@ impl Session {
 
     #[inline]
     fn ensure_rcv_init(&mut self) {
+        // First media datagram of a session that was not preallocated: take
+        // the loss-recovery scratch now, not at the first loss. (The same
+        // condition as below, so the usual path still tests it once.)
+        if self.rcv_ring.is_empty() {
+            self.reserve_rcv_scratch();
+        }
         if self.rcv_ring.is_empty() {
             self.rcv_ring.resize_with(self.ring_slots, RcvSlot::empty);
         }

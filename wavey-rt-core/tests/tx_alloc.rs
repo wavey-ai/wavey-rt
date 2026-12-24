@@ -241,3 +241,74 @@ fn nak_bearing_feedback_and_recovery_are_allocation_free_after_prealloc() {
     assert_eq!(fb_calls, 0, "allocator calls inside on_datagram");
     assert_eq!(steady, 0, "steady-state allocator calls");
 }
+
+/// Allocator calls and bytes on a receiver's packet path after its first
+/// datagram, for a stream that loses two packets in nine and is repaired by
+/// 30 % FEC. `prealloc` chooses `prealloc_rx` over `warm_up` alone.
+fn lossy_receive_allocations(prealloc: bool) -> (usize, usize, u64) {
+    let tcfg = SessionConfig {
+        local_conn_id: 1,
+        peer_conn_id: 2,
+        latency_us: 60_000,
+        fec_mode: FecMode::FixedPpm(300_000),
+        ring_slots: 1024,
+        ..SessionConfig::default()
+    };
+    let rcfg = SessionConfig {
+        local_conn_id: 2,
+        peer_conn_id: 1,
+        ..tcfg.clone()
+    };
+    let mut tx = Session::new(tcfg);
+    let mut rx = Session::new(rcfg);
+    tx.warm_up();
+    rx.warm_up();
+    if prealloc {
+        rx.prealloc_rx();
+    }
+    let mut buf = vec![0u8; MAX_DATAGRAM_LEN];
+    let frame = vec![5u8; 1316 * 20];
+    let (mut now, mut n, mut calls, mut bytes) = (0u64, 0u64, 0usize, 0usize);
+    for f in 0..200u32 {
+        tx.on_timer(now);
+        tx.send_frame(now, f, Priority::Ref, &frame).unwrap();
+        while let Some((_, len)) = tx.poll_transmit(now, &mut buf) {
+            n += 1;
+            if n % 9 <= 1 {
+                continue; // lost
+            }
+            let (_, c, b) = counted(|| rx.on_datagram(now, &mut buf[..len]));
+            if n > 2 {
+                calls += c;
+                bytes += b;
+            }
+        }
+        let (_, c, b) = counted(|| {
+            rx.on_timer(now);
+            while rx.recv_packet_with(now, |_, _| ()).is_some() {}
+            while rx.poll_transmit(now, &mut buf).is_some() {}
+        });
+        calls += c;
+        bytes += b;
+        now += 20_000;
+    }
+    (calls, bytes, rx.stats().pkts_fec_recovered)
+}
+
+#[test]
+fn a_receiver_that_only_warmed_up_does_not_allocate_its_recovery_scratch_under_loss() {
+    // An engine calls warm_up() on every session and does not know which
+    // will receive. The first media datagram must set up what loss recovery
+    // needs (FEC decoder rows, NAK and recovery scratch), as prealloc_rx
+    // does, so the recovery path itself finds it ready. What is left to both
+    // is payload chunks as the buffer grows (prealloc_rx parks four).
+    let (lazy_calls, lazy_bytes, lazy_recovered) = lossy_receive_allocations(false);
+    let (pre_calls, pre_bytes, pre_recovered) = lossy_receive_allocations(true);
+    assert_eq!(lazy_recovered, pre_recovered);
+    assert!(lazy_recovered > 500, "FEC repaired {lazy_recovered} packets");
+    assert!(
+        lazy_calls <= pre_calls + 4,
+        "warm_up only: {lazy_calls} calls / {lazy_bytes} B after the first datagram; \
+         prealloc_rx: {pre_calls} calls / {pre_bytes} B"
+    );
+}
