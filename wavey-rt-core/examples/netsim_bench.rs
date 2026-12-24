@@ -1312,8 +1312,20 @@ mod tests {
         c
     }
 
-    /// Short versions of four cases that between them use random loss, burst
-    /// loss, outages (which start at 2 s of simulated time), ARQ, FEC and AES.
+    /// `short` at a lower bit rate. These tests compare the harness's modes
+    /// with each other, never with the lab's figures, and the work of a case
+    /// is proportional to rate x seconds: an unoptimised build spends roughly
+    /// 15 ms of CPU per simulated megabit.
+    fn small(c: SimCase, secs: u64, rate_mbps: f64) -> SimCase {
+        SimCase {
+            rate_mbps,
+            ..short(c, secs)
+        }
+    }
+
+    /// Short versions, at the lab's 4K rates, of four cases that between them
+    /// use random loss, burst loss, outages (which start at 2 s of simulated
+    /// time), ARQ, FEC and AES.
     fn short_cases() -> Vec<(SimCase, u64)> {
         let (set_c, set_ab) = cases();
         vec![
@@ -1322,6 +1334,29 @@ mod tests {
             (short(set_ab[3], 1), SET_AB_SEED),
             (short(set_ab[5], 1), SET_AB_SEED),
         ]
+    }
+
+    /// The same four cases at a fraction of the rate (90 simulated megabits in
+    /// all against 395), cheap enough for an unoptimised build.
+    fn small_cases() -> Vec<(SimCase, u64)> {
+        let (set_c, set_ab) = cases();
+        vec![
+            (small(set_c[1], 1, 20.0), SET_C_SEED),
+            (small(set_ab[1], 3, 10.0), SET_AB_SEED),
+            (small(set_ab[3], 1, 20.0), SET_AB_SEED),
+            (small(set_ab[5], 1, 20.0), SET_AB_SEED),
+        ]
+    }
+
+    /// One plain and one encrypted second at 5 Mbit/s with 5% loss, for the
+    /// tests that are about what a run prints.
+    fn tiny_sets() -> ([SimCase; 1], [SimCase; 1]) {
+        let (set_c, set_ab) = cases();
+        ([small(set_c[1], 1, 5.0)], [small(set_ab[5], 1, 5.0)])
+    }
+
+    fn recovery_traffic(o: &SimOutcome) -> u64 {
+        o.pkts_rexmit + o.repairs_pro + o.repairs_arq
     }
 
     #[test]
@@ -1499,45 +1534,90 @@ mod tests {
         wire.commit(100, 1, true, 1);
     }
 
+    /// The harness as it was at ce92d12: `Instant` pairs, `BinaryHeap`, full
+    /// payload compare.
+    fn old_harness(c: &SimCase, seed: u64) -> SimOutcome {
+        let o = simulate::<InstantClock, HeapWire>(c, seed, &Opts::default());
+        assert_eq!(o.frames_total, c.secs * 24);
+        // The case really exercises loss recovery.
+        assert!(recovery_traffic(&o) > 0, "{}: no recovery traffic", c.label);
+        o
+    }
+
+    fn assert_same_counters(c: &SimCase, seed: u64, o: &Opts, reference: &SimOutcome) {
+        let got = run_case(c, seed, o);
+        assert_eq!(
+            got.counters(),
+            reference.counters(),
+            "{}: {}",
+            c.label,
+            o.describe()
+        );
+        assert!(got.wall_ms > 0.0);
+        assert_eq!(got.proto_ms == 0.0, o.clock == ClockKind::Off);
+        assert!(got.proto_ms <= got.wall_ms);
+    }
+
+    /// Every clock on every wire (all eight `run_case` arms), and the payload
+    /// compare and receive warm-up switched once each on each wire, against
+    /// the old harness on one case.
     #[test]
     fn every_clock_wire_and_check_mode_gives_the_same_counters() {
-        for (c, seed) in short_cases() {
-            // The harness as it was: Instant pairs, BinaryHeap, full compare.
-            let reference = simulate::<InstantClock, HeapWire>(&c, seed, &Opts::default());
-            assert_eq!(reference.frames_total, c.secs * 24);
-            let mut total_extra = 0;
+        let (c, seed) = small_cases()[0];
+        let reference = old_harness(&c, seed);
+        let d = Opts::default();
+        let mut modes = Vec::new();
+        for wire in [WireKind::Heap, WireKind::Fifo] {
             for clock in [
                 ClockKind::Raw,
                 ClockKind::Ticks,
                 ClockKind::Instant,
                 ClockKind::Off,
             ] {
-                for wire in [WireKind::Fifo, WireKind::Heap] {
-                    for (check_payload, rx_warm) in [(true, false), (false, false), (true, true)] {
-                        let o = Opts {
-                            repeat: 1,
-                            clock,
-                            wire,
-                            check_payload,
-                            rx_warm,
-                        };
-                        let got = run_case(&c, seed, &o);
-                        assert_eq!(
-                            got.counters(),
-                            reference.counters(),
-                            "{}: {}",
-                            c.label,
-                            o.describe()
-                        );
-                        assert!(got.wall_ms > 0.0);
-                        assert_eq!(got.proto_ms == 0.0, clock == ClockKind::Off);
-                        assert!(got.proto_ms <= got.wall_ms);
-                        total_extra += got.pkts_rexmit + got.repairs_pro + got.repairs_arq;
-                    }
-                }
+                modes.push(Opts { clock, wire, ..d });
             }
-            // Each short case really exercises loss recovery.
-            assert!(total_extra > 0, "{}: no recovery traffic", c.label);
+            modes.push(Opts {
+                wire,
+                check_payload: false,
+                ..d
+            });
+            modes.push(Opts {
+                wire,
+                rx_warm: true,
+                ..d
+            });
+        }
+        assert_eq!(modes.len(), 12);
+        for o in modes {
+            assert_same_counters(&c, seed, &o, &reference);
+        }
+    }
+
+    /// Both wires against the old harness for every kind of loss (random,
+    /// outage, burst) and with AES.
+    #[test]
+    fn both_wires_give_the_same_counters_in_every_kind_of_case() {
+        let d = Opts::default();
+        for (c, seed) in small_cases() {
+            let reference = old_harness(&c, seed);
+            for wire in [WireKind::Heap, WireKind::Fifo] {
+                assert_same_counters(&c, seed, &Opts { wire, ..d }, &reference);
+            }
+        }
+    }
+
+    /// The same at the lab's 4K rates, where far more datagrams are in flight
+    /// at once. About 0.3 s optimised, but minutes of CPU without, so it only
+    /// runs in an optimised build (`cargo test --release`).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "slow without optimisation")]
+    fn both_wires_give_the_same_counters_at_4k_rates() {
+        let d = Opts::default();
+        for (c, seed) in short_cases() {
+            let reference = old_harness(&c, seed);
+            for wire in [WireKind::Heap, WireKind::Fifo] {
+                assert_same_counters(&c, seed, &Opts { wire, ..d }, &reference);
+            }
         }
     }
 
@@ -1674,9 +1754,7 @@ mod tests {
     /// `TOTAL 12-case` line, which the check drops.
     #[test]
     fn no_option_changes_what_the_counter_check_compares() {
-        let cases = short_cases();
-        let set_c = [cases[0].0];
-        let set_ab = [cases[3].0];
+        let (set_c, set_ab) = tiny_sets();
         let plain = run_lines(&set_c, &set_ab, &Opts::default());
         // Header, case, Set C total, blank, header, case, blank, TOTAL.
         assert_eq!(plain.len(), 8);
@@ -1714,9 +1792,9 @@ mod tests {
 
     #[test]
     fn single_pass_and_repeat_print_the_same_lines() {
-        let cases = short_cases();
-        let set_c = [cases[0].0];
-        let set_ab = [cases[1].0, cases[3].0];
+        let cases = small_cases();
+        let set_c = [tiny_sets().0[0]];
+        let set_ab = [cases[1].0, tiny_sets().1[0]];
         let one = Opts::default();
         let mut single = Vec::new();
         let totals = run_pass_on(&set_c, &set_ab, &one, &mut |l| single.push(l));
@@ -1814,8 +1892,7 @@ mod tests {
             );
         }
         // The same through a whole run, single pass and repeated.
-        let cases = short_cases();
-        let (set_c, set_ab) = ([cases[0].0], [cases[3].0]);
+        let (set_c, set_ab) = tiny_sets();
         let fifo = Opts {
             wire: WireKind::Fifo,
             ..d
