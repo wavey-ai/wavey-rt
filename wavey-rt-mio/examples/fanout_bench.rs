@@ -1305,15 +1305,21 @@ struct ServerOpts {
     /// `--join-workers N` (default: one per shard, at most
     /// [`MAX_DEFAULT_JOIN_WORKERS`]): threads that do the key exchange for
     /// a viewer that re-keys (WVJN). They sleep while nobody does. `0` does
-    /// it in the shard loop, as it was.
+    /// it in the shard loop, as it was. What they buy is a shard turn
+    /// without a key exchange in it, not a measured gain for the viewers
+    /// that do not re-key: with 256 re-keying in one instant the delay of
+    /// 256 others was level with 0, 1 and 4 threads. One thread for many
+    /// shards is slower than none for the re-keying viewers (1,024 at once,
+    /// 8 shards: join p99 about 150 ms, against 50 ms with 0 or 4).
     join_workers: usize,
     /// `--uring-sock shared|connected` (server-uring; default `shared`):
     /// one unconnected socket per shard that names the viewer in every
     /// send and finds it by connection id on receive, or a connected
-    /// socket per viewer as server-mio has. Shared is the default because
-    /// it measured cheaper: less shard CPU in 21 of 28 interleaved pairs
-    /// (256 and 512 viewers, 4 shards, loopback, aarch64 VM), by 8% at
-    /// the median. See `shard_uring` for what each costs elsewhere.
+    /// socket per viewer as server-mio has. Shared needs fewer loop turns
+    /// and syscalls (1,024 viewers, 8 shards: 450k syscalls against 527k)
+    /// and one descriptor per shard. Shard CPU is level on x86-64 (Zen 3);
+    /// the 8% measured on an aarch64 VM did not show there. See
+    /// `shard_uring` for what each costs elsewhere.
     uring_shared_sock: bool,
     /// `--uring-batch-kb N` (server-uring; default 0): how many kB of
     /// trains a shard may build before it hands them to the kernel. With
@@ -1322,8 +1328,11 @@ struct ServerOpts {
     /// another viewer's to be encrypted. A larger value makes one
     /// `io_uring_enter` carry several viewers' trains (with 256 or more a
     /// turn has one syscall in all) and holds the first of them back until
-    /// the last is built: fewer syscalls for later delivery, so it is not
-    /// the default.
+    /// the last is built. At 1,024 viewers on Zen 3, loopback, 256 made 280k
+    /// syscalls of 450k; CPU was lower in most runs, inside their spread,
+    /// and no added wait showed. It is not the default because it can only
+    /// delay a datagram, never send it sooner, and no run on a real network
+    /// has shown yet that this costs nothing.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     uring_batch_kb: usize,
     /// `--uring-arena-kb N` (server-uring; default 256, the ring's own):
