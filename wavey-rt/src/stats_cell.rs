@@ -183,16 +183,22 @@ mod tests {
         assert_eq!(packed[19], (3 << 32) | 3);
     }
 
+    /// Three readers against a writer that publishes as fast as it can.
+    /// The writer goes on until every reader has taken a good number of
+    /// snapshots (on a loaded machine a reader may not even have started
+    /// when a fixed number of publications is over), and leaves the gap a
+    /// real writer leaves between publications, only much shorter.
     #[test]
     fn readers_never_see_a_torn_snapshot() {
+        const READS: u64 = 2_000;
         let cell = Arc::new(StatsCell::new());
         let stop = Arc::new(AtomicBool::new(false));
+        let reads: Arc<[AtomicU64; 3]> = Arc::new([const { AtomicU64::new(0) }; 3]);
         cell.publish(&stats(1));
         let readers: Vec<_> = (0..3)
-            .map(|_| {
-                let (cell, stop) = (cell.clone(), stop.clone());
+            .map(|r| {
+                let (cell, stop, reads) = (cell.clone(), stop.clone(), reads.clone());
                 std::thread::spawn(move || {
-                    let mut reads = 0u64;
                     while !stop.load(SeqCst) {
                         let got = cell.read().unwrap();
                         assert_eq!(
@@ -200,20 +206,32 @@ mod tests {
                             pack(&stats(got.wire_sent)),
                             "fields from two publications"
                         );
-                        reads += 1;
+                        reads[r].fetch_add(1, SeqCst);
                     }
-                    reads
                 })
             })
             .collect();
-        for n in 2..200_000u64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut n = 1u64;
+        while n < 200_000 || reads.iter().any(|r| r.load(SeqCst) < READS) {
+            n += 1;
             cell.publish(&stats(n));
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+            if n % 4_096 == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the readers made {reads:?} reads in {n} publications"
+                );
+                std::thread::yield_now();
+            }
         }
         stop.store(true, SeqCst);
         for r in readers {
-            assert!(r.join().unwrap() > 0);
+            r.join().expect("a reader saw a torn snapshot");
         }
-        assert_eq!(cell.read().unwrap().wire_sent, 199_999);
+        assert_eq!(cell.read().unwrap().wire_sent, n);
     }
 
     #[test]
