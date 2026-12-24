@@ -33,15 +33,21 @@
 //!   states, a round key, three sums, two temporaries and the byte-order mask
 //!   already take 15 of the 16 registers.
 //!
-//! With this the loop runs as fast on Zen 3 as the same instructions written
-//! down by hand in the ideal order: what is left is the cost of the AES rounds
-//! and the multiplications themselves.
+//! The compiler does not reach that ideal. Per 256 bytes sealed / opened, the
+//! `vaes-vpclmulqdq-avx2` loop makes 22 / 18 stores (retired, counted on Zen
+//! 3), 8 of them the output and 3 for the two opaque values (`fresh`, the turn
+//! count); the others put an AES state, a product or an operand on the stack
+//! and fetch it back. `aesni-avx` makes 38 / 42, of which 16 are output. What
+//! must not be put there is a copy of the key: neither a round key nor a power
+//! of the hash key was found in the dead stack after a call of any of the four
+//! kernels (nor of `neon-aes`). That is a property of the compiled code, not of this source; look
+//! again when the compiler changes.
 //!
 //! GHASH-domain register layout: the block with all 16 bytes reversed, i.e.
 //! `phi(a)` as a plain little-endian 128-bit integer (low limb in the low
 //! quadword). Carry-less products have the same layout.
 
-use super::gcm::{self, Backend, KeyData, Nonce, POLY, POWERS};
+use super::gcm::{self, fresh, Backend, KeyData, Nonce, POLY, POWERS};
 use core::arch::x86_64::*;
 
 /// `PSHUFB` mask that reverses the 16 bytes of a block.
@@ -339,18 +345,11 @@ unsafe fn round_key<S: Simd>(k: &KeyData, r: usize) -> S::V {
     unsafe { S::splat(_mm_loadu_si128(k.rk[r].as_ptr().cast())) }
 }
 
-/// The same key, behind a pointer the compiler knows nothing about; called
-/// once per chunk.
-///
-/// Without it the compiler sees that the key does not change from chunk to
-/// chunk, moves all of its loads out of the loop, runs out of registers, and
-/// ends up spilling AES states between rounds (on Zen 3 that made counter mode
-/// 1.4 times slower) and keeping copies of all round keys and key powers on
-/// the stack, where nothing wipes them. Loading a key where it is used costs
-/// nothing.
+/// The order of the loads before and after this is the order in the program.
+/// It is no instruction, and no cost by itself.
 #[inline(always)]
-fn fresh(k: &KeyData) -> &KeyData {
-    core::hint::black_box(k)
+fn step() {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// The partial sums of a GHASH group in Karatsuba form: products of the low
@@ -433,12 +432,24 @@ unsafe fn ghash_vectors<S: Simd>(k: &KeyData, y: __m128i, p: *const u8, count: u
             mid: z,
             hi: z,
         };
-        for j in 0..count {
+        // Eight vectors of one block come in two halves, the second hidden from
+        // the compiler, for the reason given in `stitched`. (With two blocks
+        // per vector the powers need no register of their own.)
+        let split = if S::LANES == 1 && count == 8 { 4 } else { count };
+        for j in 0..split {
             let mut x = S::shuffle(S::load(p.add(j * S::BYTES)), rev);
             if j == 0 {
                 x = S::xor(x, S::first(y));
             }
             mul_vector::<S>(&mut sums, x, k, count, j);
+        }
+        if split < count {
+            for pair in 2..core::hint::black_box(4usize) {
+                for j in [2 * pair, 2 * pair + 1] {
+                    let x = S::shuffle(S::load(p.add(j * S::BYTES)), rev);
+                    mul_vector::<S>(&mut sums, x, k, count, j);
+                }
+            }
         }
         S::fold(reduce::<S>(&sums))
     }
@@ -553,8 +564,9 @@ unsafe fn stitched<S: Simd>(
             hi: z,
         };
         macro_rules! round {
-            ($rk:expr) => {
-                let rk = $rk;
+            ($r:expr) => {
+                step();
+                let rk = round_key::<S>(k, $r);
                 for v in s.iter_mut() {
                     *v = S::aesenc(*v, rk);
                 }
@@ -562,30 +574,32 @@ unsafe fn stitched<S: Simd>(
         }
         macro_rules! hash {
             ($j:expr, $first:expr) => {
+                step();
                 let x = S::shuffle(S::load(held.add($j * S::BYTES)), rev);
                 mul_vector::<S>(&mut sums, S::xor(x, $first), k, 8, $j);
             };
         }
-        round!(round_key::<S>(k, 1));
+        round!(1);
         hash!(0, S::first(y));
-        round!(round_key::<S>(k, 2));
+        round!(2);
         hash!(1, z);
         // Rounds 3 to 8 and vectors 2 to 7, two of each per turn. The number of
         // turns is hidden from the compiler: in one straight piece of code it
-        // sorts the instructions into all of the AES and then all of the hash,
-        // and runs out of registers.
+        // adds the products up in a different order, for which it has to keep
+        // most of them until the end.
         for pair in 1..core::hint::black_box(4usize) {
-            round!(round_key::<S>(k, 2 * pair + 1));
+            round!(2 * pair + 1);
             hash!(2 * pair, z);
-            round!(round_key::<S>(k, 2 * pair + 2));
+            round!(2 * pair + 2);
             hash!(2 * pair + 1, z);
         }
-        round!(round_key::<S>(k, 9));
-        round!(round_key::<S>(k, 10));
+        round!(9);
+        round!(10);
         let y = reduce::<S>(&sums);
-        round!(round_key::<S>(k, 11));
-        round!(round_key::<S>(k, 12));
-        round!(round_key::<S>(k, 13));
+        round!(11);
+        round!(12);
+        round!(13);
+        step();
         last_round::<S>(k, &mut s, src, dst, 8);
         S::fold(y)
     }
@@ -728,6 +742,7 @@ macro_rules! block_methods {
             // SAFETY: register-only apart from the round keys. The last round
             // takes `key14 ^ data`, as in `last_round`.
             unsafe {
+                let k = fresh(k);
                 let mut s = *blocks;
                 let k0 = round_key::<Xmm>(k, 0);
                 for b in s.iter_mut().take(count) {

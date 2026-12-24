@@ -25,7 +25,7 @@
 //! products are like-lane multiplications too. Carry-less products are plain
 //! 128-bit integers: lane 0 low, lane 1 high.
 
-use super::gcm::{self, Backend, KeyData, Nonce, POLY, POWERS};
+use super::gcm::{self, fresh, Backend, KeyData, Nonce, POLY, POWERS};
 use core::arch::aarch64::*;
 
 /// Two `u64` lanes at the alignment of a vector register.
@@ -194,6 +194,10 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
     #[inline(always)]
     unsafe fn x_mul_acc(acc: &mut [uint8x16_t; 3], x: uint8x16_t, k: &KeyData, p: usize) {
         let i = POWERS - p;
+        // Every group ends with the powers 2 and 1. Without a new pointer here
+        // the compiler loads all of a group's powers at its start, and has to
+        // put the last ones on the stack until their turn.
+        let k = if p == 2 { fresh(k) } else { k };
         // SAFETY: the two loads read one `[u64; 2]` table entry each (index
         // checked by the slice access). Every entry is 16-byte aligned:
         // `KeyData` is, and `h` and `hsw` start at multiples of 16 (checked at
@@ -257,6 +261,7 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
         // last round is AESE with key 13, and key 14 is xored in at the end,
         // together with the data.
         unsafe {
+            let k = fresh(k);
             let mut s = *blocks;
             for rk in &k.rk[..13] {
                 let rk = vld1q_u8(rk.as_ptr());

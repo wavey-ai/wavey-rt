@@ -25,8 +25,13 @@
 //!   returns: an in-place open re-applies the keystream, which restores the
 //!   ciphertext bit for bit (what RustCrypto, which verifies before it
 //!   decrypts, leaves there), and an open into a separate buffer zeroes that
-//!   buffer. (Verifying first and decrypting second was tried with both halves
-//!   eight wide: it was a third slower at 1316 bytes on an Apple M4.)
+//!   buffer.
+//! * **A forged packet costs more than a genuine one**: it is hashed and
+//!   decrypted like any other, and in place also encrypted again, where
+//!   RustCrypto stops after the hash. For 1316 bytes opened in place on Zen 3
+//!   that is 3058 instructions with `vaes-vpclmulqdq-avx2`, 5691 with
+//!   `aesni-avx` and 6085 with `aesni`, against 3763 for RustCrypto: more only
+//!   on a CPU without VAES. (Genuine: 2046, 3824 and 4057, against 6866.)
 //! * **Short inputs and tails**: what is left after the last full chunk (and
 //!   that is the whole payload of a small packet) takes a 128-byte step where a
 //!   chunk is 256 bytes, a 64-byte step, and a last batch of at most 64 bytes
@@ -553,6 +558,19 @@ unsafe fn ctr_xor<B: Backend>(
     }
 }
 
+/// The same key, behind a pointer the compiler knows nothing about. Called once
+/// per batch of blocks.
+///
+/// Without it the compiler sees that the key does not change from batch to
+/// batch, moves the loads of the round keys and of the hash key's powers away
+/// from where they are used, runs out of registers, and keeps copies on the
+/// stack, where nothing wipes them. The price is one store and one load of the
+/// pointer, and a load of each round key per batch.
+#[inline(always)]
+pub(super) fn fresh(k: &KeyData) -> &KeyData {
+    core::hint::black_box(k)
+}
+
 /// Loads four blocks.
 ///
 /// # Safety
@@ -611,6 +629,7 @@ unsafe fn four_blocks<B: Backend, const OPEN: bool>(
         let data = load_four::<B>(src);
         let out = B::x_aes_xor::<4>(k, &ctrs, &data, 4);
         store_four::<B>(dst, &out);
+        let k = fresh(k);
         let mut acc = [B::x_zero(); 3];
         for i in 0..4 {
             let mut x = B::x_to_ghash(if OPEN { data[i] } else { out[i] });
@@ -676,6 +695,7 @@ unsafe fn last_blocks<B: Backend, const N: usize, const OPEN: bool>(
                 store_partial::<B>(dst.add(16 * i), out[i + 1], last);
             }
         }
+        let k = fresh(k);
         let mut acc = [zero; 3];
         for i in 0..N {
             let mut block = if OPEN { data[i + 1] } else { out[i + 1] };
