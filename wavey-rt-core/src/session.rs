@@ -1827,12 +1827,16 @@ impl Session {
         if !self.snd.is_init() || self.snd_first == self.snd_next_new {
             // Nothing sent is waiting: whatever is sent next is younger than
             // the floor until `now + floor`.
-            self.snd_reclaim_at_us = now_us + MIN_KEEP_US;
+            self.snd_reclaim_at_us = now_us.saturating_add(MIN_KEEP_US);
             return;
         }
         let srtt = self.rtt.srtt_us() as u64;
         let rttvar = self.rtt.rttvar_us() as u64;
-        let late_limit = self.cfg.latency_us + srtt / 4 + rttvar + 2_000;
+        // (`srtt` and `rttvar` are 32-bit values; only the latency can be huge.)
+        let late_limit = self
+            .cfg
+            .latency_us
+            .saturating_add(srtt / 4 + rttvar + 2_000);
         let echo = if self.rtt.is_measured() {
             2 * srtt + 4 * rttvar + 50_000
         } else {
@@ -1847,7 +1851,7 @@ impl Session {
             .max(echo);
         let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
         let free = self.snd_unqueued_prefix(in_window);
-        let mut next = now_us + MIN_KEEP_US;
+        let mut next = now_us.saturating_add(MIN_KEEP_US);
         let mut released = 0u32;
         while released < in_window {
             let idx = (self.snd_first as usize) & self.snd_mask;
@@ -1858,7 +1862,7 @@ impl Session {
                     break;
                 }
                 if released == free {
-                    next = now_us + QUEUED_RECHECK_US;
+                    next = now_us.saturating_add(QUEUED_RECHECK_US);
                     break;
                 }
                 if !slot.rexmitted() && slot.last_tx_us > 0 {

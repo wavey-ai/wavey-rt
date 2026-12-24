@@ -1594,3 +1594,38 @@ fn a_latency_set_after_the_first_send_turns_age_reclaim_on() {
     }
     assert_eq!(s.snd_first, floor);
 }
+
+#[test]
+fn the_age_gate_does_not_overflow_on_an_unbounded_latency_or_a_far_clock() {
+    // "No deadline" written as the largest latency: sends and timers past
+    // the 500 ms floor reach the age pass, which must not overflow (a panic
+    // in builds with overflow checks) and must release nothing.
+    let mut s = Session::new(SessionConfig {
+        latency_us: u64::MAX,
+        ..clear_cfg(256)
+    });
+    for (i, now) in [0u64, 600_000, 1_200_000, 60_000_000].into_iter().enumerate() {
+        s.on_timer(now);
+        s.send_frame(now, i as u32, Priority::Ref, &[1; 100]).unwrap();
+        drain(&mut s, now);
+    }
+    assert_eq!(window(&s), 4);
+    assert_eq!(s.snd_reclaim_at_us, u64::MAX, "the oldest packet never ages out");
+    // The pass itself at the end of the clock, with and without a window.
+    for latency_us in [120_000, u64::MAX - 1] {
+        let mut s = Session::new(SessionConfig {
+            latency_us,
+            ..clear_cfg(256)
+        });
+        s.ensure_snd_init();
+        s.reclaim_send_by_age(u64::MAX - 5);
+        assert_eq!(s.snd_reclaim_at_us, u64::MAX);
+        s.send_frame(1_000, 0, Priority::Ref, &[1; 100]).unwrap();
+        drain(&mut s, 1_000);
+        s.snd_tail_open = false;
+        s.snd_rexmit.push_back((u64::MAX, 0, Priority::Ref));
+        s.reclaim_send_by_age(u64::MAX - 5);
+        assert_eq!(window(&s), 1, "held by the queued retransmission");
+        assert_eq!(s.snd_reclaim_at_us, u64::MAX);
+    }
+}
