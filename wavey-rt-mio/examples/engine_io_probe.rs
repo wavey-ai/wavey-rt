@@ -417,6 +417,144 @@ fn run_lookup(args: &Args) {
     );
 }
 
+/// Join storm: `hellos` callers connect at once to a listener that also
+/// carries one established media session. Reports how long single
+/// `service()` passes of the listener took (the stall every established
+/// session sees) and the worst gap between two media deliveries.
+fn run_storm(args: &Args) {
+    let hellos: usize = args.get("hellos", 2_000);
+    let lpoll = Poll::new().unwrap();
+    let mut lst = Engine::bind_with(
+        lpoll.registry(),
+        Token(1),
+        "127.0.0.1:0".parse().unwrap(),
+        &engine_cfg(args),
+    )
+    .unwrap();
+    let cfg = SessionConfig {
+        ring_slots: 1_024,
+        delivery_mode: wavey_rt_core::DeliveryMode::Immediate,
+        ..session_cfg(args)
+    };
+    lst.set_listen_config(cfg.clone());
+    storm_setup(args, &mut lst, &lpoll);
+    let cpoll = Poll::new().unwrap();
+    let mut media = Engine::bind(
+        cpoll.registry(),
+        Token(2),
+        "127.0.0.1:0".parse().unwrap(),
+        false,
+    )
+    .unwrap();
+    // The established session.
+    let mid = media.connect(Instant::now(), lst.local_addr(), cfg.clone());
+    while !media.is_connected(mid) {
+        let now = Instant::now();
+        let _ = media.service(now);
+        let _ = lst.service(now);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    while lst.pop_accepted().is_some() {}
+    // The callers run on their own thread, as remote clients would: their
+    // key generation and decapsulation must not show up in the listener's
+    // timings.
+    let connected = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let caller_thread = {
+        let (connected, ready, cfg) = (connected.clone(), ready.clone(), cfg.clone());
+        let dst = lst.local_addr();
+        std::thread::spawn(move || {
+            let poll = Poll::new().unwrap();
+            let mut callers = Engine::bind(
+                poll.registry(),
+                Token(3),
+                "127.0.0.1:0".parse().unwrap(),
+                false,
+            )
+            .unwrap();
+            let mut io = Wait::new(&Args(Vec::new()), poll);
+            let keys: Vec<SessionConfig> = (0..hellos).map(|_| cfg.clone()).collect();
+            ready.wait();
+            let ids: Vec<u32> = keys
+                .into_iter()
+                .map(|c| callers.connect(Instant::now(), dst, c))
+                .collect();
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let _ = callers.service(Instant::now());
+                let n = ids.iter().filter(|&&id| callers.is_connected(id)).count();
+                connected.store(n, std::sync::atomic::Ordering::Relaxed);
+                if n == hellos || Instant::now() > end {
+                    break;
+                }
+                io.wait(&mut callers, Duration::from_millis(1));
+            }
+        })
+    };
+    ready.wait();
+    let unit = [0x33u8; 1_000];
+    let mut passes: Vec<u64> = Vec::new();
+    let (mut fid, mut delivered) = (0u32, 0u64);
+    let mut last_delivery = Instant::now();
+    let mut worst_gap = Duration::ZERO;
+    let start = Instant::now();
+    let mut lio = Wait::new(args, lpoll);
+    let load = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::Relaxed);
+    while load(&connected) < hellos && start.elapsed() < Duration::from_secs(30) {
+        let now = Instant::now();
+        let _ = media.send_unit(now, mid, fid, 0, 1, Priority::Ref, &unit);
+        fid += 1;
+        let _ = media.service(now);
+        let t = Instant::now();
+        let _ = lst.service(t);
+        passes.push(t.elapsed().as_nanos() as u64);
+        let now = Instant::now();
+        let before = delivered;
+        while lst.recv_any_with(now, |_, _, _| ()).is_some() {
+            delivered += 1;
+        }
+        if delivered != before {
+            worst_gap = worst_gap.max(now.duration_since(last_delivery));
+            last_delivery = now;
+        }
+        while lst.pop_accepted().is_some() {}
+        // One media unit every 200 us, or sooner when the listener has work.
+        let wait = lst
+            .next_timeout(Instant::now())
+            .unwrap_or(Duration::from_micros(200))
+            .min(Duration::from_micros(200));
+        lio.wait(&mut lst, wait);
+    }
+    let total = start.elapsed();
+    let connected = load(&connected);
+    let _ = caller_thread.join();
+    passes.sort_unstable();
+    let pct = |p: f64| passes[((passes.len() - 1) as f64 * p) as usize] as f64 / 1e3;
+    println!(
+        "STORM hellos={hellos} connected={connected} total_ms={} passes={} pass_us p50={:.1} p99={:.1} max={:.1} media_delivered={delivered} worst_media_gap_us={}",
+        total.as_millis(),
+        passes.len(),
+        pct(0.50),
+        pct(0.99),
+        pct(1.0),
+        worst_gap.as_micros(),
+    );
+}
+
+/// `budget=0` lifts the per-turn handshake budget (the behaviour before
+/// it existed); `worker=N` runs the key exchange on N worker threads.
+fn storm_setup(args: &Args, lst: &mut Engine, poll: &Poll) {
+    if args.get("budget", 1u8) == 0 {
+        lst.set_handshake_budget(u32::MAX, u32::MAX);
+    }
+    let threads: usize = args.get("worker", 0);
+    if threads != 0 {
+        let waker = std::sync::Arc::new(mio::Waker::new(poll.registry(), Token(9)).unwrap());
+        let worker = wavey_rt_mio::HandshakeWorker::spawn(threads, 1_024).unwrap();
+        lst.set_handshake_worker(&worker, waker);
+    }
+}
+
 fn main() {
     let (mode, args) = Args::parse();
     match mode.as_str() {
@@ -424,6 +562,7 @@ fn main() {
         "tx" => run_tx(&args),
         "turns" => run_turns(&args),
         "lookup" => run_lookup(&args),
+        "storm" => run_storm(&args),
         _ => eprintln!("usage: engine_io_probe rx|tx|turns key=value ..."),
     }
 }

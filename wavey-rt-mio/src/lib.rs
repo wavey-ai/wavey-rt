@@ -21,6 +21,9 @@ use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{
@@ -175,6 +178,19 @@ pub struct Engine {
     hello_index: HashMap<(SocketAddr, u32), HelloSlot>,
     /// Live sessions that are not callers (accepted or `add_session`).
     listener_sessions: usize,
+    /// First ClientHellos not yet turned into a session, by caller.
+    hello_pending: HashMap<HelloKey, HelloState>,
+    /// Arrival order of the `Queued` entries of `hello_pending`.
+    hello_fifo: VecDeque<HelloKey>,
+    /// Worker results taken from the inbox, not yet installed.
+    hello_done: VecDeque<HelloDone>,
+    hello_worker: Option<(HandshakeWorker, Arc<HelloInbox>)>,
+    /// The worker's inbox was busy this turn: come straight back.
+    hello_poll_again: bool,
+    hello_per_turn: u32,
+    hello_budget_us: u32,
+    hello_queue_cap: usize,
+    hello_stats: HelloStats,
     accepted: VecDeque<u32>,
     ready: VecDeque<usize>,
     deadlines: BTreeSet<(u64, usize)>,
@@ -194,6 +210,15 @@ pub struct Engine {
     rx_batch: Option<Box<batch::RecvBatch>>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct HelloStats {
+    accepted: u64,
+    deferred: u64,
+    offloaded: u64,
+    dropped: u64,
+    rejected: u64,
+}
+
 /// Value of `Engine::hello_index`: the lowest slot with this key, and how
 /// many live sessions share the key (more than one only for static
 /// pairings that reuse a peer address and peer id).
@@ -202,6 +227,122 @@ struct HelloSlot {
     slot: u32,
     count: u32,
 }
+
+/// Identity of a caller's handshake: its source address and the conn id it
+/// chose for itself. Retransmitted hellos carry the same pair.
+type HelloKey = (SocketAddr, u32);
+
+/// A validated first ClientHello waiting for its share of the budget.
+struct ParkedHello {
+    latency_us: u32,
+    echo_ts32: u32,
+    client_x: [u8; 32],
+    /// The caller's ML-KEM-768 key; `None` for a pre-shared-key hello.
+    ek: Option<Box<[u8; MLKEM768_EK_LEN]>>,
+}
+
+enum HelloState {
+    /// Waiting in `hello_fifo` for this thread.
+    Queued(ParkedHello),
+    /// With the worker thread since `since_us`; the reply echoes the newest
+    /// timestamp seen.
+    InFlight {
+        latency_us: u32,
+        echo_ts32: u32,
+        since_us: u64,
+    },
+}
+
+/// Server half of the hybrid key exchange, as the worker returns it.
+type Encapsulated = ([u8; 32], Box<[u8; MLKEM768_CT_LEN]>, wavey_rt_core::SessionCrypto);
+
+struct HelloJob {
+    key: HelloKey,
+    client_x: [u8; 32],
+    ek: Box<[u8; MLKEM768_EK_LEN]>,
+    reply: Arc<HelloInbox>,
+}
+
+struct HelloDone {
+    key: HelloKey,
+    /// `None`: the caller's key material was rejected.
+    result: Option<Encapsulated>,
+}
+
+/// Where the worker leaves results for one engine. The key material in a
+/// queued result is zeroized when it is dropped (`SessionCrypto`'s `Drop`),
+/// used or not.
+struct HelloInbox {
+    done: Mutex<Vec<HelloDone>>,
+    /// Set by the worker after a push; the engine checks it once per turn
+    /// and takes the lock only when it is set.
+    ready: AtomicBool,
+    waker: Arc<mio::Waker>,
+}
+
+/// A pool of threads that run the post-quantum key exchange of incoming
+/// ClientHellos (X25519 and ML-KEM-768 encapsulation), so a listener's I/O
+/// thread only validates, queues and later installs the session.
+///
+/// One worker can serve any number of engines: clone it and attach it with
+/// [`Engine::set_handshake_worker`]. The threads exit when the last clone
+/// and the last attached engine are gone.
+#[derive(Clone)]
+pub struct HandshakeWorker {
+    jobs: SyncSender<HelloJob>,
+}
+
+impl std::fmt::Debug for HandshakeWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HandshakeWorker")
+    }
+}
+
+impl HandshakeWorker {
+    /// Starts `threads` worker threads (at least one) behind a bounded
+    /// queue of `queue` jobs. An engine never blocks on that queue: when it
+    /// is full the hello is handled on the I/O thread under the budget.
+    pub fn spawn(threads: usize, queue: usize) -> io::Result<Self> {
+        let (jobs, rx) = sync_channel::<HelloJob>(queue.max(1));
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..threads.max(1) {
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new()
+                .name(format!("wavey-rt-hs-{i}"))
+                .spawn(move || Self::run(&rx))?;
+        }
+        Ok(Self { jobs })
+    }
+
+    fn run(rx: &Mutex<Receiver<HelloJob>>) {
+        loop {
+            // The lock is held only while waiting for the next job.
+            let job = match rx.lock() {
+                Ok(guard) => guard.recv(),
+                Err(_) => return,
+            };
+            let Ok(job) = job else {
+                return;
+            };
+            let result = hybrid_encapsulate(&job.client_x, &job.ek, None)
+                .map(|(srv_x, ct, crypto)| (srv_x, Box::new(ct), crypto));
+            if let Ok(mut done) = job.reply.done.lock() {
+                done.push(HelloDone {
+                    key: job.key,
+                    result,
+                });
+            }
+            // One wake per batch of results, not one per result.
+            if !job.reply.ready.swap(true, Ordering::AcqRel) {
+                let _ = job.reply.waker.wake();
+            }
+        }
+    }
+}
+
+/// A hello the worker has held this long is taken back by the I/O thread
+/// when its caller retries (the pool is gone or far behind).
+const HELLO_WORKER_PATIENCE_US: u64 = 1_000_000;
 
 /// Outbox owner of datagrams that belong to no session slot (handshakes).
 const NO_OWNER: usize = usize::MAX;
@@ -224,6 +365,21 @@ pub struct EngineConfig {
     /// option changes). Ignored where the kernel lacks it. A path that
     /// rejects a train falls back to plain datagrams by itself.
     pub gso: bool,
+    /// Most new sessions a listener sets up per [`Engine::service`] call.
+    /// Further ClientHellos wait in a bounded queue and are taken up on the
+    /// following turns, after that turn's media. Default 8; `u32::MAX`
+    /// removes the limit.
+    pub handshakes_per_turn: u32,
+    /// Time limit (microseconds) for handshake work in one `service` call,
+    /// checked between handshakes: a turn starts no new handshake once this
+    /// much has been spent, so established sessions wait at most this long
+    /// plus one handshake. Default 250; `u32::MAX` removes the limit.
+    pub handshake_budget_us: u32,
+    /// Most ClientHellos waiting (queued or with the handshake worker) at
+    /// once. A hello that arrives when the queue is full is dropped and the
+    /// caller's 50 ms retry takes its place later. Default 1,024 (about
+    /// 1.3 KB each while queued).
+    pub handshake_queue: usize,
 }
 
 impl Default for EngineConfig {
@@ -231,6 +387,9 @@ impl Default for EngineConfig {
         Self {
             reuse_port: false,
             gso: true,
+            handshakes_per_turn: 8,
+            handshake_budget_us: 250,
+            handshake_queue: 1_024,
         }
     }
 }
@@ -259,6 +418,19 @@ pub struct EngineStats {
     pub gso_rejects: u64,
     /// True while the engine still builds GSO trains.
     pub gso_active: bool,
+    /// Listener sessions created from a ClientHello.
+    pub hello_accepted: u64,
+    /// `service` calls that ended with handshake work left for the next
+    /// turn because the per-turn budget was spent.
+    pub hello_deferred: u64,
+    /// ClientHellos handed to the handshake worker thread.
+    pub hello_offloaded: u64,
+    /// ClientHellos dropped because the waiting queue was full.
+    pub hello_dropped: u64,
+    /// ClientHellos whose key material was rejected.
+    pub hello_rejected: u64,
+    /// ClientHellos waiting right now (queued or with the worker).
+    pub hello_pending: u64,
 }
 
 const HELLO_LEN: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
@@ -452,6 +624,15 @@ impl Engine {
             overrides: HashMap::new(),
             hello_index: HashMap::new(),
             listener_sessions: 0,
+            hello_pending: HashMap::new(),
+            hello_fifo: VecDeque::new(),
+            hello_done: VecDeque::new(),
+            hello_worker: None,
+            hello_poll_again: false,
+            hello_per_turn: config.handshakes_per_turn.max(1),
+            hello_budget_us: config.handshake_budget_us,
+            hello_queue_cap: config.handshake_queue.max(1),
+            hello_stats: HelloStats::default(),
             accepted: VecDeque::new(),
             ready: VecDeque::new(),
             deadlines: BTreeSet::new(),
@@ -547,7 +728,37 @@ impl Engine {
             gso_segments: tx.gso_segments,
             gso_rejects: tx.gso_rejects,
             gso_active: self.sender.gso(),
+            hello_accepted: self.hello_stats.accepted,
+            hello_deferred: self.hello_stats.deferred,
+            hello_offloaded: self.hello_stats.offloaded,
+            hello_dropped: self.hello_stats.dropped,
+            hello_rejected: self.hello_stats.rejected,
+            hello_pending: self.hello_pending.len() as u64,
         }
+    }
+
+    /// Runs the key exchange of incoming post-quantum ClientHellos on
+    /// `worker`'s threads instead of this engine's I/O thread.
+    ///
+    /// `waker` must wake the poll loop that calls [`service`](Self::service)
+    /// for this engine: the worker fires it when results are ready and the
+    /// next `service` call installs the sessions and sends the ServerHellos.
+    /// Messages on the wire are the same as without a worker. Hellos the
+    /// worker has no room for are handled on this thread under the
+    /// per-turn budget ([`EngineConfig::handshakes_per_turn`]).
+    pub fn set_handshake_worker(&mut self, worker: &HandshakeWorker, waker: Arc<mio::Waker>) {
+        let inbox = Arc::new(HelloInbox {
+            done: Mutex::new(Vec::new()),
+            ready: AtomicBool::new(false),
+            waker,
+        });
+        self.hello_worker = Some((worker.clone(), inbox));
+    }
+
+    /// Changes the per-turn handshake budget (see [`EngineConfig`]).
+    pub fn set_handshake_budget(&mut self, per_turn: u32, budget_us: u32) {
+        self.hello_per_turn = per_turn.max(1);
+        self.hello_budget_us = budget_us;
     }
 
     #[inline]
@@ -1014,6 +1225,231 @@ impl Engine {
         }
     }
 
+    /// Takes in a validated first ClientHello. Nothing expensive happens
+    /// here: the hello waits for `run_handshakes`, which runs after this
+    /// turn's media, or goes to the worker thread.
+    fn park_hello(
+        &mut self,
+        now_us: u64,
+        key: HelloKey,
+        hs: &HandshakePayload,
+        echo_ts32: u32,
+        ek: Option<&[u8]>,
+    ) {
+        let mut offload = true;
+        match self.hello_pending.get_mut(&key) {
+            // A retransmit of a hello that is still waiting: the newer copy
+            // replaces the older one and keeps its place in the queue.
+            Some(HelloState::Queued(p)) => {
+                p.latency_us = hs.latency_us;
+                p.echo_ts32 = echo_ts32;
+                p.client_x = hs.pubkey;
+                if let (Some(dst), Some(src)) = (p.ek.as_mut(), ek) {
+                    dst.copy_from_slice(src);
+                }
+                return;
+            }
+            Some(HelloState::InFlight {
+                latency_us,
+                echo_ts32: ts,
+                since_us,
+            }) => {
+                if now_us.saturating_sub(*since_us) < HELLO_WORKER_PATIENCE_US {
+                    *latency_us = hs.latency_us;
+                    *ts = echo_ts32;
+                    return;
+                }
+                // The worker never answered: do this one here. A late
+                // result finds no in-flight entry and is discarded.
+                self.hello_pending.remove(&key);
+                offload = false;
+            }
+            None => {}
+        }
+        // One upstream only: the first caller to arrive holds the place
+        // while its handshake is pending.
+        if self.single_listener && (self.listener_sessions != 0 || !self.hello_pending.is_empty())
+        {
+            return;
+        }
+        if self.hello_pending.len() >= self.hello_queue_cap {
+            self.hello_stats.dropped += 1;
+            return;
+        }
+        let mut ek = ek.map(|src| {
+            let mut b = Box::new([0u8; MLKEM768_EK_LEN]);
+            b.copy_from_slice(src);
+            b
+        });
+        if let (true, Some((worker, inbox))) = (offload && ek.is_some(), self.hello_worker.as_ref())
+        {
+            match worker.jobs.try_send(HelloJob {
+                key,
+                client_x: hs.pubkey,
+                ek: ek.take().expect("checked above"),
+                reply: Arc::clone(inbox),
+            }) {
+                Ok(()) => {
+                    self.hello_stats.offloaded += 1;
+                    self.hello_pending.insert(
+                        key,
+                        HelloState::InFlight {
+                            latency_us: hs.latency_us,
+                            echo_ts32,
+                            since_us: now_us,
+                        },
+                    );
+                    return;
+                }
+                // No room (or no threads left): this thread does it.
+                Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
+                    ek = Some(job.ek);
+                }
+            }
+        }
+        self.hello_pending.insert(
+            key,
+            HelloState::Queued(ParkedHello {
+                latency_us: hs.latency_us,
+                echo_ts32,
+                client_x: hs.pubkey,
+                ek,
+            }),
+        );
+        self.hello_fifo.push_back(key);
+    }
+
+    /// Installs the session for a ClientHello whose key exchange (if any) is
+    /// done and queues its ServerHello. Cheap: no public-key work.
+    fn accept_hello(
+        &mut self,
+        now_us: u64,
+        key: HelloKey,
+        latency_us: u32,
+        echo_ts32: u32,
+        pqc: Option<Encapsulated>,
+    ) {
+        let (from, peer_conn_id) = key;
+        // The listener may have changed while the hello waited.
+        let Some(template) = self.listen_cfg.as_ref() else {
+            return;
+        };
+        if template.crypto.is_none() != pqc.is_some()
+            || self.hello_index.contains_key(&key)
+            || (self.single_listener && self.listener_sessions != 0)
+        {
+            return;
+        }
+        let mut cfg = template.clone();
+        let (idx, id) = self.alloc_slot(from);
+        cfg.local_conn_id = id;
+        cfg.peer_conn_id = peer_conn_id;
+        cfg.latency_us = cfg
+            .latency_us
+            .max(latency_us as u64)
+            .min(u32::MAX as u64);
+        let server_pqc = if let Some((srv_x, ct, crypto)) = pqc {
+            cfg.crypto = Some(crypto);
+            let buf = server_hello_pqc(&cfg, echo_ts32, &srv_x, &ct);
+            self.queue_hello(now_us, from, &buf);
+            Some((srv_x, ct))
+        } else {
+            let buf = hello(&cfg, HandshakeKind::ServerHello, echo_ts32);
+            self.queue_hello(now_us, from, &buf);
+            None
+        };
+        let mut sess = Session::new(cfg);
+        sess.paths_mut().add_or_update(0, from, now_us);
+        sess.warm_up();
+        let e = &mut self.slots[idx];
+        e.local_id = id;
+        e.peer_id = peer_conn_id;
+        e.connected = true;
+        e.is_caller = false;
+        e.server_pqc = server_pqc;
+        e.session = Some(sess);
+        self.index_listener(idx);
+        self.accepted.push_back(id);
+        self.hello_stats.accepted += 1;
+    }
+
+    /// Handshake work for this turn, after the turn's media: worker results
+    /// first (cheap), then queued hellos, until the count or time budget is
+    /// spent. Whatever remains makes `next_timeout` return zero.
+    fn run_handshakes(&mut self, now_us: u64) {
+        self.hello_poll_again = false;
+        if let Some((_, inbox)) = self.hello_worker.as_ref() {
+            if inbox.ready.swap(false, Ordering::AcqRel) {
+                // Never wait for a worker that is mid-push: look again on
+                // the next turn instead.
+                match inbox.done.try_lock() {
+                    Ok(mut done) => self.hello_done.extend(done.drain(..)),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        inbox.ready.store(true, Ordering::Release);
+                        self.hello_poll_again = true;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {}
+                }
+            }
+        }
+        if self.hello_done.is_empty() && self.hello_fifo.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let budget = Duration::from_micros(self.hello_budget_us.into());
+        let mut n = 0u32;
+        loop {
+            if n >= self.hello_per_turn || (n != 0 && started.elapsed() >= budget) {
+                self.hello_stats.deferred +=
+                    u64::from(!(self.hello_done.is_empty() && self.hello_fifo.is_empty()));
+                break;
+            }
+            if let Some(done) = self.hello_done.pop_front() {
+                let Some(HelloState::InFlight {
+                    latency_us,
+                    echo_ts32,
+                    ..
+                }) = self.hello_pending.get(&done.key)
+                else {
+                    // Taken back by this thread, or already answered.
+                    continue;
+                };
+                let (latency_us, echo_ts32) = (*latency_us, *echo_ts32);
+                self.hello_pending.remove(&done.key);
+                match done.result {
+                    Some(pqc) => {
+                        self.accept_hello(now_us, done.key, latency_us, echo_ts32, Some(pqc));
+                    }
+                    None => self.hello_stats.rejected += 1,
+                }
+            } else if let Some(key) = self.hello_fifo.pop_front() {
+                let Some(HelloState::Queued(p)) = self.hello_pending.remove(&key) else {
+                    continue;
+                };
+                let pqc = match p.ek.as_deref() {
+                    Some(ek) => match hybrid_encapsulate(&p.client_x, ek, None) {
+                        Some((srv_x, ct, crypto)) => Some((srv_x, Box::new(ct), crypto)),
+                        None => {
+                            self.hello_stats.rejected += 1;
+                            n += 1;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                self.accept_hello(now_us, key, p.latency_us, p.echo_ts32, pqc);
+            } else {
+                break;
+            }
+            n += 1;
+        }
+        if self.hello_fifo.is_empty() && self.hello_fifo.capacity() > 256 {
+            // Give the storm's queue memory back.
+            self.hello_fifo = VecDeque::new();
+            self.hello_pending.shrink_to(64);
+        }
+    }
+
     fn handle_incoming_dgram(&mut self, now_us: u64, from: SocketAddr, data: &mut [u8]) {
         let Some(common) = CommonHeader::decode(data) else {
             return;
@@ -1070,51 +1506,9 @@ impl Engine {
                         }
                         return;
                     }
-                    if self.single_listener && self.listener_sessions != 0 {
-                        return;
-                    }
-                    let mut cfg = cfg.clone();
-                    let pqc_res = if is_pqc {
-                        let ek: &[u8; MLKEM768_EK_LEN] = data
-                            [HELLO_LEN..HELLO_LEN + MLKEM768_EK_LEN]
-                            .try_into()
-                            .unwrap();
-                        let Some(res) = hybrid_encapsulate(&hs.pubkey, ek, None) else {
-                            return;
-                        };
-                        Some(res)
-                    } else {
-                        None
-                    };
-                    let (idx, id) = self.alloc_slot(from);
-                    cfg.local_conn_id = id;
-                    cfg.peer_conn_id = hs.peer_conn_id;
-                    cfg.latency_us = cfg
-                        .latency_us
-                        .max(hs.latency_us as u64)
-                        .min(u32::MAX as u64);
-                    let server_pqc = if let Some((srv_x, ct, crypto)) = pqc_res {
-                        cfg.crypto = Some(crypto);
-                        let buf = server_hello_pqc(&cfg, common.timestamp_us, &srv_x, &ct);
-                        self.queue_hello(now_us, from, &buf);
-                        Some((srv_x, Box::new(ct)))
-                    } else {
-                        let buf = hello(&cfg, HandshakeKind::ServerHello, common.timestamp_us);
-                        self.queue_hello(now_us, from, &buf);
-                        None
-                    };
-                    let mut sess = Session::new(cfg);
-                    sess.paths_mut().add_or_update(0, from, now_us);
-                    sess.warm_up();
-                    let e = &mut self.slots[idx];
-                    e.local_id = id;
-                    e.peer_id = hs.peer_conn_id;
-                    e.connected = true;
-                    e.is_caller = false;
-                    e.server_pqc = server_pqc;
-                    e.session = Some(sess);
-                    self.index_listener(idx);
-                    self.accepted.push_back(id);
+                    let key = (from, hs.peer_conn_id);
+                    let ek = is_pqc.then(|| &data[HELLO_LEN..HELLO_LEN + MLKEM768_EK_LEN]);
+                    self.park_hello(now_us, key, &hs, common.timestamp_us, ek);
                 }
                 HandshakeKind::ServerHello => {
                     let Some(idx) = self.slot_of(common.conn_id) else {
@@ -1247,6 +1641,12 @@ impl Engine {
         if !self.blocked && !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
         }
+        // 4. Handshakes last, under their budget: this turn's media and
+        // feedback are already on the wire.
+        self.run_handshakes(now_us);
+        if !self.blocked && !self.outbox.is_empty() {
+            self.flush_pending(now_us)?;
+        }
         Ok(())
     }
 
@@ -1353,7 +1753,11 @@ impl Engine {
 
     /// The earliest actionable deadline across the socket.
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
-        if self.read_again {
+        if self.read_again
+            || self.hello_poll_again
+            || !self.hello_fifo.is_empty()
+            || !self.hello_done.is_empty()
+        {
             return Some(Duration::ZERO);
         }
         let t = self.now_us(now);
