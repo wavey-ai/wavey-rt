@@ -306,6 +306,10 @@ def main() -> None:
     ap.add_argument("--tag", default="iter5-shootout")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--blood-uring", type=int, default=1)
+    ap.add_argument(
+        "--rust-io", choices=["auto", "uring", "epoll"], default=base.RUST_IO or None,
+        help="Datapath of the Rust harness (default: the binary decides, i.e. auto)",
+    )
     ap.add_argument("--only", default="", help="Comma-separated case keys to run")
     args = ap.parse_args()
 
@@ -313,6 +317,7 @@ def main() -> None:
     lon, fra, new = ips["lon-tx"], ips["fra-mid"], ips["new-rx"]
     only = {x.strip() for x in args.only.split(",") if x.strip()}
     bu = args.blood_uring
+    base.RUST_IO = args.rust_io or ""
 
     # Ordered benchmark cases: (key, label, runner_fn(impl))
     cases = [
@@ -388,6 +393,7 @@ def main() -> None:
         "tag": args.tag,
         "reps": args.reps,
         "blood_uring": bu,
+        "rust_io": args.rust_io or "auto",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "nodes": ips,
         "summaries": summaries,

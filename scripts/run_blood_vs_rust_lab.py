@@ -6,6 +6,9 @@ Runs interleaved Rust vs Blood benchmarks across our 3 dedicated-CPU Linode node
 with symmetric tc netem impairments (strictly filtered to lab peer IPs, never SSH),
 measuring delivery completeness, bad frames, RLNC recovery, jitter/recovery p50/p95/p99,
 wire overhead %, process CPU ms, and RSS MB.
+
+The Rust harness picks its datapath itself (io_uring where the kernel allows
+it, else epoll). Set WRT_RUST_IO=epoll or WRT_RUST_IO=uring to pin it.
 """
 from __future__ import annotations
 
@@ -89,8 +92,23 @@ def parse_json_line(text: str) -> dict:
     return {"raw": text[-400:]}
 
 
+# Datapath of the Rust harness (wan_bench --io). Empty: the binary decides
+# (auto: io_uring where the kernel allows it, else epoll; it prints its
+# choice on stderr). "epoll" or "uring" pin it for every Rust process of
+# the run, through the binary's WAN_BENCH_IO variable, so the command
+# lines below stay as they are. Set with WRT_RUST_IO, or --rust-io where a
+# script has options.
+RUST_IO = os.environ.get("WRT_RUST_IO", "")
+
+
 def bin_for(impl: str) -> str:
-    return "/opt/wrt/blood_bin" if impl == "blood" else "/opt/wrt/rust_wan"
+    if impl == "blood":
+        return "/opt/wrt/blood_bin"
+    if RUST_IO:
+        if RUST_IO not in ("auto", "uring", "epoll"):
+            raise SystemExit(f"WRT_RUST_IO / --rust-io must be auto, uring or epoll, not {RUST_IO!r}")
+        return f"env WAN_BENCH_IO={RUST_IO} /opt/wrt/rust_wan"
+    return "/opt/wrt/rust_wan"
 
 
 def run_1hop(

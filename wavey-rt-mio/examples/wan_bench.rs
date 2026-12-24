@@ -4,10 +4,22 @@
 //! 100% wire-compatible and AES-256-GCM-compatible with `wavey-rt-blood/wan_lab.blood`.
 //!
 //! Every loop drives `wavey_rt_core::Session` directly and is written once,
-//! over a datapath ([`Io`]): `recvmmsg(64)` / `sendmmsg(64)` / `sendmsg` +
-//! `UDP_SEGMENT` control message on Linux, one call per datagram elsewhere,
-//! with a single-syscall wait ([`wavey_rt_mio::Waiter`]) whose readiness
-//! report decides whether a socket is read at all.
+//! generic over its datapath ([`Io`]):
+//!
+//! * `--io uring` (Linux): [`wavey_rt_mio::uring::Ring`]. Multishot receive
+//!   into provided buffers, sends written in place into the ring's arena
+//!   (`SEND`, or `SENDMSG` with an inline `UDP_SEGMENT` for GSO trains), and
+//!   one `io_uring_enter` per loop turn that submits the sends and waits for
+//!   the next datagram or deadline.
+//! * `--io epoll` (and every other system): `recvmmsg(64)` / `sendmmsg(64)` /
+//!   `sendmsg` + `UDP_SEGMENT` control message on Linux, one call per
+//!   datagram elsewhere, with a single-syscall wait ([`wavey_rt_mio::Waiter`])
+//!   whose readiness report decides whether a socket is read at all.
+//! * `--io auto` (default): the ring when [`wavey_rt_mio::uring::probe`] says
+//!   it works here, else the epoll path. The choice is printed on stderr; the
+//!   JSON line on stdout is the same for both. Without `--io`, the
+//!   environment variable `WAN_BENCH_IO` picks (for scripts that cannot
+//!   change a command line).
 
 use mio::{Events, Interest, Poll, Token};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -171,6 +183,9 @@ struct IoCounters {
 /// turns. A loop turn is `drain` (what arrived), the sessions' work with
 /// `send_with` for every datagram or train they produce, then `wait`.
 trait Io {
+    /// Name printed on stderr.
+    const NAME: &'static str;
+
     /// Adds a socket and returns its token (0, 1, ... in the order added).
     /// A `connected` socket receives without source addresses.
     fn add(&mut self, sock: mio::net::UdpSocket, connected: bool) -> usize;
@@ -492,6 +507,12 @@ impl PollIo {
 }
 
 impl Io for PollIo {
+    const NAME: &'static str = if cfg!(target_os = "linux") {
+        "epoll"
+    } else {
+        "poll"
+    };
+
     fn add(&mut self, mut sock: mio::net::UdpSocket, connected: bool) -> usize {
         let tok = self.socks.len();
         self.poll
@@ -674,6 +695,284 @@ impl Io for PollIo {
     fn counters(&self) -> IoCounters {
         self.c
     }
+}
+
+/// The `io_uring` datapath: one [`wavey_rt_mio::uring::Ring`] per loop.
+///
+/// Receives are multishot into the ring's provided buffers and reach the
+/// sessions from there (decrypted in place, no copy into a harness buffer).
+/// Sends are written by `Session::poll_transmit` straight into the ring's
+/// arena and leave in the `io_uring_enter` that also waits for the next
+/// datagram or deadline, so a turn is one system call. The one exception
+/// keeps the first datagrams of a burst from waiting for the rest of it,
+/// and a burst from reaching the receiver's socket buffer all at once: a
+/// finished batch of `KICK_PKTS` datagrams or more, or 64 single ones, is
+/// submitted before anything else is built (the epoll path sends each
+/// train and each 64 datagrams as it completes them).
+#[cfg(target_os = "linux")]
+struct UringIo {
+    ring: wavey_rt_mio::uring::Ring,
+    ids: Vec<wavey_rt_mio::uring::SockId>,
+    /// The ring holds its own descriptors; these keep the harness's.
+    socks: Vec<mio::net::UdpSocket>,
+    /// Datagrams queued since the last submit.
+    unsub: usize,
+    kicked: bool,
+    blocked: bool,
+    /// Largest datagram sent (to turn a failed train's bytes into packets).
+    max_dgram: usize,
+    c: IoCounters,
+}
+
+/// Queued datagrams that count as a finished batch for [`UringIo`]: a full
+/// pacing quantum or GSO train. Fewer (a feedback datagram per stream, the
+/// tail of a frame) ride with whatever is built next, or with the wait.
+#[cfg(target_os = "linux")]
+const KICK_PKTS: usize = 32;
+
+#[cfg(target_os = "linux")]
+impl UringIo {
+    fn new() -> std::io::Result<Self> {
+        let ring = wavey_rt_mio::uring::Ring::new(&wavey_rt_mio::uring::Config::default())?;
+        Ok(Self {
+            ring,
+            ids: Vec::new(),
+            socks: Vec::new(),
+            unsub: 0,
+            kicked: false,
+            blocked: false,
+            max_dgram: 1,
+            c: IoCounters::default(),
+        })
+    }
+
+    fn submit_now(&mut self) {
+        let _ = self.ring.submit();
+        self.unsub = 0;
+        self.kicked = false;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Io for UringIo {
+    const NAME: &'static str = "uring";
+
+    fn add(&mut self, sock: mio::net::UdpSocket, connected: bool) -> usize {
+        let tok = self.ids.len();
+        let id = self
+            .ring
+            .register_socket(&sock, tok as u64)
+            .expect("uring: register socket");
+        if connected {
+            self.ring.arm_recv(id).expect("uring: arm recv");
+        } else {
+            self.ring.arm_recv_from(id).expect("uring: arm recvmsg");
+        }
+        self.ids.push(id);
+        self.socks.push(sock);
+        tok
+    }
+
+    fn drain<F>(&mut self, now: Instant, _restamp: bool, max: usize, mut f: F)
+    where
+        F: FnMut(Instant, usize, Option<SocketAddr>, &mut [u8]),
+    {
+        use wavey_rt_mio::uring::Event;
+        // Every completion here was posted by the `io_uring_enter` that
+        // ended before `now` was read, so `now` is not earlier than any
+        // arrival: no further clock read.
+        let mut cq = self.ring.completions();
+        let mut n = 0usize;
+        while n < max {
+            match cq.next() {
+                Some(Event::Recv {
+                    token, addr, data, ..
+                }) => {
+                    f(now, token as usize, addr, data);
+                    n += 1;
+                }
+                Some(Event::SendError { bytes, .. }) => {
+                    self.blocked = true;
+                    self.c.send_errors += 1;
+                    let bytes = bytes as usize;
+                    self.c.wire_bytes = self.c.wire_bytes.saturating_sub(bytes as u64);
+                    self.c.wire_pkts = self
+                        .c
+                        .wire_pkts
+                        .saturating_sub(bytes.div_ceil(self.max_dgram) as u64);
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+
+    fn send_with<F>(&mut self, tok: usize, to: Option<SocketAddr>, cap: usize, fill: F) -> bool
+    where
+        F: FnOnce(&mut [u8]) -> (usize, usize),
+    {
+        // A finished batch, or as many single datagrams as the epoll path
+        // puts in one `sendmmsg`, leaves before anything more is built.
+        if self.kicked || self.unsub >= MAX_GSO_SEGS {
+            self.submit_now();
+        }
+        let id = self.ids[tok];
+        let train = cap > DGRAM_CAP;
+        let mut fill = Some(fill);
+        // Back-pressure (arena, submission queue or slots full) clears with
+        // a submit; the second attempt then starts from an empty arena.
+        for _ in 0..3 {
+            let res = if train {
+                self.ring.reserve(id, to, cap)
+            } else {
+                self.ring.reserve_datagram(id, to, cap)
+            };
+            match res {
+                Ok(mut buf) => {
+                    let Some(fill) = fill.take() else { return false };
+                    let (len, seg) = fill(&mut buf[..]);
+                    if len == 0 {
+                        return true;
+                    }
+                    let pkts = if seg != 0 && len > seg {
+                        len.div_ceil(seg)
+                    } else {
+                        1
+                    };
+                    let queued = if pkts > 1 {
+                        buf.commit_gso(len, seg)
+                    } else {
+                        buf.commit(len)
+                    };
+                    if queued.is_err() {
+                        self.c.send_errors += 1;
+                        return false;
+                    }
+                    self.max_dgram = self.max_dgram.max(if pkts > 1 { seg } else { len });
+                    self.c.wire_pkts += pkts as u64;
+                    self.c.wire_bytes += len as u64;
+                    self.unsub += pkts;
+                    return true;
+                }
+                Err(e) if e.is_backpressure() => self.submit_now(),
+                Err(_) => break,
+            }
+        }
+        self.c.send_errors += 1;
+        false
+    }
+
+    #[inline]
+    fn kick(&mut self) {
+        if self.unsub >= KICK_PKTS {
+            self.kicked = true;
+        }
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        // Submits every queued send and waits for one completion (a
+        // datagram, a send error) or the deadline, in one system call.
+        let _ = self.ring.submit_and_wait(1, Some(timeout));
+        self.unsub = 0;
+        self.kicked = false;
+        self.blocked = false;
+    }
+
+    #[inline]
+    fn blocked(&self) -> bool {
+        self.blocked
+    }
+
+    fn counters(&self) -> IoCounters {
+        self.c
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IoKind {
+    Poll,
+    #[cfg(target_os = "linux")]
+    Uring,
+}
+
+/// The datapath asked for: `--io`, else a non-empty `WAN_BENCH_IO`
+/// (`from_env`), else `auto`.
+fn wanted_io(args: &[String], from_env: Option<&str>) -> String {
+    let def = from_env.filter(|v| !v.is_empty()).unwrap_or("auto");
+    arg_str(args, "--io", def)
+}
+
+/// Reads `--io auto|uring|epoll` (default: the `WAN_BENCH_IO` environment
+/// variable, else `auto`) and says on stderr what the run uses.
+fn choose_io(args: &[String], role: &str) -> IoKind {
+    let want = wanted_io(args, env::var("WAN_BENCH_IO").ok().as_deref());
+    let kind = match want.as_str() {
+        "epoll" | "poll" => IoKind::Poll,
+        "auto" | "uring" => {
+            #[cfg(target_os = "linux")]
+            match wavey_rt_mio::uring::probe() {
+                Ok(_) => IoKind::Uring,
+                Err(e) => {
+                    if want == "uring" {
+                        eprintln!("wan_bench {role}: io_uring is not usable here ({e})");
+                    }
+                    IoKind::Poll
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            IoKind::Poll
+        }
+        other => {
+            eprintln!("wan_bench {role}: unknown --io {other} (auto, uring or epoll)");
+            std::process::exit(2);
+        }
+    };
+    let name = match kind {
+        IoKind::Poll => PollIo::NAME,
+        #[cfg(target_os = "linux")]
+        IoKind::Uring => UringIo::NAME,
+    };
+    eprintln!("wan_bench {role}: io={name}");
+    kind
+}
+
+/// A datapath of the chosen kind for the calling thread.
+enum AnyIo {
+    Poll(Box<PollIo>),
+    #[cfg(target_os = "linux")]
+    Uring(Box<UringIo>),
+}
+
+fn make_io(kind: IoKind) -> AnyIo {
+    match kind {
+        IoKind::Poll => AnyIo::Poll(Box::new(PollIo::new())),
+        #[cfg(target_os = "linux")]
+        IoKind::Uring => match UringIo::new() {
+            Ok(io) => AnyIo::Uring(Box::new(io)),
+            Err(e) => {
+                eprintln!("wan_bench: io_uring ring failed ({e}); this thread uses epoll");
+                AnyIo::Poll(Box::new(PollIo::new()))
+            }
+        },
+    }
+}
+
+/// Runs `$body` with `$io` bound to the datapath inside `$any`, compiled
+/// once per datapath type (no dynamic dispatch on the hot path).
+macro_rules! with_io {
+    ($any:expr, $io:ident => $body:expr) => {
+        match $any {
+            AnyIo::Poll(mut boxed) => {
+                let $io = &mut *boxed;
+                $body
+            }
+            #[cfg(target_os = "linux")]
+            AnyIo::Uring(mut boxed) => {
+                let $io = &mut *boxed;
+                $body
+            }
+        }
+    };
 }
 
 /// A datagram that did not fit the train it was produced for (it is longer
@@ -1015,6 +1314,7 @@ fn run_tx(args: &[String]) -> String {
     if dests.is_empty() {
         return "{\"error\":\"invalid --dest\"}".to_string();
     }
+    let kind = choose_io(args, "wan-tx");
 
     let n_dests = dests.len();
     let frame_interval_us = 1_000_000 / fps;
@@ -1071,9 +1371,10 @@ fn run_tx(args: &[String]) -> String {
     };
     let cpu0 = read_proc_cpu_ms();
     let t0 = Instant::now();
-    let mut io = PollIo::new();
-    let next_fid = tx_loop(&mut io, socks, &mut sessions, &mut frame_payload, &plan);
-    let io_c = io.counters();
+    let (next_fid, io_c) = with_io!(make_io(kind), io => {
+        let fid = tx_loop(io, socks, &mut sessions, &mut frame_payload, &plan);
+        (fid, io.counters())
+    });
 
     let wall_s = t0.elapsed().as_secs_f64();
     let cpu_ms = read_proc_cpu_ms() - cpu0;
@@ -1190,6 +1491,7 @@ fn run_rx(args: &[String]) -> String {
     let encrypt = arg_u64(args, "--encrypt", 0) != 0;
     let conn_id = arg_u64(args, "--conn-id", 2) as u32;
     let peer_id = arg_u64(args, "--peer-id", 1) as u32;
+    let kind = choose_io(args, "wan-rx");
 
     let listen_addr: SocketAddr = listen_str.parse().expect("listen addr");
     let total_frames = (secs * fps) as usize;
@@ -1242,7 +1544,7 @@ fn run_rx(args: &[String]) -> String {
             max_run: Duration::from_secs(secs + 6),
         };
         (delivered_pkts, bad_stamps) =
-            rx_loop(&mut PollIo::new(), sock, &mut rx, &mut log, &run);
+            with_io!(make_io(kind), io => rx_loop(io, sock, &mut rx, &mut log, &run));
         cpu_ms = read_proc_cpu_ms() - cpu0;
     }
 
@@ -1362,6 +1664,7 @@ fn run_relay(args: &[String]) -> String {
     let rtt_out_ms = arg_u64(args, "--rtt-out-ms", 0);
     let encrypt = arg_u64(args, "--encrypt", 0) != 0;
     let gso = arg_u64(args, "--gso", 0) != 0 && cfg!(target_os = "linux");
+    let kind = choose_io(args, "wan-relay");
 
     let mut sock_in = bind_udp(listen_addr);
     let sock_out = bind_udp("0.0.0.0:0".parse().unwrap());
@@ -1421,14 +1724,9 @@ fn run_relay(args: &[String]) -> String {
             max_run: Duration::from_secs(secs + 8),
             gso,
         };
-        forwarded = relay_loop(
-            &mut PollIo::new(),
-            sock_in,
-            sock_out,
-            &mut in_sess,
-            &mut out_sess,
-            &run,
-        );
+        forwarded = with_io!(make_io(kind), io => {
+            relay_loop(io, sock_in, sock_out, &mut in_sess, &mut out_sess, &run)
+        });
         cpu_ms = read_proc_cpu_ms() - cpu0;
     }
 
@@ -1629,6 +1927,7 @@ fn run_swarm_tx(args: &[String]) -> String {
     let encrypt = arg_u64(args, "--encrypt", 1) != 0;
     let gso = arg_u64(args, "--gso", 0) != 0 && cfg!(target_os = "linux");
     let conn_offset = arg_u64(args, "--conn-offset", 0) as usize;
+    let kind = choose_io(args, "wan-swarm-tx");
 
     let mut groups = Vec::new();
     for raw in dests_str.split(',') {
@@ -1709,9 +2008,10 @@ fn run_swarm_tx(args: &[String]) -> String {
                     });
                 }
 
-                let mut io = PollIo::new();
-                swarm_tx_loop(&mut io, socks, &mut tx_groups, &mut frame_payload, plan, conn_offset);
-                let io_c = io.counters();
+                let io_c = with_io!(make_io(kind), io => {
+                    swarm_tx_loop(io, socks, &mut tx_groups, &mut frame_payload, plan, conn_offset);
+                    io.counters()
+                });
 
                 let mut res = SwarmTxRes {
                     wire_pkts: io_c.wire_pkts,
@@ -1875,6 +2175,7 @@ fn run_swarm_rx(args: &[String]) -> String {
     let mode = parse_mode(&arg_str(args, "--mode", "tsbpd"));
     let fec = parse_fec(&arg_str(args, "--fec", "adaptive"));
     let encrypt = arg_u64(args, "--encrypt", 1) != 0;
+    let kind = choose_io(args, "wan-swarm-rx");
 
     let total_frames = (secs * fps) as usize;
     let frame_bytes = ((rate_mbps * 1_000_000.0 / 8.0) / fps as f64).round() as usize;
@@ -1925,8 +2226,9 @@ fn run_swarm_rx(args: &[String]) -> String {
                     .map(|_| FrameLog::new(total_frames, expected_frags_default))
                     .collect();
 
-                let bad_stamps =
-                    swarm_rx_loop(&mut PollIo::new(), sock, &mut sessions, &mut logs, run);
+                let bad_stamps = with_io!(make_io(kind), io => {
+                    swarm_rx_loop(io, sock, &mut sessions, &mut logs, run)
+                });
 
                 let mut frames_ok = 0u64;
                 let mut jitters = Vec::with_capacity(per_w * total_frames);
@@ -1977,7 +2279,7 @@ fn run(cmd: &str, args: &[String]) -> Option<String> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: wan_bench <wan-tx|wan-rx|wan-relay|wan-swarm-tx|wan-swarm-rx> [flags...]");
+        eprintln!("usage: wan_bench <wan-tx|wan-rx|wan-relay|wan-swarm-tx|wan-swarm-rx> [--io auto|uring|epoll] [flags...]");
         std::process::exit(2);
     }
     match run(&args[1], &args[2..]) {
@@ -2006,6 +2308,7 @@ mod tests {
     }
 
     impl Io for MockIo {
+        const NAME: &'static str = "mock";
         fn add(&mut self, _sock: mio::net::UdpSocket, _connected: bool) -> usize {
             0
         }
@@ -2288,6 +2591,94 @@ mod tests {
         assert_complete(&got, 1000);
     }
 
+    /// `None` where io_uring is not usable (seccomp, old kernel): the
+    /// harness then runs on the epoll path, which the tests above cover.
+    #[cfg(target_os = "linux")]
+    fn uring_io() -> Option<UringIo> {
+        if wavey_rt_mio::uring::probe().is_err() {
+            eprintln!("io_uring not usable here: uring datapath not exercised");
+            return None;
+        }
+        Some(UringIo::new().expect("ring"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uring_datapath_delivers_every_datagram() {
+        for trains in [false, true] {
+            let (Some(mut tx), Some(mut rx)) = (uring_io(), uring_io()) else {
+                return;
+            };
+            let (a, b) = pair();
+            tx.add(a, true);
+            rx.add(b, true);
+            let got = roundtrip(&mut tx, &mut rx, 1500, trains);
+            assert_complete(&got, 1500);
+            assert_eq!(tx.counters().send_errors, 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uring_and_epoll_datapaths_interoperate() {
+        let (Some(mut tx), mut rx) = (uring_io(), PollIo::new()) else {
+            return;
+        };
+        let (a, b) = pair();
+        tx.add(a, true);
+        rx.add(b, true);
+        assert_complete(&roundtrip(&mut tx, &mut rx, 600, true), 600);
+
+        let (mut tx, Some(mut rx)) = (PollIo::new(), uring_io()) else {
+            return;
+        };
+        let (a, b) = pair();
+        tx.add(a, true);
+        rx.add(b, true);
+        assert_complete(&roundtrip(&mut tx, &mut rx, 600, false), 600);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uring_datapath_reports_sources_on_unconnected_sockets() {
+        let (Some(mut tx), Some(mut rx)) = (uring_io(), uring_io()) else {
+            return;
+        };
+        let a = bind_udp("127.0.0.1:0".parse().unwrap());
+        let b = bind_udp("127.0.0.1:0".parse().unwrap());
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        tx.add(a, false);
+        rx.add(b, false);
+        // More single datagrams than one submit may hold back.
+        for i in 0..200u8 {
+            assert!(tx.send_with(0, Some(b_addr), DGRAM_CAP, |buf| {
+                buf[..3].fill(i);
+                (3, 0)
+            }));
+            assert!(tx.unsub <= MAX_GSO_SEGS);
+        }
+        tx.wait(Duration::ZERO);
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while got.len() < 200 && Instant::now() < deadline {
+            rx.wait(Duration::from_millis(2));
+            rx.drain(Instant::now(), false, 64, |_, _, peer, d| {
+                assert_eq!(peer, Some(a_addr));
+                got.push(d.to_vec());
+            });
+        }
+        assert_eq!(got, (0..200u8).map(|i| vec![i; 3]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_command_line_picks_the_datapath_before_the_environment() {
+        assert_eq!(wanted_io(&argv("--gso 1"), None), "auto");
+        assert_eq!(wanted_io(&argv("--gso 1"), Some("")), "auto");
+        assert_eq!(wanted_io(&argv("--gso 1"), Some("epoll")), "epoll");
+        assert_eq!(wanted_io(&argv("--io uring --gso 1"), Some("epoll")), "uring");
+        assert_eq!(wanted_io(&argv("--gso 1 --io epoll"), None), "epoll");
+    }
+
     // ---- whole runs over loopback ------------------------------------------
 
     /// `n` consecutive UDP ports that were free a moment ago, below the
@@ -2316,8 +2707,13 @@ mod tests {
         rest[..end].parse().unwrap_or_else(|_| panic!("{key} in {json}"))
     }
 
-    /// The datapaths to exercise here.
+    /// The datapaths to exercise here: the portable one, and the ring where
+    /// it works.
     fn io_names() -> Vec<&'static str> {
+        #[cfg(target_os = "linux")]
+        if wavey_rt_mio::uring::probe().is_ok() {
+            return vec!["epoll", "uring"];
+        }
         vec!["epoll"]
     }
 
