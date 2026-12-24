@@ -83,7 +83,10 @@
 //! loop can take [`Ring::completions`] between them at no extra syscall
 //! and keep the wait of a datagram that arrives mid-batch to one arena's
 //! worth of sends instead of the whole batch (`uring_udp_bench fanout`,
-//! `+reap`: ACK p99 871 us against 1,795 us without, epoll 1,552 us).
+//! `+reap`). What the ring adds here is that the mid-batch look is free;
+//! an epoll loop can look too, at a syscall per look, so the p99 that
+//! `+reap` gains over the bench's epoll loop (which does not look) is not
+//! a ring-against-epoll figure.
 //!
 //! # Lifetimes
 //!
@@ -342,12 +345,16 @@ pub struct Config {
     /// Bytes of send memory usable between two submits; when it is full
     /// the next send reports [`PushError::ArenaFull`] (submit, retry). This
     /// is the cap on how much data waits in user space before the kernel
-    /// reads it, and it should stay inside the core's L2 cache: with the
-    /// cache contended, a shard that queued a whole 2.7 MB frame before
-    /// submitting spent 1.5 times as long on the frame as one submitting
-    /// every 256 KiB, and one submitting every 1 MiB 1.2 times; with the
-    /// machine idle all three took the same time (`uring_udp_bench fanout`,
-    /// `+aN`). A send must fit: its bytes plus 96.
+    /// reads it, and it should stay inside the core's L2 cache. Measured
+    /// with `uring_udp_bench fanout` `+aN` on a VM whose CPUs were
+    /// oversubscribed three times over (9 runs, median frame time): a
+    /// shard that queued a whole 2.7 MB frame before submitting took
+    /// 2,290 us per frame, one submitting every 1 MiB 1,635 us, every
+    /// 256 KiB 1,497 us, every 128 KiB 1,488 us (at 1.10 syscalls per
+    /// turn against 1.05). At the fastest run of each, and in an earlier
+    /// series on a quiet machine, 256 KiB and 1 MiB are level: the default
+    /// costs nothing there and helps when the cache is contended. A send
+    /// must fit: its bytes plus 96.
     pub send_arena_bytes: usize,
     /// `msghdr`/`iovec`/`cmsg` slots for GSO sends between two submits
     /// (one per train; plain datagrams need none).
@@ -522,7 +529,9 @@ pub enum Event<'a> {
     /// `resent` says whether the refused train itself was queued again as
     /// plain datagrams; it is, unless the kernel would take no more
     /// submissions at that moment (completion queue backlog), in which
-    /// case the train is lost and `resent` is false. Reported once per refused
+    /// case the train is lost and `resent` is false. A re-sent train
+    /// leaves in the same submit but after the rest of its batch, so
+    /// later datagrams of that batch overtake it. Reported once per refused
     /// train of the batch that met the refusal; refused probes later on
     /// are silent.
     GsoDisabled {
