@@ -644,10 +644,44 @@ fn parse_aud_groups(
     out
 }
 
+/// The answer to a viewer's last re-key, kept in case the viewer asks again.
+/// A viewer repeats its WVJN after 80 ms without an answer, so at a round
+/// trip above that (or behind a busy server) the repeat arrives when the new
+/// session is already in place. It must get the same WVJA again (the first
+/// may have been lost): a second key exchange would give the server keys the
+/// viewer never takes, because it has used the first WVJA and ignores the
+/// next, and it could read nothing until its next re-key.
+struct JoinAnswer {
+    client_x: [u8; 32],
+    wvja: [u8; CHURN_ACK_LEN],
+}
+
+impl JoinAnswer {
+    fn new(client_x: &[u8; 32], viewer_id: usize, srv_x: &[u8; 32], ct: &[u8; MLKEM768_CT_LEN]) -> Box<Self> {
+        let mut a = Box::new(Self { client_x: *client_x, wvja: [0; CHURN_ACK_LEN] });
+        a.wvja[0..4].copy_from_slice(&CHURN_ACK_MAGIC);
+        a.wvja[4..8].copy_from_slice(&(viewer_id as u32).to_le_bytes());
+        a.wvja[8..40].copy_from_slice(srv_x);
+        a.wvja[40..40 + MLKEM768_CT_LEN].copy_from_slice(ct);
+        a
+    }
+
+    /// Whether the WVJN `d` asks for what this answers. The key names the
+    /// request: a viewer makes a new pair for every re-key.
+    #[inline]
+    fn answers(&self, d: &[u8]) -> bool {
+        d[8..40] == self.client_x
+    }
+}
+
+/// server-tokio's re-key, in the viewer's task. Returns whether the session
+/// was replaced (not for a repeat, which only gets its WVJA again).
+#[allow(clippy::too_many_arguments)]
 fn handle_churn_join_server(
     dgram: &[u8],
     v: &ViewerSpec,
     sess: &mut Session,
+    answered: &mut Option<Box<JoinAnswer>>,
     ring_slots: usize,
     fec_win: u16,
     mode: DeliveryMode,
@@ -658,6 +692,10 @@ fn handle_churn_join_server(
     if dgram.len() < CHURN_JOIN_LEN || dgram[0..4] != CHURN_JOIN_MAGIC {
         return false;
     }
+    if let Some(a) = answered.as_ref().filter(|a| a.answers(dgram)) {
+        let _ = send_fd_gso(fd, &a.wvja, 0, 1);
+        return false;
+    }
     let client_x: [u8; 32] = dgram[8..40].try_into().unwrap();
     let client_ek: [u8; MLKEM768_EK_LEN] = dgram[40..40 + MLKEM768_EK_LEN].try_into().unwrap();
     let Some((srv_x, ct, new_crypto)) = hybrid_encapsulate(&client_x, &client_ek, None) else {
@@ -665,12 +703,8 @@ fn handle_churn_join_server(
     };
     let crypto_opt = if encrypt { Some(new_crypto) } else { None };
     *sess = make_viewer_session(v, ring_slots, fec_win, mode, fec, crypto_opt);
-    let mut ack = vec![0u8; CHURN_ACK_LEN];
-    ack[0..4].copy_from_slice(&CHURN_ACK_MAGIC);
-    ack[4..8].copy_from_slice(&(v.id as u32).to_le_bytes());
-    ack[8..40].copy_from_slice(&srv_x);
-    ack[40..40 + MLKEM768_CT_LEN].copy_from_slice(&ct);
-    let _ = send_fd_gso(fd, &ack, 0, 1);
+    let a = answered.insert(JoinAnswer::new(&client_x, v.id, &srv_x, &ct));
+    let _ = send_fd_gso(fd, &a.wvja, 0, 1);
     true
 }
 
@@ -886,6 +920,9 @@ fn run_aud_rx(args: &[String]) -> String {
                 // Churn state per local viewer
                 let mut next_churn_us = vec![u64::MAX; n];
                 let mut pending_kp: Vec<Option<(HybridKeypair, u64, u64)>> = (0..n).map(|_| None).collect();
+                // The server's key in the last WVJA used: the same message
+                // again answers a repeated WVJN, not the next one.
+                let mut used_srv_x = vec![[0u8; 32]; n];
                 let mut churn_joins = 0u64;
                 let mut join_lats_us = Vec::new();
 
@@ -931,8 +968,12 @@ fn run_aud_rx(args: &[String]) -> String {
                                 Ok((len, peer)) if len > 0 => {
                                     peers[k] = Some(peer);
                                     if len >= CHURN_ACK_LEN && rx_buf[0..4] == CHURN_ACK_MAGIC {
+                                        let srv_x: [u8; 32] = rx_buf[8..40].try_into().unwrap();
+                                        if srv_x == used_srv_x[k] {
+                                            continue;
+                                        }
                                         if let Some((kp, start_us, _)) = pending_kp[k].take() {
-                                            let srv_x: [u8; 32] = rx_buf[8..40].try_into().unwrap();
+                                            used_srv_x[k] = srv_x;
                                             let ct: [u8; MLKEM768_CT_LEN] = rx_buf[40..40 + MLKEM768_CT_LEN].try_into().unwrap();
                                             if let Some(new_c) = kp.decapsulate(&srv_x, &ct, None) {
                                                 let crypto_opt = if encrypt { Some(new_c) } else { None };
@@ -1256,6 +1297,9 @@ struct ShardOut {
     /// (the viewer asks again after 80 ms). It has a slot per viewer, so
     /// anything but 0 is a bug.
     joins_refused: u64,
+    /// Repeats of a re-key that was already answered: the viewer got its
+    /// WVJA again.
+    joins_repeated: u64,
     /// server-uring: submits in the middle of a turn: trains handed to
     /// the kernel as soon as they were built (`--uring-batch-kb`).
     mid_submits: u64,
@@ -1311,6 +1355,10 @@ struct ShardState {
     join_pending: Vec<bool>,
     /// Finished key exchanges waiting to be installed.
     joins_done: Vec<JoinDone>,
+    /// The answer to each viewer's last re-key, for its repeats.
+    answered: Vec<Option<Box<JoinAnswer>>>,
+    /// Viewers to send their `answered` WVJA this turn.
+    answers_due: Vec<usize>,
     out: ShardOut,
 }
 
@@ -1340,6 +1388,8 @@ impl ShardState {
             staged_c: Vec::with_capacity(o.contribs),
             join_pending: vec![false; n],
             joins_done: Vec::new(),
+            answered: (0..n).map(|_| None).collect(),
+            answers_due: Vec::new(),
             out: ShardOut::default(),
         }
     }
@@ -1426,12 +1476,19 @@ impl ShardState {
     /// ML-KEM-768, 55-150 µs) is the join workers' job, so the viewers of
     /// this shard do not wait behind it; the old session keeps serving the
     /// viewer until the new one is installed. A repeat of a request that is
-    /// still with the workers buys no second key exchange. The queue has a
+    /// still with the workers buys no second key exchange, and neither does
+    /// a repeat of the last one answered: that gets the same WVJA again and
+    /// the session stays as it is (see [`JoinAnswer`]). The queue has a
     /// slot per viewer and a viewer has one request in it at most, so all of
     /// them may ask at once. Without workers the exchange runs here, as it
     /// used to, and is installed in the same turn.
     fn request_join(&mut self, w: usize, k: usize, d: &[u8], join_tx: Option<&JoinTx>, o: &ServerOpts) {
         if self.join_pending[k] {
+            return;
+        }
+        if self.answered[k].as_ref().is_some_and(|a| a.answers(d)) {
+            self.out.joins_repeated += 1;
+            self.answers_due.push(k);
             return;
         }
         let job = JoinJob {
@@ -1451,20 +1508,27 @@ impl ShardState {
     }
 
     /// Puts a finished key exchange in place: a new session with the new
-    /// keys replaces the viewer's old one. Returns the viewer and the WVJA
-    /// to send it.
+    /// keys replaces the viewer's old one, and the viewer is due its WVJA
+    /// (`answers_due`).
     ///
     /// The session is built and the old one freed here, not by the worker:
     /// together that is about 3 µs, and the memory of the session freed at
     /// one join is what the next one is built in. Sessions built by one
     /// thread and freed by another would leave the shard's own memory unused
     /// (measured: 71 MB against 42 MB with 1,024 viewers re-keying).
-    fn install_join(&mut self, d: JoinDone, o: &ServerOpts) -> Option<(usize, Box<[u8; CHURN_ACK_LEN]>)> {
+    fn install_join(&mut self, d: JoinDone, o: &ServerOpts) {
         self.join_pending[d.k] = false;
-        let (crypto, ack) = d.res?;
+        let Some((crypto, answer)) = d.res else { return };
         self.sessions[d.k] = make_viewer_session(&self.specs[d.k], o.ring_slots, o.fec_win, o.mode, o.fec, crypto);
+        self.answered[d.k] = Some(answer);
+        self.answers_due.push(d.k);
         self.out.handshakes += 1;
-        Some((d.k, ack))
+    }
+
+    /// The next viewer that is due a WVJA, and the message.
+    fn next_answer(&mut self) -> Option<(usize, &[u8])> {
+        let k = self.answers_due.pop()?;
+        Some((k, &self.answered[k].as_ref()?.wvja))
     }
 
     /// Queues every staged batch of contributor `c` on viewer `k`.
@@ -1649,9 +1713,10 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
             st.joins_done.push(d);
         }
         while let Some(d) = st.joins_done.pop() {
-            if let Some((k, ack)) = st.install_join(d, o) {
-                let _ = flusher.send_datagram(socks[k].as_raw_fd(), &ack[..]);
-            }
+            st.install_join(d, o);
+        }
+        while let Some((k, wvja)) = st.next_answer() {
+            let _ = flusher.send_datagram(socks[k].as_raw_fd(), wvja);
         }
 
         // 3. Batches from ingest: per viewer, queue and send in one go. The
@@ -2064,9 +2129,10 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
             st.joins_done.push(d);
         }
         while let Some(d) = st.joins_done.pop() {
-            if let Some((k, ack)) = st.install_join(d, o) {
-                rf.send_datagram(&mut ring, socks.ids[k], socks.addrs[k], &ack[..]);
-            }
+            st.install_join(d, o);
+        }
+        while let Some((k, wvja)) = st.next_answer() {
+            rf.send_datagram(&mut ring, socks.ids[k], socks.addrs[k], wvja);
         }
 
         // 3. Batches from ingest: per viewer, queue and build its trains.
@@ -2137,7 +2203,7 @@ type JoinTx = mpsc::SyncSender<Box<JoinJob>>;
 /// no result if the request was not a valid key.
 struct JoinDone {
     k: usize,
-    res: Option<(Option<SessionCrypto>, Box<[u8; CHURN_ACK_LEN]>)>,
+    res: Option<(Option<SessionCrypto>, Box<JoinAnswer>)>,
 }
 
 /// The server side of a re-key: encapsulate to the viewer's keys and write
@@ -2146,12 +2212,8 @@ fn do_join(job: &JoinJob, encrypt: bool) -> JoinDone {
     let Some((srv_x, ct, new_crypto)) = hybrid_encapsulate(&job.client_x, &job.client_ek, None) else {
         return JoinDone { k: job.k, res: None };
     };
-    let mut ack = Box::new([0u8; CHURN_ACK_LEN]);
-    ack[0..4].copy_from_slice(&CHURN_ACK_MAGIC);
-    ack[4..8].copy_from_slice(&(job.viewer_id as u32).to_le_bytes());
-    ack[8..40].copy_from_slice(&srv_x);
-    ack[40..40 + MLKEM768_CT_LEN].copy_from_slice(&ct);
-    JoinDone { k: job.k, res: Some((encrypt.then_some(new_crypto), ack)) }
+    let answer = JoinAnswer::new(&job.client_x, job.viewer_id, &srv_x, &ct);
+    JoinDone { k: job.k, res: Some((encrypt.then_some(new_crypto), answer)) }
 }
 
 /// The join workers' side of the queues.
@@ -2612,6 +2674,7 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
         tot.enq_full += so.enq_full;
         tot.send_errors += so.send_errors;
         tot.joins_refused += so.joins_refused;
+        tot.joins_repeated += so.joins_repeated;
         tot.mid_submits += so.mid_submits;
         tot.full_submits += so.full_submits;
         tot.rx_unknown += so.rx_unknown;
@@ -2632,7 +2695,7 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
     // The first fields are the line the lab has always parsed; the counters
     // after `per_worker_cpu_ms` are additions.
     format!(
-        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{}}}",
+        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"joins_repeated\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{}}}",
         o.shard_mode,
         o.contribs,
         o.workers,
@@ -2652,6 +2715,7 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
         tot.send_errors,
         o.join_workers,
         tot.joins_refused,
+        tot.joins_repeated,
         tot.mid_submits,
         tot.full_submits,
         tot.rx_unknown
@@ -2808,6 +2872,7 @@ fn run_server_tokio(args: &[String]) -> String {
                 let sock = tokio::net::UdpSocket::from_std(std_s).expect("tokio viewer sock");
                 let crypto = make_viewer_crypto(v.id, true, encrypt);
                 let mut sess = make_viewer_session(&v, ring_slots, fec_win, mode, fec, crypto);
+                let mut answered = None;
                 let mut flusher = GsoFlusher::new();
                 let mut fb_buf = [0u8; MAX_DATAGRAM_LEN];
                 let mut local_wp = 0u64;
@@ -2860,7 +2925,7 @@ fn run_server_tokio(args: &[String]) -> String {
                             let cur_us = t0.elapsed().as_micros() as u64;
                             let fd = sock.as_raw_fd();
                             if len >= CHURN_JOIN_LEN && fb_buf[0..4] == CHURN_JOIN_MAGIC {
-                                if handle_churn_join_server(&fb_buf[..len], &v, &mut sess, ring_slots, fec_win, mode, fec, encrypt, fd) {
+                                if handle_churn_join_server(&fb_buf[..len], &v, &mut sess, &mut answered, ring_slots, fec_win, mode, fec, encrypt, fd) {
                                     local_hs += 1;
                                     bcast_rx = bcast_tx_clone.subscribe();
                                 }
@@ -2872,7 +2937,7 @@ fn run_server_tokio(args: &[String]) -> String {
                             local_wb += wb;
                             while let Ok(n2) = sock.try_recv(&mut fb_buf) {
                                 if n2 >= CHURN_JOIN_LEN && fb_buf[0..4] == CHURN_JOIN_MAGIC {
-                                    if handle_churn_join_server(&fb_buf[..n2], &v, &mut sess, ring_slots, fec_win, mode, fec, encrypt, fd) {
+                                    if handle_churn_join_server(&fb_buf[..n2], &v, &mut sess, &mut answered, ring_slots, fec_win, mode, fec, encrypt, fd) {
                                         local_hs += 1;
                                         bcast_rx = bcast_tx_clone.subscribe();
                                     }
@@ -3190,11 +3255,12 @@ mod tests {
         let job = rx.try_recv().expect("one job queued");
         assert!(rx.try_recv().is_err(), "and only one");
         assert_eq!((job.shard, job.k, job.viewer_id), (0, 3, 3));
-        let (k, ack) = st.install_join(do_join(&job, o.encrypt), &o).expect("a valid key");
-        assert_eq!(k, 3);
+        st.install_join(do_join(&job, o.encrypt), &o);
         assert!(!st.join_pending[3]);
         assert_eq!(st.out.handshakes, 1);
-        let mut viewer = viewer_session_from(3, &kp, &ack[..]);
+        let (k, wvja) = st.next_answer().expect("a WVJA to send");
+        assert_eq!(k, 3);
+        let mut viewer = viewer_session_from(3, &kp, wvja);
         assert_eq!(units_read(&mut st.sessions[3], &mut viewer, 1_000, 20), 20);
 
         // A request that is not a valid key leaves the session alone and
@@ -3204,9 +3270,83 @@ mod tests {
         st.request_join(0, 5, &bad, None, &o); // no workers: done in place
         let done = st.joins_done.pop().expect("done in place");
         assert!(done.res.is_none());
-        assert!(st.install_join(done, &o).is_none());
+        st.install_join(done, &o);
+        assert!(st.next_answer().is_none());
         assert!(!st.join_pending[5]);
         assert_eq!(st.out.handshakes, 1);
+    }
+
+    /// The viewer's 80 ms repeat of a WVJN reaches the shard after the
+    /// session was replaced (a round trip above 80 ms, a busy server, a
+    /// lost WVJA): it gets the same WVJA again, byte for byte, and the
+    /// session it already uses stays. The next re-key, with a new key, is a
+    /// new exchange.
+    #[test]
+    fn a_repeated_rekey_gets_the_same_answer_and_keeps_the_session() {
+        let (o, viewers) = parse_server_opts(&argv("--contribs 2 --aud-groups 127.0.0.1:30000:6:2:80".into()), "striped");
+        let mut st = ShardState::new(viewers, &o);
+        let kp = HybridKeypair::generate();
+        let d = join_datagram(3, &kp);
+        let install = |st: &mut ShardState| while let Some(done) = st.joins_done.pop() { st.install_join(done, &o) };
+        st.request_join(0, 3, &d, None, &o);
+        install(&mut st);
+        let (_, wvja) = st.next_answer().expect("a WVJA");
+        let first = wvja.to_vec();
+        let mut viewer = viewer_session_from(3, &kp, &first);
+        assert_eq!(units_read(&mut st.sessions[3], &mut viewer, 1_000, 10), 10);
+
+        st.request_join(0, 3, &d, None, &o);
+        assert!(st.joins_done.is_empty(), "no second key exchange");
+        let (k, again) = st.next_answer().expect("the WVJA again");
+        assert_eq!((k, again), (3, &first[..]));
+        assert!(st.next_answer().is_none());
+        assert_eq!((st.out.handshakes, st.out.joins_repeated), (1, 1));
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        for i in 10..60u32 {
+            let now = 10_000 + i as u64 * 100;
+            st.sessions[3].try_send_unit(now, i, 0, 1, Priority::Idr, &[7u8; 500]).unwrap();
+            while let Some((_, n)) = st.sessions[3].poll_transmit(now, &mut buf) {
+                viewer.on_datagram(now, &mut buf[..n]);
+            }
+            assert_eq!(viewer.recv_packet_with(now, |pkt, _| pkt.frame_id), Some(i), "the viewer still reads");
+        }
+
+        let kp2 = HybridKeypair::generate();
+        st.request_join(0, 3, &join_datagram(3, &kp2), None, &o);
+        install(&mut st);
+        let (_, wvja) = st.next_answer().expect("a WVJA");
+        let mut viewer = viewer_session_from(3, &kp2, wvja);
+        assert_eq!(st.out.handshakes, 2);
+        assert_eq!(units_read(&mut st.sessions[3], &mut viewer, 50_000, 10), 10);
+    }
+
+    /// The same in server-tokio, which answers from the viewer's task.
+    #[test]
+    fn server_tokio_answers_a_repeated_rekey_without_a_second_exchange() {
+        use std::os::fd::AsRawFd;
+        let (tx, rx) = udp_pair();
+        rx.set_nonblocking(false).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let spec = ViewerSpec { id: 3, addr: rx.local_addr().unwrap(), rtt_ms: 2, lat_ms: 80, contrib_id: 0 };
+        let mut sess = make_viewer_session(&spec, 1024, 48, DeliveryMode::Immediate, FecMode::Adaptive, None);
+        let mut answered = None;
+        let mut ask = |d: &[u8], sess: &mut Session| {
+            let replaced = handle_churn_join_server(d, &spec, sess, &mut answered, 1024, 48, DeliveryMode::Immediate, FecMode::Adaptive, true, tx.as_raw_fd());
+            let mut buf = [0u8; 2048];
+            let n = rx.recv(&mut buf).expect("a WVJA");
+            (replaced, buf[..n].to_vec())
+        };
+        let kp = HybridKeypair::generate();
+        let d = join_datagram(3, &kp);
+        let (replaced, first) = ask(&d, &mut sess);
+        assert!(replaced);
+        let (replaced, again) = ask(&d, &mut sess);
+        assert!(!replaced);
+        assert_eq!(first, again);
+        let mut viewer = viewer_session_from(3, &kp, &first);
+        assert_eq!(units_read(&mut sess, &mut viewer, 1_000, 10), 10);
+        let (replaced, next) = ask(&join_datagram(3, &HybridKeypair::generate()), &mut sess);
+        assert!(replaced && next != first);
     }
 
     /// The workers and the wake-ups of `n` shards, as `run_fanout_server`
@@ -3281,10 +3421,12 @@ mod tests {
                     assert_eq!(st.out.joins_refused, 0, "shard {w}");
                     for i in 0..n {
                         let d = done_rx.recv_timeout(Duration::from_secs(60)).expect("an answer to every request");
-                        let (k, ack) = st.install_join(d, o).expect("a valid key");
+                        st.install_join(d, o);
+                        let (k, wvja) = st.next_answer().expect("a valid key");
+                        let wvja = wvja.to_vec();
                         if i % 16 == 0 {
                             let vid = st.specs[k].id;
-                            let mut viewer = viewer_session_from(vid as u32, &kps[vid], &ack[..]);
+                            let mut viewer = viewer_session_from(vid as u32, &kps[vid], &wvja);
                             assert_eq!(units_read(&mut st.sessions[k], &mut viewer, 1_000, 3), 3, "viewer {vid}");
                         }
                     }
