@@ -160,6 +160,9 @@ pub struct RuntimeStats {
     pub turns: u64,
     /// Loop passes that queued a slice of a broadcast.
     pub broadcast_slices: u64,
+    /// Loop passes that ended with the kernel refusing datagrams (the
+    /// socket's send buffer was full): broadcasts wait meanwhile.
+    pub blocked_turns: u64,
     /// Sessions the shards hold.
     pub sessions: u64,
     /// Requests refused before fan-out (see [`Runtime::rejected_commands`]).
@@ -208,6 +211,7 @@ struct IoCounters {
     parks: AtomicU64,
     turns: AtomicU64,
     broadcast_slices: AtomicU64,
+    blocked_turns: AtomicU64,
     sessions: AtomicU64,
     service_errors: AtomicU64,
     accept_overflow: AtomicU64,
@@ -359,63 +363,30 @@ impl Runtime {
         };
 
         for index in 0..n {
-            let poll = Poll::new()?;
-            let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
-            let mut engine = match &rt.group {
-                Some(g) => g.engine(index, poll.registry(), SOCK_TOKEN, Arc::clone(&waker))?,
-                None => Engine::bind_with(poll.registry(), SOCK_TOKEN, bind_addr, &config.engine)?,
-            };
-            if let Some(template) = &config.listen {
-                engine.set_listen_config(template.clone());
-            }
-            if let Some(worker) = &worker {
-                engine.set_handshake_worker(worker, Arc::clone(&waker));
-            }
-            let local_addr = engine.local_addr();
-            let tuning = engine.socket_tuning();
-            check_socket_tuning("runtime shard", &tuning);
-
-            let (cmds, rx) = sync_channel(MAX_COMMANDS);
-            let shared = Arc::new(ShardShared {
-                gate: WakeGate::new(waker),
-                stop: AtomicBool::new(false),
-                counters: CachePadded(Counters::default()),
-                io: CachePadded(IoCounters::default()),
-            });
-            let shard = Shard {
+            let (shard, mut handle) = Shard::open(
                 index,
-                poll,
-                waiter: Waiter::new(256),
-                engine,
-                cmds: rx,
-                stash: None,
-                shared: Arc::clone(&shared),
-                sessions: Vec::new(),
-                positions: HashMap::new(),
-                broadcasts: VecDeque::new(),
-                accepted: rt.accepted.clone(),
-                unreported: VecDeque::new(),
-            };
+                rt.group.as_ref(),
+                bind_addr,
+                &config,
+                worker.as_ref(),
+                rt.accepted.clone(),
+            )?;
             let pin = match config.pin_cores.len() {
                 0 => None,
                 len => Some(config.pin_cores[index % len]),
             };
-            let handle = thread::Builder::new()
-                .name(format!("wavey-rt-shard-{index}"))
-                .spawn(move || {
-                    if let Some(core) = pin {
-                        let pinned = affinity::pin_current_thread(core).unwrap_or(false);
-                        shard.shared.io.pinned.store(pinned, Ordering::Relaxed);
-                    }
-                    shard_loop(shard);
-                })?;
-            rt.shards.push(ShardHandle {
-                cmds,
-                shared,
-                local_addr,
-                tuning,
-                thread: Some(handle),
-            });
+            handle.thread = Some(
+                thread::Builder::new()
+                    .name(format!("wavey-rt-shard-{index}"))
+                    .spawn(move || {
+                        if let Some(core) = pin {
+                            let pinned = affinity::pin_current_thread(core).unwrap_or(false);
+                            shard.shared.io.pinned.store(pinned, Ordering::Relaxed);
+                        }
+                        shard_loop(shard);
+                    })?,
+            );
+            rt.shards.push(handle);
         }
         Ok(rt)
     }
@@ -620,6 +591,7 @@ impl Runtime {
             out.parks += io.parks.load(Ordering::Relaxed);
             out.turns += io.turns.load(Ordering::Relaxed);
             out.broadcast_slices += io.broadcast_slices.load(Ordering::Relaxed);
+            out.blocked_turns += io.blocked_turns.load(Ordering::Relaxed);
             out.sessions += io.sessions.load(Ordering::Relaxed);
             out.rejected_frames += io.rejected_frames.load(Ordering::Relaxed);
             out.service_errors += io.service_errors.load(Ordering::Relaxed);
@@ -715,42 +687,131 @@ struct Shard {
     accepted: Option<Arc<Mailbox<(usize, u32)>>>,
     /// Accepted connections not yet in the application's queue.
     unreported: VecDeque<u32>,
+    /// Test seam: answers for the next calls of `send_blocked`, in place
+    /// of the engine's (a loopback socket never refuses a datagram).
+    #[cfg(test)]
+    blocked_script: VecDeque<bool>,
 }
 
-/// The loop of a shard thread. Each pass: take a bounded batch of commands,
-/// queue a bounded slice of any broadcast in progress, let the engine
-/// receive, run timers and send, then sleep until the next deadline, a
-/// datagram or a command. `Shard::wait` is the only place that blocks, and
-/// this function with `Shard::wait` is all there is to the loop: an engine
-/// with its own wait (io_uring) replaces `service` + `wait` here.
+/// The loop of a shard thread: a pass ([`Shard::turn`]), then a sleep
+/// ([`Shard::wait`], the only place that blocks). These two calls are all
+/// there is to the loop: an engine with its own wait (io_uring) replaces
+/// `service` in `turn` and the poll in `wait`.
 fn shard_loop(mut shard: Shard) {
     while !shard.shared.stop.load(Ordering::Acquire) {
-        let mut more = shard.run_commands();
-        // While the kernel refuses datagrams (send buffer full) nothing
-        // more is queued behind them and the shard waits for the socket.
-        let blocked = shard.engine.send_blocked();
-        if !blocked {
-            more |= shard.run_broadcast_slice();
-        }
-        let now = Instant::now();
-        if shard.engine.service(now).is_err() {
-            IoCounters::bump(&shard.shared.io.service_errors, 1);
-        }
-        // Reverse traffic still needs ACKs. Retire it before asking for a
-        // deadline so an unread packet cannot keep the shard awake.
-        while shard.engine.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
-        more |= shard.report_accepted();
-        IoCounters::bump(&shard.shared.io.turns, 1);
-        let timeout = if more && !blocked {
-            Some(Duration::ZERO)
-        } else {
-            shard.engine.next_timeout(Instant::now())
-        };
+        let timeout = shard.turn();
         shard.wait(timeout);
     }
 }
 
 impl Shard {
+    /// Binds the engine of shard `index` and builds the shard around it,
+    /// with the handle the application side keeps (its thread not started).
+    fn open(
+        index: usize,
+        group: Option<&ShardGroup>,
+        bind_addr: SocketAddr,
+        config: &RuntimeConfig,
+        worker: Option<&HandshakeWorker>,
+        accepted: Option<Arc<Mailbox<(usize, u32)>>>,
+    ) -> io::Result<(Self, ShardHandle)> {
+        let poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
+        let mut engine = match group {
+            Some(g) => g.engine(index, poll.registry(), SOCK_TOKEN, Arc::clone(&waker))?,
+            None => Engine::bind_with(poll.registry(), SOCK_TOKEN, bind_addr, &config.engine)?,
+        };
+        if let Some(template) = &config.listen {
+            engine.set_listen_config(template.clone());
+        }
+        if let Some(worker) = worker {
+            engine.set_handshake_worker(worker, Arc::clone(&waker));
+        }
+        let local_addr = engine.local_addr();
+        let tuning = engine.socket_tuning();
+        check_socket_tuning("runtime shard", &tuning);
+
+        let (cmds, rx) = sync_channel(MAX_COMMANDS);
+        let shared = Arc::new(ShardShared {
+            gate: WakeGate::new(waker),
+            stop: AtomicBool::new(false),
+            counters: CachePadded(Counters::default()),
+            io: CachePadded(IoCounters::default()),
+        });
+        let shard = Self {
+            index,
+            poll,
+            waiter: Waiter::new(256),
+            engine,
+            cmds: rx,
+            stash: None,
+            shared: Arc::clone(&shared),
+            sessions: Vec::new(),
+            positions: HashMap::new(),
+            broadcasts: VecDeque::new(),
+            accepted,
+            unreported: VecDeque::new(),
+            #[cfg(test)]
+            blocked_script: VecDeque::new(),
+        };
+        let handle = ShardHandle {
+            cmds,
+            shared,
+            local_addr,
+            tuning,
+            thread: None,
+        };
+        Ok((shard, handle))
+    }
+
+    /// True while the kernel refuses the engine's datagrams.
+    #[inline]
+    fn send_blocked(&mut self) -> bool {
+        #[cfg(test)]
+        if let Some(scripted) = self.blocked_script.pop_front() {
+            return scripted;
+        }
+        self.engine.send_blocked()
+    }
+
+    /// One pass: take a bounded batch of commands, queue a bounded slice of
+    /// the broadcasts in progress, let the engine receive, run timers and
+    /// send. Returns how long the shard may sleep: zero when there is work
+    /// to come straight back to, otherwise until the engine's next deadline
+    /// (`None`: until a datagram or a command).
+    fn turn(&mut self) -> Option<Duration> {
+        let mut more = self.run_commands();
+        // While the kernel refuses datagrams (send buffer full) nothing
+        // more is queued behind them.
+        if !self.send_blocked() {
+            self.run_broadcast_slice();
+        }
+        let now = Instant::now();
+        if self.engine.service(now).is_err() {
+            IoCounters::bump(&self.shared.io.service_errors, 1);
+        }
+        // Reverse traffic still needs ACKs. Retire it before asking for a
+        // deadline so an unread packet cannot keep the shard awake.
+        while self.engine.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
+        more |= self.report_accepted();
+        IoCounters::bump(&self.shared.io.turns, 1);
+        // The socket's state is read again here, after `service`: a pass
+        // that began blocked may have flushed what was held back, and the
+        // broadcasts that waited behind it must not wait for a timer; a
+        // pass that ended blocked sleeps until the socket is writable (the
+        // engine asked the poller for that) or its retry deadline.
+        more |= !self.broadcasts.is_empty();
+        let blocked = self.send_blocked();
+        if blocked {
+            IoCounters::bump(&self.shared.io.blocked_turns, 1);
+        }
+        if more && !blocked {
+            Some(Duration::ZERO)
+        } else {
+            self.engine.next_timeout(Instant::now())
+        }
+    }
+
     /// Ends a pass. With a zero `timeout` there is work to come straight
     /// back to: no system call here, the engine reads its socket on the
     /// next pass as it sends. Otherwise the shard sleeps until a datagram,
@@ -956,5 +1017,117 @@ impl Shard {
             self.unreported.pop_front();
         }
         false
+    }
+}
+
+/// A shard driven by hand, one [`Shard::turn`] at a time, so what a pass
+/// queues and how long it would sleep can be asserted without timing.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    struct Rig {
+        shard: Shard,
+        handle: ShardHandle,
+        ids: Vec<u32>,
+        /// Never read: loopback drops what does not fit, it never blocks.
+        _sink: UdpSocket,
+    }
+
+    fn rig(config: RuntimeConfig, sessions: u32) -> Rig {
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut shard, handle) = Shard::open(
+            0,
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+            &config,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..sessions {
+            let mut cfg = SessionConfig::broadcast_video(80_000);
+            cfg.max_bw_bps = 4_000_000_000;
+            cfg.ring_slots = 1_024;
+            cfg.peer_conn_id = i + 1;
+            let id = shard
+                .engine
+                .try_add_session(sink.local_addr().unwrap(), cfg, None)
+                .unwrap();
+            shard.adopt(id);
+            ids.push(id);
+        }
+        Rig {
+            shard,
+            handle,
+            ids,
+            _sink: sink,
+        }
+    }
+
+    impl Rig {
+        fn broadcast(&self, frame_id: u32, len: usize) -> bool {
+            self.handle.enqueue(ShardCmd::BroadcastFrame {
+                frame_id,
+                priority: Priority::Ref,
+                payload: vec![frame_id as u8; len].into(),
+            })
+        }
+
+        /// Sessions the oldest broadcast in progress has been queued on.
+        fn head_cursor(&self) -> usize {
+            self.shard.broadcasts.front().map_or(0, |b| b.cursor)
+        }
+
+        /// Runs passes with the socket reported blocked until the engine
+        /// has sent what the sessions hold and would sleep on a timer.
+        fn settle_blocked(&mut self) {
+            for _ in 0..100_000 {
+                self.shard.blocked_script.extend([true, true]);
+                if self.shard.turn() != Some(Duration::ZERO) {
+                    return;
+                }
+            }
+            panic!("the engine never ran out of work");
+        }
+    }
+
+    /// The socket's send buffer fills during a broadcast. While it is full
+    /// nothing more is queued; the pass in which `service` clears the block
+    /// must come straight back for the next slice. It used to sleep until
+    /// the next session timer instead (about 60 ms, nine times in one
+    /// broadcast to 250 sessions under a 400 Mbit/s token bucket).
+    #[test]
+    fn a_broadcast_resumes_in_the_pass_that_unblocks_the_socket() {
+        let mut rig = rig(RuntimeConfig::default(), 40);
+        assert!(rig.broadcast(1, 30_000));
+        assert_eq!(rig.shard.turn(), Some(Duration::ZERO));
+        let queued = rig.head_cursor();
+        assert!(0 < queued && queued < 40, "one slice of the 40 sessions: {queued}");
+
+        // Blocked before and after `service`: the broadcast stands still.
+        rig.settle_blocked();
+        assert_eq!(rig.head_cursor(), queued);
+        assert!(rig.shard.shared.io.blocked_turns.load(Ordering::Relaxed) > 0);
+
+        // Blocked when the pass begins, clear once `service` has flushed.
+        rig.shard.blocked_script.extend([true, false]);
+        assert_eq!(
+            rig.shard.turn(),
+            Some(Duration::ZERO),
+            "the shard went to sleep on a timer with a broadcast pending"
+        );
+        assert_eq!(rig.head_cursor(), queued, "that pass began blocked");
+
+        let mut passes = 0;
+        while !rig.shard.broadcasts.is_empty() {
+            rig.shard.turn();
+            passes += 1;
+            assert!(passes < 1_000);
+        }
+        assert_eq!(rig.shard.shared.io.rejected_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(rig.ids.len(), 40);
     }
 }
