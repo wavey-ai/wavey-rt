@@ -11,6 +11,8 @@
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
 
 mod batch;
+#[cfg(target_os = "linux")]
+pub mod uring;
 
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
