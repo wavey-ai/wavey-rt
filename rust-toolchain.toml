@@ -1,0 +1,4 @@
+# wavey-rt builds on nightly Rust, pinned so every machine measures the same compiler.
+[toolchain]
+channel = "nightly-2026-12-23"
+components = ["rustfmt", "clippy"]
