@@ -99,7 +99,7 @@ impl Rng {
 
 const CANARY: u8 = 0xC3;
 
-/// A byte window at a chosen offset from 16-byte alignment, with canary bytes
+/// A byte window at a chosen offset from 64-byte alignment, with canary bytes
 /// on both sides: a kernel that writes outside the slice it was given is
 /// caught by `check`.
 struct Window {
@@ -111,21 +111,21 @@ struct Window {
 impl Window {
     fn new(capacity: usize) -> Self {
         Self {
-            buf: vec![CANARY; capacity + 64],
+            buf: vec![CANARY; capacity + 256],
             off: 0,
             len: 0,
         }
     }
 
-    /// Places a window of `len` bytes whose address is `align` modulo 16.
+    /// Places a window of `len` bytes whose address is `align` modulo 64.
     fn place(&mut self, align: usize, len: usize) -> &mut [u8] {
-        assert!(align < 16 && len + 64 <= self.buf.len());
+        assert!(align < 64 && len + 256 <= self.buf.len());
         self.buf.fill(CANARY);
         let base = self.buf.as_ptr() as usize;
-        self.off = (16 - base % 16) % 16 + 16 + align;
+        self.off = (64 - base % 64) % 64 + 64 + align;
         self.len = len;
         let w = &mut self.buf[self.off..self.off + len];
-        assert_eq!(w.as_ptr() as usize % 16, align);
+        assert_eq!(w.as_ptr() as usize % 64, align);
         w
     }
 
@@ -230,7 +230,7 @@ impl Tamper {
     }
 }
 
-/// Alignments (modulo 16) of the source, the destination and the AAD.
+/// Alignments (modulo 64) of the source, the destination and the AAD.
 #[derive(Clone, Copy, Debug)]
 struct Align(usize, usize, usize);
 
@@ -498,7 +498,7 @@ fn kernels_on_this_cpu() {
         use std::arch::is_x86_feature_detected as has;
         println!(
             "x86_64 features detected: ssse3={} sse4.1={} aes={} pclmulqdq={} avx={} avx2={} \
-             vaes={} vpclmulqdq={} avx512f={}",
+             vaes={} vpclmulqdq={} bmi2={} avx512f={} avx512bw={} avx512vl={} amd={}",
             has!("ssse3"),
             has!("sse4.1"),
             has!("aes"),
@@ -507,7 +507,11 @@ fn kernels_on_this_cpu() {
             has!("avx2"),
             has!("vaes"),
             has!("vpclmulqdq"),
+            has!("bmi2"),
             has!("avx512f"),
+            has!("avx512bw"),
+            has!("avx512vl"),
+            is_amd(),
         );
         assert_eq!(
             Kernel::VaesAvx2.is_supported(),
@@ -522,6 +526,18 @@ fn kernels_on_this_cpu() {
         assert_eq!(
             Kernel::VaesVpclmulAvx2.is_supported(),
             Kernel::VaesAvx2.is_supported() && has!("vpclmulqdq")
+        );
+        assert_eq!(
+            Kernel::VaesVpclmulAvx512.is_supported(),
+            Kernel::VaesVpclmulAvx2.is_supported()
+                && has!("bmi2")
+                && has!("avx512f")
+                && has!("avx512bw")
+                && has!("avx512vl")
+        );
+        assert_eq!(
+            Kernel::automatic().any(|k| k == Kernel::VaesVpclmulAvx512),
+            Kernel::VaesVpclmulAvx512.is_supported() && is_amd()
         );
     }
     #[cfg(target_arch = "aarch64")]
@@ -541,7 +557,7 @@ fn kernels_on_this_cpu() {
             "kernel {:22} supported={supported:5} self-test={:5} automatic={}",
             kernel.name(),
             supported && self_test(kernel),
-            Kernel::AUTOMATIC.contains(&kernel),
+            Kernel::automatic().any(|k| k == kernel),
         );
         if supported {
             assert!(self_test(kernel), "{} fails its self-test", kernel.name());
@@ -581,9 +597,9 @@ fn kernel_names_round_trip() {
     assert_eq!(Kernel::AUTOMATIC.last(), Some(&Kernel::Portable));
     #[cfg(target_arch = "x86_64")]
     assert_eq!(
-        Kernel::AUTOMATIC[0],
-        Kernel::VaesVpclmulAvx2,
-        "the kernel for the production CPU comes first"
+        Kernel::AUTOMATIC[..2],
+        [Kernel::VaesVpclmulAvx512, Kernel::VaesVpclmulAvx2],
+        "the widest vectors come first"
     );
 }
 
@@ -593,11 +609,7 @@ fn kernel_names_round_trip() {
 
 #[test]
 fn selection_prefers_the_first_usable_automatic_kernel() {
-    let first = Kernel::AUTOMATIC
-        .iter()
-        .copied()
-        .find(|k| k.is_supported())
-        .unwrap();
+    let first = Kernel::automatic().find(|k| k.is_supported()).unwrap();
     assert_eq!(choose(None), first);
     // The process-wide choice is that one too, unless the environment forces
     // another (the lab does that; then it must be a supported kernel).
@@ -633,11 +645,7 @@ fn selection_honours_a_forced_kernel() {
 
 #[test]
 fn selection_skips_a_kernel_that_fails_its_self_test() {
-    let supported: Vec<Kernel> = Kernel::AUTOMATIC
-        .iter()
-        .copied()
-        .filter(|k| k.is_supported())
-        .collect();
+    let supported: Vec<Kernel> = Kernel::automatic().filter(|k| k.is_supported()).collect();
     // Fail the first n kernels: the next one is chosen.
     for n in 0..supported.len() {
         let chosen = choose_with(None, |k| k.is_supported() && !supported[..n].contains(&k));
@@ -946,6 +954,36 @@ fn every_alignment_matches_rustcrypto() {
     }
 }
 
+/// Every combination of source and destination alignment modulo 64, the widest
+/// vector and a cache line, at a few lengths.
+#[test]
+fn every_alignment_in_a_cache_line_matches_rustcrypto() {
+    for kernel in kernels() {
+        let mut rng = Rng(0x5EED_0008 ^ kernel as u64);
+        let key_bytes: [u8; 32] = rng.bytes();
+        let key = key_for(kernel, &key_bytes);
+        let oracle = Oracle::new(&key_bytes);
+        let mut arena = Arena::new(1316, 24);
+        for len in [1, 48, 63, 64, 65, 188, 256, 561, 1316] {
+            let (aad, plain) = (rng.vec(24), rng.vec(len));
+            for n in 0..64 * 64 {
+                let align = Align(n / 64, n % 64, (n * 7) % 64);
+                let tamper = (n % 16 == 0).then(|| Tamper::pick(rng.below(1 << 20)));
+                check_case(
+                    &key,
+                    &oracle,
+                    &mut arena,
+                    rng.bytes(),
+                    &aad,
+                    &plain,
+                    align,
+                    tamper,
+                );
+            }
+        }
+    }
+}
+
 /// AAD of every length from 0 to 400 bytes (the wire uses 24): the AAD takes
 /// the same wide and tail routes through GHASH as the ciphertext.
 #[test]
@@ -1160,7 +1198,7 @@ fn plaintext_limit_keeps_the_counter_from_wrapping() {
 /// The counter blocks that follow `skipped` data blocks.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn counter_blocks_after(nonce: &[u8; 12], skipped: u64) -> Vec<[u8; 16]> {
-    (0..64u64)
+    (0..208u64)
         .map(|j| {
             let mut block = [0u8; 16];
             block[..12].copy_from_slice(nonce);

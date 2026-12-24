@@ -2,7 +2,8 @@
 //!
 //! Pure Rust. The fast paths are single-pass kernels written with
 //! `core::arch` intrinsics (`gcm.rs` is the algorithm, `aarch64.rs` and
-//! `x86.rs` the instruction sets); RustCrypto `aes-gcm` (`portable.rs`) is the
+//! `x86.rs` the instruction sets, `x86_avx512.rs` a pass of its own for
+//! 512-bit vectors); RustCrypto `aes-gcm` (`portable.rs`) is the
 //! fallback on every other CPU and the oracle the kernels are tested against.
 //! All of them produce the same bytes.
 //!
@@ -10,6 +11,7 @@
 //!
 //! | name                   | target  | CPU features                              | automatic |
 //! |------------------------|---------|-------------------------------------------|-----------|
+//! | `vaes-vpclmulqdq-avx512` | x86_64 | AVX-512F/BW/VL, VAES, VPCLMULQDQ, BMI2 (Zen 4, Ice Lake, later) | on AMD |
 //! | `vaes-vpclmulqdq-avx2` | x86_64  | AVX2, VAES, VPCLMULQDQ (Zen 3, Ice Lake, later) | yes |
 //! | `vaes-avx2`            | x86_64  | AVX2, VAES, PCLMULQDQ                     | yes       |
 //! | `aesni-avx`            | x86_64  | AES-NI, PCLMULQDQ, AVX                    | yes       |
@@ -25,6 +27,10 @@
 //! at run time and which passes a known-answer self-test on this machine. A
 //! kernel that computes anything but the expected bytes is never used; the
 //! next one is tried, down to `portable`.
+//!
+//! `vaes-vpclmulqdq-avx512` is chosen automatically on AMD processors only. It
+//! was measured on Zen 5 alone, and some Intel cores lower their clock, for
+//! everything that runs on them, while 512-bit vectors are in use.
 //!
 //! `neon-aes-eor3` is never chosen automatically: it runs and is tested, but
 //! has not been compared with `neon-aes` on a target where the two differ (see
@@ -133,6 +139,8 @@ mod gcm;
 mod portable;
 #[cfg(target_arch = "x86_64")]
 mod x86;
+#[cfg(target_arch = "x86_64")]
+mod x86_avx512;
 
 #[cfg(test)]
 mod tests;
@@ -154,11 +162,15 @@ pub(crate) enum Kernel {
     VaesAvx2 = 6,
     #[cfg(target_arch = "x86_64")]
     VaesVpclmulAvx2 = 7,
+    #[cfg(target_arch = "x86_64")]
+    VaesVpclmulAvx512 = 8,
 }
 
 impl Kernel {
     /// Every kernel compiled for this target.
     pub(crate) const ALL: &'static [Kernel] = &[
+        #[cfg(target_arch = "x86_64")]
+        Kernel::VaesVpclmulAvx512,
         #[cfg(target_arch = "x86_64")]
         Kernel::VaesVpclmulAvx2,
         #[cfg(target_arch = "x86_64")]
@@ -177,6 +189,8 @@ impl Kernel {
     /// The kernels the automatic choice considers, in order of preference
     /// (see the module documentation for the one that is left out).
     pub(crate) const AUTOMATIC: &'static [Kernel] = &[
+        #[cfg(target_arch = "x86_64")]
+        Kernel::VaesVpclmulAvx512,
         #[cfg(target_arch = "x86_64")]
         Kernel::VaesVpclmulAvx2,
         #[cfg(target_arch = "x86_64")]
@@ -205,7 +219,19 @@ impl Kernel {
             Kernel::VaesAvx2 => "vaes-avx2",
             #[cfg(target_arch = "x86_64")]
             Kernel::VaesVpclmulAvx2 => "vaes-vpclmulqdq-avx2",
+            #[cfg(target_arch = "x86_64")]
+            Kernel::VaesVpclmulAvx512 => "vaes-vpclmulqdq-avx512",
         }
+    }
+
+    /// [`Kernel::AUTOMATIC`] without those that are only for other makes of
+    /// processor (see the module documentation).
+    pub(crate) fn automatic() -> impl Iterator<Item = Kernel> {
+        Kernel::AUTOMATIC.iter().copied().filter(|k| match k {
+            #[cfg(target_arch = "x86_64")]
+            Kernel::VaesVpclmulAvx512 => k.is_supported() && is_amd(),
+            _ => true,
+        })
     }
 
     pub(crate) fn from_name(name: &str) -> Option<Kernel> {
@@ -249,8 +275,24 @@ impl Kernel {
             Kernel::VaesVpclmulAvx2 => {
                 Kernel::VaesAvx2.is_supported() && std::arch::is_x86_feature_detected!("vpclmulqdq")
             }
+            #[cfg(target_arch = "x86_64")]
+            Kernel::VaesVpclmulAvx512 => {
+                use std::arch::is_x86_feature_detected as has;
+                Kernel::VaesVpclmulAvx2.is_supported()
+                    && has!("bmi2")
+                    && has!("avx512f")
+                    && has!("avx512bw")
+                    && has!("avx512vl")
+            }
         }
     }
+}
+
+/// Whether this is an AMD processor ("AuthenticAMD" in CPUID leaf 0).
+#[cfg(target_arch = "x86_64")]
+fn is_amd() -> bool {
+    let id = std::arch::x86_64::__cpuid(0);
+    [id.ebx, id.edx, id.ecx].map(u32::to_le_bytes).concat() == b"AuthenticAMD"
 }
 
 /// The process-wide choice; 0 until the first key is built.
@@ -288,9 +330,7 @@ fn choose_with(forced: Option<&str>, usable: impl Fn(Kernel) -> bool) -> Kernel 
             return kernel;
         }
     }
-    Kernel::AUTOMATIC
-        .iter()
-        .copied()
+    Kernel::automatic()
         .find(|k| usable(*k))
         .unwrap_or(Kernel::Portable)
 }
@@ -370,6 +410,8 @@ impl Key {
                 Kernel::VaesAvx2 => x86::vaes_avx2::key_setup(&mut *k, key),
                 #[cfg(target_arch = "x86_64")]
                 Kernel::VaesVpclmulAvx2 => x86::vaes_vpclmul_avx2::key_setup(&mut *k, key),
+                #[cfg(target_arch = "x86_64")]
+                Kernel::VaesVpclmulAvx512 => x86_avx512::key_setup(&mut *k, key),
             }
             (&raw mut (*p).kernel).write(kernel);
         }
@@ -448,6 +490,8 @@ impl Key {
                 Kernel::VaesVpclmulAvx2 => {
                     x86::vaes_vpclmul_avx2::seal(k, nonce, aad, src, dst, len)
                 }
+                #[cfg(target_arch = "x86_64")]
+                Kernel::VaesVpclmulAvx512 => x86_avx512::seal(k, nonce, aad, src, dst, len),
             }
         }
     }
@@ -487,6 +531,8 @@ impl Key {
                 Kernel::VaesVpclmulAvx2 => {
                     x86::vaes_vpclmul_avx2::open(k, nonce, aad, src, dst, len, tag)
                 }
+                #[cfg(target_arch = "x86_64")]
+                Kernel::VaesVpclmulAvx512 => x86_avx512::open(k, nonce, aad, src, dst, len, tag),
             }
         }
     }
@@ -648,6 +694,8 @@ impl Key {
                 Kernel::VaesVpclmulAvx2 => {
                     x86::vaes_vpclmul_avx2::keystream(k, nonce, singles, eights, w)
                 }
+                #[cfg(target_arch = "x86_64")]
+                Kernel::VaesVpclmulAvx512 => x86_avx512::keystream(k, nonce, singles, eights, w),
             }
         };
         (got, want)
@@ -700,7 +748,7 @@ pub(crate) mod tc16 {
 /// several ways by its length, so the last blocks of the payloads (and of the
 /// AAD) are 1, 2, 3, 4 to 7 and 8 to 15 bytes long as well as whole. The test
 /// suite checks the list for all of that.
-const SELF_TEST_CASES: [(usize, usize); 18] = [
+const SELF_TEST_CASES: [(usize, usize); 24] = [
     (0, 24),
     (1, 0),
     (2, 3),
@@ -719,6 +767,12 @@ const SELF_TEST_CASES: [(usize, usize); 18] = [
     (636, 515),
     (1316, 24),
     (1448, 24),
+    (40, 70),
+    (188, 24),
+    (240, 24),
+    (480, 16),
+    (560, 24),
+    (572, 24),
 ];
 
 /// The self-test's two keys, which take turns from case to case. Key setup
@@ -741,8 +795,8 @@ const fn self_test_key(seed: u8) -> [u8; 32] {
 /// defines them. Recorded from RustCrypto `aes-gcm`; the test suite checks
 /// that the portable key still produces it.
 const SELF_TEST_DIGEST: [u8; 32] = [
-    0x8c, 0x5e, 0xc3, 0xfb, 0x12, 0xcd, 0x5e, 0xe8, 0x88, 0x67, 0x2c, 0x39, 0x9f, 0x3f, 0xe7, 0xea,
-    0x8f, 0x4f, 0x87, 0x6c, 0x20, 0xf0, 0x63, 0xef, 0x4c, 0xfa, 0x9f, 0x0a, 0xc4, 0xcf, 0xb7, 0xd3,
+    0xe1, 0x08, 0xde, 0xdf, 0x85, 0xe4, 0x21, 0xe2, 0x83, 0x59, 0xcf, 0x50, 0x78, 0xbf, 0x37, 0x8e,
+    0x25, 0x63, 0xf0, 0x62, 0x3b, 0xb9, 0x0d, 0xfd, 0x36, 0xde, 0xf4, 0xb4, 0x82, 0x29, 0xb1, 0x76,
 ];
 
 /// Seals the self-test cases with `kernel`, opens each result again and checks that forgeries are refused with the output taken back.

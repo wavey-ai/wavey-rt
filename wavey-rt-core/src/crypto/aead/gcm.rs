@@ -872,9 +872,28 @@ pub(super) unsafe fn open<B: Backend>(
         let lengths = B::x_from_limbs((aad.len() as u64) * 8, (len as u64) * 8);
         let t = tail::<B, true>(k, &mut ctr, j0, y, lengths, s, d, rem);
         B::x_store(expected.as_mut_ptr(), t);
+        conclude_open::<B>(k, nonce, src, dst, len, &expected, tag)
     }
+}
 
-    if tags_equal(&expected, tag) {
+/// The end of an open: whether the message's `tag` is the `expected` one. If
+/// not, the output is taken back as [`open`] describes.
+///
+/// # Safety
+///
+/// Backend CPU features; `src` valid for reads and `dst` for writes of `len`
+/// bytes, identical or disjoint; `dst` holds the output for that input.
+#[inline(always)]
+pub(super) unsafe fn conclude_open<B: Backend>(
+    k: &KeyData,
+    nonce: Nonce,
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    expected: &[u8; 16],
+    tag: &[u8; 16],
+) -> bool {
+    if tags_equal(expected, tag) {
         return true;
     }
     // SAFETY: `dst` is writable for `len` bytes (caller's contract). In place,
