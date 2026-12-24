@@ -38,7 +38,8 @@ getrandom = "0.2"
 libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 subtle = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-zeroize = "1"
+# 1.4.1: first release with `Zeroize for [MaybeUninit<_>]` (the AEAD key wipe).
+zeroize = "1.4.1"
 
 [dev-dependencies]
 # Independent FIPS 203 implementation (the one used before libcrux-ml-kem):
