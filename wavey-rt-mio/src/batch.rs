@@ -866,6 +866,11 @@ fn is_transient_send_err(e: &io::Error) -> bool {
     false
 }
 
+/// [`Packet::owner`] of a datagram that belongs to no session slot (a
+/// handshake). Such a datagram is best effort: when the kernel refuses it,
+/// it is dropped without an error (the peer's retry stands in).
+pub const NO_OWNER: usize = usize::MAX;
+
 pub struct Packet {
     pub bytes: [u8; MAX_DATAGRAM_LEN],
     pub len: usize,
@@ -924,10 +929,12 @@ impl Outbox {
     ///
     /// `Ok(true)`: everything left. `Ok(false)`: the socket would block and
     /// the rest stays queued. `Err`: the kernel refused at least one
-    /// message for good (the first such error); those datagrams are
-    /// dropped and accounted, and the flush went on with the ones behind
-    /// them, so one failing destination never holds back the others. After
-    /// an `Err` the queue is empty unless the socket blocked as well.
+    /// session's message for good (the first such error); those datagrams
+    /// are dropped and accounted, and the flush went on with the ones
+    /// behind them, so one failing destination never holds back the
+    /// others. After an `Err` the queue is empty unless the socket blocked
+    /// as well. A refused datagram without a session ([`NO_OWNER`]) is
+    /// dropped and accounted the same way but is not an error.
     pub fn flush(
         &mut self,
         now: u64,
@@ -968,11 +975,15 @@ impl Outbox {
                     // The refused message may be a whole train: all of it
                     // went to the one destination the kernel turned down.
                     let failed = e.failed.clamp(1, pending.len());
+                    let mut owned = false;
                     for p in &pending[..failed] {
                         account(p, false);
+                        owned |= p.owner != NO_OWNER;
                     }
                     self.head += failed;
-                    refused.get_or_insert(e.error);
+                    if owned {
+                        refused.get_or_insert(e.error);
+                    }
                 }
             }
         }
@@ -1043,6 +1054,56 @@ mod tests {
         );
         // Nothing is left over for a later call.
         assert!(q.flush(2, |_| panic!("nothing to send"), |_, _| ()).unwrap());
+    }
+
+    /// Handshake datagrams are best effort: a refused one is dropped and
+    /// accounted, but only a refused session datagram is an error.
+    #[test]
+    fn refused_packet_without_a_session_is_not_an_error() {
+        let mut q = Outbox::new();
+        for id in 1..=4 {
+            let p = q.slot();
+            p.id = id;
+            p.owner = if id == 3 { 7 } else { NO_OWNER };
+            p.expires = 10;
+            q.advance();
+        }
+        let mut outcomes = Vec::new();
+        // Packets 1 and 2 (no session) are refused: no error.
+        let refuse = |upto: u32| {
+            move |packets: &[Packet]| {
+                if packets[0].id <= upto {
+                    Err(fail(io::ErrorKind::InvalidInput.into()))
+                } else {
+                    Ok(1)
+                }
+            }
+        };
+        assert!(q.flush(1, refuse(2), |p, sent| outcomes.push((p.id, sent))).unwrap());
+        assert_eq!(outcomes, [(1, false), (2, false), (3, true), (4, true)]);
+        assert!(q.is_empty());
+        // A refused train that carries a session's datagram is reported.
+        for id in 1..=2 {
+            let p = q.slot();
+            p.id = id;
+            p.owner = if id == 2 { 7 } else { NO_OWNER };
+            p.expires = 10;
+            q.advance();
+        }
+        let error = q
+            .flush(
+                1,
+                |_| {
+                    Err(SubmitError {
+                        error: io::ErrorKind::PermissionDenied.into(),
+                        failed: 2,
+                    })
+                },
+                |_, _| (),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(q.is_empty());
     }
 
     #[test]

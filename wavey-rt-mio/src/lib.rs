@@ -489,7 +489,12 @@ struct ShardShared {
 ///             let now = std::time::Instant::now();
 ///             waiter.wait(&mut poll, engine.next_timeout(now))?;
 ///             engine.observe(&waiter);
-///             engine.service(std::time::Instant::now())?;
+///             // An error is reported after the whole pass has run (a
+///             // session's destination was refused, a receive error): the
+///             // shard carries on.
+///             if let Err(e) = engine.service(std::time::Instant::now()) {
+///                 eprintln!("shard {index}: {e}");
+///             }
 ///         }
 ///     });
 /// }
@@ -890,8 +895,7 @@ const _: fn() = || {
     send_and_sync::<ShardGroup>();
 };
 
-/// Outbox owner of datagrams that belong to no session slot (handshakes).
-const NO_OWNER: usize = usize::MAX;
+use batch::NO_OWNER;
 /// How long a queued handshake datagram may wait for a blocked socket.
 const HELLO_EXPIRY_US: u64 = 100_000;
 const _: () = assert!(HELLO_LEN + MLKEM768_EK_LEN <= MAX_DATAGRAM_LEN);
@@ -2368,9 +2372,12 @@ impl Engine {
     /// timers, and flushes paced outgoing datagrams (via `sendmmsg(64)` on Linux).
     ///
     /// An error from the socket (a receive error, or a destination the
-    /// kernel refuses to send to) is returned after the whole pass has run:
-    /// the refused datagrams are dropped and counted in that session's
-    /// `wire_dropped`, and every other session is served as usual.
+    /// kernel refuses a session's datagrams to) is returned after the whole
+    /// pass has run: the refused datagrams are dropped and counted in that
+    /// session's `wire_dropped`, and every other session is served as
+    /// usual. Handshake datagrams (ClientHello, ServerHello) are best
+    /// effort: one the kernel refuses is dropped without an error, so a
+    /// hello from an unanswerable address never fails a listener's pass.
     pub fn service(&mut self, now: Instant) -> io::Result<()> {
         let now_us = self.now_us(now);
         self.turns += 1;
@@ -2505,9 +2512,10 @@ impl Engine {
             self.blocked = !flushed;
         }
         if let Err(e) = result {
-            // A refused destination: its datagrams are dropped and counted,
-            // everything else went out. `service` reports it when the pass
-            // is complete.
+            // A session's destination was refused: its datagrams are
+            // dropped and counted, everything else went out. `service`
+            // reports it when the pass is complete. (A refused handshake
+            // datagram is not an error: see `Outbox::flush`.)
             self.send_error.get_or_insert(e);
         }
         Ok(())
@@ -2825,5 +2833,59 @@ mod timer_index_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod handshake_send_tests {
+    use super::*;
+
+    const ANY: &str = "127.0.0.1:0";
+
+    fn engine(poll: &mio::Poll, token: usize) -> Engine {
+        Engine::bind(poll.registry(), Token(token), ANY.parse().unwrap(), false).unwrap()
+    }
+
+    /// A real post-quantum ClientHello, captured from a caller engine that
+    /// was pointed at a plain socket.
+    fn captured_hello(cfg: &SessionConfig) -> Vec<u8> {
+        let fake = std::net::UdpSocket::bind(ANY).unwrap();
+        fake.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let mut caller = engine(&poll, 2);
+        caller.connect(Instant::now(), fake.local_addr().unwrap(), cfg.clone());
+        let mut buf = [0u8; 2048];
+        let n = fake.recv(&mut buf).expect("the hello leaves inside connect()");
+        buf[..n].to_vec()
+    }
+
+    /// A ClientHello whose source address cannot be answered (the
+    /// broadcast address here; UDP source port 0 does the same on Linux
+    /// and needs a raw socket, see `tests/engine_io.rs`). The datagram is
+    /// handed to the engine as if it had been read: the session is
+    /// accepted, the ServerHello is refused by the kernel, and `service`
+    /// still returns `Ok`, as do the passes that answer the caller's
+    /// retransmits.
+    #[test]
+    fn hello_from_an_unanswerable_address_is_not_a_service_error() {
+        let cfg = SessionConfig::default();
+        let poll = mio::Poll::new().unwrap();
+        let mut lst = engine(&poll, 1);
+        lst.set_listen_config(cfg.clone());
+        let mut hello = captured_hello(&cfg);
+        let from: SocketAddr = "255.255.255.255:9".parse().unwrap();
+        let now = Instant::now();
+        let now_us = lst.now_us(now);
+        lst.handle_incoming_dgram(now_us, from, &mut hello);
+        lst.service(now).expect("a refused ServerHello is not an error");
+        assert!(lst.pop_accepted().is_some());
+        let st = lst.io_stats();
+        assert_eq!((st.hello_accepted, st.send_packets), (1, 0), "{st:?}");
+        assert!(st.send_syscalls >= 1, "the reply was attempted: {st:?}");
+        for _ in 0..3 {
+            lst.handle_incoming_dgram(now_us, from, &mut hello);
+            lst.service(now).expect("nor is a refused retransmit reply");
+        }
+        assert_eq!(lst.io_stats().send_packets, 0);
     }
 }

@@ -660,6 +660,98 @@ fn failing_destination_does_not_hold_back_other_sessions() {
     assert_eq!(a.stats(good).unwrap().wire_dropped, 0);
 }
 
+/// Handshake datagrams are best effort: a hello the kernel refuses to send
+/// (here: broadcast without `SO_BROADCAST`) must not turn `service()` into
+/// an error. The caller keeps retrying every 50 ms, quietly.
+#[test]
+fn refused_client_hello_keeps_service_ok() {
+    let poll = Poll::new().unwrap();
+    let mut a = Engine::bind(poll.registry(), Token(1), ANY.parse().unwrap(), false).unwrap();
+    let id = a.connect(Instant::now(), "255.255.255.255:9".parse().unwrap(), session_cfg());
+    let (mut ok, mut errors) = (0, Vec::new());
+    let end = Instant::now() + Duration::from_millis(230);
+    while Instant::now() < end {
+        match a.service(Instant::now()) {
+            Ok(()) => ok += 1,
+            Err(e) => errors.push(e),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("refused hello: Ok={ok} Err={} {:?}", errors.len(), errors.first());
+    assert!(errors.is_empty(), "{} errors, first {:?}", errors.len(), errors.first());
+    assert!(ok >= 4);
+    assert!(!a.is_connected(id));
+    // The retries were attempted (and refused): nothing left, nothing sent.
+    let st = a.io_stats();
+    assert!(st.send_syscalls >= 4, "{st:?}");
+    assert_eq!(st.send_packets, 0, "{st:?}");
+    // The engine still works for a session whose destination is fine, and
+    // a refused media datagram is still an error (see the test above).
+    let sink = std::net::UdpSocket::bind(ANY).unwrap();
+    sink.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let good = a.add_session(sink.local_addr().unwrap(), session_cfg(), None);
+    a.send_unit(Instant::now(), good, 0, 0, 1, Priority::Ref, &[2u8; 600])
+        .expect("queued");
+    a.service(Instant::now()).unwrap();
+    assert!(sink.recv(&mut [0u8; 2048]).is_ok());
+}
+
+/// A listener answers whatever address a ClientHello came from. One sent
+/// from UDP source port 0 (anyone can, the handshake has no
+/// return-routability check) gets a ServerHello the kernel refuses with
+/// EINVAL: that must not surface from `service()`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn hello_from_source_port_zero_keeps_the_listener_ok() {
+    let poll = Poll::new().unwrap();
+    let mut lst = listener(&poll);
+    let hello = captured_hello();
+    // SAFETY: plain socket call; the descriptor is closed below.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_UDP) };
+    if fd < 0 {
+        println!("skipped: no raw socket ({})", std::io::Error::last_os_error());
+        return;
+    }
+    // A UDP header with source port 0 and no checksum, then the hello.
+    let mut dgram = Vec::with_capacity(8 + hello.len());
+    dgram.extend_from_slice(&0u16.to_be_bytes());
+    dgram.extend_from_slice(&lst.local_addr().port().to_be_bytes());
+    dgram.extend_from_slice(&((8 + hello.len()) as u16).to_be_bytes());
+    dgram.extend_from_slice(&0u16.to_be_bytes());
+    dgram.extend_from_slice(&hello);
+    let dst = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: `dgram` and `dst` are live for the call and the lengths are theirs.
+    let sent = unsafe {
+        libc::sendto(
+            fd,
+            dgram.as_ptr().cast(),
+            dgram.len(),
+            0,
+            std::ptr::from_ref(&dst).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    // SAFETY: `fd` is the descriptor opened above.
+    unsafe { libc::close(fd) };
+    assert_eq!(sent, dgram.len() as isize, "{}", std::io::Error::last_os_error());
+    let mut results = Vec::new();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(10));
+        results.push(lst.service(Instant::now()).map_err(|e| e.to_string()));
+    }
+    let accepted = lst.pop_accepted();
+    println!("hello from port 0: service results={results:?} accepted={accepted:?}");
+    assert!(accepted.is_some(), "the hello was read and accepted");
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
 /// Three callers on one listener, each sending the same frames.
 fn fan_in() -> (Poll, Engine, Engine, Vec<u32>) {
     let poll = Poll::new().unwrap();
