@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use wavey_rt_core::crypto::{hybrid_encapsulate, HybridKeypair, MLKEM768_CT_LEN, MLKEM768_EK_LEN};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
-    DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
-    DEFAULT_MTU_PAYLOAD as MTU,
+    DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
+    SharedPayload, DEFAULT_MTU_PAYLOAD as MTU,
 };
 use wavey_rt_mio::poll_deadline;
 
@@ -31,18 +31,98 @@ const CHURN_JOIN_LEN: usize = 8 + 32 + MLKEM768_EK_LEN; // 1,224 B
 const CHURN_ACK_LEN: usize = 8 + 32 + MLKEM768_CT_LEN; // 1,128 B
 const WAKE_TOKEN: Token = Token(0);
 
-#[derive(Clone)]
+/// One fragment of a [`FanoutBatch`]: its header fields and where its
+/// plaintext lies in the batch's buffer.
+#[derive(Clone, Copy)]
 struct FanoutFrag {
     frame_id: u32,
     frag_idx: u16,
     frag_count: u16,
     priority: Priority,
-    data: Vec<u8>,
+    off: u32,
+    len: u32,
 }
 
+/// What ingest hands to the fan-out side for one contributor: the fragments
+/// it just delivered, decrypted once, their bytes back to back in a single
+/// reference-counted buffer. No viewer copies them: every viewer session
+/// queues the fragments with `try_send_unit_shared` and reads the bytes in
+/// place when it encrypts, retransmits or builds a repair. The buffer lives
+/// until the last session that queued it has had it acknowledged or has
+/// reclaimed it, so each viewer keeps exactly the retransmit reach it had
+/// with a private copy (a viewer whose ring was full simply never took a
+/// reference to the units it refused).
 struct FanoutBatch {
     contrib_id: usize,
     frags: Vec<FanoutFrag>,
+    bytes: Arc<[u8]>,
+    /// A ready handle for consumers without a thread of their own (the tokio
+    /// tasks). Shard threads make one handle each from `bytes` instead, so
+    /// the reference counting of their sessions stays on a cache line only
+    /// that thread writes.
+    shared: SharedPayload,
+}
+
+impl FanoutBatch {
+    /// Queues every fragment on `sess` by reference to `payload` (a handle
+    /// to this batch's bytes). Returns how many the session refused.
+    #[inline]
+    fn enqueue(&self, sess: &mut Session, now_us: u64, payload: &SharedPayload) -> u64 {
+        let mut refused = 0u64;
+        for f in &self.frags {
+            let range = f.off as usize..(f.off + f.len) as usize;
+            if sess
+                .try_send_unit_shared(now_us, f.frame_id, f.frag_idx, f.frag_count, f.priority, payload, range)
+                .is_err()
+            {
+                refused += 1;
+            }
+        }
+        refused
+    }
+}
+
+/// Collects delivered fragments into the next [`FanoutBatch`]. The byte
+/// scratch is reused, so a batch costs one allocation for its buffer and
+/// one for its fragment list.
+struct BatchBuilder {
+    bytes: Vec<u8>,
+    frags: Vec<FanoutFrag>,
+}
+
+impl BatchBuilder {
+    fn new() -> Self {
+        Self { bytes: Vec::with_capacity(64 * 1024), frags: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, pkt: DeliveredPacket, data: &[u8]) {
+        self.frags.push(FanoutFrag {
+            frame_id: pkt.frame_id,
+            frag_idx: pkt.frag_idx,
+            frag_count: pkt.frag_count,
+            priority: pkt.priority,
+            off: self.bytes.len() as u32,
+            len: data.len() as u32,
+        });
+        self.bytes.extend_from_slice(data);
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.frags.len()
+    }
+
+    /// The batch collected so far, or `None` if there is nothing in it.
+    fn take(&mut self, contrib_id: usize) -> Option<Arc<FanoutBatch>> {
+        if self.frags.is_empty() {
+            return None;
+        }
+        let bytes: Arc<[u8]> = Arc::from(&self.bytes[..]);
+        self.bytes.clear();
+        let shared = SharedPayload::from_arc(Arc::clone(&bytes));
+        Some(Arc::new(FanoutBatch { contrib_id, frags: std::mem::take(&mut self.frags), bytes, shared }))
+    }
 }
 
 #[derive(Clone)]
@@ -1181,10 +1261,10 @@ fn run_server_mio(args: &[String]) -> String {
 
                     // 2. Drain broadcast batches from contributor ingest
                     while let Ok(batch) = rx.try_recv() {
+                        // This shard's own handle to the batch's bytes.
+                        let payload = SharedPayload::from_arc(Arc::clone(&batch.bytes));
                         for &k in &by_contrib[batch.contrib_id] {
-                            for f in &batch.frags {
-                                let _ = sessions[k].try_send_unit(cur_us, f.frame_id, f.frag_idx, f.frag_count, f.priority, &f.data);
-                            }
+                            batch.enqueue(&mut sessions[k], cur_us, &payload);
                             if !in_dirty[k] {
                                 in_dirty[k] = true;
                                 dirty_q.push_back(k);
@@ -1253,6 +1333,7 @@ fn run_server_mio(args: &[String]) -> String {
                 let mut tx_buf = [0u8; MAX_DATAGRAM_LEN];
                 let mut local_in = 0u64;
                 let mut next_fb_us = 2_000u64;
+                let mut builder = BatchBuilder::new();
 
                 loop {
                     let now_us = t0.elapsed().as_micros() as u64;
@@ -1270,30 +1351,17 @@ fn run_server_mio(args: &[String]) -> String {
                     for ev in events.iter() {
                         let i = ev.token().0;
                         let c = cids[i];
-                        let mut frags = Vec::new();
                         loop {
                             match socks[i].recv_from(&mut rx_buf) {
                                 Ok((len, peer)) if len > 0 => {
                                     peers[i] = Some(peer);
                                     sessions[i].on_datagram(cur_us, &mut rx_buf[..len]);
-                                    while let Some(frag) = sessions[i].recv_packet_with(cur_us, |pkt, data| {
-                                        FanoutFrag {
-                                            frame_id: pkt.frame_id,
-                                            frag_idx: pkt.frag_idx,
-                                            frag_count: pkt.frag_count,
-                                            priority: pkt.priority,
-                                            data: data.to_vec(),
-                                        }
-                                    }) {
-                                        local_in += 1;
-                                        frags.push(frag);
-                                    }
+                                    local_in += sessions[i].recv_batch_with(cur_us, usize::MAX, |pkt, data| builder.push(pkt, data)) as u64;
                                 }
                                 _ => break,
                             }
                         }
-                        if !frags.is_empty() {
-                            let batch = Arc::new(FanoutBatch { contrib_id: c, frags });
+                        if let Some(batch) = builder.take(c) {
                             for &w in &contrib_to_shards[c] {
                                 let _ = shard_txs[w].try_send(Arc::clone(&batch));
                                 let _ = shard_wakers[w].wake();
@@ -1435,6 +1503,7 @@ fn run_server_tokio(args: &[String]) -> String {
                 let mut tx_buf = [0u8; MAX_DATAGRAM_LEN];
                 let mut peer: Option<SocketAddr> = None;
                 let mut local_in = 0u64;
+                let mut builder = BatchBuilder::new();
                 let mut fb_tick = tokio::time::interval(Duration::from_millis(2));
                 let deadline = tokio::time::Instant::from_std(end_instant);
 
@@ -1446,44 +1515,21 @@ fn run_server_tokio(args: &[String]) -> String {
                             let Ok((len, p)) = res else { continue };
                             let cur_us = t0.elapsed().as_micros() as u64;
                             peer = Some(p);
-                            let mut frags = Vec::new();
                             sess.on_datagram(cur_us, &mut rx_buf[..len]);
-                            while let Some(frag) = sess.recv_packet_with(cur_us, |pkt, data| {
-                                FanoutFrag {
-                                    frame_id: pkt.frame_id,
-                                    frag_idx: pkt.frag_idx,
-                                    frag_count: pkt.frag_count,
-                                    priority: pkt.priority,
-                                    data: data.to_vec(),
-                                }
-                            }) {
-                                local_in += 1;
-                                frags.push(frag);
-                            }
+                            local_in += sess.recv_batch_with(cur_us, usize::MAX, |pkt, data| builder.push(pkt, data)) as u64;
                             // Drain any additional queued datagrams non-blockingly in one batch!
-                            while frags.len() < 32 {
+                            while builder.len() < 32 {
                                 match sock.try_recv_from(&mut rx_buf) {
                                     Ok((n2, p2)) if n2 > 0 => {
                                         peer = Some(p2);
                                         sess.on_datagram(cur_us, &mut rx_buf[..n2]);
-                                        while let Some(frag) = sess.recv_packet_with(cur_us, |pkt, data| {
-                                            FanoutFrag {
-                                                frame_id: pkt.frame_id,
-                                                frag_idx: pkt.frag_idx,
-                                                frag_count: pkt.frag_count,
-                                                priority: pkt.priority,
-                                                data: data.to_vec(),
-                                            }
-                                        }) {
-                                            local_in += 1;
-                                            frags.push(frag);
-                                        }
+                                        local_in += sess.recv_batch_with(cur_us, usize::MAX, |pkt, data| builder.push(pkt, data)) as u64;
                                     }
                                     _ => break,
                                 }
                             }
-                            if !frags.is_empty() {
-                                let _ = bcast_tx.send(Arc::new(FanoutBatch { contrib_id: c, frags }));
+                            if let Some(batch) = builder.take(c) {
+                                let _ = bcast_tx.send(batch);
                             }
                             if let Some(pp) = peer {
                                 while let Some((_, wlen)) = sess.poll_transmit(cur_us, &mut tx_buf) {
@@ -1554,13 +1600,9 @@ fn run_server_tokio(args: &[String]) -> String {
                             match res {
                                 Ok(batch) => {
                                     let cur_us = t0.elapsed().as_micros() as u64;
-                                    for f in &batch.frags {
-                                        let _ = sess.try_send_unit(cur_us, f.frame_id, f.frag_idx, f.frag_count, f.priority, &f.data);
-                                    }
+                                    batch.enqueue(&mut sess, cur_us, &batch.shared);
                                     while let Ok(b2) = bcast_rx.try_recv() {
-                                        for f in &b2.frags {
-                                            let _ = sess.try_send_unit(cur_us, f.frame_id, f.frag_idx, f.frag_count, f.priority, &f.data);
-                                        }
+                                        b2.enqueue(&mut sess, cur_us, &b2.shared);
                                     }
                                     let fd = sock.as_raw_fd();
                                     let (wp, wb) = flusher.flush_fd(&mut sess, cur_us, fd, use_gso, 64);
@@ -1805,6 +1847,102 @@ mod tests {
         assert_delivered(&out, &lab);
         assert!(jnum(&out.server, "churn_handshakes") > 0.0, "{}", out.server);
         assert!(jnum(&out.aud, "churn_joins") > 0.0, "{}", out.aud);
+    }
+
+    /// What `Session::poll_transmit` and `on_timer` emit over `ms`
+    /// milliseconds with no feedback from the peer: first transmissions,
+    /// then tail probes and whatever else the timers send again.
+    fn emit_all(sess: &mut Session, from_us: u64, ms: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        for step in 0..ms * 4 {
+            let now = from_us + step * 250;
+            sess.on_timer(now);
+            while let Some((_, n)) = sess.poll_transmit(now, &mut buf) {
+                out.push(buf[..n].to_vec());
+            }
+        }
+        out
+    }
+
+    /// The shared batch buffer changes where a viewer's bytes live, not
+    /// what the viewer sends or how far back it can retransmit: a session
+    /// fed by reference emits the datagrams of one fed by copy, also for a
+    /// viewer whose ring is too small for the stream (it refuses the same
+    /// units either way) and after ingest has let go of the batch.
+    #[test]
+    fn a_shared_batch_sends_what_private_copies_send_also_for_a_viewer_that_skips_units() {
+        for (ring_slots, encrypt) in [(1024usize, true), (16, true), (16, false)] {
+            let mk = || {
+                make_session(
+                    10_007,
+                    2,
+                    80,
+                    ring_slots,
+                    48,
+                    DeliveryMode::Immediate,
+                    FecMode::Adaptive,
+                    make_viewer_crypto(7, true, encrypt),
+                    true,
+                    false,
+                )
+            };
+            let (mut by_copy, mut by_ref) = (mk(), mk());
+            let (mut sent_copy, mut sent_ref) = (Vec::new(), Vec::new());
+            let (mut refused_copy, mut refused_ref) = (0u64, 0u64);
+            let mut now = 1_000u64;
+            for frame in 0..6u32 {
+                // One ingest batch: a 13-fragment frame, the last fragment short.
+                let mut builder = BatchBuilder::new();
+                let mut frags: Vec<Vec<u8>> = Vec::new();
+                for i in 0..13u16 {
+                    let len = if i == 12 { 700 } else { MTU };
+                    let data: Vec<u8> = (0..len).map(|b| (b as u32 * 31 + frame * 7 + i as u32) as u8).collect();
+                    let pkt = DeliveredPacket {
+                        conn_id: 100,
+                        seq: frame * 13 + i as u32,
+                        frame_id: frame,
+                        frag_idx: i,
+                        frag_count: 13,
+                        priority: Priority::Idr,
+                        len,
+                        sender_ts_us: 0,
+                        delivery_us: 0,
+                        recovered_by_fec: false,
+                        retransmitted: false,
+                    };
+                    builder.push(pkt, &data);
+                    frags.push(data);
+                }
+                let batch = builder.take(3).expect("a batch");
+                assert_eq!(batch.contrib_id, 3);
+                assert_eq!(batch.bytes.len(), 12 * MTU + 700);
+                for (i, data) in frags.iter().enumerate() {
+                    if by_copy.try_send_unit(now, frame, i as u16, 13, Priority::Idr, data).is_err() {
+                        refused_copy += 1;
+                    }
+                }
+                // As a shard does it: its own handle, then the batch is gone.
+                let handle = SharedPayload::from_arc(Arc::clone(&batch.bytes));
+                refused_ref += batch.enqueue(&mut by_ref, now, &handle);
+                drop(handle);
+                drop(batch);
+                // Between frames the viewer says nothing, so the timers
+                // probe and send again from what the session still holds.
+                sent_copy.extend(emit_all(&mut by_copy, now, 40));
+                sent_ref.extend(emit_all(&mut by_ref, now, 40));
+                now += 41_000;
+            }
+            sent_copy.extend(emit_all(&mut by_copy, now, 600));
+            sent_ref.extend(emit_all(&mut by_ref, now, 600));
+            assert_eq!(refused_copy, refused_ref, "ring {ring_slots}");
+            assert_eq!(refused_copy > 0, ring_slots == 16, "ring {ring_slots}: {refused_copy} refused");
+            assert!(sent_copy.len() > 6 * 13 / if ring_slots == 16 { 2 } else { 1 }, "{} datagrams", sent_copy.len());
+            assert_eq!(sent_copy.len(), sent_ref.len(), "ring {ring_slots} encrypt {encrypt}");
+            for (i, (a, b)) in sent_copy.iter().zip(&sent_ref).enumerate() {
+                assert_eq!(a, b, "datagram {i} differs (ring {ring_slots}, encrypt {encrypt})");
+            }
+        }
     }
 
     #[test]
