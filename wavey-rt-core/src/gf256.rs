@@ -279,83 +279,278 @@ pub fn detect() -> Level {
         .unwrap_or(Level::Scalar)
 }
 
-/// Runs `level`'s kernels against the scalar ones on a small fixed workload
-/// (every coefficient, every kernel shape, vector and scalar tails) and
-/// reports whether all bytes agree. Returns `false` for unsupported levels.
+// The self-test workload: a fixed list of kernel calls over a fixed pool of
+// bytes. The expected output is computed when the crate is compiled, by the
+// log/exp reference multiply, so the run-time check is the kernels plus one
+// comparison and never runs scalar code.
+
+/// Which entry point a self-test case goes through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StOp {
+    /// `mul_sum_add` / `mul_sum_copy` (direct small windows, the window
+    /// driver, the many-source kernels).
+    Sum,
+    /// `mul_add_4` / `mul_copy_4`.
+    Four,
+    /// `mul_add` / `mul_copy`.
+    One,
+    /// `mul_assign`, in place.
+    Assign,
+    /// `mul_add_16_sum`.
+    Prefix,
+}
+
+/// One self-test case: `n` sources into `len` bytes of output.
+#[derive(Clone, Copy, Debug)]
+struct StCase {
+    op: StOp,
+    /// The `=` form (output never read) instead of `^=`.
+    copy: bool,
+    n: u16,
+    len: u16,
+    /// 0: every source is `len` bytes; 1: source `k` is `k / 16` of `len`
+    /// shorter (a staircase); 2: every seventh source is about half of `len`.
+    rag: u8,
+    /// Source `k` is multiplied by `c0 + k * cstep` (wrapping).
+    c0: u8,
+    cstep: u8,
+}
+
+const fn st(op: StOp, copy: bool, n: u16, len: u16, rag: u8, c0: u8, cstep: u8) -> StCase {
+    StCase {
+        op,
+        copy,
+        n,
+        len,
+        rag,
+        c0,
+        cstep,
+    }
+}
+
+const ST_CASES: [StCase; 29] = [
+    // Nine sources: a full batch and a remainder at every level, through the
+    // window driver. 203 bytes end in an 11-byte vector tail, 150 in a 16-byte
+    // step and a 6-byte scalar tail, 7 are scalar only.
+    st(StOp::Sum, false, 9, 203, 0, 2, 29),
+    st(StOp::Sum, true, 9, 203, 0, 3, 31),
+    st(StOp::Sum, false, 9, 203, 1, 5, 37),
+    st(StOp::Sum, true, 9, 203, 1, 7, 41),
+    st(StOp::Sum, false, 9, 150, 0, 11, 43),
+    st(StOp::Sum, true, 9, 150, 0, 13, 47),
+    st(StOp::Sum, false, 9, 150, 1, 17, 53),
+    st(StOp::Sum, true, 9, 150, 1, 19, 59),
+    st(StOp::Sum, false, 9, 7, 0, 23, 61),
+    st(StOp::Sum, true, 9, 7, 0, 29, 67),
+    st(StOp::Sum, false, 9, 7, 1, 31, 71),
+    st(StOp::Sum, true, 9, 7, 1, 37, 73),
+    // Many-source kernels (the carry-less NEON one takes 20 or more sources
+    // of 512 bytes or more): 21 full-length sources, then 24 of which three
+    // are shorter. 539 bytes are sixteen 32-byte steps, one 16-byte step and
+    // an overlapping 11-byte tail.
+    st(StOp::Sum, false, 21, 539, 0, 41, 79),
+    st(StOp::Sum, true, 24, 539, 2, 43, 83),
+    // Every coefficient once: 256 sources of 32 bytes.
+    st(StOp::Sum, false, 256, 32, 0, 0, 1),
+    // Small windows, which skip the driver.
+    st(StOp::Sum, true, 3, 77, 0, 47, 89),
+    st(StOp::Sum, false, 7, 77, 0, 53, 97),
+    st(StOp::Sum, true, 8, 100, 0, 59, 101),
+    st(StOp::Sum, false, 2, 45, 0, 1, 255),
+    // The 4-way entry points.
+    st(StOp::Four, false, 4, 203, 0, 7, 124),
+    st(StOp::Four, true, 4, 203, 0, 9, 68),
+    // Single-source and in-place kernels.
+    st(StOp::One, false, 1, 203, 0, 2, 0),
+    st(StOp::One, true, 1, 203, 0, 0x1D, 0),
+    st(StOp::Assign, true, 1, 90, 0, 142, 0),
+    st(StOp::One, false, 1, 150, 0, 255, 0),
+    st(StOp::One, true, 1, 150, 0, 200, 0),
+    st(StOp::Assign, true, 1, 203, 0, 3, 0),
+    st(StOp::One, true, 1, 7, 0, 173, 0),
+    // The 16-byte prefix kernel, every coefficient.
+    st(StOp::Prefix, false, 256, 16, 0, 0, 1),
+];
+
+/// Bytes every self-test source is cut from.
+const ST_POOL_LEN: usize = 2304;
+/// What the output holds before a case runs.
+const ST_FILL: u8 = 0x5A;
+/// Bytes of output over all cases.
+const ST_TOTAL: usize = {
+    let (mut i, mut t) = (0, 0);
+    while i < ST_CASES.len() {
+        t += ST_CASES[i].len as usize;
+        i += 1;
+    }
+    t
+};
+
+const fn st_pool() -> [u8; ST_POOL_LEN] {
+    let mut pool = [0u8; ST_POOL_LEN];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut i = 0;
+    while i < ST_POOL_LEN {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        pool[i] = (x >> 32) as u8;
+        i += 1;
+    }
+    pool
+}
+
+/// Where source `k` of a case starts in the pool, and how long it is.
+const fn st_src(case: &StCase, k: usize) -> (usize, usize) {
+    let len = case.len as usize;
+    match case.op {
+        StOp::Prefix => (k * 7, 16),
+        StOp::Assign => (0, len),
+        _ => {
+            let l = match case.rag {
+                1 => len - (k * len) / 16,
+                2 if k % 7 == 3 => len / 2 + k,
+                _ => len,
+            };
+            ((k * 83) % (ST_POOL_LEN - 544), l)
+        }
+    }
+}
+
+const fn st_coef(case: &StCase, k: usize) -> u8 {
+    case.c0.wrapping_add((k as u8).wrapping_mul(case.cstep))
+}
+
+/// The output of every case, by the reference multiply.
+const fn st_expect() -> [u8; ST_TOTAL] {
+    let pool = st_pool();
+    let mut out = [ST_FILL; ST_TOTAL];
+    let (mut ci, mut off) = (0, 0);
+    while ci < ST_CASES.len() {
+        let case = &ST_CASES[ci];
+        let len = case.len as usize;
+        if case.copy {
+            let mut i = 0;
+            while i < len {
+                out[off + i] = 0;
+                i += 1;
+            }
+        }
+        let mut k = 0;
+        while k < case.n as usize {
+            let c = st_coef(case, k);
+            let (at, l) = st_src(case, k);
+            let l = if l < len { l } else { len };
+            let mut i = 0;
+            while c != 0 && i < l {
+                out[off + i] ^= mul(pool[at + i], c);
+                i += 1;
+            }
+            k += 1;
+        }
+        off += len;
+        ci += 1;
+    }
+    out
+}
+
+static ST_POOL: [u8; ST_POOL_LEN] = st_pool();
+static ST_EXPECT: [u8; ST_TOTAL] = st_expect();
+
+/// Runs every self-test case with `level`'s kernels into `out`.
 ///
-/// This is the guard that lets a level be selected on hardware it was never
-/// run on before: a level that disagrees with the scalar code on this CPU is
-/// never activated. Takes a few microseconds; called once per level change.
+/// # Safety
+/// `level.is_supported()` must hold.
+unsafe fn st_run(level: Level, out: &mut [u8; ST_TOTAL]) {
+    const MAX_N: usize = 256;
+    let pool: &'static [u8] = &ST_POOL;
+    let src = |case: &StCase, k: usize| -> &'static [u8] {
+        let (at, l) = st_src(case, k);
+        &pool[at..at + l]
+    };
+    let mut srcs = [&pool[..0]; MAX_N];
+    let mut coeffs = [0u8; MAX_N];
+    let mut off = 0;
+    for case in &ST_CASES {
+        let (n, len) = (case.n as usize, case.len as usize);
+        let dst = &mut out[off..off + len];
+        off += len;
+        match case.op {
+            StOp::Sum => {
+                for k in 0..n {
+                    srcs[k] = src(case, k);
+                    coeffs[k] = st_coef(case, k);
+                }
+                if case.copy {
+                    mul_sum_copy_lv(level, dst, &srcs[..n], &coeffs[..n]);
+                } else {
+                    mul_sum_add_lv(level, dst, &srcs[..n], &coeffs[..n]);
+                }
+            }
+            StOp::Four => {
+                let s: [&[u8]; 4] = std::array::from_fn(|k| src(case, k));
+                let c: [u8; 4] = std::array::from_fn(|k| st_coef(case, k));
+                if case.copy {
+                    mul_copy_4_lv(level, dst, s, c);
+                } else {
+                    mul_add_4_lv(level, dst, s, c);
+                }
+            }
+            StOp::One => {
+                if case.copy {
+                    mul_copy_lv(level, dst, src(case, 0), st_coef(case, 0));
+                } else {
+                    mul_add_lv(level, dst, src(case, 0), st_coef(case, 0));
+                }
+            }
+            StOp::Assign => {
+                dst.copy_from_slice(src(case, 0));
+                mul_assign_lv(level, dst, st_coef(case, 0));
+            }
+            StOp::Prefix => {
+                let mut acc = [ST_FILL; 16];
+                mul_add_16_sum_lv(
+                    level,
+                    &mut acc,
+                    (0..n).map(|k| {
+                        let mut block = [0u8; 16];
+                        block.copy_from_slice(src(case, k));
+                        (st_coef(case, k), block)
+                    }),
+                );
+                dst.copy_from_slice(&acc);
+            }
+        }
+    }
+}
+
+/// Whether `level`'s kernels reproduce `expect` on the self-test workload.
 #[cold]
-pub fn self_test(level: Level) -> bool {
+fn st_matches(level: Level, expect: &[u8; ST_TOTAL]) -> bool {
     if !level.is_supported() {
         return false;
     }
-    if level == Level::Scalar {
-        return true;
-    }
-    const N: usize = 9;
-    const LEN: usize = 203;
-    let mut src = [[0u8; LEN]; N];
-    let mut x = 0x9E37_79B9_7F4A_7C15u64;
-    for row in src.iter_mut() {
-        for b in row.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = (x >> 32) as u8;
-        }
-    }
-    let coeffs: [u8; N] = [2, 3, 29, 76, 142, 173, 200, 254, 255];
-    let mut ok = true;
-    // SAFETY (every block below): `level` is supported (checked above) and
-    // `Level::Scalar` always is.
-    // Windows of nine sources (a full batch plus a remainder at every level).
-    // 203 bytes ends in an 11-byte vector tail, 150 in a 16-byte step and a
-    // 6-byte scalar tail, 7 is scalar only; the ragged case adds a staircase.
-    for len in [LEN, 150, 7] {
-        let full: [&[u8]; N] = std::array::from_fn(|k| &src[k][..len]);
-        let ragged: [&[u8]; N] = std::array::from_fn(|k| &src[k][..len - (k * len) / 16]);
-        for srcs in [full, ragged] {
-            let (mut a, mut b) = ([0x5Au8; LEN], [0x5Au8; LEN]);
-            unsafe {
-                mul_sum_add_lv(level, &mut a[..len], &srcs, &coeffs);
-                mul_sum_add_lv(Level::Scalar, &mut b[..len], &srcs, &coeffs);
-            }
-            ok &= a == b;
-            unsafe {
-                mul_sum_copy_lv(level, &mut a[..len], &srcs, &coeffs);
-                mul_sum_copy_lv(Level::Scalar, &mut b[..len], &srcs, &coeffs);
-            }
-            ok &= a == b;
-        }
-    }
-    // Every coefficient through the single-source and in-place kernels and
-    // the 16-byte prefix kernel.
-    let (mut a, mut b) = ([0xA5u8; LEN], [0xA5u8; LEN]);
-    let (mut pa, mut pb) = ([0u8; 16], [0u8; 16]);
-    let block: [u8; 16] = std::array::from_fn(|i| src[1][i]);
-    for c in 0..=255u8 {
-        unsafe {
-            mul_add_lv(level, &mut a, &src[0], c);
-            mul_add_lv(Level::Scalar, &mut b, &src[0], c);
-            mul_assign_lv(level, &mut a[..90], c | 1);
-            mul_assign_lv(Level::Scalar, &mut b[..90], c | 1);
-            mul_add_16_sum_lv(level, &mut pa, std::iter::once((c, block)));
-            mul_add_16_sum_lv(Level::Scalar, &mut pb, std::iter::once((c, block)));
-        }
-    }
-    ok &= a == b && pa == pb;
-    unsafe {
-        mul_add_4_lv(level, &mut a, [&src[1], &src[2], &src[3], &src[4]], [7, 131, 1, 254]);
-        mul_add_4_lv(Level::Scalar, &mut b, [&src[1], &src[2], &src[3], &src[4]], [7, 131, 1, 254]);
-    }
-    ok &= a == b;
-    unsafe {
-        mul_copy_4_lv(level, &mut a, [&src[5], &src[6], &src[7], &src[8]], [9, 0, 77, 213]);
-        mul_copy_4_lv(Level::Scalar, &mut b, [&src[5], &src[6], &src[7], &src[8]], [9, 0, 77, 213]);
-    }
-    ok && a == b
+    let mut out = [ST_FILL; ST_TOTAL];
+    // SAFETY: `level` is supported (checked above).
+    unsafe { st_run(level, &mut out) };
+    out == *expect
+}
+
+/// Runs `level`'s kernels on a small fixed workload (every entry point, every
+/// coefficient, direct windows, the window driver with and without shorter
+/// sources, the many-source kernels, vector and scalar tails) and reports
+/// whether all bytes equal the reference result. Returns `false` for
+/// unsupported levels.
+///
+/// This is the guard that lets a level be selected on hardware it was never
+/// run on before: a level that computes anything else on this CPU is never
+/// activated. The reference result is computed at compile time, so the check
+/// runs the kernels once and compares: 3 to 5 microseconds on Apple M4
+/// (it was 36 while it also ran the scalar code at run time). Called once per
+/// level change.
+#[cold]
+pub fn self_test(level: Level) -> bool {
+    st_matches(level, &ST_EXPECT)
 }
 
 /// Active level; `0` until the first use.
@@ -383,6 +578,14 @@ fn init_level() -> Level {
 /// Chosen once on first use and cached: the `WAVEY_RT_GF256` environment
 /// variable if it names a [`Level`] that works on this CPU, otherwise
 /// [`detect`]. Each call afterwards is one relaxed atomic load.
+///
+/// The first call in a process reads the environment and runs [`self_test`]
+/// (13-18 microseconds on Apple M4, most of it first-touch of the kernels'
+/// code, which the first repair would otherwise pay).
+/// [`FecDecoder::new`](crate::fec::FecDecoder::new) makes that call, so
+/// every session has paid it before its first packet; code that uses this
+/// module or [`encode_repair`](crate::fec::encode_repair) without one can
+/// call `level()` once at start-up to keep it off its first repair.
 #[inline(always)]
 pub fn level() -> Level {
     let v = LEVEL.load(Ordering::Relaxed);
@@ -390,6 +593,14 @@ pub fn level() -> Level {
         return init_level();
     }
     Level::from_u8(v)
+}
+
+/// Whether [`level`] has already been resolved in this process (by a first
+/// use, [`set_level`] or [`FecDecoder::new`](crate::fec::FecDecoder::new)),
+/// so that the next kernel call does no one-time work.
+#[inline]
+pub fn level_resolved() -> bool {
+    LEVEL.load(Ordering::Relaxed) != 0
 }
 
 /// Forces the level used from now on by every thread. Returns `false`, and
@@ -2601,6 +2812,99 @@ mod tests {
         for lv in Level::ALL {
             assert_eq!(self_test(lv), lv.is_supported(), "{lv:?}");
         }
+    }
+
+    /// The compile-time expectation is the log/exp reference applied to the
+    /// case list, and a result that differs from it in any one case is
+    /// refused at every level.
+    #[test]
+    fn self_test_compares_every_case_with_the_reference() {
+        let mut want = [ST_FILL; ST_TOTAL];
+        let mut off = 0;
+        for case in &ST_CASES {
+            let len = case.len as usize;
+            let srcs: Vec<&[u8]> = (0..case.n as usize)
+                .map(|k| {
+                    let (at, l) = st_src(case, k);
+                    &ST_POOL[at..at + l]
+                })
+                .collect();
+            let coeffs: Vec<u8> = (0..case.n as usize).map(|k| st_coef(case, k)).collect();
+            ref_window(&mut want[off..off + len], &srcs, &coeffs, case.copy);
+            off += len;
+        }
+        assert_eq!(off, ST_TOTAL);
+        assert!(want == ST_EXPECT, "compile-time expectation differs from the reference");
+
+        let mut off = 0;
+        for (i, case) in ST_CASES.iter().enumerate() {
+            let len = case.len as usize;
+            for at in [off, off + len / 2, off + len - 1] {
+                let mut wrong = ST_EXPECT;
+                wrong[at] ^= 0x01;
+                for lv in supported_levels() {
+                    assert!(!st_matches(lv, &wrong), "{lv:?} accepted a wrong byte in case {i} {case:?}");
+                }
+            }
+            off += len;
+        }
+        for lv in supported_levels() {
+            assert!(st_matches(lv, &ST_EXPECT), "{lv:?}");
+        }
+    }
+
+    /// The case list reaches every path it is meant to guard: direct small
+    /// windows, the driver with a remainder and with a staircase, the
+    /// many-source kernel above its thresholds (with and without shorter
+    /// sources), all 256 coefficients through the payload and prefix kernels,
+    /// every entry point in both forms, and vector, 16-byte and scalar tails.
+    #[test]
+    fn self_test_workload_covers_every_path() {
+        let full = |c: &StCase| (0..c.n as usize).filter(|&k| st_src(c, k).1 >= c.len as usize).count();
+        for case in &ST_CASES {
+            assert!(case.n >= 1 && case.len >= 1, "{case:?}");
+            for k in 0..case.n as usize {
+                let (at, l) = st_src(case, k);
+                assert!(l >= 1 && at + l <= ST_POOL_LEN, "{case:?} source {k}");
+                if case.op != StOp::Sum {
+                    assert_eq!(l, case.len as usize, "{case:?}");
+                }
+            }
+        }
+        let sums = || ST_CASES.iter().filter(|c| c.op == StOp::Sum);
+        for copy in [false, true] {
+            assert!(sums().any(|c| c.copy == copy && (1..=SMALL_MAX).contains(&(c.n as usize)) && full(c) == c.n as usize));
+            assert!(sums().any(|c| c.copy == copy && c.n as usize > MAX_BATCH && c.n % 8 != 0 && full(c) == c.n as usize));
+            assert!(sums().any(|c| c.copy == copy && c.rag == 1 && full(c) < c.n as usize));
+            for op in [StOp::Four, StOp::One] {
+                assert!(ST_CASES.iter().any(|c| c.op == op && c.copy == copy), "{op:?} copy={copy}");
+            }
+        }
+        // Many-source kernels: all full-length, and with shorter sources left
+        // over, both above the carry-less kernel's thresholds.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let big = |c: &&StCase| full(c) >= neon_clmul::MIN_SOURCES && c.len as usize >= neon_clmul::MIN_LEN && c.len % 16 != 0;
+            assert!(sums().filter(big).any(|c| !c.copy && full(c) == c.n as usize));
+            assert!(sums().filter(big).any(|c| c.copy && full(c) < c.n as usize));
+        }
+        for op in [StOp::Sum, StOp::Prefix] {
+            assert!(
+                ST_CASES.iter().any(|c| c.op == op && {
+                    let mut seen = [false; 256];
+                    (0..c.n as usize).for_each(|k| seen[st_coef(c, k) as usize] = true);
+                    seen.iter().all(|&s| s)
+                }),
+                "{op:?} with every coefficient"
+            );
+        }
+        assert!(ST_CASES.iter().any(|c| c.op == StOp::Assign));
+        // Tails: an overlapping vector (remainder of 8 or more), a 16-byte
+        // step followed by a byte loop, and fewer than 16 bytes in all.
+        let lens = || ST_CASES.iter().map(|c| c.len as usize);
+        assert!(lens().any(|l| l > 64 && l % 16 >= TAIL_VEC_MIN));
+        assert!(lens().any(|l| l > 64 && l % 32 >= 16 && l % 16 != 0 && l % 16 < TAIL_VEC_MIN));
+        assert!(lens().any(|l| l < 16));
     }
 
     #[test]

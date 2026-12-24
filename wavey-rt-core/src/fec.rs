@@ -361,7 +361,15 @@ impl FecDecoder {
     /// the first time the path that needs it runs (or by [`warm_up`](Self::warm_up)),
     /// so send-only sessions and receivers on clean links never pay for
     /// decoder state.
+    ///
+    /// Also resolves the GF(256) kernel level ([`gf256::level`]) if nothing
+    /// in the process has yet. That one-time detection and self-test would
+    /// otherwise run inside the first repair a sender encodes or the first
+    /// loss a receiver recovers; every session builds a decoder, so it runs
+    /// when the first session is created instead. Afterwards this is one
+    /// atomic load.
     pub fn new() -> Self {
+        let _ = gf256::level();
         Self {
             pivots: BTreeMap::new(),
             spare: Vec::new(),
