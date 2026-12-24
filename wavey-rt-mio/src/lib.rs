@@ -976,10 +976,20 @@ pub struct EngineConfig {
     /// ms at most). The receive buffer is always raised where allowed: its
     /// job is to absorb bursts while the loop is busy.
     pub force_send_buffer: bool,
-    /// Linux `SO_BUSY_POLL` in microseconds: an empty receive call polls
-    /// the network device queue itself for up to this long instead of
-    /// waiting for the interrupt. Lower receive latency for more CPU, on a
-    /// dedicated core only; needs `CAP_NET_ADMIN`. Default 0 (off).
+    /// Experimental; default 0 (off). Sets Linux `SO_BUSY_POLL` on the
+    /// engine's socket to this many microseconds (older kernels want
+    /// `CAP_NET_ADMIN` for that). Its effect has not been measured: it
+    /// needs a network card with NAPI busy polling, which loopback is not.
+    ///
+    /// On its own it does little in this loop. The engine only issues
+    /// non-blocking receive calls, and such a call polls the device queue
+    /// once, not for this long; with readiness gating
+    /// ([`Engine::observe`]) it is issued only after the poller has
+    /// reported data anyway. What shortens the wake-up is busy polling
+    /// inside the wait, and that is switched on by the
+    /// `net.core.busy_poll` sysctl (or the per-epoll parameters of Linux
+    /// 6.9+), not by this option. `SO_PREFER_BUSY_POLL` (interrupt
+    /// deferral) is not set. Use on a dedicated core only.
     pub busy_poll_us: u32,
     /// IP TOS / IPv6 traffic-class byte for everything the socket sends
     /// (the DSCP is its upper six bits, e.g. `0xB8` for EF). Default

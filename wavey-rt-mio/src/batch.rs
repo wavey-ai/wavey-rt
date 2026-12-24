@@ -486,14 +486,13 @@ pub fn force_buffer_sizes(fd: std::os::fd::RawFd, bytes: usize, send: bool) -> (
     )
 }
 
-/// Sets `SO_BUSY_POLL` (microseconds; raising it needs `CAP_NET_ADMIN`)
-/// and, best effort, `SO_PREFER_BUSY_POLL` (Linux 5.11+).
+/// Sets `SO_BUSY_POLL` (microseconds; older kernels want `CAP_NET_ADMIN`
+/// to raise it). `SO_PREFER_BUSY_POLL` is left alone: it changes how the
+/// device defers its interrupts, which nothing here has measured.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn set_busy_poll(fd: std::os::fd::RawFd, micros: u32) -> io::Result<()> {
     let micros = micros.min(libc::c_int::MAX as u32) as libc::c_int;
-    set_socket_int(fd, libc::SO_BUSY_POLL, micros)?;
-    let _ = set_socket_int(fd, libc::SO_PREFER_BUSY_POLL, 1);
-    Ok(())
+    set_socket_int(fd, libc::SO_BUSY_POLL, micros)
 }
 
 /// `SO_BUSY_POLL` as the kernel reports it (0 when off or unreadable).
@@ -1600,6 +1599,37 @@ mod tests {
             assert_eq!(tx.submit(&sock, &q, t1 + GSO_RETRY_US).unwrap(), 4);
             assert_eq!(tx.last_plan, [4]);
             expect(&rx, &q.iter().collect::<Vec<_>>());
+        }
+
+        /// The busy-poll option sets `SO_BUSY_POLL` and nothing else.
+        #[test]
+        fn busy_poll_option_leaves_interrupt_deferral_alone() {
+            use std::os::fd::AsRawFd;
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let fd = sock.as_raw_fd();
+            let prefer = || {
+                let mut value: libc::c_int = -1;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `value` and `len` are live and `len` is `value`'s size.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_PREFER_BUSY_POLL,
+                        (&raw mut value).cast(),
+                        &raw mut len,
+                    )
+                };
+                (rc == 0).then_some(value)
+            };
+            let before = prefer();
+            if crate::batch::set_busy_poll(fd, 50).is_err() {
+                println!("skipped: SO_BUSY_POLL not permitted here");
+                return;
+            }
+            assert_eq!(crate::batch::busy_poll(fd), 50);
+            assert_eq!(prefer(), before);
+            assert!(before.is_none_or(|v| v == 0));
         }
 
         #[test]
