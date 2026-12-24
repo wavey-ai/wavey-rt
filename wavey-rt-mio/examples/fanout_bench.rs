@@ -20,7 +20,7 @@ use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
     SharedPayload, DEFAULT_MTU_PAYLOAD as MTU,
 };
-use wavey_rt_mio::poll_deadline;
+use wavey_rt_mio::{poll_deadline, Waiter};
 
 const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
 const SOCK_BUF_VIEWER: usize = 128 * 1024;
@@ -423,13 +423,37 @@ fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], _seg_len: usize, _n_pkts: usi
 
 struct GsoFlusher {
     buf: Vec<u8>,
+    /// The last `flush_fd` stopped because it had sent `max_pkts`, not
+    /// because the session had nothing more for this instant or a send
+    /// failed: the session may hold more. Its pacer says when
+    /// (`Session::next_timeout_us`); a caller that does not come back then
+    /// leaves the rest to its next timer sweep.
+    capped: bool,
+    /// Send syscalls issued.
+    sends: u64,
+    /// Sends the kernel refused (the datagrams of that send are lost, as
+    /// they always were here: ARQ recovers them).
+    send_errors: u64,
 }
 
 impl GsoFlusher {
     fn new() -> Self {
         Self {
             buf: vec![0u8; MAX_GSO_BYTES + MAX_DATAGRAM_LEN + 64],
+            capped: false,
+            sends: 0,
+            send_errors: 0,
         }
+    }
+
+    #[inline]
+    fn send_train(&mut self, fd: std::os::fd::RawFd, len: usize, seg_len: usize, n_pkts: usize) -> io::Result<usize> {
+        self.sends += 1;
+        let r = send_fd_gso(fd, &self.buf[..len], seg_len, n_pkts);
+        if r.is_err() {
+            self.send_errors += 1;
+        }
+        r
     }
 
     fn flush_fd(
@@ -442,17 +466,19 @@ impl GsoFlusher {
     ) -> (u64, u64) {
         let mut tot_pkts = 0u64;
         let mut tot_bytes = 0u64;
+        self.capped = false;
         if !use_gso || !cfg!(target_os = "linux") {
             for _ in 0..max_pkts {
                 let Some((_, wlen)) = sess.poll_transmit(now_us, &mut self.buf[..MAX_DATAGRAM_LEN]) else {
-                    break;
+                    return (tot_pkts, tot_bytes);
                 };
-                if send_fd_gso(fd, &self.buf[..wlen], 0, 1).is_err() {
-                    break;
+                if self.send_train(fd, wlen, 0, 1).is_err() {
+                    return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += 1;
                 tot_bytes += wlen as u64;
             }
+            self.capped = max_pkts > 0;
             return (tot_pkts, tot_bytes);
         }
 
@@ -460,9 +486,10 @@ impl GsoFlusher {
         let mut seg_len = 0usize;
         let mut batch_pkts = 0usize;
         let mut rem = max_pkts;
+        let mut drained = false;
         while rem > 0 {
             if pos + MAX_DATAGRAM_LEN > MAX_GSO_BYTES && batch_pkts > 0 {
-                if send_fd_gso(fd, &self.buf[..pos], seg_len, batch_pkts).is_err() {
+                if self.send_train(fd, pos, seg_len, batch_pkts).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += batch_pkts as u64;
@@ -473,6 +500,7 @@ impl GsoFlusher {
                 continue;
             }
             let Some((_, wlen)) = sess.poll_transmit(now_us, &mut self.buf[pos..pos + MAX_DATAGRAM_LEN]) else {
+                drained = true;
                 break;
             };
             rem -= 1;
@@ -486,7 +514,7 @@ impl GsoFlusher {
             } else if wlen < seg_len {
                 pos += wlen;
                 batch_pkts += 1;
-                if send_fd_gso(fd, &self.buf[..pos], seg_len, batch_pkts).is_err() {
+                if self.send_train(fd, pos, seg_len, batch_pkts).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += batch_pkts as u64;
@@ -495,7 +523,7 @@ impl GsoFlusher {
                 seg_len = 0;
                 batch_pkts = 0;
             } else {
-                if send_fd_gso(fd, &self.buf[..pos], seg_len, batch_pkts).is_err() {
+                if self.send_train(fd, pos, seg_len, batch_pkts).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += batch_pkts as u64;
@@ -507,11 +535,14 @@ impl GsoFlusher {
             }
         }
         if batch_pkts > 0 {
-            if send_fd_gso(fd, &self.buf[..pos], seg_len, batch_pkts).is_ok() {
+            if self.send_train(fd, pos, seg_len, batch_pkts).is_ok() {
                 tot_pkts += batch_pkts as u64;
                 tot_bytes += pos as u64;
+            } else {
+                return (tot_pkts, tot_bytes);
             }
         }
+        self.capped = !drained && max_pkts > 0;
         (tot_pkts, tot_bytes)
     }
 }
@@ -1106,45 +1137,486 @@ fn run_aud_rx(args: &[String]) -> String {
 // 3. RUST `mio` THREAD-PER-CORE SHARDED FANOUT SERVER (`server-mio`)
 // =============================================================================
 
-fn run_server_mio(args: &[String]) -> String {
-    let listen_ip = arg_str(args, "--listen-ip", "0.0.0.0");
-    let contrib_base = arg_u64(args, "--contrib-base", 19000) as u16;
+/// Command-line options of the sharded server.
+struct ServerOpts {
+    listen_ip: String,
+    contrib_base: u16,
+    contribs: usize,
+    shard_mode: String,
+    workers: usize,
+    secs: u64,
+    contrib_rtt: u64,
+    contrib_lat: u64,
+    fec_win: u16,
+    ring_slots: usize,
+    mode: DeliveryMode,
+    fec: FecMode,
+    encrypt: bool,
+    use_gso: bool,
+    /// `--continue-capped 1`: a flush that stops at its packet cap is
+    /// continued as soon as the session's pacer allows (see
+    /// [`ShardState::mark_cont`]). Off by default, by measurement: with it
+    /// a frame of more than 64 packets leaves in about 0.1 ms instead of
+    /// trickling out 32 packets per 2 ms sweep, but the lab's sessions are
+    /// paced at 32 Gbit/s (not at all, in effect) and its viewers have
+    /// 128 KB receive buffers, so the old trickle was the only pacing a
+    /// large frame had. On VM loopback (4 interleaved runs, quiet machine)
+    /// 100-packet frames arrived sooner with it (wait p95 6.7-7.3 ms ->
+    /// 4.5-6.6 ms) and 304-packet frames later (p99 26-32 ms -> 37-67 ms:
+    /// they overflow the viewer sockets); on a busy machine frames were
+    /// lost at both sizes. Turn it on together with a real pacing rate.
+    continue_capped: bool,
+}
+
+/// Packets one flush may send after a batch or feedback, and from the
+/// timer sweep. With `--continue-capped 1` a flush that stops at its cap
+/// is continued when the session's pacer allows the next burst (see
+/// [`ShardState::mark_cont`]); otherwise the next sweep carries on.
+const FLUSH_CAP: usize = 64;
+const SWEEP_FLUSH_CAP: usize = 32;
+/// Period of the timer sweep (µs).
+const SWEEP_US: u64 = 2_000;
+
+/// What a shard reports when it ends.
+#[derive(Default)]
+struct ShardOut {
+    wire_pkts: u64,
+    wire_bytes: u64,
+    handshakes: u64,
+    cpu_ms: f64,
+    /// Turns of the shard's loop.
+    turns: u64,
+    /// Datapath syscalls the shard thread issued (waits, receives, sends).
+    syscalls: u64,
+    /// Fragments a viewer's full send ring refused.
+    enq_full: u64,
+    /// Sends the kernel refused.
+    send_errors: u64,
+}
+
+/// What a shard thread is given.
+struct ShardCtx {
+    viewers: Vec<ViewerSpec>,
+    rx: mpsc::Receiver<Arc<FanoutBatch>>,
+    opts: Arc<ServerOpts>,
+    stop: Arc<AtomicBool>,
+    t0: Instant,
+    end_us: u64,
+}
+
+/// The viewers of one shard and the bookkeeping of its loop. Owned by the
+/// shard thread; nothing in it is shared.
+struct ShardState {
+    specs: Vec<ViewerSpec>,
+    sessions: Vec<Session>,
+    by_contrib: Vec<Vec<usize>>,
+    /// Viewers to flush this turn (feedback arrived, or a flush to continue).
+    dirty_q: VecDeque<usize>,
+    in_dirty: Vec<bool>,
+    /// Viewers whose flush stopped at its cap, and when each is to be
+    /// flushed again (`cont_min_us`: the earliest of those times).
+    cont_q: Vec<usize>,
+    in_cont: Vec<bool>,
+    cont_due: Vec<u64>,
+    cont_min_us: u64,
+    /// The turn in which a viewer was last flushed with a batch.
+    flushed_at: Vec<u64>,
+    /// Batches taken from the channel and not yet sent.
+    pend: Vec<Arc<FanoutBatch>>,
+    /// `pend` by contributor, each batch with this shard's handle to its
+    /// bytes, for the duration of one turn.
+    staged: Vec<Vec<(SharedPayload, Arc<FanoutBatch>)>>,
+    staged_c: Vec<usize>,
+    out: ShardOut,
+}
+
+impl ShardState {
+    fn new(specs: Vec<ViewerSpec>, o: &ServerOpts) -> Self {
+        let n = specs.len();
+        let mut sessions = Vec::with_capacity(n);
+        let mut by_contrib: Vec<Vec<usize>> = (0..o.contribs).map(|_| Vec::new()).collect();
+        for (k, v) in specs.iter().enumerate() {
+            let crypto = make_viewer_crypto(v.id, true, o.encrypt);
+            sessions.push(make_session(
+                (10_000 + v.id) as u32,
+                v.rtt_ms,
+                v.lat_ms,
+                o.ring_slots,
+                o.fec_win,
+                o.mode,
+                o.fec,
+                crypto,
+                true,
+                false,
+            ));
+            by_contrib[v.contrib_id].push(k);
+        }
+        Self {
+            specs,
+            sessions,
+            by_contrib,
+            dirty_q: VecDeque::with_capacity(n.max(16)),
+            in_dirty: vec![false; n],
+            cont_q: Vec::with_capacity(n.max(16)),
+            in_cont: vec![false; n],
+            cont_due: vec![0; n],
+            cont_min_us: u64::MAX,
+            flushed_at: vec![0; n],
+            pend: Vec::with_capacity(64),
+            staged: (0..o.contribs).map(|_| Vec::new()).collect(),
+            staged_c: Vec::with_capacity(o.contribs),
+            out: ShardOut::default(),
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, k: usize) {
+        if !self.in_dirty[k] {
+            self.in_dirty[k] = true;
+            self.dirty_q.push_back(k);
+        }
+    }
+
+    /// A flush of viewer `k` stopped at its packet cap; `due_us` is when
+    /// its session can send again (the pacer's next burst: some tens of
+    /// microseconds at the lab's rate cap). The shard wakes then and
+    /// continues, instead of leaving the rest of a large frame to the
+    /// timer sweep, which carries it away 32 packets every 2 ms
+    /// (`--continue-capped 1`; see [`ServerOpts::continue_capped`]). The
+    /// viewer is not flushed for this before `due_us`: an early flush gets
+    /// a partial burst from the pacer and cannot tell "paced" from "done".
+    #[inline]
+    fn mark_cont(&mut self, k: usize, due_us: u64) {
+        self.cont_due[k] = due_us;
+        self.cont_min_us = self.cont_min_us.min(due_us);
+        if !self.in_cont[k] {
+            self.in_cont[k] = true;
+            self.cont_q.push(k);
+        }
+    }
+
+    /// How long the loop may wait: until the timer sweep or the earliest
+    /// flush to continue; not at all with a batch in hand.
+    #[inline]
+    fn wait_us(&self, now_us: u64, next_sweep_us: u64) -> u64 {
+        if !self.pend.is_empty() {
+            return 0;
+        }
+        next_sweep_us.min(self.cont_min_us).saturating_sub(now_us).min(SWEEP_US)
+    }
+
+    /// Start of a turn: flushes that are due to continue join this turn's
+    /// dirty viewers.
+    fn begin_turn(&mut self, now_us: u64) {
+        self.out.turns += 1;
+        if self.cont_min_us > now_us {
+            return;
+        }
+        let mut min = u64::MAX;
+        let mut i = 0;
+        while i < self.cont_q.len() {
+            let k = self.cont_q[i];
+            if self.cont_due[k] <= now_us {
+                self.cont_q.swap_remove(i);
+                self.in_cont[k] = false;
+                self.mark_dirty(k);
+            } else {
+                min = min.min(self.cont_due[k]);
+                i += 1;
+            }
+        }
+        self.cont_min_us = min;
+    }
+
+    /// Sorts the pending batches by contributor, in arrival order, and
+    /// gives each a handle of this thread's own to its bytes.
+    fn stage(&mut self) {
+        for b in self.pend.drain(..) {
+            let c = b.contrib_id;
+            if self.staged[c].is_empty() {
+                self.staged_c.push(c);
+            }
+            self.staged[c].push((SharedPayload::from_arc(Arc::clone(&b.bytes)), b));
+        }
+    }
+
+    fn unstage(&mut self) {
+        for &c in &self.staged_c {
+            self.staged[c].clear();
+        }
+        self.staged_c.clear();
+    }
+
+    /// Queues every staged batch of contributor `c` on viewer `k`.
+    #[inline]
+    fn enqueue_staged(&mut self, c: usize, k: usize, now_us: u64) {
+        let sess = &mut self.sessions[k];
+        let mut refused = 0u64;
+        for (payload, batch) in &self.staged[c] {
+            refused += batch.enqueue(sess, now_us, payload);
+        }
+        self.out.enq_full += refused;
+        self.flushed_at[k] = self.out.turns;
+    }
+}
+
+/// Reads up to [`RxMulti::CAP`] datagrams from a non-blocking socket per
+/// call: one `recvmmsg` on Linux, where a count below `CAP` says the socket
+/// is empty and no second syscall is spent on hearing `EAGAIN`; one `recv`
+/// elsewhere.
+struct RxMulti {
+    bufs: Vec<[u8; MAX_DATAGRAM_LEN]>,
+    lens: [usize; Self::CAP],
+    /// Receive syscalls issued.
+    calls: u64,
+}
+
+impl RxMulti {
+    #[cfg(target_os = "linux")]
+    const CAP: usize = 8;
+    #[cfg(not(target_os = "linux"))]
+    const CAP: usize = 1;
+
+    fn new() -> Self {
+        Self { bufs: vec![[0u8; MAX_DATAGRAM_LEN]; Self::CAP], lens: [0; Self::CAP], calls: 0 }
+    }
+
+    /// Number of datagrams read: `0` when none is waiting (or on an error),
+    /// fewer than `CAP` when these were the last.
+    #[cfg(target_os = "linux")]
+    fn recv(&mut self, fd: std::os::fd::RawFd) -> usize {
+        // SAFETY: all-zero is a valid `iovec` and `mmsghdr` (null pointers,
+        // zero lengths).
+        let mut iov: [libc::iovec; Self::CAP] = unsafe { std::mem::zeroed() };
+        let mut hdrs: [libc::mmsghdr; Self::CAP] = unsafe { std::mem::zeroed() };
+        for i in 0..Self::CAP {
+            iov[i].iov_base = self.bufs[i].as_mut_ptr().cast();
+            iov[i].iov_len = MAX_DATAGRAM_LEN;
+            hdrs[i].msg_hdr.msg_iov = &mut iov[i];
+            hdrs[i].msg_hdr.msg_iovlen = 1;
+        }
+        self.calls += 1;
+        // SAFETY: `hdrs` holds `CAP` headers, each pointing at one `iovec`
+        // that covers a whole buffer of `self.bufs`; all of them outlive the
+        // call, and `MSG_DONTWAIT` keeps it from blocking.
+        let n = unsafe {
+            libc::recvmmsg(fd, hdrs.as_mut_ptr(), Self::CAP as libc::c_uint, libc::MSG_DONTWAIT, std::ptr::null_mut())
+        };
+        if n <= 0 {
+            return 0;
+        }
+        for i in 0..n as usize {
+            self.lens[i] = (hdrs[i].msg_len as usize).min(MAX_DATAGRAM_LEN);
+        }
+        n as usize
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn recv(&mut self, fd: std::os::fd::RawFd) -> usize {
+        self.calls += 1;
+        // SAFETY: the buffer is `MAX_DATAGRAM_LEN` writable bytes.
+        let n = unsafe { libc::recv(fd, self.bufs[0].as_mut_ptr().cast(), MAX_DATAGRAM_LEN, libc::MSG_DONTWAIT) };
+        if n <= 0 {
+            return 0;
+        }
+        self.lens[0] = n as usize;
+        1
+    }
+
+    #[inline]
+    fn dgram(&mut self, i: usize) -> &mut [u8] {
+        &mut self.bufs[i][..self.lens[i]]
+    }
+}
+
+#[inline]
+fn is_churn_join(d: &[u8]) -> bool {
+    d.len() >= CHURN_JOIN_LEN && d[0..4] == CHURN_JOIN_MAGIC
+}
+
+/// One fan-out shard on epoll: a connected socket per viewer.
+///
+/// A turn of the loop: wait (one `epoll_pwait2`) for feedback, a batch or
+/// the sweep deadline; read the ready viewer sockets (one `recvmmsg`
+/// each); then, viewer by viewer, queue what ingest delivered and send it
+/// while that viewer's state is in cache; then serve the viewers that only
+/// had feedback; then, every 2 ms, run every viewer's timers. Nothing is
+/// held back: feedback is handled in the turn that reads it and a batch
+/// in the turn that takes it.
+fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
+    use std::os::fd::AsRawFd;
+    let cpu_start = thread_cpu_ms();
+    let o = &*cx.opts;
+    let t0 = cx.t0;
+    let mut st = ShardState::new(cx.viewers, o);
+    let n = st.specs.len();
+    let mut socks = Vec::with_capacity(n);
+    for (k, v) in st.specs.iter().enumerate() {
+        let std_s = bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER);
+        let mut mio_s = mio::net::UdpSocket::from_std(std_s);
+        poll.registry().register(&mut mio_s, Token(k + 1), MioInterest::READABLE).unwrap();
+        socks.push(mio_s);
+    }
+    let mut waiter = Waiter::new(256);
+    let mut flusher = GsoFlusher::new();
+    let mut rxm = RxMulti::new();
+    let mut next_sweep_us = SWEEP_US;
+
+    // Sends what viewer `k` has for this instant, at most `cap` packets.
+    let flush = |st: &mut ShardState, flusher: &mut GsoFlusher, k: usize, now_us: u64, cap: usize| {
+        let (wp, wb) = flusher.flush_fd(&mut st.sessions[k], now_us, socks[k].as_raw_fd(), o.use_gso, cap);
+        st.out.wire_pkts += wp;
+        st.out.wire_bytes += wb;
+        if flusher.capped && o.continue_capped {
+            let due = st.sessions[k].next_timeout_us(now_us).unwrap_or(now_us + 1);
+            st.mark_cont(k, due);
+        }
+    };
+
+    loop {
+        let now_us = t0.elapsed().as_micros() as u64;
+        if now_us >= cx.end_us || cx.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let wait_us = st.wait_us(now_us, next_sweep_us);
+        let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
+        let mut cur_us = t0.elapsed().as_micros() as u64;
+        st.begin_turn(cur_us);
+
+        // 1. Viewer feedback and CHURN_JOIN, from the sockets epoll named.
+        for ev in waiter.iter() {
+            if ev.token == WAKE_TOKEN {
+                continue;
+            }
+            let k = ev.token.0 - 1;
+            let fd = socks[k].as_raw_fd();
+            let mut touched = false;
+            loop {
+                let got = rxm.recv(fd);
+                for i in 0..got {
+                    let d = rxm.dgram(i);
+                    if is_churn_join(d) {
+                        if handle_churn_join_server(d, &st.specs[k], &mut st.sessions[k], o.ring_slots, o.fec_win, o.mode, o.fec, o.encrypt, fd) {
+                            st.out.handshakes += 1;
+                        }
+                        continue;
+                    }
+                    st.sessions[k].on_datagram(cur_us, d);
+                    touched = true;
+                }
+                if got < RxMulti::CAP {
+                    break;
+                }
+            }
+            if touched {
+                st.mark_dirty(k);
+            }
+        }
+
+        // 2. Batches from ingest: per viewer, queue and send in one go. The
+        // clock is read per viewer, so the send times a session records
+        // are its own and not those of the first viewer of the pass.
+        while let Ok(b) = cx.rx.try_recv() {
+            st.pend.push(b);
+        }
+        if !st.pend.is_empty() {
+            st.stage();
+            for ci in 0..st.staged_c.len() {
+                let c = st.staged_c[ci];
+                for vi in 0..st.by_contrib[c].len() {
+                    let k = st.by_contrib[c][vi];
+                    cur_us = t0.elapsed().as_micros() as u64;
+                    st.enqueue_staged(c, k, cur_us);
+                    flush(&mut st, &mut flusher, k, cur_us, FLUSH_CAP);
+                }
+            }
+            st.unstage();
+            cur_us = t0.elapsed().as_micros() as u64;
+        }
+
+        // 3. Viewers that had feedback (or a flush due to continue) and were
+        // not served with a batch just now. One with nothing to transmit
+        // costs a few loads, not a walk through `poll_transmit`.
+        while let Some(k) = st.dirty_q.pop_front() {
+            st.in_dirty[k] = false;
+            if st.flushed_at[k] == st.out.turns || !st.sessions[k].has_tx_work() {
+                continue;
+            }
+            flush(&mut st, &mut flusher, k, cur_us, FLUSH_CAP);
+        }
+
+        // 4. Timer sweep: every viewer's timers run (RTT sync and the
+        // receive timers live there); only those with something to send
+        // are flushed.
+        if cur_us >= next_sweep_us {
+            next_sweep_us = cur_us + SWEEP_US;
+            for k in 0..n {
+                st.sessions[k].on_timer(cur_us);
+                if st.sessions[k].has_tx_work() {
+                    flush(&mut st, &mut flusher, k, cur_us, SWEEP_FLUSH_CAP);
+                }
+            }
+        }
+    }
+    let mut out = st.out;
+    out.syscalls = waiter.stats().syscalls + rxm.calls + flusher.sends;
+    out.send_errors = flusher.send_errors;
+    out.cpu_ms = thread_cpu_ms() - cpu_start;
+    out
+}
+
+fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, Vec<ViewerSpec>) {
     let contribs = arg_u64(args, "--contribs", 4) as usize;
-    let aud_spec = arg_str(args, "--aud-groups", "127.0.0.1:20480:128:20:80");
     let heavy_viewers = arg_u64(args, "--heavy-viewers", 0) as usize;
+    let aud_spec = arg_str(args, "--aud-groups", "127.0.0.1:20480:128:20:80");
     let _churn_per_group = arg_u64(args, "--churn-per-group", 0) as usize;
-    let shard_mode = arg_str(args, "--shard-mode", "contiguous");
-    let workers = arg_u64(args, "--workers", 8).max(1) as usize;
-    let secs = arg_u64(args, "--secs", 11);
-    let contrib_rtt = arg_u64(args, "--contrib-rtt-ms", 15);
-    let contrib_lat = arg_u64(args, "--contrib-lat-ms", 50);
-    let fec_win = arg_u64(args, "--fec-window", 48) as u16;
-    let ring_slots = arg_u64(args, "--ring-slots", 1024) as usize;
-    let mode = parse_mode(&arg_str(args, "--mode", "immediate"));
-    let fec = parse_fec(&arg_str(args, "--fec", "adaptive"));
-    let encrypt = arg_u64(args, "--encrypt", 1) != 0;
-    let use_gso = arg_u64(args, "--gso", 1) != 0;
-
+    let o = ServerOpts {
+        listen_ip: arg_str(args, "--listen-ip", "0.0.0.0"),
+        contrib_base: arg_u64(args, "--contrib-base", 19000) as u16,
+        contribs,
+        shard_mode: arg_str(args, "--shard-mode", default_shard_mode),
+        workers: arg_u64(args, "--workers", 8).max(1) as usize,
+        secs: arg_u64(args, "--secs", 11),
+        contrib_rtt: arg_u64(args, "--contrib-rtt-ms", 15),
+        contrib_lat: arg_u64(args, "--contrib-lat-ms", 50),
+        fec_win: arg_u64(args, "--fec-window", 48) as u16,
+        ring_slots: arg_u64(args, "--ring-slots", 1024) as usize,
+        mode: parse_mode(&arg_str(args, "--mode", "immediate")),
+        fec: parse_fec(&arg_str(args, "--fec", "adaptive")),
+        encrypt: arg_u64(args, "--encrypt", 1) != 0,
+        use_gso: arg_u64(args, "--gso", 1) != 0,
+        continue_capped: arg_u64(args, "--continue-capped", 0) != 0,
+    };
     let viewers = parse_aud_groups(&aud_spec, contribs, heavy_viewers);
-    let total_viewers = viewers.len();
+    (o, viewers)
+}
 
-    // Assign viewers to W shards (contiguous exposes real skew; striped spreads uniformly)
+/// Viewers to shards: `striped` deals them out in turn; `contiguous` cuts
+/// the list into runs, which puts neighbours (in the lab: all the heavy,
+/// lossy viewers) on the same shard.
+fn assign_shards(viewers: &[ViewerSpec], workers: usize, shard_mode: &str) -> Vec<Vec<ViewerSpec>> {
+    let total = viewers.len();
     let mut shard_viewers: Vec<Vec<ViewerSpec>> = (0..workers).map(|_| Vec::new()).collect();
     for (i, v) in viewers.iter().enumerate() {
-        let w = if shard_mode == "striped" {
-            i % workers
-        } else {
-            (i * workers) / total_viewers.max(1)
-        };
+        let w = if shard_mode == "striped" { i % workers } else { (i * workers) / total.max(1) };
         shard_viewers[w].push(v.clone());
     }
+    shard_viewers
+}
+
+fn run_server_mio(args: &[String]) -> String {
+    let (o, viewers) = parse_server_opts(args, "contiguous");
+    let o = Arc::new(o);
+    let workers = o.workers;
+    let total_viewers = viewers.len();
+    let mut shard_viewers = assign_shards(&viewers, workers, &o.shard_mode);
 
     // Create bounded channels + mio Wakers for each fanout shard
     let mut shard_txs = Vec::with_capacity(workers);
     let mut shard_rxs = Vec::with_capacity(workers);
     let mut shard_polls = Vec::with_capacity(workers);
     let mut shard_wakers = Vec::with_capacity(workers);
-    let mut contrib_to_shards: Vec<Vec<usize>> = (0..contribs).map(|_| Vec::new()).collect();
+    let mut contrib_to_shards: Vec<Vec<usize>> = (0..o.contribs).map(|_| Vec::new()).collect();
     for w in 0..workers {
         let p = Poll::new().expect("shard poll");
         let wk = Arc::new(Waker::new(p.registry(), WAKE_TOKEN).expect("waker"));
@@ -1153,7 +1625,7 @@ fn run_server_mio(args: &[String]) -> String {
         shard_wakers.push(wk);
         shard_txs.push(tx);
         shard_rxs.push(rx);
-        for c in 0..contribs {
+        for c in 0..o.contribs {
             if shard_viewers[w].iter().any(|v| v.contrib_id == c) {
                 contrib_to_shards[c].push(w);
             }
@@ -1162,146 +1634,32 @@ fn run_server_mio(args: &[String]) -> String {
 
     let u0 = read_proc_usage();
     let t0 = Instant::now();
-    let end_us = secs * 1_000_000;
+    let end_us = o.secs * 1_000_000;
     let stop = Arc::new(AtomicBool::new(false));
     let in_pkts = Arc::new(AtomicU64::new(0));
     let in_fec_rec = Arc::new(AtomicU64::new(0));
-    let out_wire_pkts = Arc::new(AtomicU64::new(0));
-    let out_wire_bytes = Arc::new(AtomicU64::new(0));
-    let churn_hs = Arc::new(AtomicU64::new(0));
-    let worker_cpus = Arc::new(Mutex::new(vec![0.0f64; workers]));
 
-    std::thread::scope(|sc| {
+    let outs: Vec<ShardOut> = std::thread::scope(|sc| {
         // Spawn W fanout shards
-        for w in 0..workers {
-            let mut poll = shard_polls.remove(0);
-            let rx = shard_rxs.remove(0);
-            let my_viewers = std::mem::take(&mut shard_viewers[w]);
-            let stop = Arc::clone(&stop);
-            let out_wp = Arc::clone(&out_wire_pkts);
-            let out_wb = Arc::clone(&out_wire_bytes);
-            let churn_hs = Arc::clone(&churn_hs);
-            let worker_cpus = Arc::clone(&worker_cpus);
-            sc.spawn(move || {
-                use std::os::fd::AsRawFd;
-                let cpu_start = thread_cpu_ms();
-                let n = my_viewers.len();
-                let mut socks = Vec::with_capacity(n);
-                let mut sessions = Vec::with_capacity(n);
-                let mut by_contrib: Vec<Vec<usize>> = (0..contribs).map(|_| Vec::new()).collect();
-                for (k, v) in my_viewers.iter().enumerate() {
-                    let std_s = bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER);
-                    let mut mio_s = mio::net::UdpSocket::from_std(std_s);
-                    poll.registry().register(&mut mio_s, Token(k + 1), MioInterest::READABLE).unwrap();
-                    socks.push(mio_s);
-                    let crypto = make_viewer_crypto(v.id, true, encrypt);
-                    sessions.push(make_session((10_000 + v.id) as u32, v.rtt_ms, v.lat_ms, ring_slots, fec_win, mode, fec, crypto, true, false));
-                    by_contrib[v.contrib_id].push(k);
-                }
-                let mut events = Events::with_capacity(256);
-                let mut flusher = GsoFlusher::new();
-                let mut rx_buf = [0u8; MAX_DATAGRAM_LEN];
-                let mut local_wp = 0u64;
-                let mut local_wb = 0u64;
-                let mut local_hs = 0u64;
-                let mut dirty_q: VecDeque<usize> = VecDeque::with_capacity(n.max(16));
-                let mut in_dirty = vec![false; n];
-                let mut next_sweep_us = 2_000u64;
-
-                loop {
-                    let now_us = t0.elapsed().as_micros() as u64;
-                    if now_us >= end_us || stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let wait_us = if dirty_q.is_empty() {
-                        next_sweep_us.saturating_sub(now_us).min(2_000)
-                    } else {
-                        0
-                    };
-                    let _ = poll_deadline(&mut poll, &mut events, Duration::from_micros(wait_us));
-                    let cur_us = t0.elapsed().as_micros() as u64;
-
-                    // 1. Drain incoming viewer feedback + CHURN_JOIN
-                    for ev in events.iter() {
-                        if ev.token() == WAKE_TOKEN {
-                            continue;
-                        }
-                        let k = ev.token().0 - 1;
-                        let mut touched = false;
-                        loop {
-                            match socks[k].recv(&mut rx_buf) {
-                                Ok(len) if len > 0 => {
-                                    if len >= CHURN_JOIN_LEN && rx_buf[0..4] == CHURN_JOIN_MAGIC {
-                                        if handle_churn_join_server(
-                                            &rx_buf[..len],
-                                            &my_viewers[k],
-                                            &mut sessions[k],
-                                            ring_slots,
-                                            fec_win,
-                                            mode,
-                                            fec,
-                                            encrypt,
-                                            socks[k].as_raw_fd(),
-                                        ) {
-                                            local_hs += 1;
-                                        }
-                                        continue;
-                                    }
-                                    sessions[k].on_datagram(cur_us, &mut rx_buf[..len]);
-                                    touched = true;
-                                }
-                                _ => break,
-                            }
-                        }
-                        if touched && !in_dirty[k] {
-                            in_dirty[k] = true;
-                            dirty_q.push_back(k);
-                        }
-                    }
-
-                    // 2. Drain broadcast batches from contributor ingest
-                    while let Ok(batch) = rx.try_recv() {
-                        // This shard's own handle to the batch's bytes.
-                        let payload = SharedPayload::from_arc(Arc::clone(&batch.bytes));
-                        for &k in &by_contrib[batch.contrib_id] {
-                            batch.enqueue(&mut sessions[k], cur_us, &payload);
-                            if !in_dirty[k] {
-                                in_dirty[k] = true;
-                                dirty_q.push_back(k);
-                            }
-                        }
-                    }
-
-                    // 3. Flush dirty viewers
-                    while let Some(k) = dirty_q.pop_front() {
-                        in_dirty[k] = false;
-                        let (wp, wb) = flusher.flush_fd(&mut sessions[k], cur_us, socks[k].as_raw_fd(), use_gso, 64);
-                        local_wp += wp;
-                        local_wb += wb;
-                    }
-
-                    // 4. Periodic timer sweep for retransmits/proactive FEC
-                    if cur_us >= next_sweep_us {
-                        next_sweep_us = cur_us + 2_000;
-                        for k in 0..n {
-                            sessions[k].on_timer(cur_us);
-                            let (wp, wb) = flusher.flush_fd(&mut sessions[k], cur_us, socks[k].as_raw_fd(), use_gso, 32);
-                            local_wp += wp;
-                            local_wb += wb;
-                        }
-                    }
-                }
-                out_wp.fetch_add(local_wp, Ordering::Relaxed);
-                out_wb.fetch_add(local_wb, Ordering::Relaxed);
-                churn_hs.fetch_add(local_hs, Ordering::Relaxed);
-                worker_cpus.lock().unwrap()[w] = thread_cpu_ms() - cpu_start;
-            });
+        let mut shard_handles = Vec::with_capacity(workers);
+        for (w, (poll, rx)) in shard_polls.drain(..).zip(shard_rxs.drain(..)).enumerate() {
+            let cx = ShardCtx {
+                viewers: std::mem::take(&mut shard_viewers[w]),
+                rx,
+                opts: Arc::clone(&o),
+                stop: Arc::clone(&stop),
+                t0,
+                end_us,
+            };
+            shard_handles.push(sc.spawn(move || shard_mio(cx, poll)));
         }
 
         // Spawn contributor RX ingest threads (2 threads or min(contribs, 4))
+        let contribs = o.contribs;
         let rx_threads = contribs.min(4).max(1);
         for rt in 0..rx_threads {
-            let listen_ip = listen_ip.clone();
+            let listen_ip = o.listen_ip.clone();
+            let o = Arc::clone(&o);
             let shard_txs = shard_txs.clone();
             let shard_wakers = shard_wakers.clone();
             let contrib_to_shards = contrib_to_shards.clone();
@@ -1321,13 +1679,13 @@ fn run_server_mio(args: &[String]) -> String {
                 let mut sessions = Vec::with_capacity(cids.len());
                 let mut peers: Vec<Option<SocketAddr>> = vec![None; cids.len()];
                 for (i, &c) in cids.iter().enumerate() {
-                    let addr: SocketAddr = format!("{listen_ip}:{}", contrib_base + c as u16).parse().unwrap();
+                    let addr: SocketAddr = format!("{listen_ip}:{}", o.contrib_base + c as u16).parse().unwrap();
                     let std_s = bind_std_udp(addr, SOCK_BUF_CONTRIB);
                     let mut mio_s = mio::net::UdpSocket::from_std(std_s);
                     poll.registry().register(&mut mio_s, Token(i), MioInterest::READABLE).unwrap();
                     socks.push(mio_s);
-                    let crypto = make_contrib_crypto(c, false, encrypt);
-                    sessions.push(make_session((100 + c) as u32, contrib_rtt, contrib_lat, 2048, fec_win, mode, fec, crypto, false, true));
+                    let crypto = make_contrib_crypto(c, false, o.encrypt);
+                    sessions.push(make_session((100 + c) as u32, o.contrib_rtt, o.contrib_lat, 2048, o.fec_win, o.mode, o.fec, crypto, false, true));
                 }
                 let mut rx_buf = [0u8; MAX_DATAGRAM_LEN];
                 let mut tx_buf = [0u8; MAX_DATAGRAM_LEN];
@@ -1391,28 +1749,48 @@ fn run_server_mio(args: &[String]) -> String {
                 in_fec_rec.fetch_add(fec_r, Ordering::Relaxed);
             });
         }
+
+        shard_handles.into_iter().map(|h| h.join().expect("shard thread")).collect()
     });
 
     let wall_s = t0.elapsed().as_secs_f64();
     let u1 = read_proc_usage();
-    let wp = out_wire_pkts.load(Ordering::Relaxed);
-    let wb = out_wire_bytes.load(Ordering::Relaxed);
-    let mbps = (wb as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
-    let wcpus = worker_cpus.lock().unwrap().clone();
-    let wcpus_json: Vec<String> = wcpus.iter().map(|v| format!("{v:.1}")).collect();
+    let mut tot = ShardOut::default();
+    let mut wcpus_json: Vec<String> = Vec::with_capacity(outs.len());
+    for so in &outs {
+        tot.wire_pkts += so.wire_pkts;
+        tot.wire_bytes += so.wire_bytes;
+        tot.handshakes += so.handshakes;
+        tot.turns += so.turns;
+        tot.syscalls += so.syscalls;
+        tot.enq_full += so.enq_full;
+        tot.send_errors += so.send_errors;
+        wcpus_json.push(format!("{:.1}", so.cpu_ms));
+    }
+    let mbps = (tot.wire_bytes as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
+    // The first fields are the line the lab has always parsed; the counters
+    // after `per_worker_cpu_ms` are additions.
     format!(
-        "{{\"impl\":\"rust-mio\",\"role\":\"fanout-server\",\"shard_mode\":\"{shard_mode}\",\"contribs\":{contribs},\"viewers\":{total_viewers},\"workers\":{workers},\"gso\":{},\"in_pkts\":{},\"in_fec_rec\":{},\"out_wire_pkts\":{wp},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}]}}",
-        usize::from(use_gso),
+        "{{\"impl\":\"rust-mio\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{},\"in_fec_rec\":{},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{}}}",
+        o.shard_mode,
+        o.contribs,
+        o.workers,
+        usize::from(o.use_gso),
         in_pkts.load(Ordering::Relaxed),
         in_fec_rec.load(Ordering::Relaxed),
-        churn_hs.load(Ordering::Relaxed),
+        tot.wire_pkts,
+        tot.handshakes,
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
         u1.user_ms - u0.user_ms,
         u1.sys_ms - u0.sys_ms,
         u1.vol_ctx.saturating_sub(u0.vol_ctx),
         u1.invol_ctx.saturating_sub(u0.invol_ctx),
         u1.rss_mb,
-        wcpus_json.join(",")
+        wcpus_json.join(","),
+        tot.turns,
+        tot.syscalls,
+        tot.enq_full,
+        tot.send_errors
     )
 }
 
@@ -1942,6 +2320,168 @@ mod tests {
             for (i, (a, b)) in sent_copy.iter().zip(&sent_ref).enumerate() {
                 assert_eq!(a, b, "datagram {i} differs (ring {ring_slots}, encrypt {encrypt})");
             }
+        }
+    }
+
+    /// A connected pair of loopback UDP sockets: (sender, receiver).
+    fn udp_pair() -> (std::net::UdpSocket, std::net::UdpSocket) {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = bind_connected_std_udp(rx.local_addr().unwrap(), 1024 * 1024);
+        rx.set_nonblocking(true).unwrap();
+        (tx, rx)
+    }
+
+    fn drain_count(rx: &std::net::UdpSocket) -> usize {
+        let mut buf = [0u8; 2048];
+        let mut n = 0;
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut quiet_since = Instant::now();
+        while Instant::now() < until && quiet_since.elapsed() < Duration::from_millis(150) {
+            match rx.recv(&mut buf) {
+                Ok(_) => {
+                    n += 1;
+                    quiet_since = Instant::now();
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        n
+    }
+
+    /// runtime-fanout-10: a flush that stops at its packet cap says so, and
+    /// the caller that comes back with the next clock reading gets the rest
+    /// of a large frame out at once.
+    #[test]
+    fn a_capped_flush_reports_it_and_the_next_one_continues() {
+        use std::os::fd::AsRawFd;
+        for use_gso in [false, true] {
+            let (tx, rx) = udp_pair();
+            let mut sess = make_session(10_001, 2, 80, 1024, 48, DeliveryMode::Immediate, FecMode::Off, None, true, false);
+            let frame = vec![0x5au8; 150 * MTU];
+            assert_eq!(sess.send_frame(1_000, 0, Priority::Idr, &frame), Some(150));
+            let mut flusher = GsoFlusher::new();
+            let (p1, _) = flusher.flush_fd(&mut sess, 1_000, tx.as_raw_fd(), use_gso, 64);
+            assert_eq!(p1, 64, "gso {use_gso}");
+            assert!(flusher.capped, "64 of 150 packets sent: the flush was capped (gso {use_gso})");
+            // Taken burst by burst: a default-sized receive buffer does not
+            // hold 150 datagrams.
+            let mut arrived = drain_count(&rx);
+            let mut sent = p1;
+            let mut now = 1_000u64;
+            let mut passes = 1;
+            while flusher.capped && passes < 10 {
+                // When the pacer allows the next burst: later, but soon.
+                let due = sess.next_timeout_us(now).expect("a capped session has a deadline");
+                assert!(due > now && due < now + 2_000, "next burst at {due}, now {now}");
+                now = due;
+                let (p, _) = flusher.flush_fd(&mut sess, now, tx.as_raw_fd(), use_gso, 64);
+                sent += p;
+                passes += 1;
+                arrived += drain_count(&rx);
+            }
+            assert!(sent >= 150, "gso {use_gso}: {sent} packets in {passes} passes");
+            assert!(passes <= 4, "gso {use_gso}: {passes} passes for 150 packets");
+            assert!(!flusher.capped);
+            assert_eq!(flusher.send_errors, 0);
+            if use_gso && cfg!(target_os = "linux") {
+                assert!(flusher.sends < sent, "{} sends for {sent} packets", flusher.sends);
+            } else {
+                assert_eq!(flusher.sends, sent);
+            }
+            assert_eq!(arrived as u64, sent, "gso {use_gso}");
+            // A flush that ends because the session is empty is not capped.
+            let (p, _) = flusher.flush_fd(&mut sess, now + 1, tx.as_raw_fd(), use_gso, 64);
+            assert_eq!(p, 0);
+            assert!(!flusher.capped);
+        }
+    }
+
+    /// The shard's bookkeeping for a capped flush: the loop wakes when the
+    /// flush is due, serves it once, and does not lose it when the viewer
+    /// is also dirty or is capped again with a later time.
+    #[test]
+    fn a_viewer_with_a_capped_flush_is_served_when_its_pacer_allows() {
+        let (o, viewers) = parse_server_opts(&argv("--contribs 2 --aud-groups 127.0.0.1:30000:6:2:80".into()), "striped");
+        let mut st = ShardState::new(viewers, &o);
+        assert_eq!(st.wait_us(1_000, 3_000), 2_000, "nothing due before the sweep");
+        st.mark_dirty(3);
+        st.mark_cont(3, 1_030);
+        st.mark_cont(5, 1_500);
+        st.mark_cont(3, 1_060); // capped again: the later time counts
+        assert_eq!(st.wait_us(1_000, 3_000), 30, "wakes for the continuation, not the sweep");
+        assert_eq!(st.wait_us(1_000, 1_010), 10);
+        // This turn's dirty pass takes viewer 3 once.
+        assert_eq!(st.dirty_q.pop_front(), Some(3));
+        st.in_dirty[3] = false;
+        assert_eq!(st.dirty_q.pop_front(), None);
+        // Woken early (feedback, say): nothing is due yet.
+        st.begin_turn(1_030);
+        assert!(st.dirty_q.is_empty());
+        assert_eq!(st.wait_us(1_030, 3_000), 30);
+        st.begin_turn(1_060);
+        assert_eq!(st.dirty_q.drain(..).collect::<Vec<_>>(), vec![3]);
+        st.in_dirty[3] = false;
+        assert_eq!(st.wait_us(1_060, 3_000), 440);
+        st.begin_turn(1_700);
+        assert_eq!(st.dirty_q.drain(..).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(st.wait_us(1_700, 3_000), 1_300);
+        assert_eq!(st.out.turns, 3);
+        // A batch in hand is never waited on.
+        st.pend.push(BatchBuilder::new().take(0).unwrap_or_else(|| {
+            Arc::new(FanoutBatch {
+                contrib_id: 0,
+                frags: Vec::new(),
+                bytes: Arc::from(&[][..]),
+                shared: SharedPayload::from_vec(Vec::new()),
+            })
+        }));
+        assert_eq!(st.wait_us(1_700, 3_000), 0);
+    }
+
+    /// Viewer sockets are read with one call per batch of datagrams, and a
+    /// short batch ends the read without a call that only finds the socket
+    /// empty (Linux; elsewhere one datagram per call).
+    #[test]
+    fn rx_multi_reads_every_datagram_and_stops_on_a_short_batch() {
+        use std::os::fd::AsRawFd;
+        let (tx, rx) = udp_pair();
+        for i in 0..20u8 {
+            tx.send(&vec![i; 100 + i as usize]).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut rxm = RxMulti::new();
+        let mut seen = Vec::new();
+        loop {
+            let got = rxm.recv(rx.as_raw_fd());
+            for i in 0..got {
+                let d = rxm.dgram(i);
+                seen.push((d[0], d.len()));
+            }
+            if got < RxMulti::CAP {
+                break;
+            }
+        }
+        let want: Vec<(u8, usize)> = (0..20u8).map(|i| (i, 100 + i as usize)).collect();
+        assert_eq!(seen, want);
+        if cfg!(target_os = "linux") {
+            assert_eq!(rxm.calls, 3, "20 datagrams are batches of 8, 8 and 4");
+        } else {
+            assert_eq!(rxm.calls, 21);
+        }
+        assert_eq!(rxm.recv(rx.as_raw_fd()), 0);
+    }
+
+    /// Frames of 150 packets, more than one flush may send: every one
+    /// still arrives whole through the sharded server, whether the rest of
+    /// a capped flush waits for the sweep or is continued at once.
+    #[test]
+    fn server_mio_delivers_frames_larger_than_one_flush() {
+        let lab = Lab { contribs: 1, viewers: 4, shards: 1, rate_mbps: 7.9, fps: 5, secs: 2, ..Lab::default() };
+        for extra in ["", "--continue-capped 1"] {
+            let out = run_lab(&lab, run_server_mio, extra);
+            assert_delivered(&out, &lab);
+            assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
+            assert!(jnum(&out.server, "turns") > 0.0 && jnum(&out.server, "syscalls") > 0.0, "{}", out.server);
         }
     }
 
