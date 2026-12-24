@@ -23,8 +23,9 @@
 //! # Options (environment variables; all default to the plain one-pass run)
 //!
 //! - `NETSIM_REPEAT=N`: run the 12 cases N times, print the lines of the pass
-//!   with the lowest total wall, then one `REPEAT` line with min / median / max
-//!   of the per-pass totals. The counters must be identical in every pass.
+//!   with the lowest total wall, then one `TOTAL 12-case 4K netsim (rust)
+//!   REPEAT xN` line with min / median / max of the per-pass totals and the
+//!   mode. The counters must be identical in every pass.
 //! - `NETSIM_CLOCK=raw|ticks|instant|off`: per-call timer. `raw` (default) is
 //!   Blood's primitive; `ticks` is the cheapest raw counter (`mach_absolute_time`
 //!   on macOS, same as `raw` elsewhere); `instant` is the `std::time::Instant`
@@ -60,6 +61,19 @@
 //! that sensitive to what the harness executes just before a clock read, in
 //! either language. `fifo` becomes the right default only once
 //! `netsim_lab.blood` has the same queue.
+//!
+//! # Output
+//!
+//! Everything is printed on stdout and nothing on stderr (except an option
+//! parse error, which exits with status 2). The plain run prints exactly the
+//! lines it always has. A run in any other mode says so at the end of its
+//! `TOTAL 12-case` line (` | clock=.. wire=.. check=.. rx_warm=..`), so a
+//! captured log shows what was measured; a `TOTAL 12-case` line with no such
+//! suffix is the like-for-like mode. The only lines the options add to or
+//! change start with `TOTAL 12-case`; every other line is the same in every
+//! mode up to its ` | wall=` timings, so a counter check that drops the
+//! `TOTAL 12-case` lines and the timings gives the same answer whatever
+//! `NETSIM_*` variables are exported.
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::time::Instant;
@@ -1092,6 +1106,13 @@ impl Opts {
         Ok(o)
     }
 
+    /// True when only `repeat` may differ from the default: the mode that is
+    /// like for like with `netsim_lab.blood`.
+    pub fn is_default_mode(&self) -> bool {
+        Self { repeat: 1, ..*self } == Self::default()
+    }
+
+    /// The mode as `clock=.. wire=.. check=.. rx_warm=..`.
     fn describe(&self) -> String {
         let clock = match self.clock {
             ClockKind::Raw => "raw",
@@ -1130,14 +1151,9 @@ pub struct PassTotals {
     pub proto_ms: f64,
 }
 
-/// Runs the 12 cases once, handing every output line except the final
-/// `TOTAL 12-case` line to `emit` as soon as its case finishes.
-pub fn run_pass(o: &Opts, emit: &mut dyn FnMut(String)) -> PassTotals {
-    let (set_c, set_ab) = cases();
-    run_pass_on(&set_c, &set_ab, o, emit)
-}
-
-/// `run_pass` over the given Set C and Set A / B / D cases.
+/// Runs the given Set C and Set A / B / D cases once, handing every output
+/// line except the final `TOTAL 12-case` line to `emit` as soon as its case
+/// finishes.
 pub fn run_pass_on(
     set_c: &[SimCase],
     set_ab: &[SimCase],
@@ -1182,11 +1198,19 @@ pub fn run_pass_on(
     }
 }
 
-fn total_line(t: PassTotals) -> String {
-    format!(
+/// The `TOTAL 12-case` line of a pass. In the default mode it is the line this
+/// benchmark has always printed; in any other mode the mode is appended, so a
+/// captured log cannot be mistaken for a like-for-like run.
+fn total_line(t: PassTotals, o: &Opts) -> String {
+    let mut line = format!(
         "TOTAL 12-case 4K netsim (rust): wall={:.2}ms proto={:.2}ms",
         t.wall_ms, t.proto_ms
-    )
+    );
+    if !o.is_default_mode() {
+        line.push_str(" | ");
+        line.push_str(&o.describe());
+    }
+    line
 }
 
 /// The deterministic part of an output line: everything before the timings.
@@ -1209,13 +1233,11 @@ pub fn min_median_max(values: &[f64]) -> (f64, f64, f64) {
 }
 
 /// `NETSIM_REPEAT` mode: runs `o.repeat` passes and returns the lines to print:
-/// the fastest pass (by total wall) in the usual format, then a `REPEAT` line.
-pub fn run_repeated(o: &Opts) -> Vec<String> {
-    let (set_c, set_ab) = cases();
-    run_repeated_on(&set_c, &set_ab, o)
-}
-
-/// `run_repeated` over the given Set C and Set A / B / D cases.
+/// the fastest pass (by total wall) in the usual format, then a
+/// `TOTAL 12-case 4K netsim (rust) REPEAT xN` line. That line starts like the
+/// pass total so that whatever drops or collects the `TOTAL 12-case` lines
+/// treats both alike, and has no `wall=` / `proto=` field a parser of the pass
+/// total could take for one.
 pub fn run_repeated_on(set_c: &[SimCase], set_ab: &[SimCase], o: &Opts) -> Vec<String> {
     let mut best: Option<(PassTotals, Vec<String>)> = None;
     let mut walls = Vec::with_capacity(o.repeat);
@@ -1241,15 +1263,29 @@ pub fn run_repeated_on(set_c: &[SimCase], set_ab: &[SimCase], o: &Opts) -> Vec<S
         best = Some((t, lines));
     }
     let (best_t, mut lines) = best.expect("repeat >= 1");
-    lines.push(total_line(best_t));
+    lines.push(total_line(best_t, o));
     let (w_min, w_med, w_max) = min_median_max(&walls);
     let (p_min, p_med, p_max) = min_median_max(&protos);
     lines.push(format!(
-        "REPEAT x{} ({}): wall min={w_min:.2}ms median={w_med:.2}ms max={w_max:.2}ms | proto min={p_min:.2}ms median={p_med:.2}ms max={p_max:.2}ms",
+        "TOTAL 12-case 4K netsim (rust) REPEAT x{}: wall min={w_min:.2}ms median={w_med:.2}ms max={w_max:.2}ms | proto min={p_min:.2}ms median={p_med:.2}ms max={p_max:.2}ms | {}",
         o.repeat,
         o.describe()
     ));
     lines
+}
+
+/// A whole run over the given cases: every line it prints goes to `emit`, one
+/// call per line, and nothing is written anywhere else.
+pub fn run_on(set_c: &[SimCase], set_ab: &[SimCase], o: &Opts, emit: &mut dyn FnMut(String)) {
+    if o.repeat == 1 {
+        // One pass, printed case by case.
+        let t = run_pass_on(set_c, set_ab, o, emit);
+        emit(total_line(t, o));
+    } else {
+        for l in run_repeated_on(set_c, set_ab, o) {
+            emit(l);
+        }
+    }
 }
 
 fn main() {
@@ -1260,18 +1296,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if o.repeat == 1 {
-        // One pass, printed case by case: the default output, unchanged.
-        if o != Opts::default() {
-            eprintln!("netsim_bench: {}", o.describe());
-        }
-        let t = run_pass(&o, &mut |l| println!("{l}"));
-        println!("{}", total_line(t));
-    } else {
-        for l in run_repeated(&o) {
-            println!("{l}");
-        }
-    }
+    let (set_c, set_ab) = cases();
+    run_on(&set_c, &set_ab, &o, &mut |l| println!("{l}"));
 }
 
 // Run by `cargo test` through `tests/netsim_harness.rs` (cargo builds examples
@@ -1585,7 +1611,10 @@ mod tests {
         for (v, k) in [("heap", WireKind::Heap), ("fifo", WireKind::Fifo)] {
             let got = Opts::parse(|name| (name == "NETSIM_WIRE").then(|| v.to_string())).unwrap();
             assert_eq!(got.wire, k);
-            assert_eq!(got.describe(), format!("clock=raw wire={v} check=1 rx_warm=0"));
+            assert_eq!(
+                got.describe(),
+                format!("clock=raw wire={v} check=1 rx_warm=0")
+            );
         }
         for bad in [
             &[("NETSIM_REPEAT", "0")],
@@ -1624,6 +1653,65 @@ mod tests {
         assert_eq!(counters_of("no timings here"), "no timings here");
     }
 
+    /// What `check_netsim.sh` compares with the baseline, as its `sed` leaves
+    /// it: no `TOTAL 12-case` line, and nothing from ` | wall=` on.
+    fn checked(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|l| !l.starts_with("TOTAL 12-case"))
+            .map(|l| counters_of(l))
+            .collect()
+    }
+
+    fn run_lines(set_c: &[SimCase], set_ab: &[SimCase], o: &Opts) -> Vec<String> {
+        let mut lines = Vec::new();
+        run_on(set_c, set_ab, o, &mut |l| lines.push(l));
+        lines
+    }
+
+    /// Exporting a `NETSIM_*` option must not make the bit-exact counter check
+    /// report a mismatch: whatever the mode adds to the output is on a
+    /// `TOTAL 12-case` line, which the check drops.
+    #[test]
+    fn no_option_changes_what_the_counter_check_compares() {
+        let cases = short_cases();
+        let set_c = [cases[0].0];
+        let set_ab = [cases[3].0];
+        let plain = run_lines(&set_c, &set_ab, &Opts::default());
+        // Header, case, Set C total, blank, header, case, blank, TOTAL.
+        assert_eq!(plain.len(), 8);
+        assert_eq!(checked(&plain).len(), 7);
+        let d = Opts::default();
+        for o in [
+            Opts {
+                wire: WireKind::Fifo,
+                ..d
+            },
+            Opts {
+                clock: ClockKind::Ticks,
+                ..d
+            },
+            Opts {
+                clock: ClockKind::Off,
+                ..d
+            },
+            Opts {
+                check_payload: false,
+                ..d
+            },
+            Opts { rx_warm: true, ..d },
+            Opts { repeat: 2, ..d },
+            Opts {
+                repeat: 2,
+                wire: WireKind::Fifo,
+                ..d
+            },
+        ] {
+            let got = run_lines(&set_c, &set_ab, &o);
+            assert_eq!(checked(&got), checked(&plain), "{o:?}");
+        }
+    }
+
     #[test]
     fn single_pass_and_repeat_print_the_same_lines() {
         let cases = short_cases();
@@ -1644,9 +1732,14 @@ mod tests {
             assert!(timings.contains("ms proto=") && timings.ends_with("ms"));
         }
         assert!(totals.wall_ms > 0.0 && totals.proto_ms > 0.0);
-        assert!(
-            total_line(totals).starts_with("TOTAL 12-case 4K netsim (rust): wall=")
-                && total_line(totals).contains("ms proto=")
+        let fixed = PassTotals {
+            wall_ms: 458.456,
+            proto_ms: 263.4,
+        };
+        // The plain run's total is the line the scripts have always parsed.
+        assert_eq!(
+            total_line(fixed, &one),
+            "TOTAL 12-case 4K netsim (rust): wall=458.46ms proto=263.40ms"
         );
 
         let three = Opts {
@@ -1658,9 +1751,82 @@ mod tests {
         for (a, b) in single.iter().zip(&repeated) {
             assert_eq!(counters_of(a), counters_of(b));
         }
+        // Default mode: the best pass's total has no suffix.
         assert!(repeated[8].starts_with("TOTAL 12-case 4K netsim (rust): wall="));
-        assert!(repeated[9]
-            .starts_with("REPEAT x3 (clock=raw wire=heap check=1 rx_warm=0): wall min="));
+        assert!(repeated[8].ends_with("ms") && !repeated[8].contains("clock="));
+        assert!(repeated[9].starts_with("TOTAL 12-case 4K netsim (rust) REPEAT x3: wall min="));
         assert!(repeated[9].contains(" | proto min=") && repeated[9].contains(" median="));
+        assert!(repeated[9].ends_with("ms | clock=raw wire=heap check=1 rx_warm=0"));
+        // A parser of the pass total (`wall=..ms proto=..ms`) finds nothing here.
+        assert!(!repeated[9].contains("wall=") && !repeated[9].contains("proto="));
+    }
+
+    /// A run in any mode but the default names the mode on its `TOTAL 12-case`
+    /// line, so a captured log shows what was measured.
+    #[test]
+    fn non_default_modes_are_named_on_the_total_line() {
+        let t = PassTotals {
+            wall_ms: 332.5,
+            proto_ms: 254.1,
+        };
+        let d = Opts::default();
+        assert!(d.is_default_mode());
+        assert!(Opts { repeat: 9, ..d }.is_default_mode());
+        assert_eq!(
+            total_line(t, &Opts { repeat: 9, ..d }),
+            "TOTAL 12-case 4K netsim (rust): wall=332.50ms proto=254.10ms"
+        );
+        for (o, mode) in [
+            (
+                Opts {
+                    wire: WireKind::Fifo,
+                    ..d
+                },
+                "clock=raw wire=fifo check=1 rx_warm=0",
+            ),
+            (
+                Opts {
+                    clock: ClockKind::Instant,
+                    ..d
+                },
+                "clock=instant wire=heap check=1 rx_warm=0",
+            ),
+            (
+                Opts {
+                    check_payload: false,
+                    ..d
+                },
+                "clock=raw wire=heap check=0 rx_warm=0",
+            ),
+            (
+                Opts {
+                    rx_warm: true,
+                    repeat: 3,
+                    ..d
+                },
+                "clock=raw wire=heap check=1 rx_warm=1",
+            ),
+        ] {
+            assert!(!o.is_default_mode());
+            assert_eq!(
+                total_line(t, &o),
+                format!("TOTAL 12-case 4K netsim (rust): wall=332.50ms proto=254.10ms | {mode}")
+            );
+        }
+        // The same through a whole run, single pass and repeated.
+        let cases = short_cases();
+        let (set_c, set_ab) = ([cases[0].0], [cases[3].0]);
+        let fifo = Opts {
+            wire: WireKind::Fifo,
+            ..d
+        };
+        let single = run_lines(&set_c, &set_ab, &fifo);
+        assert!(single[7].starts_with("TOTAL 12-case 4K netsim (rust): wall="));
+        assert!(single[7].ends_with("ms | clock=raw wire=fifo check=1 rx_warm=0"));
+        let repeated = run_lines(&set_c, &set_ab, &Opts { repeat: 2, ..fifo });
+        assert_eq!(repeated.len(), 9);
+        assert!(repeated[7].ends_with("ms | clock=raw wire=fifo check=1 rx_warm=0"));
+        assert!(repeated[8].starts_with("TOTAL 12-case 4K netsim (rust) REPEAT x2: wall min="));
+        assert!(repeated[8].ends_with("ms | clock=raw wire=fifo check=1 rx_warm=0"));
     }
 }
