@@ -8,11 +8,18 @@
 //!   over wire header AAD + payload with per-path nonce separation, cached
 //!   expanded key schedules, and authenticated preconfigured-key hellos.
 //!
-//! # AEAD backend
+//! # AEAD
 //!
-//! The per-packet AES-256-GCM is RustCrypto `aes-gcm` (pure Rust). No C and no
-//! assembly is compiled into this crate or any of its dependencies.
-//! [`AEAD_BACKEND`] names the backend in use.
+//! The per-packet AES-256-GCM is this crate's own single-pass implementation
+//! in Rust (`core::arch` intrinsics: ARMv8 AES + PMULL on aarch64, AES-NI or
+//! VAES with PCLMULQDQ on x86_64), chosen once per process by run-time CPU
+//! detection and a known-answer self-test, with RustCrypto `aes-gcm` as the
+//! portable fallback. Every kernel produces the bytes RustCrypto produces.
+//! See the `aead` module for the kernels and for the `WAVEY_RT_AEAD`
+//! override; [`aead_kernel`] names the one in use.
+//!
+//! No C and no assembly is compiled into this crate or any of its
+//! dependencies; BLAKE3 is in-tree, in safe Rust.
 //!
 //! # Handshake primitives
 //!
@@ -32,140 +39,31 @@ use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
+mod aead;
 mod blake3;
 
 /// AES-256-GCM authentication tag size in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
 
-/// Name of the AES-256-GCM backend compiled into this build: `"aes-gcm"`
-/// (RustCrypto, pure Rust).
-pub const AEAD_BACKEND: &str = aead::NAME;
+/// The AES-256-GCM implementation compiled into this build: this crate's own
+/// Rust kernels with RustCrypto `aes-gcm` as the portable fallback. Which
+/// kernel runs is decided at run time: see [`aead_kernel`].
+pub const AEAD_BACKEND: &str = "wavey-rt-gcm";
 
-/// Overwrites every byte of `*slot` with zero (through `zeroize`, so the
-/// stores cannot be optimised away), so that an AEAD key (AES round keys and
-/// GHASH key powers) does not stay readable in freed memory. This runs once
-/// per session, when the last `SessionCrypto` clone drops; nothing is wiped
-/// per packet.
+/// Name of the AES-256-GCM kernel this process uses: `"vaes-avx2"`,
+/// `"aesni-avx"` or `"aesni"` on x86_64, `"neon-aes"` on aarch64, or
+/// `"portable"` (RustCrypto `aes-gcm`) where none of those is supported by
+/// the CPU or passes its self-test.
 ///
-/// # Safety
-///
-/// The value in `slot` must never be used again in any way: not read, not
-/// called and not dropped. Call this only from `Drop::drop` of the type that
-/// owns `slot` (a `ManuallyDrop` field has no drop glue, so nothing touches the
-/// zeroed bytes afterwards). `T` must own no heap allocation or other
-/// resource, since its destructor is skipped.
-unsafe fn wipe_key<T>(slot: &mut std::mem::ManuallyDrop<T>) {
-    use std::mem::{size_of, ManuallyDrop, MaybeUninit};
-    // SAFETY: `slot` is a live, exclusive borrow of `size_of::<T>()` bytes;
-    // `MaybeUninit<u8>` has alignment 1 and admits any byte, padding
-    // included, and `slot` is not touched again while `bytes` is alive.
-    // Zeroing creates no value of type `T`, and the zeroed bytes are never
-    // interpreted as a `T` again (caller's contract), so it does not matter
-    // that all zeroes may be an invalid `T` (references, enum tags).
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            (slot as *mut ManuallyDrop<T>).cast::<MaybeUninit<u8>>(),
-            size_of::<T>(),
-        )
-    };
-    bytes.zeroize();
+/// The choice is made once, on first use, and can be forced with the
+/// environment variable `WAVEY_RT_AEAD=<name>` (ignored if the CPU cannot run
+/// that kernel or the kernel fails its self-test). Two more kernels exist
+/// only behind that variable: `"neon-aes-eor3"` (no faster than `"neon-aes"`
+/// where measured) and `"vaes-vpclmulqdq-avx2"` (never executed: no emulator
+/// or hardware for it was available when it was written).
+pub fn aead_kernel() -> &'static str {
+    aead::selected().name()
 }
-
-/// Pure-Rust AES-256-GCM (RustCrypto `aes-gcm`).
-mod aead_portable {
-    use super::AEAD_TAG_LEN;
-    use aes_gcm::aead::consts::U12;
-    use aes_gcm::aead::inout::InOutBuf;
-    use aes_gcm::aead::KeyInit;
-    use aes_gcm::aes::Aes256Enc;
-    use aes_gcm::{AeadInOut, AesGcm};
-    use std::mem::ManuallyDrop;
-
-    pub(super) const NAME: &str = "aes-gcm";
-
-    /// GCM only ever runs the block cipher forwards, so the key holds the
-    /// encryption schedule alone (`Aes256Gcm` also carries 240 B of decryption
-    /// round keys that are never read).
-    ///
-    /// Wiped once, when the key is dropped. `aes-gcm`'s own `zeroize` feature
-    /// is deliberately off: `aes-gcm` clones its GHASH state for every seal
-    /// and open, and with that feature each clone is volatile-wiped when it
-    /// drops, which costs 6-12 ns per packet (measured, Apple M4).
-    pub(super) struct Key(ManuallyDrop<AesGcm<Aes256Enc, U12>>);
-
-    impl Drop for Key {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is not used after this (it is `ManuallyDrop`,
-            // and `self` is being dropped); `AesGcm<Aes256Enc, _>` is plain
-            // inline data (round keys and GHASH key powers), no allocation.
-            unsafe { super::wipe_key(&mut self.0) }
-        }
-    }
-
-    impl Key {
-        pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self(ManuallyDrop::new(AesGcm::new(key.into())))
-        }
-
-        #[inline]
-        pub(super) fn seal(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            plain: &[u8],
-            out: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            let buf = InOutBuf::new(plain, out).expect("len match");
-            self.0
-                .encrypt_inout_detached(&nonce.into(), aad, buf)
-                .expect("AES-256-GCM encrypt")
-                .into()
-        }
-
-        #[inline]
-        pub(super) fn seal_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            self.0
-                .encrypt_inout_detached(&nonce.into(), aad, payload.into())
-                .expect("AES-256-GCM encrypt")
-                .into()
-        }
-
-        #[inline]
-        pub(super) fn open(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            cipher: &[u8],
-            out: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            let buf = InOutBuf::new(cipher, out).expect("len match");
-            self.0
-                .decrypt_inout_detached(&nonce.into(), aad, buf, &(*tag).into())
-                .is_ok()
-        }
-
-        #[inline]
-        pub(super) fn open_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            self.0
-                .decrypt_inout_detached(&nonce.into(), aad, payload.into(), &(*tag).into())
-                .is_ok()
-        }
-    }
-}
-
-use aead_portable as aead;
 
 /// FIPS 203 ML-KEM-768 encapsulation (public) key length in bytes.
 pub const MLKEM768_EK_LEN: usize = 1184;
@@ -722,9 +620,11 @@ impl SessionCrypto {
     /// Decrypts `cipher` directly into `out` in a single pass (zero intermediate
     /// `copy_from_slice`) and authenticates `aad` and `tag`.
     ///
-    /// Returns `false` if authentication fails. `out` then never holds the
-    /// unauthenticated plaintext (the tag is verified before anything is
-    /// written, so `out` is left as it was).
+    /// Returns `false` if authentication fails. `out` is then all zeroes: it
+    /// never holds the unauthenticated plaintext, and it does not keep what
+    /// it held before the call either (decryption is one pass, so the output
+    /// is written before the tag is known and taken back if the tag is
+    /// wrong). `cipher`, the datagram, is never modified.
     ///
     /// Panics if `cipher` and `out` differ in length.
     #[inline]
@@ -747,9 +647,9 @@ impl SessionCrypto {
 
     /// Decrypts and authenticates `payload` in place against `aad` and `tag`.
     ///
-    /// Returns `false` if authentication fails; `payload` is then the untouched
-    /// ciphertext, never unauthenticated plaintext, and the datagram must be
-    /// dropped.
+    /// Returns `false` if authentication fails; `payload` is then the
+    /// ciphertext exactly as it was passed in, never unauthenticated
+    /// plaintext, and the datagram must be dropped.
     #[inline]
     pub fn decrypt_in_place(
         &self,
@@ -1653,8 +1553,10 @@ mod tests {
 
     #[test]
     fn aead_backend_name_matches_build() {
-        assert_eq!(AEAD_BACKEND, "aes-gcm");
-        assert_eq!(aead_portable::NAME, "aes-gcm");
+        assert_eq!(AEAD_BACKEND, "wavey-rt-gcm");
+        let kernel = aead::Kernel::from_name(aead_kernel()).expect("a known kernel");
+        assert_eq!(kernel, aead::selected());
+        assert!(kernel.is_supported());
     }
 
     /// McGrew & Viega GCM spec test case 16 (AES-256, 96-bit IV, AAD) on the
@@ -1694,7 +1596,7 @@ mod tests {
             }};
         }
         check!(aead::Key::new(&key));
-        check!(aead_portable::Key::new(&key));
+        check!(aead::portable::Key::new(&key));
     }
 
     /// Selected backend vs the pure-Rust reference over many lengths, both AAD
@@ -1706,7 +1608,7 @@ mod tests {
         let (k1, k2) = test_keys();
         let tx = SessionCrypto::from_keys(k1, k2);
         let rx = SessionCrypto::from_keys(k2, k1);
-        let reference = aead_portable::Key::new(&k1);
+        let reference = aead::portable::Key::new(&k1);
 
         for (n, &len) in AEAD_TEST_LENS.iter().enumerate() {
             for aad_len in [0usize, 1, 16, 24] {
@@ -2003,9 +1905,9 @@ mod tests {
         assert_eq!(size_of::<SessionKeys>(), 2 * size_of::<aead::Key>() + 64);
         // The pure-Rust key carries the encryption schedule only.
         assert!(
-            size_of::<aead_portable::Key>() < size_of::<aes_gcm::Aes256Gcm>(),
+            size_of::<aead::portable::Key>() < size_of::<aes_gcm::Aes256Gcm>(),
             "{} vs {}",
-            size_of::<aead_portable::Key>(),
+            size_of::<aead::portable::Key>(),
             size_of::<aes_gcm::Aes256Gcm>()
         );
         // The client's transient handshake state: X25519 key, cached ek, ML-KEM dk.
@@ -2036,7 +1938,7 @@ mod tests {
     #[test]
     fn portable_aead_key_is_wiped_on_drop() {
         let (k1, _) = test_keys();
-        let key = aead_portable::Key::new(&k1);
+        let key = aead::portable::Key::new(&k1);
         let mut buf = [0x5au8; 64];
         let tag = key.seal_in_place([7; 12], b"aad", &mut buf);
         assert_ne!(buf, [0x5au8; 64]);
@@ -2051,7 +1953,7 @@ mod tests {
     /// `aes-gcm` clones its GHASH state on every seal and open; with its
     /// `zeroize` feature each clone is volatile-wiped as it drops, 6-12 ns per
     /// packet. The feature must stay off in this workspace: the key is wiped
-    /// once by `aead_portable::Key` instead (test above).
+    /// once by `aead::portable::Key` instead (test above).
     ///
     /// `needs_drop` cannot tell: `aes` and `polyval` always have a `Drop` impl
     /// and only its body depends on the feature. `ZeroizeOnDrop` is implemented
@@ -2097,24 +1999,32 @@ mod tests {
 
         let mut slot = std::mem::MaybeUninit::new(keys);
         let base = slot.as_ptr().cast::<u8>();
+        // Where each AEAD key keeps its round keys and GHASH key powers (the
+        // rest of an `aead::Key` is the kernel's number and padding).
+        // SAFETY: `slot` holds a valid `SessionKeys`.
+        let live = unsafe { slot.assume_init_ref() };
+        let aead_storage = [("tx", live.tx.secret_storage()), ("rx", live.rx.secret_storage())];
+        for (name, (ptr, len)) in aead_storage {
+            assert!(len >= 240 + 16, "{name}: schedule and GHASH key, {len} B");
+            // SAFETY: the range is the key's own initialised storage in `slot`.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            assert!(bytes.iter().any(|&b| b != 0), "{name} holds key material");
+        }
         // SAFETY: `slot` holds a valid `SessionKeys`, dropped exactly once.
         unsafe { std::ptr::drop_in_place(slot.as_mut_ptr()) };
-        // SAFETY (each call): the range lies inside `slot`, which still owns
-        // the storage, and the drop above wrote every byte of that range.
-        let range = |off: usize, len: usize| unsafe {
+        let range = |off: usize, len: usize| {
             assert!(off + len <= size_of::<SessionKeys>());
-            std::slice::from_raw_parts(base.add(off), len).to_vec()
+            // SAFETY: the range lies inside `slot` (asserted), which still
+            // owns the storage, and the drop above wrote every byte of it.
+            unsafe { std::slice::from_raw_parts(base.add(off), len).to_vec() }
         };
         let zero = |name: &str, off: usize, len: usize| {
             assert!(range(off, len).iter().all(|&b| b == 0), "{name} survives the drop");
         };
         zero("tx_hello", offset_of!(SessionKeys, tx_hello), 32);
         zero("rx_hello", offset_of!(SessionKeys, rx_hello), 32);
-        for (name, off) in [
-            ("tx", offset_of!(SessionKeys, tx)),
-            ("rx", offset_of!(SessionKeys, rx)),
-        ] {
-            zero(name, off, size_of::<aead::Key>());
+        for (name, (ptr, len)) in aead_storage {
+            zero(name, ptr as usize - base as usize, len);
         }
     }
 }

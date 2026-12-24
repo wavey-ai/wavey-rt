@@ -1,0 +1,6 @@
+#!/bin/sh
+# aarch64-unknown-linux-gnu, native on an arm64 Debian. See ../ld-wrap.
+LDW_LIBC=/usr/lib/aarch64-linux-gnu \
+LDW_GCC=$(echo /usr/lib/gcc/aarch64-linux-gnu/*) \
+LDW_DL=/lib/ld-linux-aarch64.so.1 \
+exec "$(dirname "$0")/../ld-wrap" "$@"

@@ -1,0 +1,1441 @@
+//! Tests of every AES-256-GCM kernel this CPU can run.
+//!
+//! The oracle is RustCrypto `aes-gcm`, called directly (not through
+//! `portable::Key`, which is itself under test). Every test runs each kernel
+//! in turn through `Key::with_kernel`, so nothing here depends on which kernel
+//! the process selected. Kernels the CPU lacks are skipped;
+//! `kernels_on_this_cpu` prints which ran, and fails if a kernel named in
+//! `WAVEY_RT_TEST_REQUIRE` (comma-separated) is not among them.
+
+use super::*;
+use aes_gcm::aead::KeyInit;
+use aes_gcm::{AeadInOut, Aes256Gcm};
+
+// ---------------------------------------------------------------------------
+// Support
+// ---------------------------------------------------------------------------
+
+/// The kernels this CPU supports, `portable` included.
+fn kernels() -> Vec<Kernel> {
+    Kernel::ALL
+        .iter()
+        .copied()
+        .filter(|k| k.is_supported())
+        .collect()
+}
+
+fn key_for(kernel: Kernel, key: &[u8; 32]) -> Key {
+    let k = Key::with_kernel(kernel, key).expect("supported kernel");
+    assert_eq!(k.kernel(), kernel, "the key runs on the kernel asked for");
+    k
+}
+
+/// RustCrypto `aes-gcm`, the reference.
+struct Oracle(Aes256Gcm);
+
+impl Oracle {
+    fn new(key: &[u8; 32]) -> Self {
+        Self(Aes256Gcm::new(key.into()))
+    }
+
+    fn seal(&self, nonce: [u8; 12], aad: &[u8], plain: &[u8]) -> (Vec<u8>, [u8; 16]) {
+        let mut buf = plain.to_vec();
+        let tag = self
+            .0
+            .encrypt_inout_detached(&nonce.into(), aad, buf.as_mut_slice().into())
+            .expect("oracle seal");
+        (buf, tag.into())
+    }
+
+    fn open(&self, nonce: [u8; 12], aad: &[u8], cipher: &[u8], tag: &[u8; 16]) -> Option<Vec<u8>> {
+        let mut buf = cipher.to_vec();
+        self.0
+            .decrypt_inout_detached(
+                &nonce.into(),
+                aad,
+                buf.as_mut_slice().into(),
+                &(*tag).into(),
+            )
+            .ok()
+            .map(|()| buf)
+    }
+}
+
+/// SplitMix64: deterministic test input.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn fill(&mut self, out: &mut [u8]) {
+        for chunk in out.chunks_mut(8) {
+            let v = self.next().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+
+    fn bytes<const N: usize>(&mut self) -> [u8; N] {
+        let mut b = [0u8; N];
+        self.fill(&mut b);
+        b
+    }
+
+    fn vec(&mut self, len: usize) -> Vec<u8> {
+        let mut v = vec![0u8; len];
+        self.fill(&mut v);
+        v
+    }
+}
+
+const CANARY: u8 = 0xC3;
+
+/// A byte window at a chosen offset from 16-byte alignment, with canary bytes
+/// on both sides: a kernel that writes outside the slice it was given is
+/// caught by `check`.
+struct Window {
+    buf: Vec<u8>,
+    off: usize,
+    len: usize,
+}
+
+impl Window {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: vec![CANARY; capacity + 64],
+            off: 0,
+            len: 0,
+        }
+    }
+
+    /// Places a window of `len` bytes whose address is `align` modulo 16.
+    fn place(&mut self, align: usize, len: usize) -> &mut [u8] {
+        assert!(align < 16 && len + 64 <= self.buf.len());
+        self.buf.fill(CANARY);
+        let base = self.buf.as_ptr() as usize;
+        self.off = (16 - base % 16) % 16 + 16 + align;
+        self.len = len;
+        let w = &mut self.buf[self.off..self.off + len];
+        assert_eq!(w.as_ptr() as usize % 16, align);
+        w
+    }
+
+    fn put(&mut self, align: usize, data: &[u8]) {
+        self.place(align, data.len()).copy_from_slice(data);
+    }
+
+    fn fill(&mut self, align: usize, len: usize, byte: u8) {
+        self.place(align, len).fill(byte);
+    }
+
+    fn get(&self) -> &[u8] {
+        &self.buf[self.off..self.off + self.len]
+    }
+
+    fn get_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[self.off..self.off + self.len]
+    }
+
+    #[track_caller]
+    fn check(&self, what: &str) {
+        let (before, rest) = self.buf.split_at(self.off);
+        let after = &rest[self.len..];
+        assert!(
+            before.iter().chain(after).all(|&b| b == CANARY),
+            "{what}: bytes outside the slice were written"
+        );
+    }
+}
+
+/// Scratch windows for one case: source, destination, associated data.
+struct Arena {
+    src: Window,
+    dst: Window,
+    aad: Window,
+}
+
+impl Arena {
+    fn new(max_len: usize, max_aad: usize) -> Self {
+        Self {
+            src: Window::new(max_len),
+            dst: Window::new(max_len),
+            aad: Window::new(max_aad),
+        }
+    }
+}
+
+/// One way to forge a datagram.
+#[derive(Clone, Copy, Debug)]
+enum Tamper {
+    /// Flip this bit of the tag.
+    Tag(usize),
+    /// Flip this bit of the ciphertext (modulo its length; none if empty).
+    Cipher(usize),
+    /// Flip this bit of the associated data (modulo its length; none if empty).
+    Aad(usize),
+    /// Flip this bit of the nonce.
+    Nonce(usize),
+    /// Drop the last ciphertext byte, keep the tag.
+    Truncate,
+    /// Drop the last byte of the associated data.
+    AadTruncate,
+}
+
+impl Tamper {
+    /// A different forgery for every `n`.
+    fn pick(n: usize) -> Tamper {
+        match n % 6 {
+            0 => Tamper::Tag(n / 6),
+            1 => Tamper::Cipher(n / 6),
+            2 => Tamper::Aad(n / 6),
+            3 => Tamper::Nonce(n / 6),
+            4 => Tamper::Truncate,
+            _ => Tamper::AadTruncate,
+        }
+    }
+
+    /// Applies the forgery; `false` if it does not apply to this input.
+    fn apply(
+        self,
+        nonce: &mut [u8; 12],
+        aad: &mut Vec<u8>,
+        cipher: &mut Vec<u8>,
+        tag: &mut [u8; 16],
+    ) -> bool {
+        fn flip(bytes: &mut [u8], bit: usize) -> bool {
+            if bytes.is_empty() {
+                return false;
+            }
+            let bit = bit % (bytes.len() * 8);
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            true
+        }
+        match self {
+            Tamper::Tag(bit) => flip(tag, bit),
+            Tamper::Cipher(bit) => flip(cipher, bit),
+            Tamper::Aad(bit) => flip(aad, bit),
+            Tamper::Nonce(bit) => flip(nonce, bit),
+            Tamper::Truncate => cipher.pop().is_some(),
+            Tamper::AadTruncate => aad.pop().is_some(),
+        }
+    }
+}
+
+/// Alignments (modulo 16) of the source, the destination and the AAD.
+#[derive(Clone, Copy, Debug)]
+struct Align(usize, usize, usize);
+
+/// A forgery must be refused by both call shapes, and must not leave
+/// plaintext behind: a separate destination comes back zeroed, an in-place
+/// buffer holds the ciphertext it was given.
+#[track_caller]
+fn check_rejected(
+    key: &Key,
+    oracle: &Oracle,
+    arena: &mut Arena,
+    nonce: [u8; 12],
+    aad: &[u8],
+    cipher: &[u8],
+    tag: &[u8; 16],
+    align: Align,
+    what: &str,
+) {
+    assert!(
+        oracle.open(nonce, aad, cipher, tag).is_none(),
+        "{what}: the oracle accepts it"
+    );
+    arena.aad.put(align.2, aad);
+
+    arena.src.put(align.0, cipher);
+    arena.dst.fill(align.1, cipher.len(), 0xA5);
+    let ok = key.open(
+        nonce,
+        arena.aad.get(),
+        arena.src.get(),
+        arena.dst.get_mut(),
+        tag,
+    );
+    assert!(!ok, "{what}: open accepted a forgery");
+    assert!(
+        arena.dst.get().iter().all(|&b| b == 0),
+        "{what}: open left output behind"
+    );
+    assert_eq!(arena.src.get(), cipher, "{what}: open changed its input");
+    arena.src.check(what);
+    arena.dst.check(what);
+
+    arena.dst.put(align.1, cipher);
+    let ok = key.open_in_place(nonce, arena.aad.get(), arena.dst.get_mut(), tag);
+    assert!(!ok, "{what}: open_in_place accepted a forgery");
+    assert_eq!(
+        arena.dst.get(),
+        cipher,
+        "{what}: open_in_place did not restore the datagram"
+    );
+    arena.dst.check(what);
+    assert_eq!(arena.aad.get(), aad, "{what}: the AAD was changed");
+    arena.aad.check(what);
+}
+
+/// Everything a key must do for one input, against the oracle: seal and open,
+/// into a second buffer and in place, byte-identical output, no write outside
+/// the slices, inputs untouched, and (if asked) one forgery refused.
+#[track_caller]
+fn check_case(
+    key: &Key,
+    oracle: &Oracle,
+    arena: &mut Arena,
+    nonce: [u8; 12],
+    aad: &[u8],
+    plain: &[u8],
+    align: Align,
+    tamper: Option<Tamper>,
+) {
+    let what = format!(
+        "{} len={} aad={} align={align:?} tamper={tamper:?}",
+        key.kernel().name(),
+        plain.len(),
+        aad.len()
+    );
+    let what = what.as_str();
+    let (want_cipher, want_tag) = oracle.seal(nonce, aad, plain);
+    arena.aad.put(align.2, aad);
+
+    // Seal into a second buffer.
+    arena.src.put(align.0, plain);
+    arena.dst.fill(align.1, plain.len(), 0xA5);
+    let tag = key.seal(nonce, arena.aad.get(), arena.src.get(), arena.dst.get_mut());
+    assert_eq!(tag, want_tag, "{what}: seal tag");
+    assert_eq!(arena.dst.get(), want_cipher, "{what}: seal ciphertext");
+    assert_eq!(arena.src.get(), plain, "{what}: seal changed its input");
+    arena.src.check(what);
+    arena.dst.check(what);
+
+    // Seal in place.
+    arena.dst.put(align.1, plain);
+    let tag = key.seal_in_place(nonce, arena.aad.get(), arena.dst.get_mut());
+    assert_eq!(tag, want_tag, "{what}: seal_in_place tag");
+    assert_eq!(
+        arena.dst.get(),
+        want_cipher,
+        "{what}: seal_in_place ciphertext"
+    );
+    arena.dst.check(what);
+
+    // Open into a second buffer.
+    arena.src.put(align.0, &want_cipher);
+    arena.dst.fill(align.1, plain.len(), 0xA5);
+    let ok = key.open(
+        nonce,
+        arena.aad.get(),
+        arena.src.get(),
+        arena.dst.get_mut(),
+        &want_tag,
+    );
+    assert!(ok, "{what}: open refused a genuine datagram");
+    assert_eq!(arena.dst.get(), plain, "{what}: open plaintext");
+    assert_eq!(
+        arena.src.get(),
+        want_cipher,
+        "{what}: open changed its input"
+    );
+    arena.src.check(what);
+    arena.dst.check(what);
+
+    // Open in place.
+    arena.dst.put(align.1, &want_cipher);
+    let ok = key.open_in_place(nonce, arena.aad.get(), arena.dst.get_mut(), &want_tag);
+    assert!(ok, "{what}: open_in_place refused a genuine datagram");
+    assert_eq!(arena.dst.get(), plain, "{what}: open_in_place plaintext");
+    arena.dst.check(what);
+    assert_eq!(arena.aad.get(), aad, "{what}: the AAD was changed");
+    arena.aad.check(what);
+
+    if let Some(tamper) = tamper {
+        let (mut n, mut a, mut c, mut t) = (nonce, aad.to_vec(), want_cipher, want_tag);
+        if tamper.apply(&mut n, &mut a, &mut c, &mut t) {
+            check_rejected(key, oracle, arena, n, &a, &c, &t, align, what);
+        }
+    }
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    if s == "-" {
+        return Vec::new();
+    }
+    assert!(s.len() % 2 == 0, "odd hex length");
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// One line of a vector file under `tests/data/aead/`.
+struct Vector {
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: Vec<u8>,
+    /// `None` where the file gives none (a NIST decryption case that fails).
+    plain: Option<Vec<u8>>,
+    cipher: Vec<u8>,
+    tag: [u8; 16],
+    genuine: bool,
+    id: String,
+}
+
+fn parse_vectors(text: &str) -> Vec<Vector> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|(n, line)| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            assert!(
+                f.len() == 7 || f.len() == 8,
+                "line {}: {} fields",
+                n + 1,
+                f.len()
+            );
+            let genuine = match f[6] {
+                "ok" => true,
+                "bad" => false,
+                other => panic!("line {}: result {other}", n + 1),
+            };
+            Vector {
+                key: unhex(f[0]).try_into().expect("256-bit key"),
+                nonce: unhex(f[1]).try_into().expect("96-bit nonce"),
+                aad: unhex(f[2]),
+                plain: (genuine || f.len() == 8).then(|| unhex(f[3])),
+                cipher: unhex(f[4]),
+                tag: unhex(f[5]).try_into().expect("128-bit tag"),
+                genuine,
+                id: f
+                    .get(7)
+                    .map_or_else(|| format!("line {}", n + 1), |id| format!("tcId {id}")),
+            }
+        })
+        .collect()
+}
+
+/// Runs a vector file through every kernel; returns (genuine, forged) counts.
+fn run_vectors(name: &str, text: &str) -> (usize, usize) {
+    let vectors = parse_vectors(text);
+    let mut arena = Arena::new(
+        vectors.iter().map(|v| v.cipher.len()).max().unwrap_or(0),
+        vectors.iter().map(|v| v.aad.len()).max().unwrap_or(0),
+    );
+    for kernel in kernels() {
+        for v in &vectors {
+            let what = format!("{name} {} on {}", v.id, kernel.name());
+            let key = key_for(kernel, &v.key);
+            let oracle = Oracle::new(&v.key);
+            if v.genuine {
+                let plain = v.plain.as_deref().expect("genuine vectors carry plaintext");
+                // The vector itself, independent of the oracle.
+                let mut cipher = vec![0u8; plain.len()];
+                let tag = key.seal(v.nonce, &v.aad, plain, &mut cipher);
+                assert_eq!(cipher, v.cipher, "{what}: ciphertext");
+                assert_eq!(tag, v.tag, "{what}: tag");
+                let mut out = vec![0xA5u8; plain.len()];
+                assert!(
+                    key.open(v.nonce, &v.aad, &v.cipher, &mut out, &v.tag),
+                    "{what}: open"
+                );
+                assert_eq!(out, plain, "{what}: plaintext");
+                // And every call shape, with a forgery of each kind.
+                for t in 0..6 {
+                    let align = Align(t, 15 - t, 3 * t);
+                    check_case(
+                        &key,
+                        &oracle,
+                        &mut arena,
+                        v.nonce,
+                        &v.aad,
+                        plain,
+                        align,
+                        Some(Tamper::pick(t + 6 * (v.cipher.len() + t))),
+                    );
+                }
+            } else {
+                check_rejected(
+                    &key,
+                    &oracle,
+                    &mut arena,
+                    v.nonce,
+                    &v.aad,
+                    &v.cipher,
+                    &v.tag,
+                    Align(1, 2, 3),
+                    &what,
+                );
+            }
+        }
+    }
+    let genuine = vectors.iter().filter(|v| v.genuine).count();
+    (genuine, vectors.len() - genuine)
+}
+
+// ---------------------------------------------------------------------------
+// Which kernels ran
+// ---------------------------------------------------------------------------
+
+/// Prints what this CPU supports and what the process selected. With
+/// `WAVEY_RT_TEST_REQUIRE=<name>,<name>` it fails unless each named kernel is
+/// supported here and passes its self-test: an emulated or cross run sets it,
+/// so that a kernel silently missing from the run is an error and not a
+/// quietly shorter test.
+#[test]
+fn kernels_on_this_cpu() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        println!(
+            "x86_64 features detected: ssse3={} sse4.1={} aes={} pclmulqdq={} avx={} avx2={} \
+             vaes={} vpclmulqdq={} avx512f={}",
+            has!("ssse3"),
+            has!("sse4.1"),
+            has!("aes"),
+            has!("pclmulqdq"),
+            has!("avx"),
+            has!("avx2"),
+            has!("vaes"),
+            has!("vpclmulqdq"),
+            has!("avx512f"),
+        );
+        assert_eq!(
+            Kernel::VaesAvx2.is_supported(),
+            has!("ssse3")
+                && has!("sse4.1")
+                && has!("aes")
+                && has!("pclmulqdq")
+                && has!("avx")
+                && has!("avx2")
+                && has!("vaes")
+        );
+        assert_eq!(
+            Kernel::VaesVpclmulAvx2.is_supported(),
+            Kernel::VaesAvx2.is_supported() && has!("vpclmulqdq")
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::is_aarch64_feature_detected as has;
+        println!(
+            "aarch64 features detected: neon={} aes={} pmull={} sha3={}",
+            has!("neon"),
+            has!("aes"),
+            has!("pmull"),
+            has!("sha3"),
+        );
+    }
+    for &kernel in Kernel::ALL {
+        let supported = kernel.is_supported();
+        println!(
+            "kernel {:22} supported={supported:5} self-test={:5} automatic={}",
+            kernel.name(),
+            supported && self_test(kernel),
+            Kernel::AUTOMATIC.contains(&kernel),
+        );
+        if supported {
+            assert!(self_test(kernel), "{} fails its self-test", kernel.name());
+        } else {
+            assert!(Key::with_kernel(kernel, &[0; 32]).is_none());
+        }
+    }
+    println!("selected for this process: {}", selected().name());
+    if let Ok(required) = std::env::var("WAVEY_RT_TEST_REQUIRE") {
+        for name in required.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            let kernel = Kernel::from_name(name)
+                .unwrap_or_else(|| panic!("WAVEY_RT_TEST_REQUIRE names an unknown kernel: {name}"));
+            assert!(
+                kernel.is_supported(),
+                "required kernel {name} is not supported by this CPU"
+            );
+        }
+    }
+}
+
+#[test]
+fn kernel_names_round_trip() {
+    for &kernel in Kernel::ALL {
+        assert_eq!(Kernel::from_name(kernel.name()), Some(kernel));
+        assert_eq!(Kernel::from_id(kernel as u8), Some(kernel));
+        assert_eq!(
+            Kernel::ALL
+                .iter()
+                .filter(|k| k.name() == kernel.name())
+                .count(),
+            1
+        );
+    }
+    assert_eq!(Kernel::from_name("no-such-kernel"), None);
+    assert_eq!(Kernel::from_id(0), None);
+    assert!(Kernel::AUTOMATIC.iter().all(|k| Kernel::ALL.contains(k)));
+    assert_eq!(Kernel::AUTOMATIC.last(), Some(&Kernel::Portable));
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        !Kernel::AUTOMATIC.contains(&Kernel::VaesVpclmulAvx2),
+        "a kernel that was never executed must not be chosen automatically"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn selection_prefers_the_first_usable_automatic_kernel() {
+    let first = Kernel::AUTOMATIC
+        .iter()
+        .copied()
+        .find(|k| k.is_supported())
+        .unwrap();
+    assert_eq!(choose(None), first);
+    // The process-wide choice is that one too, unless the environment forces
+    // another (the lab does that; then it must be a supported kernel).
+    match std::env::var("WAVEY_RT_AEAD") {
+        Ok(name) => assert_eq!(selected(), choose(Some(&name))),
+        Err(_) => assert_eq!(selected(), first),
+    }
+    assert!(selected().is_supported());
+}
+
+#[test]
+fn selection_honours_a_forced_kernel() {
+    assert_eq!(choose(Some("portable")), Kernel::Portable);
+    assert_eq!(choose(Some("  portable\n")), Kernel::Portable);
+    for &kernel in Kernel::ALL {
+        let want = if kernel.is_supported() {
+            kernel
+        } else {
+            choose(None)
+        };
+        assert_eq!(
+            choose(Some(kernel.name())),
+            want,
+            "forcing {}",
+            kernel.name()
+        );
+    }
+    // Unknown names fall back to the automatic choice.
+    for name in ["", "fastest", "PORTABLE", "aws-lc", "neon aes"] {
+        assert_eq!(choose(Some(name)), choose(None), "forcing {name:?}");
+    }
+}
+
+#[test]
+fn selection_skips_a_kernel_that_fails_its_self_test() {
+    let supported: Vec<Kernel> = Kernel::AUTOMATIC
+        .iter()
+        .copied()
+        .filter(|k| k.is_supported())
+        .collect();
+    // Fail the first n kernels: the next one is chosen.
+    for n in 0..supported.len() {
+        let chosen = choose_with(None, |k| k.is_supported() && !supported[..n].contains(&k));
+        assert_eq!(chosen, supported[n]);
+    }
+    // Everything fails (it cannot: `portable` is RustCrypto): still portable.
+    assert_eq!(choose_with(None, |_| false), Kernel::Portable);
+    // A forced kernel that fails is not used.
+    for &kernel in Kernel::ALL {
+        assert_eq!(
+            choose_with(Some(kernel.name()), |k| k == Kernel::Portable),
+            Kernel::Portable
+        );
+    }
+}
+
+/// The pinned self-test digest is what RustCrypto computes, today.
+#[test]
+fn self_test_digest_is_rustcrypto_output() {
+    assert_eq!(self_test_digest(Kernel::Portable), Some(SELF_TEST_DIGEST));
+
+    // The same cases, sealed by the oracle directly.
+    let mut key_bytes = [0u8; 32];
+    for (i, b) in key_bytes.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(0x1d) ^ 0xa7;
+    }
+    let oracle = Oracle::new(&key_bytes);
+    let mut digest = super::super::blake3::Hasher::new();
+    let mut nonce = [0x5au8; 12];
+    for (n, &(len, aad_len)) in SELF_TEST_CASES.iter().enumerate() {
+        nonce[0] = n as u8;
+        nonce[11] = len as u8;
+        let aad: Vec<u8> = (0..aad_len).map(|i| (i * 7 + n) as u8).collect();
+        let plain: Vec<u8> = (0..len).map(|i| (i * 131 + 7 * n + 3) as u8).collect();
+        let (cipher, tag) = oracle.seal(nonce, &aad, &plain);
+        digest.update(&cipher).update(&tag);
+    }
+    assert_eq!(*digest.finalize().as_bytes(), SELF_TEST_DIGEST);
+
+    for kernel in kernels() {
+        assert_eq!(
+            self_test_digest(kernel),
+            Some(SELF_TEST_DIGEST),
+            "{}",
+            kernel.name()
+        );
+        assert!(self_test(kernel), "{}", kernel.name());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Known answers
+// ---------------------------------------------------------------------------
+
+/// McGrew & Viega, "The Galois/Counter Mode of Operation": the four AES-256
+/// test cases with a 96-bit IV (13 to 16).
+#[test]
+fn gcm_specification_test_cases() {
+    let zero_key = "0000000000000000000000000000000000000000000000000000000000000000";
+    let key = "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308";
+    let plain_15 = concat!(
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72",
+        "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+    );
+    let cipher_15 = concat!(
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa",
+        "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad"
+    );
+    // (key, nonce, aad, plaintext, ciphertext, tag)
+    let cases = [
+        (
+            zero_key,
+            "000000000000000000000000",
+            "-",
+            "-",
+            "-",
+            "530f8afbc74536b9a963b4f1c4cb738b",
+        ),
+        (
+            zero_key,
+            "000000000000000000000000",
+            "-",
+            "00000000000000000000000000000000",
+            "cea7403d4d606b6e074ec5d3baf39d18",
+            "d0d1c8a799996bf0265b98b5d48ab919",
+        ),
+        (
+            key,
+            "cafebabefacedbaddecaf888",
+            "-",
+            plain_15,
+            cipher_15,
+            "b094dac5d93471bdec1a502270e3cc6c",
+        ),
+        (
+            key,
+            "cafebabefacedbaddecaf888",
+            "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+            &plain_15[..120],
+            &cipher_15[..120],
+            "76fc6ece0f4e1768cddf8853bb2d551b",
+        ),
+    ];
+    for kernel in kernels() {
+        for (n, (key, nonce, aad, plain, cipher, tag)) in cases.iter().enumerate() {
+            let what = format!("test case {} on {}", 13 + n, kernel.name());
+            let k = key_for(kernel, &unhex(key).try_into().unwrap());
+            let nonce: [u8; 12] = unhex(nonce).try_into().unwrap();
+            let (aad, plain, cipher) = (unhex(aad), unhex(plain), unhex(cipher));
+            let tag: [u8; 16] = unhex(tag).try_into().unwrap();
+
+            let mut out = vec![0u8; plain.len()];
+            assert_eq!(k.seal(nonce, &aad, &plain, &mut out), tag, "{what}: tag");
+            assert_eq!(out, cipher, "{what}: ciphertext");
+            let mut buf = plain.clone();
+            assert_eq!(
+                k.seal_in_place(nonce, &aad, &mut buf),
+                tag,
+                "{what}: tag in place"
+            );
+            assert_eq!(buf, cipher, "{what}: ciphertext in place");
+            assert!(
+                k.open_in_place(nonce, &aad, &mut buf, &tag),
+                "{what}: open in place"
+            );
+            assert_eq!(buf, plain, "{what}: plaintext in place");
+            let mut out = vec![0u8; plain.len()];
+            assert!(k.open(nonce, &aad, &cipher, &mut out, &tag), "{what}: open");
+            assert_eq!(out, plain, "{what}: plaintext");
+        }
+    }
+}
+
+/// NIST CAVP `gcmEncryptExtIV256.rsp`: all 375 cases with a 96-bit IV and a
+/// 128-bit tag.
+#[test]
+fn nist_cavp_encrypt_vectors() {
+    let counts = run_vectors(
+        "NIST CAVP gcmEncryptExtIV256",
+        include_str!("../../../tests/data/aead/nist_cavp_gcm_encrypt_ext_iv_256.txt"),
+    );
+    assert_eq!(counts, (375, 0));
+}
+
+/// NIST CAVP `gcmDecrypt256.rsp`: all 375 cases with a 96-bit IV and a
+/// 128-bit tag; 191 of them are forgeries that must be refused.
+#[test]
+fn nist_cavp_decrypt_vectors() {
+    let counts = run_vectors(
+        "NIST CAVP gcmDecrypt256",
+        include_str!("../../../tests/data/aead/nist_cavp_gcm_decrypt_256.txt"),
+    );
+    assert_eq!(counts, (184, 191));
+}
+
+/// Project Wycheproof `aes_gcm_test.json`: all 66 cases with a 256-bit key, a
+/// 96-bit IV and a 128-bit tag.
+#[test]
+fn wycheproof_vectors() {
+    let (genuine, forged) = run_vectors(
+        "Wycheproof aes_gcm_test",
+        include_str!("../../../tests/data/aead/wycheproof_aes_gcm_256.txt"),
+    );
+    assert_eq!(genuine + forged, 66);
+    assert!(
+        genuine >= 30 && forged >= 27,
+        "{genuine} genuine, {forged} forged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Differential against RustCrypto
+// ---------------------------------------------------------------------------
+
+/// Every payload length from 0 to 2048 bytes with every AAD length from 0 to
+/// 64 bytes: 133 185 inputs per kernel, each sealed and opened in both call
+/// shapes with random key, nonce and alignments, and one forgery refused.
+#[test]
+fn every_length_matches_rustcrypto() {
+    for kernel in kernels() {
+        let mut rng = Rng(0x5EED_0001 ^ kernel as u64);
+        let mut arena = Arena::new(2048, 64);
+        let mut cases = 0usize;
+        for len in 0..=2048usize {
+            // A fresh key per length; fresh nonce, data and alignments per case.
+            let key_bytes: [u8; 32] = rng.bytes();
+            let key = key_for(kernel, &key_bytes);
+            let oracle = Oracle::new(&key_bytes);
+            let plain = rng.vec(len);
+            let aad = rng.vec(64);
+            for aad_len in 0..=64usize {
+                let align = Align(rng.below(16), rng.below(16), rng.below(16));
+                let tamper = Tamper::pick(rng.below(6 * 8 * (len + 80)));
+                check_case(
+                    &key,
+                    &oracle,
+                    &mut arena,
+                    rng.bytes(),
+                    &aad[..aad_len],
+                    &plain,
+                    align,
+                    Some(tamper),
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 2049 * 65);
+    }
+}
+
+/// Every combination of source and destination alignment (0..16 each) at the
+/// lengths where the code changes route: around each block and chunk
+/// boundary, and the transport's packet sizes.
+#[test]
+fn every_alignment_matches_rustcrypto() {
+    let mut lens: Vec<usize> = (0..=144).collect();
+    lens.extend([
+        159, 160, 161, 188, 191, 192, 193, 255, 256, 257, 383, 384, 385, 511, 512, 513, 1023, 1024,
+        1025, 1316, 1448, 2047, 2048,
+    ]);
+    let aad_lens = [
+        24usize, 0, 1, 15, 16, 17, 31, 32, 33, 64, 127, 128, 129, 200,
+    ];
+    for kernel in kernels() {
+        let mut rng = Rng(0x5EED_0002 ^ kernel as u64);
+        let key_bytes: [u8; 32] = rng.bytes();
+        let key = key_for(kernel, &key_bytes);
+        let oracle = Oracle::new(&key_bytes);
+        let mut arena = Arena::new(2048, 200);
+        let mut n = 0usize;
+        for &len in &lens {
+            let plain = rng.vec(len);
+            for src_align in 0..16 {
+                for dst_align in 0..16 {
+                    n += 1;
+                    let aad = rng.vec(aad_lens[n % aad_lens.len()]);
+                    // A forgery on one case in four (they dominate the cost).
+                    let tamper = (n % 4 == 0).then(|| Tamper::pick(rng.below(1 << 20)));
+                    check_case(
+                        &key,
+                        &oracle,
+                        &mut arena,
+                        rng.bytes(),
+                        &aad,
+                        &plain,
+                        Align(src_align, dst_align, n % 16),
+                        tamper,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// AAD of every length from 0 to 400 bytes (the wire uses 24): the AAD takes
+/// the same wide and tail routes through GHASH as the ciphertext.
+#[test]
+fn every_aad_length_matches_rustcrypto() {
+    for kernel in kernels() {
+        let mut rng = Rng(0x5EED_0003 ^ kernel as u64);
+        let key_bytes: [u8; 32] = rng.bytes();
+        let key = key_for(kernel, &key_bytes);
+        let oracle = Oracle::new(&key_bytes);
+        let mut arena = Arena::new(1316, 400);
+        for aad_len in 0..=400usize {
+            for len in [0usize, 1, 16, 48, 129, 188, 1316] {
+                let (aad, plain) = (rng.vec(aad_len), rng.vec(len));
+                let align = Align(rng.below(16), rng.below(16), aad_len % 16);
+                let tamper = Tamper::pick(rng.below(1 << 20));
+                check_case(
+                    &key,
+                    &oracle,
+                    &mut arena,
+                    rng.bytes(),
+                    &aad,
+                    &plain,
+                    align,
+                    Some(tamper),
+                );
+            }
+        }
+    }
+}
+
+/// Every single-bit forgery of a short datagram: each bit of the tag, the
+/// ciphertext, the AAD and the nonce, and both truncations.
+#[test]
+fn every_single_bit_forgery_is_refused() {
+    for kernel in kernels() {
+        let mut rng = Rng(0x5EED_0004 ^ kernel as u64);
+        let key_bytes: [u8; 32] = rng.bytes();
+        let key = key_for(kernel, &key_bytes);
+        let oracle = Oracle::new(&key_bytes);
+        let mut arena = Arena::new(200, 24);
+        for len in [0usize, 1, 15, 16, 17, 48, 65, 130, 200] {
+            let (aad, plain, nonce) = (rng.vec(24), rng.vec(len), rng.bytes::<12>());
+            let (cipher, tag) = oracle.seal(nonce, &aad, &plain);
+            let mut forgeries: Vec<Tamper> = vec![Tamper::Truncate, Tamper::AadTruncate];
+            forgeries.extend((0..128).map(Tamper::Tag));
+            forgeries.extend((0..len * 8).map(Tamper::Cipher));
+            forgeries.extend((0..aad.len() * 8).map(Tamper::Aad));
+            forgeries.extend((0..96).map(Tamper::Nonce));
+            for (i, tamper) in forgeries.into_iter().enumerate() {
+                let (mut n, mut a, mut c, mut t) = (nonce, aad.clone(), cipher.clone(), tag);
+                if tamper.apply(&mut n, &mut a, &mut c, &mut t) {
+                    let what = format!("{} len={len} {tamper:?}", kernel.name());
+                    let align = Align(i % 16, (i / 16) % 16, (i / 3) % 16);
+                    check_rejected(&key, &oracle, &mut arena, n, &a, &c, &t, align, &what);
+                }
+            }
+        }
+    }
+}
+
+/// A forged datagram of every route's length, opened in place, comes back as
+/// exactly the bytes that went in (the one-pass kernels have by then written
+/// plaintext over it and must take it back), and the same buffer then opens
+/// with the right tag: the restore left the kernel's key and the buffer in a
+/// usable state.
+#[test]
+fn failed_open_in_place_restores_the_datagram() {
+    for kernel in kernels() {
+        let mut rng = Rng(0x5EED_0005 ^ kernel as u64);
+        let key_bytes: [u8; 32] = rng.bytes();
+        let key = key_for(kernel, &key_bytes);
+        let oracle = Oracle::new(&key_bytes);
+        for len in (1..=300usize).chain([511, 512, 513, 1316, 1448, 4095, 4096, 4097, 65507]) {
+            let (aad, plain, nonce) = (rng.vec(24), rng.vec(len), rng.bytes::<12>());
+            let (cipher, tag) = oracle.seal(nonce, &aad, &plain);
+            let mut bad_tag = tag;
+            bad_tag[rng.below(16)] ^= 1 << rng.below(8);
+
+            let mut buf = cipher.clone();
+            assert!(!key.open_in_place(nonce, &aad, &mut buf, &bad_tag));
+            assert_eq!(buf, cipher, "{} len={len}: not restored", kernel.name());
+            assert!(key.open_in_place(nonce, &aad, &mut buf, &tag));
+            assert_eq!(buf, plain, "{} len={len}", kernel.name());
+
+            // Into a second buffer: zeroes, never the plaintext, and the
+            // ciphertext is untouched.
+            let mut out = vec![0xA5u8; len];
+            assert!(!key.open(nonce, &aad, &cipher, &mut out, &bad_tag));
+            assert!(
+                out.iter().all(|&b| b == 0),
+                "{} len={len}: output left",
+                kernel.name()
+            );
+        }
+    }
+}
+
+/// Lengths past 4 KB and up to a megabyte: the block counter's low byte, and
+/// then its second byte, carry (the NEON kernel generates counters with a
+/// byte-wise shortcut that has to notice), and a maximal datagram.
+#[test]
+fn long_inputs_match_rustcrypto() {
+    let mut lens: Vec<usize> = (4000..=4130).collect();
+    lens.extend([8191, 8192, 8193, 65507, 65536, 70001, (1 << 20) + 5]);
+    for kernel in kernels() {
+        let mut rng = Rng(0x5EED_0006 ^ kernel as u64);
+        let key_bytes: [u8; 32] = rng.bytes();
+        let key = key_for(kernel, &key_bytes);
+        let oracle = Oracle::new(&key_bytes);
+        let max = *lens.iter().max().unwrap();
+        let mut arena = Arena::new(max, 24);
+        for &len in &lens {
+            let (aad, plain) = (rng.vec(24), rng.vec(len));
+            let align = Align(rng.below(16), rng.below(16), rng.below(16));
+            let tamper = Tamper::pick(rng.below(1 << 24));
+            check_case(
+                &key,
+                &oracle,
+                &mut arena,
+                rng.bytes(),
+                &aad,
+                &plain,
+                align,
+                Some(tamper),
+            );
+        }
+    }
+}
+
+fn soak(iterations: usize, seed: u64) {
+    for kernel in kernels() {
+        let mut rng = Rng(seed ^ ((kernel as u64) << 32));
+        let mut arena = Arena::new(4096, 96);
+        let mut key_bytes: [u8; 32] = rng.bytes();
+        let mut key = key_for(kernel, &key_bytes);
+        let mut oracle = Oracle::new(&key_bytes);
+        for i in 0..iterations {
+            if i % 64 == 0 {
+                key_bytes = rng.bytes();
+                key = key_for(kernel, &key_bytes);
+                oracle = Oracle::new(&key_bytes);
+            }
+            // Mostly packet-sized, sometimes tiny, sometimes several chunks.
+            let len = match rng.below(8) {
+                0 => rng.below(17),
+                1 => rng.below(130),
+                2 => 1200 + rng.below(300),
+                3 => rng.below(4097),
+                _ => rng.below(1500),
+            };
+            let aad_len = if rng.below(3) == 0 { rng.below(97) } else { 24 };
+            let (aad, plain) = (rng.vec(aad_len), rng.vec(len));
+            let align = Align(rng.below(16), rng.below(16), rng.below(16));
+            let tamper = (rng.below(2) == 0).then(|| Tamper::pick(rng.below(1 << 24)));
+            check_case(
+                &key,
+                &oracle,
+                &mut arena,
+                rng.bytes(),
+                &aad,
+                &plain,
+                align,
+                tamper,
+            );
+        }
+    }
+}
+
+/// Random keys, nonces, lengths, alignments and forgeries: 4000 per kernel.
+#[test]
+fn random_soak() {
+    soak(4000, 0x50AC_50AC);
+}
+
+/// The same with `WAVEY_RT_SOAK_ITERS` iterations per kernel (default two
+/// million) and a seed from `WAVEY_RT_SOAK_SEED` (default: the clock).
+#[test]
+#[ignore = "long: cargo test --release -p wavey-rt-core --lib aead::tests::random_soak_long -- --ignored --nocapture"]
+fn random_soak_long() {
+    let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let iterations = var("WAVEY_RT_SOAK_ITERS").unwrap_or(2_000_000) as usize;
+    let seed = var("WAVEY_RT_SOAK_SEED").unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64)
+    });
+    println!(
+        "soak: {iterations} iterations per kernel, seed {seed}, kernels {:?}",
+        kernels()
+    );
+    soak(iterations, seed);
+}
+
+// ---------------------------------------------------------------------------
+// Limits and the block counter
+// ---------------------------------------------------------------------------
+
+/// The plaintext limit is exactly the point up to which the 32-bit block
+/// counter cannot wrap: the tag uses counter 1, the data 2 onwards.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn plaintext_limit_keeps_the_counter_from_wrapping() {
+    assert_eq!(gcm::P_MAX % 16, 0);
+    let blocks = gcm::P_MAX / 16;
+    let last_counter = 1 + blocks;
+    assert_eq!(last_counter, u64::from(u32::MAX));
+    assert!(within_limits(&[], 65507));
+    assert!(within_limits(&[0; 24], gcm::P_MAX as usize));
+    assert!(!within_limits(&[], gcm::P_MAX as usize + 1));
+}
+
+/// What the counter generator must yield after `skipped` data blocks.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn expected_counter_blocks(nonce: &[u8; 12], skipped: u64) -> [[u8; 16]; 16] {
+    let mut want = [[0u8; 16]; 16];
+    for (j, block) in want.iter_mut().enumerate() {
+        block[..12].copy_from_slice(nonce);
+        // inc32: modulo 2^32, the nonce never changes.
+        let counter = (2 + skipped + j as u64) as u32;
+        block[12..].copy_from_slice(&counter.to_be_bytes());
+    }
+    want
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn check_counters(chunk_counts: &[u64]) {
+    let nonce: [u8; 12] = [
+        0xff, 0xff, 0xff, 0xff, 0x01, 0x23, 0x45, 0x67, 0x89, 0xff, 0xff, 0xff,
+    ];
+    for kernel in kernels() {
+        if kernel == Kernel::Portable {
+            continue;
+        }
+        for &chunks in chunk_counts {
+            for singles in 0..8usize {
+                let got = counter_blocks(kernel, &nonce, singles, chunks).expect("supported");
+                let want = expected_counter_blocks(&nonce, singles as u64 + 8 * chunks);
+                assert_eq!(
+                    got,
+                    want,
+                    "{} singles={singles} chunks={chunks}",
+                    kernel.name()
+                );
+            }
+        }
+    }
+}
+
+/// The counter blocks themselves, across every byte carry of the counter that
+/// a test can reach quickly: 2^8, 2^16 and 2^24 blocks into a message, in all
+/// eight phases relative to the eight-block step.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn counter_blocks_carry_between_bytes() {
+    check_counters(&[
+        0,
+        1,
+        2,
+        29,
+        30,
+        31,
+        32,
+        33,
+        (1 << 13) - 2,
+        (1 << 13) - 1,
+        1 << 13,
+        (1 << 21) - 2,
+        (1 << 21) - 1,
+        1 << 21,
+    ]);
+}
+
+/// The same at 2^32 blocks: the counter wraps to zero and the nonce does not
+/// change. No input can get here (the length limit stops two blocks short);
+/// this pins what the generators would do. About half a billion generator
+/// steps per case, hence ignored by default.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+#[ignore = "slow: cargo test --release -p wavey-rt-core --lib aead::tests::counter_blocks_wrap -- --ignored"]
+fn counter_blocks_wrap_modulo_2_pow_32() {
+    check_counters(&[(1 << 29) - 2, (1 << 29) - 1, 1 << 29]);
+}
+
+// ---------------------------------------------------------------------------
+// Argument checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mismatched_lengths_are_refused_loudly() {
+    for kernel in kernels() {
+        let seal = std::panic::catch_unwind(|| {
+            let key = key_for(kernel, &[7; 32]);
+            let mut out = [0u8; 15];
+            key.seal([0; 12], &[], &[0u8; 16], &mut out)
+        });
+        assert!(
+            seal.is_err(),
+            "{}: seal with a short output must panic",
+            kernel.name()
+        );
+        let open = std::panic::catch_unwind(|| {
+            let key = key_for(kernel, &[7; 32]);
+            let mut out = [0u8; 17];
+            key.open([0; 12], &[], &[0u8; 16], &mut out, &[0; 16])
+        });
+        assert!(
+            open.is_err(),
+            "{}: open with a long output must panic",
+            kernel.name()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key wipe
+// ---------------------------------------------------------------------------
+
+/// After a key is dropped, every byte of its round keys and GHASH key powers
+/// is zero, on every kernel.
+#[test]
+fn key_material_is_wiped_on_drop() {
+    for kernel in kernels() {
+        let mut slot = std::mem::MaybeUninit::new(key_for(kernel, &[0x42; 32]));
+        // SAFETY: `slot` holds a valid `Key`.
+        let (ptr, len) = unsafe { slot.assume_init_ref() }.secret_storage();
+        assert!(
+            len >= 240 + 16,
+            "{}: schedule and GHASH key, {len} B",
+            kernel.name()
+        );
+        // SAFETY: `ptr .. ptr + len` is the key's own storage inside `slot`,
+        // initialised plain bytes (`secret_storage`), and nothing else
+        // borrows it.
+        let before = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        assert!(
+            before.iter().filter(|&&b| b != 0).count() > len / 2,
+            "{}: the storage holds key material",
+            kernel.name()
+        );
+        // SAFETY: the value is valid and is dropped exactly once; `slot`
+        // keeps owning the storage, and the drop wrote every byte of the
+        // secret range, which is then read as plain bytes.
+        let after = unsafe {
+            std::ptr::drop_in_place(slot.as_mut_ptr());
+            std::slice::from_raw_parts(ptr, len).to_vec()
+        };
+        assert!(
+            after.iter().all(|&b| b == 0),
+            "{}: key bytes survive the drop",
+            kernel.name()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// No access outside the caller's slices
+// ---------------------------------------------------------------------------
+
+/// Buffers that end, or begin, exactly at an inaccessible page: a load or a
+/// store one byte outside the slice it was given faults.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+mod guard {
+    use super::*;
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            off: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn pipe(fds: *mut i32) -> i32;
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    const PROT_NONE: i32 = 0;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 2;
+    #[cfg(target_os = "linux")]
+    const MAP_ANONYMOUS: i32 = 0x20;
+    #[cfg(target_os = "macos")]
+    const MAP_ANONYMOUS: i32 = 0x1000;
+
+    /// A multiple of every page size in use (4, 16 and 64 KiB).
+    const SPAN: usize = 64 * 1024;
+
+    /// `SPAN` accessible bytes with `SPAN` inaccessible bytes on each side.
+    pub(super) struct Guarded {
+        base: *mut u8,
+    }
+
+    impl Guarded {
+        pub(super) fn new() -> Self {
+            // SAFETY: a fresh anonymous private mapping, not backed by a
+            // file; the kernel picks the address. Its first and last `SPAN`
+            // bytes (page-aligned, since `SPAN` is a multiple of the page
+            // size) are then made inaccessible.
+            unsafe {
+                let base = mmap(
+                    std::ptr::null_mut(),
+                    3 * SPAN,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                assert!(!base.is_null() && base as isize != -1, "mmap failed");
+                assert_eq!(mprotect(base, SPAN, PROT_NONE), 0, "mprotect failed");
+                assert_eq!(
+                    mprotect(base.add(2 * SPAN), SPAN, PROT_NONE),
+                    0,
+                    "mprotect failed"
+                );
+                Self { base: base.cast() }
+            }
+        }
+
+        /// `len` bytes that end at the upper inaccessible page.
+        pub(super) fn tail(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= SPAN);
+            // SAFETY: the range lies inside the accessible middle span, which
+            // this value owns exclusively (`&mut self`); fresh anonymous
+            // memory is zero-initialised.
+            unsafe { std::slice::from_raw_parts_mut(self.base.add(2 * SPAN - len), len) }
+        }
+
+        /// `len` bytes that begin right after the lower inaccessible page.
+        pub(super) fn head(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= SPAN);
+            // SAFETY: as in `tail`.
+            unsafe { std::slice::from_raw_parts_mut(self.base.add(SPAN), len) }
+        }
+
+        /// Whether the kernel refuses to read one byte at `offset` into the
+        /// mapping: `write(2)` to a pipe reports `EFAULT` instead of raising
+        /// a signal, so the guard can be probed without crashing the test.
+        pub(super) fn unreadable(&self, offset: usize) -> bool {
+            let mut fds = [0i32; 2];
+            // SAFETY: `pipe` fills the two descriptors; `write` is given an
+            // address inside this mapping and reads at most one byte from it
+            // (or fails with `EFAULT`); both descriptors are closed.
+            unsafe {
+                assert_eq!(pipe(fds.as_mut_ptr()), 0, "pipe failed");
+                let n = write(fds[1], self.base.add(offset).cast(), 1);
+                close(fds[0]);
+                close(fds[1]);
+                n != 1
+            }
+        }
+    }
+
+    impl Drop for Guarded {
+        fn drop(&mut self) {
+            // SAFETY: unmaps exactly the mapping made in `new`; no slice into
+            // it outlives `self`.
+            unsafe {
+                munmap(self.base.cast(), 3 * SPAN);
+            }
+        }
+    }
+
+    /// The guard pages are real: the byte just below and just above the
+    /// accessible span cannot be read, the span's own first and last can.
+    #[test]
+    fn guard_pages_are_inaccessible() {
+        let g = Guarded::new();
+        assert!(g.unreadable(SPAN - 1));
+        assert!(!g.unreadable(SPAN));
+        assert!(!g.unreadable(2 * SPAN - 1));
+        assert!(g.unreadable(2 * SPAN));
+    }
+
+    /// Seal and open, both call shapes, genuine and forged, with the source,
+    /// the destination and the AAD each ending at (then beginning at) an
+    /// inaccessible page, for every length from 0 to 420 bytes and the
+    /// transport's packet sizes. A read or write outside a slice is a
+    /// segmentation fault, which fails the whole test binary.
+    #[test]
+    fn nothing_is_read_or_written_outside_the_slices() {
+        let (mut src, mut dst, mut aad_map) = (Guarded::new(), Guarded::new(), Guarded::new());
+        assert!(src.unreadable(2 * SPAN) && dst.unreadable(SPAN - 1));
+        for kernel in kernels() {
+            let mut rng = Rng(0x5EED_0007 ^ kernel as u64);
+            let key_bytes: [u8; 32] = rng.bytes();
+            let key = key_for(kernel, &key_bytes);
+            let oracle = Oracle::new(&key_bytes);
+            for len in (0..=420usize).chain([511, 512, 513, 1316, 1448, 2048, 4095, 4097]) {
+                for at_tail in [true, false] {
+                    let aad_len = [24usize, 0, 1, 15, 16, 17, 127, 128, 129, 300][len % 10];
+                    let (plain, aad_bytes, nonce) =
+                        (rng.vec(len), rng.vec(aad_len), rng.bytes::<12>());
+                    let (want_cipher, want_tag) = oracle.seal(nonce, &aad_bytes, &plain);
+                    let what = format!("{} len={len} aad={aad_len} tail={at_tail}", kernel.name());
+
+                    let aad = if at_tail {
+                        aad_map.tail(aad_len)
+                    } else {
+                        aad_map.head(aad_len)
+                    };
+                    aad.copy_from_slice(&aad_bytes);
+                    let aad = &*aad;
+                    let s = if at_tail {
+                        src.tail(len)
+                    } else {
+                        src.head(len)
+                    };
+                    let d = if at_tail {
+                        dst.tail(len)
+                    } else {
+                        dst.head(len)
+                    };
+
+                    s.copy_from_slice(&plain);
+                    assert_eq!(key.seal(nonce, aad, s, d), want_tag, "{what}");
+                    assert_eq!(d, want_cipher, "{what}");
+                    assert_eq!(key.seal_in_place(nonce, aad, s), want_tag, "{what}");
+                    assert_eq!(s, want_cipher, "{what}");
+
+                    d.fill(0xA5);
+                    assert!(key.open(nonce, aad, s, d, &want_tag), "{what}");
+                    assert_eq!(d, plain, "{what}");
+                    assert!(key.open_in_place(nonce, aad, s, &want_tag), "{what}");
+                    assert_eq!(s, plain, "{what}");
+
+                    // The cold paths: a forgery, zeroed and restored.
+                    let mut bad_tag = want_tag;
+                    bad_tag[len % 16] ^= 0x10;
+                    s.copy_from_slice(&want_cipher);
+                    d.fill(0xA5);
+                    assert!(!key.open(nonce, aad, s, d, &bad_tag), "{what}");
+                    assert!(d.iter().all(|&b| b == 0), "{what}");
+                    assert!(!key.open_in_place(nonce, aad, s, &bad_tag), "{what}");
+                    assert_eq!(s, want_cipher, "{what}");
+                }
+            }
+        }
+    }
+}

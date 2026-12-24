@@ -4,8 +4,13 @@
 //! ```text
 //! cargo run --release -p wavey-rt-core --example crypto_bench
 //! crypto_bench aead | hs | all        (default: all)
-//! crypto_bench aead 256,384,512       (payload sizes to measure; default 48,188,1316,1448)
+//! crypto_bench aead 256,384,512       (payload sizes to measure; default 48,188,512,1316,1448)
+//! crypto_bench count seal 1316 100000 (exactly that many calls and nothing else, for an
+//!                                      instruction counter; also `seal_into`, `open`, `open_into`)
 //! ```
+//!
+//! `WAVEY_RT_AEAD=<kernel>` selects the AES-256-GCM kernel (see
+//! `wavey_rt_core::crypto::aead_kernel`); the header line prints the one in use.
 //!
 //! Each line is `name <TAB> min_ns <TAB> median_ns` over `REPS` repetitions, so
 //! the output of several interleaved runs of different builds can be reduced
@@ -71,6 +76,46 @@ fn aead(plen: usize, iters: u32, reps: u32) {
     });
 }
 
+/// Exactly `count` calls of one AEAD operation on a `plen`-byte payload with
+/// the wire's 24 bytes of AAD: run it under an instruction counter with two
+/// different counts and divide the difference.
+fn count_ops(op: &str, plen: usize, count: u64) {
+    let (k1, k2) = ([0x11u8; 32], [0x22u8; 32]);
+    let tx = SessionCrypto::from_keys(k1, k2);
+    let rx = SessionCrypto::from_keys(k2, k1);
+    let aad = [0x5au8; 24];
+    let plain: Vec<u8> = (0..plen).map(|i| (i * 131 + 7) as u8).collect();
+    let mut ct = vec![0u8; plen];
+    let tag = tx.encrypt_into(1, 7, 0, &aad, &plain, &mut ct);
+    let mut out = vec![0u8; plen];
+    let mut buf = plain.clone();
+    let mut tags = 0u64;
+    for i in 0..count {
+        match op {
+            "seal" => {
+                tags ^= u64::from(tx.encrypt_in_place(1, i as u32, 0, black_box(&aad), &mut buf)[0]);
+            }
+            "seal_into" => {
+                let t = tx.encrypt_into(1, i as u32, 0, black_box(&aad), black_box(&plain), &mut out);
+                tags ^= u64::from(t[0]);
+            }
+            "open_into" => {
+                assert!(rx.decrypt_into(1, 7, 0, black_box(&aad), black_box(&ct), &mut out, &tag));
+            }
+            "open" => {
+                // Decrypting in place consumes the ciphertext; sealing the
+                // result with the same sequence number gives it back, so an
+                // `open` count includes one seal per call (subtract `seal`).
+                assert!(rx.decrypt_in_place(1, 7, 0, black_box(&aad), &mut ct, &tag));
+                let t = tx.encrypt_in_place(1, 7, 0, &aad, &mut ct);
+                assert_eq!(t, tag);
+            }
+            other => panic!("unknown operation {other}: seal, seal_into, open, open_into"),
+        }
+    }
+    black_box((tags, &out, &buf));
+}
+
 fn handshake(iters: u32, reps: u32) {
     bench("hs client HybridKeypair::generate", iters, reps, |_| {
         black_box(HybridKeypair::generate());
@@ -125,10 +170,16 @@ fn handshake(iters: u32, reps: u32) {
 
 fn main() {
     let what = std::env::args().nth(1).unwrap_or_else(|| "all".into());
+    if what == "count" {
+        let arg = |n: usize| std::env::args().nth(n).expect("count <op> <payload bytes> <calls>");
+        count_ops(&arg(2), arg(3).parse().expect("payload bytes"), arg(4).parse().expect("calls"));
+        return;
+    }
     println!(
-        "# arch={} aead={} size_of: SessionCrypto {} B, HybridKeypair {} B, EphemeralKeypair {} B, Session {} B, SessionConfig {} B",
+        "# arch={} aead={} kernel={} size_of: SessionCrypto {} B, HybridKeypair {} B, EphemeralKeypair {} B, Session {} B, SessionConfig {} B",
         std::env::consts::ARCH,
         wavey_rt_core::crypto::AEAD_BACKEND,
+        wavey_rt_core::crypto::aead_kernel(),
         std::mem::size_of::<SessionCrypto>(),
         std::mem::size_of::<HybridKeypair>(),
         std::mem::size_of::<EphemeralKeypair>(),
@@ -151,7 +202,7 @@ fn main() {
         let sizes: Vec<usize> = std::env::args()
             .nth(2)
             .map(|s| s.split(',').map(|v| v.parse().expect("payload size")).collect())
-            .unwrap_or_else(|| vec![48, 188, 1316, 1448]);
+            .unwrap_or_else(|| vec![48, 188, 512, 1316, 1448]);
         for plen in sizes {
             // About 30 ms per repetition at any size.
             let iters = (120_000_000 / (plen as u32 + 250)).clamp(20_000, 400_000);
