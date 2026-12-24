@@ -73,7 +73,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wake::{CachePadded, WakeGate};
-use wavey_rt_mio::{HandshakeWorker, ShardGroup, Waiter};
+use wavey_rt_mio::{HandshakeWorker, ShardGroup, Waiter, MAX_SHARDS};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -117,8 +117,8 @@ pub(crate) fn check_socket_tuning(what: &str, tuning: &SocketTuning) {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct RuntimeConfig {
-    /// Number of I/O threads (at least 1, at most 64). All of them share
-    /// the one bound address.
+    /// Number of I/O threads (at least 1, at most 64: `bind_with` refuses
+    /// more). All of them share the one bound address.
     pub shards: usize,
     /// Socket and datapath options of every shard's engine.
     pub engine: EngineConfig,
@@ -423,11 +423,17 @@ impl Runtime {
     /// `bind_addr`. With more than one shard they share that one address
     /// (`SO_REUSEPORT`, port 0 picks one free port for all of them) and
     /// every peer datagram is delivered to the shard that owns its session.
+    ///
+    /// One port carries at most 64 shards ([`wavey_rt_mio::MAX_SHARDS`]): a
+    /// larger `n_shards` starts 64. [`shard_count`](Self::shard_count) is
+    /// the number running, and shard numbers passed to the other methods
+    /// wrap around it.
     pub fn bind(bind_addr: SocketAddr, n_shards: usize) -> io::Result<Self> {
-        Self::bind_with(bind_addr, RuntimeConfig::shards(n_shards))
+        Self::bind_with(bind_addr, RuntimeConfig::shards(n_shards.min(MAX_SHARDS)))
     }
 
-    /// [`bind`](Self::bind) with explicit [`RuntimeConfig`] options.
+    /// [`bind`](Self::bind) with explicit [`RuntimeConfig`] options. More
+    /// than 64 shards are refused here (`InvalidInput`), not capped.
     pub fn bind_with(bind_addr: SocketAddr, config: RuntimeConfig) -> io::Result<Self> {
         let n = config.shards.max(1);
         let group = if n > 1 {

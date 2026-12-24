@@ -537,6 +537,25 @@ fn a_small_broadcast_behind_a_large_one_does_not_wait_for_it() {
     assert_eq!(rt.stats().rejected_frames, 0);
 }
 
+/// `bind` takes any count, as it did before the shards shared a port, so a
+/// program that asks for one shard per hardware thread starts on a machine
+/// with more than 64. The limit of the shared port is an error only where
+/// it is documented as one: in an explicit configuration.
+#[test]
+fn bind_caps_the_shard_count_and_bind_with_refuses_it() {
+    let rt = Runtime::bind(local(), 65).unwrap();
+    assert_eq!(rt.shard_count(), 64);
+    // Shard numbers wrap, so callers that count to 65 still reach a shard.
+    let mut edge = Edge::new();
+    let id = rt.add_session(64, edge.addr(), SessionConfig::default());
+    assert_eq!(rt.shard_of(id), 0);
+    assert!(rt.try_send_frame(64, id, 0, Priority::Ref, vec![1; 100]));
+    edge.pump();
+    drop(rt);
+    let refused = Runtime::bind_with(local(), RuntimeConfig::shards(65)).err();
+    assert_eq!(refused.unwrap().kind(), std::io::ErrorKind::InvalidInput);
+}
+
 /// The application submits four broadcasts for every one the shard gets
 /// done with, whatever the speed of the machine. What the shard cannot
 /// send in time it must refuse or drop, visibly, instead of queueing it:
