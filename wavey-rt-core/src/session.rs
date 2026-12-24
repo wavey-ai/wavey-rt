@@ -922,6 +922,9 @@ pub struct Session {
     snd_first: u32,
     snd_next_new: u32,
     snd_next_seq: u32,
+    /// Earliest time the oldest sent packet can age out of the ring without
+    /// an acknowledgement; see `reclaim_send_by_age`.
+    snd_reclaim_at_us: u64,
     /// Direct ARQ retransmit queue `(due_us, seq, priority)`.
     snd_rexmit: VecDeque<(u64, u32, Priority)>,
     /// Last-chance copy queue `(due_us, seq, priority)`.
@@ -1047,6 +1050,7 @@ impl Session {
             snd_first: 0,
             snd_next_new: 0,
             snd_next_seq: 0,
+            snd_reclaim_at_us: 0,
             snd_rexmit: VecDeque::new(),
             snd_copies: VecDeque::new(),
             snd_reactive_repairs: VecDeque::new(),
@@ -1280,6 +1284,9 @@ impl Session {
         payload: &[u8],
     ) -> Option<usize> {
         self.ensure_snd_init();
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
         let mtu = self.cfg.max_payload;
         let frag_count = payload.len().max(1).div_ceil(mtu);
         if frag_count > u16::MAX as usize {
@@ -1343,6 +1350,9 @@ impl Session {
         payload: &[u8],
     ) -> Result<u32, SendError> {
         self.ensure_snd_init();
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
         if payload.len() > self.cfg.max_payload {
             return Err(SendError::TooLarge);
         }
@@ -1406,6 +1416,9 @@ impl Session {
     ) -> Option<usize> {
         let total = payload.as_slice().get(range.clone())?.len();
         self.ensure_snd_init();
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
         let mtu = self.cfg.max_payload;
         let frag_count = total.max(1).div_ceil(mtu);
         if frag_count > u16::MAX as usize {
@@ -1492,6 +1505,9 @@ impl Session {
         range: Range<usize>,
     ) -> Result<u32, SendError> {
         self.ensure_snd_init();
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
         let Some(len) = payload.as_slice().get(range.clone()).map(<[u8]>::len) else {
             return Err(SendError::InvalidFragment);
         };
@@ -1541,6 +1557,72 @@ impl Session {
             self.snd_first = self.snd_first.wrapping_add(1);
         }
         self.snd.release_runs(self.snd_first);
+    }
+
+    /// Releases sent packets that have aged past any use, without waiting for
+    /// the ring to fill. Without this a receiver that stops acknowledging (a
+    /// dead viewer, or a one-way link) pins the whole ring: its slabs, and
+    /// every shared buffer its slots reference.
+    ///
+    /// A packet is kept for the longest of: the ring-full bound
+    /// (`max(2 x latency, 500 ms)`), the NAK lateness limit (beyond which
+    /// `on_feedback` refuses to retransmit it), and the time its ACK and RTT
+    /// echo may still be in flight (`2 x srtt + 4 x rttvar + 50 ms`, or 3 s
+    /// while RTT is unmeasured, so a first echo on a slow link still finds
+    /// its slot). Such a packet can no longer be retransmitted, repaired or
+    /// probed, so a stream whose feedback flows sees no difference. Streams
+    /// with no latency bound (`latency_us == 0`) are left to the ring-full
+    /// path, because their FEC window is not age-bounded.
+    ///
+    /// Callers gate on `now_us >= snd_reclaim_at_us`, one compare, so this
+    /// runs about once per `keep` on a healthy stream.
+    #[cold]
+    #[inline(never)]
+    fn reclaim_send_by_age(&mut self, now_us: u64) {
+        /// Floor of every keep time below.
+        const MIN_KEEP_US: u64 = 500_000;
+        /// Echo allowance before the first RTT sample.
+        const UNMEASURED_KEEP_US: u64 = 3_000_000;
+        if self.cfg.latency_us == 0 {
+            self.snd_reclaim_at_us = u64::MAX;
+            return;
+        }
+        if !self.snd.is_init() || self.snd_first == self.snd_next_new {
+            // Nothing sent is waiting: whatever is sent next is younger than
+            // the floor until `now + floor`.
+            self.snd_reclaim_at_us = now_us + MIN_KEEP_US;
+            return;
+        }
+        let srtt = self.rtt.srtt_us() as u64;
+        let rttvar = self.rtt.rttvar_us() as u64;
+        let late_limit = self.cfg.latency_us + srtt / 4 + rttvar + 2_000;
+        let echo = if self.rtt.is_measured() {
+            2 * srtt + 4 * rttvar + 50_000
+        } else {
+            UNMEASURED_KEEP_US
+        };
+        let keep_us = self
+            .cfg
+            .latency_us
+            .saturating_mul(2)
+            .max(MIN_KEEP_US)
+            .max(late_limit)
+            .max(echo);
+        let mut next = now_us + MIN_KEEP_US;
+        while self.snd_first != self.snd_next_new {
+            let idx = (self.snd_first as usize) & self.snd_mask;
+            match self.snd.get(idx) {
+                Some(slot) if now_us.saturating_sub(slot.origin_us) <= keep_us => {
+                    next = slot.origin_us.saturating_add(keep_us).saturating_add(1);
+                    break;
+                }
+                Some(_) => self.snd.clear(idx),
+                None => {}
+            }
+            self.snd_first = self.snd_first.wrapping_add(1);
+        }
+        self.snd.release_runs(self.snd_first);
+        self.snd_reclaim_at_us = next;
     }
 
     /// Computes target proactive FEC rate in parts-per-million (`0..=1_600_000`).
@@ -3285,6 +3367,9 @@ impl Session {
     /// Runs periodic timers due at `now_us` (tail-loss detection, redundant
     /// sub-holdoff NAK copies, per-hole re-NAKs, periodic feedback, expiry).
     pub fn on_timer(&mut self, now_us: u64) {
+        if now_us >= self.snd_reclaim_at_us {
+            self.reclaim_send_by_age(now_us);
+        }
         // 0. Sync sender-measured RTT to receiver via 16-byte PathProbe.
         if self.rtt_sync_pending && self.rtt.is_measured() && self.cfg.peer_conn_id != 0 {
             self.queue_rtt_sync(now_us);

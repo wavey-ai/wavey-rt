@@ -570,3 +570,164 @@ fn coded_repairs_read_shared_and_copied_sources_alike() {
     assert_eq!(symbols[0], symbols[1]);
     assert_eq!(symbols[0], symbols[2]);
 }
+
+// ---------------------------------------------------------------------------
+// Reclaim by age
+// ---------------------------------------------------------------------------
+
+/// Packets outstanding in the send window.
+fn window(s: &Session) -> u32 {
+    s.snd_next_new.wrapping_sub(s.snd_first)
+}
+
+#[test]
+fn a_silent_receiver_pins_only_the_keep_window() {
+    // 250 packets/s for 20 s, no feedback at all, timers running.
+    let run = |latency_us: u64, seed_rtt: Option<u64>| {
+        let mut s = Session::new(SessionConfig {
+            latency_us,
+            ..clear_cfg(8192)
+        });
+        if let Some(r) = seed_rtt {
+            s.seed_rtt_us(r);
+        }
+        let mut peak = (0u32, 0usize);
+        for i in 0..5_000u64 {
+            let now = 1_000 + i * 4_000;
+            s.on_timer(now);
+            s.try_send_unit(now, i as u32, 0, 1, Priority::Ref, &[i as u8; 1200])
+                .unwrap();
+            drain(&mut s, now);
+            peak = (peak.0.max(window(&s)), peak.1.max(live_storage(&s).1));
+        }
+        peak
+    };
+    // Seeded RTT 30 ms, latency 120 ms: keep = 500 ms = 125 packets.
+    let (w, chunks) = run(120_000, Some(30_000));
+    assert!((125..=127).contains(&w), "window {w}");
+    assert!(chunks <= 3, "payload chunks {chunks}");
+    // Latency 400 ms: keep = 2 x latency = 800 ms = 200 packets.
+    let (w, _) = run(400_000, Some(30_000));
+    assert!((200..=202).contains(&w), "window {w}");
+    // RTT never measured: the 3 s echo allowance = 750 packets.
+    let (w, _) = run(120_000, None);
+    assert!((750..=752).contains(&w), "window {w}");
+    // No latency bound: left to the ring-full path, as before.
+    let (w, chunks) = run(0, Some(30_000));
+    assert_eq!(w, 5_000);
+    assert_eq!(chunks, 5_000usize.div_ceil(64));
+}
+
+#[test]
+fn age_reclaim_runs_from_the_send_path_and_from_the_timer_alone() {
+    // Send path only: a caller that never runs timers still sheds old packets.
+    let mut s = Session::new(SessionConfig {
+        latency_us: 100_000,
+        ..clear_cfg(4096)
+    });
+    s.seed_rtt_us(20_000);
+    for i in 0..2_000u64 {
+        let now = 1_000 + i * 5_000;
+        s.send_frame(now, i as u32, Priority::Ref, &[1; 100]).unwrap();
+        drain(&mut s, now);
+        assert!(window(&s) <= 102, "window {} at {i}", window(&s));
+    }
+    // Timer only: an idle sender lets go of everything, shared buffers too.
+    let h = SharedPayload::from_vec(vec![5; 4000]);
+    let t0 = 20_000_000u64;
+    s.send_frame_shared(t0, 9_999, Priority::Ref, &h).unwrap();
+    drain(&mut s, t0);
+    assert_eq!(h.handle_count(), 2);
+    s.on_timer(t0 + 499_000);
+    assert_eq!(h.handle_count(), 2, "still inside the keep window");
+    assert!(window(&s) >= 4);
+    s.on_timer(t0 + 500_001);
+    assert_eq!(h.handle_count(), 1);
+    assert_eq!(window(&s), 0);
+    assert_eq!(live_storage(&s), (0, 0));
+    assert!(s.snd.runs.is_empty());
+    // Unsent packets are never reclaimed by age.
+    let mut s = Session::new(SessionConfig {
+        latency_us: 100_000,
+        ..clear_cfg(256)
+    });
+    s.seed_rtt_us(20_000);
+    s.send_frame(0, 1, Priority::Ref, &[1; 5000]).unwrap();
+    s.on_timer(10_000_000);
+    assert_eq!((s.snd_first, s.snd_next_seq), (0, 4));
+    drain(&mut s, 10_000_000);
+    assert_eq!((s.snd_first, s.snd_next_new), (0, 4), "all four were sent");
+}
+
+#[test]
+fn rtt_is_still_measured_when_the_round_trip_exceeds_the_keep_floor() {
+    // RTT 600 ms against latency 250 ms (floor: max(2 x 250, 500) = 500 ms),
+    // estimator unseeded. The echo for a packet arrives 600 ms after it left;
+    // its slot must still be there for the first sample and for later ones
+    // (the round trip then grows to 700 ms and the estimate must follow).
+    let mut s = Session::new(SessionConfig {
+        latency_us: 250_000,
+        ..clear_cfg(1024)
+    });
+    let mut fseq = 0u32;
+    for i in 0..1_500u64 {
+        let now = 1_000 + i * 10_000;
+        s.on_timer(now);
+        s.try_send_unit(now, i as u32, 0, 1, Priority::Ref, &[3; 500]).unwrap();
+        drain(&mut s, now);
+        // Feedback for the packet sent one round trip ago (10 ms cadence).
+        let back = if i < 500 { 60 } else { 70 };
+        if i >= back {
+            let echo = (i - back) as u32;
+            fseq += 1;
+            let mut fb = feedback(fseq, now, echo + 1, echo, &[]);
+            assert!(s.on_datagram(now, &mut fb));
+            drain(&mut s, now);
+            assert!(s.rtt.is_measured(), "echo {echo} found no slot");
+            // (The step from 600 to 700 ms replays ten already-acked echoes.)
+            assert!((60..=70).contains(&window(&s)), "window {}", window(&s));
+        }
+        if i == 499 {
+            assert_eq!(s.rtt.srtt_us(), 600_000);
+        }
+    }
+    assert!(s.rtt.srtt_us().abs_diff(700_000) < 1_000, "srtt {}", s.rtt.srtt_us());
+    // The receiver then goes quiet: the window is shed after
+    // 2 x srtt + 4 x rttvar + 50 ms, not held for the whole ring.
+    let t0 = 1_000 + 1_500 * 10_000;
+    for i in 0..400u64 {
+        let now = t0 + i * 10_000;
+        s.on_timer(now);
+        s.try_send_unit(now, i as u32, 0, 1, Priority::Ref, &[3; 500]).unwrap();
+        drain(&mut s, now);
+    }
+    let keep = 2 * s.rtt.srtt_us() as u64 + 4 * s.rtt.rttvar_us() as u64 + 50_000;
+    let w = window(&s) as u64;
+    assert!(w >= keep / 10_000 && w <= keep / 10_000 + 2, "window {w}, keep {keep}");
+}
+
+#[test]
+fn acknowledged_streams_never_take_the_age_path() {
+    // With feedback flowing the head is always young: the floor only moves on
+    // ACKs, exactly as far as the ACK says.
+    let mut s = Session::new(SessionConfig {
+        latency_us: 120_000,
+        ..clear_cfg(1024)
+    });
+    s.seed_rtt_us(30_000);
+    let mut acked = 0u32;
+    for i in 0..3_000u64 {
+        let now = 1_000 + i * 2_000;
+        s.on_timer(now);
+        s.try_send_unit(now, i as u32, 0, 1, Priority::Ref, &[3; 500]).unwrap();
+        drain(&mut s, now);
+        // ACKs arrive 100 ms behind, in bursts of 10 packets.
+        if i >= 50 && i % 10 == 0 {
+            acked = (i - 50) as u32;
+            let mut fb = feedback(i as u32, now, acked, acked.wrapping_sub(1), &[]);
+            assert!(s.on_datagram(now, &mut fb));
+            drain(&mut s, now);
+        }
+        assert_eq!(s.snd_first, acked, "floor moved without an ACK at {i}");
+    }
+}
