@@ -257,8 +257,15 @@ pub struct Config {
     /// [`RECVMSG_OVERHEAD`] bytes hold the kernel's header and the source
     /// address. A longer datagram is truncated.
     pub recv_buffer_len: u32,
-    /// Bytes of send memory usable between two submits. Pages are touched
-    /// from the start, so resident memory is the largest burst, not this.
+    /// Bytes of send memory usable between two submits; when it is full
+    /// the next send reports [`PushError::ArenaFull`] (submit, retry). This
+    /// is the cap on how much data waits in user space before the kernel
+    /// reads it, and it should stay inside the core's L2 cache: with the
+    /// cache contended, a shard that queued a whole 2.7 MB frame before
+    /// submitting spent 1.5 times as long on the frame as one submitting
+    /// every 256 KiB, and one submitting every 1 MiB 1.2 times; with the
+    /// machine idle all three took the same time (`uring_udp_bench fanout`,
+    /// `+aN`). A send must fit: its bytes plus 96.
     pub send_arena_bytes: usize,
     /// `msghdr`/`iovec`/`cmsg` slots for GSO sends between two submits.
     pub send_slots: u32,
@@ -292,7 +299,7 @@ impl Default for Config {
             cq_entries: 4096,
             recv_buffers: 256,
             recv_buffer_len: 2048,
-            send_arena_bytes: 1 << 20,
+            send_arena_bytes: 256 << 10,
             send_slots: 512,
             max_sockets: 1024,
             fixed_files: false,
