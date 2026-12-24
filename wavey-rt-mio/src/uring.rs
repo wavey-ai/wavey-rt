@@ -22,10 +22,11 @@
 //! * **Receive**: multishot `IORING_OP_RECV` (connected sockets) or
 //!   `IORING_OP_RECVMSG` (source address delivered with each datagram) over a
 //!   provided-buffer ring (`IORING_REGISTER_PBUF_RING`, falling back to
-//!   `IORING_OP_PROVIDE_BUFFERS`). A multishot that the kernel ends (buffer
-//!   exhaustion `ENOBUFS`, CQ overflow, a socket error) is re-armed in the
-//!   next `io_uring_enter`, which is also the next wait, so nothing is
-//!   delayed.
+//!   `IORING_OP_PROVIDE_BUFFERS`). A multishot that the kernel ends
+//!   (`ENOBUFS` when the buffers run out, a socket error) is re-armed in
+//!   the next `io_uring_enter`, which is also the next wait, so nothing is
+//!   delayed. (Linux 6.8 keeps a multishot alive when the completion queue
+//!   fills and holds the overflow itself.)
 //! * **Send**: `IORING_OP_SEND` (with `addr2` for unconnected sockets) and
 //!   `IORING_OP_SENDMSG` carrying an inline `UDP_SEGMENT` control message for
 //!   GSO trains: no `setsockopt`. Every send SQE carries `MSG_DONTWAIT`,
@@ -49,12 +50,28 @@
 //!   `write`; the ring thread pays no syscall to consume the wake.
 //! * **Setup**: `SINGLE_ISSUER | DEFER_TASKRUN` (falling back to
 //!   `COOP_TASKRUN`), `SUBMIT_ALL`, `TASKRUN_FLAG`, `NO_SQARRAY` where the
-//!   kernel has it, a registered ring fd and registered (fixed) socket files.
-//!   The ring is created disabled and enabled by its first submit, so it can
-//!   be built on one thread and moved to its I/O thread.
+//!   kernel has it, and a registered ring fd. Sockets are held as duplicate
+//!   descriptors, or as fixed files on request ([`Config::fixed_files`]
+//!   says why that is not the default). The ring is created disabled and
+//!   enabled by its first submit, so it can be built on one thread and
+//!   moved to its I/O thread.
 //! * [`probe`] reports whether all of this works here (it does not under
 //!   Docker's default seccomp profile or `kernel.io_uring_disabled`), so
 //!   callers can fall back to the epoll engine.
+//!
+//! # Back-pressure
+//!
+//! Queueing a send fails with a [`PushError`] for which
+//! [`PushError::is_backpressure`] is true when the submission queue, the
+//! slot pool or the send arena is full. Nothing has been dropped: call
+//! [`Ring::submit`] and queue it again. The arena is small on purpose
+//! ([`Config::send_arena_bytes`]), so a loop that sends a large batch (a
+//! frame to every viewer of a shard) submits several times while building
+//! it. Each of those submits also collects what arrived meanwhile, so the
+//! loop can take [`Ring::completions`] between them at no extra syscall
+//! and keep the wait of a datagram that arrives mid-batch to one arena's
+//! worth of sends instead of the whole batch (`uring_udp_bench fanout`,
+//! `+reap`: ACK p99 871 us against 1,795 us without, epoll 1,552 us).
 //!
 //! # Lifetimes
 //!

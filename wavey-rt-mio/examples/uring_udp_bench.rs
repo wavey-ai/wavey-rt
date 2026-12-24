@@ -1308,7 +1308,7 @@ mod linux {
         if a.scenario == "fanout" || a.scenario == "all" {
             scenario(
                 "fanout",
-                &["epoll-gso", "uring-gso", "uring-gso+1sock"],
+                &["epoll-gso", "uring-gso", "uring-gso+reap", "uring-gso+1sock"],
                 &a,
                 run_fanout,
             );
