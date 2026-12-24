@@ -317,37 +317,118 @@ impl Feedback {
         )
     }
 
+    /// Decodes into an owned `Feedback` (allocates when NAK ranges are
+    /// present; [`FeedbackView::decode`] does not).
     pub fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() < FEEDBACK_FIXED_LEN {
-            return None;
-        }
-        let rem = buf.len() - FEEDBACK_FIXED_LEN;
-        if !rem.is_multiple_of(8) {
-            return None;
-        }
-        let count = (rem / 8).min(MAX_FEEDBACK_NAKS);
-        let mut naks = Vec::with_capacity(count);
-        let mut off = FEEDBACK_FIXED_LEN;
-        for _ in 0..count {
-            let lo = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-            let hi = u32::from_be_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
-            naks.push((lo, hi));
-            off += 8;
-        }
-        Some(Self {
-            ack_seq: u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
-            echo_ts_us: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            echo_delay_us: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
-            sack_bits: u64::from_be_bytes([
-                buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
-            ]),
-            loss_ppm: u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]),
-            burst_fp8: u16::from_be_bytes([buf[24], buf[25]]),
-            avail_slots: u16::from_be_bytes([buf[26], buf[27]]),
-            naks,
-        })
+        FeedbackView::decode(buf).map(|v| v.to_feedback())
     }
 }
+
+/// A decoded `Feedback` payload that borrows its NAK ranges from the datagram
+/// instead of collecting them: the fixed fields are parsed, the ranges are
+/// read on iteration. Accepts exactly what [`Feedback::decode`] accepts and
+/// yields the same values, without allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedbackView<'a> {
+    /// See [`Feedback::ack_seq`].
+    pub ack_seq: u32,
+    /// See [`Feedback::echo_ts_us`].
+    pub echo_ts_us: u32,
+    /// See [`Feedback::echo_delay_us`].
+    pub echo_delay_us: u32,
+    /// See [`Feedback::sack_bits`].
+    pub sack_bits: u64,
+    /// See [`Feedback::loss_ppm`].
+    pub loss_ppm: u32,
+    /// See [`Feedback::burst_fp8`].
+    pub burst_fp8: u16,
+    /// See [`Feedback::avail_slots`].
+    pub avail_slots: u16,
+    /// The encoded NAK ranges: 8 bytes each, at most `MAX_FEEDBACK_NAKS`.
+    naks: &'a [[u8; 8]],
+}
+
+impl<'a> FeedbackView<'a> {
+    /// Parses a `Feedback` payload. `None` if it is shorter than the fixed
+    /// part or the rest is not a whole number of 8-byte ranges. Ranges beyond
+    /// `MAX_FEEDBACK_NAKS` are ignored, as in [`Feedback::decode`].
+    #[inline]
+    pub fn decode(buf: &'a [u8]) -> Option<Self> {
+        let (fixed, rest) = buf.split_first_chunk::<FEEDBACK_FIXED_LEN>()?;
+        let (ranges, partial) = rest.as_chunks::<8>();
+        if !partial.is_empty() {
+            return None;
+        }
+        let count = ranges.len().min(MAX_FEEDBACK_NAKS);
+        let b = fixed;
+        Some(Self {
+            ack_seq: u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            echo_ts_us: u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+            echo_delay_us: u32::from_be_bytes([b[8], b[9], b[10], b[11]]),
+            sack_bits: u64::from_be_bytes([
+                b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19],
+            ]),
+            loss_ppm: u32::from_be_bytes([b[20], b[21], b[22], b[23]]),
+            burst_fp8: u16::from_be_bytes([b[24], b[25]]),
+            avail_slots: u16::from_be_bytes([b[26], b[27]]),
+            naks: &ranges[..count],
+        })
+    }
+
+    /// Number of NAK ranges carried.
+    #[inline]
+    pub fn nak_count(&self) -> usize {
+        self.naks.len()
+    }
+
+    /// The missing sequence ranges `(first, last)` inclusive, in wire order.
+    #[inline]
+    pub fn naks(&self) -> NakRanges<'a> {
+        NakRanges {
+            ranges: self.naks.iter(),
+        }
+    }
+
+    /// Collects into an owned [`Feedback`].
+    pub fn to_feedback(&self) -> Feedback {
+        Feedback {
+            ack_seq: self.ack_seq,
+            echo_ts_us: self.echo_ts_us,
+            echo_delay_us: self.echo_delay_us,
+            sack_bits: self.sack_bits,
+            loss_ppm: self.loss_ppm,
+            burst_fp8: self.burst_fp8,
+            avail_slots: self.avail_slots,
+            naks: self.naks().collect(),
+        }
+    }
+}
+
+/// Iterator over the NAK ranges of a [`FeedbackView`].
+#[derive(Clone, Debug)]
+pub struct NakRanges<'a> {
+    ranges: std::slice::Iter<'a, [u8; 8]>,
+}
+
+impl Iterator for NakRanges<'_> {
+    type Item = (u32, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<(u32, u32)> {
+        let c = self.ranges.next()?;
+        Some((
+            u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+            u32::from_be_bytes([c[4], c[5], c[6], c[7]]),
+        ))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.ranges.size_hint()
+    }
+}
+
+impl ExactSizeIterator for NakRanges<'_> {}
 
 /// Handshake sub-type in `CommonHeader::flags`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,5 +587,77 @@ mod tests {
         let n = fb.encode(&mut buf).unwrap();
         let fb2 = Feedback::decode(&buf[..n]).unwrap();
         assert_eq!(fb, fb2);
+    }
+
+    /// `Feedback::decode` as it was before it was built on `FeedbackView`.
+    fn decode_reference(buf: &[u8]) -> Option<Feedback> {
+        if buf.len() < FEEDBACK_FIXED_LEN {
+            return None;
+        }
+        let rem = buf.len() - FEEDBACK_FIXED_LEN;
+        if !rem.is_multiple_of(8) {
+            return None;
+        }
+        let count = (rem / 8).min(MAX_FEEDBACK_NAKS);
+        let mut naks = Vec::with_capacity(count);
+        let mut off = FEEDBACK_FIXED_LEN;
+        for _ in 0..count {
+            let lo = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            let hi = u32::from_be_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+            naks.push((lo, hi));
+            off += 8;
+        }
+        Some(Feedback {
+            ack_seq: u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            echo_ts_us: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            echo_delay_us: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            sack_bits: u64::from_be_bytes([
+                buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+            ]),
+            loss_ppm: u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]),
+            burst_fp8: u16::from_be_bytes([buf[24], buf[25]]),
+            avail_slots: u16::from_be_bytes([buf[26], buf[27]]),
+            naks,
+        })
+    }
+
+    #[test]
+    fn feedback_view_accepts_and_yields_exactly_what_the_owned_decode_did() {
+        // Every length from empty to past the 64-range cap, random bytes.
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut buf = vec![0u8; FEEDBACK_FIXED_LEN + 70 * 8 + 9];
+        for len in 0..=buf.len() {
+            for b in buf.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+            let want = decode_reference(&buf[..len]);
+            assert_eq!(Feedback::decode(&buf[..len]), want, "len {len}");
+            let view = FeedbackView::decode(&buf[..len]);
+            assert_eq!(view.is_some(), want.is_some(), "len {len}");
+            let (Some(view), Some(want)) = (view, want) else {
+                continue;
+            };
+            assert_eq!(view.to_feedback(), want);
+            assert_eq!(view.nak_count(), want.naks.len());
+            assert_eq!(view.naks().len(), want.naks.len());
+            assert!(view.naks().eq(want.naks.iter().copied()));
+            assert_eq!(
+                (view.ack_seq, view.echo_ts_us, view.echo_delay_us, view.sack_bits),
+                (want.ack_seq, want.echo_ts_us, want.echo_delay_us, want.sack_bits)
+            );
+            assert_eq!(
+                (view.loss_ppm, view.burst_fp8, view.avail_slots),
+                (want.loss_ppm, want.burst_fp8, want.avail_slots)
+            );
+        }
+        // Accepted lengths: the fixed part plus whole ranges, capped at 64.
+        assert!(FeedbackView::decode(&buf[..FEEDBACK_FIXED_LEN - 1]).is_none());
+        assert_eq!(FeedbackView::decode(&buf[..FEEDBACK_FIXED_LEN]).unwrap().nak_count(), 0);
+        assert!(FeedbackView::decode(&buf[..FEEDBACK_FIXED_LEN + 12]).is_none());
+        let long = FeedbackView::decode(&buf[..FEEDBACK_FIXED_LEN + 70 * 8]).unwrap();
+        assert_eq!(long.nak_count(), MAX_FEEDBACK_NAKS);
     }
 }

@@ -293,7 +293,7 @@ mod tests {
                 _ => splitmix(&mut r) % 64,
             };
             let pick = |r: &mut u64| {
-                if splitmix(r) % 3 == 0 {
+                if splitmix(r).is_multiple_of(3) {
                     splitmix(r) >> (splitmix(r) % 64)
                 } else {
                     rates[(splitmix(r) % rates.len() as u64) as usize]

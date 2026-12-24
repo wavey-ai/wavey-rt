@@ -176,3 +176,68 @@ fn acknowledged_sending_is_allocation_free_after_prealloc() {
     assert_eq!(steady, 0, "steady-state allocator calls");
     assert!(s.stats().repairs_proactive_sent > 0, "FEC path was exercised");
 }
+
+#[test]
+fn nak_bearing_feedback_and_recovery_are_allocation_free_after_prealloc() {
+    let mut s = Session::new(cfg(4096));
+    s.warm_up();
+    s.prealloc_tx();
+    s.seed_rtt_us(20_000);
+    let frame = vec![3u8; 40 * 1316];
+    let mut out = [0u8; MAX_DATAGRAM_LEN];
+    let mut fb = [0u8; 28 + 28 + 64 * 8];
+    let mut now = 1_000u64;
+    let mut base = 0u32;
+    let (mut steady, mut fb_calls) = (0usize, 0usize);
+    // A NAK list of the largest size, mostly outside the window.
+    let mut big = [(0u32, 0u32); 64];
+    for f in 0..600u32 {
+        let (_, calls, _) = counted(|| {
+            s.on_timer(now);
+            assert_eq!(s.send_frame(now, f, Priority::Ref, &frame), Some(40));
+            while s.poll_transmit(now, &mut out).is_some() {}
+            // 25 ms later the receiver acknowledges up to this frame and
+            // reports an isolated loss and a burst of four inside it.
+            let t = now + 25_000;
+            let n = feedback(&mut fb, f * 3 + 1, t, base, &[(base + 3, base + 3), (base + 10, base + 13)]);
+            let (ok, c, _) = counted(|| s.on_datagram(t, &mut fb[..n]));
+            assert!(ok);
+            fb_calls += if f >= 8 { c } else { 0 };
+            while s.poll_transmit(t, &mut out).is_some() {}
+            // A repeat NAK for the burst with 25 ms of its budget left (a
+            // last-chance round: fresh coded symbols), then a maximal list.
+            let t = now + 95_000;
+            let n = feedback(&mut fb, f * 3 + 2, t, base, &[(base + 10, base + 13)]);
+            assert!(s.on_datagram(t, &mut fb[..n]));
+            for (i, r) in big.iter_mut().enumerate() {
+                let lo = base.wrapping_add(20).wrapping_add(i as u32 * 3_000);
+                *r = (lo, lo.wrapping_add(2_047));
+            }
+            let n = feedback(&mut fb, f * 3 + 3, t, base, &big);
+            let (ok, c, _) = counted(|| s.on_datagram(t, &mut fb[..n]));
+            assert!(ok);
+            fb_calls += if f >= 8 { c } else { 0 };
+            let mut cur = t;
+            loop {
+                while s.poll_transmit(cur, &mut out).is_some() {}
+                match s.next_timeout_us(cur) {
+                    Some(nx) if nx > cur && nx < t + 10_000 => {
+                        cur = nx;
+                        s.on_timer(cur);
+                    }
+                    _ => break,
+                }
+            }
+        });
+        if f >= 8 {
+            steady += calls;
+        }
+        base = base.wrapping_add(40);
+        now += 133_333;
+    }
+    let st = s.stats();
+    assert!(st.pkts_rexmit > 1_000, "retransmits: {}", st.pkts_rexmit);
+    assert!(st.repairs_coded_arq_sent > 100, "coded ARQ: {}", st.repairs_coded_arq_sent);
+    assert_eq!(fb_calls, 0, "allocator calls inside on_datagram");
+    assert_eq!(steady, 0, "steady-state allocator calls");
+}

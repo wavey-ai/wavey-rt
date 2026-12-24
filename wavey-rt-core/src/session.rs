@@ -843,6 +843,31 @@ impl SndRing {
     }
 }
 
+/// The offsets `off` in `0..span` for which sequence `lo + off` lies in the
+/// send window `[snd_first, snd_first + in_window)`, as one ascending range.
+///
+/// Equivalent to testing `!seq_lt(seq, snd_first) && seq_lt(seq, snd_next_new)`
+/// for every offset (`in_window` is at most the ring size, far below 2^31, and
+/// `span` at most 2048, so the range meets the window in a single piece), but
+/// the cost is the overlap, not the span: a feedback datagram can name 64
+/// ranges of 2048 sequences that are nowhere near the window.
+#[inline]
+fn nak_offsets_in_window(lo: u32, span: u32, snd_first: u32, in_window: u32) -> Range<u32> {
+    let ahead = lo.wrapping_sub(snd_first);
+    if ahead < in_window {
+        // The range starts inside the window.
+        0..span.min(in_window - ahead)
+    } else {
+        // It starts before the floor (or beyond the window): skip to the floor.
+        let skip = snd_first.wrapping_sub(lo);
+        if skip >= span {
+            0..0
+        } else {
+            skip..span.min(skip + in_window)
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "session_tx_tests.rs"]
 mod tx_tests;
@@ -3128,7 +3153,10 @@ impl Session {
                 return false;
             }
         }
-        let Some(fb) = Feedback::decode(&dgram[COMMON_HDR_LEN..COMMON_HDR_LEN + plen]) else {
+        // Borrowed decode: the NAK ranges are read from the datagram in place.
+        let Some(fb) =
+            crate::wire::FeedbackView::decode(&dgram[COMMON_HDR_LEN..COMMON_HDR_LEN + plen])
+        else {
             return false;
         };
         self.stats.feedback_recv += 1;
@@ -3174,10 +3202,12 @@ impl Session {
         if self.snd_first == self.snd_next_new {
             self.snd_tail_open = false;
         }
-        if !fb.naks.is_empty() {
-            // Peer already noticed the gap; postpone tail probe by one RTT.
-            self.snd_tail_last_us = now_us;
+        if fb.nak_count() == 0 {
+            // A plain ACK: nothing below applies.
+            return true;
         }
+        // Peer already noticed the gap; postpone tail probe by one RTT.
+        self.snd_tail_last_us = now_us;
 
         // Process NAK ranges with 0.85*RTT holdoff: strictly above 0.55*RTT
         // NAK #2 (so successful NAK #1 absorbs both `nak_copy` and NAK #2 with
@@ -3198,16 +3228,17 @@ impl Session {
         // isolated losses within 64 packets coalesce into one Coded ARQ group!
         let mut all_eligible = std::mem::take(&mut self.eligible_scratch);
         all_eligible.clear();
-        for &(lo, hi) in &fb.naks {
+        let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
+        for (lo, hi) in fb.naks() {
             let span = hi.wrapping_sub(lo).wrapping_add(1);
             if span == 0 || span > 2048 {
                 continue;
             }
-            for off in 0..span {
+            // Walk only the part of the range inside the send window, in the
+            // same ascending order as before.
+            for off in nak_offsets_in_window(lo, span, self.snd_first, in_window) {
                 let seq = lo.wrapping_add(off);
-                if seq_lt(seq, self.snd_first) || !seq_lt(seq, self.snd_next_new) {
-                    continue;
-                }
+                debug_assert!(!seq_lt(seq, self.snd_first) && seq_lt(seq, self.snd_next_new));
                 let Some(s) = self.snd.get((seq as usize) & self.snd_mask) else {
                     continue;
                 };

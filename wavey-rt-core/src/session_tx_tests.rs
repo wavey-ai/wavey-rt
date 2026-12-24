@@ -844,3 +844,109 @@ fn an_idle_verdict_is_never_wrong_under_random_traffic() {
         assert!(idle_checks > 100 && busy > 500, "seed {seed}: {idle_checks} idle, {busy} busy");
     }
 }
+
+// ---------------------------------------------------------------------------
+// NAK handling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clipped_nak_offsets_equal_the_per_sequence_window_test() {
+    let naive = |lo: u32, span: u32, first: u32, n: u32| -> Vec<u32> {
+        let next = first.wrapping_add(n);
+        (0..span)
+            .filter(|&off| {
+                let seq = lo.wrapping_add(off);
+                !seq_lt(seq, first) && seq_lt(seq, next)
+            })
+            .collect()
+    };
+    let mut rng = Rng(77);
+    let firsts = [0u32, 1, 2047, 2048, 0x7fff_ffff, 0x8000_0000, u32::MAX - 2048, u32::MAX - 1, u32::MAX];
+    let windows = [0u32, 1, 2, 63, 64, 2047, 2048, 2049, 16_384, 1 << 20, (1 << 31) - 1];
+    let mut hits = 0usize;
+    for round in 0..200_000u32 {
+        let first = if round % 2 == 0 {
+            firsts[rng.below(firsts.len() as u64) as usize]
+        } else {
+            rng.next() as u32
+        };
+        let n = if round % 3 == 0 {
+            rng.below(5_000) as u32
+        } else {
+            windows[rng.below(windows.len() as u64) as usize]
+        };
+        // Ranges near the floor, near the top of the window, or anywhere.
+        let lo = match rng.below(4) {
+            0 => first.wrapping_sub(rng.below(2_100) as u32),
+            1 => first.wrapping_add(n).wrapping_sub(rng.below(2_100) as u32),
+            2 => first.wrapping_add(rng.below(n as u64 + 1) as u32),
+            _ => rng.next() as u32,
+        };
+        let span = 1 + rng.below(2_048) as u32;
+        let got: Vec<u32> = nak_offsets_in_window(lo, span, first, n).collect();
+        let want = naive(lo, span, first, n);
+        assert_eq!(got, want, "lo {lo} span {span} first {first} window {n}");
+        hits += usize::from(!want.is_empty());
+    }
+    assert!(hits > 50_000, "{hits} overlapping cases");
+}
+
+#[test]
+fn naks_straddling_the_floor_and_the_sequence_wrap_queue_the_same_retransmissions() {
+    // A window that crosses 2^32: sequences base .. base + 40, floor at base + 8.
+    let base = u32::MAX - 20;
+    let mut s = Session::new(SessionConfig {
+        latency_us: 200_000,
+        ..clear_cfg(256)
+    });
+    s.seed_rtt_us(20_000);
+    s.ensure_snd_init();
+    s.snd_first = base;
+    s.snd_next_new = base;
+    s.snd_next_seq = base;
+    for i in 0..40u32 {
+        s.try_send_unit(1_000, i, 0, 1, Priority::Ref, &[i as u8; 100]).unwrap();
+    }
+    drain(&mut s, 1_000);
+    let floor = base.wrapping_add(8);
+    let top = base.wrapping_add(40);
+    let naks = [
+        (base.wrapping_sub(30), base.wrapping_add(10)), // starts below the floor
+        (u32::MAX - 2, 3),                              // crosses the wrap inside the window
+        (top.wrapping_sub(2), top.wrapping_add(500)),   // runs past the newest packet
+        (1_000_000, 1_002_047),                         // nowhere near
+        (top.wrapping_add(1), top.wrapping_add(9)),     // just past the window
+        (floor.wrapping_sub(2_047), floor),             // ends exactly on the floor
+        (5, 4),                                         // span 2^32: ignored
+        (floor, floor.wrapping_add(2_048)),             // span 2049: ignored
+    ];
+    // What the per-sequence rule selects, in wire order (FEC off: every
+    // eligible sequence is retransmitted directly, repeats included).
+    let mut want = Vec::new();
+    for &(lo, hi) in &naks {
+        let span = hi.wrapping_sub(lo).wrapping_add(1);
+        if span == 0 || span > 2048 {
+            continue;
+        }
+        for off in 0..span {
+            let seq = lo.wrapping_add(off);
+            if !seq_lt(seq, floor) && seq_lt(seq, top) {
+                want.push(seq);
+            }
+        }
+    }
+    assert_eq!(want.len(), 3 + 7 + 2 + 1);
+    let mut fb = feedback(1, 30_000, floor, floor.wrapping_sub(1), &naks);
+    assert!(s.on_datagram(30_000, &mut fb));
+    assert_eq!(s.snd_first, floor);
+    let got: Vec<u32> = s.snd_rexmit.iter().map(|&(_, seq, _)| seq).collect();
+    assert_eq!(got, want);
+    assert_eq!(s.snd_tail_last_us, 30_000, "a NAK postpones the tail probe");
+
+    // A plain ACK leaves the tail-probe clock alone and queues nothing.
+    drain(&mut s, 30_000);
+    let mut fb = feedback(2, 40_000, floor, floor.wrapping_sub(1), &[]);
+    assert!(s.on_datagram(40_000, &mut fb));
+    assert!(s.snd_rexmit.is_empty());
+    assert_ne!(s.snd_tail_last_us, 40_000);
+}
