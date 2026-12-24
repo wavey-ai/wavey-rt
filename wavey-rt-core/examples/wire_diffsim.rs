@@ -1,0 +1,209 @@
+//! Differential protocol oracle: runs large grids of simulated links and
+//! prints, per case, the protocol counters and a hash of every emitted
+//! datagram and delivery (see `tests/support/wiresim.rs`). Run it on two
+//! builds and diff the output: identical output means identical protocol
+//! decisions.
+//!
+//! ```text
+//! cargo run --release -p wavey-rt-core --example wire_diffsim -- [grid] [options]
+//!   grid:    full (default, 8,640 cases: RTT 1-250 ms, loss 1-25 %, reorder, outages)
+//!            tight (6,912 cases: RTT 1-12 ms with latency 6-24 ms)
+//!            ext   (Immediate / Auto delivery, AES-GCM, small rings)
+//!   options: quick        every 7th case of the full grid
+//!            shard=K/N    only cases with n % N == K (run N processes in parallel)
+//!            only=a,b,c   only these case numbers
+//!            batch=N      drain with recv_batch_with(N) instead of recv_packet_with
+//! ```
+
+#[path = "../tests/support/wiresim.rs"]
+mod wiresim;
+
+use wavey_rt_core::{DeliveryMode, FecMode};
+use wiresim::{simulate, Drain, SimCase};
+
+struct Sel {
+    quick: bool,
+    shard: Option<(u64, u64)>,
+    only: Option<Vec<u64>>,
+}
+
+impl Sel {
+    fn take(&self, n: u64) -> bool {
+        if self.quick && n % 7 != 0 {
+            return false;
+        }
+        if let Some((k, m)) = self.shard {
+            if n % m != k {
+                return false;
+            }
+        }
+        if let Some(only) = &self.only {
+            if !only.contains(&n) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn fec_tag(f: FecMode) -> u8 {
+    u8::from(f != FecMode::Off)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let has = |s: &str| args.iter().any(|a| a == s);
+    let sel = Sel {
+        quick: has("quick"),
+        shard: args.iter().find_map(|a| {
+            let (k, m) = a.strip_prefix("shard=")?.split_once('/')?;
+            Some((k.parse().ok()?, m.parse().ok()?))
+        }),
+        only: args.iter().find_map(|a| {
+            Some(
+                a.strip_prefix("only=")?
+                    .split(',')
+                    .filter_map(|x| x.parse().ok())
+                    .collect(),
+            )
+        }),
+    };
+    let drain = match args.iter().find_map(|a| a.strip_prefix("batch=")) {
+        Some(max) => Drain::Batch(max.parse().expect("batch=<packets per call>")),
+        None => Drain::PerPacket,
+    };
+    // Cases that overflow the sender ring panic by design; report, don't spam.
+    std::panic::set_hook(Box::new(|_| {}));
+
+    if has("tight") {
+        let mut n = 0u64;
+        for &rtt in &[1u64, 2, 3, 4, 5, 6, 8, 10, 12] {
+            for &latency in &[6u64, 8, 10, 12, 14, 16, 19, 24] {
+                for &loss in &[2.0f64, 5.0, 12.0, 25.0] {
+                    for &burst in &[1.0f64, 4.0] {
+                        for &rate in &[25.0f64, 80.0] {
+                            for &fec in &[FecMode::Adaptive, FecMode::Off] {
+                                for &jitter in &[0u64, 700, 2500] {
+                                    n += 1;
+                                    if !sel.take(n) {
+                                        continue;
+                                    }
+                                    let c = SimCase {
+                                        burst_len: burst,
+                                        fec_mode: fec,
+                                        jitter_us: jitter,
+                                        drain,
+                                        ..SimCase::new(rtt, latency, loss, rate)
+                                    };
+                                    let Ok(o) = std::panic::catch_unwind(|| {
+                                        simulate(&c, 0xFEED_F00D ^ n)
+                                    }) else {
+                                        println!("case {n} PANIC");
+                                        continue;
+                                    };
+                                    println!("tcase {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} | bad={}/{} pro={} carq={} rxm={} fecrec={} wh={:016x} sh={:x}",
+                                        fec_tag(fec), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.wire_hash, o.rx_stats_hash);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if has("ext") {
+        let mut n = 0u64;
+        for &rtt in &[3u64, 30, 250] {
+            for &(lat_num, lat_add) in &[(3u64, 0u64), (5, 0)] {
+                let latency = (rtt * lat_num / 2 + lat_add).max(6);
+                for &loss in &[1.0f64, 5.0, 12.0] {
+                    for &burst in &[1.0f64, 4.0] {
+                        for &rate in &[25.0f64, 80.0] {
+                            for &fec in &[FecMode::Adaptive, FecMode::Off] {
+                                for &jitter in &[0u64, 1500] {
+                                    for &mode in &[
+                                        DeliveryMode::Immediate,
+                                        DeliveryMode::Auto,
+                                        DeliveryMode::Tsbpd,
+                                    ] {
+                                        for &encrypted in &[false, true] {
+                                            n += 1;
+                                            if !sel.take(n) {
+                                                continue;
+                                            }
+                                            let c = SimCase {
+                                                burst_len: burst,
+                                                fec_mode: fec,
+                                                jitter_us: jitter,
+                                                mode,
+                                                encrypted,
+                                                ring_slots: 8_192,
+                                                secs: 3,
+                                                outage_ms: if n % 5 == 0 { 30 } else { 0 },
+                                                outage_every_ms: if n % 5 == 0 { 1500 } else { 0 },
+                                                drain,
+                                                ..SimCase::new(rtt, latency, loss, rate)
+                                            };
+                                            let Ok(o) = std::panic::catch_unwind(|| {
+                                                simulate(&c, 0xE47E_57ED ^ n)
+                                            }) else {
+                                                println!("case {n} PANIC");
+                                                continue;
+                                            };
+                                            println!("xcase {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} mode={} enc={} | bad={}/{} pro={} carq={} rxm={} fecrec={} tails={} dlv={} wh={:016x} sh={:x}",
+                                                fec_tag(fec), mode.wire_tag(), u8::from(encrypted), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.tail_naks, o.delivered, o.wire_hash, o.rx_stats_hash);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let mut n = 0u64;
+    for &rtt in &[1u64, 3, 6, 30, 100, 250] {
+        for &(lat_num, lat_add) in &[(3u64, 0u64), (5, 0), (4, 4), (2, 3), (8, 20)] {
+            let latency = (rtt * lat_num / 2 + lat_add).max(6);
+            for &loss in &[1.0f64, 5.0, 12.0, 25.0] {
+                for &burst in &[1.0f64, 4.0] {
+                    for &rate in &[25.0f64, 80.0, 320.0] {
+                        for &fec in &[FecMode::Adaptive, FecMode::Off] {
+                            for &jitter in &[0u64, 1500, 9000] {
+                                for &outage in &[0u64, 30] {
+                                    n += 1;
+                                    if !sel.take(n) {
+                                        continue;
+                                    }
+                                    let c = SimCase {
+                                        burst_len: burst,
+                                        outage_ms: outage,
+                                        outage_every_ms: if outage > 0 { 1500 } else { 0 },
+                                        secs: if rate > 100.0 { 2 } else { 4 },
+                                        fec_mode: fec,
+                                        jitter_us: jitter,
+                                        drain,
+                                        ..SimCase::new(rtt, latency, loss, rate)
+                                    };
+                                    let Ok(o) = std::panic::catch_unwind(|| {
+                                        simulate(&c, 0xCAFE_BABE ^ n)
+                                    }) else {
+                                        println!("case {n} PANIC");
+                                        continue;
+                                    };
+                                    println!("case {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} out={outage} | bad={}/{} pro={} carq={} rxm={} fecrec={} tails={} wh={:016x} sh={:x}",
+                                        fec_tag(fec), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.tail_naks, o.wire_hash, o.rx_stats_hash);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
