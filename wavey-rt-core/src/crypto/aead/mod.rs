@@ -782,7 +782,7 @@ fn self_test_digest(kernel: Kernel) -> Option<[u8; 32]> {
             return None;
         }
     }
-    Some(*digest.finalize().as_bytes())
+    Some(digest.finalize())
 }
 
 /// Known-answer test of one kernel on this machine: the GCM specification's

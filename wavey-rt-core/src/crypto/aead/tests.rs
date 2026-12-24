@@ -675,7 +675,7 @@ fn self_test_digest_is_rustcrypto_output() {
         let (cipher, tag) = oracle.seal(nonce, &aad, &plain);
         digest.update(&cipher).update(&tag);
     }
-    assert_eq!(*digest.finalize().as_bytes(), SELF_TEST_DIGEST);
+    assert_eq!(digest.finalize(), SELF_TEST_DIGEST);
 
     for kernel in kernels() {
         assert_eq!(

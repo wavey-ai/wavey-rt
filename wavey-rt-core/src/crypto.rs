@@ -19,7 +19,7 @@
 //! override; [`aead_kernel`] names the one in use.
 //!
 //! No C and no assembly is compiled into this crate or any of its
-//! dependencies; BLAKE3 is in-tree, in safe Rust.
+//! dependencies; BLAKE3 is in-tree.
 //!
 //! # Handshake primitives
 //!
@@ -89,6 +89,13 @@ pub const SLH128S_SIG_LEN: usize = slh_dsa_sha2_128s::SIG_LEN;
 const HANDSHAKE_SIG_CTX: &[u8] = b"wavey-rt-v1-handshake";
 const IDENTITY_CERT_CTX: &[u8] = b"wavey-rt-v1-identity-cert";
 
+/// The program's key-derivation contexts, one per use (computed at compile time).
+const SESSION_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 aes256 session key");
+const HYBRID_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 x25519+mlkem768 aes256");
+const HELLO_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 hello confirmation");
+const TRANSCRIPT: blake3::DeriveKey =
+    blake3::DeriveKey::new("wavey-rt v1 ml-dsa-65 handshake transcript");
+
 /// Stateless retry cookie generator & verifier (shared across `SO_REUSEPORT` shards).
 #[derive(Clone)]
 pub struct CookieKey {
@@ -120,22 +127,27 @@ impl CookieKey {
 
     /// Computes a 32-byte stateless cookie for `(peer, client_pubkey, bucket)`.
     pub fn compute(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new_keyed(&self.secret);
+        // family || address || port || client key || bucket: one block of input.
+        let mut message = [0u8; 1 + 16 + 2 + 32 + 8];
+        let mut len = 0;
+        let mut put = |bytes: &[u8]| {
+            message[len..len + bytes.len()].copy_from_slice(bytes);
+            len += bytes.len();
+        };
         match peer {
             SocketAddr::V4(v4) => {
-                hasher.update(&[4]);
-                hasher.update(&v4.ip().octets());
-                hasher.update(&v4.port().to_be_bytes());
+                put(&[4]);
+                put(&v4.ip().octets());
             }
             SocketAddr::V6(v6) => {
-                hasher.update(&[6]);
-                hasher.update(&v6.ip().octets());
-                hasher.update(&v6.port().to_be_bytes());
+                put(&[6]);
+                put(&v6.ip().octets());
             }
         }
-        hasher.update(client_pubkey);
-        hasher.update(&bucket.to_be_bytes());
-        *hasher.finalize().as_bytes()
+        put(&peer.port().to_be_bytes());
+        put(client_pubkey);
+        put(&bucket.to_be_bytes());
+        blake3::keyed_hash(&self.secret, &message[..len])
     }
 
     /// Validates a cookie against the current or previous minute bucket without
@@ -305,13 +317,13 @@ impl EphemeralKeypair {
     ) -> Option<SessionCrypto> {
         let shared = self.secret.dh(peer_public)?;
 
-        let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 aes256 session key");
+        let mut h = SESSION_KEY.hasher();
         h.update(&shared[..]);
         if let Some(p) = psk {
             h.update(p);
         }
         let mut out = [0u8; 64];
-        h.finalize_xof().fill(&mut out);
+        h.finalize_into(&mut out);
 
         let (mut tx_key, mut rx_key) = ([0u8; 32], [0u8; 32]);
         if is_initiator {
@@ -467,7 +479,7 @@ fn derive_hybrid_aes256(
     psk: Option<&[u8]>,
     is_initiator: bool,
 ) -> SessionCrypto {
-    let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 x25519+mlkem768 aes256");
+    let mut h = HYBRID_KEY.hasher();
     h.update(x25519_ss);
     h.update(mlkem_ss);
     h.update(client_x25519);
@@ -478,7 +490,7 @@ fn derive_hybrid_aes256(
         h.update(p);
     }
     let mut out = [0u8; 64];
-    h.finalize_xof().fill(&mut out);
+    h.finalize_into(&mut out);
 
     let (mut tx_key, mut rx_key) = ([0u8; 32], [0u8; 32]);
     if is_initiator {
@@ -558,13 +570,13 @@ impl SessionKeys {
             )
         };
         // Bind both configured directions to a distinct handshake context.
-        let hello = |a: &[u8; 32], b: &[u8; 32], out: &mut [u8; 32]| {
-            let mut hash = blake3::Hasher::new_derive_key("wavey-rt v1 hello confirmation");
-            hash.update(a).update(b);
-            hash.finalize_xof().fill(out);
-        };
-        hello(tx, rx, tx_hello);
-        hello(rx, tx, rx_hello);
+        let mut both = [0u8; 64];
+        for (a, b, hello) in [(tx, rx, tx_hello), (rx, tx, rx_hello)] {
+            both[..32].copy_from_slice(a);
+            both[32..].copy_from_slice(b);
+            *hello = HELLO_KEY.derive(&both);
+        }
+        wipe(&mut both);
         let built =
             aead::Key::init(tx_slot, kernel, tx) && aead::Key::init(rx_slot, kernel, rx);
         assert!(built, "the CPU does not support the AEAD kernel {}", kernel.name());
@@ -590,11 +602,11 @@ impl SessionCrypto {
 
     /// Authenticate the canonical hello bytes (confirmation field zeroed).
     pub fn sign_hello(&self, message: &[u8]) -> [u8; 32] {
-        *blake3::keyed_hash(&self.keys.tx_hello, message).as_bytes()
+        blake3::keyed_hash(&self.keys.tx_hello, message)
     }
 
     pub fn verify_hello(&self, message: &[u8], tag: &[u8; 32]) -> bool {
-        let mut expected = *blake3::keyed_hash(&self.keys.rx_hello, message).as_bytes();
+        let mut expected = blake3::keyed_hash(&self.keys.rx_hello, message);
         let ok = constant_time_eq(&expected, tag);
         expected.zeroize();
         ok
@@ -703,13 +715,13 @@ fn handshake_transcript(
     server_x25519: &[u8; 32],
     mlkem_ct: &[u8; MLKEM768_CT_LEN],
 ) -> [u8; 64] {
-    let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 ml-dsa-65 handshake transcript");
+    let mut h = TRANSCRIPT.hasher();
     h.update(client_x25519);
     h.update(client_mlkem_ek);
     h.update(server_x25519);
     h.update(mlkem_ct);
     let mut out = [0u8; 64];
-    h.finalize_xof().fill(&mut out);
+    h.finalize_into(&mut out);
     out
 }
 
@@ -1034,6 +1046,24 @@ mod tests {
         assert!(!server_crypto.decrypt_in_place(99, 13, 0, &aad, &mut bad, &bad_tag));
     }
 
+    /// What a cookie is the MAC of, spelled out: family, address, port, client
+    /// key, minute bucket.
+    #[test]
+    fn cookie_covers_address_port_key_and_bucket() {
+        let (secret, client, bucket) = ([0x31u8; 32], [0x7Cu8; 32], 0x0102_0304_0506_0708u64);
+        let cases = [
+            ("198.51.100.7:9000", hex("04c63364072328")),
+            ("[2001:db8::a1]:65535", hex("0620010db80000000000000000000000a1ffff")),
+        ];
+        for (peer, mut message) in cases {
+            message.extend_from_slice(&client);
+            message.extend_from_slice(&hex("0102030405060708"));
+            let cookie =
+                CookieKey::from_bytes(secret).compute(peer.parse().unwrap(), &client, bucket);
+            assert_eq!(cookie, blake3::keyed_hash(&secret, &message), "{peer}");
+        }
+    }
+
     #[test]
     fn stateless_cookie_validates_ipv4_and_ipv6_buckets() {
         let ck = CookieKey::random();
@@ -1098,8 +1128,8 @@ mod tests {
         let ss_d = dk.try_decaps(&ct).expect("decaps");
         let ss_bytes = ss_e.into_bytes();
         assert_eq!(ss_bytes, ss_d.into_bytes());
-        let ek_h = *blake3::hash(&ek_bytes).as_bytes();
-        let ct_h = *blake3::hash(&ct_bytes).as_bytes();
+        let ek_h = blake3::hash(&ek_bytes);
+        let ct_h = blake3::hash(&ct_bytes);
         assert_eq!(
             (ek_h[0], ek_h[1], ek_h[30], ek_h[31]),
             (0xfa, 0x88, 0x2e, 0xb3)
@@ -1123,12 +1153,12 @@ mod tests {
         assert_eq!(*prod_ss, ss_bytes);
         assert_eq!(*prod_dk.decapsulate(&prod_ct), ss_bytes);
         assert_eq!(
-            blake3::hash(&prod_ek).to_hex().as_str(),
-            "fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3"
+            blake3::hash(&prod_ek).to_vec(),
+            hex("fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3")
         );
         assert_eq!(
-            blake3::hash(&prod_ct).to_hex().as_str(),
-            "7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20"
+            blake3::hash(&prod_ct).to_vec(),
+            hex("7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20")
         );
         assert_eq!(
             hex("aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9"),
@@ -1383,9 +1413,9 @@ mod tests {
     /// are rejected as low order.
     #[test]
     fn x25519_selected_backend_matches_dalek() {
-        let mut state = *blake3::hash(b"x25519 cross-check").as_bytes();
+        let mut state = blake3::hash(b"x25519 cross-check");
         let mut next = move || {
-            state = *blake3::hash(&state).as_bytes();
+            state = blake3::hash(&state);
             state
         };
         for i in 0..200 {
@@ -1456,13 +1486,13 @@ mod tests {
         let (theirs, their_pub) = xdh_dalek::Secret::from_bytes(&[0x5Cu8; 32]);
         let shared = theirs.dh(&ours.public_bytes()).unwrap();
         for psk in [None, Some(&b"broadcast-psk"[..])] {
-            let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 aes256 session key");
+            let mut h = SESSION_KEY.hasher();
             h.update(&shared[..]);
             if let Some(p) = psk {
                 h.update(p);
             }
             let mut out = [0u8; 64];
-            h.finalize_xof().fill(&mut out);
+            h.finalize_into(&mut out);
             let (first, second): ([u8; 32], [u8; 32]) =
                 (out[..32].try_into().unwrap(), out[32..].try_into().unwrap());
             // We are the initiator: tx = first half; the peer mirrors it.
@@ -1527,8 +1557,8 @@ mod tests {
             &[0x33u8; 32],
             &[0x44u8; 1088],
         );
-        let d_sig_h = *blake3::hash(&d_sig).as_bytes();
-        let cert_sig_h = *blake3::hash(&cert.sig).as_bytes();
+        let d_sig_h = blake3::hash(&d_sig);
+        let cert_sig_h = blake3::hash(&cert.sig);
         let ca_pk_b = ca.public_bytes();
         assert_eq!(
             (d_sig_h[0], d_sig_h[1], d_sig_h[30], d_sig_h[31]),
@@ -1719,8 +1749,8 @@ mod tests {
             }
         }
         assert_eq!(
-            h.finalize().to_hex().as_str(),
-            "1a4668d183598222153045a9dbda96d3b08d666b257f3b226e6ddd632a843c92"
+            h.finalize().to_vec(),
+            hex("1a4668d183598222153045a9dbda96d3b08d666b257f3b226e6ddd632a843c92")
         );
         assert_eq!(
             tx.sign_hello(b"wavey-rt hello")[..8],
