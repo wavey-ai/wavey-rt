@@ -64,6 +64,10 @@ const COMMANDS_PER_TURN: usize = 64;
 /// `sendmmsg` batches): the pass then sends them, serves timers, feedback
 /// and new commands, and only then takes the next slice.
 const BROADCAST_SLICE: usize = 256;
+/// Sessions a pass looks at for the broadcasts in progress, counting those
+/// it steps over because they have the frame already. A step over is one
+/// array read, so this bounds a pass to a few microseconds of looking.
+const BROADCAST_SCAN: usize = 4_096;
 /// Frames at least this long are queued by reference; shorter ones are
 /// copied into the session's slab, which is cheaper than keeping a
 /// reference-counted buffer alive for a datagram or two.
@@ -654,6 +658,8 @@ impl Drop for Runtime {
 
 /// A broadcast that is part-way through a shard's sessions.
 struct Broadcast {
+    /// Order of arrival on this shard (see `Shard::given`).
+    seq: u64,
     frame_id: u32,
     priority: Priority,
     /// This shard's own handle to the frame: the sessions' reference
@@ -663,9 +669,6 @@ struct Broadcast {
     cursor: usize,
     /// Sessions that existed when the broadcast was taken from the queue.
     end: usize,
-    /// Positions at or after `cursor` that already have the frame because
-    /// a later command for that session had to queue behind it.
-    early: Vec<u32>,
 }
 
 /// Everything one shard thread owns.
@@ -683,6 +686,14 @@ struct Shard {
     /// Position of each id in `sessions`; read only while a broadcast is
     /// in progress.
     positions: HashMap<u32, u32>,
+    /// By position in `sessions`: the `seq` of the first broadcast the
+    /// session was not given ahead of the cursors. A command for one
+    /// session that arrives while broadcasts are in progress has them
+    /// queued on that session first (`catch_up`); the cursors step over
+    /// it when they get there, in one comparison.
+    given: Vec<u64>,
+    /// `seq` of the next broadcast.
+    next_seq: u64,
     broadcasts: VecDeque<Broadcast>,
     accepted: Option<Arc<Mailbox<(usize, u32)>>>,
     /// Accepted connections not yet in the application's queue.
@@ -691,6 +702,10 @@ struct Shard {
     /// of the engine's (a loopback socket never refuses a datagram).
     #[cfg(test)]
     blocked_script: VecDeque<bool>,
+    /// Test log: `(frame id, position)` of every broadcast frame queued
+    /// on a session, in the order it happened.
+    #[cfg(test)]
+    queued_log: Vec<(u32, u32)>,
 }
 
 /// The loop of a shard thread: a pass ([`Shard::turn`]), then a sleep
@@ -748,11 +763,15 @@ impl Shard {
             shared: Arc::clone(&shared),
             sessions: Vec::new(),
             positions: HashMap::new(),
+            given: Vec::new(),
+            next_seq: 0,
             broadcasts: VecDeque::new(),
             accepted,
             unreported: VecDeque::new(),
             #[cfg(test)]
             blocked_script: VecDeque::new(),
+            #[cfg(test)]
+            queued_log: Vec::new(),
         };
         let handle = ShardHandle {
             cmds,
@@ -906,13 +925,14 @@ impl Shard {
             } => {
                 if !self.sessions.is_empty() {
                     self.broadcasts.push_back(Broadcast {
+                        seq: self.next_seq,
                         frame_id,
                         priority,
                         payload: SharedPayload::from_arc(payload),
                         cursor: 0,
                         end: self.sessions.len(),
-                        early: Vec::new(),
                     });
+                    self.next_seq += 1;
                 }
             }
             ShardCmd::Query { what, reply } => {
@@ -928,6 +948,7 @@ impl Shard {
     fn adopt(&mut self, conn_id: u32) {
         self.positions.insert(conn_id, self.sessions.len() as u32);
         self.sessions.push(conn_id);
+        self.given.push(0);
         IoCounters::bump(&self.shared.io.sessions, 1);
     }
 
@@ -937,40 +958,55 @@ impl Shard {
         let Some(&pos) = self.positions.get(&conn_id) else {
             return;
         };
-        for b in &mut self.broadcasts {
-            if (pos as usize) < b.cursor || (pos as usize) >= b.end || b.early.contains(&pos) {
+        let pos = pos as usize;
+        let given = self.given[pos];
+        let mut rejected = 0u64;
+        for b in &self.broadcasts {
+            if pos < b.cursor || pos >= b.end || b.seq < given {
                 continue;
             }
-            b.early.push(pos);
+            #[cfg(test)]
+            self.queued_log.push((b.frame_id, pos as u32));
             if self
                 .engine
                 .send_frame_shared(now, conn_id, b.frame_id, b.priority, &b.payload)
                 .is_none()
             {
-                IoCounters::bump(&self.shared.io.rejected_frames, 1);
+                rejected += 1;
             }
+        }
+        // Everything in progress is on this session now.
+        self.given[pos] = self.next_seq;
+        if rejected != 0 {
+            IoCounters::bump(&self.shared.io.rejected_frames, rejected);
         }
     }
 
     /// Queues the broadcasts in progress on the next sessions, about
-    /// `BROADCAST_SLICE` datagrams' worth. True while sessions remain.
+    /// `BROADCAST_SLICE` datagrams' worth and at most `BROADCAST_SCAN`
+    /// sessions. True while sessions remain.
     fn run_broadcast_slice(&mut self) -> bool {
         if self.broadcasts.is_empty() {
             return false;
         }
         let now = Instant::now();
         let mut budget = BROADCAST_SLICE;
+        let mut scan = BROADCAST_SCAN;
         let mut rejected = 0u64;
-        while budget != 0 {
+        while budget != 0 && scan != 0 {
             let Some(b) = self.broadcasts.front_mut() else {
                 break;
             };
-            while b.cursor < b.end && budget != 0 {
+            while b.cursor < b.end && budget != 0 && scan != 0 {
                 let pos = b.cursor;
                 b.cursor += 1;
-                if !b.early.is_empty() && b.early.contains(&(pos as u32)) {
+                scan -= 1;
+                if self.given[pos] > b.seq {
+                    // `catch_up` queued it on this session already.
                     continue;
                 }
+                #[cfg(test)]
+                self.queued_log.push((b.frame_id, pos as u32));
                 let cid = self.sessions[pos];
                 let cost = match self
                     .engine
@@ -1129,5 +1165,64 @@ mod tests {
         }
         assert_eq!(rig.shard.shared.io.rejected_frames.load(Ordering::Relaxed), 0);
         assert_eq!(rig.ids.len(), 40);
+    }
+
+    fn send(rig: &mut Rig, conn_id: u32, frame_id: u32) {
+        rig.shard.run(ShardCmd::SendFrame {
+            conn_id,
+            frame_id,
+            priority: Priority::Audio,
+            payload: vec![1u8; 80],
+        });
+    }
+
+    /// The application sends a frame of its own to every session while a
+    /// broadcast is in progress: each session is given the broadcast first
+    /// (order), and the broadcast's cursor then has nothing left to queue.
+    /// Stepping over those sessions used to be a linear search each, all
+    /// in one pass whatever their number; it is one comparison each now
+    /// and a pass looks at `BROADCAST_SCAN` sessions at most.
+    #[test]
+    fn a_pass_over_sessions_that_have_the_frame_is_bounded() {
+        const SESSIONS: u32 = BROADCAST_SCAN as u32 + 2_000;
+        let mut rig = rig(RuntimeConfig::default(), SESSIONS);
+        rig.shard.run(ShardCmd::BroadcastFrame {
+            frame_id: 7,
+            priority: Priority::Ref,
+            payload: vec![7u8; 200].into(),
+        });
+        // Furthest from the cursor first.
+        for i in (0..SESSIONS as usize).rev() {
+            let id = rig.ids[i];
+            send(&mut rig, id, 8);
+        }
+        assert_eq!(rig.shard.queued_log.len(), SESSIONS as usize);
+
+        assert!(rig.shard.run_broadcast_slice(), "one pass walked every session");
+        assert_eq!(rig.head_cursor(), BROADCAST_SCAN);
+        assert!(!rig.shard.run_broadcast_slice());
+        // Nobody was given the broadcast twice, nobody was left out.
+        let mut given: Vec<u32> = rig.shard.queued_log.iter().map(|&(_, pos)| pos).collect();
+        given.sort_unstable();
+        assert_eq!(given, (0..SESSIONS).collect::<Vec<_>>());
+        assert!(rig.shard.queued_log.iter().all(|&(frame, _)| frame == 7));
+
+        // A second broadcast is not confused by the marks of the first.
+        rig.shard.queued_log.clear();
+        rig.shard.run(ShardCmd::BroadcastFrame {
+            frame_id: 9,
+            priority: Priority::Ref,
+            payload: vec![9u8; 200].into(),
+        });
+        let last = *rig.ids.last().unwrap();
+        send(&mut rig, last, 10);
+        let mut passes = 0;
+        while rig.shard.run_broadcast_slice() {
+            passes += 1;
+            assert!(passes < 1_000);
+        }
+        assert_eq!(rig.shard.queued_log.len(), SESSIONS as usize);
+        assert_eq!(rig.shard.queued_log[0], (9, SESSIONS - 1), "the catch-up came first");
+        assert_eq!(rig.shard.shared.io.rejected_frames.load(Ordering::Relaxed), 0);
     }
 }
