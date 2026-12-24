@@ -151,6 +151,8 @@ fn main() {
         }
     }
     if what == "hs" || what == "all" {
-        handshake(1_000, 15);
+        // Short repetitions (about 0.1 s each at most) so that some of them
+        // land in a quiet moment on a shared machine.
+        handshake(300, 21);
     }
 }

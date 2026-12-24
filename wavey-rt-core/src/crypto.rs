@@ -20,17 +20,26 @@
 //! | any other target, or `--no-default-features`      | RustCrypto `aes-gcm` (pure Rust, two passes)          |
 //!
 //! [`AEAD_BACKEND`] names the one compiled in.
+//!
+//! # Handshake primitives
+//!
+//! - **ML-KEM-768** (FIPS 203): `libcrux-ml-kem`, formally verified, with AVX2
+//!   (x86_64) and NEON (aarch64) code selected at run time. Key generation and
+//!   encapsulation randomness comes straight from the OS CSPRNG.
+//! - **X25519**: `aws-lc-rs` where it is already linked for the AEAD (aarch64
+//!   Linux and macOS with `fast-aead`), `x25519-dalek` everywhere else (`ring`
+//!   cannot express the reusable secrets this API needs).
+//!
+//! Both are byte-compatible with the previous `fips203` + `x25519-dalek`
+//! implementation and with the Blood port; the tests cross-check them.
 
-use fips203::ml_kem_768;
-use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
 use fips205::slh_dsa_sha2_128s;
 use fips205::traits::{KeyGen as SlhKeyGen, SerDes as SlhSerDes, Signer as SlhSigner, Verifier as SlhVerifier};
 use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
-use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// AES-256-GCM authentication tag size in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
@@ -370,10 +379,10 @@ use aead_aws_lc as aead;
 use aead_portable as aead;
 
 /// FIPS 203 ML-KEM-768 encapsulation (public) key length in bytes.
-pub const MLKEM768_EK_LEN: usize = ml_kem_768::EK_LEN;
+pub const MLKEM768_EK_LEN: usize = 1184;
 
 /// FIPS 203 ML-KEM-768 ciphertext length in bytes.
-pub const MLKEM768_CT_LEN: usize = ml_kem_768::CT_LEN;
+pub const MLKEM768_CT_LEN: usize = 1088;
 
 /// FIPS 204 ML-DSA-65 verifying (public) key length in bytes.
 pub const MLDSA65_PK_LEN: usize = ml_dsa_65::PK_LEN;
@@ -466,10 +475,186 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.ct_eq(b).into()
 }
 
+/// X25519 on `x25519-dalek` (pure Rust): the default backend, and the
+/// reference the `aws-lc-rs` one is cross-checked against in the tests.
+#[cfg_attr(
+    all(
+        feature = "fast-aead",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "macos")
+    ),
+    allow(dead_code)
+)]
+mod xdh_dalek {
+    use x25519_dalek::{PublicKey, StaticSecret};
+    use zeroize::Zeroizing;
+
+    /// Reusable X25519 secret scalar (zeroized on drop by `x25519-dalek`).
+    pub(super) struct Secret(StaticSecret);
+
+    impl Secret {
+        /// Builds the secret from 32 raw bytes (clamped when used, RFC 7748)
+        /// and returns it with its public key.
+        pub(super) fn from_bytes(bytes: &[u8; 32]) -> (Self, [u8; 32]) {
+            let secret = StaticSecret::from(*bytes);
+            let public = PublicKey::from(&secret).to_bytes();
+            (Self(secret), public)
+        }
+
+        /// X25519 shared secret, or `None` if it is all zero, i.e. `peer` is a
+        /// low-order point (RFC 7748 §6.1).
+        pub(super) fn dh(&self, peer: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
+            let shared = self.0.diffie_hellman(&PublicKey::from(*peer));
+            if !shared.was_contributory() {
+                return None;
+            }
+            Some(Zeroizing::new(*shared.as_bytes()))
+        }
+    }
+}
+
+/// X25519 on `aws-lc-rs` (already linked for the AEAD on these targets):
+/// measured on an Apple M4, public-key derivation 4.5 us against 9.0 us and
+/// the shared secret 12.6 us against 20.8 us for `x25519-dalek`.
+#[cfg(all(
+    feature = "fast-aead",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod xdh_aws_lc {
+    use aws_lc_rs::agreement::{agree, PrivateKey, UnparsedPublicKey, X25519};
+    use zeroize::Zeroizing;
+
+    /// Reusable X25519 private key (an `EVP_PKEY`, cleansed when freed).
+    pub(super) struct Secret(PrivateKey);
+
+    impl Secret {
+        /// Builds the secret from 32 raw bytes (clamped when used, RFC 7748)
+        /// and returns it with its public key.
+        pub(super) fn from_bytes(bytes: &[u8; 32]) -> (Self, [u8; 32]) {
+            let key = PrivateKey::from_private_key(&X25519, bytes).expect("X25519 private key");
+            let mut public = [0u8; 32];
+            public.copy_from_slice(
+                key.compute_public_key()
+                    .expect("X25519 public key")
+                    .as_ref(),
+            );
+            (Self(key), public)
+        }
+
+        /// X25519 shared secret, or `None` if it is all zero, i.e. `peer` is a
+        /// low-order point (RFC 7748 §6.1): AWS-LC's `X25519()` fails on an
+        /// all-zero output, the same condition as dalek's `was_contributory`.
+        pub(super) fn dh(&self, peer: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
+            agree(
+                &self.0,
+                UnparsedPublicKey::new(&X25519, &peer[..]),
+                (),
+                |shared| {
+                    let mut out = Zeroizing::new([0u8; 32]);
+                    out.copy_from_slice(shared);
+                    Ok(out)
+                },
+            )
+            .ok()
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "fast-aead",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos")
+))]
+use xdh_aws_lc as xdh;
+
+#[cfg(not(all(
+    feature = "fast-aead",
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos")
+)))]
+use xdh_dalek as xdh;
+
+/// Fresh X25519 secret from the OS CSPRNG, with its public key.
+fn xdh_generate() -> (xdh::Secret, [u8; 32]) {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut bytes[..]).expect("OS CSPRNG getrandom failed");
+    xdh::Secret::from_bytes(&bytes)
+}
+
+/// ML-KEM-768 (FIPS 203) on `libcrux-ml-kem`: formally verified, AVX2 on
+/// x86_64 and NEON on aarch64 chosen at run time by the crate, portable code
+/// otherwise. All randomness is passed in, so the same functions serve the
+/// OS-CSPRNG paths and the deterministic known-answer tests.
+mod kem {
+    use super::{MLKEM768_CT_LEN, MLKEM768_EK_LEN};
+    use libcrux_ml_kem::mlkem768::{
+        self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey,
+    };
+    use zeroize::Zeroizing;
+
+    /// Decapsulation (private) key; `libcrux` zeroizes it on drop.
+    pub(super) struct DecapKey(MlKem768PrivateKey);
+
+    /// A parsed encapsulation key that passed the FIPS 203 §7.2 modulus check.
+    pub(super) struct EncapKey(MlKem768PublicKey);
+
+    /// `ML-KEM.KeyGen_internal(d, z)` with `seed = d || z`.
+    pub(super) fn generate_from_seed(seed: &[u8; 64]) -> (DecapKey, [u8; MLKEM768_EK_LEN]) {
+        // `generate_key_pair` takes the seed by value and zeroizes its copy.
+        let (sk, pk) = mlkem768::generate_key_pair(*seed).into_parts();
+        (DecapKey(sk), *pk.as_slice())
+    }
+
+    /// Fresh key pair from the OS CSPRNG.
+    pub(super) fn generate() -> (DecapKey, [u8; MLKEM768_EK_LEN]) {
+        let mut seed = Zeroizing::new([0u8; 64]);
+        getrandom::getrandom(&mut seed[..]).expect("OS CSPRNG getrandom failed");
+        generate_from_seed(&seed)
+    }
+
+    impl EncapKey {
+        /// Parses `bytes`, rejecting keys with a coefficient >= q (FIPS 203
+        /// §7.2 encapsulation key check).
+        pub(super) fn parse(bytes: &[u8; MLKEM768_EK_LEN]) -> Option<Self> {
+            let pk = MlKem768PublicKey::from(bytes);
+            mlkem768::validate_public_key(&pk).then_some(Self(pk))
+        }
+
+        /// `ML-KEM.Encaps_internal(ek, m)`: returns `(ciphertext, shared secret)`.
+        pub(super) fn encapsulate_with(
+            &self,
+            m: &[u8; 32],
+        ) -> ([u8; MLKEM768_CT_LEN], Zeroizing<[u8; 32]>) {
+            // `encapsulate` takes `m` by value and zeroizes its copy.
+            let (ct, ss) = mlkem768::encapsulate(&self.0, *m);
+            (*ct.as_slice(), Zeroizing::new(ss))
+        }
+
+        /// Encapsulates with fresh randomness from the OS CSPRNG.
+        pub(super) fn encapsulate(&self) -> ([u8; MLKEM768_CT_LEN], Zeroizing<[u8; 32]>) {
+            let mut m = Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(&mut m[..]).expect("OS CSPRNG getrandom failed");
+            self.encapsulate_with(&m)
+        }
+    }
+
+    impl DecapKey {
+        /// `ML-KEM.Decaps`: never fails; an invalid ciphertext yields the
+        /// implicit-rejection secret (FIPS 203 §6.3).
+        pub(super) fn decapsulate(&self, ct: &[u8; MLKEM768_CT_LEN]) -> Zeroizing<[u8; 32]> {
+            Zeroizing::new(mlkem768::decapsulate(
+                &self.0,
+                &MlKem768Ciphertext::from(ct),
+            ))
+        }
+    }
+}
+
 /// Ephemeral X25519 keypair (classical fallback / unit helper; derives AES-256-GCM keys).
 pub struct EphemeralKeypair {
-    secret: StaticSecret,
-    public: PublicKey,
+    secret: xdh::Secret,
+    public: [u8; 32],
 }
 
 impl std::fmt::Debug for EphemeralKeypair {
@@ -480,17 +665,13 @@ impl std::fmt::Debug for EphemeralKeypair {
 
 impl EphemeralKeypair {
     pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes).expect("OS CSPRNG getrandom failed");
-        let secret = StaticSecret::from(bytes);
-        bytes.zeroize();
-        let public = PublicKey::from(&secret);
+        let (secret, public) = xdh_generate();
         Self { secret, public }
     }
 
     #[inline]
     pub fn public_bytes(&self) -> [u8; 32] {
-        self.public.to_bytes()
+        self.public
     }
 
     /// Derives bidirectional AES-256-GCM session keys via X25519 + optional PSK + BLAKE3,
@@ -501,14 +682,10 @@ impl EphemeralKeypair {
         psk: Option<&[u8]>,
         is_initiator: bool,
     ) -> Option<SessionCrypto> {
-        let peer = PublicKey::from(*peer_public);
-        let shared = self.secret.diffie_hellman(&peer);
-        if !shared.was_contributory() {
-            return None;
-        }
+        let shared = self.secret.dh(peer_public)?;
 
         let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 aes256 session key");
-        h.update(shared.as_bytes());
+        h.update(&shared[..]);
         if let Some(p) = psk {
             h.update(p);
         }
@@ -551,10 +728,11 @@ impl EphemeralKeypair {
 /// mlkem_ek_bytes())` in `ClientHello`, and completes the handshake in 1 RTT
 /// upon receiving `(server_x25519, mlkem_ct)` in `ServerHello`.
 pub struct HybridKeypair {
-    x25519_secret: StaticSecret,
-    x25519_public: PublicKey,
-    mlkem_ek: ml_kem_768::EncapsKey,
-    mlkem_dk: ml_kem_768::DecapsKey,
+    x25519_secret: xdh::Secret,
+    x25519_public: [u8; 32],
+    /// Encoded encapsulation key, as sent in every `ClientHello` (re)send.
+    mlkem_ek: [u8; MLKEM768_EK_LEN],
+    mlkem_dk: kem::DecapKey,
 }
 
 impl std::fmt::Debug for HybridKeypair {
@@ -566,12 +744,8 @@ impl std::fmt::Debug for HybridKeypair {
 impl HybridKeypair {
     /// Generates a fresh ephemeral X25519 + ML-KEM-768 keypair.
     pub fn generate() -> Self {
-        let mut x_bytes = [0u8; 32];
-        getrandom::getrandom(&mut x_bytes).expect("OS CSPRNG getrandom failed");
-        let x25519_secret = StaticSecret::from(x_bytes);
-        x_bytes.zeroize();
-        let x25519_public = PublicKey::from(&x25519_secret);
-        let (mlkem_ek, mlkem_dk) = ml_kem_768::KG::try_keygen().expect("ML-KEM-768 keygen");
+        let (x25519_secret, x25519_public) = xdh_generate();
+        let (mlkem_dk, mlkem_ek) = kem::generate();
         Self {
             x25519_secret,
             x25519_public,
@@ -582,12 +756,12 @@ impl HybridKeypair {
 
     #[inline]
     pub fn x25519_public_bytes(&self) -> [u8; 32] {
-        self.x25519_public.to_bytes()
+        self.x25519_public
     }
 
     #[inline]
     pub fn mlkem_ek_bytes(&self) -> [u8; MLKEM768_EK_LEN] {
-        self.mlkem_ek.clone().into_bytes()
+        self.mlkem_ek
     }
 
     /// Client-side completion of the 1-RTT hybrid X25519 + ML-KEM-768 handshake.
@@ -598,27 +772,18 @@ impl HybridKeypair {
         mlkem_ct: &[u8; MLKEM768_CT_LEN],
         psk: Option<&[u8]>,
     ) -> Option<SessionCrypto> {
-        let ct = ml_kem_768::CipherText::try_from_bytes(*mlkem_ct).ok()?;
-        let pq_ss = self.mlkem_dk.try_decaps(&ct).ok()?;
-        let x_ss = self
-            .x25519_secret
-            .diffie_hellman(&PublicKey::from(*server_x25519));
-        if !x_ss.was_contributory() {
-            return None;
-        }
-        let mut pq_ss_bytes = pq_ss.into_bytes();
-        let crypto = derive_hybrid_aes256(
-            x_ss.as_bytes(),
-            &pq_ss_bytes,
-            &self.x25519_public.to_bytes(),
+        let pq_ss = self.mlkem_dk.decapsulate(mlkem_ct);
+        let x_ss = self.x25519_secret.dh(server_x25519)?;
+        Some(derive_hybrid_aes256(
+            &x_ss,
+            &pq_ss,
+            &self.x25519_public,
             server_x25519,
-            &self.mlkem_ek.clone().into_bytes(),
+            &self.mlkem_ek,
             mlkem_ct,
             psk,
             true,
-        );
-        pq_ss_bytes.zeroize();
-        Some(crypto)
+        ))
     }
 
     /// Client-side completion of an ML-DSA-65 authenticated 1-RTT hybrid handshake.
@@ -651,21 +816,15 @@ pub fn hybrid_encapsulate(
     client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
     psk: Option<&[u8]>,
 ) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], SessionCrypto)> {
-    let ek = ml_kem_768::EncapsKey::try_from_bytes(*client_mlkem_ek).ok()?;
-    let server_x = EphemeralKeypair::generate();
-    let x_ss = server_x
-        .secret
-        .diffie_hellman(&PublicKey::from(*client_x25519));
-    if !x_ss.was_contributory() {
-        return None;
-    }
-    let (pq_ss, ct) = ek.try_encaps().ok()?;
-    let server_x_pub = server_x.public.to_bytes();
-    let ct_bytes = ct.into_bytes();
-    let mut pq_ss_bytes = pq_ss.into_bytes();
+    // FIPS 203 modulus check first: an invalid key costs no entropy and no
+    // scalar multiplication.
+    let ek = kem::EncapKey::parse(client_mlkem_ek)?;
+    let (server_secret, server_x_pub) = xdh_generate();
+    let x_ss = server_secret.dh(client_x25519)?;
+    let (ct_bytes, pq_ss) = ek.encapsulate();
     let crypto = derive_hybrid_aes256(
-        x_ss.as_bytes(),
-        &pq_ss_bytes,
+        &x_ss,
+        &pq_ss,
         client_x25519,
         &server_x_pub,
         client_mlkem_ek,
@@ -673,7 +832,6 @@ pub fn hybrid_encapsulate(
         psk,
         false,
     );
-    pq_ss_bytes.zeroize();
     Some((server_x_pub, ct_bytes, crypto))
 }
 
@@ -1264,13 +1422,17 @@ mod tests {
 
     #[test]
     fn deterministic_mlkem768_kat_matches_blood() {
+        use fips203::ml_kem_768;
+        use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
+
         // Matches wavey-rt-blood/core_tests.blood and crypto-and-netsim-epyc7713.txt byte-for-byte.
         let (ek, dk) = ml_kem_768::KG::keygen_from_seed([0x42u8; 32], [0x99u8; 32]);
         let ek_bytes = ek.clone().into_bytes();
         let (ss_e, ct) = ek.encaps_from_seed(&[0x5Au8; 32]);
         let ct_bytes = ct.clone().into_bytes();
         let ss_d = dk.try_decaps(&ct).expect("decaps");
-        assert_eq!(ss_e.into_bytes(), ss_d.into_bytes());
+        let ss_bytes = ss_e.into_bytes();
+        assert_eq!(ss_bytes, ss_d.into_bytes());
         let ek_h = *blake3::hash(&ek_bytes).as_bytes();
         let ct_h = *blake3::hash(&ct_bytes).as_bytes();
         assert_eq!(
@@ -1281,6 +1443,367 @@ mod tests {
             (ct_h[0], ct_h[1], ct_h[30], ct_h[31]),
             (0x70, 0x09, 0x4f, 0x20)
         );
+
+        // The production implementation (libcrux-ml-kem) reproduces fips203 and
+        // the Blood port bit for bit from the same d, z and m:
+        // wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md.
+        let mut seed = [0x42u8; 64];
+        seed[32..].fill(0x99);
+        let (prod_dk, prod_ek) = kem::generate_from_seed(&seed);
+        assert_eq!(prod_ek, ek_bytes);
+        let (prod_ct, prod_ss) = kem::EncapKey::parse(&prod_ek)
+            .expect("valid ek")
+            .encapsulate_with(&[0x5Au8; 32]);
+        assert_eq!(prod_ct, ct_bytes);
+        assert_eq!(*prod_ss, ss_bytes);
+        assert_eq!(*prod_dk.decapsulate(&prod_ct), ss_bytes);
+        assert_eq!(
+            blake3::hash(&prod_ek).to_hex().as_str(),
+            "fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3"
+        );
+        assert_eq!(
+            blake3::hash(&prod_ct).to_hex().as_str(),
+            "7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20"
+        );
+        assert_eq!(
+            hex(&"aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9"[..]),
+            prod_ss.to_vec()
+        );
+        assert_eq!(MLKEM768_EK_LEN, ml_kem_768::EK_LEN);
+        assert_eq!(MLKEM768_CT_LEN, ml_kem_768::CT_LEN);
+    }
+
+    /// libcrux-ml-kem and fips203 interoperate in both directions on fresh
+    /// random keys, and agree on the implicit-rejection secret for corrupted
+    /// ciphertexts (FIPS 203 §6.3), which is what a tampered `ServerHello`
+    /// decapsulates to.
+    #[test]
+    fn mlkem768_interoperates_with_fips203_both_directions() {
+        use fips203::ml_kem_768;
+        use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
+
+        for round in 0..16u8 {
+            // Production key pair, fips203 encapsulates to it.
+            let (dk, ek_bytes) = kem::generate();
+            let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_bytes).expect("fips203 accepts ek");
+            let (ss, ct) = ek.try_encaps().expect("fips203 encaps");
+            let ct_bytes = ct.into_bytes();
+            assert_eq!(*dk.decapsulate(&ct_bytes), ss.into_bytes());
+
+            // fips203 key pair, production encapsulates to it.
+            let (ek, dk) = ml_kem_768::KG::try_keygen().expect("fips203 keygen");
+            let ek_bytes = ek.into_bytes();
+            let (ct_bytes, ss) = kem::EncapKey::parse(&ek_bytes)
+                .expect("libcrux accepts ek")
+                .encapsulate();
+            let ct = ml_kem_768::CipherText::try_from_bytes(ct_bytes).expect("ct");
+            assert_eq!(dk.try_decaps(&ct).expect("decaps").into_bytes(), *ss);
+
+            // Same seed in both: same keys, same implicit-rejection secret.
+            let (d, z) = ([round; 32], [round ^ 0xC3; 32]);
+            let mut seed = [0u8; 64];
+            seed[..32].copy_from_slice(&d);
+            seed[32..].copy_from_slice(&z);
+            let (ref_ek, ref_dk) = ml_kem_768::KG::keygen_from_seed(d, z);
+            let (prod_dk, prod_ek) = kem::generate_from_seed(&seed);
+            assert_eq!(prod_ek, ref_ek.into_bytes());
+            let (mut bad_ct, good_ss) = kem::EncapKey::parse(&prod_ek).unwrap().encapsulate();
+            bad_ct[usize::from(round) * 67] ^= 1 << (round % 8);
+            let rejected = prod_dk.decapsulate(&bad_ct);
+            assert_ne!(*rejected, *good_ss);
+            let ref_rejected = ref_dk
+                .try_decaps(&ml_kem_768::CipherText::try_from_bytes(bad_ct).unwrap())
+                .expect("implicit rejection never fails");
+            assert_eq!(*rejected, ref_rejected.into_bytes());
+        }
+
+        // Encapsulation keys with an out-of-range coefficient are rejected by
+        // both (FIPS 203 §7.2), wherever the coefficient sits.
+        let (_dk, ek) = kem::generate();
+        for coeff in [0usize, 1, 255, 256, 511, 767] {
+            let mut bad = ek;
+            // Coefficients are 12-bit little-endian, two per three bytes.
+            let byte = coeff / 2 * 3;
+            if coeff % 2 == 0 {
+                bad[byte] = 0x01;
+                bad[byte + 1] = (bad[byte + 1] & 0xf0) | 0x0d; // 0xd01 = 3329 = q
+            } else {
+                bad[byte + 1] = (bad[byte + 1] & 0x0f) | 0x10;
+                bad[byte + 2] = 0xd0; // 0xd01 = 3329 = q
+            }
+            assert!(kem::EncapKey::parse(&bad).is_none(), "coeff {coeff}");
+            assert!(ml_kem_768::EncapsKey::try_from_bytes(bad).is_err(), "coeff {coeff}");
+            assert!(hybrid_encapsulate(&[9u8; 32], &bad, None).is_none());
+        }
+        assert!(kem::EncapKey::parse(&ek).is_some());
+    }
+
+    /// The hybrid handshake as the previous implementation computed it
+    /// (fips203 + x25519-dalek, same BLAKE3 KDF), for interop tests.
+    struct RefClient {
+        x_secret: x25519_dalek::StaticSecret,
+        x_public: [u8; 32],
+        ek: [u8; MLKEM768_EK_LEN],
+        dk: fips203::ml_kem_768::DecapsKey,
+    }
+
+    impl RefClient {
+        fn generate() -> Self {
+            use fips203::traits::{KeyGen, SerDes};
+            let mut b = [0u8; 32];
+            getrandom::getrandom(&mut b).unwrap();
+            let x_secret = x25519_dalek::StaticSecret::from(b);
+            let x_public = x25519_dalek::PublicKey::from(&x_secret).to_bytes();
+            let (ek, dk) = fips203::ml_kem_768::KG::try_keygen().unwrap();
+            Self {
+                x_secret,
+                x_public,
+                ek: ek.into_bytes(),
+                dk,
+            }
+        }
+
+        fn decapsulate(
+            &self,
+            server_x: &[u8; 32],
+            ct: &[u8; MLKEM768_CT_LEN],
+            psk: Option<&[u8]>,
+        ) -> Option<SessionCrypto> {
+            use fips203::traits::{Decaps, SerDes};
+            let ct_parsed = fips203::ml_kem_768::CipherText::try_from_bytes(*ct).ok()?;
+            let pq = self.dk.try_decaps(&ct_parsed).ok()?.into_bytes();
+            let x = self
+                .x_secret
+                .diffie_hellman(&x25519_dalek::PublicKey::from(*server_x));
+            if !x.was_contributory() {
+                return None;
+            }
+            Some(derive_hybrid_aes256(
+                x.as_bytes(),
+                &pq,
+                &self.x_public,
+                server_x,
+                &self.ek,
+                ct,
+                psk,
+                true,
+            ))
+        }
+    }
+
+    fn ref_hybrid_encapsulate(
+        client_x: &[u8; 32],
+        client_ek: &[u8; MLKEM768_EK_LEN],
+        psk: Option<&[u8]>,
+    ) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], SessionCrypto)> {
+        use fips203::traits::{Encaps, SerDes};
+        let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(*client_ek).ok()?;
+        let mut b = [0u8; 32];
+        getrandom::getrandom(&mut b).unwrap();
+        let secret = x25519_dalek::StaticSecret::from(b);
+        let server_x = x25519_dalek::PublicKey::from(&secret).to_bytes();
+        let x = secret.diffie_hellman(&x25519_dalek::PublicKey::from(*client_x));
+        if !x.was_contributory() {
+            return None;
+        }
+        let (pq, ct) = ek.try_encaps().ok()?;
+        let ct = ct.into_bytes();
+        let crypto = derive_hybrid_aes256(
+            x.as_bytes(),
+            &pq.into_bytes(),
+            client_x,
+            &server_x,
+            client_ek,
+            &ct,
+            psk,
+            false,
+        );
+        Some((server_x, ct, crypto))
+    }
+
+    /// Both ends hold the same session: hello tags verify and packets flow in
+    /// both directions.
+    fn assert_same_session(client: &SessionCrypto, server: &SessionCrypto) {
+        let msg = b"canonical hello bytes";
+        assert!(server.verify_hello(msg, &client.sign_hello(msg)));
+        assert!(client.verify_hello(msg, &server.sign_hello(msg)));
+        let aad = [0x42u8; 24];
+        for (a, b) in [(client, server), (server, client)] {
+            let plain: Vec<u8> = (0..1316).map(|i| (i * 3) as u8).collect();
+            let mut ct = vec![0u8; plain.len()];
+            let tag = a.encrypt_into(5, 6, 0, &aad, &plain, &mut ct);
+            let mut out = vec![0u8; plain.len()];
+            assert!(b.decrypt_into(5, 6, 0, &aad, &ct, &mut out, &tag));
+            assert_eq!(out, plain);
+        }
+    }
+
+    /// Wire compatibility of the whole 1-RTT hybrid handshake with the
+    /// previous implementation, in both roles, with and without a PSK.
+    #[test]
+    fn hybrid_handshake_interoperates_with_previous_implementation() {
+        for psk in [None, Some(&b"pqc-psk"[..])] {
+            for _ in 0..4 {
+                // New client <-> old server.
+                let client = HybridKeypair::generate();
+                let (sx, ct, server) = ref_hybrid_encapsulate(
+                    &client.x25519_public_bytes(),
+                    &client.mlkem_ek_bytes(),
+                    psk,
+                )
+                .expect("reference server accepts the new client's keys");
+                let c = client.decapsulate(&sx, &ct, psk).expect("decapsulate");
+                assert_same_session(&c, &server);
+
+                // Old client <-> new server.
+                let old = RefClient::generate();
+                let (sx, ct, server) =
+                    hybrid_encapsulate(&old.x_public, &old.ek, psk).expect("encapsulate");
+                let c = old.decapsulate(&sx, &ct, psk).expect("reference decapsulate");
+                assert_same_session(&c, &server);
+
+                // New <-> new, and a tampered ciphertext or PSK gives a different session.
+                let client = HybridKeypair::generate();
+                let (sx, mut ct, server) = hybrid_encapsulate(
+                    &client.x25519_public_bytes(),
+                    &client.mlkem_ek_bytes(),
+                    psk,
+                )
+                .unwrap();
+                assert_same_session(&client.decapsulate(&sx, &ct, psk).unwrap(), &server);
+                let other = client.decapsulate(&sx, &ct, Some(b"other")).unwrap();
+                assert!(!server.verify_hello(b"m", &other.sign_hello(b"m")));
+                ct[500] ^= 4;
+                let other = client.decapsulate(&sx, &ct, psk).unwrap();
+                assert!(!server.verify_hello(b"m", &other.sign_hello(b"m")));
+            }
+        }
+        // The cached encapsulation key is stable across calls (it is re-sent
+        // on every ClientHello retransmission).
+        let kp = HybridKeypair::generate();
+        assert_eq!(kp.mlkem_ek_bytes(), kp.mlkem_ek_bytes());
+        assert_eq!(kp.x25519_public_bytes(), kp.x25519_public_bytes());
+    }
+
+    /// RFC 7748 §6.1 test vector on the selected X25519 backend and on dalek.
+    #[test]
+    fn x25519_rfc7748_vector() {
+        let a: [u8; 32] = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+            .try_into()
+            .unwrap();
+        let a_pub = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let b: [u8; 32] = hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+            .try_into()
+            .unwrap();
+        let b_pub = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+        macro_rules! check {
+            ($m:ident) => {{
+                let (sa, pa) = $m::Secret::from_bytes(&a);
+                let (sb, pb) = $m::Secret::from_bytes(&b);
+                assert_eq!(pa.to_vec(), a_pub);
+                assert_eq!(pb.to_vec(), b_pub);
+                assert_eq!(sa.dh(&pb).unwrap().to_vec(), shared);
+                assert_eq!(sb.dh(&pa).unwrap().to_vec(), shared);
+            }};
+        }
+        check!(xdh);
+        check!(xdh_dalek);
+    }
+
+    /// The selected X25519 backend agrees with x25519-dalek on public keys,
+    /// shared secrets (including unclamped secrets, non-canonical peer
+    /// u-coordinates and peers with the top bit set) and on which peer keys
+    /// are rejected as low order.
+    #[test]
+    fn x25519_selected_backend_matches_dalek() {
+        let mut state = *blake3::hash(b"x25519 cross-check").as_bytes();
+        let mut next = move || {
+            state = *blake3::hash(&state).as_bytes();
+            state
+        };
+        for i in 0..200 {
+            let mut secret = next();
+            let mut peer = next();
+            match i % 8 {
+                1 => secret = [0xFF; 32],              // every clamped bit set the wrong way
+                2 => secret = [0x00; 32],
+                3 => peer[31] |= 0x80,                 // top bit must be ignored
+                4 => {
+                    // Non-canonical u in [p, 2^255): reduced mod p by both.
+                    peer = [0xFF; 32];
+                    peer[0] = 0xED + (i as u8 % 19);
+                    peer[31] = 0x7F;
+                    if peer[0] <= 0xEE {
+                        peer[0] = 0xF0; // skip p and p + 1 (low order, checked below)
+                    }
+                }
+                _ => {}
+            }
+            let (s1, p1) = xdh::Secret::from_bytes(&secret);
+            let (s2, p2) = xdh_dalek::Secret::from_bytes(&secret);
+            assert_eq!(p1, p2, "public key, case {i}");
+            let (d1, d2) = (s1.dh(&peer), s2.dh(&peer));
+            assert_eq!(d1.as_deref(), d2.as_deref(), "shared secret, case {i}");
+            assert!(d1.is_some(), "case {i}");
+        }
+
+        // The small-order points of Curve25519 (and their non-canonical forms),
+        // with and without the ignored top bit: no contribution from our key.
+        let low_order = [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ];
+        for point in low_order {
+            for top_bit in [0u8, 0x80] {
+                let mut peer: [u8; 32] = hex(point).try_into().unwrap();
+                peer[31] |= top_bit;
+                for _ in 0..4 {
+                    let secret = next();
+                    assert!(xdh::Secret::from_bytes(&secret).0.dh(&peer).is_none());
+                    assert!(xdh_dalek::Secret::from_bytes(&secret).0.dh(&peer).is_none());
+                }
+                let eph = EphemeralKeypair::generate();
+                assert!(eph.try_derive_session(&peer, None, true).is_none());
+                let client = HybridKeypair::generate();
+                assert!(hybrid_encapsulate(&peer, &client.mlkem_ek_bytes(), None).is_none());
+                let (_sx, ct, _s) = hybrid_encapsulate(
+                    &client.x25519_public_bytes(),
+                    &client.mlkem_ek_bytes(),
+                    None,
+                )
+                .unwrap();
+                assert!(client.decapsulate(&peer, &ct, None).is_none());
+            }
+        }
+    }
+
+    /// `EphemeralKeypair` sessions interoperate with x25519-dalek + the same KDF.
+    #[test]
+    fn ephemeral_keypair_interoperates_with_dalek() {
+        let ours = EphemeralKeypair::generate();
+        let (theirs, their_pub) = xdh_dalek::Secret::from_bytes(&[0x5Cu8; 32]);
+        let shared = theirs.dh(&ours.public_bytes()).unwrap();
+        for psk in [None, Some(&b"broadcast-psk"[..])] {
+            let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 aes256 session key");
+            h.update(&shared[..]);
+            if let Some(p) = psk {
+                h.update(p);
+            }
+            let mut out = [0u8; 64];
+            h.finalize_xof().fill(&mut out);
+            let (first, second): ([u8; 32], [u8; 32]) =
+                (out[..32].try_into().unwrap(), out[32..].try_into().unwrap());
+            // We are the initiator: tx = first half; the peer mirrors it.
+            let peer = SessionCrypto::from_keys(second, first);
+            assert_same_session(&ours.derive_session(&their_pub, psk, true), &peer);
+        }
     }
 
     #[test]

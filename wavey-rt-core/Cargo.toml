@@ -27,13 +27,20 @@ fast-aead = ["dep:ring", "dep:aws-lc-rs"]
 [dependencies]
 aes-gcm = "0.11"
 blake3 = "1"
-fips203 = "0.4"
 fips204 = "0.5"
 fips205 = "0.5"
 getrandom = "0.2"
+# ML-KEM-768 (FIPS 203): formally verified, AVX2 / NEON selected at run time.
+# Pinned: the crate is 0.0.x and pins its own sub-crates exactly.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 subtle = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
+
+[dev-dependencies]
+# Independent FIPS 203 implementation (the one used before libcrux-ml-kem):
+# known-answer and interoperability cross-checks only.
+fips203 = "0.4"
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 ring = { version = "0.17.14", optional = true, default-features = false }
