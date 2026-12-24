@@ -286,7 +286,12 @@ pub struct Config {
     pub send_arena_bytes: usize,
     /// `msghdr`/`iovec`/`cmsg` slots for GSO sends between two submits.
     pub send_slots: u32,
-    /// Most sockets registered at once (at most 65,536).
+    /// Most sockets registered at once (at most 65,536). A deregistered
+    /// socket that had a receive armed or sends queued keeps its slot for
+    /// a turn or two of the loop (see [`Ring::deregister_socket`]), so
+    /// leave room for the sockets that can leave within one turn on top
+    /// of the live ones; [`Ring::register_socket`] reports
+    /// [`io::ErrorKind::WouldBlock`] when only such slots are missing.
     pub max_sockets: u32,
     /// Register sockets as fixed files (no fd lookup or refcount per SQE)
     /// instead of holding a duplicate descriptor per socket. Off by
@@ -1103,8 +1108,6 @@ struct RxState {
     socks: Box<[RxSock]>,
     /// Sockets whose multishot receive must be (re-)armed.
     rearm: Vec<u16>,
-    /// Closing sockets whose receive has ended: release at housekeeping.
-    freed: Vec<u16>,
     /// Sockets whose GSO state goes back to "unknown".
     demote: Vec<u16>,
     wake: Option<Arc<WakeShared>>,
@@ -1188,7 +1191,7 @@ impl RxState {
         let s = &mut self.socks[idx];
         s.arm = ARM_IDLE;
         if s.state == RX_CLOSING {
-            self.freed.push(idx as u16);
+            // `Ring::release_closed` takes it from here.
             self.hk = true;
             return false;
         }
@@ -1480,6 +1483,26 @@ unsafe fn decode_addr(p: *const u8, namelen: u32) -> Option<SocketAddr> {
 // Ring
 // ---------------------------------------------------------------------------
 
+/// A deregistered socket the ring has not let go of yet.
+///
+/// Its descriptor (or fixed-file slot), its table slot and its generation
+/// are released in two steps, so that nothing queued or completed can name a
+/// socket that is gone or, worse, another socket that took its place:
+///
+/// 1. `sent == false`: SQEs naming it may still be unsubmitted (sends queued
+///    before the deregistration, its receive arm) or its multishot receive
+///    may still run. Ends when the submission queue is empty, the receive's
+///    last completion has been taken and the kernel holds no overflowed
+///    completions; `reap_to` is then set to the completion queue's tail.
+/// 2. `sent == true`: completions up to `reap_to` may name it (send errors).
+///    Ends when the caller has taken them all.
+#[derive(Clone, Copy)]
+struct Closing {
+    idx: u16,
+    sent: bool,
+    reap_to: u32,
+}
+
 /// A single-threaded `io_uring` instance for UDP sockets. See the module
 /// docs for the model.
 pub struct Ring {
@@ -1505,6 +1528,8 @@ pub struct Ring {
     rx: RxState,
     /// Closing sockets whose receive must be cancelled.
     cancels: Vec<u16>,
+    /// Deregistered sockets the ring still holds (see `release_closed`).
+    closing: Vec<Closing>,
     free_socks: Vec<u16>,
     next_sock: u32,
     /// CQ tail before the last enter that carried a first GSO send: the
@@ -1801,7 +1826,6 @@ impl Ring {
             ]
             .into_boxed_slice(),
             rearm: Vec::with_capacity(max_socks),
-            freed: Vec::with_capacity(max_socks),
             demote: Vec::with_capacity(max_socks),
             wake: None,
             wake_armed: false,
@@ -1838,6 +1862,7 @@ impl Ring {
             tx,
             rx,
             cancels: Vec::with_capacity(max_socks),
+            closing: Vec::with_capacity(max_socks),
             free_socks: Vec::with_capacity(max_socks),
             next_sock: 0,
             scan_from: 0,
@@ -1903,6 +1928,11 @@ impl Ring {
     /// be dropped at any time; the socket lives until
     /// [`Ring::deregister_socket`] or the ring's drop. Costs one syscall;
     /// after the first submit it must be called on the ring's thread.
+    ///
+    /// Errors: [`io::ErrorKind::OutOfMemory`] when [`Config::max_sockets`]
+    /// sockets are registered; [`io::ErrorKind::WouldBlock`] when the table
+    /// is full only because deregistered sockets have not been released
+    /// yet: submit, take the completions and call again.
     pub fn register_socket<S: AsRawFd>(&mut self, sock: &S, token: u64) -> io::Result<SockId> {
         let raw = sock.as_raw_fd();
         if raw < 0 {
@@ -1918,10 +1948,24 @@ impl Ring {
                 self.next_sock as usize - 1
             }
             None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "uring: socket table full (Config::max_sockets)",
-                ))
+                // Deregistered sockets may be ready to give their slot up.
+                self.release_closed();
+                match self.free_socks.pop() {
+                    Some(i) => i as usize,
+                    None if self.closing.is_empty() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "uring: socket table full (Config::max_sockets)",
+                        ))
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "uring: socket table full until deregistered sockets are \
+                             released (submit, take the completions, retry)",
+                        ))
+                    }
+                }
             }
         };
         let fd = if self.fixed_files {
@@ -1980,11 +2024,30 @@ impl Ring {
         Ok(())
     }
 
-    /// Removes a socket. Its receive is cancelled in the next submit, events
-    /// for it stop immediately, and the ring's reference to the socket is
-    /// released once the kernel confirms the cancellation (but see
-    /// [`Config::fixed_files`]). The handle (and any copy) is invalid from
-    /// now on.
+    /// Removes a socket. The handle (and any copy) is invalid from now on
+    /// and no more datagrams are delivered for it.
+    ///
+    /// Sends queued on it before this call still leave in the next submit,
+    /// and one that fails is still reported as [`Event::SendError`] (the
+    /// `sock` in that event is the dead handle; `token` says which socket
+    /// it was). To make both true the ring keeps its reference to the
+    /// socket, and the socket's slot in the table, until
+    ///
+    /// * the kernel has taken everything queued (a submit),
+    /// * the kernel has confirmed the end of the socket's receive, if one
+    ///   was armed (a submit that carries the cancel, then taking the
+    ///   completions), and
+    /// * the caller has taken the completions of those submits.
+    ///
+    /// A socket with nothing queued, no receive armed and no completions
+    /// waiting is released before this call returns. Otherwise the release
+    /// happens inside a later [`Ring::submit_and_wait`] or
+    /// [`Ring::register_socket`]; until then a full table reports
+    /// [`io::ErrorKind::WouldBlock`] (see [`Config::max_sockets`]). With
+    /// [`Config::fixed_files`] the kernel may hold the socket itself for
+    /// longer (see there).
+    ///
+    /// After the first submit it must be called on the ring's thread.
     pub fn deregister_socket(&mut self, sock: SockId) -> io::Result<()> {
         let idx = sock.index();
         self.check(sock)?;
@@ -1994,13 +2057,89 @@ impl Ring {
         match s.arm {
             ARM_ARMED => self.cancels.push(idx as u16),
             // A listed socket is skipped by housekeeping (state != ACTIVE).
-            _ => {
-                s.arm = ARM_IDLE;
-                self.rx.freed.push(idx as u16);
-            }
+            _ => s.arm = ARM_IDLE,
         }
+        // One entry per slot: the slot is not handed out again before
+        // `release_closed` has removed it.
+        self.closing.push(Closing {
+            idx: idx as u16,
+            sent: false,
+            reap_to: 0,
+        });
         self.rx.hk = true;
+        self.release_closed();
         Ok(())
+    }
+
+    /// Lets go of deregistered sockets that nothing can name any more (see
+    /// [`Closing`]). Called wherever that may have become true: after every
+    /// `io_uring_enter`, before one, and when a slot is needed.
+    fn release_closed(&mut self) {
+        // While an SQE is unsubmitted it may name any of these sockets (a
+        // send queued before the deregistration, or the plain re-send of a
+        // refused GSO train, which `after_enter` flushes before it calls
+        // this).
+        if self.closing.is_empty() || self.tx.sq_pending() != 0 {
+            return;
+        }
+        // SAFETY: `sq_kflags` points into the ring mapping.
+        let overflow =
+            unsafe { (*self.sq_kflags).load(Ordering::Relaxed) } & sys::SQ_CQ_OVERFLOW != 0;
+        let mut i = 0;
+        while i < self.closing.len() {
+            let mut c = self.closing[i];
+            let idx = c.idx as usize;
+            if !c.sent {
+                // The receive's last completion has not been taken, or the
+                // kernel still holds completions it could not post (they
+                // may be this socket's, and they can surface after its
+                // last one).
+                if self.rx.socks[idx].arm == ARM_ARMED || overflow {
+                    i += 1;
+                    continue;
+                }
+                // Every send completes inside the `io_uring_enter` that
+                // submits it, so from here on no new completion can name
+                // this socket: the ones that do are below the tail.
+                self.rx.refresh_tail();
+                c.sent = true;
+                c.reap_to = self.rx.cq_tail;
+                self.closing[i] = c;
+            }
+            // `cq_head` never passes the tail, and `reap_to` was the tail,
+            // so the distance stays far below 2^31.
+            if (self.rx.cq_head.wrapping_sub(c.reap_to) as i32) < 0 {
+                i += 1;
+                continue;
+            }
+            if self.fixed_files {
+                // Best effort: an error leaves the file in the table until
+                // the slot is reused or the ring closes.
+                let _ = self.update_fixed(idx, -1);
+            } else {
+                self.other_syscalls += 1;
+                // SAFETY: `fd` is the duplicate made by `register_socket`,
+                // owned by the ring and closed exactly once (the slot is
+                // marked free below). No SQE names it: the submission
+                // queue is empty.
+                unsafe { libc::close(self.tx.socks[idx].fd) };
+            }
+            let gen = self.rx.socks[idx].gen.wrapping_add(1);
+            self.rx.socks[idx] = RxSock {
+                token: 0,
+                gen,
+                state: RX_FREE,
+                want: WANT_NONE,
+                arm: ARM_IDLE,
+            };
+            self.tx.socks[idx] = TxSock {
+                fd: -1,
+                gen,
+                flags: 0,
+            };
+            self.free_socks.push(idx as u16);
+            self.closing.swap_remove(i);
+        }
     }
 
     #[inline]
@@ -2170,7 +2309,7 @@ impl Ring {
                 "uring: ring used from a thread other than its issuer",
             ));
         }
-        if self.rx.hk {
+        if self.rx.hk || !self.closing.is_empty() {
             self.housekeeping()?;
         }
         self.rx.publish();
@@ -2274,6 +2413,9 @@ impl Ring {
                 // Every queued send has completed: its memory is free.
                 self.tx.arena_pos = 0;
                 self.tx.slots_used = 0;
+                if !self.closing.is_empty() {
+                    self.release_closed();
+                }
             }
         }
         Ok(())
@@ -2416,13 +2558,27 @@ impl Ring {
     #[cold]
     fn housekeeping(&mut self) -> io::Result<()> {
         loop {
-            if self.queue_housekeeping()? {
+            let done = self.queue_housekeeping()?;
+            // A deregistered socket with sends still queued: get them out
+            // and the socket released now, not after a wait that may be
+            // long. (One with a receive to cancel ends that wait itself.)
+            let flush = done
+                && self.tx.sq_pending() != 0
+                && self
+                    .closing
+                    .iter()
+                    .any(|c| !c.sent && self.rx.socks[c.idx as usize].arm != ARM_ARMED);
+            if done && !flush {
                 self.rx.hk = false;
                 return Ok(());
             }
             let before = self.tx.sq_pending();
             let rc = self.enter(before, 0, None);
             self.after_enter(rc)?;
+            if done {
+                self.rx.hk = false;
+                return Ok(());
+            }
             if self.tx.sq_pending() >= before {
                 // No progress (CQ backlog): the caller reaps, we retry on
                 // the next submit.
@@ -2433,38 +2589,7 @@ impl Ring {
 
     /// Returns `Ok(false)` when it ran out of SQ entries.
     fn queue_housekeeping(&mut self) -> io::Result<bool> {
-        // Released sockets (no SQE needed).
-        while let Some(idx) = self.rx.freed.pop() {
-            let idx = idx as usize;
-            if self.rx.socks[idx].state != RX_CLOSING {
-                continue;
-            }
-            if self.fixed_files {
-                // Best effort: an error leaves the file in the table until
-                // the slot is reused or the ring closes.
-                let _ = self.update_fixed(idx, -1);
-            } else {
-                self.other_syscalls += 1;
-                // SAFETY: `fd` is the duplicate made by `register_socket`,
-                // owned by the ring and closed exactly once (the slot is
-                // marked free below).
-                unsafe { libc::close(self.tx.socks[idx].fd) };
-            }
-            let gen = self.rx.socks[idx].gen.wrapping_add(1);
-            self.rx.socks[idx] = RxSock {
-                token: 0,
-                gen,
-                state: RX_FREE,
-                want: WANT_NONE,
-                arm: ARM_IDLE,
-            };
-            self.tx.socks[idx] = TxSock {
-                fd: -1,
-                gen,
-                flags: 0,
-            };
-            self.free_socks.push(idx as u16);
-        }
+        self.release_closed();
         while let Some(idx) = self.rx.demote.pop() {
             self.tx.socks[idx as usize].flags &= !TX_GSO_OK;
         }
