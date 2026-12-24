@@ -1382,6 +1382,8 @@ struct ShardOut {
     /// server-uring, shared socket: datagrams that named no viewer of
     /// this shard.
     rx_unknown: u64,
+    /// server-uring: `io_uring_enter` calls that failed (see `RingHealth`).
+    ring_errors: u64,
 }
 
 /// What a shard thread is given.
@@ -1844,6 +1846,72 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
     out
 }
 
+/// How long a shard's waits may fail without a break before it gives up (µs).
+#[cfg(target_os = "linux")]
+const RING_GIVE_UP_US: u64 = 1_000_000;
+
+/// Set by a shard that gave up on its ring: the process exits with status 1.
+static RING_DIED: AtomicBool = AtomicBool::new(false);
+
+/// What a shard does about an `io_uring_enter` that fails. A wait that fails
+/// did not wait: left alone, the shard would spin, receive nothing, send
+/// nothing and end the run looking merely slow. So failures are counted
+/// (`ring_errors`), the first is printed, the shard sleeps instead of
+/// spinning while they last, and when nothing has worked for
+/// [`RING_GIVE_UP_US`] it ends the run.
+#[cfg(target_os = "linux")]
+struct RingHealth {
+    shard: usize,
+    errors: u64,
+    /// When the first of an unbroken run of failed waits returned.
+    failing_since: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq)]
+enum RingState {
+    Works,
+    Failing,
+    Dead,
+}
+
+#[cfg(target_os = "linux")]
+impl RingHealth {
+    fn new(shard: usize) -> Self {
+        Self { shard, errors: 0, failing_since: None }
+    }
+
+    #[cold]
+    fn failed(&mut self, why: &dyn std::fmt::Display) {
+        self.errors += 1;
+        if self.errors == 1 {
+            eprintln!("server-uring: shard {}: io_uring_enter failed: {why}", self.shard);
+        }
+    }
+
+    /// Judges the result of a wait. `unsent` entries the kernel did not take
+    /// although the call "succeeded" with nothing received: it has no memory
+    /// for them (`EAGAIN`, which the ring leaves to its caller), and did not
+    /// wait either.
+    #[inline]
+    fn check(&mut self, waited: io::Result<usize>, unsent: usize, now_us: u64) -> RingState {
+        match waited {
+            Ok(n) if n > 0 || unsent == 0 => {
+                self.failing_since = None;
+                return RingState::Works;
+            }
+            Ok(_) => self.failed(&"the kernel takes no submissions"),
+            Err(e) => self.failed(&e),
+        }
+        let since = *self.failing_since.get_or_insert(now_us);
+        if now_us.saturating_sub(since) < RING_GIVE_UP_US {
+            return RingState::Failing;
+        }
+        eprintln!("server-uring: shard {}: io_uring_enter keeps failing ({} errors): ending the run", self.shard, self.errors);
+        RingState::Dead
+    }
+}
+
 /// Builds a session's datagrams straight into an io_uring send arena: the
 /// counterpart of `GsoFlusher::flush_fd` for `server-uring`. A train is
 /// submitted as soon as `batch_bytes` are queued (at once with 0);
@@ -1866,12 +1934,23 @@ struct RingFlusher {
     /// Trains that found no room even after a submit (not sent; ARQ
     /// recovers them, as it does a refused `sendmsg`).
     no_room: u64,
+    health: RingHealth,
 }
 
 #[cfg(target_os = "linux")]
 impl RingFlusher {
-    fn new(batch_bytes: usize) -> Self {
-        Self { batch_bytes, queued: 0, carry: [0u8; MAX_DATAGRAM_LEN], carry_len: 0, capped: false, mid_submits: 0, full_submits: 0, no_room: 0 }
+    fn new(batch_bytes: usize, shard: usize) -> Self {
+        Self {
+            batch_bytes,
+            queued: 0,
+            carry: [0u8; MAX_DATAGRAM_LEN],
+            carry_len: 0,
+            capped: false,
+            mid_submits: 0,
+            full_submits: 0,
+            no_room: 0,
+            health: RingHealth::new(shard),
+        }
     }
 
     /// Hands the kernel what is queued.
@@ -1879,7 +1958,9 @@ impl RingFlusher {
     fn submit(&mut self, ring: &mut uring::Ring) {
         self.mid_submits += 1;
         self.queued = 0;
-        let _ = ring.submit();
+        if let Err(e) = ring.submit() {
+            self.health.failed(&e);
+        }
     }
 
     /// `len` bytes were queued: submit them if no more may wait.
@@ -2121,7 +2202,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     let n = st.specs.len();
     let shared = o.uring_shared_sock;
     let mut socks = UringSocks::open(&mut ring, &st.specs, shared).expect("server-uring: sockets");
-    let mut rf = RingFlusher::new(o.uring_batch_kb << 10);
+    let mut rf = RingFlusher::new(o.uring_batch_kb << 10, cx.w);
     let mut next_sweep_us = SWEEP_US;
 
     // Queues what viewer `k` has for this instant, at most `cap` packets.
@@ -2156,8 +2237,18 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
         }
         // The wait: feedback, a batch (the ring's waker) or the next
         // deadline. It also carries what the last turn left queued.
-        let _ = ring.submit_and_wait(1, Some(Duration::from_micros(wait_us)));
+        let waited = ring.submit_and_wait(1, Some(Duration::from_micros(wait_us)));
         rf.queued = 0;
+        match rf.health.check(waited, ring.pending_sqes(), t0.elapsed().as_micros() as u64) {
+            RingState::Works => {}
+            // It did not wait: do that here.
+            RingState::Failing => std::thread::sleep(Duration::from_micros(wait_us.clamp(50, 500))),
+            RingState::Dead => {
+                RING_DIED.store(true, Ordering::Relaxed);
+                cx.stop.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
         cx.wake.disarm();
         let mut cur_us = t0.elapsed().as_micros() as u64;
         st.begin_turn(cur_us);
@@ -2248,11 +2339,14 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
         }
     }
     // What the last turn queued still goes out.
-    let _ = ring.submit();
+    if let Err(e) = ring.submit() {
+        rf.health.failed(&e);
+    }
     let rs = ring.stats();
     let mut out = st.out;
     out.syscalls = rs.enters;
     out.send_errors = rs.send_errors + rf.no_room;
+    out.ring_errors = rf.health.errors;
     out.mid_submits = rf.mid_submits;
     out.full_submits = rf.full_submits;
     out.cpu_ms = thread_cpu_ms() - cpu_start;
@@ -2514,7 +2608,8 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
 
     loop {
         let now_us = t0.elapsed().as_micros() as u64;
-        if now_us >= end_us {
+        // At the end, or when a shard has ended the run (`RING_DIED`).
+        if now_us >= end_us || stop.load(Ordering::Relaxed) {
             stop.store(true, Ordering::Relaxed);
             for wk in &links.wakes {
                 wk.force();
@@ -2791,6 +2886,7 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
         tot.mid_submits += so.mid_submits;
         tot.full_submits += so.full_submits;
         tot.rx_unknown += so.rx_unknown;
+        tot.ring_errors += so.ring_errors;
         wcpus_json.push(format!("{:.1}", so.cpu_ms));
     }
     let in_pkts: u64 = ins.iter().map(|i| i.in_pkts).sum();
@@ -2808,7 +2904,7 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
     // The first fields are the line the lab has always parsed; the counters
     // after `per_worker_cpu_ms` are additions.
     format!(
-        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"joins_repeated\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{}}}",
+        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"joins_repeated\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{},\"ring_errors\":{}}}",
         o.shard_mode,
         o.contribs,
         o.workers,
@@ -2831,7 +2927,8 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
         tot.joins_repeated,
         tot.mid_submits,
         tot.full_submits,
-        tot.rx_unknown
+        tot.rx_unknown,
+        tot.ring_errors
     )
 }
 
@@ -3120,6 +3217,9 @@ fn main() {
         }
     };
     println!("{line}");
+    if RING_DIED.load(Ordering::Relaxed) {
+        std::process::exit(1);
+    }
 }
 
 // =============================================================================
@@ -3976,6 +4076,7 @@ mod tests {
             if uring_datapath() == "io_uring" {
                 assert_eq!(jstr(&out.server, "uring_sock"), model);
                 assert_eq!(jnum(&out.server, "rx_unknown"), 0.0, "{}", out.server);
+                assert_eq!(jnum(&out.server, "ring_errors"), 0.0, "{}", out.server);
                 assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
                 // One io_uring_enter per turn and one per train sent.
                 let (calls, turns, mid) = (jnum(&out.server, "syscalls"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
@@ -4117,7 +4218,7 @@ mod tests {
             };
             let id = ring.register_socket(&sock, 0).unwrap();
             let mut sess = session();
-            let mut rf = RingFlusher::new(batch);
+            let mut rf = RingFlusher::new(batch, 0);
             let mut got = Vec::new();
             let mut now = 1_000;
             let mut capped_seen = false;
@@ -4185,6 +4286,64 @@ mod tests {
         assert!(matches!(ring.completions().next(), Some(uring::Event::Wake)));
         producer.join().unwrap();
         assert_eq!(wake.writes.load(Ordering::Relaxed), 1);
+    }
+
+    /// One failed wait is noted and forgotten when the next one works; only
+    /// a second of nothing but failures ends the run. A kernel that takes no
+    /// submissions counts as failing although the call reports no error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_ring_is_given_up_after_a_second_of_unbroken_failure() {
+        let enomem = || Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        let mut h = RingHealth::new(0);
+        assert_eq!(h.check(Ok(0), 0, 1_000), RingState::Works, "a timeout is no failure");
+        assert_eq!(h.check(Ok(3), 2, 1_100), RingState::Works, "completions first, then the rest");
+        assert_eq!(h.errors, 0);
+        assert_eq!(h.check(enomem(), 0, 2_000), RingState::Failing);
+        assert_eq!(h.check(Ok(0), 5, 3_000), RingState::Failing);
+        assert_eq!(h.check(enomem(), 0, 2_000 + RING_GIVE_UP_US - 1), RingState::Failing);
+        assert_eq!(h.check(Ok(1), 0, 2_000 + RING_GIVE_UP_US), RingState::Works, "it recovered in time");
+        assert_eq!(h.check(enomem(), 0, 5_000_000), RingState::Failing, "the count starts again");
+        assert_eq!(h.check(enomem(), 0, 5_000_000 + RING_GIVE_UP_US), RingState::Dead);
+        assert_eq!(h.errors, 5);
+    }
+
+    /// A shard whose every `io_uring_enter` fails (here because the ring
+    /// belongs to another thread) does not spin through the run unnoticed:
+    /// it backs off, counts the errors, and ends the run after a second.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shard_whose_ring_fails_backs_off_and_ends_the_run() {
+        if !uring::is_available() {
+            eprintln!("io_uring not available here: skipped");
+            return;
+        }
+        let (o, viewers) = parse_server_opts(&argv("--contribs 1 --aud-groups 127.0.0.1:30000:4:2:80".into()), DEFAULT_SHARD_MODE);
+        let mut ring = Box::new(uring::Ring::new(&uring_config(4, &o)).unwrap());
+        let wake = Arc::new(ShardWake::new(WakeHandle::Uring(ring.waker().unwrap())));
+        ring.submit().unwrap(); // the ring is this thread's from here on
+        let (_batch_tx, rx) = mpsc::sync_channel(1);
+        let (_, _pool, mut done_rxs) = join_queues(&[4]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cx = ShardCtx {
+            w: 0,
+            viewers,
+            rx,
+            wake,
+            join_tx: None,
+            done_rx: done_rxs.pop().unwrap(),
+            opts: Arc::new(o),
+            stop: Arc::clone(&stop),
+            t0: Instant::now(),
+            end_us: 120_000_000,
+        };
+        let t = Instant::now();
+        let out = std::thread::spawn(move || shard_uring(cx, ring)).join().unwrap();
+        assert!(t.elapsed() >= Duration::from_micros(RING_GIVE_UP_US), "it tries for a second");
+        assert!(t.elapsed() < Duration::from_secs(60), "and not to the end of the run");
+        assert!(stop.load(Ordering::Relaxed), "the other shards and ingest stop too");
+        // One failure per sleep of at least 50 us, not one per spin.
+        assert!(out.ring_errors > 1 && out.ring_errors < 25_000, "{} errors", out.ring_errors);
     }
 
     /// The shared socket finds a datagram's viewer by its connection id,
