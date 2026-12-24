@@ -951,6 +951,12 @@ pub struct EngineConfig {
     /// Further ClientHellos wait in a bounded queue and are taken up on the
     /// following turns, after that turn's media. Default 8; `u32::MAX`
     /// removes the limit.
+    ///
+    /// While hellos wait, [`Engine::next_timeout`] returns zero: the loop
+    /// must come straight back. A loop that calls `service` on a fixed tick
+    /// instead sets up only one turn's share of sessions per tick (with
+    /// the default time budget that is one or two where a post-quantum
+    /// handshake costs over 125 microseconds).
     pub handshakes_per_turn: u32,
     /// Time limit (microseconds) for handshake work in one `service` call,
     /// checked between handshakes: a turn starts no new handshake once this
@@ -973,8 +979,12 @@ pub struct EngineConfig {
     /// almost never reports "would block", so on a slow or shaped egress
     /// the kernel queues media that is already late instead of pushing back
     /// on the engine (which sheds what has waited its latency budget, 100
-    /// ms at most). The receive buffer is always raised where allowed: its
-    /// job is to absorb bursts while the loop is busy.
+    /// ms at most). Measured with `examples/egress_backlog_probe.rs`, 20
+    /// Mbit/s offered to a 10 Mbit/s shaper for 4 s: the oldest delivered
+    /// unit was 3.8 to 4.0 s old without this option and 4.6 to 5.4 s old
+    /// with it, and with it the engine shed nothing. The receive buffer is
+    /// always raised where allowed: its job is to absorb bursts while the
+    /// loop is busy.
     pub force_send_buffer: bool,
     /// Experimental; default 0 (off). Sets Linux `SO_BUSY_POLL` on the
     /// engine's socket to this many microseconds (older kernels want
