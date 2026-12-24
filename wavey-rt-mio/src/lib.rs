@@ -2003,12 +2003,10 @@ impl Engine {
             e.queued = false;
             let cid = e.local_id;
             if let Some(s) = e.session.as_mut() {
+                // One call for the whole run: the session walks its ring
+                // once instead of re-entering per packet.
                 let budget = per_session.min(max_total - total);
-                let mut n = 0usize;
-                while n < budget && s.recv_packet_with(now_us, |m, p| f(cid, m, p)).is_some() {
-                    n += 1;
-                }
-                total += n;
+                total += s.recv_batch_with(now_us, budget, |m, p| f(cid, m, p));
             }
             // Once per run: back on the ready queue if media remains, and
             // the session's next deadline into the timer index.
