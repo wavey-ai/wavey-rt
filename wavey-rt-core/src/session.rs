@@ -1878,6 +1878,31 @@ impl Session {
         Some(due)
     }
 
+    /// `false` only when [`poll_transmit`](Self::poll_transmit) cannot produce
+    /// a datagram at any time until something else happens to the session (a
+    /// send, a received datagram, or a timer): nothing is queued, nothing is
+    /// unsent, and no tail-loss probe is armed. A few field loads, so a loop
+    /// over many sessions can skip the flush of the idle ones.
+    ///
+    /// It gates transmission only. Keep calling [`on_timer`](Self::on_timer)
+    /// (RTT sync and every receive timer live there, and they queue control
+    /// packets that turn this `true`), and note that an idle `poll_transmit`
+    /// also resets the pacer's timeline: a caller that skips it on a
+    /// rate-limited session lets the next packet inherit up to one quantum of
+    /// burst credit. `true` does not promise a datagram now; pacing and due
+    /// times still apply.
+    #[inline]
+    pub fn has_tx_work(&self) -> bool {
+        !self.ctrl_queue.is_empty()
+            || !self.duplicate.1.is_empty()
+            || !self.snd_reactive_repairs.is_empty()
+            || !self.snd_rexmit.is_empty()
+            || !self.snd_copies.is_empty()
+            || !self.snd_proactive_repairs.is_empty()
+            || self.snd_next_new != self.snd_next_seq
+            || self.snd_tail_open
+    }
+
     /// Produces the next datagram ready to transmit at `now_us` into `out`,
     /// returning `Some((path_id, written_len))`.
     ///

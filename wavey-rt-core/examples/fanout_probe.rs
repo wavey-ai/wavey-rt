@@ -15,6 +15,9 @@
 //! cargo run --release -p wavey-rt-core --example fanout_probe -- 7 4096  # 7 rounds, also 4096 viewers
 //! ```
 //!
+//! `fanout_probe idle` times a sweep over fully acknowledged viewers: an idle
+//! `poll_transmit` per viewer against the `has_tx_work` check that can skip it.
+//!
 //! Every (viewers, cipher, API) cell runs in its own process so RSS is clean,
 //! and the two APIs alternate round by round so a busy machine hits both
 //! alike. The table reports the minimum over the rounds with the maximum in
@@ -191,8 +194,91 @@ fn child(n: usize, enc: bool, shared: bool) {
     );
 }
 
+/// Sweep cost over idle (fully acknowledged) viewers, ns per viewer.
+fn idle() {
+    for n in [1usize, 512, 2048] {
+        let mut sess: Vec<Session> = (0..n)
+            .map(|k| {
+                let mut cfg = SessionConfig::broadcast_video(120_000);
+                cfg.local_conn_id = 10_000 + k as u32;
+                cfg.peer_conn_id = 10_000 + k as u32;
+                cfg.fec_mode = FecMode::Adaptive;
+                cfg.ring_slots = 1024;
+                cfg.max_bw_bps = 4_000_000_000;
+                cfg.pacer_quantum_us = 2_000;
+                let mut s = Session::new(cfg);
+                s.seed_rtt_us(30_000);
+                s
+            })
+            .collect();
+        let mut out = [0u8; MAX_DATAGRAM_LEN];
+        let mut fb = [0u8; 128];
+        let now = 1_000u64;
+        for (k, s) in sess.iter_mut().enumerate() {
+            for f in 0..UNITS {
+                s.try_send_unit(now, 0, f as u16, UNITS as u16, Priority::Ref, &[7u8; UNIT_LEN])
+                    .unwrap();
+            }
+            while s.poll_transmit(now, &mut out).is_some() {}
+            let blen = Feedback::encode_parts(
+                UNITS as u32,
+                UNITS as u32 - 1,
+                0,
+                0,
+                0,
+                256,
+                1000,
+                &[],
+                &mut fb[COMMON_HDR_LEN..],
+            )
+            .unwrap();
+            CommonHeader {
+                pkt_type: PacketType::Feedback,
+                flags: 0,
+                path_id: 0,
+                payload_len: blen as u16,
+                conn_id: 10_000 + k as u32,
+                seq: 1,
+                timestamp_us: now as u32,
+            }
+            .encode(&mut fb);
+            assert!(s.on_datagram(now + 8_000, &mut fb[..COMMON_HDR_LEN + blen]));
+            while s.poll_transmit(now + 8_000, &mut out).is_some() {}
+            assert!(!s.has_tx_work());
+        }
+        let sweeps = (2_000_000 / n).max(1_000);
+        let (mut best_poll, mut best_gate) = (f64::MAX, f64::MAX);
+        for round in 0..7u64 {
+            let t0 = 20_000 + round * 1_000_000;
+            let t = Instant::now();
+            let mut some = 0usize;
+            for i in 0..sweeps {
+                for s in sess.iter_mut() {
+                    some += s.poll_transmit(t0 + i as u64 * 2_000, &mut out).is_some() as usize;
+                }
+            }
+            best_poll = best_poll.min(t.elapsed().as_nanos() as f64 / (sweeps * n) as f64);
+            let t = Instant::now();
+            for _ in 0..sweeps {
+                for s in sess.iter() {
+                    some += std::hint::black_box(s).has_tx_work() as usize;
+                }
+            }
+            best_gate = best_gate.min(t.elapsed().as_nanos() as f64 / (sweeps * n) as f64);
+            assert_eq!(some, 0);
+        }
+        println!(
+            "idle sweep, {n:>5} viewers: poll_transmit {best_poll:6.2} ns/viewer, has_tx_work {best_gate:6.2} ns/viewer (min of 7)"
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("idle") {
+        idle();
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("child") {
         child(
             args[2].parse().unwrap(),

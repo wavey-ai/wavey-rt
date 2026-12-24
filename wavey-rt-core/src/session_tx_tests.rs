@@ -731,3 +731,116 @@ fn acknowledged_streams_never_take_the_age_path() {
         assert_eq!(s.snd_first, acked, "floor moved without an ACK at {i}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// has_tx_work
+// ---------------------------------------------------------------------------
+
+#[test]
+fn has_tx_work_follows_queues_unsent_data_and_the_open_tail() {
+    let mut s = Session::new(SessionConfig {
+        latency_us: 120_000,
+        ..clear_cfg(256)
+    });
+    s.seed_rtt_us(20_000);
+    let mut out = [0u8; MAX_DATAGRAM_LEN];
+    assert!(!s.has_tx_work(), "a new session is idle");
+    assert!(s.poll_transmit(0, &mut out).is_none());
+
+    // Unsent data.
+    s.send_frame(1_000, 1, Priority::Ref, &[1; 3000]).unwrap();
+    assert!(s.has_tx_work());
+    drain(&mut s, 1_000);
+    // Everything is on the wire but unacknowledged: only the tail probe is
+    // left, and it must keep the session visible or the probe never fires.
+    assert!(s.ctrl_queue.is_empty() && s.snd_rexmit.is_empty());
+    assert_eq!(s.snd_next_new, s.snd_next_seq);
+    assert!(s.has_tx_work(), "open tail");
+    let due = s.snd_tail_probe_due_us().expect("tail probe armed");
+    assert!(s.poll_transmit(due, &mut out).is_some(), "the probe it was waiting for");
+
+    // A NAK queues a retransmission.
+    let mut fb = feedback(1, due + 1_000, 0, 0, &[(1, 1)]);
+    assert!(s.on_datagram(due + 1_000, &mut fb));
+    assert!(!s.snd_rexmit.is_empty() && s.has_tx_work());
+    drain(&mut s, due + 1_000);
+
+    // Fully acknowledged: idle again, and stays silent however long we wait.
+    let mut fb = feedback(2, due + 2_000, 3, 2, &[]);
+    assert!(s.on_datagram(due + 2_000, &mut fb));
+    drain(&mut s, due + 2_000);
+    assert!(!s.has_tx_work());
+    for dt in [0u64, 1_000, 100_000, 10_000_000] {
+        assert!(s.poll_transmit(due + 2_000 + dt, &mut out).is_none());
+    }
+
+    // A queued control packet (here the RTT sync a timer emits) counts.
+    s.rtt_sync_pending = true;
+    s.on_timer(due + 3_000_000);
+    assert!(!s.ctrl_queue.is_empty() && s.has_tx_work());
+    assert!(s.poll_transmit(due + 3_000_000, &mut out).is_some());
+    assert!(!s.has_tx_work());
+}
+
+#[test]
+fn an_idle_verdict_is_never_wrong_under_random_traffic() {
+    // Whenever has_tx_work() says no, poll_transmit must return nothing, now
+    // and later, until the session is touched again.
+    for (seed, fec) in [(1u64, FecMode::Adaptive), (2, FecMode::FixedPpm(200_000)), (3, FecMode::Off)] {
+        let mut rng = Rng(seed);
+        let mut s = Session::new(SessionConfig {
+            latency_us: 80_000,
+            fec_mode: fec,
+            max_bw_bps: 20_000_000,
+            ..clear_cfg(1024)
+        });
+        s.seed_rtt_us(15_000);
+        let mut out = [0u8; MAX_DATAGRAM_LEN];
+        let (mut now, mut fseq, mut acked) = (1_000u64, 0u32, 0u32);
+        let (mut idle_checks, mut busy) = (0u32, 0u32);
+        for step in 0..20_000u32 {
+            now += rng.below(3_000);
+            match rng.below(10) {
+                0..=2 => {
+                    let len = rng.below(6_000) as usize;
+                    let _ = s.send_frame(now, step, Priority::Ref, &vec![step as u8; len]);
+                }
+                3..=4 if s.snd_next_new != acked => {
+                    // Feedback: advance the ACK, sometimes NAK what is left.
+                    let sent = s.snd_next_new.wrapping_sub(acked);
+                    acked = acked.wrapping_add(rng.below(sent as u64 + 1) as u32);
+                    let naks: Vec<(u32, u32)> = if rng.below(3) == 0 && s.snd_next_new != acked {
+                        let lo = acked.wrapping_add(rng.below(4) as u32);
+                        vec![(lo, lo.wrapping_add(rng.below(3) as u32))]
+                    } else {
+                        Vec::new()
+                    };
+                    fseq += 1;
+                    let mut fb = feedback(fseq, now, acked, acked.wrapping_sub(1), &naks);
+                    s.on_datagram(now, &mut fb);
+                }
+                5 => s.on_timer(now),
+                _ => {
+                    // A bounded flush, as an I/O loop would do.
+                    for _ in 0..rng.below(8) {
+                        if s.poll_transmit(now, &mut out).is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if s.has_tx_work() {
+                busy += 1;
+            } else {
+                idle_checks += 1;
+                for dt in [0u64, 500, 50_000, 5_000_000] {
+                    assert!(
+                        s.poll_transmit(now + dt, &mut out).is_none(),
+                        "seed {seed} step {step}: idle verdict but a datagram came out at +{dt}"
+                    );
+                }
+            }
+        }
+        assert!(idle_checks > 100 && busy > 500, "seed {seed}: {idle_checks} idle, {busy} busy");
+    }
+}
