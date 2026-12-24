@@ -4,120 +4,604 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
+    use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
     use std::io;
     use std::mem::{self, MaybeUninit};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-    use std::os::fd::RawFd;
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::ptr::NonNull;
     use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 
     pub use super::BATCH;
+    /// Longest datagram handed out: a longer one is cut to this.
     pub const SLOT_BYTES: usize = MAX_DATAGRAM_LEN + 64;
 
-    pub struct RecvBatch {
-        slab: Vec<u8>,
+    /// Room for the largest message a socket with `UDP_GRO` can return: the
+    /// kernel builds no UDP packet over 65,535 bytes, headers included.
+    const TRAIN_BYTES: usize = 1 << 16;
+    /// Distance between two such slots: a page more, so that their starts
+    /// can be staggered (`slot_offset`).
+    const TRAIN_STRIDE: usize = TRAIN_BYTES + 4096;
+    /// Messages offered per call while long trains arrive. Such a train
+    /// makes up to 64 KiB of its slot resident and the kernel fills slots
+    /// from the first, so this bounds what a batch keeps resident to about
+    /// half a megabyte, plus one page for each of the other slots.
+    const TRAIN_MSGS: usize = 8;
+    /// Calls without a long train before [`BATCH`] messages are offered
+    /// again. One train saves more than this many calls of eight cost.
+    const TRAIN_CALLS: u8 = 64;
+    /// Control bytes offered per message. The segment size takes
+    /// `CMSG_SPACE(4)`, 24 bytes at most; the rest is for options somebody
+    /// else set on the socket, which the kernel writes ahead of it.
+    const CONTROL_WORDS: usize = 8;
+    const CONTROL_BYTES: usize = CONTROL_WORDS * 8;
+    const NAME_BYTES: usize = mem::size_of::<libc::sockaddr_in6>();
+
+    /// Where train slot `i` starts. A datagram that came alone stays within
+    /// the first page of its slot, so it makes one page resident; and the
+    /// slots do not all begin in the same cache set.
+    const fn slot_offset(i: usize) -> usize {
+        i * TRAIN_STRIDE + (i % 32) * 64
+    }
+    const _: () = assert!(31 * 64 + SLOT_BYTES <= 4096);
+
+    /// `UDP_GRO` of `linux/udp.h` (Linux 5.0+): the option that asks for
+    /// trains, and the type of the control message with their segment size.
+    const UDP_GRO: libc::c_int = 104;
+
+    /// Sets `UDP_GRO`; false when the kernel does not have it.
+    fn set_udp_gro(fd: RawFd, on: bool) -> bool {
+        let value = libc::c_int::from(on);
+        // SAFETY: the option value is a live `c_int` of the length passed.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_UDP,
+                UDP_GRO,
+                (&raw const value).cast(),
+                mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        rc == 0
+    }
+
+    /// A private anonymous mapping: zero-filled, resident only where it was
+    /// touched, and never backed by huge pages (the first byte of a slot
+    /// would make 2 MiB resident).
+    struct Mapping {
+        base: NonNull<u8>,
+        len: usize,
+    }
+
+    impl Mapping {
+        fn new(len: usize) -> Option<Self> {
+            // SAFETY: a fresh anonymous mapping; no existing memory is
+            // affected.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return None;
+            }
+            // SAFETY: the mapping made above. A kernel without huge pages
+            // refuses the advice, which is as good.
+            unsafe { libc::madvise(p, len, libc::MADV_NOHUGEPAGE) };
+            Some(Self { base: NonNull::new(p.cast())?, len })
+        }
+
+        /// Gives the pages from `offset` on back to the system.
+        fn release_from(&mut self, offset: usize) {
+            // SAFETY: a page-aligned range inside the mapping. Nothing in it
+            // is in use: the caller holds `&mut self` and has handed out
+            // everything it received.
+            unsafe {
+                libc::madvise(
+                    self.base.as_ptr().add(offset).cast(),
+                    self.len - offset,
+                    libc::MADV_DONTNEED,
+                )
+            };
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: the mapping made in `new`, unmapped once.
+            unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
+        }
+    }
+
+    /// What the kernel reads and writes besides the datagrams. It lives in
+    /// one heap block that never moves, so the pointers in it are written
+    /// once and only the lengths the kernel overwrote are set again.
+    struct Headers {
+        msgs: [libc::mmsghdr; BATCH],
         iovs: [libc::iovec; BATCH],
-        addrs: [libc::sockaddr_storage; BATCH],
-        hdrs: [libc::mmsghdr; BATCH],
+        names: [Name; BATCH],
+        control: [[u64; CONTROL_WORDS]; BATCH],
+    }
+
+    /// A sender's address (IPv4 or IPv6) as the kernel writes it.
+    #[repr(C, align(32))]
+    struct Name(libc::sockaddr_in6);
+
+    /// One datagram of a batch that has trains in it.
+    #[derive(Clone, Copy)]
+    struct Item {
+        at: NonNull<u8>,
+        /// The sender: the name buffer of the message it came in.
+        from: NonNull<Name>,
+        len: u16,
+    }
+
+    /// Receives datagrams in batches, one `recvmmsg` at a time.
+    ///
+    /// With [`enable_gro`](Self::enable_gro) one message of a batch can be a
+    /// train: datagrams of one sender that the kernel kept (or put) together.
+    /// [`fill`](Self::fill) takes trains apart, so its caller sees datagrams
+    /// only, each with its own bytes, its sender and its place in the order
+    /// of arrival, and never more than [`BATCH`] at a time.
+    pub struct RecvBatch {
+        hdrs: NonNull<Headers>,
+        /// The slots without GRO: `BATCH` of `SLOT_BYTES`. Empty with it.
+        /// (Boxed raw: the kernel writes here through pointers in `hdrs`.)
+        plain: Option<NonNull<PlainSlots>>,
+        /// The slots with GRO: `BATCH` of `TRAIN_BYTES`, `slot_offset` apart.
+        wide: Option<Mapping>,
+        /// Control bytes offered per message: none without GRO.
+        control: usize,
+        /// Datagrams of the last batch.
+        listed: usize,
+        /// Where they are, unless every message was one datagram: then
+        /// datagram `i` is message `i` and this is not filled in.
+        items: [Item; BATCH],
+        by_message: bool,
+        /// Segment size of each message that came with control data (bit
+        /// `i` of `marked`); `UNKNOWN` when it was cut off.
+        segs: [usize; BATCH],
+        marked: u64,
+        /// Messages of the last call, and the first not fully handed out.
+        got: usize,
+        next: usize,
+        /// Bytes of message `next` handed out already: its train did not
+        /// fit the batch.
+        done: usize,
+        /// The last call returned fewer messages than were offered.
+        short: bool,
+        gro: bool,
+        /// Calls left that offer only [`TRAIN_MSGS`] messages.
+        train_calls: u8,
+        /// Long trains lie in slots that will not be offered for a while.
+        trim: bool,
         pub stats: super::RxStats,
     }
 
-    // SAFETY: `RecvBatch` exclusively owns its `slab`, `iovs`, `addrs`, and
-    // `hdrs` and re-pins every internal raw pointer on every `fill()` call.
+    type PlainSlots = [[u8; SLOT_BYTES]; BATCH];
+
+    // SAFETY: `hdrs`, `plain` and `wide` are memory this value alone owns;
+    // every pointer in them and in `items` leads into that memory, none into
+    // the value itself, so moving it to another thread moves them along.
     unsafe impl Send for RecvBatch {}
-    // SAFETY: a shared `&RecvBatch` reaches plain data only (the `stats`
-    // counters). The raw pointers in `iovs` and `hdrs` are written and
-    // followed solely by `fill` and `item_mut`, which take `&mut self`, and
-    // there is no interior mutability, so threads holding `&RecvBatch`
-    // cannot race. Any new `&self` method must keep to that.
+    // SAFETY: a shared `&RecvBatch` reaches plain data only (`stats` and
+    // flags). The raw pointers are followed solely by methods that take
+    // `&mut self`, and there is no interior mutability, so threads holding
+    // `&RecvBatch` cannot race. Any new `&self` method must keep to that.
     unsafe impl Sync for RecvBatch {}
+
+    /// A zero-filled heap block, to be freed as a `Box<T>`. Nothing is written
+    /// to fresh memory: a page of it becomes resident when it is first used.
+    ///
+    /// # Safety
+    /// All-zero bytes must be a valid `T`.
+    unsafe fn zeroed_block<T>() -> NonNull<T> {
+        const { assert!(mem::size_of::<T>() != 0) };
+        let layout = Layout::new::<T>();
+        // SAFETY: the layout has a size (checked above).
+        let block = unsafe { alloc_zeroed(layout) };
+        NonNull::new(block.cast()).unwrap_or_else(|| handle_alloc_error(layout))
+    }
+
+    impl Drop for RecvBatch {
+        fn drop(&mut self) {
+            // SAFETY: both blocks came from `zeroed_block` (the global
+            // allocator, the layout of their type) and are freed once
+            // (`enable_gro` takes `plain` out when it frees it).
+            unsafe {
+                drop(Box::from_raw(self.hdrs.as_ptr()));
+                if let Some(plain) = self.plain {
+                    drop(Box::from_raw(plain.as_ptr()));
+                }
+            }
+        }
+    }
 
     impl RecvBatch {
         pub fn new() -> Self {
-            let mut slab = vec![0u8; BATCH * SLOT_BYTES];
-            let mut iovs = [libc::iovec {
-                iov_base: std::ptr::null_mut(),
-                iov_len: 0,
-            }; BATCH];
-            // SAFETY: zero-initialized sockaddr_storage & mmsghdr are valid for recvmmsg.
-            let mut addrs: [libc::sockaddr_storage; BATCH] = unsafe { mem::zeroed() };
-            let mut hdrs: [libc::mmsghdr; BATCH] = unsafe { mem::zeroed() };
+            // SAFETY: plain C structs and integers, valid when all-zero.
+            let (hdrs, plain) = unsafe { (zeroed_block::<Headers>(), zeroed_block::<PlainSlots>()) };
             for i in 0..BATCH {
-                iovs[i] = libc::iovec {
-                    iov_base: unsafe { slab.as_mut_ptr().add(i * SLOT_BYTES) as *mut libc::c_void },
-                    iov_len: SLOT_BYTES,
-                };
-                hdrs[i].msg_hdr.msg_name =
-                    (&mut addrs[i] as *mut libc::sockaddr_storage) as *mut libc::c_void;
-                hdrs[i].msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as u32;
-                hdrs[i].msg_hdr.msg_iov = &mut iovs[i] as *mut libc::iovec;
-                hdrs[i].msg_hdr.msg_iovlen = 1;
+                // SAFETY: the two live blocks made above, `i` in range of
+                // their arrays; nothing else refers to them.
+                unsafe {
+                    let h = hdrs.as_ptr();
+                    (*h).iovs[i] = libc::iovec {
+                        iov_base: (&raw mut (*plain.as_ptr())[i]).cast(),
+                        iov_len: SLOT_BYTES,
+                    };
+                    let m = &mut (*h).msgs[i].msg_hdr;
+                    m.msg_name = (&raw mut (*h).names[i]).cast();
+                    m.msg_namelen = NAME_BYTES as libc::socklen_t;
+                    m.msg_iov = &raw mut (*h).iovs[i];
+                    m.msg_iovlen = 1;
+                }
             }
             Self {
-                slab,
-                iovs,
-                addrs,
                 hdrs,
+                plain: Some(plain),
+                wide: None,
+                control: 0,
+                listed: 0,
+                items: [Item { at: NonNull::dangling(), from: NonNull::dangling(), len: 0 }; BATCH],
+                by_message: true,
+                segs: [0; BATCH],
+                marked: 0,
+                got: 0,
+                next: 0,
+                done: 0,
+                short: false,
+                gro: false,
+                train_calls: 0,
+                trim: false,
                 stats: super::RxStats::default(),
             }
         }
 
-        /// Most datagrams one [`fill`](Self::fill) returns. A shorter batch
-        /// means the socket queue was empty when the call returned.
-        pub const CAP: usize = BATCH;
-
-        /// Receives up to [`BATCH`] datagrams into the internal slab in one
-        /// `recvmmsg(MSG_DONTWAIT)`. Access each datagram via [`item_mut`](Self::item_mut).
-        pub fn fill(&mut self, socket: &mio::net::UdpSocket) -> io::Result<usize> {
-            use std::os::fd::AsRawFd;
-            let fd: RawFd = socket.as_raw_fd();
-            // Re-pin pointers (in case Self moved on stack/heap) and reset namelen.
-            let base = self.slab.as_mut_ptr();
-            for i in 0..BATCH {
-                self.iovs[i].iov_base = unsafe { base.add(i * SLOT_BYTES) as *mut libc::c_void };
-                self.iovs[i].iov_len = SLOT_BYTES;
-                self.hdrs[i].msg_hdr.msg_name =
-                    (&mut self.addrs[i] as *mut libc::sockaddr_storage) as *mut libc::c_void;
-                self.hdrs[i].msg_hdr.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as u32;
-                self.hdrs[i].msg_hdr.msg_iov = &mut self.iovs[i] as *mut libc::iovec;
-                self.hdrs[i].msg_hdr.msg_iovlen = 1;
-                self.hdrs[i].msg_hdr.msg_controllen = 0;
-                self.hdrs[i].msg_hdr.msg_flags = 0;
-                self.hdrs[i].msg_len = 0;
+        /// Asks the kernel to deliver the trains of `socket` whole
+        /// (`UDP_GRO`, Linux 5.0+). False when it cannot (or while this
+        /// batch still holds datagrams): they then arrive one per message,
+        /// as before the call.
+        ///
+        /// A socket with GRO on must be read with a batch on which this was
+        /// called: elsewhere a train is cut short and lost.
+        pub fn enable_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
+            let fd = socket.as_raw_fd();
+            if self.wide.is_some() {
+                self.gro = set_udp_gro(fd, true);
+                return self.gro;
             }
+            if self.next < self.got {
+                return false;
+            }
+            // Room first, so that no train can arrive without it.
+            let Some(wide) = Mapping::new(BATCH * TRAIN_STRIDE) else {
+                return false;
+            };
+            if !set_udp_gro(fd, true) {
+                return false;
+            }
+            for i in 0..BATCH {
+                // SAFETY: as in `new`; slot `i` lies inside the mapping
+                // (its offset is under a page, and the stride has room for
+                // that and `TRAIN_BYTES`).
+                unsafe {
+                    let h = self.hdrs.as_ptr();
+                    (*h).iovs[i] = libc::iovec {
+                        iov_base: wide.base.add(slot_offset(i)).as_ptr().cast(),
+                        iov_len: TRAIN_BYTES,
+                    };
+                    let m = &mut (*h).msgs[i].msg_hdr;
+                    m.msg_control = (&raw mut (*h).control[i]).cast();
+                    m.msg_controllen = CONTROL_BYTES as _;
+                }
+            }
+            // No header points at the plain slots any more, and no item.
+            self.listed = 0;
+            if let Some(plain) = self.plain.take() {
+                // SAFETY: made by `zeroed_block`, freed once.
+                drop(unsafe { Box::from_raw(plain.as_ptr()) });
+            }
+            self.wide = Some(wide);
+            self.control = CONTROL_BYTES;
+            self.gro = true;
+            true
+        }
+
+        /// Turns GRO off for `socket`, if that can be done without losing
+        /// anything: a train that is already queued would arrive without
+        /// its segment size. So it is done only while the queue is empty;
+        /// otherwise nothing changes and the answer is false. Ask again
+        /// when a batch came back with [`drained`](Self::drained).
+        pub fn try_disable_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
+            let fd = socket.as_raw_fd();
+            if !self.gro {
+                return true;
+            }
+            if !self.drained() || !set_udp_gro(fd, false) {
+                return false;
+            }
+            let mut byte = 0u8;
+            // SAFETY: one writable byte, of the length passed.
+            let n = unsafe {
+                libc::recv(
+                    fd,
+                    (&raw mut byte).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+                self.gro = false;
+                return true;
+            }
+            set_udp_gro(fd, true);
+            false
+        }
+
+        /// Offers `bytes` of control room per message instead.
+        #[cfg(test)]
+        pub fn set_control_room(&mut self, bytes: usize) {
+            self.control = bytes;
+            for i in 0..BATCH {
+                // SAFETY: a header of this value's own.
+                unsafe { (*self.hdrs.as_ptr()).msgs[i].msg_hdr.msg_controllen = bytes as _ };
+            }
+        }
+
+        /// Start and length of the slots for trains.
+        #[cfg(test)]
+        pub fn slots(&self) -> (*const u8, usize) {
+            let wide = self.wide.as_ref().expect("GRO is on");
+            (wide.base.as_ptr(), wide.len)
+        }
+
+        /// True while the kernel may hand over trains.
+        pub fn gro(&self) -> bool {
+            self.gro
+        }
+
+        /// True when the last [`fill`](Self::fill) emptied the socket queue
+        /// and everything it read has been handed out.
+        pub fn drained(&self) -> bool {
+            self.short && self.next == self.got
+        }
+
+        /// True when there was a train in what the last batch came from.
+        pub fn has_trains(&self) -> bool {
+            !self.by_message
+        }
+
+        /// The next datagrams, [`BATCH`] at most, in the order they arrived:
+        /// what an earlier call read and did not hand out, else the
+        /// result of one `recvmmsg(MSG_DONTWAIT)`. Zero means the queue was
+        /// empty; [`drained`](Self::drained) says whether it is now. Access
+        /// each datagram with [`item_mut`](Self::item_mut).
+        ///
+        /// Read a socket until `drained` before using the batch for another
+        /// one: what is held back belongs to the socket it was read from.
+        pub fn fill(&mut self, socket: &mio::net::UdpSocket) -> io::Result<usize> {
+            loop {
+                if self.next < self.got {
+                    self.list();
+                    if self.listed != 0 {
+                        break;
+                    }
+                }
+                self.receive(socket)?;
+                if self.marked == 0 {
+                    // One datagram per message: they are all handed out.
+                    self.by_message = true;
+                    self.listed = self.got;
+                    self.next = self.got;
+                    break;
+                }
+                self.by_message = false;
+            }
+            self.stats.packets += self.listed as u64;
+            Ok(self.listed)
+        }
+
+        /// One `recvmmsg`. The messages of the call before it are done with.
+        #[inline]
+        fn receive(&mut self, socket: &mio::net::UdpSocket) -> io::Result<()> {
+            self.got = 0;
+            self.next = 0;
+            self.listed = 0;
+            self.marked = 0;
+            let offer = if self.train_calls == 0 {
+                BATCH
+            } else {
+                self.train_calls -= 1;
+                if self.trim {
+                    self.trim = false;
+                    if let Some(wide) = &mut self.wide {
+                        wide.release_from(TRAIN_MSGS * TRAIN_STRIDE);
+                    }
+                }
+                TRAIN_MSGS
+            };
+            // SAFETY: the block holds `BATCH` headers, each as `new` (and
+            // `enable_gro`) set it up, whose pointers lead to memory this
+            // value owns.
             let n = unsafe {
                 libc::recvmmsg(
-                    fd,
-                    self.hdrs.as_mut_ptr(),
-                    BATCH as libc::c_uint,
+                    socket.as_raw_fd(),
+                    (&raw mut (*self.hdrs.as_ptr()).msgs).cast(),
+                    offer as libc::c_uint,
                     libc::MSG_DONTWAIT,
                     std::ptr::null_mut(),
                 )
             };
             self.stats.syscalls += 1;
+            self.short = false;
             if n < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    self.stats.empty += 1;
-                    return Ok(0);
+                if err.kind() != io::ErrorKind::WouldBlock {
+                    return Err(err);
                 }
-                return Err(err);
+                self.short = true;
+                self.stats.empty += 1;
+                return Ok(());
             }
-            let n = (n as usize).min(BATCH);
-            self.stats.packets += n as u64;
-            Ok(n)
+            self.got = (n as usize).min(offer);
+            self.short = self.got < offer;
+            // SAFETY: the headers are this value's own, and nothing else
+            // refers to them between two calls.
+            let msgs = unsafe { &mut (*self.hdrs.as_ptr()).msgs };
+            for (i, m) in msgs[..self.got].iter_mut().enumerate() {
+                let m = &mut m.msg_hdr;
+                let cut = m.msg_flags & libc::MSG_CTRUNC;
+                if m.msg_controllen as u64 | cut as u64 != 0 {
+                    // SAFETY: the kernel has just filled this header in.
+                    let seg = unsafe { gro_segment(m) };
+                    self.segs[i] = seg.unwrap_or(if cut != 0 { UNKNOWN } else { WHOLE });
+                    self.marked |= 1 << i;
+                }
+                // The kernel put its own lengths here and changed nothing
+                // else that it reads: with these two set back, the header is
+                // ready for the next call.
+                m.msg_namelen = NAME_BYTES as libc::socklen_t;
+                m.msg_controllen = self.control as _;
+            }
+            Ok(())
         }
 
-        /// Returns `(sender_addr, mutable_payload_slice)` for item `i` of the
-        /// last [`fill`](Self::fill) call.
+        /// Lists the next datagrams of the messages received, trains taken
+        /// apart.
+        fn list(&mut self) {
+            let mut n = 0;
+            while n < BATCH && self.next < self.got {
+                let i = self.next;
+                // SAFETY: `i < got <= BATCH`: a header of a message that was
+                // received, whose iovec points at slot `i`.
+                let (mut item, len) = unsafe {
+                    let h = self.hdrs.as_ptr();
+                    let at = NonNull::new_unchecked((*h).iovs[i].iov_base.cast::<u8>());
+                    let from = NonNull::new_unchecked(&raw mut (*h).names[i]);
+                    (Item { at, from, len: 0 }, (*h).msgs[i].msg_len as usize)
+                };
+                let seg = if self.marked >> i & 1 != 0 { self.segs[i] } else { WHOLE };
+                if seg == UNKNOWN {
+                    self.stats.unsplit += 1;
+                } else if len <= seg {
+                    item.len = len.min(SLOT_BYTES) as u16;
+                    self.items[n] = item;
+                    n += 1;
+                } else {
+                    let slot = item.at;
+                    let mut at = self.done;
+                    if at == 0 {
+                        self.stats.gro_trains += 1;
+                        self.stats.gro_segments += len.div_ceil(seg) as u64;
+                        if len > SLOT_BYTES {
+                            self.train_calls = TRAIN_CALLS;
+                            self.trim |= i >= TRAIN_MSGS;
+                        }
+                    }
+                    let whole = seg.min(SLOT_BYTES) as u16;
+                    while at < len && n < BATCH {
+                        // SAFETY: `at < len`, inside the same slot.
+                        item.at = unsafe { slot.add(at) };
+                        item.len = if len - at < seg { (len - at).min(SLOT_BYTES) as u16 } else { whole };
+                        self.items[n] = item;
+                        n += 1;
+                        at += seg;
+                    }
+                    if at < len {
+                        self.done = at;
+                        break;
+                    }
+                    self.done = 0;
+                }
+                self.next += 1;
+            }
+            self.listed = n;
+        }
+
+        /// Returns `(sender_addr, mutable_payload_slice)` for datagram `i`
+        /// of the last [`fill`](Self::fill) call.
         #[inline]
         pub fn item_mut(&mut self, i: usize) -> Option<(SocketAddr, &mut [u8])> {
-            if i >= BATCH {
+            if i >= self.listed {
                 return None;
             }
-            let addr = storage_to_addr(&self.addrs[i])?;
-            let len = (self.hdrs[i].msg_len as usize).min(SLOT_BYTES);
-            let start = i * SLOT_BYTES;
-            Some((addr, &mut self.slab[start..start + len]))
+            // SAFETY: `i < listed <= BATCH`. Both ways lead to bytes the
+            // kernel wrote into memory this value owns: slot `i` holds
+            // `msg_len` bytes, and `list` cut its items to lie inside their
+            // slots without overlap. A length is never over `SLOT_BYTES`,
+            // which every slot has. The kernel writes there again only in
+            // `fill`, which needs `&mut self` like this borrow does.
+            unsafe {
+                let (at, len, from) = if self.by_message {
+                    let h = self.hdrs.as_ptr();
+                    let len = ((*h).msgs[i].msg_len as usize).min(SLOT_BYTES);
+                    ((*h).iovs[i].iov_base.cast::<u8>(), len, &(*h).names[i])
+                } else {
+                    let item = self.items.get_unchecked(i);
+                    (item.at.as_ptr(), item.len.into(), item.from.as_ref())
+                };
+                Some((name_to_addr(&from.0)?, std::slice::from_raw_parts_mut(at, len)))
+            }
+        }
+    }
+
+    /// `RecvBatch::segs`: the message is one datagram.
+    const WHOLE: usize = usize::MAX;
+    /// `RecvBatch::segs`: control data was cut off, and what is left does
+    /// not say how to take the message apart.
+    const UNKNOWN: usize = 0;
+
+    /// The segment size the kernel attached to a coalesced train, if there
+    /// is one and all of it.
+    ///
+    /// # Safety
+    /// `hdr` must be a message header as `recvmsg` left it: its control
+    /// pointer and length describe live, initialized bytes.
+    unsafe fn gro_segment(hdr: &libc::msghdr) -> Option<usize> {
+        // SAFETY: per this function's contract the control bytes are live;
+        // the `CMSG` macros stay within the length in `hdr`, and the value
+        // is read only when the control message says it is all there.
+        unsafe {
+            let mut c = libc::CMSG_FIRSTHDR(hdr);
+            while !c.is_null() {
+                if (*c).cmsg_level == libc::SOL_UDP && (*c).cmsg_type == UDP_GRO {
+                    let whole = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32);
+                    if ((*c).cmsg_len as usize) < whole as usize {
+                        return None;
+                    }
+                    let seg = libc::CMSG_DATA(c).cast::<libc::c_int>().read_unaligned();
+                    return usize::try_from(seg).ok().filter(|&seg| seg != 0);
+                }
+                c = libc::CMSG_NXTHDR(hdr, c);
+            }
+        }
+        None
+    }
+
+    /// The address in a name buffer.
+    #[inline]
+    fn name_to_addr(name: &libc::sockaddr_in6) -> Option<SocketAddr> {
+        match name.sin6_family as libc::c_int {
+            libc::AF_INET => {
+                // SAFETY: a `sockaddr_in` is smaller than a `sockaddr_in6`,
+                // no more aligned, and any bytes are a valid value of it.
+                let s4 = unsafe { &*std::ptr::from_ref(name).cast::<libc::sockaddr_in>() };
+                let ip = Ipv4Addr::from(u32::from_be(s4.sin_addr.s_addr));
+                Some(SocketAddr::V4(SocketAddrV4::new(ip, u16::from_be(s4.sin_port))))
+            }
+            libc::AF_INET6 => Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(name.sin6_addr.s6_addr),
+                u16::from_be(name.sin6_port),
+                name.sin6_flowinfo,
+                name.sin6_scope_id,
+            ))),
+            _ => None,
         }
     }
 
@@ -198,7 +682,6 @@ mod linux {
         /// kernels skip the unknown control message and would send a train
         /// as one oversized datagram, so trains are built only after this.
         pub fn probe_gso(socket: &mio::net::UdpSocket) -> bool {
-            use std::os::fd::AsRawFd;
             let fd = socket.as_raw_fd();
             let mut val: libc::c_int = 0;
             let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -314,7 +797,6 @@ mod linux {
             packets: &[super::Packet],
             now: u64,
         ) -> Result<usize, super::SubmitError> {
-            use std::os::fd::AsRawFd;
             let fd = socket.as_raw_fd();
             let packets = &packets[..packets.len().min(BATCH)];
             self.now = now;
@@ -380,31 +862,6 @@ mod linux {
                 }
                 return Err(super::SubmitError { error, failed });
             }
-        }
-    }
-
-    fn storage_to_addr(st: &libc::sockaddr_storage) -> Option<SocketAddr> {
-        match st.ss_family as libc::c_int {
-            libc::AF_INET => {
-                let s4: &libc::sockaddr_in =
-                    unsafe { &*(st as *const _ as *const libc::sockaddr_in) };
-                let ip = Ipv4Addr::from(u32::from_be(s4.sin_addr.s_addr));
-                let port = u16::from_be(s4.sin_port);
-                Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
-            }
-            libc::AF_INET6 => {
-                let s6: &libc::sockaddr_in6 =
-                    unsafe { &*(st as *const _ as *const libc::sockaddr_in6) };
-                let ip = Ipv6Addr::from(s6.sin6_addr.s6_addr);
-                let port = u16::from_be(s6.sin6_port);
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    ip,
-                    port,
-                    s6.sin6_flowinfo,
-                    s6.sin6_scope_id,
-                )))
-            }
-            _ => None,
         }
     }
 
@@ -609,8 +1066,16 @@ pub struct RxStats {
     pub syscalls: u64,
     /// Of those, calls that found the socket queue empty.
     pub empty: u64,
-    /// Datagrams read.
+    /// Datagrams read (each one of a train counts).
     pub packets: u64,
+    /// Messages that carried a train of two or more datagrams (`UDP_GRO`).
+    pub gro_trains: u64,
+    /// Datagrams that arrived in such trains.
+    pub gro_segments: u64,
+    /// Messages dropped because their segment size was cut off with the
+    /// rest of their control data (another option on the socket used up the
+    /// room; nothing in this crate sets one).
+    pub unsplit: u64,
 }
 
 /// A send the kernel refused for good.
@@ -674,25 +1139,44 @@ pub struct RecvBatch {
     buf: Box<[u8; MAX_DATAGRAM_LEN + 64]>,
     from: Option<SocketAddr>,
     len: usize,
+    drained: bool,
     pub stats: RxStats,
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl RecvBatch {
-    /// See the Linux `RecvBatch::CAP`: a batch of one is never "short".
-    pub const CAP: usize = 1;
-
     pub fn new() -> Self {
         Self {
             buf: Box::new([0; MAX_DATAGRAM_LEN + 64]),
             from: None,
             len: 0,
+            drained: false,
             stats: RxStats::default(),
         }
     }
 
+    /// Trains are a Linux feature.
+    pub fn enable_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
+        false
+    }
+    pub fn try_disable_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
+        true
+    }
+    pub fn gro(&self) -> bool {
+        false
+    }
+    pub fn has_trains(&self) -> bool {
+        false
+    }
+
+    /// True when the last [`fill`](Self::fill) found the queue empty.
+    pub fn drained(&self) -> bool {
+        self.drained
+    }
+
     pub fn fill(&mut self, socket: &mio::net::UdpSocket) -> io::Result<usize> {
         self.stats.syscalls += 1;
+        self.drained = false;
         match socket.recv_from(&mut self.buf[..]) {
             Ok((n, from)) => {
                 self.from = Some(from);
@@ -702,6 +1186,7 @@ impl RecvBatch {
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 self.stats.empty += 1;
+                self.drained = true;
                 Ok(0)
             }
             Err(e) => Err(e),
@@ -1664,6 +2149,446 @@ mod tests {
             assert_eq!(tx.last_plan, [5]);
             assert_eq!(tx.stats.gso_trains, 1);
             expect(&rx, &q.iter().collect::<Vec<_>>());
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod linux_gro {
+        use super::super::linux::SLOT_BYTES;
+        use super::*;
+        use std::os::fd::AsRawFd;
+
+        type Datagram = (SocketAddr, Vec<u8>);
+
+        fn socket(ip: &str) -> (mio::net::UdpSocket, SocketAddr) {
+            let s = mio::net::UdpSocket::bind(format!("{ip}:0").parse().unwrap()).unwrap();
+            force_buffer_sizes(s.as_raw_fd(), 16 << 20, true);
+            let a = s.local_addr().unwrap();
+            (s, a)
+        }
+
+        fn gro_socket(ip: &str) -> (mio::net::UdpSocket, SocketAddr, Box<RecvBatch>) {
+            let (s, a) = socket(ip);
+            let mut rx = Box::new(RecvBatch::new());
+            assert!(rx.enable_gro(&s), "kernel lacks UDP_GRO");
+            assert!(rx.gro());
+            (s, a, rx)
+        }
+
+        fn opt(s: &mio::net::UdpSocket, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
+            // SAFETY: plain setsockopt with a live int.
+            let rc = unsafe {
+                libc::setsockopt(s.as_raw_fd(), level, name, (&raw const value).cast(), 4)
+            };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        }
+
+        /// Sends `count` datagrams of `seg` bytes, the last one of `last`,
+        /// as one GSO train (or as a plain datagram when there is one), and
+        /// returns them.
+        fn train(from: &mio::net::UdpSocket, to: SocketAddr, count: usize, seg: usize, last: usize, tag: u8) -> Vec<Datagram> {
+            let len = (count - 1) * seg + last;
+            let bytes: Vec<u8> = (0..len).map(|i| tag.wrapping_add((i % 251) as u8)).collect();
+            opt(from, libc::SOL_UDP, libc::UDP_SEGMENT, if count > 1 { seg as i32 } else { 0 });
+            assert_eq!(from.send_to(&bytes, to).unwrap(), len);
+            opt(from, libc::SOL_UDP, libc::UDP_SEGMENT, 0);
+            let a = from.local_addr().unwrap();
+            if len == 0 {
+                return vec![(a, bytes)];
+            }
+            bytes.chunks(seg).map(|d| (a, d.to_vec())).collect()
+        }
+
+        /// Reads until `n` datagrams arrived (delivery on loopback may lag
+        /// behind the send) and the queue is empty.
+        fn read(rx: &mut RecvBatch, s: &mio::net::UdpSocket, n: usize) -> Vec<Datagram> {
+            let mut got = Vec::new();
+            let t0 = std::time::Instant::now();
+            while got.len() < n || !rx.drained() {
+                assert!(t0.elapsed().as_secs() < 5, "{} of {n} datagrams", got.len());
+                let k = rx.fill(s).unwrap();
+                assert!(k <= BATCH);
+                for i in 0..k {
+                    let (from, d) = rx.item_mut(i).unwrap();
+                    got.push((from, d.to_vec()));
+                    // The slice is the caller's: writing it over must not
+                    // show in any other datagram.
+                    d.fill(0xEE);
+                }
+                assert!(rx.item_mut(k).is_none());
+            }
+            got
+        }
+
+        /// Blocks until something is queued, so that what was sent before
+        /// (by this thread) can be read in one call.
+        fn settle(s: &mio::net::UdpSocket, bytes: usize) {
+            let t0 = std::time::Instant::now();
+            loop {
+                let mut mem = [0u32; 9];
+                let mut len = std::mem::size_of_val(&mem) as libc::socklen_t;
+                // SAFETY: `mem` and `len` are live and `len` is its size.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        s.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_MEMINFO,
+                        mem.as_mut_ptr().cast(),
+                        &raw mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                // SK_MEMINFO_RMEM_ALLOC: more than the payload, always.
+                if mem[0] as usize >= bytes {
+                    return;
+                }
+                assert!(t0.elapsed().as_secs() < 5);
+                std::thread::yield_now();
+            }
+        }
+
+        /// `assert_eq!` that names the first difference only.
+        #[track_caller]
+        fn check(got: Vec<Datagram>, want: Vec<Datagram>) {
+            assert_eq!(got.len(), want.len());
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!((g.0, g.1.len()), (w.0, w.1.len()), "datagram {i}");
+                assert!(g.1 == w.1, "datagram {i}: other bytes");
+            }
+        }
+
+        fn bytes(want: &[Datagram]) -> usize {
+            want.iter().map(|d| d.1.len()).sum()
+        }
+
+        #[test]
+        fn trains_and_single_datagrams_come_out_as_sent() {
+            for ip in ["127.0.0.1", "[::1]"] {
+                let (s, a, mut rx) = gro_socket(ip);
+                let peers: Vec<_> = (0..4).map(|_| socket(ip).0).collect();
+                let mut want = Vec::new();
+                // A full-size train, singles of other senders around it, a
+                // short last segment, small trains, the largest datagram.
+                want.extend(train(&peers[0], a, 20, 1200, 1200, 1));
+                want.extend(train(&peers[1], a, 1, 60, 60, 2));
+                want.extend(train(&peers[2], a, 9, 1400, 33, 3));
+                want.extend(train(&peers[1], a, 1, MAX_DATAGRAM_LEN, MAX_DATAGRAM_LEN, 4));
+                want.extend(train(&peers[3], a, 8, 61, 61, 5));
+                want.extend(train(&peers[3], a, 2, 61, 1, 6));
+                want.extend(train(&peers[0], a, 1, 900, 900, 7));
+                settle(&s, bytes(&want));
+                assert_eq!(want.len(), 42);
+                assert_eq!(rx.fill(&s).unwrap(), want.len());
+                assert!(rx.drained());
+                for (i, (from, d)) in want.iter().enumerate() {
+                    let (f, got) = rx.item_mut(i).unwrap();
+                    assert_eq!((f, &*got), (*from, &d[..]), "datagram {i}");
+                    got.fill(0xEE);
+                }
+                assert!(rx.item_mut(want.len()).is_none());
+                assert_eq!(rx.stats.syscalls, 1);
+                assert_eq!(rx.stats.packets, 42);
+                assert_eq!((rx.stats.gro_trains, rx.stats.gro_segments), (4, 39));
+                // The headers are as good as new: the same again.
+                for round in 0..3 {
+                    let mut want = train(&peers[2], a, 30, 1000, 999, round);
+                    want.extend(train(&peers[1], a, 1, 48, 48, round));
+                    check(read(&mut rx, &s, want.len()), want);
+                }
+                assert_eq!(rx.stats.unsplit, 0);
+            }
+        }
+
+        /// A train holds more than a batch: the batch stays at 64, the rest
+        /// comes with the next calls, without a system call.
+        #[test]
+        fn a_batch_never_exceeds_its_limit_and_nothing_is_lost() {
+            let (s, a, mut rx) = gro_socket("127.0.0.1");
+            let (p, _) = socket("127.0.0.1");
+            let (q, _) = socket("127.0.0.1");
+            let mut want = Vec::new();
+            for tag in 0..5 {
+                want.extend(train(&p, a, 37, 1200, 700, tag));
+                want.extend(train(&q, a, 1, 100, 100, tag));
+            }
+            settle(&s, bytes(&want));
+            let mut got = Vec::new();
+            let mut sizes = Vec::new();
+            loop {
+                let n = rx.fill(&s).unwrap();
+                sizes.push(n);
+                for i in 0..n {
+                    let (from, d) = rx.item_mut(i).unwrap();
+                    got.push((from, d.to_vec()));
+                }
+                if rx.drained() {
+                    break;
+                }
+            }
+            assert_eq!(sizes, [64, 64, 62]);
+            check(got, want);
+            assert_eq!(rx.stats.syscalls, 1);
+            assert_eq!(rx.stats.packets, 190);
+            assert_eq!((rx.stats.gro_trains, rx.stats.gro_segments), (5, 185));
+        }
+
+        /// The kernel's largest: 64 segments, and as many bytes as a UDP
+        /// packet has.
+        #[test]
+        fn the_largest_trains_fit() {
+            let (s, a, mut rx) = gro_socket("127.0.0.1");
+            let (p, _) = socket("127.0.0.1");
+            let n = GSO_MAX_BYTES / MAX_DATAGRAM_LEN;
+            let last = GSO_MAX_BYTES - n * MAX_DATAGRAM_LEN;
+            // A device counts the link header too: the first of these is
+            // over its limit and cut up on the way out. The others arrive
+            // whole.
+            for (count, seg, last, whole) in [
+                (n + 1, MAX_DATAGRAM_LEN, last, 0),
+                (n, MAX_DATAGRAM_LEN, MAX_DATAGRAM_LEN, 1),
+                (64, 1023, 1023, 1),
+                (64, 1, 1, 1),
+            ] {
+                let before = rx.stats.gro_trains;
+                let want = train(&p, a, count, seg, last, count as u8);
+                check(read(&mut rx, &s, want.len()), want);
+                assert_eq!(rx.stats.gro_trains - before, whole, "{count} x {seg}");
+            }
+        }
+
+        #[test]
+        fn a_connected_socket_takes_trains() {
+            let (s, a, mut rx) = gro_socket("127.0.0.1");
+            let (p, pa) = socket("127.0.0.1");
+            s.connect(pa).unwrap();
+            let want = train(&p, a, 48, 1200, 1200, 1);
+            check(read(&mut rx, &s, 48), want);
+            assert_eq!((rx.stats.gro_trains, rx.stats.packets), (1, 48));
+            // An error report on the socket passes through and leaves the
+            // batch in order.
+            drop(p);
+            s.send(b"nobody there").unwrap();
+            let t0 = std::time::Instant::now();
+            let e = loop {
+                match rx.fill(&s) {
+                    Ok(n) => assert_eq!(n, 0),
+                    Err(e) => break e,
+                }
+                assert!(t0.elapsed().as_secs() < 5);
+            };
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+            assert!(!rx.drained());
+            let p = mio::net::UdpSocket::bind(pa).unwrap();
+            let want = train(&p, a, 48, 1200, 1200, 2);
+            check(read(&mut rx, &s, 48), want);
+        }
+
+        /// Without the option (an older kernel, or turned off) the same
+        /// trains arrive as datagrams, one per message.
+        #[test]
+        fn without_gro_the_kernel_takes_trains_apart() {
+            let (s, a) = socket("127.0.0.1");
+            let mut rx = Box::new(RecvBatch::new());
+            let (p, _) = socket("127.0.0.1");
+            let mut want = train(&p, a, 48, 1200, 700, 1);
+            want.extend(train(&p, a, 48, 200, 200, 2));
+            check(read(&mut rx, &s, 96), want);
+            assert!(!rx.gro() && !rx.has_trains());
+            assert_eq!((rx.stats.gro_trains, rx.stats.gro_segments), (0, 0));
+        }
+
+        /// A socket that does not know `UDP_GRO` (here: not a UDP socket)
+        /// is refused, and the batch goes on as before.
+        #[test]
+        fn a_refused_option_leaves_the_batch_plain() {
+            use std::os::fd::{FromRawFd, IntoRawFd};
+            let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            a.set_nonblocking(true).unwrap();
+            // SAFETY: an owned descriptor, given up by `a`.
+            let s = unsafe { mio::net::UdpSocket::from_raw_fd(a.into_raw_fd()) };
+            let mut rx = Box::new(RecvBatch::new());
+            assert!(!rx.enable_gro(&s));
+            assert!(!rx.gro());
+            assert!(rx.try_disable_gro(&s));
+            b.send(&[7; 100]).unwrap();
+            assert_eq!(rx.fill(&s).unwrap(), 1);
+            assert_eq!(rx.stats.packets, 1);
+            assert!(rx.drained());
+        }
+
+        /// What a plain receive did with a datagram that is none of ours.
+        #[test]
+        fn odd_datagrams_are_handled_as_without_gro() {
+            let mut seen = Vec::new();
+            for gro in [false, true] {
+                let (s, a) = socket("127.0.0.1");
+                let mut rx = Box::new(RecvBatch::new());
+                assert!(!gro || rx.enable_gro(&s));
+                let (p, _) = socket("127.0.0.1");
+                let mut want = train(&p, a, 1, 9000, 9000, 1);
+                want.extend(train(&p, a, 1, 0, 0, 2));
+                want.extend(train(&p, a, 5, 4000, 3000, 3));
+                want.extend(train(&p, a, 1, 500, 500, 4));
+                for d in &mut want {
+                    // Longer than any datagram of the protocol: cut.
+                    d.1.truncate(SLOT_BYTES);
+                }
+                let got = read(&mut rx, &s, want.len());
+                assert_eq!(got, want);
+                assert_eq!(rx.stats.packets, 8);
+                seen.push(got.into_iter().map(|d| d.1).collect::<Vec<_>>());
+            }
+            assert_eq!(seen[0], seen[1]);
+        }
+
+        /// Control data of an option somebody else set comes ahead of the
+        /// segment size and does not hide it; a single datagram that comes
+        /// with such data is still one datagram.
+        #[test]
+        fn other_control_messages_do_not_get_in_the_way() {
+            let (s, a, mut rx) = gro_socket("127.0.0.1");
+            opt(&s, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1);
+            let (p, _) = socket("127.0.0.1");
+            let mut want = train(&p, a, 30, 1100, 800, 1);
+            want.extend(train(&p, a, 1, 1100, 1100, 2));
+            want.extend(train(&p, a, 3, 40, 40, 3));
+            check(read(&mut rx, &s, 34), want);
+            assert_eq!((rx.stats.gro_trains, rx.stats.unsplit), (2, 0));
+        }
+
+        /// A train whose segment size was cut off cannot be taken apart: it
+        /// is dropped and counted, never passed on as one datagram, and the
+        /// messages around it are not affected.
+        #[test]
+        fn a_train_without_its_segment_size_is_dropped_and_counted() {
+            // No room at all, a header without its value, half the value.
+            for room in [0, 16, 18] {
+                let (s, a, mut rx) = gro_socket("127.0.0.1");
+                let (p, _) = socket("127.0.0.1");
+                rx.set_control_room(room);
+                let mut want = train(&p, a, 1, 300, 300, 1);
+                let lost = train(&p, a, 10, 1000, 1000, 2);
+                // Short enough to pass for one datagram.
+                let lost2 = train(&p, a, 4, 100, 100, 3);
+                want.extend(train(&p, a, 1, 400, 400, 4));
+                settle(&s, bytes(&want) + bytes(&lost) + bytes(&lost2));
+                assert_eq!(read(&mut rx, &s, 2), want, "room {room}");
+                assert_eq!((rx.stats.unsplit, rx.stats.packets), (2, 2));
+                // Nothing but such trains: not taken for an empty queue.
+                let t = train(&p, a, 10, 1000, 1000, 5);
+                settle(&s, bytes(&t));
+                assert_eq!(rx.fill(&s).unwrap(), 0);
+                assert_eq!(rx.stats.unsplit, 3);
+                rx.set_control_room(64);
+                let want = train(&p, a, 10, 1000, 1000, 6);
+                check(read(&mut rx, &s, 10), want);
+            }
+        }
+
+        /// GRO goes off only when that loses nothing.
+        #[test]
+        fn gro_is_turned_off_only_while_nothing_is_queued() {
+            let (s, a, mut rx) = gro_socket("127.0.0.1");
+            let (p, _) = socket("127.0.0.1");
+            assert!(!rx.try_disable_gro(&s), "the queue has not been looked at");
+            assert_eq!(rx.fill(&s).unwrap(), 0);
+            // A train slips in after the read that found the queue empty.
+            let want = train(&p, a, 70 - 32, 1000, 500, 1);
+            settle(&s, bytes(&want));
+            assert!(!rx.try_disable_gro(&s));
+            assert!(rx.gro());
+            check(read(&mut rx, &s, want.len()), want);
+            assert_eq!(rx.stats.gro_trains, 1);
+            assert!(rx.try_disable_gro(&s));
+            assert!(!rx.gro());
+            let want = train(&p, a, 48, 1200, 1200, 2);
+            check(read(&mut rx, &s, 48), want);
+            assert_eq!(rx.stats.gro_trains, 1);
+            // And on again.
+            assert!(rx.enable_gro(&s));
+            let want = train(&p, a, 48, 1200, 1200, 3);
+            check(read(&mut rx, &s, 48), want);
+            assert_eq!(rx.stats.gro_trains, 2);
+        }
+
+        /// The batch may move, to another thread too, with datagrams in it.
+        #[test]
+        fn a_batch_moves_with_what_it_holds() {
+            let (s, a, mut rx) = gro_socket("127.0.0.1");
+            let (p, _) = socket("127.0.0.1");
+            let mut want = train(&p, a, 60, 1000, 1000, 1);
+            want.extend(train(&p, a, 60, 1000, 1000, 2));
+            settle(&s, bytes(&want));
+            assert_eq!(rx.fill(&s).unwrap(), 64);
+            let moved = std::thread::spawn(move || {
+                let mut rx: RecvBatch = *rx;
+                let mut got = Vec::new();
+                for i in 0..64 {
+                    let (from, d) = rx.item_mut(i).unwrap();
+                    got.push((from, d.to_vec()));
+                }
+                got.extend(read(&mut rx, &s, 56));
+                got
+            });
+            assert_eq!(moved.join().unwrap(), want);
+        }
+
+        /// Pages of `rx`'s slots that are resident, by slot.
+        fn resident(rx: &RecvBatch) -> usize {
+            let (base, len) = rx.slots();
+            // SAFETY: sysconf reads a constant.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let mut map = vec![0u8; len.div_ceil(page)];
+            // SAFETY: `base` is the page-aligned start of a live mapping of
+            // `len` bytes and `map` has a byte for each of its pages.
+            let rc = unsafe { libc::mincore(base.cast_mut().cast(), len, map.as_mut_ptr().cast()) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            map.iter().filter(|&&b| b & 1 != 0).count() * page
+        }
+
+        /// Datagrams that come alone cost a page per slot; trains, in the
+        /// long run, eight slots.
+        #[test]
+        fn resident_memory_stays_bounded() {
+            let (s, a, mut rx) = gro_socket("127.0.0.1");
+            let (p, _) = socket("127.0.0.1");
+            // SAFETY: sysconf reads a constant.
+            if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+                println!("skipped: written for 4 KiB pages");
+                return;
+            }
+            let singles = |rx: &mut RecvBatch, n: usize| {
+                let want: Vec<_> = (0..n).flat_map(|i| train(&p, a, 1, 1500, 1500, i as u8)).collect();
+                settle(&s, bytes(&want));
+                let before = rx.stats.syscalls;
+                check(read(rx, &s, n), want);
+                rx.stats.syscalls - before
+            };
+            assert_eq!(resident(&rx), 0);
+            assert_eq!(singles(&mut rx, 63), 1);
+            assert!(resident(&rx) <= 63 * 4096, "{}", resident(&rx));
+            // Sixty trains at once touch as many slots...
+            let want: Vec<_> = (0..60).flat_map(|i| train(&p, a, 48, 1200, 1200, i)).collect();
+            settle(&s, bytes(&want));
+            check(read(&mut rx, &s, want.len()), want);
+            assert_eq!(rx.stats.gro_trains, 60);
+            // ...and the next call gives back all but eight.
+            assert_eq!(rx.fill(&s).unwrap(), 0);
+            assert!(resident(&rx) <= 8 * (64 + 4) * 1024, "{}", resident(&rx));
+            // While trains arrive only those eight are offered.
+            for i in 0..20 {
+                let want: Vec<_> = (0..20).flat_map(|k| train(&p, a, 40, 1200, 1200, i + k)).collect();
+                settle(&s, bytes(&want));
+                let before = rx.stats.syscalls;
+                check(read(&mut rx, &s, want.len()), want);
+                assert_eq!(rx.stats.syscalls - before, 3);
+            }
+            assert!(resident(&rx) <= 8 * (64 + 4) * 1024, "{}", resident(&rx));
+            // When they have stopped for a while, all 64 are again.
+            assert_eq!(singles(&mut rx, 60), 8);
+            for _ in 0..64 {
+                rx.fill(&s).unwrap();
+            }
+            assert_eq!(singles(&mut rx, 60), 1);
         }
     }
 }

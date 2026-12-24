@@ -464,6 +464,9 @@ struct ShardShared {
     /// The kernel steers (Linux); otherwise every datagram reaches
     /// whichever socket the OS picks and the engines forward.
     kernel: bool,
+    /// Trains crossed shards: every engine turns `UDP_GRO` off (see
+    /// [`EngineConfig::gro`]).
+    gro_off: AtomicBool,
     config: EngineConfig,
     mailboxes: Box<[ShardMailbox]>,
     seats: Mutex<Vec<Option<ShardSeat>>>,
@@ -594,6 +597,7 @@ impl ShardGroup {
         Ok(Self(Arc::new(ShardShared {
             local_addr,
             kernel,
+            gro_off: AtomicBool::new(false),
             config,
             mailboxes: mailboxes.into_boxed_slice(),
             seats: Mutex::new(seats),
@@ -655,6 +659,7 @@ impl ShardGroup {
             forwarded: 0,
             received: 0,
             dropped: 0,
+            strays: 0,
         });
         Engine::from_socket(
             registry,
@@ -680,9 +685,23 @@ struct ShardLink {
     forwarded: u64,
     received: u64,
     dropped: u64,
+    /// Datagrams of existing sessions among those read for other shards.
+    strays: u64,
 }
 
 impl ShardLink {
+    /// After a batch with trains in it, before which `strays` was `before`:
+    /// if the kernel steers datagrams and still some were for other shards,
+    /// it built trains across shards. Asks the whole group to stop taking
+    /// trains: which of its sockets the kernel consults when it builds one
+    /// is a matter of the sender's address, not of this shard. (Hellos do
+    /// not count, or one burst of joins would end it for everybody.)
+    fn check_trains(&self, before: u64) {
+        if self.strays != before && self.group.kernel {
+            self.group.gro_off.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// The shard a datagram must go to, when it is not this one: the
     /// rule of [`batch::attach_conn_id_steering`].
     #[inline]
@@ -700,6 +719,7 @@ impl ShardLink {
     }
 
     fn forward(&mut self, to: usize, from: SocketAddr, data: &[u8]) {
+        self.strays += u64::from(data.get(4..8) != Some(&[0; 4]));
         let b = &mut self.out[to];
         b.items.push((from, b.data.len() as u32, data.len() as u16));
         b.data.extend_from_slice(data);
@@ -949,6 +969,19 @@ pub struct EngineConfig {
     /// socket for that minute. A destination that fails for a plain
     /// datagram as well is not counted against GSO.
     pub gso: bool,
+    /// Take trains from the kernel whole (`UDP_GRO`, Linux 5.0+): datagrams
+    /// of one sender that a GSO send or the network card's receive path put
+    /// together cross into the engine in one copy and are taken apart here.
+    /// Every datagram is then handled as if it had come alone, and the
+    /// limits on what one pass reads still count datagrams. Default true;
+    /// ignored where the kernel lacks it.
+    ///
+    /// In a [`ShardGroup`] that the kernel steers, trains the kernel builds
+    /// from datagrams for different shards (one peer socket with sessions
+    /// on several of them, through a network card) would arrive at one
+    /// shard and take the detour through its forwarding. The first such
+    /// train turns this off for the whole group, for good.
+    pub gro: bool,
     /// Most new sessions a listener sets up per [`Engine::service`] call.
     /// Further ClientHellos wait in a bounded queue and are taken up on the
     /// following turns, after that turn's media. Default 8; `u32::MAX`
@@ -1014,6 +1047,7 @@ impl Default for EngineConfig {
         Self {
             reuse_port: false,
             gso: true,
+            gro: true,
             handshakes_per_turn: 8,
             handshake_budget_us: 250,
             handshake_queue: 1_024,
@@ -1052,6 +1086,12 @@ pub struct EngineStats {
     /// lacks them, when turned off, and for a minute after more hosts
     /// refused trains than the engine tracks one by one.
     pub gso_active: bool,
+    /// Trains of two or more datagrams the kernel delivered whole.
+    pub gro_trains: u64,
+    /// Datagrams that arrived in them (`recv_packets` counts these too).
+    pub gro_segments: u64,
+    /// True while the kernel may deliver trains (see [`EngineConfig::gro`]).
+    pub gro_active: bool,
     /// Listener sessions created from a ClientHello.
     pub hello_accepted: u64,
     /// `service` calls that ended with handshake work left for the next
@@ -1248,6 +1288,10 @@ impl Engine {
         let mut sender = Box::new(batch::Sender::new());
         #[cfg(any(target_os = "linux", target_os = "android"))]
         sender.set_gso(config.gso && batch::Sender::probe_gso(&sock));
+        let mut rx_batch = Box::new(batch::RecvBatch::new());
+        if config.gro {
+            rx_batch.enable_gro(&sock);
+        }
 
         Ok(Self {
             epoch: Instant::now(),
@@ -1286,7 +1330,7 @@ impl Engine {
             rx_ready: true,
             rx_gated: false,
             turns: 0,
-            rx_batch: Some(Box::new(batch::RecvBatch::new())),
+            rx_batch: Some(rx_batch),
             // A shard looks into its mailbox on its first turn.
             shard_again: shard.is_some(),
             send_error: None,
@@ -1374,6 +1418,9 @@ impl Engine {
             gso_segments: tx.gso_segments,
             gso_rejects: tx.gso_rejects,
             gso_active: self.sender.gso(),
+            gro_trains: rx.gro_trains,
+            gro_segments: rx.gro_segments,
+            gro_active: self.rx_batch.as_ref().is_some_and(|r| r.gro()),
             hello_accepted: self.hello_stats.accepted,
             hello_deferred: self.hello_stats.deferred,
             hello_offloaded: self.hello_stats.offloaded,
@@ -2671,9 +2718,11 @@ impl Engine {
         pass_result(failed, &mut self.send_error)
     }
 
-    /// One receive call per readable burst: it is repeated only while
-    /// batches come back full (Linux `recvmmsg(64)`; one datagram per call
-    /// elsewhere), up to `MAX_READ_PER_PASS` datagrams.
+    /// One receive call per readable burst: it is repeated only while the
+    /// kernel fills every message offered (Linux `recvmmsg`; one datagram
+    /// per call elsewhere), up to `MAX_READ_PER_PASS` datagrams. What a
+    /// train holds beyond that is kept for the next pass, like what is left
+    /// in the socket.
     fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
         let Some(mut rx) = self.rx_batch.take() else {
             return Ok(());
@@ -2688,13 +2737,19 @@ impl Engine {
                     break;
                 }
                 Ok(n) => {
+                    let strays = self.shard.as_ref().map_or(0, |l| l.strays);
                     for i in 0..n {
                         if let Some((from, slice)) = rx.item_mut(i) {
                             self.handle_incoming_dgram(now_us, from, slice);
                         }
                     }
+                    if rx.has_trains() {
+                        if let Some(link) = self.shard.as_ref() {
+                            link.check_trains(strays);
+                        }
+                    }
                     total += n;
-                    if n < batch::RecvBatch::CAP {
+                    if rx.drained() {
                         drained = true;
                         break;
                     }
@@ -2709,6 +2764,9 @@ impl Engine {
         // the socket stays marked readable until a read comes back short.
         self.rx_ready = !drained;
         self.read_again = !drained && res.is_ok();
+        if rx.gro() && self.shard.as_ref().is_some_and(|l| l.group.gro_off.load(Ordering::Relaxed)) {
+            rx.try_disable_gro(&self.sock);
+        }
         self.rx_batch = Some(rx);
         if let Some(link) = self.shard.as_mut() {
             if link.dirty {
