@@ -150,8 +150,17 @@ struct SlotEntry {
     hybrid_kp: Option<Box<HybridKeypair>>,
     /// Cached server `(x25519_pub, mlkem768_ct)` for idempotent ServerHello replies.
     server_pqc: Option<([u8; 32], Box<[u8; MLKEM768_CT_LEN]>)>,
-    session: Option<Session>,
+    /// Boxed: a slot is about 200 bytes, so growing or scanning the slot
+    /// table does not move or touch 2.8 KB of session state per entry.
+    session: Option<Box<Session>>,
+    /// When this session wants a turn: `Some(0)` is "on the next pass".
     due: Option<u64>,
+    /// The key of this slot's entry in `Engine::deadlines`, if it has one.
+    /// It equals `due` for a future deadline; while the slot is due at once
+    /// (or being served) it may still hold the previous deadline.
+    in_tree: Option<u64>,
+    /// An entry for this slot is in `Engine::due_now` (at most one).
+    in_now: bool,
     queued: bool,
     sent: u64,
     dropped: u64,
@@ -173,6 +182,8 @@ impl SlotEntry {
             server_pqc: None,
             session: None,
             due: None,
+            in_tree: None,
+            in_now: false,
             queued: false,
             sent: 0,
             dropped: 0,
@@ -226,7 +237,14 @@ pub struct Engine {
     hello_stats: HelloStats,
     accepted: VecDeque<u32>,
     ready: VecDeque<usize>,
+    /// Future deadlines, `(due, slot)`: one entry per slot at most.
     deadlines: BTreeSet<(u64, usize)>,
+    /// Slots that asked for a turn on the next pass, in arrival order.
+    /// "Run me now" is the common request (a datagram arrived, a unit was
+    /// queued), so it costs a flag and a push instead of tree operations.
+    due_now: VecDeque<usize>,
+    /// Slots in `due_now` whose `due` is still `Some(0)`.
+    due_now_live: usize,
     work: VecDeque<usize>,
     outbox: batch::Outbox,
     sender: Box<batch::Sender>,
@@ -1027,6 +1045,8 @@ impl Engine {
             accepted: VecDeque::new(),
             ready: VecDeque::new(),
             deadlines: BTreeSet::new(),
+            due_now: VecDeque::new(),
+            due_now_live: 0,
             work: VecDeque::new(),
             outbox: batch::Outbox::new(),
             sender,
@@ -1184,7 +1204,7 @@ impl Engine {
         let (slot_idx, conn_id) = self.alloc_slot(peer);
         cfg.local_conn_id = conn_id;
         cfg.peer_conn_id = 0;
-        let mut sess = Session::new(cfg);
+        let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, peer, now_us);
         sess.warm_up();
         let use_pqc = sess.config().crypto.is_none();
@@ -1257,7 +1277,7 @@ impl Engine {
         let conn_id = override_local_id.unwrap_or(auto_id);
         cfg.local_conn_id = conn_id;
         let peer_id = cfg.peer_conn_id;
-        let mut sess = Session::new(cfg);
+        let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, peer, now_us);
         sess.warm_up();
         let entry = &mut self.slots[slot_idx];
@@ -1407,7 +1427,7 @@ impl Engine {
     pub fn is_encrypted(&self, conn_id: u32) -> bool {
         self.slot_of(conn_id)
             .and_then(|idx| self.slots[idx].session.as_ref())
-            .is_some_and(Session::is_encrypted)
+            .is_some_and(|s| s.is_encrypted())
     }
 
     /// Pops newly accepted listener session IDs.
@@ -1417,15 +1437,67 @@ impl Engine {
 
     fn schedule(&mut self, idx: usize, due: Option<u64>) {
         let e = &mut self.slots[idx];
-        if e.due == due {
+        if e.due == due && (due.is_some() || e.in_tree.is_none()) {
             return;
         }
-        if let Some(old) = e.due {
-            self.deadlines.remove(&(old, idx));
+        if e.due == Some(0) {
+            self.due_now_live -= 1;
         }
         e.due = due;
-        if let Some(d) = due {
-            self.deadlines.insert((d, idx));
+        match due {
+            Some(0) => {
+                // The slot's future deadline stays in the tree for now: the
+                // turn it is about to get ends with a new deadline, which
+                // replaces it then (or matches it, and nothing is done).
+                self.due_now_live += 1;
+                if !e.in_now {
+                    e.in_now = true;
+                    self.due_now.push_back(idx);
+                }
+            }
+            Some(d) => {
+                if e.in_tree != Some(d) {
+                    if let Some(old) = e.in_tree.replace(d) {
+                        self.deadlines.remove(&(old, idx));
+                    }
+                    self.deadlines.insert((d, idx));
+                }
+            }
+            None => {
+                if let Some(old) = e.in_tree.take() {
+                    self.deadlines.remove(&(old, idx));
+                }
+            }
+        }
+    }
+
+    /// Moves every session that is due at `now` onto `work`: first those
+    /// that asked for a turn since the last pass, in the order they asked,
+    /// then those whose deadline has passed. A session that asks again
+    /// while it is being served waits for the next pass.
+    fn collect_due(&mut self, now: u64) {
+        while let Some(idx) = self.due_now.pop_front() {
+            let e = &mut self.slots[idx];
+            e.in_now = false;
+            // Otherwise it was rescheduled or removed in the meantime.
+            if e.due == Some(0) {
+                e.due = None;
+                self.due_now_live -= 1;
+                self.work.push_back(idx);
+            }
+        }
+        while let Some(&(due, idx)) = self.deadlines.first() {
+            if due > now {
+                break;
+            }
+            self.deadlines.pop_first();
+            let e = &mut self.slots[idx];
+            e.in_tree = None;
+            // Otherwise this was the old deadline of a slot collected above.
+            if e.due == Some(due) {
+                e.due = None;
+                self.work.push_back(idx);
+            }
         }
     }
 
@@ -1450,7 +1522,7 @@ impl Engine {
         self.slots[self.slot_of(conn_id)?]
             .session
             .as_ref()
-            .map(Session::latency_us)
+            .map(|s| s.latency_us())
     }
 
     pub fn add_path(&mut self, conn_id: u32, path_id: u8, peer: SocketAddr) -> bool {
@@ -1859,7 +1931,7 @@ impl Engine {
             self.queue_hello(now_us, from, &buf);
             None
         };
-        let mut sess = Session::new(cfg);
+        let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, from, now_us);
         sess.warm_up();
         let e = &mut self.slots[idx];
@@ -2179,14 +2251,7 @@ impl Engine {
         if self.blocked || !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
         }
-        while let Some(&(due, idx)) = self.deadlines.first() {
-            if due > now_us {
-                break;
-            }
-            self.deadlines.pop_first();
-            self.slots[idx].due = None;
-            self.work.push_back(idx);
-        }
+        self.collect_due(now_us);
         while let Some(idx) = self.work.pop_front() {
             if !self.slots[idx].connected {
                 self.send_client_hello(idx, now_us);
@@ -2342,7 +2407,11 @@ impl Engine {
             return Some(Duration::ZERO);
         }
         let t = self.now_us(now);
-        let due = self.deadlines.first().map(|&(d, _)| d);
+        let due = if self.due_now_live != 0 {
+            Some(0)
+        } else {
+            self.deadlines.first().map(|&(d, _)| d)
+        };
         // Writable readiness wakes the poller. Bound the fallback retry rate
         // when an immediately sendable packet is behind a blocked batch.
         let due = if self.blocked {
@@ -2363,5 +2432,257 @@ impl Engine {
         stats.wire_dropped = e.dropped;
         stats.enqueue_rejected = e.rejected;
         Some(stats)
+    }
+}
+
+#[cfg(test)]
+mod timer_index_tests {
+    use super::*;
+
+    fn engine_with(n: usize) -> (mio::Poll, Engine, Vec<usize>) {
+        let poll = mio::Poll::new().unwrap();
+        let mut eng =
+            Engine::bind(poll.registry(), Token(0), "127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let cfg = SessionConfig {
+            ring_slots: 64,
+            ..SessionConfig::default()
+        };
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let slots = (0..n)
+            .map(|_| {
+                let id = eng.add_session(peer, cfg.clone(), None);
+                eng.slot_of(id).unwrap()
+            })
+            .collect();
+        (poll, eng, slots)
+    }
+
+    /// The earliest deadline the index reports, as `next_timeout` reads it.
+    fn head(eng: &Engine) -> Option<u64> {
+        if eng.due_now_live != 0 {
+            Some(0)
+        } else {
+            eng.deadlines.first().map(|&(d, _)| d)
+        }
+    }
+
+    /// Random schedules, removals and passes against a plain model (a map
+    /// of slot to deadline): every pass must collect exactly the slots the
+    /// model says are due, each once, requests for "now" in arrival order
+    /// first, and the reported next deadline must be the model's minimum.
+    #[test]
+    fn timer_index_matches_a_plain_model() {
+        let n = 48;
+        let (_poll, mut eng, slots) = engine_with(n);
+        let mut model: HashMap<usize, u64> = HashMap::new();
+        let mut asked: Vec<usize> = Vec::new(); // "now" requests, in order
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut now = 1_000u64;
+        let (mut passes, mut collected) = (0, 0);
+        for _ in 0..200_000 {
+            let idx = slots[(next() % n as u64) as usize];
+            match next() % 10 {
+                0..=3 => {
+                    eng.schedule(idx, Some(0));
+                    if model.insert(idx, 0) != Some(0) {
+                        asked.push(idx);
+                    }
+                }
+                4..=6 => {
+                    let d = now + 1 + next() % 300;
+                    eng.schedule(idx, Some(d));
+                    model.insert(idx, d);
+                    asked.retain(|&i| i != idx);
+                }
+                7 => {
+                    eng.schedule(idx, None);
+                    model.remove(&idx);
+                    asked.retain(|&i| i != idx);
+                }
+                _ => {
+                    now += next() % 120;
+                    eng.collect_due(now);
+                    let got: Vec<usize> = eng.work.drain(..).collect();
+                    let mut want: Vec<usize> = model
+                        .iter()
+                        .filter(|&(_, &d)| d <= now)
+                        .map(|(&i, _)| i)
+                        .collect();
+                    let mut sorted = got.clone();
+                    sorted.sort_unstable();
+                    want.sort_unstable();
+                    assert_eq!(sorted, want, "pass at {now}");
+                    // Requests for "now" come first (a slot that asked,
+                    // was rescheduled and asked again keeps its first place).
+                    let mut first: Vec<usize> = got[..asked.len()].to_vec();
+                    first.sort_unstable();
+                    asked.sort_unstable();
+                    assert_eq!(first, asked, "now-requests first");
+                    for i in &got {
+                        model.remove(i);
+                        // Serving leaves the slot without a deadline until
+                        // `refresh` schedules the next one.
+                        assert_eq!(eng.slots[*i].due, None);
+                    }
+                    asked.clear();
+                    passes += 1;
+                    collected += got.len();
+                    // A served slot asks for its next deadline (or none).
+                    for i in got {
+                        match next() % 4 {
+                            0 => eng.schedule(i, None),
+                            1 => {
+                                eng.schedule(i, Some(0));
+                                model.insert(i, 0);
+                                asked.push(i);
+                            }
+                            _ => {
+                                let d = now + 1 + next() % 300;
+                                eng.schedule(i, Some(d));
+                                model.insert(i, d);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(head(&eng), model.values().min().copied());
+            assert!(eng.deadlines.len() <= n && eng.due_now.len() <= n);
+        }
+        assert!(passes > 10_000 && collected > 50_000, "{passes} {collected}");
+        // Every tree entry belongs to a live deadline once all is settled.
+        eng.collect_due(u64::MAX);
+        for i in eng.work.drain(..).collect::<Vec<_>>() {
+            eng.schedule(i, None);
+        }
+        assert!(eng.deadlines.is_empty() && eng.due_now.is_empty());
+        assert_eq!(eng.due_now_live, 0);
+    }
+
+    /// The slot table moves when it grows and is scanned on rare paths:
+    /// keep an entry small, with the session behind a pointer.
+    #[test]
+    fn slot_entries_stay_small() {
+        let slot = std::mem::size_of::<SlotEntry>();
+        let session = std::mem::size_of::<Session>();
+        println!("SlotEntry {slot} bytes, Session {session} bytes");
+        assert!(slot <= 256, "SlotEntry is {slot} bytes");
+        assert!(session > 8 * slot);
+    }
+
+    /// A session that asks for another turn while it is being served gets
+    /// it on the next pass, not in the same one.
+    #[test]
+    fn asking_again_during_a_pass_waits_for_the_next_pass() {
+        let (_poll, mut eng, slots) = engine_with(3);
+        for &idx in &slots {
+            eng.schedule(idx, Some(0));
+        }
+        eng.collect_due(10);
+        let mut served = Vec::new();
+        while let Some(idx) = eng.work.pop_front() {
+            served.push(idx);
+            eng.schedule(idx, Some(0)); // standing backlog
+        }
+        assert_eq!(served, slots);
+        assert!(eng.work.is_empty());
+        assert_eq!(eng.due_now_live, 3);
+        eng.collect_due(10);
+        assert_eq!(eng.work.drain(..).collect::<Vec<_>>(), slots);
+    }
+
+    /// The index as it was before `due_now`: every request, "now"
+    /// included, goes through the tree. Kept as the yardstick for the
+    /// timing below.
+    fn plain_schedule(eng: &mut Engine, idx: usize, due: Option<u64>) {
+        let e = &mut eng.slots[idx];
+        if e.due == due {
+            return;
+        }
+        if let Some(old) = e.due {
+            eng.deadlines.remove(&(old, idx));
+        }
+        e.due = due;
+        if let Some(d) = due {
+            eng.deadlines.insert((d, idx));
+        }
+    }
+
+    fn plain_collect_due(eng: &mut Engine, now: u64) {
+        while let Some(&(due, idx)) = eng.deadlines.first() {
+            if due > now {
+                break;
+            }
+            eng.deadlines.pop_first();
+            eng.slots[idx].due = None;
+            eng.work.push_back(idx);
+        }
+    }
+
+    /// What one pass does to the index for each active session: marked due
+    /// at once (a datagram arrived or a unit was queued), collected, then
+    /// given its next deadline. `moves`: the deadline is a new one after
+    /// every turn (a pacing sender); otherwise it changes on one turn in
+    /// ten (a receiver between feedback ticks). Prints the cost of the
+    /// plain tree and of the index in use, measured alternately; run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing"]
+    fn timer_index_cost_per_session_pass() {
+        for moves in [true, false] {
+            for n in [256usize, 2_048, 16_384] {
+                let (_p1, mut plain, slots) = engine_with(n);
+                let (_p2, mut eng, slots2) = engine_with(n);
+                assert_eq!(slots, slots2);
+                for (k, &idx) in slots.iter().enumerate() {
+                    plain_schedule(&mut plain, idx, Some(1_000_000 + k as u64 * 7));
+                    eng.schedule(idx, Some(1_000_000 + k as u64 * 7));
+                }
+                let rounds = (2_000_000 / n).max(20) as u64;
+                let next_due = |now: u64, round: u64, idx: usize| {
+                    let tick = if moves { now } else { now - (round % 10) * 1_000 };
+                    tick + 20_000 + (idx as u64 * 37) % 4_096
+                };
+                let (mut best_plain, mut best) = (f64::MAX, f64::MAX);
+                for rep in 0..5u64 {
+                    let base = 2_000_000 + rep * rounds * 1_000;
+                    let t = Instant::now();
+                    for round in 0..rounds {
+                        let now = base + round * 1_000;
+                        for &idx in &slots {
+                            plain_schedule(&mut plain, idx, Some(0));
+                        }
+                        plain_collect_due(&mut plain, now);
+                        while let Some(idx) = plain.work.pop_front() {
+                            plain_schedule(&mut plain, idx, Some(next_due(now, round, idx)));
+                        }
+                    }
+                    let per = t.elapsed().as_nanos() as f64 / (rounds as usize * n) as f64;
+                    best_plain = best_plain.min(per);
+                    let t = Instant::now();
+                    for round in 0..rounds {
+                        let now = base + round * 1_000;
+                        for &idx in &slots {
+                            eng.schedule(idx, Some(0));
+                        }
+                        eng.collect_due(now);
+                        while let Some(idx) = eng.work.pop_front() {
+                            eng.schedule(idx, Some(next_due(now, round, idx)));
+                        }
+                    }
+                    let per = t.elapsed().as_nanos() as f64 / (rounds as usize * n) as f64;
+                    best = best.min(per);
+                }
+                println!(
+                    "timer index, {n} sessions, deadline {}: plain tree {best_plain:.1} ns, in use {best:.1} ns per session-pass",
+                    if moves { "moves every turn" } else { "moves 1 turn in 10" }
+                );
+            }
+        }
     }
 }

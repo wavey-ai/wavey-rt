@@ -628,6 +628,68 @@ fn run_deliver(args: &Args) {
     );
 }
 
+/// Cost of one `service` pass per active session with `sessions` live
+/// sessions in the engine: each round, 128 of them receive one small
+/// datagram, which marks them due at once. Unencrypted pre-established
+/// pairs, so the receive, the timer index and the session turn are what is
+/// timed (the sender's side is not).
+fn run_timers(args: &Args) {
+    let n: usize = args.get("sessions", 2_048);
+    let rounds: usize = args.get("rounds", 40);
+    let poll = Poll::new().unwrap();
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut rx = Engine::bind_with(poll.registry(), Token(1), any, &engine_cfg(args)).unwrap();
+    let mut tx = Engine::bind_with(poll.registry(), Token(2), any, &engine_cfg(args)).unwrap();
+    let cfg = SessionConfig {
+        ring_slots: 256,
+        delivery_mode: wavey_rt_core::DeliveryMode::Immediate,
+        fec_mode: FecMode::Off,
+        ..SessionConfig::default()
+    };
+    let mut worst_add = Duration::ZERO;
+    let pairs: Vec<(u32, u32)> = (0..n)
+        .map(|k| {
+            let tx_id = 0x4000_0000 + k as u32;
+            let mut c = cfg.clone();
+            c.peer_conn_id = tx_id;
+            let t = Instant::now();
+            let rx_id = rx.add_session(tx.local_addr(), c, None);
+            worst_add = worst_add.max(t.elapsed());
+            let mut c = cfg.clone();
+            c.peer_conn_id = rx_id;
+            (tx.add_session(rx.local_addr(), c, Some(tx_id)), rx_id)
+        })
+        .collect();
+    let unit = [0x42u8; 100];
+    let (mut ns, mut got, mut passes) = (0u128, 0u64, 0u64);
+    for round in 0..rounds {
+        for chunk in pairs.chunks(128) {
+            let now = Instant::now();
+            for &(tx_id, _) in chunk {
+                let _ = tx.send_unit(now, tx_id, round as u32, 0, 1, Priority::Ref, &unit);
+            }
+            let _ = tx.service(Instant::now());
+            let want = got + chunk.len() as u64;
+            let give_up = Instant::now() + Duration::from_millis(20);
+            while got < want && Instant::now() < give_up {
+                let now = Instant::now();
+                let t = Instant::now();
+                let _ = rx.service(now);
+                ns += t.elapsed().as_nanos();
+                passes += 1;
+                got += rx.drain_ready(now, 64, usize::MAX, |_, _, _| ()) as u64;
+                let _ = tx.service(Instant::now());
+            }
+        }
+    }
+    println!(
+        "TIMERS sessions={n} ns_per_session_pass={:.0} delivered={got} of {} passes={passes} worst_add_us={}",
+        ns as f64 / got.max(1) as f64,
+        n * rounds,
+        worst_add.as_micros()
+    );
+}
+
 /// CPU time the calling thread has used, in microseconds.
 #[cfg(unix)]
 fn thread_cpu_us() -> u64 {
@@ -724,6 +786,7 @@ fn main() {
         "storm" => run_storm(&args),
         "shards" => run_shards(&args),
         "deliver" => run_deliver(&args),
+        "timers" => run_timers(&args),
         _ => eprintln!("usage: engine_io_probe rx|tx|turns key=value ..."),
     }
 }
