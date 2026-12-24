@@ -24,6 +24,12 @@ mod linux {
     // SAFETY: `RecvBatch` exclusively owns its `slab`, `iovs`, `addrs`, and
     // `hdrs` and re-pins every internal raw pointer on every `fill()` call.
     unsafe impl Send for RecvBatch {}
+    // SAFETY: a shared `&RecvBatch` reaches plain data only (the `stats`
+    // counters). The raw pointers in `iovs` and `hdrs` are written and
+    // followed solely by `fill` and `item_mut`, which take `&mut self`, and
+    // there is no interior mutability, so threads holding `&RecvBatch`
+    // cannot race. Any new `&self` method must keep to that.
+    unsafe impl Sync for RecvBatch {}
 
     impl RecvBatch {
         pub fn new() -> Self {
@@ -149,6 +155,12 @@ mod linux {
     // syscall and none is read afterwards, so moving the value to another
     // thread cannot leave a pointer that is later dereferenced.
     unsafe impl Send for Sender {}
+    // SAFETY: a shared `&Sender` reaches plain data only (`gso()` and the
+    // `stats` counters). The raw pointers in `iovs` and `hdrs` are written
+    // and handed to the kernel solely by `build` and `submit`, which take
+    // `&mut self`, and there is no interior mutability, so threads holding
+    // `&Sender` cannot race. Any new `&self` method must keep to that.
+    unsafe impl Sync for Sender {}
     impl Sender {
         pub fn new() -> Self {
             Self {
@@ -977,6 +989,16 @@ impl Outbox {
         }
     }
 }
+
+/// The socket I/O types have the same auto traits on every target (the
+/// Linux ones hold raw pointers and get theirs from the impls above).
+const _: fn() = || {
+    fn send_and_sync<T: Send + Sync>() {}
+    send_and_sync::<RecvBatch>();
+    send_and_sync::<Sender>();
+    send_and_sync::<Outbox>();
+    send_and_sync::<Waiter>();
+};
 
 #[cfg(test)]
 mod tests {

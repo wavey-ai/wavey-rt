@@ -204,6 +204,12 @@ impl SlotEntry {
 
 /// Non-blocking single-threaded `wavey-rt` Engine managing a UDP socket and
 /// up to tens of thousands of concurrent sessions on one Mio loop.
+///
+/// `Engine` is `Send` and `Sync` on every platform: it can be built on one
+/// thread and moved to its I/O thread, and held in shared state. Everything
+/// that does work takes `&mut self`, so sharing one engine between threads
+/// means a lock around it; for parallelism use one engine per thread
+/// ([`ShardGroup`]).
 pub struct Engine {
     epoch: Instant,
     feistel: Feistel30,
@@ -875,6 +881,14 @@ fn open_socket(
 /// A hello the worker has held this long is taken back by the I/O thread
 /// when its caller retries (the pool is gone or far behind).
 const HELLO_WORKER_PATIENCE_US: u64 = 1_000_000;
+
+/// The same auto traits on every target (see `batch` for the socket types).
+const _: fn() = || {
+    fn send_and_sync<T: Send + Sync>() {}
+    send_and_sync::<Engine>();
+    send_and_sync::<HandshakeWorker>();
+    send_and_sync::<ShardGroup>();
+};
 
 /// Outbox owner of datagrams that belong to no session slot (handshakes).
 const NO_OWNER: usize = usize::MAX;
