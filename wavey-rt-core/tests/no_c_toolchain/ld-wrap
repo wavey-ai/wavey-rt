@@ -1,0 +1,30 @@
+#!/bin/sh
+# Linker for rustc on a machine with no C compiler: `rust-lld` (shipped in the
+# Rust toolchain), plus the two things a C compiler driver would have added to
+# the command line: the C runtime start files and the library search paths.
+#
+# rustc must call this with an `ld` command line, not a `cc` one. It infers
+# that from the linker's file name, so the per-target entry points next to
+# this file are called `ld.lld`.
+#
+#   LDW_LIBC  directory with Scrt1.o, crti.o, crtn.o, libc.so   (Debian: libc6-dev)
+#   LDW_GCC   directory with crtbeginS.o, crtendS.o, libgcc_s.so (Debian: libgcc-*-dev)
+#   LDW_DL    path of the target's dynamic loader
+set -e
+host=$(rustc -vV | sed -n 's/^host: //p')
+lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+shared=0
+for arg in "$@"; do
+  case "$arg" in
+    -shared) shared=1 ;;
+    @*) if grep -qx -- '-shared' "${arg#@}"; then shared=1; fi ;;
+  esac
+done
+if [ "$shared" = 1 ]; then
+  # A proc macro or other shared object: no program start file.
+  exec "$lld" -flavor gnu -L"$LDW_LIBC" -L"$LDW_GCC" \
+    "$LDW_LIBC/crti.o" "$LDW_GCC/crtbeginS.o" "$@" "$LDW_GCC/crtendS.o" "$LDW_LIBC/crtn.o"
+fi
+exec "$lld" -flavor gnu -dynamic-linker "$LDW_DL" -L"$LDW_LIBC" -L"$LDW_GCC" \
+  "$LDW_LIBC/Scrt1.o" "$LDW_LIBC/crti.o" "$LDW_GCC/crtbeginS.o" "$@" \
+  "$LDW_GCC/crtendS.o" "$LDW_LIBC/crtn.o"

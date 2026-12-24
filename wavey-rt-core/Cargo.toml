@@ -13,23 +13,11 @@ documentation = "https://docs.rs/wavey-rt-core"
 readme = "../README.md"
 description = "Sans-I/O broadcast-grade real-time video transport core (frame-native, SIMD sliding-window RLNC FEC + coded ARQ, 1-RTT crypto, multipath)"
 
-[features]
-default = ["fast-aead"]
-# Assembly AES-256-GCM (single pass, stitched AES+GHASH) for the per-packet
-# AEAD, chosen per target; output bytes are identical to the pure-Rust backend:
-#   x86_64                    -> ring (VAES + VPCLMULQDQ AVX2 path on Zen 3 and later)
-#   aarch64 (Linux and macOS) -> aws-lc-rs
-#   anything else             -> RustCrypto `aes-gcm` (as without this feature)
-# Both need a C compiler at build time (no cmake, no bindgen on these targets).
-# Build with `--no-default-features` for the pure-Rust backend everywhere.
-fast-aead = ["dep:ring", "dep:aws-lc-rs"]
-
 [dependencies]
 # Not with `zeroize`: that feature volatile-wipes a clone of the GHASH state on
-# every seal and open (6-12 ns per packet). `crypto.rs` wipes the cached key
-# once instead, when the session's keys drop.
+# every seal and open. `crypto.rs` wipes the cached key once instead, when the
+# session's keys drop.
 aes-gcm = "0.11"
-blake3 = "1"
 fips204 = "0.5"
 fips205 = "0.5"
 getrandom = "0.2"
@@ -45,9 +33,3 @@ zeroize = "1.4.1"
 # Independent FIPS 203 implementation (the one used before libcrux-ml-kem):
 # known-answer and interoperability cross-checks only.
 fips203 = "0.4"
-
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-ring = { version = "0.17.14", optional = true, default-features = false }
-
-[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))'.dependencies]
-aws-lc-rs = { version = "1.20", optional = true, default-features = false, features = ["aws-lc-sys"] }

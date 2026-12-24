@@ -8,27 +8,25 @@
 //!   over wire header AAD + payload with per-path nonce separation, cached
 //!   expanded key schedules, and authenticated preconfigured-key hellos.
 //!
-//! # AEAD backends
+//! # AEAD
 //!
-//! The per-packet AES-256-GCM runs on one of three interchangeable backends
-//! (same key, nonce, AAD and tag layout: the wire bytes are identical):
+//! The per-packet AES-256-GCM is this crate's own single-pass implementation
+//! in Rust (`core::arch` intrinsics: ARMv8 AES + PMULL on aarch64, AES-NI or
+//! VAES with (V)PCLMULQDQ on x86_64), chosen once per process by run-time CPU
+//! detection and a known-answer self-test, with RustCrypto `aes-gcm` as the
+//! portable fallback. Every kernel produces the bytes RustCrypto produces.
+//! See the `aead` module for the kernels and for the `WAVEY_RT_AEAD`
+//! override; [`aead_kernel`] names the one in use.
 //!
-//! | build                                             | backend                    |
-//! |---------------------------------------------------|----------------------------|
-//! | `fast-aead` (default), `x86_64`                   | `ring` (stitched AES-NI / VAES + VPCLMULQDQ assembly) |
-//! | `fast-aead` (default), `aarch64` Linux and macOS  | `aws-lc-rs` (stitched ARMv8 AES + PMULL assembly) for payloads of 768 B and more, `aes-gcm` below |
-//! | any other target, or `--no-default-features`      | RustCrypto `aes-gcm` (pure Rust, two passes)          |
-//!
-//! [`AEAD_BACKEND`] names the one compiled in.
+//! No C and no assembly is compiled into this crate or any of its
+//! dependencies; BLAKE3 is in-tree.
 //!
 //! # Handshake primitives
 //!
 //! - **ML-KEM-768** (FIPS 203): `libcrux-ml-kem`, formally verified, with AVX2
 //!   (x86_64) and NEON (aarch64) code selected at run time. Key generation and
 //!   encapsulation randomness comes straight from the OS CSPRNG.
-//! - **X25519**: `aws-lc-rs` where it is already linked for the AEAD (aarch64
-//!   Linux and macOS with `fast-aead`), `x25519-dalek` everywhere else (`ring`
-//!   cannot express the reusable secrets this API needs).
+//! - **X25519**: `x25519-dalek`.
 //!
 //! Both are byte-compatible with the previous `fips203` + `x25519-dalek`
 //! implementation and with the Blood port; the tests cross-check them.
@@ -41,404 +39,34 @@ use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
+mod aead;
+mod blake3;
+mod wipe;
+
+use wipe::wipe;
+
 /// AES-256-GCM authentication tag size in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
 
-/// Name of the AES-256-GCM backend compiled into this build:
-/// `"ring"`, `"aws-lc-rs"` or `"aes-gcm"` (pure Rust).
-pub const AEAD_BACKEND: &str = aead::NAME;
+/// The AES-256-GCM implementation compiled into this build: this crate's own
+/// Rust kernels with RustCrypto `aes-gcm` as the portable fallback. Which
+/// kernel runs is decided at run time: see [`aead_kernel`].
+pub const AEAD_BACKEND: &str = "wavey-rt-gcm";
 
-/// Overwrites every byte of `*slot` with zero (through `zeroize`, so the
-/// stores cannot be optimised away), so that an AEAD key (AES round keys and
-/// GHASH key powers) does not stay readable in freed memory. This runs once
-/// per session, when the last `SessionCrypto` clone drops; nothing is wiped
-/// per packet.
+/// Name of the AES-256-GCM kernel this process uses: on x86_64
+/// `"vaes-vpclmulqdq-avx2"` (AMD Zen 3, Intel Ice Lake and later),
+/// `"vaes-avx2"`, `"aesni-avx"` or `"aesni"`, on aarch64 `"neon-aes"`, or
+/// `"portable"` (RustCrypto `aes-gcm`) where none of those is supported by
+/// the CPU or passes its self-test.
 ///
-/// # Safety
-///
-/// The value in `slot` must never be used again in any way: not read, not
-/// called and not dropped. Call this only from `Drop::drop` of the type that
-/// owns `slot` (a `ManuallyDrop` field has no drop glue, so nothing touches the
-/// zeroed bytes afterwards). `T` must own no heap allocation or other
-/// resource, since its destructor is skipped.
-unsafe fn wipe_key<T>(slot: &mut std::mem::ManuallyDrop<T>) {
-    use std::mem::{size_of, ManuallyDrop, MaybeUninit};
-    // SAFETY: `slot` is a live, exclusive borrow of `size_of::<T>()` bytes;
-    // `MaybeUninit<u8>` has alignment 1 and admits any byte, padding
-    // included, and `slot` is not touched again while `bytes` is alive.
-    // Zeroing creates no value of type `T`, and the zeroed bytes are never
-    // interpreted as a `T` again (caller's contract), so it does not matter
-    // that all zeroes may be an invalid `T` (references, enum tags).
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            (slot as *mut ManuallyDrop<T>).cast::<MaybeUninit<u8>>(),
-            size_of::<T>(),
-        )
-    };
-    bytes.zeroize();
+/// The choice is made once, on first use, and can be forced with the
+/// environment variable `WAVEY_RT_AEAD=<name>` (ignored if the CPU cannot run
+/// that kernel or the kernel fails its self-test). One more kernel exists
+/// only behind that variable: `"neon-aes-eor3"`, `"neon-aes"` with the
+/// three-way XOR of FEAT_SHA3.
+pub fn aead_kernel() -> &'static str {
+    aead::selected().name()
 }
-
-/// Pure-Rust AES-256-GCM (RustCrypto `aes-gcm`): the fallback backend, and the
-/// reference the assembly backends are cross-checked against in the tests.
-#[cfg_attr(
-    all(
-        feature = "fast-aead",
-        any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
-        )
-    ),
-    allow(dead_code)
-)]
-mod aead_portable {
-    use super::AEAD_TAG_LEN;
-    use aes_gcm::aead::consts::U12;
-    use aes_gcm::aead::inout::InOutBuf;
-    use aes_gcm::aead::KeyInit;
-    use aes_gcm::aes::Aes256Enc;
-    use aes_gcm::{AeadInOut, AesGcm};
-    use std::mem::ManuallyDrop;
-
-    pub(super) const NAME: &str = "aes-gcm";
-
-    /// GCM only ever runs the block cipher forwards, so the key holds the
-    /// encryption schedule alone (`Aes256Gcm` also carries 240 B of decryption
-    /// round keys that are never read).
-    ///
-    /// Wiped once, when the key is dropped. `aes-gcm`'s own `zeroize` feature
-    /// is deliberately off: `aes-gcm` clones its GHASH state for every seal
-    /// and open, and with that feature each clone is volatile-wiped when it
-    /// drops, which costs 6-12 ns per packet (measured, Apple M4).
-    pub(super) struct Key(ManuallyDrop<AesGcm<Aes256Enc, U12>>);
-
-    impl Drop for Key {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is not used after this (it is `ManuallyDrop`,
-            // and `self` is being dropped); `AesGcm<Aes256Enc, _>` is plain
-            // inline data (round keys and GHASH key powers), no allocation.
-            unsafe { super::wipe_key(&mut self.0) }
-        }
-    }
-
-    impl Key {
-        pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self(ManuallyDrop::new(AesGcm::new(key.into())))
-        }
-
-        #[inline]
-        pub(super) fn seal(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            plain: &[u8],
-            out: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            let buf = InOutBuf::new(plain, out).expect("len match");
-            self.0
-                .encrypt_inout_detached(&nonce.into(), aad, buf)
-                .expect("AES-256-GCM encrypt")
-                .into()
-        }
-
-        #[inline]
-        pub(super) fn seal_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            self.0
-                .encrypt_inout_detached(&nonce.into(), aad, payload.into())
-                .expect("AES-256-GCM encrypt")
-                .into()
-        }
-
-        #[inline]
-        pub(super) fn open(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            cipher: &[u8],
-            out: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            let buf = InOutBuf::new(cipher, out).expect("len match");
-            self.0
-                .decrypt_inout_detached(&nonce.into(), aad, buf, &(*tag).into())
-                .is_ok()
-        }
-
-        #[inline]
-        pub(super) fn open_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            self.0
-                .decrypt_inout_detached(&nonce.into(), aad, payload.into(), &(*tag).into())
-                .is_ok()
-        }
-    }
-}
-
-/// `ring` AES-256-GCM for x86_64: one stitched AES-CTR + GHASH pass in
-/// assembly (AES-NI + PCLMULQDQ, or VAES + VPCLMULQDQ on AVX2 where the CPU has
-/// them, e.g. Zen 3). `ring` seals and opens in place only, so the out-of-place
-/// calls pay one `copy_from_slice` of the payload first.
-#[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
-mod aead_ring {
-    use super::AEAD_TAG_LEN;
-    use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
-    use std::mem::ManuallyDrop;
-
-    pub(super) const NAME: &str = "ring";
-
-    /// `ring` (0.17) neither wipes its AEAD keys on drop nor offers an API to
-    /// do so, so this wrapper overwrites the whole `LessSafeKey` (AES round
-    /// keys and GHASH key table, held inline) when it is dropped.
-    pub(super) struct Key(ManuallyDrop<LessSafeKey>);
-
-    impl Drop for Key {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is not used after this (it is `ManuallyDrop`,
-            // and `self` is being dropped). `LessSafeKey` has no `Drop` and
-            // owns no allocation: it is the inline key state plus a `&'static`
-            // to the algorithm descriptor, so skipping its destructor leaks
-            // nothing, and the zeroed reference is never read.
-            unsafe { super::wipe_key(&mut self.0) }
-        }
-    }
-
-    impl Key {
-        pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self(ManuallyDrop::new(LessSafeKey::new(
-                UnboundKey::new(&AES_256_GCM, key).expect("AES-256-GCM key"),
-            )))
-        }
-
-        #[inline]
-        pub(super) fn seal(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            plain: &[u8],
-            out: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            out.copy_from_slice(plain);
-            self.seal_in_place(nonce, aad, out)
-        }
-
-        #[inline]
-        pub(super) fn seal_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            let tag = self
-                .0
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    payload,
-                )
-                .expect("AES-256-GCM encrypt");
-            let mut t = [0u8; AEAD_TAG_LEN];
-            t.copy_from_slice(tag.as_ref());
-            t
-        }
-
-        #[inline]
-        pub(super) fn open(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            cipher: &[u8],
-            out: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            out.copy_from_slice(cipher);
-            self.open_in_place(nonce, aad, out, tag)
-        }
-
-        #[inline]
-        pub(super) fn open_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            self.0
-                .open_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    Tag::from(*tag),
-                    payload,
-                    0..,
-                )
-                .is_ok()
-        }
-    }
-}
-
-/// `aws-lc-rs` AES-256-GCM for aarch64: one stitched AES-CTR + GHASH pass in
-/// assembly (ARMv8 AES + PMULL), truly out of place for the slab <-> datagram
-/// calls (`seal_out_of_place_scatter` / `open_separate_gather`).
-///
-/// Its per-call fixed cost (the `EVP_AEAD` layer) is about 25 ns higher than
-/// the pure-Rust backend's, so it only wins on large payloads: measured on an
-/// Apple M4 it is 1.2x faster at 1316 B but 1.6-2x slower at 48-256 B, with the
-/// crossover between 640 and 1024 B. Payloads below [`FAST_MIN_LEN`] (feedback,
-/// audio, short tails) therefore stay on the pure-Rust backend; both produce
-/// the same bytes, so the split is invisible on the wire.
-#[cfg(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-))]
-mod aead_aws_lc {
-    use super::AEAD_TAG_LEN;
-    use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-
-    pub(super) const NAME: &str = "aws-lc-rs";
-
-    /// Smallest payload sealed / opened by aws-lc-rs; shorter ones use the
-    /// pure-Rust backend (see the module comment for the measurement).
-    pub(super) const FAST_MIN_LEN: usize = 768;
-
-    /// `LessSafeKey` owns a heap `EVP_AEAD_CTX`, which AWS-LC cleanses when
-    /// it is freed (`OPENSSL_free`); it is immutable and `Send + Sync`. The
-    /// pure-Rust key wipes itself on drop.
-    pub(super) struct Key {
-        pub(super) fast: LessSafeKey,
-        pub(super) small: super::aead_portable::Key,
-    }
-
-    impl Key {
-        pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self {
-                fast: LessSafeKey::new(
-                    UnboundKey::new(&AES_256_GCM, key).expect("AES-256-GCM key"),
-                ),
-                small: super::aead_portable::Key::new(key),
-            }
-        }
-
-        #[inline]
-        pub(super) fn seal(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            plain: &[u8],
-            out: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            if plain.len() < FAST_MIN_LEN {
-                return self.small.seal(nonce, aad, plain, out);
-            }
-            let mut tag = [0u8; AEAD_TAG_LEN];
-            self.fast
-                .seal_out_of_place_scatter(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    plain,
-                    out,
-                    &[],
-                    &mut tag,
-                )
-                .expect("AES-256-GCM encrypt");
-            tag
-        }
-
-        #[inline]
-        pub(super) fn seal_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-        ) -> [u8; AEAD_TAG_LEN] {
-            if payload.len() < FAST_MIN_LEN {
-                return self.small.seal_in_place(nonce, aad, payload);
-            }
-            let tag = self
-                .fast
-                .seal_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    payload,
-                )
-                .expect("AES-256-GCM encrypt");
-            let mut t = [0u8; AEAD_TAG_LEN];
-            t.copy_from_slice(tag.as_ref());
-            t
-        }
-
-        #[inline]
-        pub(super) fn open(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            cipher: &[u8],
-            out: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            if cipher.len() < FAST_MIN_LEN {
-                return self.small.open(nonce, aad, cipher, out, tag);
-            }
-            self.fast
-                .open_separate_gather(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    cipher,
-                    tag,
-                    out,
-                )
-                .is_ok()
-        }
-
-        #[inline]
-        pub(super) fn open_in_place(
-            &self,
-            nonce: [u8; 12],
-            aad: &[u8],
-            payload: &mut [u8],
-            tag: &[u8; AEAD_TAG_LEN],
-        ) -> bool {
-            if payload.len() < FAST_MIN_LEN {
-                return self.small.open_in_place(nonce, aad, payload, tag);
-            }
-            self.fast
-                .open_in_place_separate_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad),
-                    tag,
-                    payload,
-                )
-                .is_ok()
-        }
-    }
-}
-
-#[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
-use aead_ring as aead;
-
-#[cfg(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-))]
-use aead_aws_lc as aead;
-
-#[cfg(not(all(
-    feature = "fast-aead",
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
-    )
-)))]
-use aead_portable as aead;
 
 /// FIPS 203 ML-KEM-768 encapsulation (public) key length in bytes.
 pub const MLKEM768_EK_LEN: usize = 1184;
@@ -460,6 +88,13 @@ pub const SLH128S_SIG_LEN: usize = slh_dsa_sha2_128s::SIG_LEN;
 
 const HANDSHAKE_SIG_CTX: &[u8] = b"wavey-rt-v1-handshake";
 const IDENTITY_CERT_CTX: &[u8] = b"wavey-rt-v1-identity-cert";
+
+/// The program's key-derivation contexts, one per use (computed at compile time).
+const SESSION_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 aes256 session key");
+const HYBRID_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 x25519+mlkem768 aes256");
+const HELLO_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 hello confirmation");
+const TRANSCRIPT: blake3::DeriveKey =
+    blake3::DeriveKey::new("wavey-rt v1 ml-dsa-65 handshake transcript");
 
 /// Stateless retry cookie generator & verifier (shared across `SO_REUSEPORT` shards).
 #[derive(Clone)]
@@ -492,22 +127,27 @@ impl CookieKey {
 
     /// Computes a 32-byte stateless cookie for `(peer, client_pubkey, bucket)`.
     pub fn compute(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new_keyed(&self.secret);
+        // family || address || port || client key || bucket: one block of input.
+        let mut message = [0u8; 1 + 16 + 2 + 32 + 8];
+        let mut len = 0;
+        let mut put = |bytes: &[u8]| {
+            message[len..len + bytes.len()].copy_from_slice(bytes);
+            len += bytes.len();
+        };
         match peer {
             SocketAddr::V4(v4) => {
-                hasher.update(&[4]);
-                hasher.update(&v4.ip().octets());
-                hasher.update(&v4.port().to_be_bytes());
+                put(&[4]);
+                put(&v4.ip().octets());
             }
             SocketAddr::V6(v6) => {
-                hasher.update(&[6]);
-                hasher.update(&v6.ip().octets());
-                hasher.update(&v6.port().to_be_bytes());
+                put(&[6]);
+                put(&v6.ip().octets());
             }
         }
-        hasher.update(client_pubkey);
-        hasher.update(&bucket.to_be_bytes());
-        *hasher.finalize().as_bytes()
+        put(&peer.port().to_be_bytes());
+        put(client_pubkey);
+        put(&bucket.to_be_bytes());
+        blake3::keyed_hash(&self.secret, &message[..len])
     }
 
     /// Validates a cookie against the current or previous minute bucket without
@@ -537,16 +177,7 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.ct_eq(b).into()
 }
 
-/// X25519 on `x25519-dalek` (pure Rust): the default backend, and the
-/// reference the `aws-lc-rs` one is cross-checked against in the tests.
-#[cfg_attr(
-    all(
-        feature = "fast-aead",
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "macos")
-    ),
-    allow(dead_code)
-)]
+/// X25519 on `x25519-dalek` (pure Rust).
 mod xdh_dalek {
     use x25519_dalek::{PublicKey, StaticSecret};
     use zeroize::Zeroizing;
@@ -575,66 +206,6 @@ mod xdh_dalek {
     }
 }
 
-/// X25519 on `aws-lc-rs` (already linked for the AEAD on these targets):
-/// measured on an Apple M4, public-key derivation 4.5 us against 9.0 us and
-/// the shared secret 12.6 us against 20.8 us for `x25519-dalek`.
-#[cfg(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-))]
-mod xdh_aws_lc {
-    use aws_lc_rs::agreement::{agree, PrivateKey, UnparsedPublicKey, X25519};
-    use zeroize::Zeroizing;
-
-    /// Reusable X25519 private key (an `EVP_PKEY`, cleansed when freed).
-    pub(super) struct Secret(PrivateKey);
-
-    impl Secret {
-        /// Builds the secret from 32 raw bytes (clamped when used, RFC 7748)
-        /// and returns it with its public key.
-        pub(super) fn from_bytes(bytes: &[u8; 32]) -> (Self, [u8; 32]) {
-            let key = PrivateKey::from_private_key(&X25519, bytes).expect("X25519 private key");
-            let mut public = [0u8; 32];
-            public.copy_from_slice(
-                key.compute_public_key()
-                    .expect("X25519 public key")
-                    .as_ref(),
-            );
-            (Self(key), public)
-        }
-
-        /// X25519 shared secret, or `None` if it is all zero, i.e. `peer` is a
-        /// low-order point (RFC 7748 §6.1): AWS-LC's `X25519()` fails on an
-        /// all-zero output, the same condition as dalek's `was_contributory`.
-        pub(super) fn dh(&self, peer: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
-            agree(
-                &self.0,
-                UnparsedPublicKey::new(&X25519, &peer[..]),
-                (),
-                |shared| {
-                    let mut out = Zeroizing::new([0u8; 32]);
-                    out.copy_from_slice(shared);
-                    Ok(out)
-                },
-            )
-            .ok()
-        }
-    }
-}
-
-#[cfg(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-))]
-use xdh_aws_lc as xdh;
-
-#[cfg(not(all(
-    feature = "fast-aead",
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "macos")
-)))]
 use xdh_dalek as xdh;
 
 /// Fresh X25519 secret from the OS CSPRNG, with its public key.
@@ -746,13 +317,13 @@ impl EphemeralKeypair {
     ) -> Option<SessionCrypto> {
         let shared = self.secret.dh(peer_public)?;
 
-        let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 aes256 session key");
+        let mut h = SESSION_KEY.hasher();
         h.update(&shared[..]);
         if let Some(p) = psk {
             h.update(p);
         }
         let mut out = [0u8; 64];
-        h.finalize_xof().fill(&mut out);
+        h.finalize_into(&mut out);
 
         let (mut tx_key, mut rx_key) = ([0u8; 32], [0u8; 32]);
         if is_initiator {
@@ -908,7 +479,7 @@ fn derive_hybrid_aes256(
     psk: Option<&[u8]>,
     is_initiator: bool,
 ) -> SessionCrypto {
-    let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 x25519+mlkem768 aes256");
+    let mut h = HYBRID_KEY.hasher();
     h.update(x25519_ss);
     h.update(mlkem_ss);
     h.update(client_x25519);
@@ -919,7 +490,7 @@ fn derive_hybrid_aes256(
         h.update(p);
     }
     let mut out = [0u8; 64];
-    h.finalize_xof().fill(&mut out);
+    h.finalize_into(&mut out);
 
     let (mut tx_key, mut rx_key) = ([0u8; 32], [0u8; 32]);
     if is_initiator {
@@ -944,10 +515,10 @@ fn derive_hybrid_aes256(
 /// keys are wiped when the last clone drops. `Clone + Send + Sync`; any number
 /// of threads may seal and open through clones at once.
 ///
-/// The wipe covers every backend: the pure-Rust and `ring` key schedules and
-/// GHASH keys are overwritten by this crate (neither library does it in this
-/// configuration), AWS-LC cleanses its own context when it is freed, and the
-/// two hello keys are zeroized. Nothing is wiped per packet.
+/// When the last clone drops, every byte of that allocation is zero before it
+/// goes back to the allocator: the AES key schedules, the GHASH keys, the two
+/// hello keys, and the padding between and before them. Nothing is wiped per
+/// packet.
 #[derive(Clone)]
 pub struct SessionCrypto {
     keys: std::sync::Arc<SessionKeys>,
@@ -964,11 +535,54 @@ struct SessionKeys {
 
 impl Drop for SessionKeys {
     fn drop(&mut self) {
-        // The AEAD keys are wiped by their own `Drop` right after this: the
-        // pure-Rust and `ring` wrappers overwrite the key in place (neither
-        // library wipes it), and AWS-LC cleanses its context on free.
-        self.tx_hello.zeroize();
-        self.rx_hello.zeroize();
+        // The AEAD keys wipe themselves right after this.
+        wipe(&mut self.tx_hello);
+        wipe(&mut self.rx_hello);
+    }
+}
+
+impl SessionKeys {
+    /// Builds the keys inside the allocation they stay in.
+    ///
+    /// `Arc::new(SessionKeys { .. })` would build them on the stack and copy
+    /// the whole block into the heap: that leaves a second set of keys on the
+    /// stack, and it takes along the stale stack bytes in the block's padding
+    /// (there are 16 bytes of it between the reference counts and a 32-byte
+    /// aligned key table), which no destructor can reach. So the block starts
+    /// as zeroes and each field is written in place.
+    ///
+    /// Panics if this CPU does not support `kernel`.
+    fn build(kernel: aead::Kernel, tx: &[u8; 32], rx: &[u8; 32]) -> std::sync::Arc<Self> {
+        use std::mem::MaybeUninit;
+        let mut keys = std::sync::Arc::<Self>::new_zeroed();
+        let slot = std::sync::Arc::get_mut(&mut keys).expect("not shared yet");
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` points to the allocation's zeroed, exclusively borrowed
+        // `SessionKeys`; the projections are to four disjoint fields of it.
+        // `MaybeUninit<aead::Key>` has the layout of `aead::Key` and admits
+        // any bytes; all zeroes is a valid `[u8; 32]`.
+        let (tx_slot, rx_slot, tx_hello, rx_hello) = unsafe {
+            (
+                &mut *(&raw mut (*p).tx).cast::<MaybeUninit<aead::Key>>(),
+                &mut *(&raw mut (*p).rx).cast::<MaybeUninit<aead::Key>>(),
+                &mut (*p).tx_hello,
+                &mut (*p).rx_hello,
+            )
+        };
+        // Bind both configured directions to a distinct handshake context.
+        let mut both = [0u8; 64];
+        for (a, b, hello) in [(tx, rx, tx_hello), (rx, tx, rx_hello)] {
+            both[..32].copy_from_slice(a);
+            both[32..].copy_from_slice(b);
+            *hello = HELLO_KEY.derive(&both);
+        }
+        wipe(&mut both);
+        let built =
+            aead::Key::init(tx_slot, kernel, tx) && aead::Key::init(rx_slot, kernel, rx);
+        assert!(built, "the CPU does not support the AEAD kernel {}", kernel.name());
+        // SAFETY: all four fields are initialised: both `init`s returned
+        // `true`, and the hello keys are plain bytes.
+        unsafe { keys.assume_init() }
     }
 }
 
@@ -980,49 +594,33 @@ impl std::fmt::Debug for SessionCrypto {
 
 impl SessionCrypto {
     pub fn from_keys(mut tx_key: [u8; 32], mut rx_key: [u8; 32]) -> Self {
-        // Bind both configured directions to a distinct handshake context.
-        let hello = |a: &[u8; 32], b: &[u8; 32]| {
-            let mut hash = blake3::Hasher::new_derive_key("wavey-rt v1 hello confirmation");
-            hash.update(a).update(b);
-            *hash.finalize().as_bytes()
-        };
-        let tx_hello = hello(&tx_key, &rx_key);
-        let rx_hello = hello(&rx_key, &tx_key);
-        let tx = aead::Key::new(&tx_key);
-        let rx = aead::Key::new(&rx_key);
+        let keys = SessionKeys::build(aead::selected(), &tx_key, &rx_key);
         tx_key.zeroize();
         rx_key.zeroize();
-        Self {
-            keys: std::sync::Arc::new(SessionKeys {
-                tx,
-                rx,
-                tx_hello,
-                rx_hello,
-            }),
-        }
+        Self { keys }
     }
 
     /// Authenticate the canonical hello bytes (confirmation field zeroed).
     pub fn sign_hello(&self, message: &[u8]) -> [u8; 32] {
-        *blake3::keyed_hash(&self.keys.tx_hello, message).as_bytes()
+        blake3::keyed_hash(&self.keys.tx_hello, message)
     }
 
     pub fn verify_hello(&self, message: &[u8], tag: &[u8; 32]) -> bool {
-        let mut expected = *blake3::keyed_hash(&self.keys.rx_hello, message).as_bytes();
+        let mut expected = blake3::keyed_hash(&self.keys.rx_hello, message);
         let ok = constant_time_eq(&expected, tag);
         expected.zeroize();
         ok
     }
 
     #[inline]
-    fn make_nonce(conn_id: u32, seq: u32, pkt_type: u8, epoch: u8) -> [u8; 12] {
+    fn make_nonce(conn_id: u32, seq: u32, pkt_type: u8, aad: &[u8]) -> [u8; 12] {
         let mut n = [0u8; 12];
         n[0..4].copy_from_slice(&conn_id.to_be_bytes());
         n[4..8].copy_from_slice(&seq.to_be_bytes());
         n[8] = pkt_type;
-        n[9] = epoch;
-        n[10] = 0;
-        n[11] = 0;
+        // n[9], the key epoch, is always 0.
+        // Each authenticated media path has a separate nonce space.
+        n[10] = aad.get(1).copied().unwrap_or(0);
         n
     }
 
@@ -1041,8 +639,7 @@ impl SessionCrypto {
         out: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
         assert_eq!(plain.len(), out.len());
-        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
-        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
         self.keys.tx.seal(nonce_bytes, aad, plain, out)
     }
 
@@ -1057,19 +654,18 @@ impl SessionCrypto {
         aad: &[u8],
         payload: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
-        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
-        // Each authenticated media path has a separate nonce space.
-        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
         self.keys.tx.seal_in_place(nonce_bytes, aad, payload)
     }
 
     /// Decrypts `cipher` directly into `out` in a single pass (zero intermediate
     /// `copy_from_slice`) and authenticates `aad` and `tag`.
     ///
-    /// Returns `false` if authentication fails. `out` then never holds the
-    /// unauthenticated plaintext: depending on the backend it is left as it was
-    /// or zeroed, so pass a buffer whose previous contents are not needed (the
-    /// session passes a free slab slot).
+    /// Returns `false` if authentication fails. `out` is then all zeroes: it
+    /// never holds the unauthenticated plaintext, and it does not keep what
+    /// it held before the call either (decryption is one pass, so the output
+    /// is written before the tag is known and taken back if the tag is
+    /// wrong). `cipher`, the datagram, is never modified.
     ///
     /// Panics if `cipher` and `out` differ in length.
     #[inline]
@@ -1085,15 +681,14 @@ impl SessionCrypto {
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
         assert_eq!(cipher.len(), out.len());
-        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
-        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
         self.keys.rx.open(nonce_bytes, aad, cipher, out, tag)
     }
 
     /// Decrypts and authenticates `payload` in place against `aad` and `tag`.
     ///
-    /// Returns `false` if authentication fails; `payload` is then either the
-    /// untouched ciphertext or zeroed (backend-dependent), never unauthenticated
+    /// Returns `false` if authentication fails; `payload` is then the
+    /// ciphertext exactly as it was passed in, never unauthenticated
     /// plaintext, and the datagram must be dropped.
     #[inline]
     pub fn decrypt_in_place(
@@ -1105,9 +700,7 @@ impl SessionCrypto {
         payload: &mut [u8],
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
-        let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
-        // Each authenticated media path has a separate nonce space.
-        nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
+        let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
         self.keys.rx.open_in_place(nonce_bytes, aad, payload, tag)
     }
 }
@@ -1122,13 +715,13 @@ fn handshake_transcript(
     server_x25519: &[u8; 32],
     mlkem_ct: &[u8; MLKEM768_CT_LEN],
 ) -> [u8; 64] {
-    let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 ml-dsa-65 handshake transcript");
+    let mut h = TRANSCRIPT.hasher();
     h.update(client_x25519);
     h.update(client_mlkem_ek);
     h.update(server_x25519);
     h.update(mlkem_ct);
     let mut out = [0u8; 64];
-    h.finalize_xof().fill(&mut out);
+    h.finalize_into(&mut out);
     out
 }
 
@@ -1453,6 +1046,24 @@ mod tests {
         assert!(!server_crypto.decrypt_in_place(99, 13, 0, &aad, &mut bad, &bad_tag));
     }
 
+    /// What a cookie is the MAC of, spelled out: family, address, port, client
+    /// key, minute bucket.
+    #[test]
+    fn cookie_covers_address_port_key_and_bucket() {
+        let (secret, client, bucket) = ([0x31u8; 32], [0x7Cu8; 32], 0x0102_0304_0506_0708u64);
+        let cases = [
+            ("198.51.100.7:9000", hex("04c63364072328")),
+            ("[2001:db8::a1]:65535", hex("0620010db80000000000000000000000a1ffff")),
+        ];
+        for (peer, mut message) in cases {
+            message.extend_from_slice(&client);
+            message.extend_from_slice(&hex("0102030405060708"));
+            let cookie =
+                CookieKey::from_bytes(secret).compute(peer.parse().unwrap(), &client, bucket);
+            assert_eq!(cookie, blake3::keyed_hash(&secret, &message), "{peer}");
+        }
+    }
+
     #[test]
     fn stateless_cookie_validates_ipv4_and_ipv6_buckets() {
         let ck = CookieKey::random();
@@ -1517,8 +1128,8 @@ mod tests {
         let ss_d = dk.try_decaps(&ct).expect("decaps");
         let ss_bytes = ss_e.into_bytes();
         assert_eq!(ss_bytes, ss_d.into_bytes());
-        let ek_h = *blake3::hash(&ek_bytes).as_bytes();
-        let ct_h = *blake3::hash(&ct_bytes).as_bytes();
+        let ek_h = blake3::hash(&ek_bytes);
+        let ct_h = blake3::hash(&ct_bytes);
         assert_eq!(
             (ek_h[0], ek_h[1], ek_h[30], ek_h[31]),
             (0xfa, 0x88, 0x2e, 0xb3)
@@ -1542,12 +1153,12 @@ mod tests {
         assert_eq!(*prod_ss, ss_bytes);
         assert_eq!(*prod_dk.decapsulate(&prod_ct), ss_bytes);
         assert_eq!(
-            blake3::hash(&prod_ek).to_hex().as_str(),
-            "fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3"
+            blake3::hash(&prod_ek).to_vec(),
+            hex("fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3")
         );
         assert_eq!(
-            blake3::hash(&prod_ct).to_hex().as_str(),
-            "7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20"
+            blake3::hash(&prod_ct).to_vec(),
+            hex("7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20")
         );
         assert_eq!(
             hex("aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9"),
@@ -1802,9 +1413,9 @@ mod tests {
     /// are rejected as low order.
     #[test]
     fn x25519_selected_backend_matches_dalek() {
-        let mut state = *blake3::hash(b"x25519 cross-check").as_bytes();
+        let mut state = blake3::hash(b"x25519 cross-check");
         let mut next = move || {
-            state = *blake3::hash(&state).as_bytes();
+            state = blake3::hash(&state);
             state
         };
         for i in 0..200 {
@@ -1875,13 +1486,13 @@ mod tests {
         let (theirs, their_pub) = xdh_dalek::Secret::from_bytes(&[0x5Cu8; 32]);
         let shared = theirs.dh(&ours.public_bytes()).unwrap();
         for psk in [None, Some(&b"broadcast-psk"[..])] {
-            let mut h = blake3::Hasher::new_derive_key("wavey-rt v1 aes256 session key");
+            let mut h = SESSION_KEY.hasher();
             h.update(&shared[..]);
             if let Some(p) = psk {
                 h.update(p);
             }
             let mut out = [0u8; 64];
-            h.finalize_xof().fill(&mut out);
+            h.finalize_into(&mut out);
             let (first, second): ([u8; 32], [u8; 32]) =
                 (out[..32].try_into().unwrap(), out[32..].try_into().unwrap());
             // We are the initiator: tx = first half; the peer mirrors it.
@@ -1946,8 +1557,8 @@ mod tests {
             &[0x33u8; 32],
             &[0x44u8; 1088],
         );
-        let d_sig_h = *blake3::hash(&d_sig).as_bytes();
-        let cert_sig_h = *blake3::hash(&cert.sig).as_bytes();
+        let d_sig_h = blake3::hash(&d_sig);
+        let cert_sig_h = blake3::hash(&cert.sig);
         let ca_pk_b = ca.public_bytes();
         assert_eq!(
             (d_sig_h[0], d_sig_h[1], d_sig_h[30], d_sig_h[31]),
@@ -1968,7 +1579,6 @@ mod tests {
     // to the pure-Rust reference for the session nonce / AAD / tag layout.
     // ------------------------------------------------------------------
 
-    // Includes both sides of the aarch64 small / large payload split (768 B).
     const AEAD_TEST_LENS: [usize; 35] = [
         0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 129, 188, 255, 256, 257, 511,
         512, 751, 752, 767, 768, 769, 1023, 1024, 1316, 1448, 1456, 1471, 1472, 2048,
@@ -1999,19 +1609,10 @@ mod tests {
 
     #[test]
     fn aead_backend_name_matches_build() {
-        let expect = if cfg!(all(feature = "fast-aead", target_arch = "x86_64")) {
-            "ring"
-        } else if cfg!(all(
-            feature = "fast-aead",
-            target_arch = "aarch64",
-            any(target_os = "linux", target_os = "macos")
-        )) {
-            "aws-lc-rs"
-        } else {
-            "aes-gcm"
-        };
-        assert_eq!(AEAD_BACKEND, expect);
-        assert_eq!(aead_portable::NAME, "aes-gcm");
+        assert_eq!(AEAD_BACKEND, "wavey-rt-gcm");
+        let kernel = aead::Kernel::from_name(aead_kernel()).expect("a known kernel");
+        assert_eq!(kernel, aead::selected());
+        assert!(kernel.is_supported());
     }
 
     /// McGrew & Viega GCM spec test case 16 (AES-256, 96-bit IV, AAD) on the
@@ -2050,8 +1651,9 @@ mod tests {
                 assert_eq!(buf, plain);
             }};
         }
-        check!(aead::Key::new(&key));
-        check!(aead_portable::Key::new(&key));
+        for kernel in [aead::selected(), aead::Kernel::Portable] {
+            check!(aead::Key::with_kernel(kernel, &key).unwrap());
+        }
     }
 
     /// Selected backend vs the pure-Rust reference over many lengths, both AAD
@@ -2063,7 +1665,7 @@ mod tests {
         let (k1, k2) = test_keys();
         let tx = SessionCrypto::from_keys(k1, k2);
         let rx = SessionCrypto::from_keys(k2, k1);
-        let reference = aead_portable::Key::new(&k1);
+        let reference = aead::Key::with_kernel(aead::Kernel::Portable, &k1).unwrap();
 
         for (n, &len) in AEAD_TEST_LENS.iter().enumerate() {
             for aad_len in [0usize, 1, 16, 24] {
@@ -2147,8 +1749,8 @@ mod tests {
             }
         }
         assert_eq!(
-            h.finalize().to_hex().as_str(),
-            "1a4668d183598222153045a9dbda96d3b08d666b257f3b226e6ddd632a843c92"
+            h.finalize().to_vec(),
+            hex("1a4668d183598222153045a9dbda96d3b08d666b257f3b226e6ddd632a843c92")
         );
         assert_eq!(
             tx.sign_hello(b"wavey-rt hello")[..8],
@@ -2358,11 +1960,12 @@ mod tests {
     fn session_keys_hold_no_handshake_material() {
         use std::mem::size_of;
         assert_eq!(size_of::<SessionKeys>(), 2 * size_of::<aead::Key>() + 64);
-        // The pure-Rust key carries the encryption schedule only.
+        // The RustCrypto key carries the encryption schedule only.
+        type Portable = aes_gcm::AesGcm<aes_gcm::aes::Aes256Enc, aes_gcm::aead::consts::U12>;
         assert!(
-            size_of::<aead_portable::Key>() < size_of::<aes_gcm::Aes256Gcm>(),
+            size_of::<Portable>() < size_of::<aes_gcm::Aes256Gcm>(),
             "{} vs {}",
-            size_of::<aead_portable::Key>(),
+            size_of::<Portable>(),
             size_of::<aes_gcm::Aes256Gcm>()
         );
         // The client's transient handshake state: X25519 key, cached ek, ML-KEM dk.
@@ -2373,42 +1976,10 @@ mod tests {
     // Key wipe: once per session, never per packet
     // ------------------------------------------------------------------
 
-    /// Drops `value` in place and returns the bytes its storage holds
-    /// afterwards. Only for types whose `Drop` writes every byte (the wiped
-    /// key wrappers), so that all bytes read back are initialised.
-    fn bytes_after_drop<T>(value: T) -> Vec<u8> {
-        let mut slot = std::mem::MaybeUninit::new(value);
-        // SAFETY: `slot` holds a valid `T`, dropped exactly once here; the
-        // storage stays owned by `slot`, and the caller's `T` has written all
-        // `size_of::<T>()` bytes in its `Drop`, so they may be read as `u8`.
-        unsafe {
-            std::ptr::drop_in_place(slot.as_mut_ptr());
-            std::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), std::mem::size_of::<T>())
-                .to_vec()
-        }
-    }
-
-    /// The pure-Rust key (the whole AES-256 encryption schedule and the GHASH
-    /// key) is all zeroes after it is dropped, and it worked before that.
-    #[test]
-    fn portable_aead_key_is_wiped_on_drop() {
-        let (k1, _) = test_keys();
-        let key = aead_portable::Key::new(&k1);
-        let mut buf = [0x5au8; 64];
-        let tag = key.seal_in_place([7; 12], b"aad", &mut buf);
-        assert_ne!(buf, [0x5au8; 64]);
-        assert!(key.open_in_place([7; 12], b"aad", &mut buf, &tag));
-        assert_eq!(buf, [0x5au8; 64]);
-
-        let after = bytes_after_drop(key);
-        assert!(after.len() >= 240 + 16, "schedule and GHASH key: {} B", after.len());
-        assert!(after.iter().all(|&b| b == 0), "key bytes survive the drop");
-    }
-
     /// `aes-gcm` clones its GHASH state on every seal and open; with its
-    /// `zeroize` feature each clone is volatile-wiped as it drops, 6-12 ns per
+    /// `zeroize` feature each clone is volatile-wiped as it drops, for every
     /// packet. The feature must stay off in this workspace: the key is wiped
-    /// once by `aead_portable::Key` instead (test above).
+    /// once by `aead::Key` instead (`key_material_is_wiped_on_drop`).
     ///
     /// `needs_drop` cannot tell: `aes` and `polyval` always have a `Drop` impl
     /// and only its body depends on the feature. `ZeroizeOnDrop` is implemented
@@ -2439,74 +2010,50 @@ mod tests {
         );
     }
 
-    /// `ring` never wipes its keys; the x86_64 wrapper does it on drop.
-    #[cfg(all(feature = "fast-aead", target_arch = "x86_64"))]
-    #[test]
-    fn ring_aead_key_is_wiped_on_drop() {
-        let (k1, _) = test_keys();
-        let key = aead_ring::Key::new(&k1);
-        let mut buf = [0x5au8; 64];
-        let tag = key.seal_in_place([7; 12], b"aad", &mut buf);
-        assert_ne!(buf, [0x5au8; 64]);
-        assert!(key.open_in_place([7; 12], b"aad", &mut buf, &tag));
-        assert_eq!(buf, [0x5au8; 64]);
-
-        let after = bytes_after_drop(key);
-        assert!(after.len() >= 240 + 16, "schedule and GHASH key: {} B", after.len());
-        assert!(after.iter().all(|&b| b == 0), "ring key bytes survive the drop");
-    }
-
     /// Dropping the last `SessionCrypto` clone leaves no key material in the
-    /// shared block: both hello keys and both AEAD keys are zero. With
-    /// aws-lc-rs the block also holds one pointer per direction to the AWS-LC
-    /// context (cleansed by AWS-LC when freed); that pointer is not a secret
-    /// and is the only part not checked here.
+    /// shared block, on any kernel: every byte of it is zero, from the first
+    /// one after the reference counts to the last, padding included.
+    ///
+    /// A `Weak` keeps the block allocated after the keys in it have been
+    /// dropped, so it can be read. (`tests/key_wipe.rs` checks the same of the
+    /// process's own kernel, from the allocator's side.)
     #[test]
     fn session_keys_are_wiped_when_the_last_clone_drops() {
-        use std::mem::{offset_of, size_of};
+        use std::mem::{align_of, size_of};
         let (k1, k2) = test_keys();
-        let c = SessionCrypto::from_keys(k1, k2);
-        assert_ne!(c.keys.tx_hello, [0u8; 32]);
-        assert_ne!(c.keys.rx_hello, [0u8; 32]);
-        let clone = c.clone();
-        drop(clone);
-        let keys = std::sync::Arc::try_unwrap(c.keys).ok().expect("last clone");
+        for &kernel in aead::Kernel::ALL.iter().filter(|k| k.is_supported()) {
+            let name = kernel.name();
+            let c = SessionCrypto { keys: SessionKeys::build(kernel, &k1, &k2) };
+            assert_eq!((c.keys.tx.kernel(), c.keys.rx.kernel()), (kernel, kernel));
+            let block = std::sync::Arc::downgrade(&c.keys);
 
-        let mut slot = std::mem::MaybeUninit::new(keys);
-        let base = slot.as_ptr().cast::<u8>();
-        // SAFETY: `slot` holds a valid `SessionKeys`, dropped exactly once.
-        unsafe { std::ptr::drop_in_place(slot.as_mut_ptr()) };
-        // SAFETY (each call): the range lies inside `slot`, which still owns
-        // the storage, and the drop above wrote every byte of that range.
-        let range = |off: usize, len: usize| unsafe {
-            assert!(off + len <= size_of::<SessionKeys>());
-            std::slice::from_raw_parts(base.add(off), len).to_vec()
-        };
-        let zero = |name: &str, off: usize, len: usize| {
-            assert!(range(off, len).iter().all(|&b| b == 0), "{name} survives the drop");
-        };
-        zero("tx_hello", offset_of!(SessionKeys, tx_hello), 32);
-        zero("rx_hello", offset_of!(SessionKeys, rx_hello), 32);
-        for (name, off) in [
-            ("tx", offset_of!(SessionKeys, tx)),
-            ("rx", offset_of!(SessionKeys, rx)),
-        ] {
-            #[cfg(all(
-                feature = "fast-aead",
-                target_arch = "aarch64",
-                any(target_os = "linux", target_os = "macos")
-            ))]
-            zero(
-                name,
-                off + offset_of!(aead_aws_lc::Key, small),
-                size_of::<aead_portable::Key>(),
-            );
-            #[cfg(not(all(
-                feature = "fast-aead",
-                target_arch = "aarch64",
-                any(target_os = "linux", target_os = "macos")
-            )))]
-            zero(name, off, size_of::<aead::Key>());
+            // `Arc` lays its block out in C order: two counts, padding up to
+            // the value's alignment, the value.
+            let counts = 2 * size_of::<usize>();
+            let value_at = counts.next_multiple_of(align_of::<SessionKeys>());
+            let base = block.as_ptr().cast::<u8>().wrapping_sub(value_at);
+            // SAFETY: the counts are there (or this assertion fails): the block
+            // is allocated as long as `block` lives. Nothing else uses it now.
+            let refs = unsafe { base.cast::<[usize; 2]>().read_volatile() };
+            assert_eq!(refs, [1, 2], "one strong reference, one weak and the implicit one");
+            let read = || {
+                // SAFETY: as above; the block was allocated zeroed, so all of
+                // its bytes may be read, padding too. Volatile: as they are.
+                let at = |i: usize| unsafe { base.add(i).read_volatile() };
+                (counts..value_at + size_of::<SessionKeys>()).map(at).collect::<Vec<u8>>()
+            };
+
+            let live = read();
+            assert!(live[..value_at - counts].iter().all(|&b| b == 0), "{name}: stale padding");
+            let material = live.iter().filter(|&&b| b != 0).count();
+            assert!(material > 2 * (240 + 16 + 32) * 9 / 10, "{name}: {material} B of keys");
+
+            let clone = c.clone();
+            drop(c);
+            assert_eq!(read(), live, "{name}: a clone still holds the keys");
+            drop(clone);
+            let left = read().iter().filter(|&&b| b != 0).count();
+            assert_eq!(left, 0, "{name}: bytes that survive the drop");
         }
     }
 }
