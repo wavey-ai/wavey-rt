@@ -364,6 +364,29 @@ impl RingTx {
         }
     }
 
+    /// Records that `host` refused a train but took its datagrams singly.
+    /// A batch may hold many trains to one host, all refused together: they
+    /// are one entry and one rejection, as on the epoll backend, which
+    /// plans anew after the first.
+    fn deny_gso(&mut self, host: IpAddr, now: u64) {
+        let until = now.saturating_add(batch::GSO_RETRY_US);
+        if now < self.gso_off_until {
+            // Off for the whole socket already (by this very batch).
+            return;
+        }
+        if let Some(entry) = self.deny.iter_mut().find(|(h, _)| *h == host) {
+            entry.1 = until;
+            return;
+        }
+        self.stats.gso_rejects += 1;
+        if self.deny.len() < batch::GSO_DENY_MAX {
+            self.deny.push((host, until));
+        } else {
+            self.gso_off_until = until;
+            self.deny.clear();
+        }
+    }
+
     /// Closes the batch that is with the ring, once the kernel has taken
     /// all of it: `account(owner, id, sent, dropped)` for every message,
     /// except those the kernel had no room for, which stay staged (in
@@ -379,19 +402,10 @@ impl RingTx {
         for i in 0..self.recs.len() {
             let mut r = self.recs[i];
             if i < self.pushed {
-                if r.flags & REFUSED != 0 {
-                    if r.lost == 0 {
-                        // The same datagrams left singly: it is the train
-                        // this path refuses, not the destination.
-                        self.stats.gso_rejects += 1;
-                        let until = now.saturating_add(batch::GSO_RETRY_US);
-                        if self.deny.len() < batch::GSO_DENY_MAX {
-                            self.deny.push((r.dst.ip(), until));
-                        } else {
-                            self.gso_off_until = until;
-                            self.deny.clear();
-                        }
-                    }
+                if r.flags & REFUSED != 0 && r.lost == 0 {
+                    // The same datagrams left singly: it is the train this
+                    // path refuses, not the destination.
+                    self.deny_gso(r.dst.ip(), now);
                 }
                 if r.flags & RETRY == 0 || r.expires <= now {
                     let lost = if r.flags & RETRY != 0 { r.count } else { r.lost };
@@ -1340,6 +1354,65 @@ mod tests {
         let passes = passes_of_a_blocked_turn(&mut eng, limit, "remove_session");
         assert!(passes <= blocked_turn_budget(limit), "{passes} passes");
         assert!(!eng.blocked && !eng.ring_unpushed(), "nothing is kept");
+    }
+
+    /// Several sessions behind one host that refuses trains are one entry
+    /// on the deny list, however many of their trains a batch held: other
+    /// hosts keep their trains.
+    #[test]
+    fn many_refused_trains_to_one_host_deny_that_host_only() {
+        let mut tx = RingTx::new(true, 250);
+        let refuse = |tx: &mut RingTx, trains: usize, to: &dyn Fn(usize) -> SocketAddr, now| {
+            for k in 0..trains {
+                put(tx, 1000, 100 + k as u32, to(k), k);
+                put(tx, 1000, 100 + k as u32, to(k), k);
+            }
+            assert_eq!(tx.recs.len(), trains);
+            tx.pushed = trains;
+            for k in 0..trains {
+                tx.recs[k].flags |= TRAIN;
+                tx.note_refused(tx.tag(k), true, false, now);
+            }
+            tx.settle(now, |_, _, sent, lost| assert_eq!((sent, lost), (2, 0)));
+        };
+        // Different ports, one address.
+        let many = batch::GSO_DENY_MAX * 3;
+        refuse(&mut tx, many, &|k| dst(1000 + k as u16), 20);
+        assert_eq!(tx.deny.len(), 1);
+        assert_eq!(tx.stats.gso_rejects, 1);
+        assert!(tx.gso_active(20), "one host does not cost the socket its trains");
+        let healthy = SocketAddr::from(([127, 0, 0, 9], 1));
+        assert!(!tx.trains_to(&dst(1), 20) && tx.trains_to(&healthy, 20));
+        // A train that was already staged when the host was listed is
+        // refused as well: the entry lasts longer, nothing else changes.
+        tx.recs.clear();
+        tx.recs.push(TxRec {
+            off: 0,
+            len: 2000,
+            seg: 1000,
+            count: 2,
+            lost: 0,
+            flags: CLOSED | TRAIN,
+            owner: 0,
+            id: 7,
+            dst: dst(5),
+            expires: 1_000_000,
+        });
+        tx.pushed = 1;
+        tx.note_refused(tx.tag(0), true, false, 500);
+        tx.settle(500, |_, _, _, _| {});
+        assert_eq!(tx.deny, [(dst(1).ip(), 500 + batch::GSO_RETRY_US)]);
+        assert_eq!(tx.stats.gso_rejects, 1);
+        // Hosts are what the limit counts: one more than the list holds
+        // turns trains off for the socket.
+        let mut tx = RingTx::new(true, 250);
+        let host = |k: usize| SocketAddr::from(([127, 0, 1, k as u8], 1));
+        refuse(&mut tx, batch::GSO_DENY_MAX, &host, 20);
+        assert!(tx.gso_active(20));
+        refuse(&mut tx, 1, &|_| host(100), 30);
+        assert!(!tx.gso_active(30));
+        assert_eq!(tx.stats.gso_rejects, batch::GSO_DENY_MAX as u64 + 1);
+        assert_eq!(tx.stats.gso_trains, 0);
     }
 
     /// Trains are counted when they have left, once, however often a full

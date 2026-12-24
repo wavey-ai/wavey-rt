@@ -1338,8 +1338,9 @@ pub struct EngineStats {
     pub gso_trains: u64,
     /// Datagrams that left inside a GSO train.
     pub gso_segments: u64,
-    /// Trains the kernel refused for a destination that then took the same
-    /// datagrams singly (each was resent that way in the same send).
+    /// Times a host was put on the list of those that get no trains for a
+    /// minute: the kernel refused a train to it and then took the same
+    /// datagrams singly (they were resent that way in the same send).
     pub gso_rejects: u64,
     /// True while the engine builds GSO trains: false where the kernel
     /// lacks them, when turned off, and for a minute after more hosts

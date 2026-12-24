@@ -623,6 +623,75 @@ fn a_long_pass_does_not_push_the_deadline_back() {
     }
 }
 
+/// Many sessions to one host whose path refuses GSO trains (a tunnel, a
+/// small MTU) cost only that host its trains, on either backend. Needs
+/// `ip` and `CAP_NET_ADMIN` to give a loopback address a small MTU.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_host_that_refuses_trains_does_not_cost_others_theirs() {
+    let ip = |verb: &str| {
+        std::process::Command::new("ip")
+            .args(["route", verb, "local", "127.0.0.77/32", "dev", "lo"])
+            .args(["mtu", "lock", "1200", "table", "local"])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if !ip("replace") {
+        eprintln!("SKIP: cannot add a low-MTU route (needs iproute2 and CAP_NET_ADMIN)");
+        return;
+    }
+    struct Cleanup<F: Fn()>(F);
+    impl<F: Fn()> Drop for Cleanup<F> {
+        fn drop(&mut self) {
+            (self.0)()
+        }
+    }
+    let _cleanup = Cleanup(|| {
+        ip("del");
+    });
+    for io in backends() {
+        for sessions in [1u32, 9, 24] {
+            let mut eng = Engine::open("0.0.0.0:0".parse().unwrap(), &config(io)).unwrap();
+            let small = std::net::UdpSocket::bind("127.0.0.77:0").unwrap();
+            let good = std::net::UdpSocket::bind(ANY).unwrap();
+            let mut add = |k: u32, to: &std::net::UdpSocket| {
+                let cfg = SessionConfig {
+                    peer_conn_id: 0x4000_0001 + k,
+                    latency_us: 1_000_000,
+                    ..session_cfg()
+                };
+                eng.add_session(to.local_addr().unwrap(), cfg, None)
+            };
+            let behind: Vec<u32> = (0..sessions).map(|k| add(k, &small)).collect();
+            let healthy = add(1000, &good);
+            for frame in 0..2 {
+                let now = Instant::now();
+                for &id in &behind {
+                    eng.send_frame(now, id, frame, Priority::Ref, &[1; 2600])
+                        .expect("frame queued");
+                }
+                eng.turn(now, Some(now)).unwrap();
+                let st = eng.io_stats();
+                let what = format!("{io:?}, {sessions} sessions, frame {frame}: {st:?}");
+                assert_eq!((st.gso_rejects, st.gso_active), (1, true), "{what}");
+                assert_eq!((st.gso_trains, st.gso_segments), (0, 0), "{what}");
+                assert_eq!(
+                    st.send_packets,
+                    u64::from((frame + 1) * sessions * 2),
+                    "{what}: every datagram left singly"
+                );
+            }
+            let now = Instant::now();
+            eng.send_frame(now, healthy, 0, Priority::Ref, &[1; 12_000])
+                .expect("frame queued");
+            eng.turn(now, Some(now)).unwrap();
+            let st = eng.io_stats();
+            assert_eq!(st.gso_trains, 1, "{io:?}, {sessions} sessions: {st:?}");
+        }
+    }
+}
+
 /// An engine's own timers do not end a turn: a caller whose listener
 /// never answers retries every 50 ms inside one long turn.
 #[test]
