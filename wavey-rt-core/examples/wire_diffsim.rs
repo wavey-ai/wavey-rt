@@ -12,6 +12,7 @@
 //!   options: quick        every 7th case of the full grid
 //!            shard=K/N    only cases with n % N == K (run N processes in parallel)
 //!            only=a,b,c   only these case numbers
+//!            batch=N      drain with recv_batch_with(N) instead of recv_packet_with
 //! ```
 
 #[path = "../tests/support/wiresim.rs"]
@@ -67,7 +68,10 @@ fn main() {
             )
         }),
     };
-    let drain = Drain::PerPacket;
+    let drain = match args.iter().find_map(|a| a.strip_prefix("batch=")) {
+        Some(max) => Drain::Batch(max.parse().expect("batch=<packets per call>")),
+        None => Drain::PerPacket,
+    };
     // Cases that overflow the sender ring panic by design; report, don't spam.
     std::panic::set_hook(Box::new(|_| {}));
 

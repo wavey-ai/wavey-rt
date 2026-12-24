@@ -355,3 +355,101 @@ fn loss_window_still_closes_and_reacts_after_fast_exit() {
     assert_eq!(rx.rcv_loss_ppm, 1_000_000 / 41);
     assert!(rx.fb_pending_immediate);
 }
+
+/// Feeds the same datagrams to two receivers and drains one per packet and
+/// one in batches: same packets, same metadata, same payloads, same state.
+#[test]
+fn batch_delivery_equals_per_packet_delivery() {
+    for mode in [DeliveryMode::Tsbpd, DeliveryMode::Immediate, DeliveryMode::Auto] {
+        let cfg = SessionConfig {
+            fec_mode: FecMode::Off,
+            max_bw_bps: 0,
+            latency_us: 20_000,
+            delivery_mode: mode,
+            ring_slots: 256,
+            ..SessionConfig::default()
+        };
+        let (mut tx, mut a) = pair(cfg.clone(), false);
+        let (_, mut b) = pair(cfg, false);
+        let pkts = emit(&mut tx, 12, 9);
+        let mut now = 10_000u64;
+        let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
+        let mut batches = Vec::new();
+        for (i, (_, seq, d)) in pkts.iter().enumerate() {
+            now += 700;
+            // Lose a few, so head holes block and later expire.
+            if *seq % 13 != 5 {
+                a.on_datagram(now, &mut d.clone());
+                b.on_datagram(now, &mut d.clone());
+            }
+            if i % 4 == 3 || i + 1 == pkts.len() {
+                let t = if i + 1 == pkts.len() { now + 1_000_000 } else { now };
+                a.on_timer(t);
+                b.on_timer(t);
+                while let Some(x) = a.recv_packet_with(t, |m, d| (m, d.to_vec())) {
+                    got_a.push(x);
+                }
+                loop {
+                    let n = b.recv_batch_with(t, 5, |m, d| got_b.push((m, d.to_vec())));
+                    batches.push(n);
+                    if n < 5 {
+                        break;
+                    }
+                }
+                assert_eq!(got_a, got_b, "{mode:?} at packet {i}");
+                assert_eq!(a.next_timeout_us(t), b.next_timeout_us(t));
+                assert_eq!((a.rcv_start, a.rcv_contig, a.buffered), (b.rcv_start, b.rcv_contig, b.buffered));
+                assert_eq!(a.rcv_reclaim_seq, b.rcv_reclaim_seq);
+                let (sa, sb) = (a.stats(), b.stats());
+                assert_eq!((sa.pkts_dropped, sa.pkts_recv), (sb.pkts_dropped, sb.pkts_recv));
+                drain(&mut a, t);
+                drain(&mut b, t);
+            }
+        }
+        assert!(got_a.len() > 90, "{mode:?}: {} delivered", got_a.len());
+        assert!(a.stats().pkts_dropped > 0);
+        assert!(batches.contains(&5), "the cap was never hit");
+        assert_eq!(b.recv_batch_with(now + 2_000_000, 0, |_, _| panic!("max 0")), 0);
+    }
+}
+
+#[test]
+fn batch_delivery_respects_tsbpd_release_time() {
+    let cfg = SessionConfig {
+        fec_mode: FecMode::Off,
+        max_bw_bps: 0,
+        latency_us: 50_000,
+        ..SessionConfig::default()
+    };
+    let (mut tx, mut rx) = pair(cfg, false);
+    // Nothing received yet.
+    assert_eq!(rx.recv_batch_with(1, 64, |_, _| panic!("nothing to deliver")), 0);
+    let pkts = emit(&mut tx, 2, 6);
+    for (_, _, d) in &pkts {
+        rx.on_datagram(10_000, &mut d.clone());
+    }
+    let release = |rx: &Session, seq: u32| {
+        let s = &rx.rcv_ring[(seq as usize) & rx.rcv_mask];
+        assert!(s.holds(seq));
+        rx.playout.delivery_time_us(s.timestamp_us()) as u64
+    };
+    let due = release(&rx, 0);
+    assert!(due > 10_000);
+    assert_eq!(rx.recv_batch_with(due - 1, 64, |_, _| panic!("early")), 0);
+    // The whole first frame is released together at its deadline...
+    let mut seen = Vec::new();
+    let n = rx.recv_batch_with(due, 64, |m, d| {
+        assert_eq!(m.delivery_us, due as i64);
+        assert_eq!(d.len(), m.len);
+        seen.push((m.frame_id, m.frag_idx));
+    });
+    assert_eq!(n, 6);
+    assert_eq!(seen, (0..6).map(|i| (0, i)).collect::<Vec<_>>());
+    // ...and the second frame at its own, later one.
+    let due2 = release(&rx, 6);
+    assert!(due2 > due);
+    assert_eq!(rx.recv_batch_with(due2 - 1, 4, |_, _| panic!("early")), 0);
+    assert_eq!(rx.recv_batch_with(due2, 4, |_, _| ()), 4);
+    assert_eq!(rx.recv_batch_with(due2, 4, |_, _| ()), 2);
+    assert!(!rx.has_buffered_media());
+}

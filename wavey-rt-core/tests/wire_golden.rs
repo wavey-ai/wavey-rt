@@ -13,7 +13,7 @@
 mod wiresim;
 
 use wavey_rt_core::{DeliveryMode, FecMode};
-use wiresim::{simulate, SimCase};
+use wiresim::{simulate, Drain, SimCase};
 
 fn cases() -> Vec<(&'static str, SimCase)> {
     let base = |rtt, lat, loss, rate| SimCase {
@@ -145,5 +145,26 @@ fn protocol_decisions_match_recorded_hashes() {
             EXPECTED[i],
             "protocol decisions changed in case {i}: {name}"
         );
+    }
+}
+
+/// Draining with `recv_batch_with` (any batch size) must release the same
+/// packets at the same times as `recv_packet_with`, and leave every later
+/// protocol decision unchanged.
+#[test]
+fn batch_delivery_makes_identical_decisions() {
+    for (i, (name, c)) in cases().iter().enumerate() {
+        for max in [1usize, 7, 64, 100_000] {
+            let c = SimCase {
+                drain: Drain::Batch(max),
+                ..*c
+            };
+            let o = simulate(&c, 0x5EED_0000 + i as u64);
+            assert_eq!(
+                (o.wire_hash, o.delivered),
+                EXPECTED[i],
+                "batch of {max} diverged in case {i}: {name}"
+            );
+        }
     }
 }

@@ -2997,6 +2997,47 @@ impl Session {
         if !self.pending_fec_losses.is_empty() {
             self.flush_pending_fec_losses(now_us);
         }
+        self.deliver_head(now_us, f)
+    }
+
+    /// Delivers every packet that is ready at `now_us`, up to `max`, in one
+    /// call: exactly the packets, order, release times and side effects of
+    /// calling [`recv_packet_with`](Self::recv_packet_with) until it returns
+    /// `None` (or `max` times). Returns the number delivered.
+    ///
+    /// All fragments of a frame become due together, so a caller that drains
+    /// with this and refreshes its timer once per batch (instead of once per
+    /// packet) does the per-session bookkeeping once per frame. A return
+    /// value equal to `max` means more may be ready: call again (after
+    /// serving other sessions, if fairness matters).
+    pub fn recv_batch_with(
+        &mut self,
+        now_us: u64,
+        max: usize,
+        mut f: impl FnMut(DeliveredPacket, &[u8]),
+    ) -> usize {
+        if !self.rcv_init || max == 0 {
+            return 0;
+        }
+        // Nothing in the loop adds a pending FEC loss, so once is enough.
+        if !self.pending_fec_losses.is_empty() {
+            self.flush_pending_fec_losses(now_us);
+        }
+        let mut n = 0;
+        while n < max && self.deliver_head(now_us, &mut f).is_some() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Expires a due head hole, then delivers the head packet if it is
+    /// present and released (TSBPD deadline reached, or immediate mode).
+    #[inline]
+    fn deliver_head<R>(
+        &mut self,
+        now_us: u64,
+        f: impl FnOnce(DeliveredPacket, &[u8]) -> R,
+    ) -> Option<R> {
         if !self.holes.is_empty() {
             self.expire_head(now_us);
         }

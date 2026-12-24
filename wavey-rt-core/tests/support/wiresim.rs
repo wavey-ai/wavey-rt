@@ -36,6 +36,8 @@ impl Rng {
 pub enum Drain {
     /// One `recv_packet_with` call per packet.
     PerPacket,
+    /// `recv_batch_with` with this many packets per call.
+    Batch(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +338,9 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
             match c.drain {
                 Drain::PerPacket => {
                     while rx.recv_packet_with(now_us, &mut on_pkt).is_some() {}
+                }
+                Drain::Batch(max) => {
+                    while rx.recv_batch_with(now_us, max, &mut on_pkt) == max {}
                 }
             }
         }

@@ -12,7 +12,7 @@
 //!   PAY=n       max payload bytes          MBPS=x   bitrate of case 0
 //!   PERPKT=1    after each delivered packet also call has_buffered_media +
 //!               next_timeout_us, as an engine that refreshes per packet does
-//!   BATCH=1     drain with recv_batch_with instead of recv_packet_with
+//!   BATCH=n     drain with recv_batch_with(n) instead of recv_packet_with
 //!   MULTI=n     replay round-robin into n sessions (cold-state cost)
 //!   RSS=n       resident memory per session with n receive sessions
 //!   STALL=n     time of the first datagram on each of n new sessions
@@ -233,6 +233,7 @@ enum Mode {
 
 struct Opts {
     perpkt: bool,
+    batch: Option<usize>,
 }
 
 /// Returns `(delivered, checksum, feedback datagrams, fec recovered)`.
@@ -253,15 +254,29 @@ fn replay(tr: &Trace, mode: Mode, o: &Opts) -> (u64, u64, u64, u64) {
             }
         } else if mode == Mode::Rx {
             rx.on_timer(now);
-            while let Some(x) = rx.recv_packet_with(now, |m, d| m.frame_id as u64 + d[0] as u64) {
-                delivered += 1;
-                sum += x;
-                if o.perpkt {
-                    if rx.has_buffered_media() {
-                        sum = sum.wrapping_add(1);
+            if let Some(max) = o.batch {
+                loop {
+                    let n = rx.recv_batch_with(now, max, |m, d| {
+                        sum += m.frame_id as u64 + d[0] as u64;
+                    });
+                    delivered += n as u64;
+                    if n < max {
+                        break;
                     }
-                    if let Some(t) = rx.next_timeout_us(now) {
-                        tmo = tmo.wrapping_add(t);
+                }
+            } else {
+                while let Some(x) =
+                    rx.recv_packet_with(now, |m, d| m.frame_id as u64 + d[0] as u64)
+                {
+                    delivered += 1;
+                    sum += x;
+                    if o.perpkt {
+                        if rx.has_buffered_media() {
+                            sum = sum.wrapping_add(1);
+                        }
+                        if let Some(t) = rx.next_timeout_us(now) {
+                            tmo = tmo.wrapping_add(t);
+                        }
                     }
                 }
             }
@@ -415,6 +430,7 @@ fn main() {
     let only: Option<usize> = env("ONLY");
     let opts = Opts {
         perpkt: std::env::var_os("PERPKT").is_some(),
+        batch: env("BATCH"),
     };
     let mk = |label, rtt_ms, latency_ms, loss_pct, rate_mbps, encrypted| Case {
         label,
