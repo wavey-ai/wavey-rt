@@ -468,6 +468,93 @@ fn a_wake_that_arrives_in_the_middle_of_a_pass_ends_the_turn() {
     }
 }
 
+/// A wake is reported however busy the socket is. A turn that finds
+/// datagrams returns before it would sleep, so on the poller it never asks
+/// the poll, and the wake must reach it another way.
+#[test]
+fn a_wake_is_seen_while_every_turn_finds_datagrams() {
+    for io in backends() {
+        let mut eng = open(io);
+        let src = std::net::UdpSocket::bind(ANY).unwrap();
+        let mut stray = [0u8; 32];
+        stray[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        // One turn with a datagram already waiting in the socket.
+        let busy_turn = |eng: &mut Engine| {
+            src.send_to(&stray, eng.local_addr()).unwrap();
+            std::thread::sleep(Duration::from_micros(200));
+            eng.note_readable();
+            let now = Instant::now();
+            eng.turn(now, Some(now + Duration::from_millis(1))).unwrap()
+        };
+        let waker = eng.waker().unwrap();
+        for _ in 0..5 {
+            busy_turn(&mut eng);
+        }
+        for round in 0..20 {
+            waker.wake().unwrap();
+            // The next turn; one more for a wake the ring is still arming.
+            let seen = busy_turn(&mut eng).woken || busy_turn(&mut eng).woken;
+            assert!(seen, "{io:?}: wake {round} not reported by a busy engine");
+            // And once: the poll may still hold its event.
+            let again = (0..3).filter(|_| busy_turn(&mut eng).woken).count();
+            assert_eq!(again, 0, "{io:?}: wake {round} reported again");
+        }
+        // Nor does a quiet turn end on what is left of it.
+        let now = Instant::now();
+        let turn = eng.turn(now, Some(now + Duration::from_millis(10))).unwrap();
+        assert!(!turn.woken, "{io:?} {turn:?}");
+    }
+}
+
+/// The same under a real flood from other threads, which on enough cores
+/// keeps the receive queue from ever running dry.
+#[test]
+fn a_flood_does_not_hold_a_wake_back() {
+    for io in backends() {
+        let mut eng = open(io);
+        let dst = eng.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let floods: Vec<_> = (0..8)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let s = std::net::UdpSocket::bind(ANY).unwrap();
+                    let mut stray = [0u8; 32];
+                    stray[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = s.send_to(&stray, dst);
+                    }
+                })
+            })
+            .collect();
+        let waker = eng.waker().unwrap();
+        let start = Instant::now();
+        let turn = |eng: &mut Engine| {
+            let now = Instant::now();
+            eng.turn(now, Some(now + Duration::from_millis(1))).unwrap()
+        };
+        while start.elapsed() < Duration::from_millis(100) {
+            turn(&mut eng);
+        }
+        let mut worst = Duration::ZERO;
+        for _ in 0..10 {
+            let woke = Instant::now();
+            waker.wake().unwrap();
+            while !turn(&mut eng).woken {
+                if woke.elapsed() > Duration::from_secs(2) {
+                    break;
+                }
+            }
+            worst = worst.max(woke.elapsed());
+        }
+        stop.store(true, Ordering::Relaxed);
+        for f in floods {
+            f.join().unwrap();
+        }
+        assert!(worst < Duration::from_secs(2), "{io:?}: a wake was held back");
+    }
+}
+
 /// A turn's work comes out of its deadline, not on top of it: after a pass
 /// that took long (many sessions to seal and send for) the engine sleeps
 /// only for what is left. The same clock times the engine's own timers.

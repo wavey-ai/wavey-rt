@@ -1222,7 +1222,32 @@ enum WaitSource<'a> {
 struct OwnPoll {
     poll: mio::Poll,
     waiter: Waiter,
-    waker: Arc<mio::Waker>,
+    waker: Arc<OwnWaker>,
+}
+
+/// The waker of an [`OwnPoll`]. The flag says that there is a wake to
+/// report, the poll's event only ends a sleep: a turn that finds datagrams
+/// returns without asking the poll, so under a sustained flood the event
+/// alone would never be seen.
+struct OwnWaker {
+    fired: AtomicBool,
+    waker: mio::Waker,
+}
+
+impl OwnWaker {
+    fn wake(&self) -> io::Result<()> {
+        self.fired.store(true, Ordering::Release);
+        self.waker.wake()
+    }
+
+    /// Whether it fired since the last call. What the waking thread queued
+    /// before its wake is visible to the caller when this returns true.
+    #[inline]
+    fn take(&self) -> bool {
+        // (A wake this plain load just misses has yet to raise the poll's
+        // event, which then ends the wait that follows.)
+        self.fired.load(Ordering::Relaxed) && self.fired.swap(false, Ordering::AcqRel)
+    }
 }
 
 const OWN_SOCKET: Token = Token(0);
@@ -1236,7 +1261,10 @@ pub struct EngineWaker(WakerKind);
 
 #[derive(Clone)]
 enum WakerKind {
+    /// The waker of a poll the caller runs.
     Poll(Arc<mio::Waker>),
+    /// An engine's own poll ([`Engine::turn`] on the epoll backend).
+    Own(Arc<OwnWaker>),
     #[cfg(target_os = "linux")]
     Ring(uring::Waker),
 }
@@ -1247,6 +1275,7 @@ impl EngineWaker {
     pub fn wake(&self) -> io::Result<()> {
         match &self.0 {
             WakerKind::Poll(w) => w.wake(),
+            WakerKind::Own(w) => w.wake(),
             #[cfg(target_os = "linux")]
             WakerKind::Ring(w) => {
                 w.wake();
@@ -1265,7 +1294,7 @@ impl From<Arc<mio::Waker>> for EngineWaker {
 impl std::fmt::Debug for EngineWaker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.0 {
-            WakerKind::Poll(_) => "EngineWaker(poll)",
+            WakerKind::Poll(_) | WakerKind::Own(_) => "EngineWaker(poll)",
             #[cfg(target_os = "linux")]
             WakerKind::Ring(_) => "EngineWaker(ring)",
         })
@@ -1582,7 +1611,10 @@ impl Engine {
                 let poll = mio::Poll::new()?;
                 poll.registry()
                     .register(&mut sock, OWN_SOCKET, Interest::READABLE)?;
-                let waker = Arc::new(mio::Waker::new(poll.registry(), OWN_WAKER)?);
+                let waker = Arc::new(OwnWaker {
+                    fired: AtomicBool::new(false),
+                    waker: mio::Waker::new(poll.registry(), OWN_WAKER)?,
+                });
                 let registry = poll.registry().try_clone()?;
                 let own = Box::new(OwnPoll {
                     poll,
@@ -1799,7 +1831,7 @@ impl Engine {
         }
         self.own
             .as_ref()
-            .map(|own| EngineWaker(WakerKind::Poll(Arc::clone(&own.waker))))
+            .map(|own| EngineWaker(WakerKind::Own(Arc::clone(&own.waker))))
     }
 
     /// The socket buffer sizes and options the OS actually granted at bind.
@@ -3086,6 +3118,9 @@ impl Engine {
         // The poll has been asked for readiness during this turn.
         let mut asked = false;
         loop {
+            // Before the pass, so that the pass handles what the waking
+            // thread left for the engine (handshakes, forwarded datagrams).
+            woken |= own.waker.take();
             if let Err(e) = self.service_poll(now) {
                 failed.get_or_insert(e);
             }
@@ -3113,8 +3148,8 @@ impl Engine {
             };
             own.waiter.wait(&mut own.poll, wait)?;
             self.observe(&own.waiter);
-            woken |= own.waiter.fired(OWN_WAKER);
             if expired {
+                woken |= own.waker.take();
                 if self.rx_ready || woken {
                     if let Err(e) = self.service_poll(now) {
                         failed.get_or_insert(e);
