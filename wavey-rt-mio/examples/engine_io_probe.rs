@@ -555,6 +555,79 @@ fn storm_setup(args: &Args, lst: &mut Engine, poll: &Poll) {
     }
 }
 
+/// Cost of handing received media to the application: `recv_any_with` (one
+/// packet per call) against `drain_ready` (runs per session), alternating
+/// frame by frame in one process so both see the same conditions.
+fn run_deliver(args: &Args) {
+    let sessions: usize = args.get("sessions", 16);
+    let frames: u32 = args.get("frames", 400);
+    let frame_len: usize = args.get("frame", 26_000);
+    let per_session: usize = args.get("per_session", 64);
+    let poll = Poll::new().unwrap();
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut rx = Engine::bind_with(poll.registry(), Token(1), any, &engine_cfg(args)).unwrap();
+    let mut tx = Engine::bind_with(poll.registry(), Token(2), any, &engine_cfg(args)).unwrap();
+    let mut cfg = session_cfg(args);
+    cfg.delivery_mode = wavey_rt_core::DeliveryMode::Immediate;
+    rx.set_listen_config(cfg.clone());
+    let ids: Vec<u32> = (0..sessions)
+        .map(|_| tx.connect(Instant::now(), rx.local_addr(), cfg.clone()))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ids.iter().all(|&id| tx.is_connected(id)) {
+        assert!(Instant::now() < deadline, "handshake timed out");
+        let _ = tx.service(Instant::now());
+        let _ = rx.service(Instant::now());
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let frame = vec![0x5Au8; frame_len];
+    // [recv_any_with, drain_ready]
+    let (mut ns, mut pkts) = ([0u128; 2], [0u64; 2]);
+    for fid in 0..frames {
+        let now = Instant::now();
+        for &id in &ids {
+            let _ = tx.send_frame(now, id, fid, Priority::Ref, &frame);
+        }
+        // Let the whole burst arrive before anything is delivered.
+        let settle = Instant::now() + Duration::from_millis(3);
+        while Instant::now() < settle {
+            let _ = tx.service(Instant::now());
+            let _ = rx.service(Instant::now());
+        }
+        let api = (fid % 2) as usize;
+        let now = Instant::now();
+        let mut n = 0u64;
+        let t = Instant::now();
+        if api == 0 {
+            while rx
+                .recv_any_with(now, |_, m, p| std::hint::black_box((m.seq, p.len())))
+                .is_some()
+            {
+                n += 1;
+            }
+        } else {
+            loop {
+                let k = rx.drain_ready(now, per_session, usize::MAX, |_, m, p| {
+                    std::hint::black_box((m.seq, p.len()));
+                });
+                if k == 0 {
+                    break;
+                }
+                n += k as u64;
+            }
+        }
+        ns[api] += t.elapsed().as_nanos();
+        pkts[api] += n;
+    }
+    println!(
+        "DELIVER sessions={sessions} recv_any_with: {:.1} ns/pkt ({} pkts)  drain_ready: {:.1} ns/pkt ({} pkts)",
+        ns[0] as f64 / pkts[0].max(1) as f64,
+        pkts[0],
+        ns[1] as f64 / pkts[1].max(1) as f64,
+        pkts[1]
+    );
+}
+
 /// CPU time the calling thread has used, in microseconds.
 #[cfg(unix)]
 fn thread_cpu_us() -> u64 {
@@ -650,6 +723,7 @@ fn main() {
         "lookup" => run_lookup(&args),
         "storm" => run_storm(&args),
         "shards" => run_shards(&args),
+        "deliver" => run_deliver(&args),
         _ => eprintln!("usage: engine_io_probe rx|tx|turns key=value ..."),
     }
 }

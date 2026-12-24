@@ -1612,6 +1612,52 @@ impl Engine {
         None
     }
 
+    /// Batch form of [`recv_any_with`](Self::recv_any_with): delivers what
+    /// the ready sessions hold, a run of up to `max_per_session` packets
+    /// per session and `max_total` in all, and returns the number delivered.
+    ///
+    /// A session is looked up and its timers re-indexed once per run rather
+    /// than once per packet. Each ready session is visited at most once per
+    /// call, in ready order; one that still holds deliverable media stays
+    /// ready, so call again while the result is nonzero (a caller that
+    /// interleaves other work, such as a relay's send pass, does it between
+    /// calls). Packets of one session keep their order; across sessions the
+    /// order is per-session runs instead of one packet per session in turn.
+    pub fn drain_ready(
+        &mut self,
+        now: Instant,
+        max_per_session: usize,
+        max_total: usize,
+        mut f: impl FnMut(u32, DeliveredPacket, &[u8]),
+    ) -> usize {
+        let now_us = self.now_us(now);
+        let per_session = max_per_session.max(1);
+        let mut total = 0usize;
+        for _ in 0..self.ready.len() {
+            if total >= max_total {
+                break;
+            }
+            let Some(i) = self.ready.pop_front() else {
+                break;
+            };
+            let e = &mut self.slots[i];
+            e.queued = false;
+            let cid = e.local_id;
+            if let Some(s) = e.session.as_mut() {
+                let budget = per_session.min(max_total - total);
+                let mut n = 0usize;
+                while n < budget && s.recv_packet_with(now_us, |m, p| f(cid, m, p)).is_some() {
+                    n += 1;
+                }
+                total += n;
+            }
+            // Once per run: back on the ready queue if media remains, and
+            // the session's next deadline into the timer index.
+            self.refresh(i, now_us);
+        }
+        total
+    }
+
     /// Queues a handshake datagram behind the media already staged, so it
     /// leaves in the same `sendmmsg` as the rest of this turn's output.
     fn queue_hello(&mut self, now: u64, dst: SocketAddr, bytes: &[u8]) {

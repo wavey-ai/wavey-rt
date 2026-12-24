@@ -659,3 +659,136 @@ fn failing_destination_does_not_hold_back_other_sessions() {
     }
     assert_eq!(a.stats(good).unwrap().wire_dropped, 0);
 }
+
+/// Three callers on one listener, each sending the same frames.
+fn fan_in() -> (Poll, Engine, Engine, Vec<u32>) {
+    let poll = Poll::new().unwrap();
+    let any: SocketAddr = ANY.parse().unwrap();
+    let mut rx = Engine::bind(poll.registry(), Token(1), any, false).unwrap();
+    let mut tx = Engine::bind(poll.registry(), Token(2), any, false).unwrap();
+    let cfg = SessionConfig {
+        delivery_mode: wavey_rt_core::DeliveryMode::Immediate,
+        ..session_cfg()
+    };
+    rx.set_listen_config(cfg.clone());
+    let ids: Vec<u32> = (0..3)
+        .map(|_| tx.connect(Instant::now(), rx.local_addr(), cfg.clone()))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ids.iter().all(|&id| tx.is_connected(id)) {
+        assert!(Instant::now() < deadline, "handshake timed out");
+        tx.service(Instant::now()).unwrap();
+        rx.service(Instant::now()).unwrap();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    // 6 frames of 20 fragments on every session, all received before any
+    // delivery.
+    let frame: Vec<u8> = (0..20 * 1316).map(|i| (i % 251) as u8).collect();
+    for fid in 0..6 {
+        for &id in &ids {
+            tx.send_frame(Instant::now(), id, fid, Priority::Ref, &frame)
+                .expect("queued");
+        }
+        let settle = Instant::now() + Duration::from_millis(30);
+        while Instant::now() < settle {
+            tx.service(Instant::now()).unwrap();
+            rx.service(Instant::now()).unwrap();
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+    (poll, tx, rx, ids)
+}
+
+type Delivered = Vec<(u32, u32, u16, u16, Vec<u8>)>;
+
+#[test]
+fn drain_ready_delivers_what_recv_any_with_delivers() {
+    // The same traffic twice; one receiver is drained a packet at a time,
+    // the other in runs.
+    let (_p1, _tx1, mut rx1, _) = fan_in();
+    let (_p2, _tx2, mut rx2, _) = fan_in();
+    let now = Instant::now();
+    let mut single: Delivered = Vec::new();
+    while rx1
+        .recv_any_with(now, |cid, m, p| {
+            single.push((cid, m.frame_id, m.frag_idx, m.frag_count, p.to_vec()))
+        })
+        .is_some()
+    {}
+    let mut batch: Delivered = Vec::new();
+    let mut calls = Vec::new();
+    loop {
+        let before = batch.len();
+        let n = rx2.drain_ready(now, 16, 40, |cid, m, p| {
+            assert_eq!(m.conn_id, cid);
+            batch.push((cid, m.frame_id, m.frag_idx, m.frag_count, p.to_vec()))
+        });
+        assert_eq!(n, batch.len() - before, "the count is what the closure saw");
+        if n == 0 {
+            break;
+        }
+        // The budgets: 40 a call, 16 a session a call, in unbroken runs.
+        assert!(n <= 40);
+        let run = &batch[before..];
+        let mut seen: Vec<u32> = Vec::new();
+        for chunk in run.chunk_by(|a, b| a.0 == b.0) {
+            assert!(chunk.len() <= 16, "run of {}", chunk.len());
+            assert!(!seen.contains(&chunk[0].0), "a session visited twice in one call");
+            seen.push(chunk[0].0);
+        }
+        calls.push(n);
+    }
+    assert_eq!(single.len(), 3 * 6 * 20);
+    assert_eq!(batch.len(), single.len());
+    assert!(calls.len() >= 9, "{calls:?}");
+    // Per session (in accept order on each receiver): the same packets in
+    // the same order, byte for byte.
+    let per_session = |all: &Delivered| {
+        let mut order: Vec<u32> = Vec::new();
+        for d in all {
+            if !order.contains(&d.0) {
+                order.push(d.0);
+            }
+        }
+        order
+            .iter()
+            .map(|cid| {
+                all.iter()
+                    .filter(|d| d.0 == *cid)
+                    .map(|d| (d.1, d.2, d.3, d.4.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (per_session(&single), per_session(&batch));
+    assert_eq!(a.len(), 3);
+    assert_eq!(a, b);
+    for s in &a {
+        assert!(s.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)));
+    }
+    // Nothing is left on either, by either call.
+    assert_eq!(rx2.drain_ready(now, 16, 40, |_, _, _| ()), 0);
+    assert!(rx2.recv_any_with(now, |_, _, _| ()).is_none());
+    assert_eq!(rx1.drain_ready(now, 16, 40, |_, _, _| ()), 0);
+}
+
+#[test]
+fn drain_ready_budget_of_zero_and_mixed_calls() {
+    let (_p, _tx, mut rx, _) = fan_in();
+    let now = Instant::now();
+    assert_eq!(rx.drain_ready(now, 16, 0, |_, _, _| panic!("no budget")), 0);
+    // A zero per-session budget still makes progress (treated as 1).
+    assert_eq!(rx.drain_ready(now, 0, usize::MAX, |_, _, _| ()), 3);
+    // The single-packet call and the batch call can be mixed.
+    let mut n = 3;
+    assert!(rx.recv_any_with(now, |_, _, _| ()).is_some());
+    n += 1;
+    loop {
+        let k = rx.drain_ready(now, usize::MAX, usize::MAX, |_, _, _| ());
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
+    assert_eq!(n, 3 * 6 * 20);
+}
