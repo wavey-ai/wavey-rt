@@ -32,6 +32,8 @@ use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
+mod blake3;
+
 /// AES-256-GCM authentication tag size in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
 

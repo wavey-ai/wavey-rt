@@ -18,7 +18,6 @@ description = "Sans-I/O broadcast-grade real-time video transport core (frame-na
 # every seal and open (6-12 ns per packet). `crypto.rs` wipes the cached key
 # once instead, when the session's keys drop.
 aes-gcm = "0.11"
-blake3 = "1"
 fips204 = "0.5"
 fips205 = "0.5"
 getrandom = "0.2"
