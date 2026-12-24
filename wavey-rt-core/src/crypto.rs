@@ -62,18 +62,22 @@ pub const AEAD_BACKEND: &str = aead::NAME;
 )]
 mod aead_portable {
     use super::AEAD_TAG_LEN;
+    use aes_gcm::aead::consts::U12;
     use aes_gcm::aead::inout::InOutBuf;
     use aes_gcm::aead::KeyInit;
-    use aes_gcm::{AeadInOut, Aes256Gcm};
+    use aes_gcm::aes::Aes256Enc;
+    use aes_gcm::{AeadInOut, AesGcm};
 
     pub(super) const NAME: &str = "aes-gcm";
 
-    #[derive(Clone)]
-    pub(super) struct Key(Aes256Gcm);
+    /// GCM only ever runs the block cipher forwards, so the key holds the
+    /// encryption schedule alone (`Aes256Gcm` also carries 240 B of decryption
+    /// round keys that are never read). Zeroized on drop (`zeroize` feature).
+    pub(super) struct Key(AesGcm<Aes256Enc, U12>);
 
     impl Key {
         pub(super) fn new(key: &[u8; 32]) -> Self {
-            Self(Aes256Gcm::new(key.into()))
+            Self(AesGcm::new(key.into()))
         }
 
         #[inline]
@@ -145,7 +149,6 @@ mod aead_ring {
 
     pub(super) const NAME: &str = "ring";
 
-    #[derive(Clone)]
     pub(super) struct Key(LessSafeKey);
 
     impl Key {
@@ -239,7 +242,6 @@ mod aead_ring {
 mod aead_aws_lc {
     use super::AEAD_TAG_LEN;
     use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-    use std::sync::Arc;
 
     pub(super) const NAME: &str = "aws-lc-rs";
 
@@ -247,20 +249,19 @@ mod aead_aws_lc {
     /// pure-Rust backend (see the module comment for the measurement).
     pub(super) const FAST_MIN_LEN: usize = 768;
 
-    /// `LessSafeKey` owns a heap `EVP_AEAD_CTX` and is not `Clone`; it is
-    /// immutable and `Send + Sync`, so clones of a session's crypto share it.
-    #[derive(Clone)]
+    /// `LessSafeKey` owns a heap `EVP_AEAD_CTX` (cleansed when freed); it is
+    /// immutable and `Send + Sync`.
     pub(super) struct Key {
-        fast: Arc<LessSafeKey>,
+        fast: LessSafeKey,
         small: super::aead_portable::Key,
     }
 
     impl Key {
         pub(super) fn new(key: &[u8; 32]) -> Self {
             Self {
-                fast: Arc::new(LessSafeKey::new(
+                fast: LessSafeKey::new(
                     UnboundKey::new(&AES_256_GCM, key).expect("AES-256-GCM key"),
-                )),
+                ),
                 small: super::aead_portable::Key::new(key),
             }
         }
@@ -875,16 +876,29 @@ fn derive_hybrid_aes256(
 }
 
 /// Cached AES-256-GCM cipher schedules for one established session.
+///
+/// One pointer wide: the key material lives in a single shared, immutable
+/// allocation, so a `SessionConfig` or `Session` carries 8 bytes of crypto
+/// state instead of 1.3 KB, cloning is a reference-count increment, and the
+/// keys are wiped when the last clone drops. `Clone + Send + Sync`; any number
+/// of threads may seal and open through clones at once.
 #[derive(Clone)]
 pub struct SessionCrypto {
-    tx_hello: [u8; 32],
-    rx_hello: [u8; 32],
-    tx: aead::Key,
-    rx: aead::Key,
+    keys: std::sync::Arc<SessionKeys>,
 }
 
-impl Drop for SessionCrypto {
+/// The per-session secrets: only what the data path and the hello
+/// confirmation need after the handshake (no KEM or X25519 material).
+struct SessionKeys {
+    tx: aead::Key,
+    rx: aead::Key,
+    tx_hello: [u8; 32],
+    rx_hello: [u8; 32],
+}
+
+impl Drop for SessionKeys {
     fn drop(&mut self) {
+        // The AEAD keys wipe themselves (aes-gcm `zeroize`, AWS-LC cleanse).
         self.tx_hello.zeroize();
         self.rx_hello.zeroize();
     }
@@ -911,20 +925,22 @@ impl SessionCrypto {
         tx_key.zeroize();
         rx_key.zeroize();
         Self {
-            tx_hello,
-            rx_hello,
-            tx,
-            rx,
+            keys: std::sync::Arc::new(SessionKeys {
+                tx,
+                rx,
+                tx_hello,
+                rx_hello,
+            }),
         }
     }
 
     /// Authenticate the canonical hello bytes (confirmation field zeroed).
     pub fn sign_hello(&self, message: &[u8]) -> [u8; 32] {
-        *blake3::keyed_hash(&self.tx_hello, message).as_bytes()
+        *blake3::keyed_hash(&self.keys.tx_hello, message).as_bytes()
     }
 
     pub fn verify_hello(&self, message: &[u8], tag: &[u8; 32]) -> bool {
-        let mut expected = *blake3::keyed_hash(&self.rx_hello, message).as_bytes();
+        let mut expected = *blake3::keyed_hash(&self.keys.rx_hello, message).as_bytes();
         let ok = constant_time_eq(&expected, tag);
         expected.zeroize();
         ok
@@ -959,7 +975,7 @@ impl SessionCrypto {
         assert_eq!(plain.len(), out.len());
         let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
         nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
-        self.tx.seal(nonce_bytes, aad, plain, out)
+        self.keys.tx.seal(nonce_bytes, aad, plain, out)
     }
 
     /// Encrypts `payload` in place and returns the 16-byte GCM tag.
@@ -976,7 +992,7 @@ impl SessionCrypto {
         let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
         // Each authenticated media path has a separate nonce space.
         nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
-        self.tx.seal_in_place(nonce_bytes, aad, payload)
+        self.keys.tx.seal_in_place(nonce_bytes, aad, payload)
     }
 
     /// Decrypts `cipher` directly into `out` in a single pass (zero intermediate
@@ -1003,7 +1019,7 @@ impl SessionCrypto {
         assert_eq!(cipher.len(), out.len());
         let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
         nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
-        self.rx.open(nonce_bytes, aad, cipher, out, tag)
+        self.keys.rx.open(nonce_bytes, aad, cipher, out, tag)
     }
 
     /// Decrypts and authenticates `payload` in place against `aad` and `tag`.
@@ -1024,7 +1040,7 @@ impl SessionCrypto {
         let mut nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, 0);
         // Each authenticated media path has a separate nonce space.
         nonce_bytes[10] = aad.get(1).copied().unwrap_or(0);
-        self.rx.open_in_place(nonce_bytes, aad, payload, tag)
+        self.keys.rx.open_in_place(nonce_bytes, aad, payload, tag)
     }
 }
 
@@ -2228,5 +2244,60 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Per-session crypto state (crypto-6)
+    // ------------------------------------------------------------------
+
+    /// `SessionCrypto` is one pointer wide (so is `Option<SessionCrypto>`, as
+    /// `SessionConfig` holds it), clones share one key block, and the block
+    /// goes away with the last clone.
+    #[test]
+    fn session_crypto_is_one_pointer_and_clones_share_keys() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<SessionCrypto>(), size_of::<usize>());
+        assert_eq!(size_of::<Option<SessionCrypto>>(), size_of::<usize>());
+
+        let a = SessionCrypto::from_keys([1; 32], [2; 32]);
+        let weak = std::sync::Arc::downgrade(&a.keys);
+        let b = a.clone();
+        let c = b.clone();
+        assert!(std::sync::Arc::ptr_eq(&a.keys, &b.keys));
+        assert_eq!(weak.strong_count(), 3);
+
+        // A clone keeps working after the original is gone.
+        let peer = SessionCrypto::from_keys([2; 32], [1; 32]);
+        let aad = [3u8; 24];
+        let mut buf = *b"slim session state";
+        let tag = a.encrypt_in_place(1, 2, 0, &aad, &mut buf);
+        drop(a);
+        drop(b);
+        assert_eq!(weak.strong_count(), 1);
+        assert!(peer.decrypt_in_place(1, 2, 0, &aad, &mut buf, &tag));
+        assert_eq!(&buf, b"slim session state");
+        let tag = c.encrypt_in_place(1, 3, 0, &aad, &mut buf);
+        assert!(peer.decrypt_in_place(1, 3, 0, &aad, &mut buf, &tag));
+        assert!(peer.verify_hello(b"hello", &c.sign_hello(b"hello")));
+        drop(c);
+        assert!(weak.upgrade().is_none(), "keys freed with the last clone");
+    }
+
+    /// The key block holds two AEAD keys and two 32-byte hello keys and
+    /// nothing from the handshake (no KEM ciphertext, encapsulation key or
+    /// X25519 material), and no AES decryption schedule.
+    #[test]
+    fn session_keys_hold_no_handshake_material() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<SessionKeys>(), 2 * size_of::<aead::Key>() + 64);
+        // The pure-Rust key carries the encryption schedule only.
+        assert!(
+            size_of::<aead_portable::Key>() < size_of::<aes_gcm::Aes256Gcm>(),
+            "{} vs {}",
+            size_of::<aead_portable::Key>(),
+            size_of::<aes_gcm::Aes256Gcm>()
+        );
+        // The client's transient handshake state: X25519 key, cached ek, ML-KEM dk.
+        assert!(size_of::<HybridKeypair>() <= 32 + 32 + MLKEM768_EK_LEN + 2400 + 16);
     }
 }

@@ -113,6 +113,15 @@ fn handshake(iters: u32, reps: u32) {
     bench("hs SessionCrypto::clone + drop", iters * 64, reps, |_| {
         black_box(black_box(&sc).clone());
     });
+    // What the engine does per accepted connection: clone the listener's
+    // config (crypto included), build the session, later drop it.
+    let cfg = wavey_rt_core::SessionConfig {
+        crypto: Some(sc.clone()),
+        ..Default::default()
+    };
+    bench("hs SessionConfig::clone + drop (with crypto)", iters * 64, reps, |_| {
+        black_box(black_box(&cfg).clone());
+    });
 }
 
 fn main() {
