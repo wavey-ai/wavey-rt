@@ -105,8 +105,9 @@ fn new_receive_ring_is_all_empty_slots() {
         .rcv_ring
         .iter()
         .all(|s| !s.occupied() && !s.has_payload() && s.seq() == 0));
-    // The FEC credit side table is only created by an FEC recovery.
-    assert!(rx.rcv_fec_detected_us.is_empty());
+    // The FEC credit side table comes with it, empty as well.
+    assert_eq!(rx.rcv_fec_detected_us.len(), 4_096);
+    assert!(rx.rcv_fec_detected_us.iter().all(|&t| t == 0));
 }
 
 /// FEC fills a never-NAKed hole (loss credited), then the original turns up:
@@ -179,19 +180,36 @@ fn reordered_original_after_fec_recovery_undoes_loss_credit() {
 }
 
 /// The receive direction takes its memory on first use; `prealloc_rx` is the
-/// opt-in that takes it up front (ring, slab chunks, FEC decoder rows).
+/// opt-in that takes it up front (ring, slab chunks, FEC decoder rows, FEC
+/// credit table, hole table, NAK-copy queue, feedback buffers). The
+/// allocator-call count under loss is checked in `tests/rx_prealloc.rs`.
 #[test]
 fn receive_side_memory_is_taken_by_use_or_by_prealloc_rx() {
     let (_, mut rx) = pair(SessionConfig::default(), false);
     assert!(rx.rcv_ring.is_empty());
     assert!(rx.rcv_fec_detected_us.is_empty());
     assert!(rx.holes.is_empty());
+    assert_eq!(rx.holes.capacity(), 0);
+    // With `warm_up`, its control buffers are kept as they are.
+    rx.warm_up();
+    let warm = rx.ctrl_spare.len();
     rx.prealloc_rx();
     assert_eq!(rx.rcv_ring.len(), DEFAULT_RING_SLOTS);
+    assert_eq!(rx.rcv_fec_detected_us.len(), DEFAULT_RING_SLOTS);
+    assert!(rx.holes.capacity() >= PREALLOC_HOLES);
+    assert!(rx.nak_copies.capacity() >= 256);
+    assert_eq!((warm, rx.ctrl_spare.len()), (16, 16));
+    assert_eq!(MAX_FEEDBACK_DGRAM_LEN, 572);
     // Idempotent: a second call keeps the ring.
     rx.rcv_ring[7].store(7, SourceMeta::default(), false, false);
     rx.prealloc_rx();
     assert!(rx.rcv_ring[7].holds(7));
+
+    // Without `warm_up` it provides the feedback buffers itself.
+    let (_, mut rx) = pair(SessionConfig::default(), false);
+    rx.prealloc_rx();
+    assert_eq!(rx.ctrl_spare.len(), 8);
+    assert!(rx.ctrl_spare.iter().all(|b| b.capacity() >= MAX_FEEDBACK_DGRAM_LEN));
 
     // A session that never calls it still receives and recovers with FEC.
     let cfg = SessionConfig {

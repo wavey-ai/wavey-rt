@@ -135,6 +135,25 @@ impl HoleTab {
         }
     }
 
+    /// Takes the memory for `holes` simultaneous holes now, so the first
+    /// losses do not grow the table on the receive path.
+    pub fn reserve(&mut self, holes: usize) {
+        self.v.reserve(holes.saturating_sub(self.v.len()));
+        // The heap is rebuilt once it exceeds `2 * holes + 64` entries.
+        let heap = 2 * holes + 64;
+        self.due.reserve(heap.saturating_sub(self.due.len()));
+        self.cand.reserve(holes.saturating_sub(self.cand.len()));
+    }
+
+    /// Holes the table can take without growing.
+    #[cfg(test)]
+    pub fn capacity(&self) -> usize {
+        self.v
+            .capacity()
+            .min(self.cand.capacity())
+            .min(self.due.capacity().saturating_sub(64) / 2)
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.v.is_empty()
@@ -817,6 +836,61 @@ mod tests {
                 best[2] as f64 / n as f64
             );
         }
+    }
+
+    /// After `reserve(n)`, n holes at once (inserted, indexed, NAKed in
+    /// full, some left unsent, re-indexed under new keys) never grow the
+    /// table's storage.
+    #[test]
+    fn reserved_table_does_not_grow() {
+        let k = |iv| DueKeys {
+            iv,
+            rw: 0,
+            srtt: 20_000,
+            min_rtt: 20_000,
+            tight: false,
+        };
+        let mut t = HoleTab::new();
+        assert_eq!(t.capacity(), 0);
+        t.reserve(128);
+        assert!(t.capacity() >= 128);
+        let caps = (t.v.capacity(), t.due.capacity(), t.cand.capacity());
+        for round in 0..20u64 {
+            let base = round * 1_000;
+            let now = round * 50_000;
+            for i in 0..128u64 {
+                t.insert(
+                    base + i * 2,
+                    Hole {
+                        end: base + i * 2,
+                        detected_us: now,
+                        last_nak_us: now,
+                        deadline_us: now as i64 + 10_000_000,
+                        naks_sent: 0,
+                        is_outage: false,
+                    },
+                );
+            }
+            assert_eq!(t.len(), 128);
+            // Three NAK passes; the first leaves half the due holes unsent.
+            for (pass, per) in [(0u64, 16usize), (1, 64), (2, 64)] {
+                let at = now + pass * 15_000;
+                let sent = tab_nak_pass(&mut t, at, &k(10_000), 4, per);
+                assert!(!sent.is_empty());
+                t.min_due_at(at, &k(10_000));
+            }
+            // The RTT estimate moves: the heap is rebuilt in place.
+            t.min_due_at(now + 40_000, &k(12_000));
+            for i in 0..128u64 {
+                assert!(t.take(base + i * 2).is_some());
+            }
+            assert!(t.is_empty());
+        }
+        // Storage only ever grows, so equal capacities mean it never did.
+        assert_eq!((t.v.capacity(), t.due.capacity(), t.cand.capacity()), caps);
+        // A second reserve of the same size takes nothing more.
+        t.reserve(128);
+        assert_eq!((t.v.capacity(), t.due.capacity(), t.cand.capacity()), caps);
     }
 
     #[test]

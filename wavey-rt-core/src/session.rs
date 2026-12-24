@@ -124,6 +124,10 @@ const TAIL_GRACE_US: u64 = 4_000;
 const MIN_RENAK_US: u64 = 4_000;
 /// Maximum pending proactive/reactive repairs queued.
 const MAX_PENDING_REPAIRS: usize = 512;
+/// Largest feedback datagram: header, fixed body, every NAK range, AEAD tag.
+const MAX_FEEDBACK_DGRAM_LEN: usize = COMMON_HDR_LEN + 28 + MAX_FEEDBACK_NAKS * 8 + AEAD_TAG_LEN;
+/// Simultaneous holes [`Session::prealloc_rx`] makes room for.
+const PREALLOC_HOLES: usize = 64;
 
 /// Receiver packet release policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -460,7 +464,7 @@ pub struct Session {
     holes: HoleTab,
     /// Detection time of the hole each FEC-recovered slot filled, by ring
     /// index; read only while that slot carries an FEC loss credit. Created
-    /// on the first such recovery.
+    /// on the first such recovery, or by `prealloc_rx`.
     rcv_fec_detected_us: Vec<u64>,
     holes_max_key: u64,
     holes_min_due_us: u64,
@@ -652,14 +656,38 @@ impl Session {
         self.snd_slab.prealloc(4);
     }
 
-    /// Creates the receive ring and pre-warms what a receiver uses under
-    /// loss (slab chunks, FEC decoder rows) so the first packets and the
-    /// first repair allocate nothing. Optional: without it the same memory
-    /// is taken on first use.
+    /// Takes, ahead of the first datagram, the memory a receiver otherwise
+    /// takes on first use: the receive ring, four payload chunks (256
+    /// packets), the FEC decoder's rows, the FEC loss-credit table, room for
+    /// 64 simultaneous holes, the NAK-copy queue and, unless
+    /// [`warm_up`](Self::warm_up) already made control buffers, eight
+    /// feedback buffers. The ring, the chunks and the credit table are
+    /// zeroed, untouched memory: they cost address space until used.
+    /// Optional: without it the same memory is taken on first use.
+    ///
+    /// What can still allocate on the receive path afterwards: a payload
+    /// chunk (92 KiB) whenever more chunks are in use than ever before, the
+    /// hole table beyond 64 holes at once, the deferred FEC-credit queue
+    /// beyond 64 entries (reordering paths only), the FEC decoder when a
+    /// repair cannot be solved at once and is kept as an equation, and a
+    /// 512-byte control buffer from `warm_up` the first time it carries a
+    /// feedback with more than 56 NAK ranges (58 without encryption).
     pub fn prealloc_rx(&mut self) {
         self.ensure_rcv_init();
         self.rcv_slab.prealloc(4);
         self.fec_dec.warm_up();
+        if self.rcv_fec_detected_us.is_empty() {
+            self.rcv_fec_detected_us = vec![0u64; self.rcv_ring.len()];
+        }
+        self.holes.reserve(PREALLOC_HOLES);
+        // `emit_feedback` stops queueing copies at 256.
+        self.nak_copies
+            .reserve(256usize.saturating_sub(self.nak_copies.len()));
+        // Sized for the largest feedback (64 NAK ranges and a tag).
+        while self.ctrl_spare.len() < 8 {
+            self.ctrl_spare
+                .push(Vec::with_capacity(MAX_FEEDBACK_DGRAM_LEN));
+        }
     }
 
     /// Seeds RTT from the 1-RTT handshake so timers and adaptive FEC start accurate.
