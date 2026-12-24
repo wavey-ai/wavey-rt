@@ -494,7 +494,8 @@ pub enum Event<'a> {
         /// [`Ring::arm_recv`].
         addr: Option<SocketAddr>,
         data: &'a mut [u8],
-        /// The datagram was longer than the buffer.
+        /// The datagram was longer than the buffer (one that fills it
+        /// exactly is not truncated).
         truncated: bool,
     },
     /// A send failed. `errno` is the kernel's error (`EAGAIN` when the
@@ -1434,6 +1435,20 @@ impl Completions<'_> {
                         continue;
                     }
                     if bid >= rx.buf_count {
+                        if kind == K_RECV && res == 0 {
+                            // An empty datagram on a connected socket: the
+                            // kernel reports it without a buffer (and has
+                            // ended the multishot; `recv_ended` above has
+                            // listed the re-arm).
+                            rx.datagrams += 1;
+                            return Some(Event::Recv {
+                                sock,
+                                token: s.token,
+                                addr: None,
+                                data: &mut [],
+                                truncated: false,
+                            });
+                        }
                         continue;
                     }
                     let buf_len = rx.buf_len as usize;
@@ -1442,7 +1457,9 @@ impl Completions<'_> {
                     // the pool mapping.
                     let base = unsafe { rx.pool.add(bid as usize * buf_len) };
                     let (off, len, addr, truncated) = if kind == K_RECV {
-                        (0, total, None, total == buf_len)
+                        // `MSG_TRUNC` on the receive makes `res` the length
+                        // of the datagram, not of what was copied.
+                        (0, total, None, res as usize > buf_len)
                     } else {
                         if total < RECVMSG_OVERHEAD {
                             rx.recycle(bid as u16);
@@ -2333,6 +2350,11 @@ impl Ring {
     /// arrive as [`Event::Recv`] with `addr: None`. Stays armed (the ring
     /// re-arms it when the kernel ends the multishot) until the socket is
     /// deregistered. Takes effect in the next submit.
+    ///
+    /// An empty datagram is delivered as an empty slice. In both receive
+    /// modes Linux 6.8 ends the multishot on one (a zero-byte read), which
+    /// costs a re-arm SQE in the next submit and nothing else: what
+    /// arrives meanwhile waits in the socket.
     pub fn arm_recv(&mut self, sock: SockId) -> io::Result<()> {
         self.arm(sock, WANT_RECV)
     }
@@ -2949,14 +2971,18 @@ impl Ring {
                 return Ok(false);
             }
             self.rx.rearm.pop();
-            let (opcode, kind, addr, len) = if s.want == WANT_RECV {
-                (sys::OP_RECV, K_RECV, 0, 0)
+            // RECV: `MSG_TRUNC` asks for the datagram's real length as the
+            // result, which is how a cut one is told from one that fills
+            // the buffer exactly. (RECVMSG reports `MSG_TRUNC` by itself.)
+            let (opcode, kind, addr, len, msg_flags) = if s.want == WANT_RECV {
+                (sys::OP_RECV, K_RECV, 0, 0, libc::MSG_TRUNC as u32)
             } else {
                 (
                     sys::OP_RECVMSG,
                     K_RECVMSG,
                     ptr::from_ref(&*self.recvmsg_hdr) as u64,
                     1,
+                    0,
                 )
             };
             self.tx.push_sqe(Sqe {
@@ -2967,7 +2993,7 @@ impl Ring {
                 off: 0,
                 addr,
                 len,
-                op_flags: 0,
+                op_flags: msg_flags,
                 user_data: ud(kind, idx, s.gen, 0),
                 buf_group: BGID,
                 personality: 0,

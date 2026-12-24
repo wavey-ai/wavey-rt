@@ -1167,6 +1167,100 @@ fn oversize_datagram_is_flagged_truncated() {
     );
 }
 
+/// The edges of a receive buffer, in both receive modes: an empty
+/// datagram is delivered (as an empty slice), one that fills the buffer
+/// exactly is not called truncated, one byte more is.
+#[test]
+fn empty_and_buffer_sized_datagrams() {
+    let cfg = Config {
+        recv_buffer_len: 1024,
+        ..Config::default()
+    };
+    let Some(mut ring) = ring_with(&cfg) else {
+        return;
+    };
+    let big: Vec<u8> = (0..3000u32).map(|i| (i * 7) as u8).collect();
+    let take = |ring: &mut Ring, n: usize| -> Vec<(usize, bool)> {
+        let mut seen = Vec::new();
+        let t0 = Instant::now();
+        while seen.len() < n {
+            assert!(t0.elapsed() < Duration::from_secs(5), "got {seen:?}");
+            ring.submit_and_wait(1, Some(Duration::from_millis(50)))
+                .unwrap();
+            let mut cq = ring.completions();
+            while let Some(ev) = cq.next() {
+                match ev {
+                    Event::Recv {
+                        data, truncated, ..
+                    } => {
+                        assert_eq!(&*data, &big[..data.len()]);
+                        seen.push((data.len(), truncated));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        seen
+    };
+
+    // Connected socket: multishot RECV, the whole buffer is payload.
+    let (a, b) = pair();
+    let ia = ring.register_socket(&a, 1).unwrap();
+    ring.arm_recv(ia).unwrap();
+    ring.submit().unwrap();
+    let sizes = [0usize, 3, 1024, 1023, 1025, 0, 3000, 0];
+    for n in sizes {
+        b.send(&big[..n]).unwrap();
+    }
+    assert_eq!(
+        take(&mut ring, sizes.len()),
+        vec![
+            (0, false),
+            (3, false),
+            (1024, false),
+            (1023, false),
+            (1024, true),
+            (0, false),
+            (1024, true),
+            (0, false),
+        ]
+    );
+    // An empty datagram ends the kernel's multishot (a zero-byte read is
+    // "end of stream" to it); the ring re-arms it in the next submit.
+    let arms = ring.stats().arms;
+    eprintln!("RECV: {arms} arms for 8 datagrams, 3 of them empty");
+    ring.deregister_socket(ia).unwrap();
+
+    // Unconnected socket: multishot RECVMSG, 44 bytes of each buffer go to
+    // the kernel's header and the address.
+    let u = udp();
+    let iu = ring.register_socket(&u, 2).unwrap();
+    ring.arm_recv_from(iu).unwrap();
+    ring.submit().unwrap();
+    let room = 1024 - uring::RECVMSG_OVERHEAD;
+    let src = udp();
+    let sizes = [0usize, 3, room, room - 1, room + 1, 0, 3000];
+    for n in sizes {
+        src.send_to(&big[..n], u.local_addr().unwrap()).unwrap();
+    }
+    assert_eq!(
+        take(&mut ring, sizes.len()),
+        vec![
+            (0, false),
+            (3, false),
+            (room, false),
+            (room - 1, false),
+            (room, true),
+            (0, false),
+            (room, true),
+        ]
+    );
+    eprintln!(
+        "RECVMSG: {} arms for 7 datagrams, 2 of them empty",
+        ring.stats().arms - arms
+    );
+}
+
 /// IPv6 addresses round-trip through RECVMSG and SEND-with-address.
 #[test]
 fn ipv6_addresses() {
