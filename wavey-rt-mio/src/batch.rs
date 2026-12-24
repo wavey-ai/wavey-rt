@@ -10,7 +10,7 @@ mod linux {
     use std::os::fd::RawFd;
     use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 
-    pub const BATCH: usize = 64;
+    pub use super::BATCH;
     pub const SLOT_BYTES: usize = MAX_DATAGRAM_LEN + 64;
 
     pub struct RecvBatch {
@@ -103,52 +103,192 @@ mod linux {
         }
     }
 
+    /// `UDP_SEGMENT` control message: one `cmsghdr` plus the `u16` segment
+    /// size. `repr(C)` pads it to `CMSG_SPACE(2)` on every Linux ABI.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GsoCmsg {
+        hdr: libc::cmsghdr,
+        seg: u16,
+    }
+
+    /// Destinations that rejected a GSO train are sent singly from then on.
+    /// More distinct rejections than this turn GSO off for the whole socket.
+    pub const GSO_DENY_MAX: usize = 8;
+
     /// Scratch for one system call. The shared queue owns all payloads.
     pub struct Sender {
+        /// One destination per message.
         addrs: [libc::sockaddr_storage; BATCH],
+        /// One iovec per packet; a GSO train's message spans several.
         iovs: [libc::iovec; BATCH],
         hdrs: [libc::mmsghdr; BATCH],
+        cmsgs: [GsoCmsg; BATCH],
+        /// Packets carried by each message of the last build.
+        counts: [u8; BATCH],
+        gso: bool,
+        deny: Vec<SocketAddr>,
+        pub stats: super::TxStats,
+        #[cfg(test)]
+        pub last_plan: Vec<u8>,
     }
-    // SAFETY: submit rewrites every pointer before the synchronous syscall.
+    // SAFETY: the raw pointers in `iovs` and `hdrs` are scratch. `submit`
+    // rewrites every one it hands to the kernel before the synchronous
+    // syscall and none is read afterwards, so moving the value to another
+    // thread cannot leave a pointer that is later dereferenced.
     unsafe impl Send for Sender {}
     impl Sender {
         pub fn new() -> Self {
-            // SAFETY: zeroed sockaddr, iovec and message headers are valid.
-            unsafe { mem::zeroed() }
+            Self {
+                // SAFETY: zeroed sockaddr, iovec, cmsg and message headers
+                // are valid values of those plain C structs.
+                addrs: unsafe { mem::zeroed() },
+                iovs: unsafe { mem::zeroed() },
+                hdrs: unsafe { mem::zeroed() },
+                cmsgs: unsafe { mem::zeroed() },
+                counts: [0; BATCH],
+                gso: false,
+                deny: Vec::new(),
+                stats: super::TxStats::default(),
+                #[cfg(test)]
+                last_plan: Vec::new(),
+            }
         }
+
+        /// True when the kernel knows `UDP_SEGMENT` (Linux 4.18+). Older
+        /// kernels skip the unknown control message and would send a train
+        /// as one oversized datagram, so trains are built only after this.
+        pub fn probe_gso(socket: &mio::net::UdpSocket) -> bool {
+            use std::os::fd::AsRawFd;
+            let fd = socket.as_raw_fd();
+            let mut val: libc::c_int = 0;
+            let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: val and len are live, correctly sized out-parameters.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_UDP,
+                    libc::UDP_SEGMENT,
+                    std::ptr::from_mut(&mut val).cast(),
+                    &mut len,
+                )
+            };
+            rc == 0
+        }
+
+        pub fn set_gso(&mut self, on: bool) {
+            self.gso = on;
+        }
+
+        pub fn gso(&self) -> bool {
+            self.gso
+        }
+
+        /// Lays `packets` out as messages: a run to one destination becomes
+        /// one GSO train, anything else one message per datagram.
+        fn build(&mut self, packets: &[super::Packet]) -> usize {
+            let mut m = 0;
+            let mut i = 0;
+            while i < packets.len() {
+                let first = &packets[i];
+                let n = if self.gso && (self.deny.is_empty() || !self.deny.contains(&first.dst)) {
+                    super::train_len(&packets[i..])
+                } else {
+                    1
+                };
+                for (iov, p) in self.iovs[i..i + n].iter_mut().zip(&packets[i..i + n]) {
+                    *iov = libc::iovec {
+                        iov_base: p.bytes.as_ptr().cast_mut().cast(),
+                        iov_len: p.len,
+                    };
+                }
+                let (addr, len) = addr_to_storage(first.dst);
+                self.addrs[m] = addr;
+                let h = &mut self.hdrs[m].msg_hdr;
+                h.msg_name = std::ptr::from_mut(&mut self.addrs[m]).cast();
+                h.msg_namelen = len;
+                h.msg_iov = &mut self.iovs[i];
+                h.msg_iovlen = n as _;
+                if n > 1 {
+                    let c = &mut self.cmsgs[m];
+                    c.hdr.cmsg_len = (mem::size_of::<libc::cmsghdr>() + mem::size_of::<u16>()) as _;
+                    c.hdr.cmsg_level = libc::SOL_UDP;
+                    c.hdr.cmsg_type = libc::UDP_SEGMENT;
+                    c.seg = first.len as u16;
+                    h.msg_control = std::ptr::from_mut(c).cast();
+                    h.msg_controllen = mem::size_of::<GsoCmsg>() as _;
+                } else {
+                    h.msg_control = std::ptr::null_mut();
+                    h.msg_controllen = 0;
+                }
+                h.msg_flags = 0;
+                self.hdrs[m].msg_len = 0;
+                self.counts[m] = n as u8;
+                m += 1;
+                i += n;
+            }
+            m
+        }
+
+        /// Sends a prefix of `packets` (at most [`BATCH`]) with one
+        /// `sendmmsg` and returns how many packets left. A GSO train is one
+        /// message, so it leaves whole or not at all and order is kept.
         pub fn submit(
             &mut self,
             socket: &mio::net::UdpSocket,
             packets: &[super::Packet],
-        ) -> io::Result<usize> {
+        ) -> Result<usize, super::SubmitError> {
             use std::os::fd::AsRawFd;
-            for (i, p) in packets.iter().enumerate() {
-                let (addr, len) = addr_to_storage(p.dst);
-                self.addrs[i] = addr;
-                self.iovs[i] = libc::iovec {
-                    iov_base: p.bytes.as_ptr().cast_mut().cast(),
-                    iov_len: p.len,
+            let fd = socket.as_raw_fd();
+            let packets = &packets[..packets.len().min(BATCH)];
+            loop {
+                let msgs = self.build(packets);
+                #[cfg(test)]
+                {
+                    self.last_plan = self.counts[..msgs].to_vec();
+                }
+                self.stats.syscalls += 1;
+                // SAFETY: `build` pointed the first `msgs` headers at
+                // addresses, iovecs and control messages owned by `self`,
+                // and each iovec at a packet borrowed until sendmmsg returns.
+                let n = unsafe {
+                    libc::sendmmsg(fd, self.hdrs.as_mut_ptr(), msgs as _, libc::MSG_DONTWAIT)
                 };
-                let h = &mut self.hdrs[i].msg_hdr;
-                h.msg_name = std::ptr::from_mut(&mut self.addrs[i]).cast();
-                h.msg_namelen = len;
-                h.msg_iov = &mut self.iovs[i];
-                h.msg_iovlen = 1;
-                self.hdrs[i].msg_len = 0;
-            }
-            // SAFETY: each descriptor borrows a live packet until sendmmsg returns.
-            let n = unsafe {
-                libc::sendmmsg(
-                    socket.as_raw_fd(),
-                    self.hdrs.as_mut_ptr(),
-                    packets.len() as _,
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
+                if n >= 0 {
+                    let mut sent = 0;
+                    for &c in &self.counts[..n as usize] {
+                        sent += c as usize;
+                        if c > 1 {
+                            self.stats.gso_trains += 1;
+                            self.stats.gso_segments += c as u64;
+                        }
+                    }
+                    self.stats.packets += sent as u64;
+                    return Ok(sent);
+                }
+                let error = io::Error::last_os_error();
+                // sendmmsg reports an error only for its first message.
+                let failed = self.counts[0] as usize;
+                if failed > 1
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL | libc::EIO | libc::EMSGSIZE | libc::EOPNOTSUPP)
+                    )
+                {
+                    // The kernel or this route refused segmentation (no
+                    // checksum offload, IPsec, segment above the path MTU).
+                    // Nothing of the train was sent: stop building trains
+                    // for this destination and resend it datagram by datagram.
+                    self.stats.gso_rejects += 1;
+                    if self.deny.len() < GSO_DENY_MAX {
+                        self.deny.push(packets[0].dst);
+                    } else {
+                        self.gso = false;
+                        self.deny = Vec::new();
+                    }
+                    continue;
+                }
+                return Err(super::SubmitError { error, failed });
             }
         }
     }
@@ -221,29 +361,100 @@ mod linux {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use linux::{RecvBatch, Sender, BATCH};
+pub use linux::{RecvBatch, Sender};
 
 use std::{io, net::SocketAddr};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// Packets per batch: the outbox capacity and the most datagrams one
+/// `recvmmsg` / `sendmmsg` carries.
 pub const BATCH: usize = 64;
 
+/// Most segments the kernel accepts in one `UDP_SEGMENT` send
+/// (`UDP_MAX_SEGMENTS` is 64 up to Linux 6.8).
+pub const GSO_MAX_SEGMENTS: usize = 64;
+/// Largest UDP payload of one send over IPv4 (65,535 - 20 - 8).
+pub const GSO_MAX_BYTES: usize = 65_507;
+
+/// Send-side counters kept by the socket backend.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TxStats {
+    /// Send system calls issued (`sendmmsg`, or `sendto` on the portable path).
+    pub syscalls: u64,
+    /// Datagrams the kernel accepted.
+    pub packets: u64,
+    /// Messages sent as a GSO train of two or more segments.
+    pub gso_trains: u64,
+    /// Datagrams that left inside a GSO train.
+    pub gso_segments: u64,
+    /// Trains the kernel refused; each was resent datagram by datagram.
+    pub gso_rejects: u64,
+}
+
+/// A send the kernel refused for good.
+#[derive(Debug)]
+pub struct SubmitError {
+    pub error: io::Error,
+    /// Packets at the head of the batch covered by the refused message.
+    pub failed: usize,
+}
+
+/// Length of the GSO train that starts at `packets[0]`: consecutive
+/// datagrams to one destination, all the size of the first except an
+/// optional shorter last one, within the kernel's segment and byte limits.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", test)),
+    allow(dead_code)
+)]
+#[inline]
+pub fn train_len(packets: &[Packet]) -> usize {
+    let first = &packets[0];
+    let seg = first.len;
+    let mut total = seg;
+    let mut n = 1;
+    while n < packets.len() && n < GSO_MAX_SEGMENTS {
+        let p = &packets[n];
+        if p.len == 0 || p.len > seg || p.dst != first.dst || total + p.len > GSO_MAX_BYTES {
+            break;
+        }
+        total += p.len;
+        n += 1;
+        if p.len < seg {
+            break;
+        }
+    }
+    n
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub struct Sender;
+pub struct Sender {
+    pub stats: TxStats,
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl Sender {
     pub fn new() -> Self {
-        Self
+        Self {
+            stats: TxStats::default(),
+        }
+    }
+    pub fn gso(&self) -> bool {
+        false
     }
     pub fn submit(
         &mut self,
         socket: &mio::net::UdpSocket,
         packets: &[Packet],
-    ) -> io::Result<usize> {
+    ) -> Result<usize, SubmitError> {
         let p = &packets[0];
-        socket.send_to(&p.bytes[..p.len], p.dst).map(|_| 1)
+        self.stats.syscalls += 1;
+        match socket.send_to(&p.bytes[..p.len], p.dst) {
+            Ok(_) => {
+                self.stats.packets += 1;
+                Ok(1)
+            }
+            Err(error) => Err(SubmitError { error, failed: 1 }),
+        }
     }
 }
 
@@ -316,7 +527,7 @@ impl Outbox {
     pub fn flush(
         &mut self,
         now: u64,
-        mut submit: impl FnMut(&[Packet]) -> io::Result<usize>,
+        mut submit: impl FnMut(&[Packet]) -> Result<usize, SubmitError>,
         mut account: impl FnMut(&Packet, bool),
     ) -> io::Result<bool> {
         // Retire expired writes anywhere in a blocked batch, keeping FIFO order.
@@ -344,12 +555,17 @@ impl Outbox {
                     }
                     self.head += n;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if is_transient_send_err(&e) => return Ok(false),
+                Err(e) if e.error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if is_transient_send_err(&e.error) => return Ok(false),
                 Err(e) => {
-                    account(&pending[0], false);
-                    self.head += 1;
-                    return Err(e);
+                    // The refused message may be a whole train: all of it
+                    // went to the one destination the kernel turned down.
+                    let failed = e.failed.clamp(1, pending.len());
+                    for p in &pending[..failed] {
+                        account(p, false);
+                    }
+                    self.head += failed;
+                    return Err(e.error);
                 }
             }
         }
@@ -370,6 +586,10 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fail(error: io::Error) -> SubmitError {
+        SubmitError { error, failed: 1 }
+    }
     #[test]
     fn permanent_error_drops_only_the_failed_packet() {
         let mut q = Outbox::new();
@@ -382,7 +602,7 @@ mod tests {
         let error = q
             .flush(
                 1,
-                |_| Err(io::ErrorKind::InvalidInput.into()),
+                |_| Err(fail(io::ErrorKind::InvalidInput.into())),
                 |p, sent| outcomes.push((p.id, sent)),
             )
             .unwrap_err();
@@ -415,7 +635,7 @@ mod tests {
                 |p| if p[0].id == 0 {
                     Ok(1)
                 } else {
-                    Err(io::ErrorKind::WouldBlock.into())
+                    Err(fail(io::ErrorKind::WouldBlock.into()))
                 },
                 |p, s| outcomes.push((p.id, s))
             )
@@ -446,7 +666,7 @@ mod tests {
         let flushed = q
             .flush(
                 10,
-                |_| Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+                |_| Err(fail(io::Error::from_raw_os_error(libc::ENOBUFS))),
                 |p, ok| outcomes.push((p.id, ok)),
             )
             .expect("ENOBUFS must be treated as transient backpressure");
@@ -457,5 +677,217 @@ mod tests {
             .flush(20, |_| Ok(1), |p, ok| outcomes.push((p.id, ok)))
             .unwrap());
         assert_eq!(outcomes, [(7, true)]);
+    }
+
+    fn pkt(dst: SocketAddr, len: usize, tag: u8) -> Packet {
+        let mut p = Packet {
+            bytes: [0; MAX_DATAGRAM_LEN],
+            len,
+            dst,
+            owner: 0,
+            id: 0,
+            expires: u64::MAX,
+        };
+        for (i, b) in p.bytes[..len].iter_mut().enumerate() {
+            *b = tag.wrapping_add(i as u8);
+        }
+        p
+    }
+
+    #[test]
+    fn train_groups_equal_sizes_with_optional_short_tail() {
+        let a: SocketAddr = "127.0.0.1:1000".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:1001".parse().unwrap();
+        let mk = |spec: &[(SocketAddr, usize)]| -> Vec<Packet> {
+            spec.iter().map(|&(d, l)| pkt(d, l, 0)).collect()
+        };
+        // Equal sizes, then a shorter tail closes the train.
+        let q = mk(&[(a, 1200), (a, 1200), (a, 1200), (a, 700), (a, 700)]);
+        assert_eq!(train_len(&q), 4);
+        assert_eq!(train_len(&q[3..]), 2);
+        // A longer packet can never join.
+        assert_eq!(train_len(&mk(&[(a, 700), (a, 1200)])), 1);
+        // Another destination ends the run.
+        assert_eq!(train_len(&mk(&[(a, 900), (a, 900), (b, 900)])), 2);
+        // A single packet is a train of one.
+        assert_eq!(train_len(&mk(&[(a, 900)])), 1);
+        // Segment limit.
+        let many = mk(&[(a, 100); 80]);
+        assert_eq!(train_len(&many), GSO_MAX_SEGMENTS);
+        // Byte limit: only whole datagrams within 65,507 bytes.
+        let big = mk(&[(a, MAX_DATAGRAM_LEN); 64]);
+        let n = train_len(&big);
+        assert_eq!(n, GSO_MAX_BYTES / MAX_DATAGRAM_LEN);
+        assert!(n * MAX_DATAGRAM_LEN <= GSO_MAX_BYTES);
+        // The short tail must respect the byte limit too.
+        let mut edge = mk(&[(a, 1489); 43]);
+        edge.push(pkt(a, 1480, 0));
+        edge.push(pkt(a, 1480, 0));
+        assert_eq!(train_len(&edge), 44);
+        assert!(43 * 1489 + 1480 <= GSO_MAX_BYTES);
+        let mut over = mk(&[(a, 1500); 43]);
+        over.push(pkt(a, 1008, 0));
+        assert_eq!(train_len(&over), 43);
+        assert!(43 * 1500 + 1008 > GSO_MAX_BYTES);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod linux_gso {
+        use super::super::linux::GSO_DENY_MAX;
+        use super::*;
+        use std::time::Duration;
+
+        fn sink() -> (std::net::UdpSocket, SocketAddr) {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            let a = s.local_addr().unwrap();
+            (s, a)
+        }
+
+        fn sender(gso: bool) -> (mio::net::UdpSocket, Box<Sender>) {
+            let sock = mio::net::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut tx = Box::new(Sender::new());
+            assert!(Sender::probe_gso(&sock), "kernel lacks UDP_SEGMENT");
+            tx.set_gso(gso);
+            (sock, tx)
+        }
+
+        /// Reads `want.len()` datagrams and checks each one's exact bytes.
+        fn expect(rx: &std::net::UdpSocket, want: &[&Packet]) {
+            let mut buf = [0u8; 65_536];
+            for (k, p) in want.iter().enumerate() {
+                let n = rx.recv(&mut buf).unwrap_or_else(|e| panic!("datagram {k}: {e}"));
+                assert_eq!(n, p.len, "datagram {k} length");
+                assert_eq!(&buf[..n], &p.bytes[..p.len], "datagram {k} bytes");
+            }
+            rx.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            assert!(rx.recv(&mut buf).is_err(), "unexpected extra datagram");
+            rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        }
+
+        fn send_all(tx: &mut Sender, sock: &mio::net::UdpSocket, q: &[Packet]) {
+            let mut off = 0;
+            while off < q.len() {
+                off += tx.submit(sock, &q[off..]).expect("send");
+            }
+        }
+
+        #[test]
+        fn trains_keep_datagram_boundaries_and_order() {
+            let (rx_a, a) = sink();
+            let (rx_b, b) = sink();
+            let (sock, mut tx) = sender(true);
+            let q = vec![
+                pkt(a, 1200, 1),
+                pkt(a, 1200, 2),
+                pkt(a, 1200, 3),
+                pkt(a, 1200, 4),
+                pkt(a, 700, 5),
+                pkt(b, 300, 6),
+                pkt(a, 900, 7),
+                pkt(a, 900, 8),
+                pkt(a, 1000, 9),
+                pkt(b, 64, 10),
+                pkt(b, 64, 11),
+            ];
+            assert_eq!(tx.submit(&sock, &q).unwrap(), q.len());
+            assert_eq!(tx.last_plan, [5, 1, 2, 1, 2]);
+            assert_eq!(tx.stats.syscalls, 1);
+            assert_eq!(tx.stats.packets, 11);
+            assert_eq!(tx.stats.gso_trains, 3);
+            assert_eq!(tx.stats.gso_segments, 9);
+            expect(&rx_a, &[&q[0], &q[1], &q[2], &q[3], &q[4], &q[6], &q[7], &q[8]]);
+            expect(&rx_b, &[&q[5], &q[9], &q[10]]);
+        }
+
+        #[test]
+        fn trains_respect_segment_and_byte_limits() {
+            let (rx, a) = sink();
+            let (sock, mut tx) = sender(true);
+            // 64 small datagrams: exactly the kernel's segment limit.
+            let small: Vec<Packet> = (0..BATCH).map(|i| pkt(a, 100, i as u8)).collect();
+            assert_eq!(tx.submit(&sock, &small).unwrap(), BATCH);
+            assert_eq!(tx.last_plan, [64]);
+            expect(&rx, &small.iter().collect::<Vec<_>>());
+            // 64 full-size datagrams: the 65,507-byte limit splits them.
+            let big: Vec<Packet> = (0..BATCH)
+                .map(|i| pkt(a, MAX_DATAGRAM_LEN, i as u8))
+                .collect();
+            let fit = GSO_MAX_BYTES / MAX_DATAGRAM_LEN;
+            assert!(fit < BATCH);
+            send_all(&mut tx, &sock, &big);
+            assert_eq!(tx.last_plan, [fit as u8, (BATCH - fit) as u8]);
+            expect(&rx, &big.iter().collect::<Vec<_>>());
+            assert_eq!(tx.stats.gso_rejects, 0);
+        }
+
+        #[test]
+        fn gso_off_sends_one_message_per_datagram() {
+            let (rx, a) = sink();
+            let (sock, mut tx) = sender(false);
+            let q: Vec<Packet> = (0..5).map(|i| pkt(a, 800, i)).collect();
+            assert_eq!(tx.submit(&sock, &q).unwrap(), 5);
+            assert_eq!(tx.last_plan, [1, 1, 1, 1, 1]);
+            assert_eq!(tx.stats.gso_trains, 0);
+            expect(&rx, &q.iter().collect::<Vec<_>>());
+        }
+
+        /// `SO_NO_CHECK` makes the kernel refuse `UDP_SEGMENT` with a real
+        /// EINVAL while plain datagrams still go out: the path the engine
+        /// takes on a device without checksum offload or behind IPsec.
+        #[test]
+        fn rejected_train_is_resent_singly_and_gso_backs_off() {
+            use std::os::fd::AsRawFd;
+            let (sock, mut tx) = sender(true);
+            let one: libc::c_int = 1;
+            // SAFETY: plain setsockopt with a live int.
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NO_CHECK,
+                    std::ptr::from_ref(&one).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0);
+            let sinks: Vec<_> = (0..GSO_DENY_MAX + 2).map(|_| sink()).collect();
+            for (k, (rx, a)) in sinks.iter().enumerate() {
+                let q: Vec<Packet> = (0..4).map(|i| pkt(*a, 600, (k * 4 + i) as u8)).collect();
+                // First send to this destination: the train is refused, the
+                // same call resends all four datagrams singly.
+                assert_eq!(tx.submit(&sock, &q).unwrap(), 4, "destination {k}");
+                assert_eq!(tx.last_plan, [1, 1, 1, 1]);
+                expect(rx, &q.iter().collect::<Vec<_>>());
+                if k < GSO_DENY_MAX {
+                    assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
+                    assert!(tx.gso(), "one bad destination must not disable GSO");
+                    // Second send: no train is even attempted.
+                    let before = tx.stats.syscalls;
+                    assert_eq!(tx.submit(&sock, &q).unwrap(), 4);
+                    assert_eq!(tx.stats.syscalls, before + 1);
+                    assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
+                    expect(rx, &q.iter().collect::<Vec<_>>());
+                }
+            }
+            // More distinct rejections than the deny list holds: off for good.
+            assert!(!tx.gso());
+            assert_eq!(tx.stats.gso_rejects, GSO_DENY_MAX as u64 + 1);
+            assert_eq!(tx.stats.gso_trains, 0);
+        }
+
+        #[test]
+        fn permanent_error_reports_the_whole_refused_train() {
+            let (sock, mut tx) = sender(true);
+            // Port 0 is not a valid destination: EINVAL for a single
+            // datagram too, so this is not taken for a GSO rejection loop.
+            let bad: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let q: Vec<Packet> = (0..3).map(|i| pkt(bad, 500, i)).collect();
+            let e = tx.submit(&sock, &q).unwrap_err();
+            // The train was refused, resent singly, and the single failed.
+            assert_eq!(e.failed, 1);
+            assert_eq!(tx.stats.gso_rejects, 1);
+            assert_eq!(tx.stats.packets, 0);
+        }
     }
 }

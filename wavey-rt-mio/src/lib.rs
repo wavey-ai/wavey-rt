@@ -179,6 +179,49 @@ pub struct Engine {
     rx_batch: Option<Box<batch::RecvBatch>>,
 }
 
+/// Socket and datapath options for [`Engine::bind_with`].
+///
+/// Build one with `EngineConfig::default()` and change the fields you need;
+/// new options are added here without breaking callers.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct EngineConfig {
+    /// Bind with `SO_REUSEPORT` so several engines can share one address.
+    pub reuse_port: bool,
+    /// Send runs of equal-size datagrams to one peer as UDP GSO trains
+    /// (Linux 4.18+, one `UDP_SEGMENT` control message per train, no socket
+    /// option changes). Ignored where the kernel lacks it. A path that
+    /// rejects a train falls back to plain datagrams by itself.
+    pub gso: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            reuse_port: false,
+            gso: true,
+        }
+    }
+}
+
+/// Cumulative I/O counters of one [`Engine`] (see [`Engine::io_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EngineStats {
+    /// Send system calls (`sendmmsg` on Linux, `sendto` elsewhere).
+    pub send_syscalls: u64,
+    /// Datagrams handed to the kernel by those calls.
+    pub send_packets: u64,
+    /// Messages sent as a GSO train of two or more datagrams.
+    pub gso_trains: u64,
+    /// Datagrams that left inside a GSO train.
+    pub gso_segments: u64,
+    /// Trains the kernel refused; each was resent as plain datagrams.
+    pub gso_rejects: u64,
+    /// True while the engine still builds GSO trains.
+    pub gso_active: bool,
+}
+
 const HELLO_LEN: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
 
 fn hello(cfg: &SessionConfig, kind: HandshakeKind, ts: u32) -> [u8; HELLO_LEN] {
@@ -252,6 +295,25 @@ impl Engine {
         bind_addr: SocketAddr,
         reuse_port: bool,
     ) -> io::Result<Self> {
+        Self::bind_with(
+            registry,
+            token,
+            bind_addr,
+            &EngineConfig {
+                reuse_port,
+                ..EngineConfig::default()
+            },
+        )
+    }
+
+    /// [`bind`](Self::bind) with explicit [`EngineConfig`] options.
+    pub fn bind_with(
+        registry: &Registry,
+        token: Token,
+        bind_addr: SocketAddr,
+        config: &EngineConfig,
+    ) -> io::Result<Self> {
+        let reuse_port = config.reuse_port;
         let domain = if bind_addr.is_ipv4() {
             Domain::IPV4
         } else {
@@ -294,6 +356,13 @@ impl Engine {
         let local_addr = std_sock.local_addr()?;
         let mut sock = UdpSocket::from_std(std_sock);
         registry.register(&mut sock, token, Interest::READABLE)?;
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "android")),
+            allow(unused_mut)
+        )]
+        let mut sender = Box::new(batch::Sender::new());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        sender.set_gso(config.gso && batch::Sender::probe_gso(&sock));
 
         Ok(Self {
             epoch: Instant::now(),
@@ -310,7 +379,7 @@ impl Engine {
             deadlines: BTreeSet::new(),
             work: VecDeque::new(),
             outbox: batch::Outbox::new(),
-            sender: Box::new(batch::Sender::new()),
+            sender,
             registry: registry.try_clone()?,
             blocked: false,
             read_again: false,
@@ -337,6 +406,29 @@ impl Engine {
     #[inline]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Turns GSO trains on or off at run time. Turning it on has no effect
+    /// where the kernel lacks `UDP_SEGMENT`.
+    pub fn set_gso(&mut self, on: bool) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.sender
+            .set_gso(on && batch::Sender::probe_gso(&self.sock));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = on;
+    }
+
+    /// Cumulative I/O counters of this engine's socket.
+    pub fn io_stats(&self) -> EngineStats {
+        let tx = &self.sender.stats;
+        EngineStats {
+            send_syscalls: tx.syscalls,
+            send_packets: tx.packets,
+            gso_trains: tx.gso_trains,
+            gso_segments: tx.gso_segments,
+            gso_rejects: tx.gso_rejects,
+            gso_active: self.sender.gso(),
+        }
     }
 
     #[inline]
