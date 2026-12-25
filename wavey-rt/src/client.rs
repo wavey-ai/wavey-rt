@@ -1646,6 +1646,7 @@ fn listener_loop(
             // A consumer held a queue's lock: come back shortly.
             wait = at_most(wait, crate::BUSY_RETRY);
         }
+        wait = engine.prepare_wait(wait);
         let mut armed = false;
         if wait != Some(Duration::ZERO) {
             shared.gate.arm();

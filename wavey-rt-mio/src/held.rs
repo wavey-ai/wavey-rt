@@ -105,6 +105,11 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    #[inline(always)]
+    pub(crate) fn any(&self) -> bool {
+        self.count != 0
+    }
+
     /// Lists the settled session of `e`, slot `idx`, which has media and is
     /// not in `ready`. `due` is the deadline it is about to be given.
     #[inline(always)]
@@ -121,11 +126,7 @@ impl Held {
         let Some(d) = waits else {
             return self.queue(e, idx, ready);
         };
-        self.from = if self.count == 0 {
-            d
-        } else {
-            self.from.min(d)
-        };
+        self.from = if self.count == 0 { d } else { self.from.min(d) };
         self.count += usize::from(e.media == Media::None);
         e.media = Media::Waits;
     }

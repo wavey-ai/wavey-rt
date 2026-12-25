@@ -47,6 +47,7 @@ mod jobs;
 /// public interface.
 #[doc(hidden)]
 pub mod os;
+mod punctual;
 /// Shared with `wavey-rt`; not part of the public interface.
 #[doc(hidden)]
 pub mod queue;
@@ -71,6 +72,7 @@ use ahead::DISTANCE;
 use held::{Held, Media};
 use jobs::Jobs;
 use os::udp::{self, Buffer};
+use punctual::Punctual;
 use queue::{bounded, Doorbell, Receiver, Sender};
 use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
@@ -412,6 +414,7 @@ pub struct Engine {
     ready: VecDeque<usize>,
     /// The others that have some.
     held: Held,
+    punctual: Punctual,
     /// Future deadlines, `(due, slot)`: one entry per slot at most.
     deadlines: BTreeSet<(u64, usize)>,
     /// Slots that asked for a turn on the next pass, in arrival order.
@@ -737,7 +740,8 @@ struct ShardShared {
 ///         let mut waiter = Waiter::new(64);
 ///         loop {
 ///             let now = std::time::Instant::now();
-///             waiter.wait(&mut poll, engine.next_timeout(now))?;
+///             let wait = engine.next_timeout(now);
+///             waiter.wait(&mut poll, engine.prepare_wait(wait))?;
 ///             engine.observe(&waiter);
 ///             // An error is reported after the whole pass has run (a
 ///             // session's destination was refused, a receive error): the
@@ -2066,6 +2070,7 @@ impl Engine {
             accepted: VecDeque::new(),
             ready: VecDeque::new(),
             held: Held::default(),
+            punctual: Punctual::default(),
             deadlines: BTreeSet::new(),
             due_now: VecDeque::new(),
             due_now_live: 0,
@@ -3694,6 +3699,10 @@ impl Engine {
     /// may have come): the turn then returns with [`Turn::ready`] so the
     /// caller can take what is due.
     ///
+    /// On Linux the first turn that holds such media sets the timer slack of
+    /// the calling thread, or its media would be late: see
+    /// [`prepare_wait`](Self::prepare_wait).
+    ///
     /// On the io_uring backend the sleep, the sends and the receives are
     /// one `io_uring_enter`; a second one follows only when datagrams
     /// arrived that had to be answered at once. On the epoll backend a
@@ -3799,6 +3808,7 @@ impl Engine {
                     (a, b) => a.or(b),
                 }
             };
+            let wait = self.prepare_wait(wait);
             if let Some(gate) = own.gate.as_mut() {
                 if self.sleep_quiet(gate, wait)? {
                     now = Instant::now();
@@ -4112,7 +4122,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The earliest actionable deadline across the socket.
+    /// The earliest actionable deadline across the socket. (A thread that is
+    /// about to sleep for it asks [`prepare_wait`](Self::prepare_wait) first.)
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
         if self.read_again
             || self.shard_again
