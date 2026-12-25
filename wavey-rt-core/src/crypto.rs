@@ -8,57 +8,80 @@
 //!   over wire header AAD + payload with per-path nonce separation, cached
 //!   expanded key schedules, and authenticated preconfigured-key hellos.
 //!
+//! Everything here is code of our own, and **none of it has been audited** by anybody
+//! outside: `docs/crypto-dependencies.md` in the repository says what it was tested
+//! against. There is no C, no assembly and no crate from outside in it.
+//!
 //! # AEAD
 //!
-//! The per-packet AES-256-GCM is this crate's own single-pass implementation
-//! in Rust (`core::arch` intrinsics: ARMv8 AES + PMULL on aarch64, AES-NI or
-//! VAES with (V)PCLMULQDQ on x86_64), chosen once per process by run-time CPU
-//! detection and a known-answer self-test, with RustCrypto `aes-gcm` as the
-//! portable fallback. Every kernel produces the bytes RustCrypto produces.
-//! See the `aead` module for the kernels and for the `WAVEY_RT_AEAD`
-//! override; [`aead_kernel`] names the one in use.
-//!
-//! No C and no assembly is compiled into this crate or any of its
-//! dependencies; BLAKE3 is in-tree. Neither our AES-GCM kernels nor our BLAKE3
-//! have been audited: `docs/crypto-dependencies.md` in the repository says what
-//! has been, crate by crate.
+//! The per-packet AES-256-GCM is the `aes-gcm-simd` crate: single-pass kernels written
+//! with `core::arch` intrinsics (ARMv8 AES + PMULL on aarch64, AES-NI or VAES with
+//! (V)PCLMULQDQ on x86_64) and a portable one in constant time, chosen once per process by
+//! run-time CPU detection and a known-answer self-test. Every kernel produces the same
+//! bytes. The environment variable `WAVEY_RT_AEAD` overrides the choice; [`aead_kernel`]
+//! names the one in use.
 //!
 //! # Handshake primitives
 //!
-//! - **ML-KEM-768** (FIPS 203): `libcrux-ml-kem`, with AVX2 (x86_64) and NEON
-//!   (aarch64) code selected at run time. Parts of its portable and AVX2 code are
-//!   formally verified, its NEON code is not, and it has not been audited. Key
-//!   generation and encapsulation randomness comes straight from the OS CSPRNG.
-//! - **X25519**: `x25519-dalek`.
+//! - **ML-KEM-768** (FIPS 203): `ml-kem-simd`, with AVX2, AVX-512 (x86_64) and NEON
+//!   (aarch64) code selected at run time. A client's key is kept expanded, so that
+//!   answering does not make its matrix again.
+//! - **X25519** (RFC 7748): `x25519-simd`, with AVX2 and AVX-512 IFMA.
+//! - **BLAKE3**: in this crate.
 //!
-//! Both are byte-compatible with the previous `fips203` + `x25519-dalek`
-//! implementation and with the Blood port; the tests cross-check them.
+//! Randomness comes straight from the operating system. The bytes on the wire are those
+//! of the implementations before (`fips203`, `libcrux-ml-kem`, `x25519-dalek`, RustCrypto
+//! `aes-gcm`) and of the Blood port: `tools/crypto-check` compares them.
+//!
+//! # What is left of a secret
+//!
+//! Keys are wiped when they are dropped, and what a handshake has put on the stack and in
+//! registers before it returns. **That holds for optimised builds.** An unoptimised one
+//! needs many times as much of the stack as is wiped. Cargo takes profiles only from the
+//! workspace that is built, so a program that runs debug builds with keys that matter
+//! needs this in its own `Cargo.toml`:
+//!
+//! ```toml
+//! [profile.dev.package.wavey-rt-core]
+//! opt-level = 2
+//! [profile.dev.package.secret-bytes]
+//! opt-level = 3
+//! [profile.dev.package.keccak-simd]
+//! opt-level = 3
+//! [profile.dev.package.ml-kem-simd]
+//! opt-level = 3
+//! [profile.dev.package.x25519-simd]
+//! opt-level = 3
+//! [profile.dev.package.aes-gcm-simd]
+//! opt-level = 3
+//! ```
 
+use aes_gcm_simd::{Aes256Gcm, Kernel};
+use ml_kem_simd::{DecapsulationKey, EncapsulationKey};
+use secret_bytes::{wipe, wipe_registers, with_clean_stack, Mask, Secret};
 use std::net::SocketAddr;
-use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+use x25519_simd::SecretKey;
 
 mod aead;
 mod blake3;
+#[cfg(test)]
+#[path = "../tests/support/crypto_cases.rs"]
+mod cases;
 mod random;
-mod wipe;
-
-use wipe::wipe;
 
 /// AES-256-GCM authentication tag size in bytes.
 pub const AEAD_TAG_LEN: usize = 16;
 
-/// The AES-256-GCM implementation compiled into this build: this crate's own
-/// Rust kernels with RustCrypto `aes-gcm` as the portable fallback. Which
-/// kernel runs is decided at run time: see [`aead_kernel`].
+/// The AES-256-GCM implementation compiled into this build: our own, in Rust. Which
+/// kernel of it runs is decided at run time: see [`aead_kernel`].
 pub const AEAD_BACKEND: &str = "wavey-rt-gcm";
 
 /// Name of the AES-256-GCM kernel this process uses: on x86_64
 /// `"vaes-vpclmulqdq-avx512"` (AMD Zen 5),
 /// `"vaes-vpclmulqdq-avx2"` (AMD Zen 3, Intel Ice Lake and later),
 /// `"vaes-avx2"`, `"aesni-avx"` or `"aesni"`, on aarch64 `"neon-aes"`, or
-/// `"portable"` (RustCrypto `aes-gcm`) where none of those is supported by
-/// the CPU or passes its self-test.
+/// `"portable"` where none of those is supported by the CPU or passes its
+/// self-test.
 ///
 /// The choice is made once, on first use, and can be forced with the
 /// environment variable `WAVEY_RT_AEAD=<name>` (ignored if the CPU cannot run
@@ -91,7 +114,7 @@ pub struct CookieKey {
 
 impl Drop for CookieKey {
     fn drop(&mut self) {
-        self.secret.zeroize();
+        wipe(&mut self.secret);
     }
 }
 
@@ -103,9 +126,15 @@ impl std::fmt::Debug for CookieKey {
 
 impl CookieKey {
     pub fn random() -> Self {
-        let mut secret = [0u8; 32];
-        random::fill(&mut secret);
-        Self { secret }
+        Self::random_from(random::fill)
+    }
+
+    /// Here and below, where the random bytes come from is an argument, so that a test can
+    /// say what is asked for: a key that is made from too few of them looks like any other.
+    fn random_from(fill: impl FnOnce(&mut [u8])) -> Self {
+        let mut key = Self { secret: [0; 32] };
+        fill(&mut key.secret);
+        key
     }
 
     pub const fn from_bytes(secret: [u8; 32]) -> Self {
@@ -114,6 +143,14 @@ impl CookieKey {
 
     /// Computes a 32-byte stateless cookie for `(peer, client_pubkey, bucket)`.
     pub fn compute(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64) -> [u8; 32] {
+        let mut cookie = [0; 32];
+        cleanly::<HASHING_SHORT, _>(|| self.mac(peer, client_pubkey, bucket, &mut cookie));
+        cookie
+    }
+
+    /// The registers and the stack are for the caller to wipe: from what BLAKE3 leaves
+    /// there and the message, which is public, one can calculate the key.
+    fn mac(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64, out: &mut [u8; 32]) {
         // family || address || port || client key || bucket: one block of input.
         let mut message = [0u8; 1 + 16 + 2 + 32 + 8];
         let mut len = 0;
@@ -134,7 +171,7 @@ impl CookieKey {
         put(&peer.port().to_be_bytes());
         put(client_pubkey);
         put(&bucket.to_be_bytes());
-        blake3::keyed_hash(&self.secret, &message[..len])
+        blake3::keyed_hash(&self.secret, &message[..len], out);
     }
 
     /// Validates a cookie against the current or previous minute bucket without
@@ -146,134 +183,73 @@ impl CookieKey {
         bucket: u64,
         cookie: &[u8; 32],
     ) -> bool {
-        let mut cur = self.compute(peer, client_pubkey, bucket);
-        let cur_ok = constant_time_eq(&cur, cookie);
-        cur.zeroize();
-        if bucket == 0 {
-            return cur_ok;
-        }
-        let mut prev = self.compute(peer, client_pubkey, bucket - 1);
-        let prev_ok = constant_time_eq(&prev, cookie);
-        prev.zeroize();
-        cur_ok | prev_ok
+        let answer = cleanly::<HASHING_SHORT, _>(|| {
+            let mut ok = false;
+            // Bucket 0 has none before it.
+            for bucket in (bucket.saturating_sub(1)..=bucket).rev() {
+                let mut expected = Secret::zeroed();
+                self.mac(peer, client_pubkey, bucket, &mut expected);
+                ok |= constant_time_eq(&expected, cookie);
+            }
+            whole(ok)
+        });
+        answer != 0
     }
 }
 
 #[inline]
 fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.ct_eq(b).into()
+    // Whether a tag is right is what the peer learns anyway.
+    Mask::equal_bytes(a, b).declassify()
 }
 
-/// X25519 on `x25519-dalek` (pure Rust).
-mod xdh_dalek {
-    use x25519_dalek::{PublicKey, StaticSecret};
-    use zeroize::Zeroizing;
-
-    /// Reusable X25519 secret scalar (zeroized on drop by `x25519-dalek`).
-    pub(super) struct Secret(StaticSecret);
-
-    impl Secret {
-        /// Builds the secret from 32 raw bytes (clamped when used, RFC 7748)
-        /// and returns it with its public key.
-        pub(super) fn from_bytes(bytes: &[u8; 32]) -> (Self, [u8; 32]) {
-            let secret = StaticSecret::from(*bytes);
-            let public = PublicKey::from(&secret).to_bytes();
-            (Self(secret), public)
-        }
-
-        /// X25519 shared secret, or `None` if it is all zero, i.e. `peer` is a
-        /// low-order point (RFC 7748 §6.1).
-        pub(super) fn dh(&self, peer: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
-            let shared = self.0.diffie_hellman(&PublicKey::from(*peer));
-            if !shared.was_contributory() {
-                return None;
-            }
-            Some(Zeroizing::new(*shared.as_bytes()))
-        }
-    }
+/// A `bool` for a register of its own. As a `bool` it may share one with what the
+/// comparison left above it, which would then be carried past the wiping.
+#[inline(always)]
+fn whole(answer: bool) -> u64 {
+    std::hint::black_box(u64::from(answer))
 }
 
-use xdh_dalek as xdh;
+/// More of the stack than the handshake functions of this file take, in an optimised
+/// build, so that it can be overwritten after them: [`cleanly`]. Most of it is the 12 KB
+/// of an encapsulation key with its matrix, which is public but in the way: what is secret
+/// comes after it, up to 6 KB further down. The crates that they call overwrite what they
+/// use themselves. `tests/handshake_residue.rs` finds out whether it is enough.
+const HANDSHAKE: usize = 24 * 1024;
+/// The same for calculating a tag, and comparing it with another.
+const HASHING: usize = 2 * 1024;
+/// The same if the message has no more than [`SHORT`] bytes, as those of a hello and of a
+/// cookie: they have to be cheap, for anybody may ask for them. (On AArch64 it takes a
+/// little more than 512.)
+const HASHING_SHORT: usize = if cfg!(target_arch = "x86_64") {
+    512
+} else {
+    1024
+};
+const SHORT: usize = 128;
 
-/// Fresh X25519 secret from the OS CSPRNG, with its public key.
-fn xdh_generate() -> (xdh::Secret, [u8; 32]) {
-    let mut bytes = Zeroizing::new([0u8; 32]);
-    random::fill(&mut bytes[..]);
-    xdh::Secret::from_bytes(&bytes)
+/// Runs `f`, then overwrites what it has left on the stack and in the registers. What it
+/// returns must be public.
+#[inline(always)]
+fn cleanly<const N: usize, R>(f: impl FnOnce() -> R) -> R {
+    let result = with_clean_stack::<N, _>(f);
+    wipe_registers();
+    result
 }
 
-/// ML-KEM-768 (FIPS 203) on `libcrux-ml-kem`: AVX2 on x86_64 and NEON on
-/// aarch64 chosen at run time by the crate, portable code otherwise. All
-/// randomness is passed in, so the same functions serve the
-/// OS-CSPRNG paths and the deterministic known-answer tests.
-mod kem {
-    use super::{MLKEM768_CT_LEN, MLKEM768_EK_LEN};
-    use libcrux_ml_kem::mlkem768::{
-        self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey,
-    };
-    use zeroize::Zeroizing;
-
-    /// Decapsulation (private) key; `libcrux` zeroizes it on drop.
-    pub(super) struct DecapKey(MlKem768PrivateKey);
-
-    /// A parsed encapsulation key that passed the FIPS 203 §7.2 modulus check.
-    pub(super) struct EncapKey(MlKem768PublicKey);
-
-    /// `ML-KEM.KeyGen_internal(d, z)` with `seed = d || z`.
-    pub(super) fn generate_from_seed(seed: &[u8; 64]) -> (DecapKey, [u8; MLKEM768_EK_LEN]) {
-        // `generate_key_pair` takes the seed by value and zeroizes its copy.
-        let (sk, pk) = mlkem768::generate_key_pair(*seed).into_parts();
-        (DecapKey(sk), *pk.as_slice())
-    }
-
-    /// Fresh key pair from the OS CSPRNG.
-    pub(super) fn generate() -> (DecapKey, [u8; MLKEM768_EK_LEN]) {
-        let mut seed = Zeroizing::new([0u8; 64]);
-        super::random::fill(&mut seed[..]);
-        generate_from_seed(&seed)
-    }
-
-    impl EncapKey {
-        /// Parses `bytes`, rejecting keys with a coefficient >= q (FIPS 203
-        /// §7.2 encapsulation key check).
-        pub(super) fn parse(bytes: &[u8; MLKEM768_EK_LEN]) -> Option<Self> {
-            let pk = MlKem768PublicKey::from(bytes);
-            mlkem768::validate_public_key(&pk).then_some(Self(pk))
-        }
-
-        /// `ML-KEM.Encaps_internal(ek, m)`: returns `(ciphertext, shared secret)`.
-        pub(super) fn encapsulate_with(
-            &self,
-            m: &[u8; 32],
-        ) -> ([u8; MLKEM768_CT_LEN], Zeroizing<[u8; 32]>) {
-            // `encapsulate` takes `m` by value and zeroizes its copy.
-            let (ct, ss) = mlkem768::encapsulate(&self.0, *m);
-            (*ct.as_slice(), Zeroizing::new(ss))
-        }
-
-        /// Encapsulates with fresh randomness from the OS CSPRNG.
-        pub(super) fn encapsulate(&self) -> ([u8; MLKEM768_CT_LEN], Zeroizing<[u8; 32]>) {
-            let mut m = Zeroizing::new([0u8; 32]);
-            super::random::fill(&mut m[..]);
-            self.encapsulate_with(&m)
-        }
-    }
-
-    impl DecapKey {
-        /// `ML-KEM.Decaps`: never fails; an invalid ciphertext yields the
-        /// implicit-rejection secret (FIPS 203 §6.3).
-        pub(super) fn decapsulate(&self, ct: &[u8; MLKEM768_CT_LEN]) -> Zeroizing<[u8; 32]> {
-            Zeroizing::new(mlkem768::decapsulate(
-                &self.0,
-                &MlKem768Ciphertext::from(ct),
-            ))
-        }
+/// The same for calculating the tag of a message of `len` bytes.
+#[inline(always)]
+fn cleanly_hashing<R>(len: usize, f: impl FnOnce() -> R) -> R {
+    if len <= SHORT {
+        cleanly::<HASHING_SHORT, _>(f)
+    } else {
+        cleanly::<HASHING, _>(f)
     }
 }
 
 /// Ephemeral X25519 keypair (classical fallback / unit helper; derives AES-256-GCM keys).
 pub struct EphemeralKeypair {
-    secret: xdh::Secret,
+    secret: SecretKey,
     public: [u8; 32],
 }
 
@@ -285,7 +261,14 @@ impl std::fmt::Debug for EphemeralKeypair {
 
 impl EphemeralKeypair {
     pub fn generate() -> Self {
-        let (secret, public) = xdh_generate();
+        Self::generate_from(random::fill)
+    }
+
+    fn generate_from(fill: impl FnOnce(&mut [u8])) -> Self {
+        let mut bytes = Secret::<[u8; 32]>::zeroed();
+        fill(&mut bytes[..]);
+        // It wipes the stack and the registers.
+        let (secret, public) = SecretKey::from_bytes(&bytes);
         Self { secret, public }
     }
 
@@ -302,29 +285,16 @@ impl EphemeralKeypair {
         psk: Option<&[u8]>,
         is_initiator: bool,
     ) -> Option<SessionCrypto> {
-        let shared = self.secret.dh(peer_public)?;
-
-        let mut h = SESSION_KEY.hasher();
-        h.update(&shared[..]);
-        if let Some(p) = psk {
-            h.update(p);
-        }
-        let mut out = [0u8; 64];
-        h.finalize_into(&mut out);
-
-        let (mut tx_key, mut rx_key) = ([0u8; 32], [0u8; 32]);
-        if is_initiator {
-            tx_key.copy_from_slice(&out[0..32]);
-            rx_key.copy_from_slice(&out[32..64]);
-        } else {
-            tx_key.copy_from_slice(&out[32..64]);
-            rx_key.copy_from_slice(&out[0..32]);
-        }
-        out.zeroize();
-        let crypto = SessionCrypto::from_keys(tx_key, rx_key);
-        tx_key.zeroize();
-        rx_key.zeroize();
-        Some(crypto)
+        cleanly::<HANDSHAKE, _>(|| {
+            let mut shared = Secret::<[u8; 32]>::zeroed();
+            self.secret.shared_secret(peer_public, &mut shared).ok()?;
+            let mut h = SESSION_KEY.hasher();
+            h.update(&shared[..]);
+            if let Some(p) = psk {
+                h.update(p);
+            }
+            Some(session_of(&h, is_initiator))
+        })
     }
 
     /// Derives bidirectional AES-256-GCM session keys via X25519 + optional PSK + BLAKE3.
@@ -347,12 +317,16 @@ impl EphemeralKeypair {
 /// The client generates a `HybridKeypair`, sends `(x25519_public_bytes(),
 /// mlkem_ek_bytes())` in `ClientHello`, and completes the handshake in 1 RTT
 /// upon receiving `(server_x25519, mlkem_ct)` in `ServerHello`.
+///
+/// While it waits for that it takes about 10.5 KB of the heap: the ML-KEM key is kept
+/// expanded, so that its matrix is not made a second time when the answer comes. A program
+/// that opens many thousands of connections at once may notice.
 pub struct HybridKeypair {
-    x25519_secret: xdh::Secret,
+    x25519_secret: SecretKey,
     x25519_public: [u8; 32],
-    /// Encoded encapsulation key, as sent in every `ClientHello` (re)send.
-    mlkem_ek: [u8; MLKEM768_EK_LEN],
-    mlkem_dk: kem::DecapKey,
+    /// Expanded, for a server may answer more than once. The encapsulation key, as sent
+    /// in every `ClientHello` (re)send, is in it.
+    mlkem: DecapsulationKey,
 }
 
 impl std::fmt::Debug for HybridKeypair {
@@ -364,13 +338,26 @@ impl std::fmt::Debug for HybridKeypair {
 impl HybridKeypair {
     /// Generates a fresh ephemeral X25519 + ML-KEM-768 keypair.
     pub fn generate() -> Self {
-        let (x25519_secret, x25519_public) = xdh_generate();
-        let (mlkem_dk, mlkem_ek) = kem::generate();
+        Self::generate_from(random::fill)
+    }
+
+    fn generate_from(fill: impl FnOnce(&mut [u8])) -> Self {
+        // The X25519 secret, and the seed `d || z` of the ML-KEM key.
+        let mut bytes = Secret::<[u8; 32 + 64]>::zeroed();
+        fill(&mut bytes[..]);
+        Self::from_random(&bytes)
+    }
+
+    fn from_random(bytes: &[u8; 32 + 64]) -> Self {
+        let (x25519, seed) = split(bytes);
+        let (x25519_secret, x25519_public) = SecretKey::from_bytes(x25519);
+        let mlkem = DecapsulationKey::from_seed(seed);
+        // `ml-kem-simd` wipes the stack but not the registers.
+        wipe_registers();
         Self {
             x25519_secret,
             x25519_public,
-            mlkem_ek,
-            mlkem_dk,
+            mlkem,
         }
     }
 
@@ -381,7 +368,7 @@ impl HybridKeypair {
 
     #[inline]
     pub fn mlkem_ek_bytes(&self) -> [u8; MLKEM768_EK_LEN] {
-        self.mlkem_ek
+        *self.mlkem.encapsulation_key()
     }
 
     /// Client-side completion of the 1-RTT hybrid X25519 + ML-KEM-768 handshake.
@@ -392,18 +379,24 @@ impl HybridKeypair {
         mlkem_ct: &[u8; MLKEM768_CT_LEN],
         psk: Option<&[u8]>,
     ) -> Option<SessionCrypto> {
-        let pq_ss = self.mlkem_dk.decapsulate(mlkem_ct);
-        let x_ss = self.x25519_secret.dh(server_x25519)?;
-        Some(derive_hybrid_aes256(
-            &x_ss,
-            &pq_ss,
-            &self.x25519_public,
-            server_x25519,
-            &self.mlkem_ek,
-            mlkem_ct,
-            psk,
-            true,
-        ))
+        cleanly::<HANDSHAKE, _>(|| {
+            let mut x_ss = Secret::<[u8; 32]>::zeroed();
+            let mut pq_ss = Secret::<[u8; 32]>::zeroed();
+            self.x25519_secret
+                .shared_secret(server_x25519, &mut x_ss)
+                .ok()?;
+            self.mlkem.decapsulate(mlkem_ct, &mut pq_ss);
+            Some(derive_hybrid_aes256(
+                &x_ss,
+                &pq_ss,
+                &self.x25519_public,
+                server_x25519,
+                self.mlkem.encapsulation_key(),
+                mlkem_ct,
+                psk,
+                true,
+            ))
+        })
     }
 }
 
@@ -417,23 +410,65 @@ pub fn hybrid_encapsulate(
     client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
     psk: Option<&[u8]>,
 ) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], SessionCrypto)> {
+    encapsulate_from(random::fill, client_x25519, client_mlkem_ek, psk)
+}
+
+fn encapsulate_from(
+    fill: impl FnOnce(&mut [u8]),
+    client_x25519: &[u8; 32],
+    client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
+    psk: Option<&[u8]>,
+) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], SessionCrypto)> {
     // FIPS 203 modulus check first: an invalid key costs no entropy and no
     // scalar multiplication.
-    let ek = kem::EncapKey::parse(client_mlkem_ek)?;
-    let (server_secret, server_x_pub) = xdh_generate();
-    let x_ss = server_secret.dh(client_x25519)?;
-    let (ct_bytes, pq_ss) = ek.encapsulate();
-    let crypto = derive_hybrid_aes256(
-        &x_ss,
-        &pq_ss,
-        client_x25519,
-        &server_x_pub,
-        client_mlkem_ek,
-        &ct_bytes,
-        psk,
-        false,
-    );
-    Some((server_x_pub, ct_bytes, crypto))
+    let ek = EncapsulationKey::new(client_mlkem_ek).ok()?;
+    // The X25519 secret, and the message `m` of the encapsulation.
+    let mut bytes = Secret::<[u8; 32 + 32]>::zeroed();
+    fill(&mut bytes[..]);
+    encapsulate_with(&ek, client_x25519, psk, &bytes)
+}
+
+fn encapsulate_with(
+    client_mlkem_ek: &EncapsulationKey,
+    client_x25519: &[u8; 32],
+    psk: Option<&[u8]>,
+    random: &[u8; 32 + 32],
+) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], SessionCrypto)> {
+    let (x25519_secret, m) = split(random);
+    let (mut server_x25519, mut mlkem_ct) = ([0u8; 32], [0u8; MLKEM768_CT_LEN]);
+    let crypto = cleanly::<HANDSHAKE, _>(|| {
+        let mut x_ss = Secret::<[u8; 32]>::zeroed();
+        let mut pq_ss = Secret::<[u8; 32]>::zeroed();
+        // First what can fail. The key is used once: no need of a `SecretKey`, which
+        // would be on the heap.
+        x25519_simd::shared_secret(x25519_secret, client_x25519, &mut x_ss).ok()?;
+        x25519_simd::public_key(x25519_secret, &mut server_x25519);
+        // The function that takes `m` is not in the interface that `ml-kem-simd`
+        // documents, because `m` must be random: whoever knows it knows the shared secret.
+        // Here it is, from the caller above, and the tests below find out if it is not.
+        // The documented one would ask the system a second time.
+        ml_kem_simd::internal::encapsulate(client_mlkem_ek, m, &mut mlkem_ct, &mut pq_ss);
+        Some(derive_hybrid_aes256(
+            &x_ss,
+            &pq_ss,
+            client_x25519,
+            &server_x25519,
+            client_mlkem_ek.as_bytes(),
+            &mlkem_ct,
+            psk,
+            false,
+        ))
+    })?;
+    Some((server_x25519, mlkem_ct, crypto))
+}
+
+/// The first 32 bytes, and the rest.
+fn split<const N: usize, const REST: usize>(bytes: &[u8; N]) -> (&[u8; 32], &[u8; REST]) {
+    const { assert!(N == 32 + REST) }
+    let (Some(first), Some(rest)) = (bytes.first_chunk(), bytes.last_chunk()) else {
+        unreachable!("checked when compiled")
+    };
+    (first, rest)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,29 +492,30 @@ fn derive_hybrid_aes256(
     if let Some(p) = psk {
         h.update(p);
     }
-    let mut out = [0u8; 64];
-    h.finalize_into(&mut out);
+    session_of(&h, is_initiator)
+}
 
-    let (mut tx_key, mut rx_key) = ([0u8; 32], [0u8; 32]);
-    if is_initiator {
-        tx_key.copy_from_slice(&out[0..32]);
-        rx_key.copy_from_slice(&out[32..64]);
+/// The session whose two keys, first the initiator's to send with, are the output of the
+/// key derivation.
+fn session_of(kdf: &blake3::Hasher, is_initiator: bool) -> SessionCrypto {
+    let mut out = Secret::<[u8; 64]>::zeroed();
+    kdf.finalize_into(&mut out[..]);
+    let (initiator, responder) = split(&out);
+    let (tx, rx) = if is_initiator {
+        (initiator, responder)
     } else {
-        tx_key.copy_from_slice(&out[32..64]);
-        rx_key.copy_from_slice(&out[0..32]);
+        (responder, initiator)
+    };
+    SessionCrypto {
+        keys: SessionKeys::build(aead::selected(), tx, rx),
     }
-    out.zeroize();
-    let crypto = SessionCrypto::from_keys(tx_key, rx_key);
-    tx_key.zeroize();
-    rx_key.zeroize();
-    crypto
 }
 
 /// Cached AES-256-GCM cipher schedules for one established session.
 ///
 /// One pointer wide: the key material lives in a single shared, immutable
 /// allocation, so a `SessionConfig` or `Session` carries 8 bytes of crypto
-/// state instead of 1.3 KB, cloning is a reference-count increment, and the
+/// state instead of 4.4 KB, cloning is a reference-count increment, and the
 /// keys are wiped when the last clone drops. `Clone + Send + Sync`; any number
 /// of threads may seal and open through clones at once.
 ///
@@ -494,12 +530,18 @@ pub struct SessionCrypto {
 
 /// The per-session secrets: only what the data path and the hello
 /// confirmation need after the handshake (no KEM or X25519 material).
+///
+/// Each hello key fills the half cache line after a cipher key, so that the tables of both
+/// ciphers start at a cache line: none of it has to be read, and none of the vectors in it
+/// lies, across two lines more than it must.
+#[repr(C, align(64))]
 struct SessionKeys {
-    tx: aead::Key,
-    rx: aead::Key,
+    tx: Aes256Gcm,
     tx_hello: [u8; 32],
+    rx: Aes256Gcm,
     rx_hello: [u8; 32],
 }
+const _: () = assert!(std::mem::offset_of!(SessionKeys, rx) % 64 == 0);
 
 impl Drop for SessionKeys {
     fn drop(&mut self) {
@@ -520,36 +562,36 @@ impl SessionKeys {
     /// as zeroes and each field is written in place.
     ///
     /// Panics if this CPU does not support `kernel`.
-    fn build(kernel: aead::Kernel, tx: &[u8; 32], rx: &[u8; 32]) -> std::sync::Arc<Self> {
+    fn build(kernel: Kernel, tx: &[u8; 32], rx: &[u8; 32]) -> std::sync::Arc<Self> {
         use std::mem::MaybeUninit;
         let mut keys = std::sync::Arc::<Self>::new_zeroed();
         let slot = std::sync::Arc::get_mut(&mut keys).expect("not shared yet");
         let p = slot.as_mut_ptr();
         // SAFETY: `p` points to the allocation's zeroed, exclusively borrowed
         // `SessionKeys`; the projections are to four disjoint fields of it.
-        // `MaybeUninit<aead::Key>` has the layout of `aead::Key` and admits
+        // `MaybeUninit<Aes256Gcm>` has the layout of `Aes256Gcm` and admits
         // any bytes; all zeroes is a valid `[u8; 32]`.
         let (tx_slot, rx_slot, tx_hello, rx_hello) = unsafe {
             (
-                &mut *(&raw mut (*p).tx).cast::<MaybeUninit<aead::Key>>(),
-                &mut *(&raw mut (*p).rx).cast::<MaybeUninit<aead::Key>>(),
+                &mut *(&raw mut (*p).tx).cast::<MaybeUninit<Aes256Gcm>>(),
+                &mut *(&raw mut (*p).rx).cast::<MaybeUninit<Aes256Gcm>>(),
                 &mut (*p).tx_hello,
                 &mut (*p).rx_hello,
             )
         };
         // Bind both configured directions to a distinct handshake context.
-        let mut both = [0u8; 64];
-        for (a, b, hello) in [(tx, rx, tx_hello), (rx, tx, rx_hello)] {
-            both[..32].copy_from_slice(a);
-            both[32..].copy_from_slice(b);
-            *hello = HELLO_KEY.derive(&both);
-        }
-        wipe(&mut both);
-        let built =
-            aead::Key::init(tx_slot, kernel, tx) && aead::Key::init(rx_slot, kernel, rx);
-        assert!(built, "the CPU does not support the AEAD kernel {}", kernel.name());
-        // SAFETY: all four fields are initialised: both `init`s returned
-        // `true`, and the hello keys are plain bytes.
+        let mut both = Secret::<[u8; 96]>::zeroed();
+        both[..32].copy_from_slice(tx);
+        both[32..64].copy_from_slice(rx);
+        both[64..].copy_from_slice(tx);
+        let of = |at: usize| both[at..].first_chunk().expect("64 bytes from here");
+        HELLO_KEY.derive_two([of(0), of(32)], [tx_hello, rx_hello]);
+        let built = Aes256Gcm::new_in(tx_slot, kernel, tx).is_some()
+            && Aes256Gcm::new_in(rx_slot, kernel, rx).is_some();
+        assert!(built, "the CPU does not support the AEAD kernel {kernel}");
+        // SAFETY: all four fields are initialised: `new_in` has made both keys, and
+        // the hello keys are plain bytes. The keys stay where they are, in the `Arc`,
+        // until it drops them.
         unsafe { keys.assume_init() }
     }
 }
@@ -562,22 +604,32 @@ impl std::fmt::Debug for SessionCrypto {
 
 impl SessionCrypto {
     pub fn from_keys(mut tx_key: [u8; 32], mut rx_key: [u8; 32]) -> Self {
+        // Building the AEAD keys wipes more of the stack than deriving the hello keys
+        // took, from about the same place, so that this need not do it again.
         let keys = SessionKeys::build(aead::selected(), &tx_key, &rx_key);
-        tx_key.zeroize();
-        rx_key.zeroize();
+        wipe(&mut tx_key);
+        wipe(&mut rx_key);
+        wipe_registers();
         Self { keys }
     }
 
     /// Authenticate the canonical hello bytes (confirmation field zeroed).
     pub fn sign_hello(&self, message: &[u8]) -> [u8; 32] {
-        blake3::keyed_hash(&self.keys.tx_hello, message)
+        let mut tag = [0; 32];
+        cleanly_hashing(message.len(), || {
+            blake3::keyed_hash(&self.keys.tx_hello, message, &mut tag);
+        });
+        tag
     }
 
     pub fn verify_hello(&self, message: &[u8], tag: &[u8; 32]) -> bool {
-        let mut expected = blake3::keyed_hash(&self.keys.rx_hello, message);
-        let ok = constant_time_eq(&expected, tag);
-        expected.zeroize();
-        ok
+        // Whoever sees the tag that was expected can send it.
+        let answer = cleanly_hashing(message.len(), || {
+            let mut expected = Secret::zeroed();
+            blake3::keyed_hash(&self.keys.rx_hello, message, &mut expected);
+            whole(constant_time_eq(&expected, tag))
+        });
+        answer != 0
     }
 
     #[inline]
@@ -650,7 +702,8 @@ impl SessionCrypto {
     ) -> bool {
         assert_eq!(cipher.len(), out.len());
         let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
-        self.keys.rx.open(nonce_bytes, aad, cipher, out, tag)
+        let opened = self.keys.rx.open(nonce_bytes, aad, cipher, out, tag);
+        opened.is_ok()
     }
 
     /// Hints the CPU to load the key that opens the peer's packets.
@@ -665,12 +718,21 @@ impl SessionCrypto {
         Self::prefetch_key(&self.keys.tx);
     }
 
+    /// The tables of the vector kernels come first in a key; what says which kernel it is
+    /// comes last. Between the two is room for the tables of the portable kernel, which
+    /// nobody waits for.
     #[inline]
-    fn prefetch_key(key: &aead::Key) {
-        const LINES: usize = std::mem::size_of::<aead::Key>().div_ceil(64);
-        let first = std::ptr::from_ref(key).cast::<[u8; 64]>();
-        for line in 0..LINES {
-            crate::session::prefetch(first.wrapping_add(line));
+    fn prefetch_key(key: &Aes256Gcm) {
+        const TABLES: usize = if cfg!(target_arch = "aarch64") {
+            752
+        } else {
+            640
+        };
+        let key = std::ptr::from_ref(key).cast::<u8>();
+        // First: until the kernel is known, nothing of the tables is used.
+        crate::session::prefetch(key.wrapping_add(size_of::<Aes256Gcm>() - 1));
+        for line in 0..TABLES.div_ceil(64) {
+            crate::session::prefetch(key.wrapping_add(64 * line));
         }
     }
 
@@ -690,7 +752,8 @@ impl SessionCrypto {
         tag: &[u8; AEAD_TAG_LEN],
     ) -> bool {
         let nonce_bytes = Self::make_nonce(conn_id, seq, pkt_type, aad);
-        self.keys.rx.open_in_place(nonce_bytes, aad, payload, tag)
+        let opened = self.keys.rx.open_in_place(nonce_bytes, aad, payload, tag);
+        opened.is_ok()
     }
 }
 
@@ -802,7 +865,9 @@ mod tests {
             message.extend_from_slice(&hex("0102030405060708"));
             let cookie =
                 CookieKey::from_bytes(secret).compute(peer.parse().unwrap(), &client, bucket);
-            assert_eq!(cookie, blake3::keyed_hash(&secret, &message), "{peer}");
+            let mut mac = [0; 32];
+            blake3::keyed_hash(&secret, &message, &mut mac);
+            assert_eq!(cookie, mac, "{peer}");
         }
     }
 
@@ -857,106 +922,282 @@ mod tests {
         );
     }
 
+    fn kem_generate(seed: &[u8; 64]) -> ([u8; 1184], [u8; 2400], DecapsulationKey) {
+        let key = DecapsulationKey::from_seed(seed);
+        let mut dk = [0; 2400];
+        key.write_bytes(&mut dk);
+        (*key.encapsulation_key(), dk, key)
+    }
+
+    fn kem_encapsulate(ek: &[u8; 1184], m: &[u8; 32]) -> ([u8; 1088], [u8; 32]) {
+        let (mut ct, mut ss) = ([0; 1088], [0; 32]);
+        let ek = EncapsulationKey::new(ek).expect("valid ek");
+        ml_kem_simd::internal::encapsulate(&ek, m, &mut ct, &mut ss);
+        (ct, ss)
+    }
+
+    fn kem_decapsulate(key: &DecapsulationKey, ct: &[u8; 1088]) -> [u8; 32] {
+        let mut ss = [0; 32];
+        key.decapsulate(ct, &mut ss);
+        ss
+    }
+
+    fn dh(secret: &[u8; 32], peer: &[u8; 32]) -> Option<[u8; 32]> {
+        let mut shared = [0; 32];
+        let (kept, public) = SecretKey::from_bytes(secret);
+        let with_kept = kept.shared_secret(peer, &mut shared).ok().map(|()| shared);
+        let once = x25519_simd::shared_secret(secret, peer, &mut shared);
+        assert_eq!(once.ok().map(|()| shared), with_kept);
+        assert_eq!(public, x25519_public(secret));
+        with_kept
+    }
+
+    fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
+        let mut public = [0; 32];
+        x25519_simd::public_key(secret, &mut public);
+        public
+    }
+
+    /// Byte for byte what fips203 0.4, libcrux-ml-kem 0.0.13 and the Blood port
+    /// (wavey-rt-blood/core_tests.blood and crypto-and-netsim-epyc7713.txt,
+    /// lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) make of the same d, z and m.
     #[test]
     fn deterministic_mlkem768_kat_matches_blood() {
-        use fips203::ml_kem_768;
-        use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
-
-        // Matches wavey-rt-blood/core_tests.blood and crypto-and-netsim-epyc7713.txt byte-for-byte.
-        let (ek, dk) = ml_kem_768::KG::keygen_from_seed([0x42u8; 32], [0x99u8; 32]);
-        let ek_bytes = ek.clone().into_bytes();
-        let (ss_e, ct) = ek.encaps_from_seed(&[0x5Au8; 32]);
-        let ct_bytes = ct.clone().into_bytes();
-        let ss_d = dk.try_decaps(&ct).expect("decaps");
-        let ss_bytes = ss_e.into_bytes();
-        assert_eq!(ss_bytes, ss_d.into_bytes());
-        let ek_h = blake3::hash(&ek_bytes);
-        let ct_h = blake3::hash(&ct_bytes);
-        assert_eq!(
-            (ek_h[0], ek_h[1], ek_h[30], ek_h[31]),
-            (0xfa, 0x88, 0x2e, 0xb3)
-        );
-        assert_eq!(
-            (ct_h[0], ct_h[1], ct_h[30], ct_h[31]),
-            (0x70, 0x09, 0x4f, 0x20)
-        );
-
-        // The production implementation (libcrux-ml-kem) reproduces fips203 and
-        // the Blood port bit for bit from the same d, z and m:
-        // wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md.
         let mut seed = [0x42u8; 64];
         seed[32..].fill(0x99);
-        let (prod_dk, prod_ek) = kem::generate_from_seed(&seed);
-        assert_eq!(prod_ek, ek_bytes);
-        let (prod_ct, prod_ss) = kem::EncapKey::parse(&prod_ek)
-            .expect("valid ek")
-            .encapsulate_with(&[0x5Au8; 32]);
-        assert_eq!(prod_ct, ct_bytes);
-        assert_eq!(*prod_ss, ss_bytes);
-        assert_eq!(*prod_dk.decapsulate(&prod_ct), ss_bytes);
+        let (ek, _, dk) = kem_generate(&seed);
+        let (ct, ss) = kem_encapsulate(&ek, &[0x5Au8; 32]);
+        assert_eq!(kem_decapsulate(&dk, &ct), ss);
         assert_eq!(
-            blake3::hash(&prod_ek).to_vec(),
+            blake3::hash(&ek).to_vec(),
             hex("fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3")
         );
         assert_eq!(
-            blake3::hash(&prod_ct).to_vec(),
+            blake3::hash(&ct).to_vec(),
             hex("7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20")
         );
         assert_eq!(
             hex("aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9"),
-            prod_ss.to_vec()
+            ss.to_vec()
         );
-        assert_eq!(MLKEM768_EK_LEN, ml_kem_768::EK_LEN);
-        assert_eq!(MLKEM768_CT_LEN, ml_kem_768::CT_LEN);
+        assert_eq!(MLKEM768_EK_LEN, ml_kem_simd::ENCAPSULATION_KEY_LEN);
+        assert_eq!(MLKEM768_CT_LEN, ml_kem_simd::CIPHERTEXT_LEN);
     }
 
-    /// libcrux-ml-kem and fips203 interoperate in both directions on fresh
-    /// random keys, and agree on the implicit-rejection secret for corrupted
-    /// ciphertexts (FIPS 203 §6.3), which is what a tampered `ServerHello`
-    /// decapsulates to.
+    /// Keys, ciphertexts, shared secrets and the secrets that corrupted ciphertexts
+    /// decapsulate to (FIPS 203, section 6.3: what a tampered `ServerHello` does), ECDH
+    /// with awkward secrets and peers, and sealed datagrams of every length, as the
+    /// crates from outside had them: `tools/crypto-check` made the constants.
     #[test]
-    fn mlkem768_interoperates_with_fips203_both_directions() {
-        use fips203::ml_kem_768;
-        use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
+    fn everything_is_what_the_crates_from_outside_computed() {
+        assert_eq!(
+            cases::ml_kem_768(blake3::hash, kem_generate, kem_encapsulate, kem_decapsulate),
+            cases::ML_KEM_768
+        );
+        assert_eq!(
+            cases::x25519(blake3::hash, x25519_public, dh),
+            cases::X25519
+        );
+        for kernel in Kernel::all().filter(|k| k.is_supported()) {
+            let ours = cases::aes_256_gcm(blake3::hash, |key, nonce, aad, plain| {
+                let mut out = vec![0; plain.len()];
+                let key = Aes256Gcm::with_kernel(kernel, key).unwrap();
+                let tag = key.seal(nonce, aad, plain, &mut out);
+                (out, tag)
+            });
+            assert_eq!(ours, cases::AES_256_GCM, "{kernel}");
+        }
+    }
 
+    /// The whole handshake with given randomness, against what x25519-dalek,
+    /// libcrux-ml-kem and the `blake3` and `aes-gcm` crates make of it: `ClientHello` and
+    /// `ServerHello` keys, both directions' hello tags and a sealed datagram of each.
+    /// Old and new builds have to talk to each other, in both roles.
+    #[test]
+    fn the_handshake_is_what_the_crates_from_outside_computed() {
+        let ours = cases::handshake(blake3::hash, |random, psk| {
+            let (client_random, rest) = random.split_at(96);
+            let client = HybridKeypair::from_random(client_random.try_into().unwrap());
+            let (x, ek) = (client.x25519_public_bytes(), client.mlkem_ek_bytes());
+            let (server_x, ct, server) = encapsulate_with(
+                &EncapsulationKey::new(&ek).unwrap(),
+                &x,
+                psk,
+                rest.try_into().unwrap(),
+            )
+            .unwrap();
+            let client = client.decapsulate(&server_x, &ct, psk).unwrap();
+            assert_same_session(&client, &server);
+            let mut out = [&x[..], &ek, &server_x, &ct].concat();
+            for end in [&client, &server] {
+                out.extend(end.sign_hello(b"hello"));
+                let mut data = [0x3C; 1200];
+                let tag = end.encrypt_in_place(0x0102_0304, 0x0506_0708, 9, &[7; 24], &mut data);
+                out.extend(data);
+                out.extend(tag);
+            }
+            out
+        });
+        assert_eq!(ours, cases::HANDSHAKE);
+    }
+
+    /// The bytes that [`known`] gives, none of them zero and no two alike.
+    const KNOWN: [u8; 96] = {
+        let mut bytes = [0; 96];
+        let mut i = 0;
+        while i < 96 {
+            bytes[i] = i as u8 + 1;
+            i += 1;
+        }
+        bytes
+    };
+
+    /// A source of known bytes, once, that says how many were asked for.
+    fn known(asked: &mut usize) -> impl FnOnce(&mut [u8]) + '_ {
+        |bytes| {
+            *asked = bytes.len();
+            bytes.copy_from_slice(&KNOWN[..bytes.len()]);
+        }
+    }
+
+    /// Everything about a key that depends on the random bytes: public keys, and the
+    /// ML-KEM key in the form of the standard, which ends with `z`.
+    fn all_of(key: &HybridKeypair) -> Vec<u8> {
+        let mut dk = [0; 2400];
+        key.mlkem.write_bytes(&mut dk);
+        let mut shared = [0; 32];
+        // Of the X25519 secret, more than its public key does not come out.
+        let peer = x25519_public(&[7; 32]);
+        key.x25519_secret.shared_secret(&peer, &mut shared).unwrap();
+        [&key.x25519_public[..], &shared, &key.mlkem_ek_bytes(), &dk].concat()
+    }
+
+    /// All that a key needs is asked for, and all of it goes into the key. Nothing else
+    /// would notice if it was less: such a key looks and works like any other, but anybody
+    /// who knows of the mistake has the session keys.
+    #[test]
+    fn all_of_the_random_bytes_are_used() {
+        let mut asked = 0;
+        let key = HybridKeypair::generate_from(known(&mut asked));
+        assert_eq!(asked, 96);
+        assert_eq!(all_of(&key), all_of(&HybridKeypair::from_random(&KNOWN)));
+
+        let peer = HybridKeypair::generate();
+        let (x, ek) = (peer.x25519_public_bytes(), peer.mlkem_ek_bytes());
+        let mut asked = 0;
+        let ours = encapsulate_from(known(&mut asked), &x, &ek, None).unwrap();
+        assert_eq!(asked, 64);
+        let random = KNOWN[..64].try_into().unwrap();
+        let ek = EncapsulationKey::new(&ek).unwrap();
+        let expected = encapsulate_with(&ek, &x, None, random).unwrap();
+        assert_eq!((ours.0, ours.1), (expected.0, expected.1));
+        assert_eq!(ours.2.sign_hello(b"m"), expected.2.sign_hello(b"m"));
+
+        let mut asked = 0;
+        let key = EphemeralKeypair::generate_from(known(&mut asked));
+        assert_eq!(asked, 32);
+        assert_eq!(key.public, x25519_public(KNOWN[..32].try_into().unwrap()));
+
+        let mut asked = 0;
+        let key = CookieKey::random_from(known(&mut asked));
+        assert_eq!(asked, 32);
+        assert_eq!(key.secret, KNOWN[..32]);
+    }
+
+    /// Whether every 32 bytes of the one differ from those of the other.
+    fn differ_everywhere(one: &[u8], other: &[u8]) -> bool {
+        let mut parts = one.chunks(32).zip(other.chunks(32));
+        one.len() == other.len() && parts.all(|(a, b)| a != b)
+    }
+
+    /// The same through the functions that everybody calls, with the system's bytes: two
+    /// calls agree in nothing, and what they give is not what zeroes would.
+    #[test]
+    fn every_part_of_a_new_key_is_new() {
+        let zeroes = HybridKeypair::from_random(&[0; 96]);
+        let keys = [HybridKeypair::generate(), HybridKeypair::generate()];
+        let [a, b, zero] = [&keys[0], &keys[1], &zeroes].map(all_of);
+        assert!(differ_everywhere(&a, &b));
+        assert!(differ_everywhere(&a, &zero) && differ_everywhere(&b, &zero));
+
+        // The server's answers to one client.
+        let (x, ek) = (keys[0].x25519_public_bytes(), keys[0].mlkem_ek_bytes());
+        let answers = [(); 2].map(|()| hybrid_encapsulate(&x, &ek, None).unwrap());
+        let ek = EncapsulationKey::new(&ek).unwrap();
+        let zero = encapsulate_with(&ek, &x, None, &[0; 64]).unwrap();
+        let [a, b, zero] = [&answers[0], &answers[1], &zero]
+            .map(|(server_x, ct, crypto)| [&server_x[..], ct, &crypto.sign_hello(b"m")].concat());
+        assert!(differ_everywhere(&a, &b));
+        assert!(differ_everywhere(&a, &zero) && differ_everywhere(&b, &zero));
+
+        let keys = [EphemeralKeypair::generate(), EphemeralKeypair::generate()];
+        assert_ne!(keys[0].public, keys[1].public);
+        assert!(keys.iter().all(|k| k.public != x25519_public(&[0; 32])));
+
+        let keys = [CookieKey::random(), CookieKey::random()];
+        for part in 0..4 {
+            let [a, b] = [0, 1].map(|i| &keys[i].secret[8 * part..8 * part + 8]);
+            assert!(a != b && a != [0; 8] && b != [0; 8]);
+        }
+    }
+
+    /// Each of the 256 bits of a hello tag and of a cookie counts.
+    #[test]
+    fn a_tag_with_one_wrong_bit_is_refused() {
+        let (tx, rx) = ([0x11; 32], [0x22; 32]);
+        let ends = [
+            SessionCrypto::from_keys(tx, rx),
+            SessionCrypto::from_keys(rx, tx),
+        ];
+        let tag = ends[0].sign_hello(b"hello");
+        assert!(ends[1].verify_hello(b"hello", &tag));
+
+        let key = CookieKey::from_bytes([0x31; 32]);
+        let (peer, client) = ("198.51.100.7:9000".parse().unwrap(), [0x7C; 32]);
+        let cookie = key.compute(peer, &client, 100);
+        for bucket in [100, 101] {
+            assert!(key.verify(peer, &client, bucket, &cookie));
+        }
+        for bit in 0..256 {
+            let (mut tag, mut cookie) = (tag, cookie);
+            tag[bit / 8] ^= 1 << (bit % 8);
+            assert!(!ends[1].verify_hello(b"hello", &tag), "bit {bit}");
+            cookie[bit / 8] ^= 1 << (bit % 8);
+            for bucket in [100, 101] {
+                assert!(!key.verify(peer, &client, bucket, &cookie), "bit {bit}");
+            }
+        }
+    }
+
+    /// The key that every cookie of a server is made with is in the structure itself.
+    #[test]
+    fn a_dropped_cookie_key_is_zero() {
+        let mut slot = std::mem::MaybeUninit::new(CookieKey::from_bytes([0xA7; 32]));
+        let at = slot.as_mut_ptr();
+        // SAFETY: there is a key, which is not used again: afterwards only its memory is
+        // read, which is still ours, and of which any bytes are a value.
+        let left = unsafe {
+            std::ptr::drop_in_place(at);
+            at.cast::<[u8; size_of::<CookieKey>()]>().read_volatile()
+        };
+        assert_eq!(left, [0; 32]);
+    }
+
+    /// Fresh keys agree, a corrupted ciphertext does not, and encapsulation keys with an
+    /// out-of-range coefficient are rejected (FIPS 203 §7.2), wherever it sits.
+    #[test]
+    fn mlkem768_agrees_rejects_implicitly_and_checks_the_modulus() {
         for round in 0..16u8 {
-            // Production key pair, fips203 encapsulates to it.
-            let (dk, ek_bytes) = kem::generate();
-            let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_bytes).expect("fips203 accepts ek");
-            let (ss, ct) = ek.try_encaps().expect("fips203 encaps");
-            let ct_bytes = ct.into_bytes();
-            assert_eq!(*dk.decapsulate(&ct_bytes), ss.into_bytes());
-
-            // fips203 key pair, production encapsulates to it.
-            let (ek, dk) = ml_kem_768::KG::try_keygen().expect("fips203 keygen");
-            let ek_bytes = ek.into_bytes();
-            let (ct_bytes, ss) = kem::EncapKey::parse(&ek_bytes)
-                .expect("libcrux accepts ek")
-                .encapsulate();
-            let ct = ml_kem_768::CipherText::try_from_bytes(ct_bytes).expect("ct");
-            assert_eq!(dk.try_decaps(&ct).expect("decaps").into_bytes(), *ss);
-
-            // Same seed in both: same keys, same implicit-rejection secret.
-            let (d, z) = ([round; 32], [round ^ 0xC3; 32]);
-            let mut seed = [0u8; 64];
-            seed[..32].copy_from_slice(&d);
-            seed[32..].copy_from_slice(&z);
-            let (ref_ek, ref_dk) = ml_kem_768::KG::keygen_from_seed(d, z);
-            let (prod_dk, prod_ek) = kem::generate_from_seed(&seed);
-            assert_eq!(prod_ek, ref_ek.into_bytes());
-            let (mut bad_ct, good_ss) = kem::EncapKey::parse(&prod_ek).unwrap().encapsulate();
-            bad_ct[usize::from(round) * 67] ^= 1 << (round % 8);
-            let rejected = prod_dk.decapsulate(&bad_ct);
-            assert_ne!(*rejected, *good_ss);
-            let ref_rejected = ref_dk
-                .try_decaps(&ml_kem_768::CipherText::try_from_bytes(bad_ct).unwrap())
-                .expect("implicit rejection never fails");
-            assert_eq!(*rejected, ref_rejected.into_bytes());
+            let key = HybridKeypair::generate().mlkem;
+            let mut m = [0; 32];
+            random::fill(&mut m);
+            let (mut ct, ss) = kem_encapsulate(key.encapsulation_key(), &m);
+            assert_eq!(kem_decapsulate(&key, &ct), ss);
+            ct[usize::from(round) * 67] ^= 1 << (round % 8);
+            assert_ne!(kem_decapsulate(&key, &ct), ss);
         }
 
-        // Encapsulation keys with an out-of-range coefficient are rejected by
-        // both (FIPS 203 §7.2), wherever the coefficient sits.
-        let (_dk, ek) = kem::generate();
+        let ek = HybridKeypair::generate().mlkem_ek_bytes();
         for coeff in [0usize, 1, 255, 256, 511, 767] {
             let mut bad = ek;
             // Coefficients are 12-bit little-endian, two per three bytes.
@@ -968,94 +1209,10 @@ mod tests {
                 bad[byte + 1] = (bad[byte + 1] & 0x0f) | 0x10;
                 bad[byte + 2] = 0xd0; // 0xd01 = 3329 = q
             }
-            assert!(kem::EncapKey::parse(&bad).is_none(), "coeff {coeff}");
-            assert!(ml_kem_768::EncapsKey::try_from_bytes(bad).is_err(), "coeff {coeff}");
+            assert!(EncapsulationKey::new(&bad).is_err(), "coeff {coeff}");
             assert!(hybrid_encapsulate(&[9u8; 32], &bad, None).is_none());
         }
-        assert!(kem::EncapKey::parse(&ek).is_some());
-    }
-
-    /// The hybrid handshake as the previous implementation computed it
-    /// (fips203 + x25519-dalek, same BLAKE3 KDF), for interop tests.
-    struct RefClient {
-        x_secret: x25519_dalek::StaticSecret,
-        x_public: [u8; 32],
-        ek: [u8; MLKEM768_EK_LEN],
-        dk: fips203::ml_kem_768::DecapsKey,
-    }
-
-    impl RefClient {
-        fn generate() -> Self {
-            use fips203::traits::{KeyGen, SerDes};
-            let mut b = [0u8; 32];
-            random::fill(&mut b);
-            let x_secret = x25519_dalek::StaticSecret::from(b);
-            let x_public = x25519_dalek::PublicKey::from(&x_secret).to_bytes();
-            let (ek, dk) = fips203::ml_kem_768::KG::try_keygen().unwrap();
-            Self {
-                x_secret,
-                x_public,
-                ek: ek.into_bytes(),
-                dk,
-            }
-        }
-
-        fn decapsulate(
-            &self,
-            server_x: &[u8; 32],
-            ct: &[u8; MLKEM768_CT_LEN],
-            psk: Option<&[u8]>,
-        ) -> Option<SessionCrypto> {
-            use fips203::traits::{Decaps, SerDes};
-            let ct_parsed = fips203::ml_kem_768::CipherText::try_from_bytes(*ct).ok()?;
-            let pq = self.dk.try_decaps(&ct_parsed).ok()?.into_bytes();
-            let x = self
-                .x_secret
-                .diffie_hellman(&x25519_dalek::PublicKey::from(*server_x));
-            if !x.was_contributory() {
-                return None;
-            }
-            Some(derive_hybrid_aes256(
-                x.as_bytes(),
-                &pq,
-                &self.x_public,
-                server_x,
-                &self.ek,
-                ct,
-                psk,
-                true,
-            ))
-        }
-    }
-
-    fn ref_hybrid_encapsulate(
-        client_x: &[u8; 32],
-        client_ek: &[u8; MLKEM768_EK_LEN],
-        psk: Option<&[u8]>,
-    ) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], SessionCrypto)> {
-        use fips203::traits::{Encaps, SerDes};
-        let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(*client_ek).ok()?;
-        let mut b = [0u8; 32];
-        random::fill(&mut b);
-        let secret = x25519_dalek::StaticSecret::from(b);
-        let server_x = x25519_dalek::PublicKey::from(&secret).to_bytes();
-        let x = secret.diffie_hellman(&x25519_dalek::PublicKey::from(*client_x));
-        if !x.was_contributory() {
-            return None;
-        }
-        let (pq, ct) = ek.try_encaps().ok()?;
-        let ct = ct.into_bytes();
-        let crypto = derive_hybrid_aes256(
-            x.as_bytes(),
-            &pq.into_bytes(),
-            client_x,
-            &server_x,
-            client_ek,
-            &ct,
-            psk,
-            false,
-        );
-        Some((server_x, ct, crypto))
+        assert!(EncapsulationKey::new(&ek).is_ok());
     }
 
     /// Both ends hold the same session: hello tags verify and packets flow in
@@ -1075,31 +1232,13 @@ mod tests {
         }
     }
 
-    /// Wire compatibility of the whole 1-RTT hybrid handshake with the
-    /// previous implementation, in both roles, with and without a PSK.
+    /// The whole 1-RTT hybrid handshake, with and without a PSK; a tampered ciphertext or
+    /// PSK gives a different session. (With an end of the build before:
+    /// `tools/crypto-check/tests/handshake.rs`.)
     #[test]
-    fn hybrid_handshake_interoperates_with_previous_implementation() {
+    fn both_ends_of_a_hybrid_handshake_hold_the_same_session() {
         for psk in [None, Some(&b"pqc-psk"[..])] {
             for _ in 0..4 {
-                // New client <-> old server.
-                let client = HybridKeypair::generate();
-                let (sx, ct, server) = ref_hybrid_encapsulate(
-                    &client.x25519_public_bytes(),
-                    &client.mlkem_ek_bytes(),
-                    psk,
-                )
-                .expect("reference server accepts the new client's keys");
-                let c = client.decapsulate(&sx, &ct, psk).expect("decapsulate");
-                assert_same_session(&c, &server);
-
-                // Old client <-> new server.
-                let old = RefClient::generate();
-                let (sx, ct, server) =
-                    hybrid_encapsulate(&old.x_public, &old.ek, psk).expect("encapsulate");
-                let c = old.decapsulate(&sx, &ct, psk).expect("reference decapsulate");
-                assert_same_session(&c, &server);
-
-                // New <-> new, and a tampered ciphertext or PSK gives a different session.
                 let client = HybridKeypair::generate();
                 let (sx, mut ct, server) = hybrid_encapsulate(
                     &client.x25519_public_bytes(),
@@ -1122,7 +1261,7 @@ mod tests {
         assert_eq!(kp.x25519_public_bytes(), kp.x25519_public_bytes());
     }
 
-    /// RFC 7748 §6.1 test vector on the selected X25519 backend and on dalek.
+    /// RFC 7748 §6.1 test vector.
     #[test]
     fn x25519_rfc7748_vector() {
         let a: [u8; 32] = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
@@ -1135,18 +1274,10 @@ mod tests {
         let b_pub = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
         let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
 
-        macro_rules! check {
-            ($m:ident) => {{
-                let (sa, pa) = $m::Secret::from_bytes(&a);
-                let (sb, pb) = $m::Secret::from_bytes(&b);
-                assert_eq!(pa.to_vec(), a_pub);
-                assert_eq!(pb.to_vec(), b_pub);
-                assert_eq!(sa.dh(&pb).unwrap().to_vec(), shared);
-                assert_eq!(sb.dh(&pa).unwrap().to_vec(), shared);
-            }};
-        }
-        check!(xdh);
-        check!(xdh_dalek);
+        assert_eq!(x25519_public(&a).to_vec(), a_pub);
+        assert_eq!(x25519_public(&b).to_vec(), b_pub);
+        assert_eq!(dh(&a, &x25519_public(&b)).unwrap().to_vec(), shared);
+        assert_eq!(dh(&b, &x25519_public(&a)).unwrap().to_vec(), shared);
     }
 
     /// RFC 7748 §5.2: the output fed back in as the scalar, a thousand times.
@@ -1156,7 +1287,7 @@ mod tests {
         k[0] = 9;
         let mut u = k;
         for i in 0..1000 {
-            let next = *xdh::Secret::from_bytes(&k).0.dh(&u).unwrap();
+            let next = dh(&k, &u).unwrap();
             (k, u) = (next, k);
             if i == 0 {
                 let once = "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079";
@@ -1180,55 +1311,21 @@ mod tests {
             let columns: Vec<&str> = line.split(' ').collect();
             let [private, public, shared]: [[u8; 32]; 3] =
                 std::array::from_fn(|i| hex(columns[i]).try_into().unwrap());
-            let got = xdh::Secret::from_bytes(&private).0.dh(&public);
+            let got = dh(&private, &public);
             if shared == [0; 32] {
                 assert!(got.is_none(), "case {}", columns[3]);
                 refused += 1;
             } else {
-                assert_eq!(got.as_deref(), Some(&shared), "case {}", columns[3]);
+                assert_eq!(got, Some(shared), "case {}", columns[3]);
                 agreed += 1;
             }
         }
         assert_eq!((agreed, refused), (487, 31));
     }
 
-    /// The selected X25519 backend agrees with x25519-dalek on public keys,
-    /// shared secrets (including unclamped secrets, non-canonical peer
-    /// u-coordinates and peers with the top bit set) and on which peer keys
-    /// are rejected as low order.
+    /// Peer keys of a low order are refused, by each function of the handshake.
     #[test]
-    fn x25519_selected_backend_matches_dalek() {
-        let mut state = blake3::hash(b"x25519 cross-check");
-        let mut next = move || {
-            state = blake3::hash(&state);
-            state
-        };
-        for i in 0..200 {
-            let mut secret = next();
-            let mut peer = next();
-            match i % 8 {
-                1 => secret = [0xFF; 32],              // every clamped bit set the wrong way
-                2 => secret = [0x00; 32],
-                3 => peer[31] |= 0x80,                 // top bit must be ignored
-                4 => {
-                    // Non-canonical u in [p, 2^255): reduced mod p by both.
-                    peer = [0xFF; 32];
-                    peer[0] = 0xED + (i as u8 % 19);
-                    peer[31] = 0x7F;
-                    if peer[0] <= 0xEE {
-                        peer[0] = 0xF0; // skip p and p + 1 (low order, checked below)
-                    }
-                }
-                _ => {}
-            }
-            let (s1, p1) = xdh::Secret::from_bytes(&secret);
-            let (s2, p2) = xdh_dalek::Secret::from_bytes(&secret);
-            assert_eq!(p1, p2, "public key, case {i}");
-            let (d1, d2) = (s1.dh(&peer), s2.dh(&peer));
-            assert_eq!(d1.as_deref(), d2.as_deref(), "shared secret, case {i}");
-            assert!(d1.is_some(), "case {i}");
-        }
-
+    fn x25519_refuses_every_low_order_point() {
         // The small-order points of Curve25519 (and their non-canonical forms),
         // with and without the ignored top bit: no contribution from our key.
         let low_order = [
@@ -1244,10 +1341,8 @@ mod tests {
             for top_bit in [0u8, 0x80] {
                 let mut peer: [u8; 32] = hex(point).try_into().unwrap();
                 peer[31] |= top_bit;
-                for _ in 0..4 {
-                    let secret = next();
-                    assert!(xdh::Secret::from_bytes(&secret).0.dh(&peer).is_none());
-                    assert!(xdh_dalek::Secret::from_bytes(&secret).0.dh(&peer).is_none());
+                for i in 0..4u8 {
+                    assert!(dh(&blake3::hash(&[i]), &peer).is_none());
                 }
                 let eph = EphemeralKeypair::generate();
                 assert!(eph.try_derive_session(&peer, None, true).is_none());
@@ -1264,12 +1359,12 @@ mod tests {
         }
     }
 
-    /// `EphemeralKeypair` sessions interoperate with x25519-dalek + the same KDF.
+    /// `EphemeralKeypair` sessions are X25519 and the KDF, spelled out.
     #[test]
-    fn ephemeral_keypair_interoperates_with_dalek() {
+    fn ephemeral_keypair_is_x25519_and_the_kdf() {
         let ours = EphemeralKeypair::generate();
-        let (theirs, their_pub) = xdh_dalek::Secret::from_bytes(&[0x5Cu8; 32]);
-        let shared = theirs.dh(&ours.public_bytes()).unwrap();
+        let their_pub = x25519_public(&[0x5Cu8; 32]);
+        let shared = dh(&[0x5Cu8; 32], &ours.public_bytes()).unwrap();
         for psk in [None, Some(&b"broadcast-psk"[..])] {
             let mut h = SESSION_KEY.hasher();
             h.update(&shared[..]);
@@ -1287,8 +1382,8 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // AEAD backends (crypto-1): the selected backend must be byte-identical
-    // to the pure-Rust reference for the session nonce / AAD / tag layout.
+    // AEAD backends (crypto-1): the selected kernel must be byte-identical
+    // to the portable one for the session nonce / AAD / tag layout.
     // ------------------------------------------------------------------
 
     const AEAD_TEST_LENS: [usize; 35] = [
@@ -1322,13 +1417,13 @@ mod tests {
     #[test]
     fn aead_backend_name_matches_build() {
         assert_eq!(AEAD_BACKEND, "wavey-rt-gcm");
-        let kernel = aead::Kernel::from_name(aead_kernel()).expect("a known kernel");
+        let kernel = Kernel::from_name(aead_kernel()).expect("a known kernel");
         assert_eq!(kernel, aead::selected());
         assert!(kernel.is_supported());
     }
 
-    /// McGrew & Viega GCM spec test case 16 (AES-256, 96-bit IV, AAD) on the
-    /// selected backend and on the pure-Rust one, in all four call shapes.
+    /// McGrew & Viega GCM spec test case 16 (AES-256, 96-bit IV, AAD) on
+    /// every kernel this CPU has, in all four call shapes.
     #[test]
     fn aead_gcm_spec_test_case_16() {
         let key: [u8; 32] =
@@ -1357,27 +1452,27 @@ mod tests {
                 assert_eq!(k.seal_in_place(nonce, &aad, &mut buf), tag);
                 assert_eq!(buf, cipher);
                 let mut back = vec![0u8; plain.len()];
-                assert!(k.open(nonce, &aad, &cipher, &mut back, &tag));
+                assert_eq!(k.open(nonce, &aad, &cipher, &mut back, &tag), Ok(()));
                 assert_eq!(back, plain);
-                assert!(k.open_in_place(nonce, &aad, &mut buf, &tag));
+                assert_eq!(k.open_in_place(nonce, &aad, &mut buf, &tag), Ok(()));
                 assert_eq!(buf, plain);
             }};
         }
-        for kernel in [aead::selected(), aead::Kernel::Portable] {
-            check!(aead::Key::with_kernel(kernel, &key).unwrap());
+        for kernel in Kernel::all().filter(|k| k.is_supported()) {
+            check!(Aes256Gcm::with_kernel(kernel, &key).unwrap());
         }
     }
 
-    /// Selected backend vs the pure-Rust reference over many lengths, both AAD
+    /// Selected kernel vs the portable one over many lengths, both AAD
     /// sizes on the wire (16 B feedback header, 24 B media header), several
     /// connection ids / sequence numbers / packet types / path ids: identical
     /// ciphertext and tag, and each opens what the other sealed.
     #[test]
-    fn aead_selected_backend_is_byte_identical_to_rustcrypto() {
+    fn aead_selected_kernel_is_byte_identical_to_the_portable_one() {
         let (k1, k2) = test_keys();
         let tx = SessionCrypto::from_keys(k1, k2);
         let rx = SessionCrypto::from_keys(k2, k1);
-        let reference = aead::Key::with_kernel(aead::Kernel::Portable, &k1).unwrap();
+        let reference = Aes256Gcm::with_kernel(Kernel::PORTABLE, &k1).unwrap();
 
         for (n, &len) in AEAD_TEST_LENS.iter().enumerate() {
             for aad_len in [0usize, 1, 16, 24] {
@@ -1414,10 +1509,10 @@ mod tests {
                     assert_eq!(buf, plain);
                     // ...and the reference opens the selected backend's output.
                     let mut out = vec![0xEEu8; len];
-                    assert!(reference.open(nonce, &aad, &got, &mut out, &tag));
+                    assert!(reference.open(nonce, &aad, &got, &mut out, &tag).is_ok());
                     assert_eq!(out, plain);
                     let mut buf = got.clone();
-                    assert!(reference.open_in_place(nonce, &aad, &mut buf, &tag));
+                    assert!(reference.open_in_place(nonce, &aad, &mut buf, &tag).is_ok());
                     assert_eq!(buf, plain);
                 }
             }
@@ -1671,56 +1766,17 @@ mod tests {
     #[test]
     fn session_keys_hold_no_handshake_material() {
         use std::mem::size_of;
-        assert_eq!(size_of::<SessionKeys>(), 2 * size_of::<aead::Key>() + 64);
-        // The RustCrypto key carries the encryption schedule only.
-        type Portable = aes_gcm::AesGcm<aes_gcm::aes::Aes256Enc, aes_gcm::aead::consts::U12>;
-        assert!(
-            size_of::<Portable>() < size_of::<aes_gcm::Aes256Gcm>(),
-            "{} vs {}",
-            size_of::<Portable>(),
-            size_of::<aes_gcm::Aes256Gcm>()
-        );
-        // The client's transient handshake state: X25519 key, cached ek, ML-KEM dk.
-        assert!(size_of::<HybridKeypair>() <= 32 + 32 + MLKEM768_EK_LEN + 2400 + 16);
+        assert_eq!(size_of::<SessionKeys>(), 2 * size_of::<Aes256Gcm>() + 64);
+        // Room for the round keys and hash key of the portable kernel, whose 128-bit
+        // planes take eight times a round key. A vector kernel uses 640 bytes of it.
+        assert!(size_of::<Aes256Gcm>() <= 2144, "{}", size_of::<Aes256Gcm>());
+        // The client's transient handshake state: its secrets are on the heap.
+        assert!(size_of::<HybridKeypair>() <= 32 + 3 * size_of::<usize>());
     }
 
     // ------------------------------------------------------------------
     // Key wipe: once per session, never per packet
     // ------------------------------------------------------------------
-
-    /// `aes-gcm` clones its GHASH state on every seal and open; with its
-    /// `zeroize` feature each clone is volatile-wiped as it drops, for every
-    /// packet. The feature must stay off in this workspace: the key is wiped
-    /// once by `aead::Key` instead (`key_material_is_wiped_on_drop`).
-    ///
-    /// `needs_drop` cannot tell: `aes` and `polyval` always have a `Drop` impl
-    /// and only its body depends on the feature. `ZeroizeOnDrop` is implemented
-    /// exactly when the feature is on, so that is what is probed (an inherent
-    /// associated const shadows the blanket trait one when its bound holds).
-    #[test]
-    fn portable_aead_pays_no_wipe_per_packet() {
-        use aes_gcm::aead::consts::U12;
-        struct Probe<T>(std::marker::PhantomData<T>);
-        trait Fallback {
-            const WIPES_ON_DROP: bool = false;
-        }
-        impl<T> Fallback for Probe<T> {}
-        #[allow(dead_code)]
-        impl<T: zeroize::ZeroizeOnDrop> Probe<T> {
-            const WIPES_ON_DROP: bool = true;
-        }
-        // The probe itself works: `Zeroizing` is `ZeroizeOnDrop`, `u8` is not.
-        let (yes, no, aes_gcm_wipes) = (
-            <Probe<Zeroizing<[u8; 4]>>>::WIPES_ON_DROP,
-            <Probe<u8>>::WIPES_ON_DROP,
-            <Probe<aes_gcm::AesGcm<aes_gcm::aes::Aes256Enc, U12>>>::WIPES_ON_DROP,
-        );
-        assert!(yes && !no, "probe broken: {yes} {no}");
-        assert!(
-            !aes_gcm_wipes,
-            "aes-gcm is built with `zeroize`: the per-packet GHASH wipe is back"
-        );
-    }
 
     /// Dropping the last `SessionCrypto` clone leaves no key material in the
     /// shared block, on any kernel: every byte of it is zero, from the first
@@ -1733,7 +1789,7 @@ mod tests {
     fn session_keys_are_wiped_when_the_last_clone_drops() {
         use std::mem::{align_of, size_of};
         let (k1, k2) = test_keys();
-        for &kernel in aead::Kernel::ALL.iter().filter(|k| k.is_supported()) {
+        for kernel in Kernel::all().filter(|k| k.is_supported()) {
             let name = kernel.name();
             let c = SessionCrypto { keys: SessionKeys::build(kernel, &k1, &k2) };
             assert_eq!((c.keys.tx.kernel(), c.keys.rx.kernel()), (kernel, kernel));

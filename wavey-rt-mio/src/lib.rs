@@ -106,6 +106,17 @@ pub fn poll_deadline(poll: &mut Poll, events: &mut Events, wait: Duration) -> io
 
 /// Default UDP socket buffer size (32 MiB to match transport-bench high-rate 4K).
 pub const DEFAULT_UDP_BUF_BYTES: usize = 32 * 1024 * 1024;
+
+/// Where a datagram of `path` goes, `peer` if the session has no such path.
+/// (By reference: handed on by value, an address is written to the stack in two
+/// halves and read back at once in two others, for which the processor has to
+/// wait: some 15 cycles for each datagram on a Zen 5, of 800 in all.)
+#[inline(always)]
+fn destination<'a>(s: &'a mut Session, path: u8, peer: &'a SocketAddr) -> &'a SocketAddr {
+    let mut paths = s.paths_mut().paths().iter();
+    paths.find(|p| p.id == path).map_or(peer, |p| &p.peer)
+}
+
 /// Maximum datagrams read per socket per `service()` pass.
 const MAX_READ_PER_PASS: usize = 2048;
 // Linux issues up to two batch writes per session. Portable sockets issue
@@ -542,7 +553,7 @@ struct HelloDone {
 }
 
 /// Where the worker leaves results for one engine. The key material in a
-/// queued result is zeroized when it is dropped (`SessionCrypto`'s `Drop`),
+/// queued result is wiped when it is dropped (`SessionCrypto`'s `Drop`),
 /// used or not.
 struct HelloInbox {
     done: Sender<HelloDone>,
@@ -1356,8 +1367,9 @@ pub struct EngineConfig {
     /// While hellos wait, [`Engine::next_timeout`] returns zero: the loop
     /// must come straight back. A loop that calls `service` on a fixed tick
     /// instead sets up only one turn's share of sessions per tick (with
-    /// the default time budget that is one or two where a post-quantum
-    /// handshake costs over 125 microseconds).
+    /// the default time budget that is less than eight where a post-quantum
+    /// handshake costs the listener over 35 microseconds: it takes about 40
+    /// on a Zen 5 server, system calls and the new session included).
     pub handshakes_per_turn: u32,
     /// Time limit (microseconds) for handshake work in one `service` call,
     /// checked between handshakes: a turn starts no new handshake once this
@@ -3140,14 +3152,9 @@ impl Engine {
                 return;
             }
         }
-        let p = self.outbox.slot();
-        p.bytes[..bytes.len()].copy_from_slice(bytes);
-        p.len = bytes.len();
-        p.dst = dst;
-        p.owner = NO_OWNER;
-        p.id = 0;
-        p.expires = now.saturating_add(HELLO_EXPIRY_US);
-        self.outbox.advance();
+        self.outbox.slot()[..bytes.len()].copy_from_slice(bytes);
+        let expires = now.saturating_add(HELLO_EXPIRY_US);
+        self.outbox.commit(bytes.len(), &dst, NO_OWNER, 0, expires);
     }
 
     fn send_client_hello(&mut self, idx: usize, now: u64) {
@@ -4106,7 +4113,7 @@ impl Engine {
         let entries = &mut self.slots;
         let result = self.outbox.flush(
             now,
-            |packets| self.sender.submit(&self.sock, packets, now),
+            |packets, bytes| self.sender.submit(&self.sock, packets, bytes, now),
             |p, sent| {
                 let Some(e) = entries.get_mut(p.owner) else {
                     return;
@@ -4159,16 +4166,12 @@ impl Engine {
             }
             let e = &mut self.slots[idx];
             let s = e.session.as_mut().unwrap();
-            let p = self.outbox.slot();
-            let Some((path, n)) = s.poll_transmit(now, &mut p.bytes) else {
+            let Some((path, n)) = s.poll_transmit(now, self.outbox.slot()) else {
                 break;
             };
-            p.len = n;
-            p.dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
-            p.owner = idx;
-            p.id = e.local_id;
-            p.expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
-            self.outbox.advance();
+            let expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+            let dst = destination(s, path, &e.peer);
+            self.outbox.commit(n, dst, idx, e.local_id, expires);
         }
         Ok(())
     }

@@ -41,8 +41,7 @@ mod watch_tests;
 const STAGE_DATAGRAMS: usize = batch::BATCH;
 /// Bytes of datagrams staged between two submits (more than
 /// `STAGE_DATAGRAMS` full ones, for what a full socket leaves behind).
-/// The ring copies them into its own arena of the same size when they
-/// are pushed.
+/// The kernel reads them here; the ring's arena holds the addresses only.
 const STAGE_BYTES: usize = 128 << 10;
 /// Messages (datagrams or trains) staged between two submits. A send's tag
 /// holds its index here in `TAG_INDEX_BITS` bits.
@@ -366,11 +365,12 @@ impl RingTx {
             ring.set_send_tag(tag);
             let mut flushed = false;
             loop {
-                let res = if r.count > 1 {
-                    ring.push_send_gso(sock, Some(r.dst), bytes, r.seg as usize)
-                } else {
-                    ring.push_send_to(sock, r.dst, bytes)
-                };
+                let segment = if r.count > 1 { r.seg.into() } else { usize::MAX };
+                // SAFETY: `buf` is neither freed nor moved while the ring is
+                // there (`RingIo` drops the ring first), and what is in it
+                // up to `pushed` changes only in `settle`, which waits for the
+                // kernel to have taken everything.
+                let res = unsafe { ring.push_in_place(sock, r.dst, bytes, segment) };
                 match res {
                     Ok(()) => {
                         if r.count > 1 && ring.gso_enabled(sock) {
@@ -707,8 +707,8 @@ impl Engine {
             let Some((path, n)) = s.poll_transmit(now, io.tx.slot()) else {
                 break;
             };
-            let dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
             let expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+            let dst = *destination(s, path, &e.peer);
             io.tx.commit(n, dst, idx, e.local_id, expires, now);
         }
         Ok(())
@@ -730,8 +730,8 @@ impl Engine {
         let Some((path, n)) = s.poll_transmit(now, io.tx.slot()) else {
             return Ok(None);
         };
-        let dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
         let expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+        let dst = *destination(s, path, &e.peer);
         io.tx.commit(n, dst, idx, e.local_id, expires, now);
         Ok(Some(n))
     }
@@ -2168,5 +2168,91 @@ mod tests {
         let mut buf = [0u8; 2048];
         assert_eq!(sink.recv(&mut buf).unwrap(), 1000);
         assert!(sink.recv(&mut buf).is_err(), "the cancelled one stayed");
+    }
+
+    /// A ring-backed engine and a session of 5 ms to a socket that has room;
+    /// `None` (skip) without io_uring.
+    fn engine_and_sink() -> Option<(Engine, u32, std::net::UdpSocket)> {
+        if let Err(e) = uring::probe() {
+            eprintln!("SKIP: {e}");
+            return None;
+        }
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let cfg = EngineConfig {
+            io: IoBackend::Uring,
+            ..EngineConfig::default()
+        };
+        let mut eng = Engine::open(dst(0), &cfg).unwrap();
+        let id = eng.add_session(
+            sink.local_addr().unwrap(),
+            SessionConfig {
+                peer_conn_id: 0x4000_0001,
+                latency_us: 5_000,
+                max_bw_bps: 0, // no pacing
+                fec_mode: FecMode::Off,
+                ..SessionConfig::default()
+            },
+            None,
+        );
+        Some((eng, id, sink))
+    }
+
+    /// As in `admission`: whichever way a datagram was staged, it expires when
+    /// the session's latency is over.
+    #[test]
+    fn a_staged_datagram_expires_with_the_latency() {
+        for one_by_one in [false, true] {
+            let Some((mut eng, id, _sink)) = engine_and_sink() else {
+                return;
+            };
+            let now = Instant::now();
+            eng.send_unit(now, id, 0, 0, 1, Priority::Ref, &[1; 600])
+                .expect("unit queued");
+            let (idx, now_us) = (eng.slot_of(id).unwrap(), eng.now_us(now));
+            if one_by_one {
+                assert!(eng.stage_one_ring(idx, now_us).unwrap().is_some());
+            } else {
+                eng.stage_ring(idx, now_us).unwrap();
+            }
+            let due = eng.ring.as_ref().unwrap().tx.deadline();
+            assert_eq!(due, Some(now_us + 5_000), "{one_by_one}");
+        }
+    }
+
+    /// The ring sends from the staging buffer. For as long as a send of it is
+    /// queued there and the kernel has not taken it, settling moves nothing,
+    /// so what is staged next cannot be written over it.
+    #[test]
+    fn bytes_the_ring_has_not_sent_are_not_written_over() {
+        let Some((mut eng, id, sink)) = engine_and_sink() else {
+            return;
+        };
+        let now = Instant::now();
+        let (idx, now_us) = (eng.slot_of(id).unwrap(), eng.now_us(now));
+        for unit in 0..2 {
+            eng.send_unit(now, id, unit, 0, 1, Priority::Ref, &[unit as u8 + 1; 600])
+                .expect("unit queued");
+            eng.stage_ring(idx, now_us).unwrap();
+            // Queued in the ring, without a submit.
+            let io = eng.ring.as_mut().unwrap();
+            io.tx.push(&mut io.ring.0, io.sock, now_us, usize::MAX).unwrap();
+            assert_ne!(io.ring.0.pending_sqes(), 0);
+            eng.ring_settle(now_us).unwrap();
+        }
+        let ring = &mut eng.ring.as_mut().unwrap().ring.0;
+        ring.submit().unwrap();
+        assert_eq!(ring.pending_sqes(), 0);
+        let mut buf = [0u8; 2048];
+        for unit in 0..2 {
+            let n = loop {
+                match sink.recv(&mut buf) {
+                    // The ring's work can interrupt a wait of its thread.
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    n => break n.unwrap(),
+                }
+            };
+            assert_eq!(buf[n - 600..n], [unit + 1; 600], "datagram {unit}");
+        }
     }
 }

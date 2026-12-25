@@ -23,7 +23,7 @@
 use super::stack::Stack;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use wavey_rt_core::crypto::SessionCrypto;
+use wavey_rt_core::crypto::{aead_kernel, SessionCrypto};
 
 // ---------------------------------------------------------------------------
 // AES, one round at a time
@@ -252,8 +252,11 @@ fn key_memory(made: &Made) -> &[u8] {
     unsafe { std::slice::from_raw_parts(made.1.start as *const u8, made.1.len()) }
 }
 
-/// All there is in the memory of the session's keys must be among `secrets`, but
-/// for the two keys of the hello messages.
+/// What there is in the memory of the session's keys: the words among `secrets` must be
+/// there, and of a fast kernel's keys nothing else but two pointers in each, and the two
+/// keys of the hello messages. The portable kernel keeps its round keys in a bitsliced
+/// form that this test does not compute; the comparison of two keys in [`Twice`] finds
+/// those too.
 fn check_key_memory(made: &Made, secrets: &Secrets) {
     let words = key_memory(made).as_chunks::<8>().0;
     let long = words
@@ -262,13 +265,36 @@ fn check_key_memory(made: &Made, secrets: &Secrets) {
         .filter(|x| x.iter().filter(|b| **b != 0).count() > 4);
     let (known, other): (Vec<_>, Vec<_>) =
         long.partition(|x| secrets.contains_key(&u64::from_ne_bytes(*x)));
-    // For each direction 15 round keys and 8 powers at the least.
+    // For each direction 15 round keys and 8 powers at the least; the portable kernel has
+    // for each power its two halves and their sum.
+    let portable = aead_kernel() == "portable";
+    let least = if portable { 8 * 3 } else { 2 * (15 + 8) };
     assert!(
-        known.len() >= 2 * 2 * (15 + 8),
+        known.len() >= 2 * least,
         "{} words of the key's tables",
         known.len()
     );
-    assert_eq!(other.len(), 2 * 4, "words that this test does not know");
+    if !portable {
+        assert!(
+            (2 * 4..=2 * (4 + 2)).contains(&other.len()),
+            "{} words that this test does not know",
+            other.len()
+        );
+    }
+}
+
+/// The 256 bytes of the keys' memory with the most words among `secrets`.
+fn most_secret(memory: &[u8], secrets: &Secrets) -> [u8; 256] {
+    let count = |at: usize| {
+        let words = memory[at..at + 256].as_chunks::<8>().0.iter();
+        words
+            .filter(|w| secrets.contains_key(&u64::from_ne_bytes(**w)))
+            .count()
+    };
+    let at = (0..memory.len() - 256)
+        .step_by(8)
+        .max_by_key(|at| count(*at));
+    memory[at.unwrap()..][..256].try_into().unwrap()
 }
 
 /// The secrets of one message: every state of its AES blocks.
@@ -427,27 +453,19 @@ pub fn scan(
 
     // The search finds what there is to find.
     let names = twice.run(&no_tags, [&[], &[]], &[of_key], |made, _| {
-        let copy: [u8; 256] = key_memory(made)[128..384].try_into().unwrap();
+        let copy = most_secret(key_memory(made), of_key);
         std::hint::black_box(copy);
     });
     assert!(names.len() >= 8, "a copy of some of the key: {names:?}");
 
-    // What is made on the way to a session is not only the ciphers' business:
-    // BLAKE3 derives the two hello keys from the session's keys. It does leave
-    // the hello keys, and on AArch64 with full LTO the session's keys, which are
-    // round keys 0 and 1. So this looks for what only the ciphers make.
-    let of_setup: Secrets = of_key
-        .iter()
-        .filter(|(_, name)| !["round key 0", "round key 1"].contains(&name.as_str()))
-        .map(|(x, name)| (*x, name.clone()))
-        .collect();
+    // What else is made on the way to a session, `tests/handshake_residue.rs` looks for.
     for _ in 0..4 {
         let position = twice.position();
         let mut new = None;
         let stack = twice.stack.after(position, || {
             new = Some(SessionCrypto::from_keys(*keys[0], *keys[0]));
         });
-        left.note("from_keys", 0, 0, found(stack, &[&of_setup]));
+        left.note("from_keys", 0, 0, found(stack, &[of_key]));
         assert!(new.is_some());
     }
 

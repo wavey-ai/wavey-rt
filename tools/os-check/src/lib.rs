@@ -248,6 +248,7 @@ mod linux {
     const _: () = assert!(
         ours::SYS_MMSG.0 as i128 == theirs::SYS_recvmmsg as i128
             && ours::SYS_MMSG.1 as i128 == theirs::SYS_sendmmsg as i128
+            && ours::SYS_sendmsg as i128 == theirs::SYS_sendmsg as i128
     );
 
     structs! {
@@ -299,6 +300,8 @@ mod linux {
         #[cfg(target_os = "linux")] syscall(_, ...)
         #[cfg(not(any(target_env = "musl", target_env = "ohos")))] recvmmsg(_, _, _, _, _)
         #[cfg(not(any(target_env = "musl", target_env = "ohos")))] sendmmsg(_, _, _, _)
+        #[cfg(not(any(target_env = "musl", target_env = "ohos")))] sendmsg(_, _, _)
+        sendto(_, _, _, _, _, _)
     }
 
     // The macros of C that are functions here (tests/complete.rs runs the
@@ -396,7 +399,7 @@ mod lab {
     }
     #[cfg(target_os = "linux")]
     functions! { "C" LAB_LINUX:
-        sendto(_, _, _, _, _, _) sendmsg(_, _, _) recvmsg(_, _, _) ioctl(_, _, ...) prctl(_, ...)
+        recvmsg(_, _, _) ioctl(_, _, ...) prctl(_, ...)
         unshare(_) sysconf(_) mincore(_, _, _)
         #[cfg(target_env = "gnu")] mallopt(_, _)
     }

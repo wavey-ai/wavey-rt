@@ -1,5 +1,7 @@
 # 4-Engine High-Concurrency Fanout & Work-Stealing Shootout (`256 → 2,048` Encrypted Viewers, 2026-12-23)
 
+> **Corrected on 25 December 2026: the loss was lower than this report says.** Where it names 3, 5, 10 or 15% packet loss, about 0.04, 0.2, 1.7 and 5% of the packets were lost. `netem` was given the rate with a correlation of 25%, and then it does not keep to the rate. That was the same for every engine. [Measurements](../../../docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/README.md#how-the-lab-lost-packets-and-what-that-did-to-the-figures).
+
 ## Executive Verdict
 
 Across **8 real-WAN multi-continent encrypted fanout workloads** (`256`, `512`, `1,024`, `1,536`, and `2,048` live `AES-256-GCM` viewers; `4–16` contributors; heterogeneous `0% / 5% / 10% / 15%` packet loss; skewed `3×` heavy-bitrate tiers; and live `X25519 + FIPS 203 ML-KEM-768` churn storms) executed as **3 balanced interleaved repetitions (`102` total runs, `16,515,072` encrypted frames, `0` bad payload stamps)** on `3× g6-dedicated-8` AMD EPYC 7713 Arch Linux `7.3.6` Linodes (**London ↔ Frankfurt ↔ Newark**, `0.0%` CPU steal), **both pure-Blood engines (`blood-uring` and `blood-pool`) beat both Rust engines (`rust-mio` and `rust-tokio`)**:

@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 662" width="1040" height="662" role="img" aria-label="CPU time of the fan-out server in nine cases, from 256 to 2,048 viewers: Rust on 25 December used less than Blood and less than Rust on 23 December in every one">
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif}.n{font-variant-numeric:tabular-nums}</style>
+<rect width="1040" height="662" rx="14" fill="#0b1322"/>
+<text x="32" y="44" fill="#f8fafc" font-size="22" font-weight="700">Rust now serves viewers with less CPU than Blood</text>
+<text x="32" y="70" fill="#94a3b8" font-size="14">CPU time of the server for one run, in seconds. Encrypted, over real networks between London, Frankfurt and Newark. Shorter is better.</text>
+<rect x="32" y="92" width="14" height="14" rx="3" fill="#64748b"/>
+<text x="53" y="104" fill="#e2e8f0" font-size="14">Rust, 23 December</text>
+<rect x="202.7" y="92" width="14" height="14" rx="3" fill="#0891b2"/>
+<text x="223.7" y="104" fill="#e2e8f0" font-size="14">Blood (io_uring)</text>
+<rect x="366.29999999999995" y="92" width="14" height="14" rx="3" fill="#ea580c"/>
+<text x="387.29999999999995" y="104" fill="#e2e8f0" font-size="14">Rust, 25 December</text>
+<text x="1008" y="120" fill="#e2e8f0" font-size="13" text-anchor="end">Rust, 25 December,</text>
+<text x="1008" y="137" fill="#e2e8f0" font-size="13" text-anchor="end">against Blood</text>
+<line x1="250.0" y1="150" x2="250.0" y2="600" stroke="#1e293b"/>
+<text class="n" x="250.0" y="620" fill="#94a3b8" font-size="12" text-anchor="middle">0</text>
+<line x1="350.0" y1="150" x2="350.0" y2="600" stroke="#1e293b"/>
+<text class="n" x="350.0" y="620" fill="#94a3b8" font-size="12" text-anchor="middle">5</text>
+<line x1="450.0" y1="150" x2="450.0" y2="600" stroke="#1e293b"/>
+<text class="n" x="450.0" y="620" fill="#94a3b8" font-size="12" text-anchor="middle">10</text>
+<line x1="550.0" y1="150" x2="550.0" y2="600" stroke="#1e293b"/>
+<text class="n" x="550.0" y="620" fill="#94a3b8" font-size="12" text-anchor="middle">15</text>
+<line x1="650.0" y1="150" x2="650.0" y2="600" stroke="#1e293b"/>
+<text class="n" x="650.0" y="620" fill="#94a3b8" font-size="12" text-anchor="middle">20</text>
+<line x1="750.0" y1="150" x2="750.0" y2="600" stroke="#1e293b"/>
+<text class="n" x="750.0" y="620" fill="#94a3b8" font-size="12" text-anchor="middle">25</text>
+<line x1="850.0" y1="150" x2="850.0" y2="600" stroke="#1e293b"/>
+<text class="n" x="850.0" y="620" fill="#94a3b8" font-size="12" text-anchor="middle">30</text>
+<text x="236" y="179.5" fill="#e2e8f0" font-size="14" text-anchor="end">256 viewers</text>
+<path d="M250 158.0h136.4a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-136.4z" fill="#64748b"><title>256 viewers: Rust, 23 December, 7.0 s</title></path>
+<path d="M250 170.0h103.9a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-103.9z" fill="#0891b2"><title>256 viewers: Blood (io_uring), 5.4 s</title></path>
+<path d="M250 182.0h86.5a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-86.5z" fill="#ea580c"><title>256 viewers: Rust, 25 December, 4.5 s</title></path>
+<text class="n" x="347.5" y="191.5" fill="#f8fafc" font-size="12">4.5</text>
+<text class="n" x="1008" y="180.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−16%</text>
+<text x="236" y="229.5" fill="#e2e8f0" font-size="14" text-anchor="end">512, two regions</text>
+<path d="M250 208.0h246.3a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-246.3z" fill="#64748b"><title>512, two regions: Rust, 23 December, 12.5 s</title></path>
+<path d="M250 220.0h195.4a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-195.4z" fill="#0891b2"><title>512, two regions: Blood (io_uring), 10.0 s</title></path>
+<path d="M250 232.0h166.9a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-166.9z" fill="#ea580c"><title>512, two regions: Rust, 25 December, 8.5 s</title></path>
+<text class="n" x="427.9" y="241.5" fill="#f8fafc" font-size="12">8.5</text>
+<text class="n" x="1008" y="230.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−14%</text>
+<text x="236" y="279.5" fill="#e2e8f0" font-size="14" text-anchor="end">512, uneven, 5% loss</text>
+<path d="M250 258.0h437.6a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-437.6z" fill="#64748b"><title>512, uneven, 5% loss: Rust, 23 December, 22.1 s</title></path>
+<path d="M250 270.0h341.7a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-341.7z" fill="#0891b2"><title>512, uneven, 5% loss: Blood (io_uring), 17.3 s</title></path>
+<path d="M250 282.0h292.7a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-292.7z" fill="#ea580c"><title>512, uneven, 5% loss: Rust, 25 December, 14.8 s</title></path>
+<text class="n" x="553.7" y="291.5" fill="#f8fafc" font-size="12">14.8</text>
+<text class="n" x="1008" y="280.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−14%</text>
+<text x="236" y="329.5" fill="#e2e8f0" font-size="14" text-anchor="end">512, constant new keys</text>
+<path d="M250 308.0h182.7a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-182.7z" fill="#64748b"><title>512, constant new keys: Rust, 23 December, 9.3 s</title></path>
+<path d="M250 320.0h136.4a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-136.4z" fill="#0891b2"><title>512, constant new keys: Blood (io_uring), 7.0 s</title></path>
+<path d="M250 332.0h118.2a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-118.2z" fill="#ea580c"><title>512, constant new keys: Rust, 25 December, 6.1 s</title></path>
+<text class="n" x="379.2" y="341.5" fill="#f8fafc" font-size="12">6.1</text>
+<text class="n" x="1008" y="330.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−13%</text>
+<text x="236" y="379.5" fill="#e2e8f0" font-size="14" text-anchor="end">512, 16 sources, loss</text>
+<path d="M250 358.0h212.1a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-212.1z" fill="#64748b"><title>512, 16 sources, loss: Rust, 23 December, 10.8 s</title></path>
+<path d="M250 370.0h183.8a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-183.8z" fill="#0891b2"><title>512, 16 sources, loss: Blood (io_uring), 9.4 s</title></path>
+<path d="M250 382.0h158.1a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-158.1z" fill="#ea580c"><title>512, 16 sources, loss: Rust, 25 December, 8.1 s</title></path>
+<text class="n" x="419.1" y="391.5" fill="#f8fafc" font-size="12">8.1</text>
+<text class="n" x="1008" y="380.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−14%</text>
+<text x="236" y="429.5" fill="#e2e8f0" font-size="14" text-anchor="end">1,024 viewers</text>
+<path d="M250 408.0h460.0a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-460.0z" fill="#64748b"><title>1,024 viewers: Rust, 23 December, 23.2 s</title></path>
+<path d="M250 420.0h366.7a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-366.7z" fill="#0891b2"><title>1,024 viewers: Blood (io_uring), 18.5 s</title></path>
+<path d="M250 432.0h290.0a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-290.0z" fill="#ea580c"><title>1,024 viewers: Rust, 25 December, 14.7 s</title></path>
+<text class="n" x="551.0" y="441.5" fill="#f8fafc" font-size="12">14.7</text>
+<text class="n" x="1008" y="430.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−21%</text>
+<text x="236" y="479.5" fill="#e2e8f0" font-size="14" text-anchor="end">1,280, at 4 Gbit/s</text>
+<path d="M250 458.0h406.5a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-406.5z" fill="#64748b"><title>1,280, at 4 Gbit/s: Rust, 23 December, 20.5 s</title></path>
+<path d="M250 470.0h321.6a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-321.6z" fill="#0891b2"><title>1,280, at 4 Gbit/s: Blood (io_uring), 16.3 s</title></path>
+<path d="M250 482.0h251.9a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-251.9z" fill="#ea580c"><title>1,280, at 4 Gbit/s: Rust, 25 December, 12.8 s</title></path>
+<text class="n" x="512.9" y="491.5" fill="#f8fafc" font-size="12">12.8</text>
+<text class="n" x="1008" y="480.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−21%</text>
+<text x="236" y="529.5" fill="#e2e8f0" font-size="14" text-anchor="end">1,536 viewers</text>
+<path d="M250 508.0h413.4a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-413.4z" fill="#64748b"><title>1,536 viewers: Rust, 23 December, 20.9 s</title></path>
+<path d="M250 520.0h320.4a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-320.4z" fill="#0891b2"><title>1,536 viewers: Blood (io_uring), 16.2 s</title></path>
+<path d="M250 532.0h255.1a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-255.1z" fill="#ea580c"><title>1,536 viewers: Rust, 25 December, 13.0 s</title></path>
+<text class="n" x="516.1" y="541.5" fill="#f8fafc" font-size="12">13.0</text>
+<text class="n" x="1008" y="530.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−20%</text>
+<text x="236" y="579.5" fill="#e2e8f0" font-size="14" text-anchor="end">2,048 viewers</text>
+<path d="M250 558.0h538.5a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-538.5z" fill="#64748b"><title>2,048 viewers: Rust, 23 December, 27.1 s</title></path>
+<path d="M250 570.0h437.2a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-437.2z" fill="#0891b2"><title>2,048 viewers: Blood (io_uring), 22.1 s</title></path>
+<path d="M250 582.0h354.1a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-354.1z" fill="#ea580c"><title>2,048 viewers: Rust, 25 December, 17.9 s</title></path>
+<text class="n" x="615.1" y="591.5" fill="#f8fafc" font-size="12">17.9</text>
+<text class="n" x="1008" y="580.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−19%</text>
+<text x="32" y="646" fill="#94a3b8" font-size="12">Medians of three runs, 25 December 2026, 3 Linodes with 8 dedicated CPUs each (EPYC 9845). Rust waits with epoll, its default; percentages compare the medians.</text>
+</svg>

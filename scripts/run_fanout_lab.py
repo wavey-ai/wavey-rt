@@ -116,8 +116,13 @@ def set_ingress_tiers(rx_ip: str, src_ip: str, tiers: list[tuple[int, int, str]]
     """Apply heterogeneous per-port-bitmask tc netem tiers on rx_ip ingress via ifb0.
 
     tiers: list of (dport_val_hex_int, dport_mask_hex_int, netem_expr), e.g.:
-      [(0x5080, 0xffc0, "loss 5% 25%"), (0x50c0, 0xffc0, "loss 10% 25%")]
+      [(0x5080, 0xffc0, "loss 5%"), (0x50c0, 0xffc0, "loss 10%")]
     Unmatched ports pass cleanly through prio band 1 (0% loss).
+
+    Give the rate alone. With a correlation as a second number netem does not keep to the
+    rate: "loss 5% 25%" loses 0.2%, 10% loses 1.7% and 15% loses 5%. The runs of 23 and
+    25 December 2026 had that. netem on ifb0 also sees packets after Linux has joined them
+    (UDP_GRO), and then drops several at a time.
     """
     if not tiers:
         return
@@ -269,7 +274,7 @@ def run_fanout_case(
         "churn_viewers": 0,
         "churn_ms": 250,
         "churn_align": 0,
-        "tiers": [(0x5080, 0xffc0, "loss 5% 25%"), ...],
+        "tiers": [(0x5080, 0xffc0, "loss 5%"), ...],
         "aud_workers": 8,
       }
     """
@@ -592,8 +597,8 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                         "node": "new-aud", "base_port": 20480, "viewers": 256, "viewer_offset": 0,
                         "rtt_ms": 92, "lat_ms": 200, "aud_workers": 8,
                         "tiers": [
-                            (0x5080, 0xffc0, "loss 5% 25%"),
-                            (0x50c0, 0xffc0, "loss 10% 25%"),
+                            (0x5080, 0xffc0, "loss 5%"),
+                            (0x50c0, 0xffc0, "loss 10%"),
                         ],
                     },
                 ],
@@ -614,16 +619,16 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                         "node": "lon-tx", "base_port": 20480, "viewers": 256, "viewer_offset": 0,
                         "rtt_ms": 14, "lat_ms": 80, "aud_workers": 6,
                         "tiers": [
-                            (0x5080, 0xffc0, "loss 5% 25%"),
-                            (0x50c0, 0xffc0, "loss 10% 25%"),
+                            (0x5080, 0xffc0, "loss 5%"),
+                            (0x50c0, 0xffc0, "loss 10%"),
                         ],
                     },
                     {
                         "node": "new-aud", "base_port": 20480, "viewers": 256, "viewer_offset": 256,
                         "rtt_ms": 92, "lat_ms": 200, "aud_workers": 8,
                         "tiers": [
-                            (0x5080, 0xffc0, "loss 5% 25%"),
-                            (0x50c0, 0xffc0, "loss 10% 25%"),
+                            (0x5080, 0xffc0, "loss 5%"),
+                            (0x50c0, 0xffc0, "loss 10%"),
                         ],
                     },
                 ],
@@ -647,7 +652,7 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                         "node": "new-aud", "base_port": 20480, "viewers": 256, "viewer_offset": 0,
                         "rtt_ms": 92, "lat_ms": 220, "aud_workers": 8,
                         "tiers": [
-                            (0x5000, 0xff80, "loss 15% 25%"),  # viewers 0..127 = heavy + 15% loss!
+                            (0x5000, 0xff80, "loss 15%"),  # viewers 0..127 = heavy + 15% loss!
                         ],
                     },
                     {
@@ -709,17 +714,17 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                 "fps": 24,
                 "secs": 8,
                 "frame_bytes": 16000,
-                "contrib_netem": "loss 3% 25%",
+                "contrib_netem": "loss 3%",
                 "aud_hosts": [
                     {
                         "node": "lon-tx", "base_port": 20480, "viewers": 256, "viewer_offset": 0,
                         "rtt_ms": 14, "lat_ms": 90, "aud_workers": 6,
-                        "tiers": [(0x5080, 0xff80, "loss 5% 25%")],
+                        "tiers": [(0x5080, 0xff80, "loss 5%")],
                     },
                     {
                         "node": "new-aud", "base_port": 20480, "viewers": 256, "viewer_offset": 256,
                         "rtt_ms": 92, "lat_ms": 200, "aud_workers": 8,
-                        "tiers": [(0x5080, 0xff80, "loss 5% 25%")],
+                        "tiers": [(0x5080, 0xff80, "loss 5%")],
                     },
                 ],
             },
@@ -742,12 +747,12 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                     {
                         "node": "lon-tx", "base_port": 20480, "viewers": 512, "viewer_offset": 0,
                         "rtt_ms": 14, "lat_ms": 90, "aud_workers": 6,
-                        "tiers": [(0x5100, 0xff80, "loss 5% 25%"), (0x5180, 0xff80, "loss 10% 25%")],
+                        "tiers": [(0x5100, 0xff80, "loss 5%"), (0x5180, 0xff80, "loss 10%")],
                     },
                     {
                         "node": "new-aud", "base_port": 20480, "viewers": 512, "viewer_offset": 512,
                         "rtt_ms": 92, "lat_ms": 200, "aud_workers": 8,
-                        "tiers": [(0x5100, 0xff80, "loss 5% 25%"), (0x5180, 0xff80, "loss 10% 25%")],
+                        "tiers": [(0x5100, 0xff80, "loss 5%"), (0x5180, 0xff80, "loss 10%")],
                     },
                 ],
             },
@@ -766,12 +771,12 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                     {
                         "node": "lon-tx", "base_port": 20480, "viewers": 768, "viewer_offset": 0,
                         "rtt_ms": 14, "lat_ms": 90, "aud_workers": 6,
-                        "tiers": [(0x5200, 0xff00, "loss 5% 25%")],
+                        "tiers": [(0x5200, 0xff00, "loss 5%")],
                     },
                     {
                         "node": "new-aud", "base_port": 20480, "viewers": 768, "viewer_offset": 768,
                         "rtt_ms": 92, "lat_ms": 200, "aud_workers": 8,
-                        "tiers": [(0x5200, 0xff00, "loss 5% 25%")],
+                        "tiers": [(0x5200, 0xff00, "loss 5%")],
                     },
                 ],
             },
@@ -790,12 +795,12 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                     {
                         "node": "lon-tx", "base_port": 20480, "viewers": 1024, "viewer_offset": 0,
                         "rtt_ms": 14, "lat_ms": 100, "aud_workers": 6,
-                        "tiers": [(0x5200, 0xff00, "loss 5% 25%"), (0x5300, 0xff00, "loss 10% 25%")],
+                        "tiers": [(0x5200, 0xff00, "loss 5%"), (0x5300, 0xff00, "loss 10%")],
                     },
                     {
                         "node": "new-aud", "base_port": 20480, "viewers": 1024, "viewer_offset": 1024,
                         "rtt_ms": 92, "lat_ms": 220, "aud_workers": 8,
-                        "tiers": [(0x5200, 0xff00, "loss 5% 25%"), (0x5300, 0xff00, "loss 10% 25%")],
+                        "tiers": [(0x5200, 0xff00, "loss 5%"), (0x5300, 0xff00, "loss 10%")],
                     },
                 ],
             },
@@ -813,12 +818,12 @@ def build_scenarios(ips: dict[str, str], phase: str) -> list[dict]:
                     {
                         "node": "lon-tx", "base_port": 20480, "viewers": 640, "viewer_offset": 0,
                         "rtt_ms": 14, "lat_ms": 100, "aud_workers": 6,
-                        "tiers": [(0x5200, 0xff80, "loss 5% 25%")],
+                        "tiers": [(0x5200, 0xff80, "loss 5%")],
                     },
                     {
                         "node": "new-aud", "base_port": 20480, "viewers": 640, "viewer_offset": 640,
                         "rtt_ms": 92, "lat_ms": 220, "aud_workers": 8,
-                        "tiers": [(0x5200, 0xff80, "loss 5% 25%")],
+                        "tiers": [(0x5200, 0xff80, "loss 5%")],
                     },
                 ],
             },

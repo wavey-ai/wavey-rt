@@ -1,0 +1,34 @@
+# Changed after the lab run
+
+The lab measured Rust at `c2f7d10`. These changes came later on 25 December and are on `main`.
+**None of them has been measured against Blood**; that needs another run between regions. The commit
+messages have the details.
+
+| Change | Measured where | Result |
+|---|---|---|
+| One kernel timer for a deadline that several waits share (`dab23b8`, `cb522ab`) | Fan-out server, two machines (Zen 5), eight cases with very small frames, 70 pairs of runs | 15.3% less CPU than before (95%: 14.8 to 15.8) and 7.3% less than the same server on tokio (6.8 to 7.7). In the lab ours had used 4.1% more |
+| A session is visited only when its next packet is due (`362d4c6`), and the thread wakes up in time for it (`48425a9`) | One machine, table below | Half the CPU per packet or less with 1,024 sessions, about a third to a half less with 512; packets closer to their time |
+| The first frame of a stream no longer delays the rest (`1951022`); the last batch of a frame leaves when it may (`49580eb`) | Simulator and single cases | Aimed at the later p99 of the lab's point-to-point cases. Not measured there again |
+| Our own cryptography in place of the outside crates (`1424ecc`, `7d1133b`) | One Zen 5 machine | One thread that listens answers 24,886 new sessions a second instead of 11,637. Sealing and opening a datagram takes slightly fewer instructions at every length. Signing a hello takes 0.7 to 1.5% longer |
+| The io_uring engine watches its socket and sends feedback in one call (`394172d`, `96fe714`) | Two machines over a network card | Against epoll, receiving: 8% more CPU with 512 sessions (95%: 2 to 15), 27% less with 64 (20 to 32), 12% more with 16 (3 to 23). epoll stays the default |
+
+## Packets held for a playout time
+
+How long after its time a packet is delivered (microseconds), and processor time per packet
+(microseconds). Two Zen 5 machines, each by itself over loopback, epoll, one packet every 20 ms and session;
+medians of 18 runs a side, nine on each machine. Before is `209df79`, after is `618aa77`.
+
+| Playout delay | Sessions | p50 | p99 | CPU per packet |
+|---|---|---|---|---|
+| 47 ms | 1 | 86.5 → 33.5 | 90 → 45.5 | 77.0 → 74.7 |
+| 47 ms | 16 | 72 → 28 | 85 → 38 | 41.7 → 40.5 |
+| 47 ms | 64 | 62 → 17 | 79 → 35 | 39.0 → 39.0 |
+| 47 ms | 128 | 46 → 17.5 | 74 → 30 | 29.6 → 29.7 |
+| 47 ms | 512 | 45 → 17 | 89.5 → 30.5 | 24.2 → 16.0 |
+| 47 ms | 1,024 | 28 → 18 | 93.5 → 41.5 | 18.1 → 8.9 |
+| 40 ms | 64 | 17 → 19 | 73.5 → 41.5 | 31.0 → 31.8 |
+| 40 ms | 512 | 19 → 20.5 | 66 → 44.5 | 25.1 → 13.7 |
+| 40 ms | 1,024 | 28 → 20.5 | 89.5 → 57 | 18.3 → 8.0 |
+
+40 ms is a multiple of the time between packets, so that a packet arriving for one session often wakes the
+thread just as another is due. That hides much of the lateness; with 47 ms nothing does.

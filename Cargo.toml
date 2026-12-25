@@ -5,6 +5,8 @@ members = [
     "wavey-rt-mio",
     "wavey-rt",
 ]
+# Our cryptography is a copy of another workspace, with its own lints and profiles.
+exclude = ["third_party/session-crypto"]
 
 [workspace.package]
 version = "0.1.1"
@@ -28,17 +30,17 @@ lto = "fat"
 opt-level = 2
 [profile.dev.package.gf256-simd]
 opt-level = 2
-[profile.dev.package.aes]
+# Not for speed alone: unoptimised, these need many times as much of the stack as
+# they wipe, and leave secrets there. Cargo takes profiles only from the workspace
+# that is built, so every program that uses wavey-rt needs these lines, and the
+# first of those above, in its own Cargo.toml: see docs/crypto-dependencies.md.
+[profile.dev.package.secret-bytes]
 opt-level = 3
-[profile.dev.package.aes-gcm]
+[profile.dev.package.keccak-simd]
 opt-level = 3
-[profile.dev.package.x25519-dalek]
+[profile.dev.package.ml-kem-simd]
 opt-level = 3
-[profile.dev.package.fips203]
+[profile.dev.package.x25519-simd]
 opt-level = 3
-[profile.dev.package.libcrux-ml-kem]
-opt-level = 3
-[profile.dev.package.libcrux-sha3]
-opt-level = 3
-[profile.dev.package.sha3]
+[profile.dev.package.aes-gcm-simd]
 opt-level = 3

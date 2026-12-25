@@ -27,11 +27,11 @@ profdata=$(rustc --print sysroot)/lib/rustlib/$target/bin/llvm-profdata
 rm -rf "$out/raw"
 mkdir -p "$out/raw"
 
-# What the AES-GCM kernels may leave on the stack was checked for the order in
-# which the compiler usually works. With a profile it inlines once more before
-# all else, and then `vaes-avx2` leaves a power of the hash key behind, and
-# `aesni-avx` and `aesni` round keys (`tests/residue.rs`). So not that: neither
-# here nor below, as a profile fits only code that was prepared alike.
+# What the cryptography may leave on the stack was checked for the order in which
+# the compiler usually works. With a profile it inlines once more before all
+# else, and then the AES-GCM kernel `vaes-avx2` leaves a power of the hash key
+# behind, and `aesni-avx` and `aesni` round keys (`tests/residue.rs`). So not that:
+# neither here nor below, as a profile fits only code that was prepared alike.
 flags="${RUSTFLAGS:-} -Cllvm-args=-disable-preinline"
 
 # `--target` keeps the flags away from build scripts. `--workspace` in all three
@@ -60,19 +60,33 @@ done
 # never does, and would be slower than without a profile.
 "$bin/netsim_bench"
 
-# Nor does the profile say anything about the kernels: one that this CPU did not
-# use in the training would be compiled as code that never runs.
-"$profdata" merge --no-function='6crypto4aead' -o "$out/merged.profdata" "$out/raw"
+# The profile says nothing about code that handles secrets, `crypto.rs` with its
+# modules and every crate of session-crypto: that is compiled as without one.
+# With a profile `sign_hello` needs more of the stack than is wiped after it
+# (`tests/handshake_residue.rs`), conditional moves may become branches, and a
+# kernel that this CPU did not use would count as code that never runs.
+secret=6crypto
+for manifest in third_party/session-crypto/*/Cargo.toml; do
+  crate=$(basename "$(dirname "$manifest")" | tr - _)
+  secret="$secret|${#crate}$crate"
+done
+"$profdata" merge --no-function="$secret" -o "$out/merged.profdata" "$out/raw"
 
 export RUSTFLAGS="$flags -Cprofile-use=$out/merged.profdata"
 cargo build --release --target "$target" --workspace "$@"
 
-# The same check for the build that was asked for.
-residue=$(CARGO_TARGET_DIR=$out/residue cargo test --release --target "$target" --workspace \
-  --test residue --no-run --message-format=json 2>/dev/null | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+# What the build that was asked for leaves behind. The two tests are built like it.
+tests=$(CARGO_TARGET_DIR=$out/residue cargo test --release --target "$target" --workspace \
+  --test residue --test handshake_residue --no-run --message-format=json 2>/dev/null |
+  sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+residue=$(grep '/residue-' <<< "$tests") handshake=$(grep '/handshake_residue-' <<< "$tests")
 crate() { grep -oE 'Cs[0-9A-Za-z]+_13wavey_rt_core' | sort -u; }
 [ "$(nm "$residue" | crate)" = "$("$profdata" show --all-functions "$out/merged.profdata" | crate)" ] ||
   { echo "the profile does not fit the build"; exit 1; }
-WAVEY_RT_RESIDUE_LONG=1 "$residue" --nocapture | grep 'left on the stack'
+export WAVEY_RT_RESIDUE_LONG=1
+"$residue" --nocapture | grep 'left on the stack'
+"$handshake" > "$out/handshake.log" 2>&1 ||
+  { grep -E '^(thread|test) |goes deeper' "$out/handshake.log"; echo "a handshake leaves something behind"; exit 1; }
+echo "a handshake: nothing left behind"
 [ "$(uname -m)" != x86_64 ] || scripts/stack_moves.sh "$residue"
 echo "built in $root/$target/release with RUSTFLAGS='$RUSTFLAGS'"

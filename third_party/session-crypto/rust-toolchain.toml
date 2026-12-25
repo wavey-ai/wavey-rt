@@ -1,0 +1,5 @@
+# The compiler that wavey-rt is pinned to. The code must also build with 1.92:
+# no nightly features.
+[toolchain]
+channel = "nightly-2026-12-23"
+components = ["rustfmt", "clippy"]
