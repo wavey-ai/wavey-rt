@@ -50,6 +50,9 @@ use wavey_rt_core::{
     Session, SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
 
+/// Receive memory that could be freed may wait this long for another timer.
+const RECLAIM_WAITS_US: u64 = 1_000_000;
+
 /// Wait for readiness or a pacing deadline. Linux Mio rounds positive waits
 /// up to a millisecond. Its epoll descriptor is itself readable when events
 /// are queued, so ppoll can wait on the same sockets and wakers with a timespec.
@@ -2519,9 +2522,11 @@ impl Engine {
         let due = if e.unsettled {
             self.unsettled_due(idx, now)
         } else {
-            let due = match (s.next_timeout_us(now), s.next_receive_reclaim_us()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
+            let due = match s.next_timeout_us(now) {
+                // Any timer frees receive memory as well once that is due:
+                // it needs one of its own only when no other is near.
+                Some(d) if d.wrapping_sub(now) < RECLAIM_WAITS_US || d <= now => Some(d),
+                d => d.into_iter().chain(s.next_receive_reclaim_us()).min(),
             };
             due.map(|d| if d <= now { 0 } else { d })
         };
