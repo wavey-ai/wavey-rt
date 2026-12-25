@@ -15,11 +15,10 @@
 //! Every unit carries its send time; the receiver reports how old units are
 //! when they are delivered, and the sender how many datagrams it shed.
 
-use mio::{Poll, Token};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, Waiter};
+use wavey_rt_mio::{Engine, EngineConfig, Poll, Token, Waiter};
 
 fn arg<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::args()

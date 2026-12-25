@@ -8,13 +8,14 @@
 //! `try_recv`, or sleep on the channel's lock), or a heap (glibc's `free` and
 //! `malloc` take the lock of the heap, and one thread's memory was freed by
 //! the other). Meanwhile the I/O thread has to go on.
-#![cfg(unix)]
+#![cfg(all(unix, not(any(target_os = "illumos", target_os = "solaris"))))]
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use wavey_rt::{FecMode, Priority, Runtime, SessionConfig};
+use wavey_rt_mio::os::libc::lab as libc;
 
 /// The signal's handler and its two words serve one test at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -63,7 +64,7 @@ mod place {
     }
 
     /// The thread of this process whose name begins with `name`.
-    pub fn thread(name: &str) -> libc::pthread_t {
+    pub fn thread(name: &str) -> usize {
         let handler = record as extern "C" fn(libc::c_int);
         // SAFETY: `record` only does what a handler may. The kernel fills in
         // the list of threads (which is not given back: a few bytes), and a
@@ -71,7 +72,6 @@ mod place {
         unsafe {
             libc::signal(libc::SIGUSR2, handler as libc::sighandler_t);
             let (mut list, mut n) = (null_mut(), 0);
-            #[allow(deprecated)]
             let task = libc::mach_task_self_;
             assert_eq!(libc::task_threads(task, &mut list, &mut n), 0);
             let mut named = (0..n as usize).filter_map(|i| {
@@ -89,7 +89,7 @@ mod place {
     }
 
     /// Has `thread` record where it is. Allocates nothing.
-    pub fn look(thread: libc::pthread_t) {
+    pub fn look(thread: usize) {
         DEPTH.store(0, SeqCst);
         // SAFETY: the runtime that `thread` belongs to is alive.
         unsafe { libc::pthread_kill(thread, libc::SIGUSR2) };
@@ -169,7 +169,7 @@ fn no_round_stalls(
             let (tell, told) = mpsc::channel();
             let thread = std::thread::spawn(move || {
                 // SAFETY: always succeeds.
-                tell.send(unsafe { libc::pthread_self() } as usize).unwrap();
+                tell.send(unsafe { libc::pthread_self() }).unwrap();
                 let mut call = 0u32;
                 while !stop.load(SeqCst) {
                     work(me, call);
@@ -181,7 +181,7 @@ fn no_round_stalls(
                     }
                 }
             });
-            (thread, told.recv().unwrap() as libc::pthread_t)
+            (thread, told.recv().unwrap())
         })
         .collect();
 

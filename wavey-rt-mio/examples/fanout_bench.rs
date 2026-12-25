@@ -8,13 +8,11 @@
 //! this workspace, `tools/fanout-tokio`, so that nothing here depends on
 //! tokio. It includes this file; what it uses is `pub(crate)`.
 
-use mio::{Events, Interest as MioInterest, Poll, Token, Waker};
-use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,9 +22,14 @@ use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
     SharedPayload, DEFAULT_MTU_PAYLOAD as MTU,
 };
+#[cfg(unix)]
+use wavey_rt_mio::os::libc::lab as libc;
+#[cfg(target_os = "linux")]
+use wavey_rt_mio::os::thread::CpuSet;
+use wavey_rt_mio::os::udp::{self, Buffer};
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::uring;
-use wavey_rt_mio::{poll_deadline, RecvBatch, Waiter};
+use wavey_rt_mio::{poll_deadline, Events, Interest, Poll, RecvBatch, Token, Waiter, Waker};
 
 pub(crate) const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
 pub(crate) const SOCK_BUF_VIEWER: usize = 128 * 1024;
@@ -406,26 +409,22 @@ pub(crate) fn thread_cpu_ms() -> f64 {
     0.0
 }
 
-pub(crate) fn bind_std_udp(addr: SocketAddr, buf_sz: usize) -> std::net::UdpSocket {
-    let dom = if addr.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
-    let sock = Socket::new(dom, Type::DGRAM, Some(Protocol::UDP)).expect("socket");
-    let _ = sock.set_reuse_address(true);
-    for sz in [buf_sz, 4 * 1024 * 1024, 1024 * 1024, 256 * 1024] {
-        if sz <= buf_sz && sock.set_recv_buffer_size(sz).is_ok() {
-            break;
+pub(crate) fn bind_std_udp(addr: SocketAddr, buf_sz: usize) -> UdpSocket {
+    let prepare = |sock: &UdpSocket| {
+        #[cfg(unix)]
+        let _ = udp::set_option(sock, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+        for which in [Buffer::Receive, Buffer::Send] {
+            for sz in [buf_sz, 4 * 1024 * 1024, 1024 * 1024, 256 * 1024] {
+                if sz <= buf_sz && udp::set_buffer_size(sock, which, sz).is_ok() {
+                    break;
+                }
+            }
         }
-    }
-    for sz in [buf_sz, 4 * 1024 * 1024, 1024 * 1024, 256 * 1024] {
-        if sz <= buf_sz && sock.set_send_buffer_size(sz).is_ok() {
-            break;
-        }
-    }
-    sock.set_nonblocking(true).expect("nonblocking");
-    sock.bind(&addr.into()).expect("bind");
-    sock.into()
+    };
+    udp::bind(addr, prepare).expect("bind")
 }
 
-pub(crate) fn bind_connected_std_udp(peer: SocketAddr, buf_sz: usize) -> std::net::UdpSocket {
+pub(crate) fn bind_connected_std_udp(peer: SocketAddr, buf_sz: usize) -> UdpSocket {
     let any: SocketAddr = if peer.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
@@ -469,7 +468,7 @@ pub(crate) fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], seg_len: usize, n_
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(2) as _ };
+    msg.msg_controllen = libc::CMSG_SPACE(2) as _;
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
         (*cmsg).cmsg_level = SOL_UDP_LINUX;
@@ -806,9 +805,8 @@ fn run_contrib_tx(args: &[String]) -> String {
                 for (i, &c) in cids.iter().enumerate() {
                     let peer: SocketAddr = format!("{dest_ip}:{}", base_port + c as u16).parse().unwrap();
                     let std_s = bind_connected_std_udp(peer, SOCK_BUF_CONTRIB);
-                    let mut mio_s = mio::net::UdpSocket::from_std(std_s);
-                    poll.registry().register(&mut mio_s, Token(i), MioInterest::READABLE).unwrap();
-                    socks.push(mio_s);
+                    poll.registry().register(&std_s, Token(i), Interest::READABLE).unwrap();
+                    socks.push(std_s);
                     let crypto = make_contrib_crypto(c, true, encrypt);
                     sessions.push(make_session((100 + c) as u32, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, true, false));
                     let r = if contrib_is_heavy(c, contribs, heavy_viewers) {
@@ -986,9 +984,8 @@ fn run_aud_rx(args: &[String]) -> String {
                     vids.push(vid);
                     let addr: SocketAddr = format!("{listen_ip}:{}", base_port + li as u16).parse().unwrap();
                     let std_s = bind_std_udp(addr, SOCK_BUF_VIEWER);
-                    let mut mio_s = mio::net::UdpSocket::from_std(std_s);
-                    poll.registry().register(&mut mio_s, Token(k), MioInterest::READABLE).unwrap();
-                    socks.push(mio_s);
+                    poll.registry().register(&std_s, Token(k), Interest::READABLE).unwrap();
+                    socks.push(std_s);
                     let crypto = make_viewer_crypto(vid, false, encrypt);
                     sessions.push(make_session((10_000 + vid) as u32, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, false, true));
                     exp_cid.push(viewer_sub(vid, contribs, heavy_viewers) as u32);
@@ -1358,13 +1355,8 @@ struct ServerOpts {
 /// does not say).
 fn allowed_cpus() -> Vec<usize> {
     #[cfg(target_os = "linux")]
-    // SAFETY: an all-zero `cpu_set_t` is an empty set; the call gets a valid
-    // one with its size, and the numbers asked for are below CPU_SETSIZE.
-    unsafe {
-        let mut may: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of_val(&may), &mut may) == 0 {
-            return (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &may)).collect();
-        }
+    if let Ok(may) = CpuSet::of(0) {
+        return may.iter().collect();
     }
     Vec::new()
 }
@@ -1376,12 +1368,7 @@ fn pin_shard(w: usize) -> Option<usize> {
     {
         let cpus = allowed_cpus();
         let cpu = *cpus.get(w % cpus.len().max(1))?;
-        // SAFETY: as in `allowed_cpus`.
-        unsafe {
-            let mut one: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(cpu, &mut one);
-            libc::sched_setaffinity(0, std::mem::size_of_val(&one), &one);
-        }
+        let _ = CpuSet::one(cpu)?.apply();
     }
     let on = allowed_cpus();
     if on.len() == 1 {
@@ -1808,7 +1795,7 @@ pub(crate) struct SocketShard<S> {
 
 impl<S: std::os::fd::AsRawFd> SocketShard<S> {
     /// `watch` has the wait report when viewer `k`'s socket can be read.
-    pub(crate) fn open(mut cx: ShardCtx, mut watch: impl FnMut(usize, std::net::UdpSocket) -> S) -> Self {
+    pub(crate) fn open(mut cx: ShardCtx, mut watch: impl FnMut(usize, UdpSocket) -> S) -> Self {
         let cpu_start = thread_cpu_ms();
         let st = ShardState::new(std::mem::take(&mut cx.viewers), &cx.opts);
         let socks = st.specs.iter().enumerate().map(|(k, v)| watch(k, bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER))).collect();
@@ -1962,9 +1949,8 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
 /// One fan-out shard on epoll: [`SocketShard`], with one `epoll_pwait2` a turn.
 fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
     let mut shard = SocketShard::open(cx, |k, std_s| {
-        let mut mio_s = mio::net::UdpSocket::from_std(std_s);
-        poll.registry().register(&mut mio_s, Token(k + 1), MioInterest::READABLE).unwrap();
-        mio_s
+        poll.registry().register(&std_s, Token(k + 1), Interest::READABLE).unwrap();
+        std_s
     });
     let mut waiter = Waiter::new(256);
     while let Some(wait_us) = shard.next_wait_us() {
@@ -2709,7 +2695,7 @@ const INGEST_MAX_SLEEP_US: u64 = 50_000;
 /// The contributor sessions of one ingest thread.
 struct Ingest<'a> {
     cids: Vec<usize>,
-    socks: Vec<mio::net::UdpSocket>,
+    socks: Vec<UdpSocket>,
     sessions: Vec<Session>,
     peers: Vec<Option<SocketAddr>>,
     served_at: Vec<u64>,
@@ -2778,9 +2764,8 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
     for (i, &c) in cids.iter().enumerate() {
         let addr: SocketAddr = format!("{}:{}", o.listen_ip, o.contrib_base + c as u16).parse().unwrap();
         let std_s = bind_std_udp(addr, SOCK_BUF_CONTRIB);
-        let mut mio_s = mio::net::UdpSocket::from_std(std_s);
-        poll.registry().register(&mut mio_s, Token(i), MioInterest::READABLE).unwrap();
-        socks.push(mio_s);
+        poll.registry().register(&std_s, Token(i), Interest::READABLE).unwrap();
+        socks.push(std_s);
         let crypto = make_contrib_crypto(c, false, o.encrypt);
         sessions.push(make_session((100 + c) as u32, o.contrib_rtt, o.contrib_lat, 2048, o.fec_win, o.mode, o.fec, crypto, false, true));
     }
@@ -3233,7 +3218,7 @@ pub(crate) mod tests {
         loop {
             let base = if *next + n > RANGE.end { RANGE.start } else { *next };
             *next = base + n;
-            let free = (0..n).all(|i| std::net::UdpSocket::bind(("127.0.0.1", base + i)).is_ok());
+            let free = (0..n).all(|i| UdpSocket::bind(("127.0.0.1", base + i)).is_ok());
             if free {
                 return base;
             }
@@ -3929,14 +3914,14 @@ pub(crate) mod tests {
     }
 
     /// A connected pair of loopback UDP sockets: (sender, receiver).
-    pub(crate) fn udp_pair() -> (std::net::UdpSocket, std::net::UdpSocket) {
-        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    pub(crate) fn udp_pair() -> (UdpSocket, UdpSocket) {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = bind_connected_std_udp(rx.local_addr().unwrap(), 1024 * 1024);
         rx.set_nonblocking(true).unwrap();
         (tx, rx)
     }
 
-    fn drain_count(rx: &std::net::UdpSocket) -> usize {
+    fn drain_count(rx: &UdpSocket) -> usize {
         let mut buf = [0u8; 2048];
         let mut n = 0;
         let until = Instant::now() + Duration::from_secs(2);
@@ -4304,7 +4289,7 @@ pub(crate) mod tests {
             }
             s
         };
-        let recv_all = |rx: &std::net::UdpSocket| -> Vec<Vec<u8>> {
+        let recv_all = |rx: &UdpSocket| -> Vec<Vec<u8>> {
             let mut got = Vec::new();
             let mut buf = [0u8; 2048];
             rx.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
@@ -4346,11 +4331,11 @@ pub(crate) mod tests {
         ] {
             let cfg = uring::Config { send_arena_bytes: arena, ..uring::Config::default() };
             let mut ring = uring::Ring::new(&cfg).unwrap();
-            let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
             let (sock, addr) = if shared {
-                (std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), Some(rx.local_addr().unwrap()))
+                (UdpSocket::bind("127.0.0.1:0").unwrap(), Some(rx.local_addr().unwrap()))
             } else {
-                let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let s = UdpSocket::bind("127.0.0.1:0").unwrap();
                 s.connect(rx.local_addr().unwrap()).unwrap();
                 (s, None)
             };

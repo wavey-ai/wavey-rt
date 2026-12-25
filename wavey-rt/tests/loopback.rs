@@ -1,12 +1,11 @@
 //! End-to-end UDP loopback tests for `wavey-rt-mio::Engine` and `wavey-rt::Runtime`.
 
-use mio::{Events, Poll, Token};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wavey_rt::Runtime;
 use wavey_rt_core::{EphemeralKeypair, FecMode, Priority, SessionConfig};
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{Engine, Events, Poll, Token};
 
 #[test]
 fn engine_udp_loopback_encrypted_4k_frames() {
@@ -353,7 +352,7 @@ fn duplicate_policy_sends_on_both_udp_routes() {
 fn submillisecond_wait_honors_waker_and_clears_stale_events() {
     let mut poll = Poll::new().unwrap();
     let mut events = Events::with_capacity(8);
-    let waker = mio::Waker::new(poll.registry(), Token(9)).unwrap();
+    let waker = wavey_rt_mio::Waker::new(poll.registry(), Token(9)).unwrap();
     waker.wake().unwrap();
     wavey_rt_mio::poll_deadline(&mut poll, &mut events, Duration::from_micros(125)).unwrap();
     assert_eq!(events.iter().next().unwrap().token(), Token(9));

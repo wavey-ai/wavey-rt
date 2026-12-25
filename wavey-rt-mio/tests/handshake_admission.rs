@@ -6,7 +6,6 @@
 //! the same file runs on older revisions. Tests of the limits' own
 //! configuration are in `admission_limits.rs`.
 
-use mio::{Poll, Token};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use wavey_rt_core::wire::{
@@ -16,7 +15,7 @@ use wavey_rt_core::wire::{
 use wavey_rt_core::{
     HybridKeypair, Priority, SessionConfig, SessionCrypto, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{Engine, Poll, Token};
 
 const HELLO: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
 const PQC_CLIENT_HELLO: usize = HELLO + MLKEM768_EK_LEN;

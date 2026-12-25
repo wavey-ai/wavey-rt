@@ -49,8 +49,7 @@ fn main() {
                     "sleeping.swap(false, Ordering::Release)",
                 ),
                 ("use std::sync::Arc;", "use crate::sync::Arc;"),
-                ("use mio::Waker;", "use crate::sync::Waker;"),
-                ("use wavey_rt_mio::queue;", "use crate::queue;"),
+                ("use wavey_rt_mio::{queue, Waker};", "use crate::{queue, sync::Waker};"),
             ],
         ),
     ] {

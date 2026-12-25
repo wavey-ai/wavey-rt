@@ -2,7 +2,7 @@
 //!
 //! Provides ergonomic [`Sender`], [`Listener`], and [`Receiver`] handles built
 //! on [`wavey_rt_mio::Engine`] and [`crate::mesh::FrameReassembler`] with
-//! automatic 1-RTT handshakes, background non-blocking `mio` I/O threads, and
+//! automatic 1-RTT handshakes, background non-blocking I/O threads, and
 //! live [`SessionStats`] snapshots.
 //!
 //! # Threads
@@ -87,7 +87,6 @@ use crate::returns::Returns;
 use crate::stats_cell::StatsCell;
 use crate::tasks::{Admission, TaskGate};
 use crate::wake::WakeGate;
-use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -100,7 +99,8 @@ use wavey_rt_core::{
     FecMode, OptimizeFor, Priority, SessionConfig, SessionLimits, SessionStats, SharedPayload,
 };
 use wavey_rt_mio::{
-    queue, AdmissionLimits, Engine, EngineConfig, HandshakeWorker, SocketTuning, Waiter,
+    queue, AdmissionLimits, Engine, EngineConfig, HandshakeWorker, Poll, SocketTuning, Token,
+    Waiter, Waker,
 };
 
 const WAKE_TOKEN: Token = Token(0);
@@ -370,7 +370,7 @@ const STATS_INTEREST: Duration = Duration::from_secs(2);
 
 /// Outbound `wavey-rt` contributor client.
 ///
-/// Runs a dedicated non-blocking `mio` I/O thread that handles pacing,
+/// Runs a dedicated non-blocking I/O thread that handles pacing,
 /// sliding-window RLNC FEC, coded ARQ, RTT tracking, and keepalives.
 ///
 /// `Sender` is `Send + Sync`: any number of threads may send through one

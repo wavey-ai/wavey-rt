@@ -1,13 +1,12 @@
 //! `MeshRelay` with several downstreams: one upstream's units reach every
 //! edge intact through the shared-buffer forward path.
 
-use mio::{Events, Poll, Token};
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 use wavey_rt::mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 use wavey_rt::Priority;
 use wavey_rt_core::wire::{CommonHeader, HandshakePayload, PacketType, COMMON_HDR_LEN};
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{Engine, Events, Poll, Token};
 
 struct Node {
     poll: Poll,

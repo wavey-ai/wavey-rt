@@ -14,10 +14,5 @@ readme = "../README.md"
 description = "Real-time broadcast and mesh media transport runtime, broadcaster, and Rust client SDK (MIT)"
 
 [dependencies]
-mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
-socket2 = { version = "0.6", features = ["all"] }
 wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
 wavey-rt-mio = { version = "0.1.1", path = "../wavey-rt-mio" }
-
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
