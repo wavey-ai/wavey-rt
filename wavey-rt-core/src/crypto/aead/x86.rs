@@ -33,21 +33,16 @@
 //!   states, a round key, three sums, two temporaries and the byte-order mask
 //!   already take 15 of the 16 registers.
 //!
-//! The compiler does not reach that ideal. Per 256 bytes sealed / opened, the
-//! `vaes-vpclmulqdq-avx2` loop makes 22 / 18 stores (retired, counted on Zen
-//! 3), 8 of them the output and 3 for the two opaque values (`fresh`, the turn
-//! count); the others put an AES state, a product or an operand on the stack
-//! and fetch it back. `aesni-avx` makes 38 / 42, of which 16 are output. What
-//! must not be put there is a copy of the key: neither a round key nor a power
-//! of the hash key was found in the dead stack after a call of any of the four
-//! kernels (nor of `neon-aes`). That is a property of the compiled code, not of this source; look
-//! again when the compiler changes.
+//! The two loops of a kernel store nothing but the output, in eight vectors, and
+//! the counter block. `Simd::pin` is what holds the compiler to that ("What may
+//! go to the stack" in `gcm.rs`): between any two steps of a loop the states and
+//! the sums are pinned to registers.
 //!
 //! GHASH-domain register layout: the block with all 16 bytes reversed, i.e.
 //! `phi(a)` as a plain little-endian 128-bit integer (low limb in the low
 //! quadword). Carry-less products have the same layout.
 
-use super::gcm::{self, fresh, Backend, KeyData, Nonce, POLY, POWERS};
+use super::gcm::{self, in_memory, Backend, Between, KeyData, Nonce, POLY, POWERS};
 use core::arch::x86_64::*;
 
 /// `PSHUFB` mask that reverses the 16 bytes of a block.
@@ -78,6 +73,8 @@ const _: () = {
     assert!(core::mem::align_of::<KeyData>() == 32);
     assert!(core::mem::offset_of!(KeyData, h) % 32 == 0);
     assert!(core::mem::offset_of!(KeyData, hx) % 32 == 0);
+    assert!(core::mem::offset_of!(KeyData, rk) % 16 == 0);
+    assert!(core::mem::offset_of!(KeyData, poly) % 16 == 0);
 };
 
 /// The vector instructions of a stitched chunk, at one width.
@@ -95,6 +92,9 @@ unsafe trait Simd {
     unsafe fn zero() -> Self::V;
     /// Loads `BYTES` bytes from `p` (any alignment).
     unsafe fn load(p: *const u8) -> Self::V;
+    /// The same from a `p` that is a multiple of `BYTES`: the SSE encoding can
+    /// then make the load a part of the instruction that uses it.
+    unsafe fn load_aligned(p: *const u8) -> Self::V;
     /// Stores `BYTES` bytes to `p` (any alignment).
     unsafe fn store(p: *mut u8, v: Self::V);
     /// `x` in every lane.
@@ -125,6 +125,8 @@ unsafe trait Simd {
     unsafe fn offsets(j: usize) -> Self::V;
     /// Lane-wise 32-bit addition.
     unsafe fn add32(a: Self::V, b: Self::V) -> Self::V;
+    /// See [`Backend::x_pin`].
+    unsafe fn pin(v: Self::V) -> Self::V;
 }
 
 /// 128-bit vectors: SSE2, SSSE3, AES-NI, PCLMULQDQ.
@@ -146,6 +148,11 @@ unsafe impl Simd for Xmm {
     unsafe fn load(p: *const u8) -> __m128i {
         // SAFETY: the caller guarantees 16 readable bytes; unaligned load.
         unsafe { _mm_loadu_si128(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn load_aligned(p: *const u8) -> __m128i {
+        // SAFETY: the caller guarantees 16 readable, aligned bytes.
+        unsafe { _mm_load_si128(p.cast()) }
     }
     #[inline(always)]
     unsafe fn store(p: *mut u8, v: __m128i) {
@@ -220,6 +227,11 @@ unsafe impl Simd for Xmm {
         // SAFETY: register-only.
         unsafe { _mm_add_epi32(a, b) }
     }
+    #[inline(always)]
+    unsafe fn pin(v: __m128i) -> __m128i {
+        // SAFETY: the kernels that use this type enable the feature.
+        unsafe { pin_xmm(v) }
+    }
 }
 
 /// 256-bit vectors: AVX2, VAES and (for `clmul` only) VPCLMULQDQ.
@@ -242,6 +254,11 @@ unsafe impl Simd for Ymm {
     unsafe fn load(p: *const u8) -> __m256i {
         // SAFETY: the caller guarantees 32 readable bytes; unaligned load.
         unsafe { _mm256_loadu_si256(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn load_aligned(p: *const u8) -> __m256i {
+        // SAFETY: the caller guarantees 32 readable, aligned bytes.
+        unsafe { _mm256_load_si256(p.cast()) }
     }
     #[inline(always)]
     unsafe fn store(p: *mut u8, v: __m256i) {
@@ -331,7 +348,35 @@ unsafe impl Simd for Ymm {
         // SAFETY: register-only.
         unsafe { _mm256_add_epi32(a, b) }
     }
+    #[inline(always)]
+    unsafe fn pin(v: __m256i) -> __m256i {
+        // SAFETY: the kernels that use this type enable the feature.
+        unsafe { pin_ymm(v) }
+    }
 }
+
+macro_rules! define_pin {
+    ($name:ident, $v:ty, $reg:ident, $feature:literal) => {
+        /// See [`Simd::pin`].
+        ///
+        /// # Safety
+        ///
+        /// The CPU feature.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        pub(super) unsafe fn $name(mut v: $v) -> $v {
+            // SAFETY: there is no instruction in it: `v` goes in and comes out
+            // in the same register.
+            unsafe {
+                core::arch::asm!("/* {0} */", inout($reg) v, options(nostack, preserves_flags));
+            }
+            v
+        }
+    };
+}
+define_pin!(pin_xmm, __m128i, xmm_reg, "sse2");
+define_pin!(pin_ymm, __m256i, ymm_reg, "avx");
+define_pin!(pin_zmm, __m512i, zmm_reg, "avx512f");
 
 /// Round key `r` in every lane.
 ///
@@ -342,14 +387,7 @@ unsafe impl Simd for Ymm {
 unsafe fn round_key<S: Simd>(k: &KeyData, r: usize) -> S::V {
     // SAFETY: reads the 16 bytes of round key `r` (index checked by the slice
     // access).
-    unsafe { S::splat(_mm_loadu_si128(k.rk[r].as_ptr().cast())) }
-}
-
-/// The order of the loads before and after this is the order in the program.
-/// It is no instruction, and no cost by itself.
-#[inline(always)]
-fn step() {
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    unsafe { S::splat(_mm_load_si128(k.rk[r].as_ptr().cast())) }
 }
 
 /// The partial sums of a GHASH group in Karatsuba form: products of the low
@@ -365,6 +403,9 @@ struct Sums<V> {
 /// `count` vectors long: `x * [H^p, H^(p-1)..]` for the powers that belong to
 /// that vector. `x` is in GHASH-domain form.
 ///
+/// Each product loads its power itself: with VEX that is no instruction of its
+/// own, and no register.
+///
 /// # Safety
 ///
 /// `S`'s CPU features; `j < count <= 16 / S::LANES`.
@@ -377,12 +418,47 @@ unsafe fn mul_vector<S: Simd>(sums: &mut Sums<S::V>, x: S::V, k: &KeyData, count
     // `16 * LANES` bytes inside `h`, through a pointer to the whole array. The
     // rest is register-only.
     unsafe {
-        let h = S::load(k.h.as_ptr().add(i).cast());
+        let h = k.h.as_ptr().add(i).cast();
+        sums.lo = S::pin(S::xor(sums.lo, S::clmul::<0x00>(x, S::load_aligned(h))));
+        sums.hi = S::pin(S::xor(sums.hi, S::clmul::<0x11>(x, S::load_aligned(h))));
         let t = S::xor(S::swap(x), x);
-        sums.lo = S::xor(sums.lo, S::clmul::<0x00>(x, h));
-        sums.hi = S::xor(sums.hi, S::clmul::<0x11>(x, h));
-        sums.mid = S::xor(sums.mid, S::mul_sums(t, k, hx_index(i)));
+        sums.mid = S::pin(S::xor(sums.mid, S::mul_sums(t, k, hx_index(i))));
     }
+}
+
+/// Puts the 256-bit product of the sums, `hi * 2^128 ^ mid * 2^64 ^ lo` with
+/// Karatsuba's middle, into `hi` and `lo` alone.
+///
+/// # Safety
+///
+/// `S`'s CPU features.
+#[inline(always)]
+unsafe fn join<S: Simd>(sums: &mut Sums<S::V>) {
+    // SAFETY: register-only.
+    unsafe {
+        // The two cross products are `mid ^ lo ^ hi`.
+        let mid = S::xor(sums.mid, S::xor(sums.lo, sums.hi));
+        sums.lo = S::xor(sums.lo, S::left8(mid));
+        sums.hi = S::xor(sums.hi, S::right8(mid));
+    }
+}
+
+/// One of the two folds of the Montgomery reduction. The reduction adds
+/// `t0 * P` to cancel limb 0, then the same for the new limb 1
+/// (`P = 2^128 + POLY * 2^64 + 1`); what is left is limbs 3 and 2:
+///
+/// ```text
+/// v = t0 * POLY;       x = [t1 ^ v.lo, t0 ^ v.hi]    = fold(lo)
+/// w = x.low * POLY;    result = hi ^ swap(x) ^ w     = hi ^ fold(x)
+/// ```
+///
+/// # Safety
+///
+/// `S`'s CPU features; `poly` is `POLY` in the low quadword of each lane.
+#[inline(always)]
+unsafe fn fold<S: Simd>(v: S::V, poly: S::V) -> S::V {
+    // SAFETY: register-only.
+    unsafe { S::xor(S::swap(v), S::clmul::<0x00>(v, poly)) }
 }
 
 /// Montgomery reduction of the sums, each lane by itself, to a GHASH-domain
@@ -390,27 +466,27 @@ unsafe fn mul_vector<S: Simd>(sums: &mut Sums<S::V>, x: S::V, k: &KeyData, count
 ///
 /// # Safety
 ///
-/// `S`'s CPU features.
+/// `S`'s CPU features; `poly` as for `fold`.
 #[inline(always)]
-unsafe fn reduce<S: Simd>(sums: &Sums<S::V>) -> S::V {
+unsafe fn reduce<S: Simd>(mut sums: Sums<S::V>, poly: S::V) -> S::V {
     // SAFETY: register-only.
     unsafe {
-        // Karatsuba: the two cross products are `mid ^ lo ^ hi`.
-        let mid = S::xor(sums.mid, S::xor(sums.lo, sums.hi));
-        // T = hi * 2^128 ^ mid * 2^64 ^ lo.
-        let lo = S::xor(sums.lo, S::left8(mid));
-        let hi = S::xor(sums.hi, S::right8(mid));
-        // Montgomery reduction: add `t0 * P` to cancel limb 0, then the
-        // same for the new limb 1 (`P = 2^128 + POLY * 2^64 + 1`); what is
-        // left is limbs 3 and 2. As two folds by POLY:
-        //   v = t0 * POLY;  x = [t1 ^ v.lo, t0 ^ v.hi]
-        //   w = x.low * POLY;  result = hi ^ swap(x) ^ w
-        let poly = S::splat(_mm_set_epi64x(0, POLY as i64));
-        let v = S::clmul::<0x00>(lo, poly);
-        let x = S::xor(S::swap(lo), v);
-        let w = S::clmul::<0x00>(x, poly);
-        S::xor(S::xor(hi, S::swap(x)), w)
+        join::<S>(&mut sums);
+        S::xor(sums.hi, fold::<S>(fold::<S>(sums.lo, poly), poly))
     }
+}
+
+/// `POLY` in the low quadword of each lane, from the key's own memory. The
+/// compiler loads a constant once, before a loop, and puts it on the stack when
+/// the loop needs the register; this one stays where it is used.
+///
+/// # Safety
+///
+/// `S`'s CPU features.
+#[inline(always)]
+unsafe fn poly<S: Simd>(k: &KeyData) -> S::V {
+    // SAFETY: reads the 16 bytes of `poly`, which are aligned (checked above).
+    unsafe { S::splat(_mm_load_si128(k.poly.as_ptr().cast())) }
 }
 
 /// GHASH of `count` vectors at `p` (the group's powers end with `H^1`).
@@ -424,7 +500,6 @@ unsafe fn ghash_vectors<S: Simd>(k: &KeyData, y: __m128i, p: *const u8, count: u
     // SAFETY: vector `j < count` is read at `j * BYTES`; `mul_vector`'s bounds
     // hold because `count * LANES <= 16`.
     unsafe {
-        let k = fresh(k);
         let rev = S::splat(bswap128());
         let z = S::zero();
         let mut sums = Sums {
@@ -432,26 +507,14 @@ unsafe fn ghash_vectors<S: Simd>(k: &KeyData, y: __m128i, p: *const u8, count: u
             mid: z,
             hi: z,
         };
-        // Eight vectors of one block come in two halves, the second hidden from
-        // the compiler, for the reason given in `stitched`. (With two blocks
-        // per vector the powers need no register of their own.)
-        let split = if S::LANES == 1 && count == 8 { 4 } else { count };
-        for j in 0..split {
+        for j in 0..count {
             let mut x = S::shuffle(S::load(p.add(j * S::BYTES)), rev);
             if j == 0 {
                 x = S::xor(x, S::first(y));
             }
             mul_vector::<S>(&mut sums, x, k, count, j);
         }
-        if split < count {
-            for pair in 2..core::hint::black_box(4usize) {
-                for j in [2 * pair, 2 * pair + 1] {
-                    let x = S::shuffle(S::load(p.add(j * S::BYTES)), rev);
-                    mul_vector::<S>(&mut sums, x, k, count, j);
-                }
-            }
-        }
-        S::fold(reduce::<S>(&sums))
+        S::fold(reduce::<S>(sums, poly::<S>(k)))
     }
 }
 
@@ -472,8 +535,12 @@ unsafe fn crypt_vectors<S: Simd>(
     // SAFETY: vector `j < count` is read and written at `j * BYTES`; every
     // vector is read before the first is written.
     unsafe {
-        let k = fresh(k);
-        let mut s = counters::<S>(k, c, count);
+        // With a pin of its own the counter stays a value of 16 bytes. If the
+        // broadcast were made of the counter's own register, that would count as
+        // one of 32, and would go to the stack as such.
+        let base = S::splat(if S::LANES == 1 { *c } else { pin_xmm(*c) });
+        *c = _mm_add_epi32(*c, _mm_cvtsi32_si128((count * S::LANES) as i32));
+        let mut s = counters::<S>(k, base, count);
         for r in 1..14 {
             let rk = round_key::<S>(k, r);
             for v in s.iter_mut().take(count) {
@@ -490,19 +557,17 @@ unsafe fn crypt_vectors<S: Simd>(
 ///
 /// `S`'s CPU features; `count <= 8`.
 #[inline(always)]
-unsafe fn counters<S: Simd>(k: &KeyData, c: &mut __m128i, count: usize) -> [S::V; 8] {
+unsafe fn counters<S: Simd>(k: &KeyData, base: S::V, count: usize) -> [S::V; 8] {
     // SAFETY: register-only apart from the round key. PADDD adds to the low
     // doubleword of each lane only (the others get zero), so the counter wraps
     // modulo 2^32 as GCM's inc32 does and never carries into the nonce.
     unsafe {
-        let base = S::splat(*c);
         let rev = S::splat(bswap128());
         let k0 = round_key::<S>(k, 0);
         let mut s = [S::zero(); 8];
         for (j, v) in s.iter_mut().enumerate().take(count) {
             *v = S::xor(S::shuffle(S::add32(base, S::offsets(j)), rev), k0);
         }
-        *c = _mm_add_epi32(*c, _mm_cvtsi32_si128((count * S::LANES) as i32));
         s
     }
 }
@@ -554,54 +619,88 @@ unsafe fn stitched<S: Simd>(
     // before `last_round` writes `dst` at the same offsets. `mul_vector`'s
     // bounds hold because `8 * LANES <= 16`.
     unsafe {
-        let k = fresh(k);
-        let mut s = counters::<S>(k, c, 8);
+        let c = in_memory(c);
+        let base = S::splat(*c);
+        *c = _mm_add_epi32(*c, _mm_cvtsi32_si128(8 * S::LANES as i32));
+        let mut s = counters::<S>(k, base, 8);
         let rev = S::splat(bswap128());
+        let mut y = S::first(y);
+
+        // Pins the AES states, and the values of the hash that are named.
+        macro_rules! pin {
+            ($($v:expr),*) => {
+                for v in s.iter_mut() {
+                    *v = S::pin(*v);
+                }
+                $($v = S::pin($v);)*
+            };
+        }
+        // An AES round between two pins. Written out, as is the rest: the
+        // compiler does not unroll a loop with pins in it.
+        macro_rules! round {
+            ($r:literal: $($v:expr),*) => {
+                pin!($($v),*);
+                let rk = round_key::<S>(k, $r);
+                for v in s.iter_mut() {
+                    *v = S::aesenc(*v, rk);
+                }
+                pin!($($v),*);
+            };
+        }
+        round!(1: y);
         let z = S::zero();
         let mut sums = Sums {
             lo: z,
             mid: z,
             hi: z,
         };
-        macro_rules! round {
-            ($r:expr) => {
-                step();
-                let rk = round_key::<S>(k, $r);
-                for v in s.iter_mut() {
-                    *v = S::aesenc(*v, rk);
-                }
-            };
-        }
-        macro_rules! hash {
-            ($j:expr, $first:expr) => {
-                step();
+        let x = S::xor(S::shuffle(S::load(held), rev), y);
+        mul_vector::<S>(&mut sums, x, k, 8, 0);
+        macro_rules! round_and_hash {
+            ($($r:literal $j:literal),*) => {$(
+                round!($r: sums.lo, sums.mid, sums.hi);
                 let x = S::shuffle(S::load(held.add($j * S::BYTES)), rev);
-                mul_vector::<S>(&mut sums, S::xor(x, $first), k, 8, $j);
-            };
+                mul_vector::<S>(&mut sums, x, k, 8, $j);
+            )*};
         }
-        round!(1);
-        hash!(0, S::first(y));
-        round!(2);
-        hash!(1, z);
-        // Rounds 3 to 8 and vectors 2 to 7, two of each per turn. The number of
-        // turns is hidden from the compiler: in one straight piece of code it
-        // adds the products up in a different order, for which it has to keep
-        // most of them until the end.
-        for pair in 1..core::hint::black_box(4usize) {
-            round!(2 * pair + 1);
-            hash!(2 * pair, z);
-            round!(2 * pair + 2);
-            hash!(2 * pair + 1, z);
-        }
-        round!(9);
-        round!(10);
-        let y = reduce::<S>(&sums);
-        round!(11);
-        round!(12);
-        round!(13);
-        step();
+        round_and_hash!(2 1, 3 2, 4 3, 5 4, 6 5, 7 6, 8 7);
+        // The steps of `reduce`.
+        round!(9: sums.lo, sums.mid, sums.hi);
+        join::<S>(&mut sums);
+        round!(10: sums.lo, sums.hi);
+        sums.lo = fold::<S>(sums.lo, poly::<S>(k));
+        round!(11: sums.lo, sums.hi);
+        y = S::xor(sums.hi, fold::<S>(sums.lo, poly::<S>(k)));
+        round!(12: y);
+        round!(13: y);
         last_round::<S>(k, &mut s, src, dst, 8);
         S::fold(y)
+    }
+}
+
+/// AES rounds 1 to 13 of the first `count` blocks, side by side, and `between`
+/// them.
+///
+/// Each instruction loads its round key itself: that is one load a round per
+/// block, of which the processor can do more than it can do rounds, and it
+/// takes no instruction and no register.
+///
+/// # Safety
+///
+/// AES-NI, and what `between` needs.
+#[inline(always)]
+unsafe fn rounds(k: &KeyData, s: &mut [__m128i], count: usize, between: &mut impl Between) {
+    macro_rules! rounds {
+        ($($r:literal)*) => {$(
+            for b in s.iter_mut().take(count) {
+                *b = pin_xmm(_mm_aesenc_si128(*b, round_key::<Xmm>(k, $r)));
+            }
+            between.after($r);
+        )*};
+    }
+    // SAFETY: register-only apart from the round keys.
+    unsafe {
+        rounds!(1 2 3 4 5 6 7 8 9 10 11 12 13);
     }
 }
 
@@ -722,14 +821,15 @@ macro_rules! block_methods {
 
         #[inline(always)]
         unsafe fn x_reduce(acc: &[__m128i; 3]) -> __m128i {
+            let [lo, mid, hi] = *acc;
             // SAFETY: register-only.
-            unsafe {
-                reduce::<Xmm>(&Sums {
-                    lo: acc[0],
-                    mid: acc[1],
-                    hi: acc[2],
-                })
-            }
+            unsafe { reduce::<Xmm>(Sums { lo, mid, hi }, _mm_set_epi64x(0, POLY as i64)) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_pin(x: __m128i) -> __m128i {
+            // SAFETY: SSE2.
+            unsafe { pin_xmm(x) }
         }
 
         #[inline(always)]
@@ -738,22 +838,16 @@ macro_rules! block_methods {
             blocks: &[__m128i; N],
             data: &[__m128i; N],
             count: usize,
+            between: &mut impl Between,
         ) -> [__m128i; N] {
             // SAFETY: register-only apart from the round keys. The last round
             // takes `key14 ^ data`, as in `last_round`.
             unsafe {
-                let k = fresh(k);
                 let mut s = *blocks;
-                let k0 = round_key::<Xmm>(k, 0);
                 for b in s.iter_mut().take(count) {
-                    *b = _mm_xor_si128(*b, k0);
+                    *b = pin_xmm(_mm_xor_si128(*b, round_key::<Xmm>(k, 0)));
                 }
-                for r in 1..14 {
-                    let rk = round_key::<Xmm>(k, r);
-                    for b in s.iter_mut().take(count) {
-                        *b = _mm_aesenc_si128(*b, rk);
-                    }
-                }
+                rounds(k, &mut s, count, between);
                 let k14 = round_key::<Xmm>(k, 14);
                 for (b, d) in s.iter_mut().zip(data).take(count) {
                     *b = _mm_aesenclast_si128(*b, _mm_xor_si128(k14, *d));

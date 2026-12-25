@@ -825,10 +825,22 @@ const SELF_TEST_DIGEST: [u8; 32] = [
     0x52, 0x24, 0x7a, 0x35, 0x5f, 0xdc, 0x17, 0xf6, 0xf3, 0x91, 0x03, 0x2f, 0x07, 0x4b, 0x34, 0xcd,
 ];
 
-/// Seals the self-test cases with `kernel`, opens each result again and checks that forgeries are refused with the output taken back.
-/// Returns the digest of all ciphertexts and tags, or `None` if any open
-/// misbehaved.
+/// Seals the self-test cases with `kernel`, opens each result again and checks
+/// that forgeries are refused with the output taken back. Returns the digest of
+/// all ciphertexts and tags, or `None` if any open misbehaved.
 fn self_test_digest(kernel: Kernel) -> Option<[u8; 32]> {
+    self_test_digest_with(kernel, |key, nonce, aad, src, dst, tag| match src {
+        Some(src) => key.open(nonce, aad, src, dst, tag),
+        None => key.open_in_place(nonce, aad, dst, tag),
+    })
+}
+
+/// [`self_test_digest`] with `open` in the place of [`Key::open`] and, without a
+/// source, of [`Key::open_in_place`]: the tests give it one that makes mistakes.
+fn self_test_digest_with(
+    kernel: Kernel,
+    open: impl Fn(&Key, [u8; 12], &[u8], Option<&[u8]>, &mut [u8], &[u8; 16]) -> bool,
+) -> Option<[u8; 32]> {
     let keys = [
         Key::with_kernel(kernel, &SELF_TEST_KEYS[0])?,
         Key::with_kernel(kernel, &SELF_TEST_KEYS[1])?,
@@ -851,10 +863,10 @@ fn self_test_digest(kernel: Kernel) -> Option<[u8; 32]> {
         digest.update(&cipher).update(&tag);
 
         let mut out = vec![0xa5u8; len];
-        if !key.open(nonce, &aad, &cipher, &mut out, &tag) || out != plain {
+        if !open(key, nonce, &aad, Some(&cipher), &mut out, &tag) || out != plain {
             return None;
         }
-        if !key.open_in_place(nonce, &aad, &mut in_place, &tag) || in_place != plain {
+        if !open(key, nonce, &aad, None, &mut in_place, &tag) || in_place != plain {
             return None;
         }
         // A wrong tag, and a wrong ciphertext bit, must be refused; a separate
@@ -866,22 +878,25 @@ fn self_test_digest(kernel: Kernel) -> Option<[u8; 32]> {
             *b ^= 0x40;
         }
         let mut stale = vec![0xa5u8; len];
-        if key.open(nonce, &aad, &cipher, &mut stale, &bad_tag) || stale.iter().any(|&b| b != 0) {
+        if open(key, nonce, &aad, Some(&cipher), &mut stale, &bad_tag)
+            || stale.iter().any(|&b| b != 0)
+        {
             return None;
         }
         if len > 0 {
             stale.fill(0xa5);
-            if key.open(nonce, &aad, &bad_cipher, &mut stale, &tag) || stale.iter().any(|&b| b != 0)
+            if open(key, nonce, &aad, Some(&bad_cipher), &mut stale, &tag)
+                || stale.iter().any(|&b| b != 0)
             {
                 return None;
             }
             let mut buf = bad_cipher.clone();
-            if key.open_in_place(nonce, &aad, &mut buf, &tag) || buf != bad_cipher {
+            if open(key, nonce, &aad, None, &mut buf, &tag) || buf != bad_cipher {
                 return None;
             }
         }
         let mut buf = cipher.clone();
-        if key.open_in_place(nonce, &aad, &mut buf, &bad_tag) || buf != cipher {
+        if open(key, nonce, &aad, None, &mut buf, &bad_tag) || buf != cipher {
             return None;
         }
     }

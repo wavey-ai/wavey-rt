@@ -55,7 +55,7 @@
 //! GHASH-domain register layout: as in `x86.rs`, each 128-bit lane by itself.
 
 use super::gcm::{self, fresh, Backend, KeyData, Nonce, POLY, POWERS};
-use super::x86::Vaes256;
+use super::x86::{pin_zmm, Vaes256};
 use core::arch::x86_64::*;
 
 /// The back end of the generic code this kernel uses: key setup and counter
@@ -320,6 +320,23 @@ impl Sums {
         }
     }
 
+    /// The same sums; see `Backend::x_pin`.
+    ///
+    /// # Safety
+    ///
+    /// AVX-512F.
+    #[inline(always)]
+    unsafe fn pin(self) -> Self {
+        // SAFETY: register-only.
+        unsafe {
+            Self {
+                lo: pin_zmm(self.lo),
+                mid: pin_zmm(self.mid),
+                hi: pin_zmm(self.hi),
+            }
+        }
+    }
+
     /// Montgomery reduction (see `gcm.rs`), each lane by itself.
     ///
     /// # Safety
@@ -390,23 +407,40 @@ unsafe fn ghash_aad(k: &KeyData, aad: &[u8]) -> __m512i {
     }
 }
 
-/// GHASH of `V <= 8` whole vectors. The state that comes out is the one of
+/// GHASH of at most 8 whole vectors. The state that comes out is the one of
 /// four lanes that the module documentation describes. It stands for a block
 /// only together with at least four blocks after it (`H^p` to `H^(p-3)`, all
 /// of them powers that exist).
 ///
+/// If `OPEN`, `v` is needed again, for the cipher.
+///
 /// # Safety
 ///
-/// AVX-512F, AVX-512BW, VPCLMULQDQ.
+/// AVX-512F, AVX-512BW, VPCLMULQDQ; `v.len() <= 8`, a constant once this is
+/// inlined.
 #[inline(always)]
-unsafe fn ghash<const V: usize>(k: &KeyData, y: __m512i, v: &[__m512i; V]) -> __m512i {
+unsafe fn ghash<const OPEN: bool>(k: &KeyData, y: __m512i, v: &[__m512i]) -> __m512i {
+    let mut sums;
+    // Written out: the compiler does not unroll a loop with a pin in it.
+    macro_rules! add {
+        ($($j:literal)*) => {$(
+            if $j < v.len() {
+                let x = reverse(v[$j]);
+                sums.mul_all(if $j == 0 { xor(x, y) } else { x }, k, v.len() - $j);
+                if OPEN && $j == GROUP - 1 {
+                    // The second half of the powers is loaded, and the AES
+                    // rounds begin, after this. With everything at once there
+                    // are not enough registers in some builds, and vectors of
+                    // the input go to the stack.
+                    sums = sums.pin();
+                }
+            }
+        )*};
+    }
     // SAFETY: register-only apart from the key.
     unsafe {
-        let mut sums = Sums::zero();
-        for (j, v) in v.iter().enumerate() {
-            let x = reverse(*v);
-            sums.mul_all(if j == 0 { xor(x, y) } else { x }, k, V - j);
-        }
+        sums = Sums::zero();
+        add!(0 1 2 3 4 5 6 7);
         sums.reduce()
     }
 }
@@ -461,27 +495,42 @@ unsafe fn last_round<const V: usize>(k: &KeyData, s: &mut [__m512i; V], data: &[
     }
 }
 
-/// The next `4 * V` counter blocks with round key 0 added. `c` is the next
-/// block with its 16 bytes reversed: PADDD adds to the low doubleword of each
-/// lane only (the others get zero), so the counter wraps modulo 2^32 as GCM's
-/// inc32 does and never carries into the nonce.
+/// The next `4 * V` counter blocks. `c` is the next block with its 16 bytes
+/// reversed: PADDD adds to the low doubleword of each lane only (the others get
+/// zero), so the counter wraps modulo 2^32 as GCM's inc32 does and never carries
+/// into the nonce.
 ///
 /// # Safety
 ///
 /// AVX-512F, AVX-512BW.
 #[inline(always)]
-unsafe fn counters<const V: usize>(k: &KeyData, c: &mut __m128i) -> [__m512i; V] {
-    // SAFETY: register-only apart from the round key.
+unsafe fn counters<const V: usize>(c: &mut __m128i) -> [__m512i; V] {
+    // SAFETY: register-only.
     unsafe {
-        let k0 = round_key(k, 0);
         let mut s = [splat(*c); V];
         for (j, v) in s.iter_mut().enumerate() {
             let i = (LANES * j) as i32;
             let n = _mm512_set_epi32(0, 0, 0, i + 3, 0, 0, 0, i + 2, 0, 0, 0, i + 1, 0, 0, 0, i);
-            *v = xor(reverse(_mm512_add_epi32(*v, n)), k0);
+            *v = reverse(_mm512_add_epi32(*v, n));
         }
         *c = _mm_add_epi32(*c, _mm_cvtsi32_si128((LANES * V) as i32));
         s
+    }
+}
+
+/// Adds round key 0.
+///
+/// # Safety
+///
+/// AVX-512F.
+#[inline(always)]
+unsafe fn first_key<const V: usize>(k: &KeyData, s: &mut [__m512i; V]) {
+    // SAFETY: register-only apart from the round key.
+    unsafe {
+        let k0 = round_key(k, 0);
+        for v in s.iter_mut() {
+            *v = xor(*v, k0);
+        }
     }
 }
 
@@ -494,7 +543,8 @@ unsafe fn counters<const V: usize>(k: &KeyData, c: &mut __m128i) -> [__m512i; V]
 unsafe fn crypt<const V: usize>(k: &KeyData, c: &mut __m128i, data: &[__m512i; V]) -> [__m512i; V] {
     // SAFETY: register-only apart from the key.
     unsafe {
-        let mut s = counters(k, c);
+        let mut s = counters(c);
+        first_key(k, &mut s);
         rounds(k, &mut s, 1, 14);
         last_round(k, &mut s, data);
         s
@@ -516,7 +566,7 @@ with_features! {
     /// All of the kernel's features; `V`, `n`, `y` and `sums` as in
     /// `last_vectors`.
     #[inline]
-    unsafe fn last_hash<const V: usize, const WHOLE: bool>(
+    unsafe fn last_hash<const V: usize, const OPEN: bool, const WHOLE: bool>(
         k: &KeyData,
         hashed: &[__m512i; V],
         mut y: __m512i,
@@ -531,19 +581,14 @@ with_features! {
         // zero.
         unsafe {
             let first = V.saturating_sub(GROUP);
+            if V > GROUP {
+                y = ghash::<OPEN>(k, y, &hashed[..first]);
+            }
             for (j, v) in hashed.iter().enumerate() {
-                let mut x = reverse(*v);
                 if j < first {
-                    if j == 0 {
-                        x = xor(x, y);
-                    }
-                    sums.mul_all(x, k, first - j);
-                    if j + 1 == first {
-                        y = sums.reduce();
-                        sums = Sums::zero();
-                    }
                     continue;
                 }
+                let mut x = reverse(*v);
                 let mut h = powers(k, n + 1 - LANES * j);
                 if WHOLE {
                     if j + 1 == V && n.is_multiple_of(LANES) {
@@ -573,9 +618,9 @@ with_features! {
 /// tag's counter block in the last lane of the last vector. That lane is free
 /// because the last vector has only `n % 4` data blocks.
 ///
-/// `s` are the counter blocks with round key 0 added. If `WHOLE`, `sums` has
-/// the products of the associated data and of the lengths; otherwise it is
-/// empty and `y` is the GHASH state.
+/// `s` are the counter blocks. If `WHOLE`, round key 0 has been added to them,
+/// and `sums` has the products of the associated data and of the lengths;
+/// otherwise `sums` is empty and `y` is the GHASH state.
 ///
 /// # Safety
 ///
@@ -622,7 +667,16 @@ unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
 
         let mut tag = _mm_setzero_si128();
         if OPEN {
-            tag = last_hash::<V, WHOLE>(k, &data, y, sums, lengths, n);
+            tag = last_hash::<V, OPEN, WHOLE>(k, &data, y, sums, lengths, n);
+            if V > GROUP {
+                // First the hash and then the cipher. For both at once there are
+                // not enough registers; and until here there is no AES state,
+                // only counter blocks, which are public.
+                tag = Generic::x_pin(tag);
+            }
+        }
+        if !WHOLE {
+            first_key(k, &mut s);
         }
         rounds(k, &mut s, 1, 14);
         last_round(k, &mut s, &data);
@@ -639,7 +693,7 @@ unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
             }
         }
         if !OPEN {
-            tag = last_hash::<V, WHOLE>(k, &s, y, sums, lengths, n);
+            tag = last_hash::<V, OPEN, WHOLE>(k, &s, y, sums, lengths, n);
         }
         _mm_xor_si128(Generic::x_from_ghash(tag), mask)
     }
@@ -717,11 +771,10 @@ unsafe fn last<const V: usize, const OPEN: bool>(
     dst: *mut u8,
     rem: usize,
 ) -> __m128i {
-    // SAFETY: reads round key 0; the rest is the caller's contract.
+    // SAFETY: the caller's contract.
     unsafe {
-        let mut s = counters::<V>(k, &mut c);
-        let k0 = _mm_loadu_si128(k.rk[0].as_ptr().cast());
-        s[V - 1] = _mm512_inserti32x4::<3>(s[V - 1], _mm_xor_si128(j0, k0));
+        let mut s = counters::<V>(&mut c);
+        s[V - 1] = _mm512_inserti32x4::<3>(s[V - 1], j0);
         last_vectors::<V, OPEN, false>(k, s, y, Sums::zero(), lengths, src, dst, rem)
     }
 }
@@ -758,6 +811,8 @@ unsafe fn pass<const OPEN: bool>(
             };
         }
 
+        // The pins below keep the loads of the key on their side.
+        let k = fresh(k);
         let (mut src, mut dst, mut rem) = (src, dst, len);
         let mut c = Generic::ctr_init(nonce);
         let [j0] = Generic::x_ctrs::<1>(&mut c);
@@ -765,15 +820,14 @@ unsafe fn pass<const OPEN: bool>(
 
         let mut y = ghash_aad(k, aad);
         while rem > LAST {
-            let k = fresh(k);
             let data = load::<VECTORS>(src);
             if OPEN {
-                y = ghash(k, y, &data);
+                y = ghash::<OPEN>(k, y, &data);
             }
             let out = crypt(k, &mut c, &data);
             store(dst, &out);
             if !OPEN {
-                y = ghash(k, y, &out);
+                y = pin_zmm(ghash::<OPEN>(k, y, &out));
             }
             src = src.add(CHUNK);
             dst = dst.add(CHUNK);

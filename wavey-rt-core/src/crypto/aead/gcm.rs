@@ -29,9 +29,10 @@
 //! * **A forged packet costs more than a genuine one**: it is hashed and
 //!   decrypted like any other, and in place also encrypted again, where
 //!   RustCrypto stops after the hash. For 1316 bytes opened in place on Zen 3
-//!   that is 3058 instructions with `vaes-vpclmulqdq-avx2`, 5691 with
-//!   `aesni-avx` and 6085 with `aesni`, against 3763 for RustCrypto: more only
-//!   on a CPU without VAES. (Genuine: 2046, 3824 and 4057, against 6866.)
+//!   that is 2727 instructions with `vaes-vpclmulqdq-avx2`, 4959 with
+//!   `aesni-avx` and 5474 with `aesni`, against 3568 for RustCrypto: more only
+//!   on a CPU without VAES. (Genuine, into another buffer: 1718, 3105 and 3457,
+//!   against 6576.)
 //! * **Short inputs and tails**: what is left after the last full chunk (and
 //!   that is the whole payload of a small packet) takes a 128-byte step where a
 //!   chunk is 256 bytes, a 64-byte step, and a last batch of at most 64 bytes
@@ -48,6 +49,46 @@
 //! counts and table indices depend only on lengths, which are public; the one branch
 //! on secret-derived data is "does the tag match", whose outcome is the
 //! function's result. The tag comparison itself is constant-time.
+//!
+//! # What may go to the stack
+//!
+//! Nothing overwrites the stack after a call: it would cost every packet 26 to
+//! 42 instructions. So nothing that was made from the key may be put there: no
+//! round key and no power of `H`, but no AES state either (one round key away
+//! from a counter block, which anybody knows) and no GHASH sum. Which values go
+//! to the stack is the compiler's choice. Left to itself it moves loads away
+//! from where they are used, joins two loads of one address, reorders the steps,
+//! and then has more in its hands than there are registers.
+//!
+//! [`Backend::x_pin`] and [`fresh`] leave it no such choice. Each is an `asm!`
+//! block without an instruction: it tells the compiler that a value has to be in
+//! a register here, and that memory, the key's too, may have changed. The code
+//! between two of them needs fewer registers than there are. That costs nothing
+//! and saves what the stack traffic cost.
+//!
+//! What is still put there is public: the counter, the length block, ciphertext
+//! on its way through an open, lengths and addresses. All of it is in pieces of
+//! at most 16 bytes, because Rust aligns a frame to no more: a value of 32 bytes
+//! could lie across two pages, and at those positions of the caller's stack each
+//! message took up to twice as long.
+//!
+//! All this is about the compiled code, not about this source.
+//! `tests/residue.rs` looks at the stack after every operation, and
+//! `scripts/stack_moves.sh` at the instructions of x86-64. Two scripts list the
+//! builds in which all this was found to hold, and look at each:
+//!
+//! * `scripts/x86_64_builds.sh`, with the pinned compiler and with the oldest one
+//!   that the workspace allows;
+//! * `scripts/aarch64_linux.sh`, with the pinned compiler.
+//!
+//! They have `opt-level` 3 and 2; and thin LTO, full LTO and none, each with one
+//! codegen unit and with Cargo's 16. It does **not** hold at `opt-level` 1 or
+//! `"s"`, nor with `lto = "off"` and more than one codegen unit. (`lto = false`
+//! is something else: the units of one crate still get thin LTO.) And built for
+//! `znver3`, which cannot run it, the AVX-512 open moves 64 bytes of the
+//! received ciphertext over the stack: no secret, but they can lie across two
+//! pages. About any other build only the test can tell. Run both scripts when
+//! the compiler changes.
 //!
 //! # GHASH arithmetic
 //!
@@ -135,6 +176,32 @@ pub(super) struct KeyData {
     pub(super) hx: [u64; POWERS],
     /// Round keys 0..=14 in FIPS 197 byte order.
     pub(super) rk: [[u8; 16]; ROUND_KEYS],
+    /// `[POLY, 0]`, which is no secret (x86 only, see `x86::poly`). This would
+    /// be padding otherwise.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) poly: [u64; 2],
+}
+
+/// What [`Backend::x_aes_xor`] does between the AES rounds.
+///
+/// A trait and not a closure, because a closure cannot be `#[inline(always)]`. If
+/// the compiler makes a function of one, that is compiled for a CPU without the
+/// backend's features: each carry-less multiplication in it is a call, and the
+/// sums and the AES states are in memory meanwhile.
+///
+/// # Safety
+///
+/// Implementations may use the backend's CPU instructions: as for [`Backend`],
+/// the method is `#[inline(always)]` and called only where they are enabled.
+pub(super) unsafe trait Between {
+    /// Called once for each `r` in `1..14`, in that order, after round `r`.
+    unsafe fn after(&mut self, r: usize);
+}
+
+// SAFETY: there are no instructions in it.
+unsafe impl Between for () {
+    #[inline(always)]
+    unsafe fn after(&mut self, _r: usize) {}
 }
 
 /// SIMD primitives for one instruction set.
@@ -155,7 +222,7 @@ pub(super) struct KeyData {
 pub(super) unsafe trait Backend {
     type X: Copy;
     /// Counter-block generator state.
-    type Ctr;
+    type Ctr: Copy;
     /// A chunk of ciphertext that is still to be hashed: its blocks in
     /// registers, or a pointer to it.
     type Held: Copy;
@@ -195,14 +262,21 @@ pub(super) unsafe trait Backend {
     unsafe fn x_mul_acc(acc: &mut [Self::X; 3], x: Self::X, k: &KeyData, p: usize);
     /// Montgomery reduction of an accumulator to a GHASH-domain block.
     unsafe fn x_reduce(acc: &[Self::X; 3]) -> Self::X;
+    /// Returns `x`. To the compiler it is a new value, made in a register from
+    /// `x` and from all memory, which this may also have written to: it does not
+    /// move loads, or what `x` was made of, from one side to the other. There is
+    /// no instruction in it.
+    unsafe fn x_pin(x: Self::X) -> Self::X;
     /// `data[i] ^ AES_K(blocks[i])` for the first `count` of `N` blocks, side
     /// by side; the other results are unspecified. (`count` is a constant at
-    /// every call once this is inlined.)
+    /// every call once this is inlined.) `between` is work that does not depend
+    /// on the AES states.
     unsafe fn x_aes_xor<const N: usize>(
         k: &KeyData,
         blocks: &[Self::X; N],
         data: &[Self::X; N],
         count: usize,
+        between: &mut impl Between,
     ) -> [Self::X; N];
 
     // --- counter blocks -----------------------------------------------------
@@ -316,12 +390,16 @@ pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
         store(&mut k.rk[r], &w[new..new + 4]);
     }
     w.zeroize();
+    #[cfg(target_arch = "x86_64")]
+    {
+        k.poly = [POLY, 0];
+    }
 
     // H = AES_K(0^128), as the limbs of phi(H).
     // SAFETY: the caller guarantees the backend's CPU features.
     let (mut hi, mut lo) = unsafe {
         let zero = B::x_zero();
-        let [h] = B::x_aes_xor::<1>(k, &[zero], &[zero], 1);
+        let [h] = B::x_aes_xor::<1>(k, &[zero], &[zero], 1, &mut ());
         B::x_limbs(B::x_to_ghash(h))
     };
     // phi(H) * y (mod P): shift left by one; the bit shifted out is reduced
@@ -531,7 +609,7 @@ unsafe fn ctr_xor<B: Backend>(
         }
         while rem >= 64 {
             let ctrs = B::x_ctrs::<4>(ctr);
-            let out = B::x_aes_xor::<4>(k, &ctrs, &load_four::<B>(src), 4);
+            let out = B::x_aes_xor::<4>(k, &ctrs, &load_four::<B>(src), 4, &mut ());
             store_four::<B>(dst, &out);
             src = src.add(64);
             dst = dst.add(64);
@@ -545,7 +623,7 @@ unsafe fn ctr_xor<B: Backend>(
             } else {
                 load_partial::<B>(src, n)
             };
-            let [out] = B::x_aes_xor::<1>(k, &ctrs, &[data], 1);
+            let [out] = B::x_aes_xor::<1>(k, &ctrs, &[data], 1, &mut ());
             if n == 16 {
                 B::x_store(dst, out);
             } else {
@@ -558,17 +636,59 @@ unsafe fn ctr_xor<B: Backend>(
     }
 }
 
-/// The same key, behind a pointer the compiler knows nothing about. Called once
-/// per batch of blocks.
+/// The same key, behind a pointer the compiler knows nothing about.
 ///
-/// Without it the compiler sees that the key does not change from batch to
-/// batch, moves the loads of the round keys and of the hash key's powers away
-/// from where they are used, runs out of registers, and keeps copies on the
-/// stack, where nothing wipes them. The price is one store and one load of the
-/// pointer, and a load of each round key per batch.
+/// It knows that what a shared reference points to does not change, not even in
+/// an `asm!` block. Of this one it does not know that it is one, so that each
+/// [`Backend::x_pin`] keeps the loads of the key on their side of it.
+#[expect(
+    clippy::pointers_in_nomem_asm_block,
+    reason = "nothing is loaded through it there"
+)]
 #[inline(always)]
 pub(super) fn fresh(k: &KeyData) -> &KeyData {
-    core::hint::black_box(k)
+    let mut p: *const KeyData = k;
+    // SAFETY: there is no instruction in it: `p` goes in and comes out in the
+    // same register.
+    unsafe {
+        core::arch::asm!("/* {0} */", inout(reg) p, options(nomem, nostack, preserves_flags));
+        &*p
+    }
+}
+
+/// The same nonce, for the same reason: the compiler finds that a vector is made
+/// of it a second time, and otherwise keeps the first, on the stack.
+#[inline(always)]
+fn fresh_nonce(nonce: Nonce) -> Nonce {
+    let (mut low, mut high) = (nonce.0, u64::from(nonce.1));
+    // SAFETY: as in `fresh`.
+    unsafe {
+        core::arch::asm!(
+            "/* {0} {1} */",
+            inout(reg) low,
+            inout(reg) high,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    (low, high as u32)
+}
+
+/// The same for a counter. In a loop that needs all registers it lives in
+/// memory, in 16 bytes: the compiler would do that too, but with the 32-byte
+/// register that it has made of it.
+#[cfg(target_arch = "x86_64")]
+#[expect(
+    clippy::pointers_in_nomem_asm_block,
+    reason = "nothing is loaded through it there"
+)]
+#[inline(always)]
+pub(super) fn in_memory<T>(x: &mut T) -> &mut T {
+    let mut p: *mut T = x;
+    // SAFETY: as in `fresh`.
+    unsafe {
+        core::arch::asm!("/* {0} */", inout(reg) p, options(nomem, nostack, preserves_flags));
+        &mut *p
+    }
 }
 
 /// Loads four blocks.
@@ -608,6 +728,87 @@ unsafe fn store_four<B: Backend>(p: *mut u8, blocks: &[B::X; 4]) {
 // Seal and open
 // ---------------------------------------------------------------------------
 
+/// GHASH of a group of `N` blocks a step at a time, of which the first is a
+/// block of the message. With `END` the group ends with one more block, and is
+/// the last of the message.
+struct GroupHash<'a, B: Backend, const N: usize, const END: bool> {
+    k: &'a KeyData,
+    /// The state before the group.
+    y: B::X,
+    /// The last block, if `END`, in GHASH-domain form.
+    end: B::X,
+    acc: [B::X; 3],
+    /// After the last step, the state after the group; if `END`, its bytes.
+    sum: B::X,
+}
+
+impl<'a, B: Backend, const N: usize, const END: bool> GroupHash<'a, B, N, END> {
+    /// # Safety
+    ///
+    /// Backend CPU features.
+    #[inline(always)]
+    unsafe fn new(k: &'a KeyData, y: B::X, end: B::X) -> Self {
+        // SAFETY: the caller's contract.
+        let zero = unsafe { B::x_zero() };
+        let acc = [zero; 3];
+        Self {
+            k,
+            y,
+            end,
+            acc,
+            sum: zero,
+        }
+    }
+
+    /// The steps there are: a product for each block, and the reduction.
+    const STEPS: usize = N + END as usize + 1;
+
+    /// Step `i`, the steps in their order; past the last there is nothing to do.
+    ///
+    /// # Safety
+    ///
+    /// Backend CPU features; `STEPS <= 9`. `text` starts with the `N` blocks.
+    #[inline(always)]
+    unsafe fn step(&mut self, text: &[B::X], i: usize) {
+        let blocks = Self::STEPS - 1;
+        // SAFETY: the powers are `blocks` down to 1.
+        unsafe {
+            if i < blocks {
+                let x = if i < N {
+                    B::x_to_ghash(text[i])
+                } else {
+                    self.end
+                };
+                let x = if i == 0 { B::x_xor(x, self.y) } else { x };
+                B::x_mul_acc(&mut self.acc, x, self.k, blocks - i);
+            } else if i == blocks {
+                let sum = B::x_reduce(&self.acc);
+                self.sum = B::x_pin(if END { B::x_from_ghash(sum) } else { sum });
+            }
+        }
+    }
+}
+
+/// A [`GroupHash`] between the AES rounds, if `OPEN`: the input can be hashed
+/// there, the output only after them.
+struct OfInput<'h, 'a, B: Backend, const N: usize, const END: bool, const OPEN: bool> {
+    hash: &'h mut GroupHash<'a, B, N, END>,
+    text: &'h [B::X],
+}
+
+// SAFETY: the instructions are the backend's.
+unsafe impl<B: Backend, const N: usize, const END: bool, const OPEN: bool> Between
+    for OfInput<'_, '_, B, N, END, OPEN>
+{
+    #[inline(always)]
+    unsafe fn after(&mut self, r: usize) {
+        if OPEN {
+            // SAFETY: the caller's contract; the steps in their order.
+            unsafe { self.hash.step(self.text, r - 1) };
+        }
+    }
+}
+
 /// Four blocks of counter mode and their GHASH (of the output when sealing, of
 /// the input when opening).
 ///
@@ -627,18 +828,19 @@ unsafe fn four_blocks<B: Backend, const OPEN: bool>(
     unsafe {
         let ctrs = B::x_ctrs::<4>(ctr);
         let data = load_four::<B>(src);
-        let out = B::x_aes_xor::<4>(k, &ctrs, &data, 4);
+        let mut hash = GroupHash::<B, 4, false>::new(k, y, y);
+        let mut of_input = OfInput::<_, 4, false, OPEN> {
+            hash: &mut hash,
+            text: &data,
+        };
+        let out = B::x_aes_xor::<4>(k, &ctrs, &data, 4, &mut of_input);
         store_four::<B>(dst, &out);
-        let k = fresh(k);
-        let mut acc = [B::x_zero(); 3];
-        for i in 0..4 {
-            let mut x = B::x_to_ghash(if OPEN { data[i] } else { out[i] });
-            if i == 0 {
-                x = B::x_xor(x, y);
+        if !OPEN {
+            for i in 0..GroupHash::<B, 4, false>::STEPS {
+                hash.step(&out, i);
             }
-            B::x_mul_acc(&mut acc, x, k, 4 - i);
         }
-        B::x_reduce(&acc)
+        hash.sum
     }
 }
 
@@ -687,7 +889,12 @@ unsafe fn last_blocks<B: Backend, const N: usize, const OPEN: bool>(
                 load_partial::<B>(src.add(16 * i), last)
             };
         }
-        let out = B::x_aes_xor::<5>(k, &blocks, &data, N + 1);
+        let mut hash = GroupHash::<B, N, true>::new(k, y, lengths);
+        let mut of_input = OfInput::<_, N, true, OPEN> {
+            hash: &mut hash,
+            text: &data[1..],
+        };
+        let mut out = B::x_aes_xor::<5>(k, &blocks, &data, N + 1, &mut of_input);
         for i in 0..N {
             if i + 1 < N || last == 16 {
                 B::x_store(dst.add(16 * i), out[i + 1]);
@@ -695,29 +902,20 @@ unsafe fn last_blocks<B: Backend, const N: usize, const OPEN: bool>(
                 store_partial::<B>(dst.add(16 * i), out[i + 1], last);
             }
         }
-        let k = fresh(k);
-        let mut acc = [zero; 3];
-        for i in 0..N {
-            let mut block = if OPEN { data[i + 1] } else { out[i + 1] };
-            if !OPEN && i + 1 == N {
+        if !OPEN {
+            let mac = out[0];
+            if N > 0 {
                 // GHASH pads the ciphertext with zeroes; the register holds
                 // keystream after its first `last` bytes. (An input block was
                 // padded when it was loaded.)
-                block = B::x_and(block, B::x_load(MASK.as_ptr().add(16 - last)));
+                out[N] = B::x_and(out[N], B::x_load(MASK.as_ptr().add(16 - last)));
             }
-            let mut x = B::x_to_ghash(block);
-            if i == 0 {
-                x = B::x_xor(x, y);
+            for i in 0..GroupHash::<B, N, true>::STEPS {
+                hash.step(&out[1..], i);
             }
-            B::x_mul_acc(&mut acc, x, k, N + 1 - i);
+            return B::x_xor(hash.sum, mac);
         }
-        let lengths = if N == 0 {
-            B::x_xor(lengths, y)
-        } else {
-            lengths
-        };
-        B::x_mul_acc(&mut acc, lengths, k, 1);
-        B::x_xor(B::x_from_ghash(B::x_reduce(&acc)), out[0])
+        B::x_xor(hash.sum, out[0])
     }
 }
 
@@ -785,25 +983,30 @@ pub(super) unsafe fn seal<B: Backend>(
     // 128 if they remain, and `tail` gets the rest (< 128). What `held` stands
     // for is output already written, which nothing writes again.
     unsafe {
+        let k = fresh(k);
         let mut ctr = B::ctr_init(nonce);
         let [j0] = B::x_ctrs::<1>(&mut ctr);
         let mut y = ghash_bytes::<B>(k, B::x_zero(), aad.as_ptr(), aad.len());
 
         if rem >= B::CHUNK {
+            // The loop has a counter of its own, which may live in memory, so
+            // that the end of a short message has it in a register.
+            let mut c = ctr;
             // The hash runs one chunk behind the cipher: inside the loop the
             // GHASH of the previous chunk's ciphertext and the AES rounds of
             // the current chunk do not depend on each other.
-            let mut held = B::chunk_crypt(k, &mut ctr, src, dst);
+            let mut held = B::chunk_crypt(k, &mut c, src, dst);
             src = src.add(B::CHUNK);
             dst = dst.add(B::CHUNK);
             rem -= B::CHUNK;
             while rem >= B::CHUNK {
-                (y, held) = B::chunk_crypt_ghash(k, &mut ctr, y, held, src, dst);
+                (y, held) = B::chunk_crypt_ghash(k, &mut c, y, held, src, dst);
                 src = src.add(B::CHUNK);
                 dst = dst.add(B::CHUNK);
                 rem -= B::CHUNK;
             }
             y = B::chunk_ghash(k, y, held);
+            ctr = c;
         }
         if B::CHUNK > HALF && rem >= HALF {
             y = B::half_seal(k, &mut ctr, y, src, dst);
@@ -850,17 +1053,23 @@ pub(super) unsafe fn open<B: Backend>(
     // its input, for the hash and for the cipher, before it stores any output,
     // so an in-place call hashes and decrypts only original ciphertext.
     unsafe {
+        let k = fresh(k);
         let mut ctr = B::ctr_init(nonce);
         let [j0] = B::x_ctrs::<1>(&mut ctr);
         let mut y = ghash_bytes::<B>(k, B::x_zero(), aad.as_ptr(), aad.len());
 
         // The hash is over the ciphertext, which is the input: GHASH and the
         // AES rounds of the same chunk do not depend on each other.
-        while rem >= B::CHUNK {
-            (y, _) = B::chunk_crypt_ghash(k, &mut ctr, y, B::chunk_hold(s), s, d);
-            s = s.add(B::CHUNK);
-            d = d.add(B::CHUNK);
-            rem -= B::CHUNK;
+        if rem >= B::CHUNK {
+            // As in `seal`.
+            let mut c = ctr;
+            while rem >= B::CHUNK {
+                (y, _) = B::chunk_crypt_ghash(k, &mut c, y, B::chunk_hold(s), s, d);
+                s = s.add(B::CHUNK);
+                d = d.add(B::CHUNK);
+                rem -= B::CHUNK;
+            }
+            ctr = c;
         }
         if B::CHUNK > HALF && rem >= HALF {
             y = B::half_open(k, &mut ctr, y, s, d);
@@ -902,6 +1111,18 @@ pub(super) unsafe fn conclude_open<B: Backend>(
     // plaintext just written turns back into the ciphertext.
     unsafe {
         if core::ptr::eq(src, dst.cast_const()) {
+            // What the pass over the message has loaded and what this needs may
+            // be the same: round keys, and the vector with the nonce. For the
+            // sake of this branch, which is all but never taken, they would go
+            // to the stack in every call. The nonce is no secret, and it takes
+            // the AVX-512 kernel to need that; on AArch64 it would cost three
+            // instructions a chunk.
+            let k = fresh(k);
+            let nonce = if cfg!(target_arch = "x86_64") {
+                fresh_nonce(nonce)
+            } else {
+                nonce
+            };
             let mut ctr = B::ctr_init(nonce);
             let _ = B::x_ctrs::<1>(&mut ctr);
             ctr_xor::<B>(k, &mut ctr, dst, dst, len);
@@ -987,7 +1208,8 @@ pub(super) unsafe fn encrypt_blocks<B: Backend>(k: &KeyData, blocks: &mut [[u8; 
         // SAFETY: features are the caller's contract; one 16-byte block is
         // read and written.
         unsafe {
-            let [x] = B::x_aes_xor::<1>(k, &[B::x_load(block.as_ptr())], &[B::x_zero()], 1);
+            let [x] =
+                B::x_aes_xor::<1>(k, &[B::x_load(block.as_ptr())], &[B::x_zero()], 1, &mut ());
             B::x_store(block.as_mut_ptr(), x);
         }
     }
