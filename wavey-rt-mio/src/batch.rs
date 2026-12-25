@@ -1262,6 +1262,12 @@ pub fn train_len(packets: &[Packet]) -> usize {
 }
 
 /// Portable receive side: one `recvfrom` per datagram.
+impl Default for RecvBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub struct RecvBatch {
     buf: Box<[u8; MAX_DATAGRAM_LEN + 64]>,
