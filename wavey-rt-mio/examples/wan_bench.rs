@@ -30,7 +30,8 @@ use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{CommonHeader, COMMON_HDR_LEN};
 use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
+    DeliveredPacket, DeliveryMode, FecMode, Priority, RepairTiming, Session, SessionConfig,
+    SessionCrypto,
     DEFAULT_MTU_PAYLOAD as MTU,
 };
 #[cfg(unix)]
@@ -1484,6 +1485,16 @@ fn tx_loop<I: Io>(
     Ok(next_fid)
 }
 
+/// `--repairs spread|frame-end` of `wan-tx` and `wan-rx`: where the repairs of
+/// a frame go.
+fn parse_repairs(args: &[String]) -> RepairTiming {
+    match arg_str(args, "--repairs", "spread").as_str() {
+        "spread" => RepairTiming::Spread,
+        "frame-end" => RepairTiming::FrameEnd,
+        other => panic!("--repairs spread|frame-end, not {other}"),
+    }
+}
+
 fn run_tx(args: &[String]) -> Result<String, String> {
     let dest_str = arg_str(args, "--dest", "127.0.0.1:9500");
     let rate_mbps = arg_f64(args, "--rate-mbps", 80.0);
@@ -1496,6 +1507,7 @@ fn run_tx(args: &[String]) -> Result<String, String> {
     let fec_win = arg_u64(args, "--fec-window", 32) as u16;
     let mode = parse_mode(&arg_str(args, "--mode", "tsbpd"));
     let fec = parse_fec(&arg_str(args, "--fec", "adaptive"));
+    let repairs = parse_repairs(args);
     let encrypt = arg_u64(args, "--encrypt", 0) != 0;
     let gso = arg_u64(args, "--gso", 0) != 0 && cfg!(target_os = "linux");
     let conn_id = arg_u64(args, "--conn-id", 1) as u32;
@@ -1545,6 +1557,7 @@ fn run_tx(args: &[String]) -> Result<String, String> {
                 fec_window: fec_win,
                 protect_critical_frames: true,
                 crypto: make_lab_crypto(true, encrypt),
+                repair_timing: repairs,
                 ..SessionConfig::default()
             });
             s.warm_up();
@@ -1680,6 +1693,7 @@ fn run_rx(args: &[String]) -> Result<String, String> {
     let fec_win = arg_u64(args, "--fec-window", 32) as u16;
     let mode = parse_mode(&arg_str(args, "--mode", "tsbpd"));
     let fec = parse_fec(&arg_str(args, "--fec", "adaptive"));
+    let repairs = parse_repairs(args);
     let encrypt = arg_u64(args, "--encrypt", 0) != 0;
     let conn_id = arg_u64(args, "--conn-id", 2) as u32;
     let peer_id = arg_u64(args, "--peer-id", 1) as u32;
@@ -1705,6 +1719,7 @@ fn run_rx(args: &[String]) -> Result<String, String> {
         fec_window: fec_win,
         protect_critical_frames: true,
         crypto: make_lab_crypto(false, encrypt),
+        repair_timing: repairs,
         ..SessionConfig::default()
     });
     rx.warm_up();
