@@ -22,6 +22,8 @@
 //!   PREALLOC=1   call prealloc_rx
 //!   PF1=k PF2=j  call prefetch_rx for the session k datagrams ahead, and
 //!                prefetch_rx_buffers for the one j ahead (0: off)
+//!   COPY=1       copy each delivered payload, as a socket or a decoder's
+//!                input does, instead of reading its first and last byte
 //!   PHASE=1      time on_datagram and the session turn apart
 //!   PERF_CTL=fifo PERF_ACK=fifo   bracket the measured part for
 //!                `perf stat -D -1 --control fifo:ctl,ack`
@@ -108,6 +110,8 @@ fn main() {
     let meas: usize = env("MEAS", 512);
     let batch: usize = env("BATCH", 64usize).clamp(1, 1024);
     let phase = env("PHASE", 0) == 1;
+    let copy = env("COPY", 0) == 1;
+    let mut sink = vec![0u8; MAX_DATAGRAM_LEN];
     let mode = match std::env::var("MODE").as_deref() {
         Ok("i") => DeliveryMode::Immediate,
         Ok("a") => DeliveryMode::Auto,
@@ -244,6 +248,10 @@ fn main() {
                 let s = &mut ss[s as usize];
                 s.on_timer(now);
                 while let Some(x) = s.recv_packet_with(now, |m, d| {
+                    if copy {
+                        std::hint::black_box(&mut sink[..d.len()]).copy_from_slice(d);
+                        return u64::from(m.frame_id);
+                    }
                     u64::from(m.frame_id) + u64::from(d[0]) + u64::from(d[d.len() - 1])
                 }) {
                     delivered += 1;

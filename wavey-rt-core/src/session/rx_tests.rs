@@ -779,3 +779,177 @@ fn fec_credit_ends_with_the_next_packet_at_its_index() {
         assert_eq!(rx.win_net_lost, lost - undone as i32);
     }
 }
+
+fn repair_header(d: &[u8]) -> RepairHeader {
+    RepairHeader::decode_with_common(CommonHeader::decode(d).unwrap(), d).unwrap()
+}
+
+/// A repair that came before the last two sources of its window, `x` and
+/// `x + 1`: a receiver that has everything older and that repair, with no hole
+/// noted, and the datagrams of `x` and `x + 1`.
+fn receiver_with_an_early_repair(encrypted: bool) -> (Session, u64, u32, [Vec<u8>; 2]) {
+    let cfg = SessionConfig {
+        fec_mode: FecMode::FixedPpm(200_000),
+        fec_window: 16,
+        max_bw_bps: 0,
+        latency_us: 200_000,
+        ..SessionConfig::default()
+    };
+    let (mut tx, mut rx) = pair(cfg, encrypted);
+    let pkts = emit(&mut tx, 1, 30);
+    let (at, end) = pkts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.0 == PacketType::CodedRepair)
+        .find_map(|(i, p)| {
+            let h = repair_header(&p.2);
+            (h.win_len >= 4).then(|| (i, h.win_base + u32::from(h.win_len)))
+        })
+        .expect("a repair");
+    let x = end - 2;
+    let source = |seq| {
+        let is = |p: &&(PacketType, u32, Vec<u8>)| p.0 == PacketType::SourceData && p.1 == seq;
+        pkts.iter().find(is).unwrap().2.clone()
+    };
+    let mut now = 50_000;
+    for seq in 0..x {
+        now += 10;
+        assert!(rx.on_datagram(now, &mut source(seq)));
+    }
+    assert!(!rx.lossy);
+    now += 10;
+    assert!(rx.on_datagram(now, &mut pkts[at].2.clone()));
+    assert_eq!((rx.fec_dec.active_pivots(), rx.holes.is_empty()), (1, true));
+    assert_eq!((rx.rcv_highest, rx.stats().pkts_fec_recovered), (x - 1, 0));
+    (rx, now, x, [source(x), source(x + 1)])
+}
+
+/// The equation a repair leaves behind is used although nothing was missing
+/// when it came: one of the two sources it overtook brings back the other.
+#[test]
+fn a_repair_that_overtook_two_sources_recovers_one_from_the_other() {
+    for encrypted in [false, true] {
+        for with_timer in [false, true] {
+            for (first, other) in [(0usize, 1usize), (1, 0)] {
+                let (mut rx, mut now, x, mut late) = receiver_with_an_early_repair(encrypted);
+                let what = format!("enc {encrypted} timer {with_timer} first {first}");
+                assert!(rx.lossy, "{what}: a pending equation is loss-recovery state");
+                if with_timer {
+                    // Must not forget the equation while it finds no hole.
+                    for _ in 0..3 {
+                        now += 20;
+                        rx.on_timer(now);
+                    }
+                    assert!(rx.holes.is_empty() && rx.lossy, "{what}");
+                }
+                now += 10;
+                assert!(rx.on_datagram(now, &mut late[first]));
+                let back = x + other as u32;
+                assert_eq!(rx.stats().pkts_fec_recovered, 1, "{what}");
+                let slot = *rx.rcv.get(back).unwrap_or_else(|| panic!("{what}: {back}"));
+                assert!(slot.fec_recovered());
+                assert_eq!(rx.rcv.payload(&slot), vec![0xA5; rx.cfg.max_payload]);
+                assert_eq!((rx.fec_dec.active_pivots(), rx.holes.is_empty()), (0, true));
+                // `x` was a hole for a moment, and is remembered as a loss that
+                // was healed. Without that nothing is pending any more, which
+                // the next timer finds out.
+                assert_eq!(rx.credits.is_empty(), other == 1);
+                rx.on_timer(now + 10);
+                assert_eq!(rx.lossy, other == 0, "{what}");
+                // Everything up to the recovered packet is delivered.
+                let got = drain_media(&mut rx, now + 1_000_000);
+                assert_eq!(got.len() as u32, x + 2, "{what}");
+                assert!(got.iter().zip(0u32..).all(|(g, seq)| g.0 == seq));
+            }
+        }
+    }
+}
+
+/// `stats()` reports the counters that are kept with the receive state.
+#[test]
+fn stats_report_datagrams_bytes_and_feedback() {
+    let cfg = SessionConfig {
+        fec_mode: FecMode::Off,
+        max_bw_bps: 0,
+        latency_us: 20_000,
+        ring_slots: 64,
+        ..SessionConfig::default()
+    };
+    let (_, mut rx) = pair(cfg, false);
+    assert_eq!((rx.stats().pkts_recv, rx.stats().feedback_sent), (0, 0));
+    let mut buf = vec![0u8; MAX_DATAGRAM_LEN];
+    let (mut now, mut feedback, mut bytes) = (10_000u64, 0u64, 0u64);
+    for seq in 0..200u32 {
+        now += 1_000;
+        let len = 10 + seq as usize % 300;
+        assert!(rx.on_datagram(now, &mut source_dgram(seq, now as u32, 1, len)));
+        bytes += len as u64;
+        rx.on_timer(now);
+        while rx.recv_packet_with(now, |_, _| ()).is_some() {}
+        while let Some((_, n)) = rx.poll_transmit(now, &mut buf) {
+            let h = CommonHeader::decode(&buf[..n]).unwrap();
+            feedback += u64::from(h.pkt_type == PacketType::Feedback);
+        }
+    }
+    // Duplicates and belated packets are received packets too; one that is
+    // not for this session is not.
+    for seq in [199u32, 0] {
+        assert!(rx.on_datagram(now, &mut source_dgram(seq, now as u32, 1, 40)));
+        bytes += 40;
+    }
+    let mut other = source_dgram(200, now as u32, 1, 40);
+    other[4] ^= 0x10;
+    assert!(!rx.on_datagram(now, &mut other));
+    let s = rx.stats();
+    assert_eq!((s.pkts_recv, s.bytes_recv), (202, bytes));
+    assert!(feedback >= 10, "{feedback}");
+    assert_eq!(s.feedback_sent, feedback);
+    assert_eq!((s.pkts_dup, s.pkts_belated), (1, 1));
+}
+
+/// Packets stay available to the decoder for a while beyond the FEC window: a
+/// repair that reaches further back than `fec_window` still heals the head.
+#[test]
+fn a_repair_reaching_past_the_fec_window_behind_the_head_is_used() {
+    // The peer codes over 16 packets, this side is set to 4.
+    let cfg = |fec_window| SessionConfig {
+        fec_mode: FecMode::FixedPpm(200_000),
+        fec_window,
+        max_bw_bps: 0,
+        latency_us: 200_000,
+        delivery_mode: DeliveryMode::Immediate,
+        ..SessionConfig::default()
+    };
+    let (mut tx, _) = pair(cfg(16), false);
+    let (_, mut rx) = pair(cfg(4), false);
+    let pkts = emit(&mut tx, 2, 30);
+    // The first repair over a full window, and the last packet it covers.
+    let (at, base, lost) = pkts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.0 == PacketType::CodedRepair)
+        .find_map(|(i, p)| {
+            let h = repair_header(&p.2);
+            (h.win_len == 16).then(|| (i, h.win_base, h.win_base + 15))
+        })
+        .expect("a repair over 16 packets");
+    let mut now = 50_000;
+    let mut got = Vec::new();
+    for (ty, seq, d) in &pkts[..at] {
+        if *ty == PacketType::SourceData && *seq != lost {
+            now += 10;
+            assert!(rx.on_datagram(now, &mut d.clone()));
+            got.extend(drain_media(&mut rx, now));
+        }
+    }
+    assert_eq!((rx.rcv_start, got.len() as u32), (lost, lost));
+    // The window starts 15 behind the head: past the FEC window and within
+    // what is kept beyond it.
+    assert!(rx.rcv_start - base > rx.fec_keep_back() as u32);
+    assert!(rx.rcv_start - base <= (rx.fec_keep_back() + RCV_KEEP_EXTRA) as u32);
+    assert!(rx.on_datagram(now + 10, &mut pkts[at].2.clone()));
+    assert_eq!(rx.stats().pkts_fec_recovered, 1);
+    got.extend(drain_media(&mut rx, now + 10));
+    let healed = got.iter().find(|g| g.0 == lost).expect("the lost packet");
+    assert_eq!(healed.1, vec![0xA5; rx.cfg.max_payload]);
+}
