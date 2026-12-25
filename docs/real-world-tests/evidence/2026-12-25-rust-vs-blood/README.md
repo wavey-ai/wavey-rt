@@ -45,34 +45,53 @@ In the other seven cases the difference is below 0.5%. The reason is the way the
 *Measured after the run, on 25 December, on two other machines (Zen 5, 8 CPUs, Linux 7.3.6).*
 
 **Trains instead of packets.** In these five cases the loss was applied on the receiving machine, with `netem`,
-behind the point where Linux joins packets of one stream into a train. Linux does that only for a program that asks for it
-(`UDP_GRO`), and only Rust with `epoll` asked. `netem` then dropped whole trains: 2.7 to 4.6 packets at a time in our
-repeat, against one at a time for the other programs. The share of packets lost was the same. A network
-loses packets before the receiving machine can join them. Our error correction answers bursts with more repairs, and
-so Rust with `epoll` sent more and used more CPU.
+behind the point where Linux joins packets of one stream into a train. Linux does that only for a program that
+asks for it (`UDP_GRO`), and only Rust with `epoll` asked. `netem` then dropped whole trains: 1.3 to 4.4 packets
+at a time in our repeat, against one at a time for the other programs. The share of packets lost was the same. A
+network loses packets before the receiving machine can join them. Our error correction answers bursts with more
+repairs, and so Rust with `epoll` sent more. The trains are the cause, not Rust's way of receiving: when we
+dropped the sender's trains whole, half way, Blood and the Rust of 23 December sent almost twice as many repairs
+too.
 
-**The same cases with packets lost one by one.** We repeated three kinds of case with the old rule and with a new one that
-drops single packets in the network card's driver, before Linux joins them. With the new rule all Rust programs sent the
-same number of repairs. CPU of both ends, Rust with `epoll` (`c2f7d10`) against Blood, medians of 10 runs a side, 95%
-interval in brackets:
+**The same cases with packets lost before they are joined.** We repeated the five kinds of case with the old
+rule and with a new one that drops single packets in the network card's driver, at random and independently of
+each other. That is a model: a real path can also lose several packets in a row, and we have not measured one.
+CPU of all programs of a case, Rust with `epoll` (`c2f7d10`) against Blood, medians, 95% interval in brackets:
 
-| Case | Old rule | One by one |
-|---|---:|---:|
-| 1 stream, 80 Mbit/s, 5% loss (like `s6_usuk5g`) | +17.8% (+11.0 to +20.8) | −8.6% (−13.1 to −3.7) |
-| 16 streams, 160 Mbit/s, 3% loss (like `s7_16cg`) | −25.1% (−27.0 to −22.4) | −26.7% (−28.8 to −24.9) |
-| 32 streams, 160 Mbit/s, 5% loss (like the Newark half of `s8_64aud`) | −27.6% (−29.8 to −24.5) | −28.6% (−30.9 to −25.4) |
+| Case | Runs a side | Old rule | New rule |
+|---|---:|---:|---:|
+| like `s6_usuk5g`: 1 stream, 5% loss | 16 | +23.6% (+20.7 to +28.0) | −8.2% (−11.2 to −4.7) |
+| like `s7_16cg`: 16 streams, 3% loss | 10 | −23.9% (−27.2 to −20.0) | −22.5% (−24.4 to −20.2) |
+| like `s7_16cn`: the same, sender without `UDP_SEGMENT` | 10 | −25.7% (−29.1 to −23.5) | −24.3% (−26.9 to −22.2) |
+| like `s8_32dc`: 32 streams from two senders, 5% loss | 12 | −20.9% (−22.7 to −19.4) | −20.7% (−21.6 to −18.8) |
+| like `s8_64aud`: 64 streams to two receivers, 5% loss | 12 | −23.0% (−23.6 to −21.1) | −20.9% (−22.0 to −19.2) |
 
-These runs were made on one machine, over a virtual link, for 4 seconds each. Between two machines, over their network cards, packets,
-repairs and trains came out the same way (one or two runs a side, without Blood). In the cases with 16 and 32 streams Blood
-delivered only 92 to 93% of the frames, in every run and with either rule. In the lab it delivered all of them, and we do not know the
-reason, so the last two rows are less certain than the first.
+All ends of a case ran on one machine, over virtual links, for 4 seconds a run, with 2 processors for the first
+row, 4 for the next two and all 8 for the last two. Every program delivered at least 99% of the frames in every
+row. The virtual link is not the lab. In the case like `s7_16cn` it hardly joined packets (1.3 at a time), and
+Rust sent no more repairs than Blood, where in the lab it sent ten times as many. In the other three cases with
+several streams the old rule caused more extra repairs here than in the lab.
 
-**Which way it moves the comparison.** Against Rust with `epoll`, in these five cases. The published figures
-for them, and the 15.1% over all twelve, stay as they were measured. With the three
-changes of the table and nothing else, the 15.1% would be about 17%; that is a calculation, not a measurement. The comparison of Blood
-with Rust with `io_uring` and with the Rust of 23 December is not affected: none of these asked for trains. In
-the other three point-to-point cases with loss (`s1_loss5`, `s2_usuk5`, `s4_relay`) the senders sent single packets and lost
-them on their own side, one by one, whichever program ran.
+**Which way it moves the comparison.** In the case with one stream the old rule made Rust with `epoll` look much
+worse than it is. In the four cases with 16 to 64 streams we can show no difference in the comparison: in the
+largest two the sender had more to do under the old rule and the receiver less. That is not so in every shape.
+With all 32 streams from one sender, which the lab did not have, the old rule made Rust look better: 33.9% less
+CPU than Blood (32.6 to 35.1), against 22.2% with the new rule (20.6 to 23.9), 12 runs a side.
+
+The published figures, and the 15.1% over all twelve cases, stay as they were measured. With the changes of all
+five cases put in, the 15.1% would be between 16 and 17%; that is a calculation from runs on one machine, not a
+measurement. The comparison of Blood with Rust with `io_uring` and with the Rust of 23 December is not affected:
+none of these asked for trains. In the other three point-to-point cases with loss (`s1_loss5`, `s2_usuk5`,
+`s4_relay`) the senders sent single packets and lost them on their own side, one by one, whichever program ran.
+
+**Repairs with the new rule.** In four of the five cases Rust with `epoll` then sent as many repairs as Blood.
+In the case like `s8_64aud` it still sent more on the virtual link, 17,900 against 11,900. That is not the
+trains: in a second set of runs (12 a side) it sent 21,000 when it asked for them, 25,800 when it did not, our
+code of today (`5ce0773`) 13,300 and Blood 11,600. We have not found the reason. Between two machines, over
+their network cards, the difference was not there: in the same case Rust with `epoll` sent 5,300 to 5,800
+repairs and the Rust of 23 December 5,400 to 5,700; under the old rule Rust with `epoll` sent 27,600 (three, two
+and one run of 3 seconds). In cases like `s6_usuk5g` and `s7_16cg` the network cards gave the same picture as
+the virtual link (one or two runs a side). Blood was not part of the runs over the network cards.
 
 **The fan-out cases lost far less than their names say.** There `netem` was given a rate and a correlation,
 `loss 5% 25%`. With a correlation it does not keep to the rate. Measured on the same kernel version:
@@ -84,14 +103,23 @@ them on their own side, one by one, whichever program ran.
 | 15%, correlation 25% | 5.0% |
 | 3%, correlation 25% (`F6`, towards the server) | 0.04% |
 
-This was the same for every server. So were the trains: the viewers are one program for all servers, it asks
-for trains, and it lost 2.6 to 2.7 packets at a time from each of the four servers we tried. On the way in to the server
-(`F6`) no server asks for trains. In a small repeat of `F1` (256 viewers, five runs a side, one machine), Rust with `epoll` used 36% less CPU
-than Blood with `io_uring` with the lab's rule, and 35% less with true losses of 5 and 10%; against Blood with its pool 31%
-and 34%. We have not repeated the other fan-out cases. The published figures hold for the loss that there was, not
-for 5, 10 or 15%.
+This was the same for every server. So were the trains: the viewers are one program for all servers, it asks for
+trains, and it lost 2.6 to 2.7 packets at a time from each of the four servers we tried. On the way in to the
+server (`F6`) no server asks for trains.
 
-**The next run** loses packets one by one, at the rate it states, and counts them.
+In a small repeat of `F1` (256 viewers, 10 runs a side, one machine) the comparison of CPU did not change. Rust
+with `epoll` used 34.8% less than Blood with `io_uring` with the lab's rule (31.9 to 38.6) and 34.5% less with
+true losses of 5 and 10% (33.0 to 36.4); against Blood with its pool it was 34.0% (30.2 to 36.2) and 33.4% (30.8
+to 35.0). The delays did change, for all three servers alike: the slowest 5% of the frames came at least 0.7 to
+1.7 ms late with the lab's rule, and about 42 ms late with true losses, which is the time from one frame to the
+next. So the fan-out figures in the report, the delays above all, hold for the loss that there was, not for 5,
+10 or 15%. We have not repeated the other fan-out cases. The fan-out lab of 23 December set its loss in the same
+way ([`run_fanout_lab.py`](../../../../scripts/run_fanout_lab.py)), so its percentages are probably too high as
+well.
+
+**The lab's driver has been changed** to lose packets one by one on the receiving machine, before they are
+joined, at the rate it states, and to count them. That version has passed a dry run on one machine, not a run
+between regions.
 
 **What CPU means here.** The processor time that the system charges to the processes under test. Work
 that the machine does for them elsewhere, such as network interrupts, is not in it, so the whole machine
