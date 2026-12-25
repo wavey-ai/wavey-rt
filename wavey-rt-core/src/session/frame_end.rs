@@ -53,7 +53,8 @@ pub enum RepairTiming {
     /// the last packet is in, instead of a round trip or a frame later. (Of a
     /// frame of more packets than
     /// [`fec_window`](super::SessionConfig::fec_window) this holds for the
-    /// last half window; up to there the repairs leave as with `Spread`.)
+    /// last quarter of a window, or half of one from 25 repairs per 100
+    /// packets on; up to there the repairs leave as with `Spread`.)
     ///
     /// A receiver with `FrameEnd` and [`DeliveryMode::Immediate`] also asks
     /// for what is still missing about 1 ms after the last repair of the
@@ -62,12 +63,16 @@ pub enum RepairTiming {
 }
 
 /// How many of the last packets of a frame of `count` share the repairs behind
-/// it, if a repair covers `window`: all if they fit, or else half a window, so
-/// that these repairs also mend what the ones before them could not.
+/// it, if a repair covers `window`: all if they fit. Behind a longer frame a
+/// repair no longer covers the first packets, so every repair kept back is one
+/// less for them. With few repairs that costs more than it gains, and only a
+/// quarter of a window keeps them back, not half.
 #[inline]
-fn tail_len(count: u16, window: u16) -> u16 {
+fn tail_len(count: u16, window: u16, rate_ppm: u32) -> u16 {
     if count <= window {
         count
+    } else if rate_ppm < 250_000 {
+        window.div_ceil(4)
     } else {
         window.div_ceil(2)
     }
@@ -80,12 +85,14 @@ impl Session {
     }
 
     /// Whether the repairs this packet calls for wait for the end of its
-    /// frame. (A frame of one packet has no other end.)
+    /// frame, at `rate_ppm` repairs per million packets. (A frame of one
+    /// packet has no other end.)
     #[inline]
-    pub(super) fn holds_repairs(&self, meta: SourceMeta) -> bool {
+    pub(super) fn holds_repairs(&self, meta: SourceMeta, rate_ppm: u32) -> bool {
         self.repairs_at_frame_end()
             && meta.frag_count > 1
-            && meta.frag_count - meta.frag_idx <= tail_len(meta.frag_count, self.cfg.fec_window)
+            && meta.frag_count - meta.frag_idx
+                <= tail_len(meta.frag_count, self.cfg.fec_window, rate_ppm)
     }
 
     /// For a packet that [`holds_repairs`](Self::holds_repairs): queues all

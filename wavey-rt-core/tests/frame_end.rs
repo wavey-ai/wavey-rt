@@ -114,27 +114,36 @@ fn spread_is_the_default() {
 
 #[test]
 fn the_repairs_leave_behind_the_frame_and_are_as_many() {
-    for bytes in [2, 3, 10, 16, 31, 36, 60, 150] {
+    for (bytes, loss_ppm) in [2, 3, 10, 16, 31, 36, 60, 150]
+        .into_iter()
+        .flat_map(|b| [(b, 100_000), (b, 10_000)])
+    {
         let packets = (PAYLOAD * bytes).div_ceil(1_316);
         let mut count = [0; 2];
         for (timing, n) in [Spread, FrameEnd].into_iter().zip(&mut count) {
             let mut tx = session(timing);
-            report_loss(&mut tx, 100_000);
+            report_loss(&mut tx, loss_ppm);
             for id in 0..50 {
                 let out = frame(&mut tx, 1_000 * u64::from(id), id, bytes);
                 let sources = out.iter().filter(|d| !is_repair(d)).count();
                 assert_eq!(sources, packets);
                 let repairs = out.len() - sources;
                 *n += repairs;
-                // A window of 48 packets: of longer frames the last 24.
-                let held = if packets <= 48 { packets } else { 24 };
-                let before = out[..out.len() - repairs].iter().rev().take(held);
+                // A window of 48 packets: of longer frames the last 24, or
+                // 12 where repairs are few.
+                let held = match loss_ppm {
+                    _ if packets <= 48 => packets,
+                    100_000 => 24,
+                    _ => 12,
+                };
                 if timing == FrameEnd && packets <= 48 {
                     assert!(out[sources..].iter().all(|d| is_repair(d)));
                 } else if timing == FrameEnd {
                     let last = out.iter().rposition(|d| !is_repair(d)).unwrap();
                     assert!(out[last + 1 - held..=last].iter().all(|d| !is_repair(d)));
-                    assert!(before.count() == held && out.len() - 1 - last > 5);
+                    // (Two close the frame, and what is held: 24 x 28.8%.)
+                    let behind = out.len() - 1 - last;
+                    assert!(behind >= if held == 24 { 6 } else { 2 }, "{behind}");
                 }
                 // Every one behind the frame covers its end.
                 for d in out.iter().rev().take_while(|d| is_repair(d)) {
