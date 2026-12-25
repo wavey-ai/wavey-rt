@@ -3,13 +3,16 @@
 //! that FEC encoding and decoding produce.
 //!
 //! ```text
-//! cargo run --release -p wavey-rt-core --example gf_levels -- [count|align|idle|mix] [filter]
+//! cargo run --release -p wavey-rt-core --example gf_levels -- [count|align|idle|mix|width] [filter]
 //! ```
 //!
 //! - `count` (default): one block per shape, one line per level. On Linux the
 //!   instruction and cycle columns come from the CPU's own counters (user
 //!   mode only) through `perf_event_open`; instructions are exact, so they can
 //!   be compared between busy machines. Everywhere else only time is shown.
+//!   Payloads lie as in a session's ring (copied sends, everything received);
+//!   the shapes marked `packed` lie back to back, as in a frame of 2 KiB or
+//!   more that is sent by reference, where no two share an alignment.
 //! - `align`: the same columns with sources and destination at chosen offsets
 //!   from a 64-byte boundary. Wide vectors that straddle cache lines cost more
 //!   than the instruction count shows.
@@ -18,8 +21,9 @@
 //!   units down meanwhile.
 //! - `mix`: how fast plain integer code runs right after each level's kernels
 //!   and what clock the core held, to show a frequency cost that the kernels'
-//!   own timing hides. Also prints which vector register state the kernels
-//!   leave live (`XINUSE`), which every context switch then has to save.
+//!   own timing hides.
+//! - `width`: 512-bit micro-ops per window, which every level but `gfni512`
+//!   must keep at zero. Counted by the CPU, on Linux on AMD family 1Ah only.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -64,9 +68,28 @@ mod counters {
     pub struct Counters(c_int);
     impl Counters {
         pub fn open() -> Option<Self> {
+            // Instructions, then cycles.
+            Self::group(0, [1, 0])
+        }
+        /// Packed 512-bit micro-ops retired, and instructions, in the numbering
+        /// of AMD family 1Ah (event 08h with unit mask 20h, event C0h).
+        pub fn open_wide_uops() -> Option<Self> {
+            let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+            let is = |name: &str, value: &str| {
+                info.lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .is_some_and(|v| v.trim_start_matches([' ', '\t', ':']) == value)
+            };
+            if !is("vendor_id", "AuthenticAMD") || !is("cpu family", "26") {
+                return None;
+            }
+            Self::group(4, [0x2008, 0x00C0])
+        }
+        /// Two events of one `perf_event_attr` type, counted together.
+        fn group(kind: u32, configs: [u64; 2]) -> Option<Self> {
             let open = |config: u64, group: c_int| -> c_int {
                 let attr = Attr {
-                    kind: 0, // PERF_TYPE_HARDWARE
+                    kind,
                     size: std::mem::size_of::<Attr>() as u32,
                     config,
                     period: 0,
@@ -90,13 +113,13 @@ mod counters {
                     ) as c_int
                 }
             };
-            let lead = open(1, -1); // instructions
-            if lead < 0 || open(0, lead) < 0 {
+            let lead = open(configs[0], -1);
+            if lead < 0 || open(configs[1], lead) < 0 {
                 return None;
             }
             Some(Self(lead))
         }
-        /// `(instructions, cycles)` so far.
+        /// The two counts so far, in the order they were opened.
         pub fn now(&self) -> (u64, u64) {
             let mut v = [0u64; 3];
             // SAFETY: the buffer holds the group header and two values.
@@ -115,6 +138,9 @@ mod counters {
     pub struct Counters;
     impl Counters {
         pub fn open() -> Option<Self> {
+            None
+        }
+        pub fn open_wide_uops() -> Option<Self> {
             None
         }
         pub fn now(&self) -> (u64, u64) {
@@ -201,6 +227,10 @@ impl Data {
     fn src(&self, k: usize, len: usize) -> &[u8] {
         &self.chunk[k * STRIDE..k * STRIDE + len]
     }
+    /// Packet `k` of a frame sent by reference: `len` bytes after the last.
+    fn packed(&self, k: usize, len: usize) -> &[u8] {
+        &self.chunk[k * len..(k + 1) * len]
+    }
 }
 
 fn count(filter: &str) {
@@ -286,6 +316,23 @@ fn count(filter: &str) {
                     |s| {
                         let i = s as usize;
                         (i < w).then(|| (meta(i, plen(i)), d.src(i, plen(i))))
+                    },
+                    black_box(&mut sym[24..]),
+                );
+                black_box(n);
+            });
+            // Every packet of a shared frame but its last is the full payload.
+            if label == "ragged7" {
+                continue;
+            }
+            show(format!("encode W={w} {label} packed"), bytes, &mut |seed| {
+                let n = encode_repair(
+                    0,
+                    w as u16,
+                    seed,
+                    |s| {
+                        let i = s as usize;
+                        (i < w).then(|| (meta(i, plen(i)), d.packed(i, plen(i))))
                     },
                     black_box(&mut sym[24..]),
                 );
@@ -468,27 +515,10 @@ fn idle() {
     }
 }
 
-/// `XINUSE`: the register state the CPU considers live, or `None` where it
-/// cannot be read.
-#[cfg(target_arch = "x86_64")]
-fn xinuse() -> Option<u64> {
-    #[target_feature(enable = "xsave")]
-    unsafe fn read() -> u64 {
-        std::arch::x86_64::_xgetbv(1)
-    }
-    let leaf = std::arch::x86_64::__cpuid_count(0xD, 1);
-    // SAFETY: CPUID reports XGETBV with ECX = 1 (and hence XSAVE).
-    (std::arch::is_x86_feature_detected!("xsave") && leaf.eax & 4 != 0).then(|| unsafe { read() })
-}
-#[cfg(not(target_arch = "x86_64"))]
-fn xinuse() -> Option<u64> {
-    None
-}
-
 fn mix() {
     let ctr = Counters::open();
     let d = Data::new();
-    let mut dst = vec![0u8; STRIDE];
+    let dst = vec![0u8; STRIDE];
     let srcs: Vec<&[u8]> = (0..32).map(|k| d.src(k, 1316)).collect();
     let cs: Vec<u8> = (0..32).map(|k| coeff(3, k)).collect();
     // Plain dependent integer work, one multiply per step.
@@ -536,28 +566,64 @@ fn mix() {
             run(lv.name(), 100);
         }
     }
-    dst.fill(0);
-    if xinuse().is_some() {
-        println!("live register state (XINUSE) after one repair, on a fresh thread each:");
-        for lv in gf256::supported_levels() {
-            let (srcs, cs) = (&srcs, &cs);
-            let (before, after) = std::thread::scope(|s| {
-                s.spawn(move || {
-                    let before = xinuse();
-                    assert!(gf256::set_level(lv));
-                    let mut out = [0u8; 1316];
-                    gf256::mul_sum_copy(black_box(&mut out), srcs, cs);
-                    (before, xinuse())
-                })
-                .join()
-                .unwrap()
-            });
-            println!(
-                "{:<10} {:#06x} -> {:#06x} (4: ymm, 0x20: masks, 0x40: zmm0-15 upper halves, 0x80: zmm16-31)",
-                lv.name(),
-                before.unwrap(),
-                after.unwrap()
+}
+
+/// 512-bit micro-ops per window: uniform windows, and one with shorter sources
+/// that goes through the staging driver.
+fn width() {
+    let Some(ctr) = Counters::open_wide_uops() else {
+        println!("no counter for 512-bit micro-ops known for this CPU");
+        return;
+    };
+    let d = Data::new();
+    let mut dst = vec![0u8; STRIDE];
+    const CALLS: u64 = 100_000;
+    for (w, ragged) in [
+        (1usize, false),
+        (4, false),
+        (8, false),
+        (10, false),
+        (32, false),
+        (9, true),
+    ] {
+        let srcs: Vec<&[u8]> = (0..w)
+            .map(|k| d.src(k, if ragged && k % 3 == 1 { 564 } else { 1316 }))
+            .collect();
+        let cs: Vec<u8> = (0..w).map(|k| coeff(3, k)).collect();
+        for copy in [true, false] {
+            let form = if copy { "sum_copy" } else { "sum_add" };
+            print!(
+                "{form:<8} W={w:<2} {:<8}",
+                if ragged { "ragged" } else { "1316" }
             );
+            for lv in gf256::supported_levels() {
+                assert!(gf256::set_level(lv));
+                let c0 = ctr.now();
+                for _ in 0..CALLS {
+                    let dst = black_box(&mut dst[..1316]);
+                    if copy {
+                        gf256::mul_sum_copy(dst, &srcs, black_box(&cs));
+                    } else {
+                        gf256::mul_sum_add(dst, &srcs, black_box(&cs));
+                    }
+                }
+                let c1 = ctr.now();
+                // A virtual machine's counters can be taken away; a zero from
+                // one that does not run would read as a pass.
+                assert!(c1.1 > c0.1, "the counters stand still: run it again");
+                assert!(
+                    lv != Level::Gfni512 || c1.0 > c0.0,
+                    "512-bit micro-ops are not being counted"
+                );
+                let per = |n: u64| n as f64 / CALLS as f64;
+                print!(
+                    " | {} {:.2} of {:.0} ins",
+                    lv.name(),
+                    per(c1.0 - c0.0),
+                    per(c1.1 - c0.1)
+                );
+            }
+            println!();
         }
     }
 }
@@ -576,6 +642,7 @@ fn main() {
         "align" => align(&filter),
         "idle" => idle(),
         "mix" => mix(),
-        other => eprintln!("unknown mode {other}: count, align, idle or mix"),
+        "width" => width(),
+        other => eprintln!("unknown mode {other}: count, align, idle, mix or width"),
     }
 }
