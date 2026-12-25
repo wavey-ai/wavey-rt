@@ -1098,6 +1098,10 @@ mod guard;
 use guard::{Budget, Kind, ReplayGuard};
 pub use guard::{Arrival, SessionLimits};
 
+/// Pending equations that are not worth looking for the packets missing
+/// around them. Streams on links that lose a tenth rarely have more.
+const FEW_PENDING: u32 = 32;
+
 /// Complete sans-I/O `wavey-rt` session.
 pub struct Session {
     cfg: SessionConfig,
@@ -3199,33 +3203,31 @@ impl Session {
         if !seq_lt(self.rcv_contig, end) {
             return true; // Nothing is missing: the decoder only looks.
         }
-        let mut pending = self.fec_dec.active_pivots() as u32;
-        let (mut missing, mut long) = (0, 0);
-        if pending != 0 {
-            missing = self.missing_in(rh.win_base, rh.win_len.into());
-            if missing == 0 {
-                return true;
-            }
-            let (held, most) = (self.fec_dec.heap_bytes(), self.cfg.limits.decoder_bytes);
-            if held > most as usize {
-                self.fec_dec = FecDecoder::new();
-                self.fec_dec.warm_up();
-                pending = 0;
-            } else {
-                // 128 KiB are 64 terms for each of 256 equations.
-                long = (held.saturating_sub(most as usize / 2) >> 17) as u32;
-            }
-        }
-        self.decoder_long = long;
-        let mut rows = u32::from(rh.win_len).div_ceil(4);
-        if pending == 0 {
+        let pending = self.fec_dec.active_pivots() as u32;
+        if pending == 0 || seq_lt(self.decoder_end, end) {
             self.decoder_end = end;
-        } else {
-            rows += self.rows_about(rh.win_base, missing, pending, missing.min(pending));
-            if seq_lt(self.decoder_end, end) {
-                self.decoder_end = end;
-            }
         }
+        let here = u32::from(rh.win_len).div_ceil(4);
+        if pending <= FEW_PENDING {
+            // As good a bound as any, for less than it takes to look.
+            self.decoder_long = 0;
+            let rows = 2 * pending * u32::from(rh.win_len).div_ceil(64);
+            return self.take_rows(now_us, here + rows);
+        }
+        let missing = self.missing_in(rh.win_base, rh.win_len.into());
+        if missing == 0 {
+            return true;
+        }
+        let (held, most) = (self.fec_dec.heap_bytes(), self.cfg.limits.decoder_bytes);
+        if held > most as usize {
+            self.fec_dec = FecDecoder::new();
+            self.fec_dec.warm_up();
+            self.decoder_end = end;
+            return self.take_rows(now_us, here);
+        }
+        // 128 KiB are 64 terms for each of 256 equations.
+        self.decoder_long = (held.saturating_sub(most as usize / 2) >> 17) as u32;
+        let rows = here + self.rows_about(rh.win_base, missing, pending, missing.min(pending));
         self.take_rows(now_us, rows)
     }
 
@@ -3275,8 +3277,7 @@ impl Session {
             return true;
         }
         let pending = self.fec_dec.active_pivots() as u32;
-        // A few are not worth looking for the others.
-        let rows = if pending <= 32 {
+        let rows = if pending <= FEW_PENDING {
             pending * (1 + self.decoder_long)
         } else {
             self.rows_about(seq, 1, pending, 0)
