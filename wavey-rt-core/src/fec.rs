@@ -661,6 +661,13 @@ impl FecDecoder {
         self.reduce_and_solve(seed, symbol, present, on_recovered)
     }
 
+    /// Counts a repair whose whole window the caller found present, which
+    /// [`on_repair`](Self::on_repair) would have found out packet by packet.
+    #[inline]
+    pub(crate) fn note_redundant_repair(&mut self) {
+        self.redundant_repairs += 1;
+    }
+
     /// Second half of [`on_repair`](Self::on_repair), for a repair that covers
     /// at least one missing packet: subtracts the present sources from the
     /// symbol and recovers (one missing) or stores the equation (several).

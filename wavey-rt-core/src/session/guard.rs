@@ -63,20 +63,11 @@ pub struct SessionLimits {
     /// send window of the largest preset; up to 890 in one millisecond were
     /// seen.
     pub nak_lookups_burst: u32,
-    /// Chunks of receive memory (64 packets, 92 KiB each) a session may use
-    /// however few packets are in them. Default 8. With
-    /// [`packets_per_chunk`](Self::packets_per_chunk) as it is, streams were
-    /// seen to need 5.
-    pub sparse_chunks: u32,
-    /// Beyond those, the packets that must be held for each chunk on
-    /// average. A packet that would need another chunk before that is
-    /// dropped and counted in `out_of_window`. Default 16, a quarter of a
-    /// full chunk: enough for a window with three packets in four missing.
-    pub packets_per_chunk: u32,
     /// Receive memory that was not needed for this long is freed (µs), at
-    /// the latest after twice the time. Default 5 s, so that the memory a
+    /// the latest after three times that. Default 5 s, so that the memory a
     /// large key frame takes is still there for the next one. `u64::MAX`
-    /// keeps it for good.
+    /// keeps it for good. The sessions of a thread share that memory, so the
+    /// shortest time among them applies.
     pub memory_hold_us: u64,
 }
 
@@ -90,8 +81,6 @@ impl Default for SessionLimits {
             decoder_bytes: 3 << 20,
             nak_lookups_per_ms: 2_048,
             nak_lookups_burst: 32_768,
-            sparse_chunks: 8,
-            packets_per_chunk: 16,
             memory_hold_us: 5_000_000,
         }
     }

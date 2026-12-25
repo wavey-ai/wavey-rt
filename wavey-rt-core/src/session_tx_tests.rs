@@ -281,48 +281,6 @@ fn full_ring_refuses_then_reclaims_by_age() {
 }
 
 #[test]
-fn slab_ring_builds_its_tables_on_first_write_only() {
-    let mut slab = SlabRing::new(1024);
-    assert!(slab.chunks.is_empty() && slab.live.is_empty() && slab.pool.capacity() == 0);
-    // Releasing or clearing an untouched slab is a no-op.
-    slab.release(700);
-    slab.clear_all();
-    assert!(slab.chunks.is_empty());
-    slab.write(700, &[9, 8, 7], false);
-    assert_eq!(slab.chunks.len(), 16);
-    assert_eq!(slab.slice(700, 3), &[9, 8, 7]);
-    slab.prepare_slot_mut(701, 2)
-        .unwrap()
-        .copy_from_slice(&[1, 2]);
-    slab.mark_live(701);
-    assert_eq!(slab.live[700 >> 6], 2);
-    slab.release(700);
-    assert!(!slab.chunks[700 >> 6].is_empty());
-    slab.release(701);
-    assert!(slab.chunks[700 >> 6].is_empty() && slab.pool.len() == 1);
-
-    // Room for an empty packet needs no chunk, so there is none to give back;
-    // room for another is given back unless a packet is in the chunk.
-    for len in [0, 5] {
-        assert_eq!(slab.prepare_slot_mut(704, len).unwrap().len(), len);
-        slab.unprepare(704);
-        assert_eq!((slab.in_use, slab.packets, slab.pool.len()), (0, 0, 1));
-    }
-    slab.write(705, &[1], false);
-    slab.prepare_slot_mut(706, 5).unwrap();
-    slab.unprepare(706);
-    assert_eq!((slab.in_use, slab.packets, slab.slice(705, 1)), (1, 1, &[1][..]));
-
-    // `prepare_slot_mut` and `prealloc` build the tables as well.
-    let mut b = SlabRing::new(64);
-    b.prepare_slot_mut(3, 4).unwrap().fill(1);
-    assert_eq!(b.chunks.len(), 1);
-    let mut c = SlabRing::new(256);
-    c.prealloc(8);
-    assert_eq!((c.chunks.len(), c.pool.len()), (4, 4));
-}
-
-#[test]
 fn directions_are_built_on_first_use() {
     let mut s = Session::new(clear_cfg(1024));
     s.warm_up();
@@ -775,7 +733,7 @@ fn has_tx_work_follows_queues_unsent_data_and_the_open_tail() {
     drain(&mut s, 1_000);
     // Everything is on the wire but unacknowledged: only the tail probe is
     // left, and it must keep the session visible or the probe never fires.
-    assert!(s.ctrl_queue.is_empty() && s.snd_rexmit.is_empty());
+    assert!(!s.has_ctrl() && s.snd_rexmit.is_empty());
     assert_eq!(s.snd_next_new, s.snd_next_seq);
     assert!(s.has_tx_work(), "open tail");
     let due = s.snd_tail_probe_due_us().expect("tail probe armed");
@@ -799,7 +757,7 @@ fn has_tx_work_follows_queues_unsent_data_and_the_open_tail() {
     // A queued control packet (here the RTT sync a timer emits) counts.
     s.rtt_sync_pending = true;
     s.on_timer(due + 3_000_000);
-    assert!(!s.ctrl_queue.is_empty() && s.has_tx_work());
+    assert!(s.has_ctrl() && s.has_tx_work());
     assert!(s.poll_transmit(due + 3_000_000, &mut out).is_some());
     assert!(!s.has_tx_work());
 }

@@ -14,8 +14,8 @@ use std::net::SocketAddr;
 use wavey_rt_core::fec::{encode_repair, MAX_SYMBOL_LEN};
 use wavey_rt_core::wire::{CommonHeader, PacketType, COMMON_HDR_LEN};
 use wavey_rt_core::{
-    Arrival, DeliveredPacket, FecMode, Priority, Session, SessionConfig, SessionCrypto, SessionLimits,
-    SourceMeta,
+    Arrival, DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig,
+    SessionCrypto, SessionLimits, SourceMeta,
 };
 
 #[global_allocator]
@@ -606,9 +606,9 @@ fn a_forged_packet_leaves_no_memory_behind() {
     );
 }
 
-/// One small packet for each 64 sequence numbers: authentic, but far fewer
-/// bytes than the 92 KiB of receive memory each would take. What the session
-/// holds stays small, and it goes on working.
+/// One small packet for each 64 sequence numbers, authentic: what the session
+/// holds follows the bytes that arrived, not the numbers they span, and it
+/// goes on working.
 #[test]
 fn sparse_packets_do_not_hold_megabytes() {
     let (mut rx, k) = session(SessionConfig::default());
@@ -636,6 +636,34 @@ fn sparse_packets_do_not_hold_megabytes() {
     assert!(got >= 1_800, "{got} of 2,000 packets after the gaps");
 }
 
+/// Payloads lie in pages in the order they came, and a page is held while one
+/// packet in it is. A peer that puts one from far ahead into each keeps all
+/// the others there as well, but no more than a window of them.
+#[test]
+fn a_packet_from_far_ahead_in_each_page_does_not_hold_everything() {
+    for (len, apart, most) in [(1_200usize, 44u32, 12_000_000), (1, 63, 1_200_000)] {
+        let (mut rx, k) = session(SessionConfig {
+            delivery_mode: DeliveryMode::Immediate,
+            ..SessionConfig::default()
+        });
+        let (before, mut held, mut got) = (live(), 0, 0);
+        for i in 0..24_000u32 {
+            let t = 1_000 + u64::from(i);
+            let ahead = (i % apart == apart - 1).then_some(i + 8_100);
+            for seq in [Some(i), ahead].into_iter().flatten() {
+                rx.on_datagram(t, &mut source(seq, t as u32, &vec![1; len], &k));
+            }
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {
+                got += 1;
+            }
+            held = held.max(live() - before);
+        }
+        println!("{len} B: at most {held} bytes held");
+        assert_eq!(got, 24_000, "{len} B");
+        assert!(held <= most, "{held} bytes held, payloads of {len} B");
+    }
+}
+
 /// Memory a burst took comes back: while the stream goes on at a lower rate,
 /// and when it stops.
 #[test]
@@ -644,12 +672,12 @@ fn receive_memory_is_given_back() {
         let (mut rx, k) = session(SessionConfig::default());
         let before = live();
         let mut t = 1_000u64;
-        // 4,000 packets at once: 5.9 MB.
+        // 4,000 packets at once: 4.8 MB of payload.
         for seq in 0..4_000 {
             rx.on_datagram(t, &mut source(seq, t as u32, &[1; 1_200], &k));
         }
         let peak = live() - before;
-        assert!(peak > 5_000_000, "{peak}");
+        assert!(peak > 4_500_000, "{peak}");
         // As an engine does: timers when they are due, media when it is.
         let end = t + 30_000_000;
         let mut seq = 4_000;
@@ -685,7 +713,7 @@ fn receive_memory_is_given_back() {
 fn memory_taken_in_advance_is_kept() {
     let (mut rx, k) = session(SessionConfig::default());
     rx.prealloc_rx();
-    // Of the four chunks one may hold packets of the burst before.
+    // Some of it may still hold packets of the burst before.
     let mut dgrams: Vec<Vec<u8>> = (0..256)
         .map(|seq| source(seq, 1_000, &[1; 1_200], &k))
         .collect();
@@ -735,7 +763,9 @@ fn a_steady_stream_does_not_allocate() {
             while rx.poll_transmit(t, &mut buf).is_some() {}
             while rx.recv_packet_with(t, |_, _| ()).is_some() {}
         }
-        if ts > 9_000_000 {
+        // Until then a group may still take a page more than those before,
+        // as its frames begin elsewhere in one.
+        if ts > 21_000_000 {
             late += alloc_calls() - before;
         }
     }
