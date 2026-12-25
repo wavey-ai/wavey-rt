@@ -23,6 +23,7 @@ use crate::fanout_bench::{OtherWait, ShardCtx, ShardOut, SocketShard, TaskWaker}
 use std::cell::RefCell;
 use std::future::poll_fn;
 use std::io;
+use std::net::UdpSocket;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -48,8 +49,7 @@ async fn shard_loop(cx: ShardCtx, wake: TaskWaker) -> ShardOut {
     let mut wakers: Vec<Waker> = Vec::new();
     let waker = |k| Waker::from(Arc::new(Source { k, shard: this.clone() }));
     let mut shard = SocketShard::open(cx, |k, sock| {
-        // SAFETY: the `AsyncFd` owns the socket and nothing replaces it.
-        let sock = unsafe { AsyncFd::register_with_interest(sock, Interest::READABLE) }.expect("register");
+        let sock = watch(sock).expect("register");
         wakers.push(waker(k));
         arm(&sock, &wakers[k]);
         sock
@@ -78,6 +78,22 @@ async fn shard_loop(cx: ShardCtx, wake: TaskWaker) -> ShardOut {
         shard.turn(ready.drain(..).filter(|&k| k != timer_k));
     }
     shard.close(turns + timer.sets)
+}
+
+/// Has tokio tell when `sock` can be read, and when it holds an error. epoll
+/// names both, and server-mio reads the socket for either, which takes the
+/// error off it. tokio wakes a reader for data only, so a refused datagram
+/// would fail the next send; with this option the kernel reports an error as
+/// urgent data too, and that counts as readable.
+fn watch(sock: UdpSocket) -> io::Result<AsyncFd<UdpSocket>> {
+    let on: libc::c_int = 1;
+    // SAFETY: a live socket, and an `int` of the size given.
+    let rc = unsafe { libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SELECT_ERR_QUEUE, (&raw const on).cast(), size_of_val(&on) as _) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the `AsyncFd` owns the socket and nothing replaces it.
+    Ok(unsafe { AsyncFd::register_with_interest(sock, Interest::READABLE | Interest::PRIORITY) }?)
 }
 
 /// Until something wakes this task: a source, or a thread with work for it.
@@ -263,6 +279,31 @@ mod tests {
             assert_eq!(READY.take(), [7]);
             assert!(t.elapsed() >= Duration::from_millis(20));
             assert_eq!(timer.sets, 1);
+        });
+    }
+
+    /// A viewer that was not there yet, or has left: the refusal wakes the
+    /// shard, whose read takes it, and the next send goes out.
+    #[test]
+    fn a_refused_datagram_costs_no_later_send() {
+        on_tokio(async |this| {
+            let gone = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sock.set_nonblocking(true).unwrap();
+            sock.connect(gone).unwrap();
+            let (sock, waker) = (watch(sock).unwrap(), Waker::from(Arc::new(Source { k: 3, shard: this.clone() })));
+            arm(&sock, &waker);
+            let mut timer = Timer::new(Waker::from(Arc::new(Source { k: 7, shard: this }))).unwrap();
+            for i in 1..=3 {
+                timer.set(i, 2_000_000);
+                sock.get_ref().send(b"x").unwrap();
+                woken().await;
+                assert_eq!(READY.take(), [3], "not the deadline");
+                arm(&sock, &waker);
+                let read = |b: &mut [u8]| sock.get_ref().recv(b).unwrap_err().kind();
+                assert_eq!(read(&mut [0; 8]), io::ErrorKind::ConnectionRefused);
+                assert_eq!(read(&mut [0; 8]), io::ErrorKind::WouldBlock);
+            }
         });
     }
 
