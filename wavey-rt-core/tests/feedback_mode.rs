@@ -10,6 +10,9 @@ use wavey_rt_core::wire::{CommonHeader, FeedbackView, PacketType, COMMON_HDR_LEN
 use wavey_rt_core::{FecMode, FeedbackMode, Priority, Session, SessionConfig};
 use wiresim::{simulate, Rng, SimCase};
 
+/// When it left, the acknowledged sequence, the packets asked for.
+type Report = (u64, u32, Vec<(u32, u32)>);
+
 const MODES: [FeedbackMode; 2] = [FeedbackMode::Steady, FeedbackMode::OnChange];
 /// Every report leaves this long after what it acknowledges, at most.
 const REPORT_US: u64 = 10_000;
@@ -50,7 +53,7 @@ fn report(d: &[u8]) -> Option<(u32, Vec<(u32, u32)>)> {
 
 /// Runs `rx` from `now` up to `until`, waking it when it asks to be, and
 /// returns its reports with the times they left.
-fn run(rx: &mut Session, mut now: u64, until: u64) -> Vec<(u64, u32, Vec<(u32, u32)>)> {
+fn run(rx: &mut Session, mut now: u64, until: u64) -> Vec<Report> {
     let mut out = Vec::new();
     loop {
         rx.on_timer(now);
@@ -183,7 +186,7 @@ fn losses_are_reported_alike_and_packets_acknowledged_in_time() {
             }
             reports
         });
-        let asks = |r: &[(u64, u32, Vec<(u32, u32)>)]| -> Vec<(u64, Vec<(u32, u32)>)> {
+        let asks = |r: &[Report]| -> Vec<(u64, Vec<(u32, u32)>)> {
             r.iter()
                 .filter(|r| !r.2.is_empty())
                 .map(|r| (r.0, r.2.clone()))
