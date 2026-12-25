@@ -52,6 +52,8 @@ const CTRL_BUF_CAP: usize = COMMON_HDR_LEN + 28 + MAX_FEEDBACK_NAKS * 8 + AEAD_T
 const FAST_FEEDBACK_PKTS: u32 = 64;
 /// Frame tail grace period before declaring trailing fragments missing (µs).
 const TAIL_GRACE_US: u64 = 4_000;
+/// A reported loss below this counts as none.
+const NO_LOSS_PPM: u32 = 1_000;
 /// Minimum re-NAK interval (µs).
 const MIN_RENAK_US: u64 = 4_000;
 /// Maximum pending proactive/reactive repairs queued.
@@ -972,6 +974,8 @@ use holes::{DueKeys, HoleTab};
 mod guard;
 use guard::{Budget, Kind, ReplayGuard};
 pub use guard::{Arrival, SessionLimits};
+mod change;
+use change::Doubt;
 mod report;
 pub use report::FeedbackMode;
 use report::Reported;
@@ -1258,6 +1262,10 @@ pub struct Session {
     /// When the packets counted in `snd_aged` last left, for RTT echoes that
     /// may still name them.
     snd_echo_memo: EchoMemo,
+    /// When packets first left that a tail-loss probe has repeated since.
+    snd_probed: EchoMemo,
+    /// Whether the proactive repairs are of use.
+    snd_doubt: Doubt,
     /// Reusable scratch list for NAK processing inside `on_feedback`.
     eligible_scratch: Vec<(u32, Priority, bool, i64)>,
 }
@@ -1300,6 +1308,8 @@ impl Session {
             snd_reclaim_at_us: 0,
             snd_aged: 0,
             snd_echo_memo: EchoMemo::new(),
+            snd_probed: EchoMemo::new(),
+            snd_doubt: Doubt::default(),
             snd_rexmit: VecDeque::new(),
             snd_copies: VecDeque::new(),
             snd_reactive_repairs: VecDeque::new(),
@@ -2164,7 +2174,7 @@ impl Session {
             FecMode::FixedPpm(ppm) => ppm.min(400_000),
             FecMode::Adaptive => {
                 let p = self.peer_loss_ppm.min(1_000_000);
-                if p < 1_000 {
+                if p < NO_LOSS_PPM || self.snd_doubt.without {
                     return 0;
                 }
                 let srtt = self.rtt.srtt_us() as u64;
@@ -2294,7 +2304,10 @@ impl Session {
     #[inline]
     fn maybe_schedule_proactive_fec(&mut self, now_us: u64, last_sent_seq: u32, meta: SourceMeta) {
         let (prio, _) = Priority::from_flags(meta.flags);
-        let rate_ppm = self.target_proactive_fec_ppm(prio);
+        let mut rate_ppm = self.target_proactive_fec_ppm(prio);
+        if self.cfg.fec_mode == FecMode::Adaptive && (rate_ppm != 0 || self.snd_doubt.without) {
+            rate_ppm = self.doubt_repairs(now_us, meta, rate_ppm);
+        }
         if rate_ppm == 0 {
             self.fec_credit = 0;
             return;
@@ -2639,9 +2652,11 @@ impl Session {
                     .snd
                     .get((newest as usize) & self.snd_mask)
                     .filter(|s| s.seq == newest)
-                    .map(SndSlot::priority);
-                if let Some(prio) = probe {
+                    .copied();
+                if let Some(slot) = probe {
+                    let prio = slot.priority();
                     if let Some(res) = self.emit_source(now_us, newest, true, prio, out) {
+                        self.note_probe(slot);
                         self.snd_tail_last_us = now_us;
                         self.snd_tail_probes = self.snd_tail_probes.saturating_add(1);
                         if self.snd_tail_probes >= 8 {
@@ -4024,6 +4039,8 @@ impl Session {
         let echo_seq = fb.echo_ts_us;
         let echo_tx_us = match self.snd.get((echo_seq as usize) & self.snd_mask) {
             Some(slot) if slot.seq == echo_seq && !slot.rexmitted() => slot.last_tx_us,
+            // Repeated by a probe since: only its first copy is ever echoed.
+            _ if !self.snd_probed.is_empty() => self.probed_tx_us(echo_seq),
             Some(_) => 0,
             // Not in the ring: released by age, if the peer was silent that long.
             None if self.snd_echo_memo.is_empty() => 0,
@@ -4047,6 +4064,12 @@ impl Session {
             }
         }
         self.peer_loss_ppm = fb.loss_ppm;
+        if self.snd_doubt.ordinary() != 0 {
+            self.snd_doubt.note_echo(echo_seq);
+            if fb.loss_ppm < NO_LOSS_PPM {
+                self.snd_doubt = Doubt::default();
+            }
+        }
         self.peer_burst_fp8 = fb.burst_fp8;
         self.paths.update_loss(common.path_id, fb.loss_ppm);
 
@@ -4056,6 +4079,9 @@ impl Session {
         // 64-slot occupancy word at a time.
         if self.snd_aged != 0 {
             self.ack_aged(fb.ack_seq);
+        }
+        if !self.snd_probed.is_empty() {
+            self.snd_probed.drop_below(fb.ack_seq);
         }
         if self.tx_used && seq_lt(self.snd_first, fb.ack_seq) {
             let acked = fb
@@ -4097,6 +4123,8 @@ impl Session {
         let mut all_eligible = std::mem::take(&mut self.eligible_scratch);
         all_eligible.clear();
         let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
+        let (ordinary, from_us) = self.doubt_scope();
+        let mut asked = 0;
         for (lo, hi) in fb.naks() {
             let span = hi.wrapping_sub(lo).wrapping_add(1);
             if span == 0 || span > 2048 {
@@ -4134,12 +4162,18 @@ impl Session {
                 let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
                 let prio = s.priority();
                 let repeat = s.rexmitted();
+                let counts = !repeat && u32::from(s.frag_count) <= ordinary;
+                asked += u32::from(counts && s.origin_us >= from_us);
                 // An honest Feedback can carry a NAK together with the copy
                 // of an earlier one, and gets the packet for each. More than
                 // that no receiver asks for.
                 s.name();
                 all_eligible.push((seq, prio, repeat, slack));
             }
+        }
+
+        if asked != 0 {
+            self.note_asked(now_us, asked);
         }
 
         // Partition eligible sequences into tight groups (contiguous or <= 2-pkt
