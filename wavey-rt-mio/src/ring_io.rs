@@ -921,7 +921,7 @@ impl Engine {
                         }
                     }
                     got += n;
-                    if n < batch::RecvBatch::CAP {
+                    if rx.drained() {
                         break;
                     }
                 }

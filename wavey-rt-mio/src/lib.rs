@@ -20,6 +20,10 @@ mod ring_io;
 pub mod uring;
 
 pub use batch::{Ready, WaitStats, Waiter};
+/// The engine's receive batch, for the lab programs in `examples/` that
+/// drive sessions without an engine. Not a stable interface.
+#[doc(hidden)]
+pub use batch::RecvBatch;
 
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
@@ -28,7 +32,7 @@ use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -522,11 +526,46 @@ struct ShardSeat {
     inbox: Receiver<ForwardBatch>,
 }
 
+/// States of [`ShardShared::gro`], in its lowest two bits; the rest counts
+/// the changes, so that each state in time is a value of its own.
+///
+/// Nothing is settled: each engine receives as its configuration says.
+const GRO_OPEN: u32 = 0;
+/// One shard sees datagrams the kernel can make trains of. All sockets take
+/// part: the one the kernel asks whether it may build a train is picked by
+/// the sender's address, not by the connection id that steers the datagrams.
+const GRO_ON: u32 = 1;
+/// Too much of the trains was for other shards. Open again after
+/// [`GRO_RETRY_US`].
+const GRO_OFF: u32 = 2;
+const GRO_STATE: u32 = 3;
+
+/// The group stops taking trains when more than one in this many of the
+/// datagrams that came in trains had to be forwarded to another shard. A
+/// train saves over 1,000 instructions per datagram, so that much forwarding
+/// costs little; but a forwarded datagram waits for a second thread to wake
+/// up, and that must stay the exception.
+const GRO_STRAY_SHARE: u64 = 16;
+/// Datagrams in trains, of all shards together, per such verdict.
+const GRO_WINDOW: u64 = 4_096;
+/// Datagrams in trains after which a shard adds its counts to the group's.
+const GRO_REPORT: u64 = 256;
+/// How long the group then does without trains (as long as a refusal of GSO
+/// is remembered). The way back costs one more window at worst.
+const GRO_RETRY_US: u64 = 60_000_000;
+
 struct ShardShared {
     local_addr: SocketAddr,
     /// The kernel steers (Linux); otherwise every datagram reaches
     /// whichever socket the OS picks and the engines forward.
     kernel: bool,
+    /// What the group decided about `UDP_GRO`: [`GRO_OPEN`], [`GRO_ON`] or
+    /// [`GRO_OFF`]. Every engine follows ([`Engine::follow_gro`]).
+    gro: AtomicU32,
+    /// Since the last verdict: datagrams that came in trains, and in the
+    /// upper half those of them that were for another shard than the one
+    /// that read them.
+    trains: AtomicU64,
     config: EngineConfig,
     mailboxes: Box<[ShardMailbox]>,
     seats: Mutex<Vec<Option<ShardSeat>>>,
@@ -660,6 +699,8 @@ impl ShardGroup {
         Ok(Self(Arc::new(ShardShared {
             local_addr,
             kernel,
+            gro: AtomicU32::new(GRO_OPEN),
+            trains: AtomicU64::new(0),
             config,
             mailboxes: mailboxes.into_boxed_slice(),
             seats: Mutex::new(seats),
@@ -764,6 +805,11 @@ impl ShardGroup {
             forwarded: 0,
             received: 0,
             dropped: 0,
+            strays: 0,
+            gro: GRO_OPEN,
+            gro_retry_at: 0,
+            train_dgrams: 0,
+            train_strays: 0,
         })
     }
 }
@@ -781,9 +827,70 @@ struct ShardLink {
     forwarded: u64,
     received: u64,
     dropped: u64,
+    /// Datagrams of existing sessions among those read for other shards.
+    strays: u64,
+    /// The group's decision ([`ShardShared::gro`]) this shard's socket is in
+    /// line with, and when it opens again if that is [`GRO_OFF`] (on the
+    /// engine's clock).
+    gro: u32,
+    gro_retry_at: u64,
+    /// Not yet added to [`ShardShared::trains`].
+    train_dgrams: u64,
+    train_strays: u64,
 }
 
 impl ShardLink {
+    /// Adds what this shard counted to the group's count when it is worth
+    /// it, and gives the verdict when the group's window is full: if the
+    /// kernel steers datagrams and still more than a few were for other
+    /// shards, it builds trains across shards. Then the whole group stops
+    /// taking trains for a while. (Hellos are not counted among the strays,
+    /// or a burst of joins would end it for everybody.)
+    fn weigh_trains(&mut self) {
+        if self.train_dgrams < GRO_REPORT || !self.group.kernel {
+            return;
+        }
+        let mine = self.train_strays << 32 | self.train_dgrams;
+        self.train_dgrams = 0;
+        self.train_strays = 0;
+        let trains = &self.group.trains;
+        let all = trains.fetch_add(mine, Ordering::Relaxed) + mine;
+        let (strays, dgrams) = (all >> 32, all & u64::from(u32::MAX));
+        // Whoever added last gives the verdict.
+        if dgrams >= GRO_WINDOW
+            && trains
+                .compare_exchange(all, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            && strays * GRO_STRAY_SHARE > dgrams
+            && self.gro & GRO_STATE == GRO_ON
+        {
+            self.decide_gro(self.gro, GRO_OFF);
+        }
+    }
+
+    /// Settles `UDP_GRO` for the group, unless somebody else was first to
+    /// change what was in force (`now`), and wakes every engine if it has
+    /// to follow at once: an idle shard's socket counts too.
+    fn decide_gro(&self, now: u32, state: u32) {
+        let next = (now | GRO_STATE).wrapping_add(1) | state;
+        if self
+            .group
+            .gro
+            .compare_exchange(now, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+            || state == GRO_OPEN
+        {
+            return;
+        }
+        // What was counted before says nothing about what comes now.
+        self.group.trains.store(0, Ordering::Relaxed);
+        for mailbox in &self.group.mailboxes {
+            if let Some(waker) = mailbox.waker.get() {
+                let _ = waker.wake();
+            }
+        }
+    }
+
     /// The shard a datagram must go to, when it is not this one: the
     /// rule of [`batch::attach_conn_id_steering`].
     #[inline]
@@ -801,6 +908,7 @@ impl ShardLink {
     }
 
     fn forward(&mut self, to: usize, from: SocketAddr, data: &[u8]) {
+        self.strays += u64::from(data.get(4..8) != Some(&[0; 4]));
         let b = &mut self.out[to];
         b.items.push((from, b.data.len() as u32, data.len() as u16));
         b.data.extend_from_slice(data);
@@ -1041,6 +1149,39 @@ const HELLO_EXPIRY_US: u64 = 100_000;
 const _: () = assert!(HELLO_LEN + MLKEM768_EK_LEN <= MAX_DATAGRAM_LEN);
 const _: () = assert!(HELLO_LEN + MLKEM768_CT_LEN <= MAX_DATAGRAM_LEN);
 
+/// When an [`Engine`] sets `UDP_GRO` on its socket ([`EngineConfig::gro`]).
+///
+/// What the option costs, measured on Linux 7.3 (for traffic through a
+/// network device; loopback traffic does not pay):
+///
+/// * For each datagram that stays alone, 300 to 700 instructions in the
+///   kernel's network layer.
+/// * About 200 of them are a socket lookup that the kernel makes for every
+///   UDP datagram that reaches the host while any of its sockets has had the
+///   option on, whichever socket the datagram is for. They stay when the
+///   option is turned off again, until that socket is closed.
+/// * The first such socket on a host makes the kernel rewrite some of its
+///   code on every CPU, 0.16 ms on a machine with 64 cores. Closing the last
+///   one does the same, so that dropping the engine takes that much longer:
+///   better not on a thread that serves other engines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UdpGro {
+    /// Never.
+    Off,
+    /// Once datagrams arrive that the kernel can make trains of: runs of one
+    /// length from one sender, as media arrives. A socket that hears many
+    /// small senders keeps it off.
+    ///
+    /// The engine's thread does not wait for the switch: another thread,
+    /// started when the engine is bound (one for all engines of a process,
+    /// asleep until then, gone with the last of them), prepares the memory
+    /// and makes the system call.
+    #[default]
+    Auto,
+    /// From the start: set, and waited for, when the engine is bound.
+    On,
+}
+
 /// Socket and datapath options for [`Engine::bind_with`].
 ///
 /// Build one with `EngineConfig::default()` and change the fields you need;
@@ -1059,6 +1200,22 @@ pub struct EngineConfig {
     /// socket for that minute. A destination that fails for a plain
     /// datagram as well is not counted against GSO.
     pub gso: bool,
+    /// Whether to take trains from the kernel whole (`UDP_GRO`, Linux 5.0+):
+    /// datagrams of one sender that a GSO send or the network card's receive
+    /// path put together cross into the engine in one copy and are taken
+    /// apart here. Every datagram is then handled as if it had come alone,
+    /// and the limits on what one pass reads still count datagrams. Ignored
+    /// where the kernel lacks it. See [`UdpGro`].
+    ///
+    /// In a [`ShardGroup`] one shard that turns it on turns it on for all.
+    /// Where the kernel steers the group's datagrams, trains it builds from
+    /// datagrams for different shards (one peer socket with sessions on
+    /// several of them, through a network card) arrive at one shard and
+    /// take the detour through its forwarding. When that is the case for
+    /// more than one in 16 of the datagrams that arrive in trains (counted
+    /// over 4,096 of them, all shards together), the whole group does
+    /// without GRO for a minute and then tries again.
+    pub gro: UdpGro,
     /// Most new sessions a listener sets up per [`Engine::service`] call.
     /// Further ClientHellos wait in a bounded queue and are taken up on the
     /// following turns, after that turn's media. Default 8; `u32::MAX`
@@ -1172,6 +1329,7 @@ impl Default for EngineConfig {
         Self {
             reuse_port: false,
             gso: true,
+            gro: UdpGro::Auto,
             handshakes_per_turn: 8,
             handshake_budget_us: 250,
             handshake_queue: 1_024,
@@ -1361,6 +1519,12 @@ pub struct EngineStats {
     /// lacks them, when turned off, and for a minute after more hosts
     /// refused trains than the engine tracks one by one.
     pub gso_active: bool,
+    /// Trains of two or more datagrams the kernel delivered whole.
+    pub gro_trains: u64,
+    /// Datagrams that arrived in them (`recv_packets` counts these too).
+    pub gro_segments: u64,
+    /// True while the kernel may deliver trains (see [`EngineConfig::gro`]).
+    pub gro_active: bool,
     /// Listener sessions created from a ClientHello.
     pub hello_accepted: u64,
     /// `service` calls that ended with handshake work left for the next
@@ -1389,7 +1553,8 @@ pub struct EngineStats {
     /// Longest single handshake within such a phase (same clock).
     pub hello_one_max_us: u64,
     /// Datagrams this engine read for another shard of its [`ShardGroup`]
-    /// and handed over (zero while the kernel steers correctly).
+    /// and handed over (while the kernel steers correctly, only the few that
+    /// arrive in a train with another shard's: see [`EngineConfig::gro`]).
     pub shard_forwarded: u64,
     /// Datagrams other shards handed to this engine.
     pub shard_received: u64,
@@ -1645,6 +1810,15 @@ impl Engine {
         let mut sender = Box::new(batch::Sender::new());
         #[cfg(any(target_os = "linux", target_os = "android"))]
         sender.set_gso(gso);
+        let mut rx_batch = Box::new(batch::RecvBatch::new());
+        // A ring-backed engine reads the rest of a long burst with it. The
+        // ring's own receives have no room for trains, so there GRO stays off.
+        match config.gro {
+            _ if ring_mode => false,
+            UdpGro::Off => false,
+            UdpGro::Auto => rx_batch.watch_gro(&sock),
+            UdpGro::On => rx_batch.enable_gro(&sock),
+        };
 
         Ok(Self {
             epoch: Instant::now(),
@@ -1692,8 +1866,7 @@ impl Engine {
             read_again: false,
             rx_ready: true,
             turns: 0,
-            // (A ring-backed engine reads the rest of a long burst with it.)
-            rx_batch: Some(Box::new(batch::RecvBatch::new())),
+            rx_batch: Some(rx_batch),
             // A shard looks into its mailbox on its first turn.
             shard_again: shard.is_some(),
             send_error: None,
@@ -1801,6 +1974,9 @@ impl Engine {
             gso_segments: tx.gso_segments,
             gso_rejects: tx.gso_rejects,
             gso_active: self.sender.gso(),
+            gro_trains: rx.gro_trains,
+            gro_segments: rx.gro_segments,
+            gro_active: self.rx_batch.as_ref().is_some_and(|r| r.gro()),
             wait_syscalls: self.own.as_ref().map_or(0, |o| o.waiter.stats().syscalls),
             ..self.hello_and_shard_stats()
         }
@@ -3314,10 +3490,19 @@ impl Engine {
         // A socket error must not cost the other sessions this pass: it is
         // returned once timers and sends are done.
         let mut failed = None;
-        if self.rx_ready || !self.rx_gated {
+        let shard = self.shard.is_some();
+        if (shard && self.follow_gro(now_us)) || self.rx_ready || !self.rx_gated {
             failed = self.drain_rx(now_us).err();
+            if shard {
+                self.follow_gro(now_us);
+            }
         }
         self.run_pass(now_us)?;
+        // Everything due has left: time to give some memory back, if a burst
+        // took it (`next_timeout` sees to the rest).
+        if let Some(rx) = self.rx_batch.as_mut() {
+            rx.trim();
+        }
         pass_result(failed, &mut self.send_error)
     }
 
@@ -3365,9 +3550,54 @@ impl Engine {
         Ok(())
     }
 
-    /// One receive call per readable burst: it is repeated only while
-    /// batches come back full (Linux `recvmmsg(64)`; one datagram per call
-    /// elsewhere), up to `MAX_READ_PER_PASS` datagrams.
+    /// Brings this shard's socket in line with what its group decided about
+    /// `UDP_GRO`, or tells the group what this shard found. True when the
+    /// socket must be read first: GRO goes off only while nothing is queued.
+    /// (An engine that never asked for trains keeps its socket as it is.)
+    fn follow_gro(&mut self, now_us: u64) -> bool {
+        let (Some(link), Some(rx)) = (self.shard.as_mut(), self.rx_batch.as_mut()) else {
+            return false;
+        };
+        rx.advance(&self.sock);
+        let decided = link.group.gro.load(Ordering::Relaxed);
+        let new = decided != link.gro;
+        match decided & GRO_STATE {
+            GRO_OFF if new => {
+                if !rx.try_disable_gro(&self.sock) {
+                    return true;
+                }
+                link.gro_retry_at = now_us.saturating_add(GRO_RETRY_US);
+            }
+            // (The next turn follows. Idle shards need not hear of it.)
+            GRO_OFF if now_us >= link.gro_retry_at => link.decide_gro(decided, GRO_OPEN),
+            GRO_OPEN => {
+                if new {
+                    rx.resume_gro(&self.sock);
+                }
+                if rx.gro() {
+                    link.decide_gro(decided, GRO_ON);
+                }
+            }
+            GRO_ON if new => {
+                // Woken once more when there is room for trains.
+                let waker = link.group.mailboxes[link.index as usize].waker.get();
+                rx.enable_gro_soon(&self.sock, waker);
+            }
+            _ => {}
+        }
+        if new {
+            link.gro = decided;
+            link.train_dgrams = 0;
+            link.train_strays = 0;
+        }
+        false
+    }
+
+    /// One receive call per readable burst: it is repeated only while the
+    /// kernel fills every message offered (Linux `recvmmsg`; one datagram
+    /// per call elsewhere), until `MAX_READ_PER_PASS` datagrams were read;
+    /// each one of a train counts. What the last trains hold beyond that is
+    /// kept for the next pass, like what is left in the socket.
     fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
         let Some(mut rx) = self.rx_batch.take() else {
             return Ok(());
@@ -3375,6 +3605,7 @@ impl Engine {
         let mut total = 0usize;
         let mut drained = false;
         let mut res = Ok(());
+        let in_trains = rx.stats.gro_segments;
         while total < MAX_READ_PER_PASS {
             match rx.fill(&self.sock) {
                 Ok(0) => {
@@ -3382,13 +3613,19 @@ impl Engine {
                     break;
                 }
                 Ok(n) => {
+                    let strays = self.shard.as_ref().map_or(0, |l| l.strays);
                     for i in 0..n {
                         if let Some((from, slice)) = rx.item_mut(i) {
                             self.handle_incoming_dgram(now_us, from, slice);
                         }
                     }
+                    if rx.has_trains() {
+                        if let Some(link) = self.shard.as_mut() {
+                            link.train_strays += link.strays - strays;
+                        }
+                    }
                     total += n;
-                    if n < batch::RecvBatch::CAP {
+                    if rx.drained() {
                         drained = true;
                         break;
                     }
@@ -3403,12 +3640,14 @@ impl Engine {
         // the socket stays marked readable until a read comes back short.
         self.rx_ready = !drained;
         self.read_again = !drained && res.is_ok();
-        self.rx_batch = Some(rx);
         if let Some(link) = self.shard.as_mut() {
             if link.dirty {
                 link.post_all();
             }
+            link.train_dgrams += rx.stats.gro_segments - in_trains;
+            link.weigh_trains();
         }
+        self.rx_batch = Some(rx);
         res
     }
 
@@ -3491,6 +3730,7 @@ impl Engine {
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
         if self.read_again
             || self.shard_again
+            || self.rx_batch.as_ref().is_some_and(|rx| rx.oversized())
             || self.hello_poll_again
             || !self.hello_fifo.is_empty()
             || !self.hello_done.is_empty()

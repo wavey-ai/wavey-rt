@@ -27,30 +27,30 @@ fn session_cfg() -> SessionConfig {
     }
 }
 
-/// A shard group whose engines all live on one poll (the tests drive every
-/// shard from one thread; the queues and wakers are the same as across
-/// threads).
+/// A shard group whose engines have a poll each, as they do on threads of
+/// their own (the tests drive every shard from one thread; the queues and
+/// wakers are the same). A poll can have one waker.
 struct Shards {
     group: ShardGroup,
-    _poll: Poll,
+    _polls: Vec<Poll>,
     engines: Vec<Engine>,
 }
 
 fn shards(count: usize, cfg: &EngineConfig) -> Shards {
     let group = ShardGroup::bind(any(), count, cfg).unwrap();
-    let poll = Poll::new().unwrap();
-    let engines = (0..count)
+    let (polls, engines) = (0..count)
         .map(|i| {
+            let poll = Poll::new().unwrap();
             let waker = Arc::new(Waker::new(poll.registry(), Token(1_000 + i)).unwrap());
             let mut e = group.engine(i, poll.registry(), Token(i), waker).unwrap();
             e.set_listen_config(session_cfg());
             assert_eq!(e.shard(), Some((i, count)));
-            e
+            (poll, e)
         })
-        .collect();
+        .unzip();
     Shards {
         group,
-        _poll: poll,
+        _polls: polls,
         engines,
     }
 }
@@ -368,10 +368,10 @@ fn connection_ids_are_partitioned_per_shard() {
     for count in [1usize, 2, 3, 7, 64] {
         let group = ShardGroup::bind(any(), count, &EngineConfig::default()).unwrap();
         assert_eq!(group.count(), count);
-        let poll = Poll::new().unwrap();
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let mut seen = HashSet::new();
         for index in [0, count / 2, count - 1] {
+            let poll = Poll::new().unwrap();
             let waker = Arc::new(Waker::new(poll.registry(), Token(900 + index)).unwrap());
             let Ok(mut e) = group.engine(index, poll.registry(), Token(index), waker.clone())
             else {
