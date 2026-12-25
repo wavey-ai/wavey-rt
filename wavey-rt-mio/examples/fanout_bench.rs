@@ -1895,6 +1895,9 @@ pub(crate) struct SocketShard<S> {
     /// How long the feedback of the next turn may have lain in the sockets
     /// because the shard slept on (µs; `--feedback-wait-us`).
     waited_us: u64,
+    /// The time that the last [`next_wait_us`](Self::next_wait_us) counts
+    /// from, on the run's clock (µs).
+    asked_us: u64,
 }
 
 impl<S: std::os::fd::AsRawFd> SocketShard<S> {
@@ -1904,18 +1907,19 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
         let hold = cx.opts.hold;
         let st = ShardState::new(std::mem::take(&mut cx.viewers), &cx.opts);
         let socks = st.specs.iter().enumerate().map(|(k, v)| watch(k, bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER))).collect();
-        Self { cx, st, socks, flusher: GsoFlusher::holding(hold), rxm: RxMulti::new(), next_sweep_us: SWEEP_US, fan_us: Vec::new(), cpu_start, waited_us: 0 }
+        Self { cx, st, socks, flusher: GsoFlusher::holding(hold), rxm: RxMulti::new(), next_sweep_us: SWEEP_US, fan_us: Vec::new(), cpu_start, waited_us: 0, asked_us: 0 }
     }
 
     /// How long the shard may wait before its next turn (µs; 0: look for
     /// what is ready, do not wait). `None`: the run is over.
     #[inline]
     pub(crate) fn next_wait_us(&mut self) -> Option<u64> {
-        let Self { cx, st, next_sweep_us, .. } = self;
+        let Self { cx, st, next_sweep_us, asked_us, .. } = self;
         let now_us = cx.t0.elapsed().as_micros() as u64;
         if now_us >= cx.end_us || cx.stop.load(Ordering::Relaxed) {
             return None;
         }
+        *asked_us = now_us;
         let mut wait_us = st.wait_us(now_us, *next_sweep_us);
         if wait_us > 0 {
             // About to sleep: say so, then look once more (see ShardWake).
@@ -2113,7 +2117,9 @@ fn shard_mio(cx: ShardCtx, ShardPoll { all: mut poll, mut gate }: ShardPoll) -> 
             }
             shard.waited_us = t0.elapsed().as_micros() as u64 - from_us;
         }
-        let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
+        // (Counted from the clock reading that `wait_us` was worked out with.)
+        let now = t0 + Duration::from_micros(shard.asked_us);
+        let _ = waiter.wait_until(&mut poll, now, Some(now + Duration::from_micros(wait_us)));
         let before = shard.rxm.dgrams;
         let now_us = t0.elapsed().as_micros() as u64;
         shard.turn(waiter.iter().filter(|ev| ev.token != WAKE_TOKEN).map(|ev| ev.token.0 - 1));
