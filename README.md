@@ -457,6 +457,9 @@ See the [transport review and measurements](docs/real-world-tests/evidence/2026-
 # Run all unit, SIMD, netsim, loopback, and global-mesh tests
 cargo test --release --workspace
 
+# Build a program with a profile: a fan-out server then takes about 12% less CPU (docs/build-flags.md)
+rustup component add llvm-tools && scripts/pgo.sh --example fanout_bench
+
 # Run the 12-case 4K sans-I/O netsim parity benchmark
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p wavey-rt-core --example netsim_bench
 

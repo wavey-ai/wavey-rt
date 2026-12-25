@@ -87,7 +87,9 @@
 //! is something else: the units of one crate still get thin LTO.) And built for
 //! `znver3`, which cannot run it, the AVX-512 open moves 64 bytes of the
 //! received ciphertext over the stack: no secret, but they can lie across two
-//! pages. About any other build only the test can tell. Run both scripts when
+//! pages. With a profile (`-Cprofile-use`) it holds only together with
+//! `-Cllvm-args=-disable-preinline`: `scripts/pgo.sh` builds like that and
+//! looks. About any other build only the test can tell. Run both scripts when
 //! the compiler changes.
 //!
 //! # GHASH arithmetic
