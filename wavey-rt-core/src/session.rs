@@ -1437,22 +1437,25 @@ impl Session {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn ensure_rcv_init(&mut self) {
+        if self.rcv_ring.is_empty() {
+            self.init_rcv();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_rcv(&mut self) {
         // First media datagram of a session that was not preallocated: take
-        // the loss-recovery scratch now, not at the first loss. (The same
-        // condition as below, so the usual path still tests it once.)
-        if self.rcv_ring.is_empty() {
-            self.reserve_rcv_scratch();
-        }
-        if self.rcv_ring.is_empty() {
-            // Zeroed, untouched memory: pages become resident as sequence
-            // numbers reach them, not at the first packet.
-            self.rcv_ring = rcv_slot::zeroed_ring(self.ring_slots);
-            // The FEC credit table: capacity only (never zero-filled), so the
-            // first recovery does not call the allocator.
-            self.reserve_fec_detected();
-        }
+        // the loss-recovery scratch now, not at the first loss.
+        self.reserve_rcv_scratch();
+        // Zeroed, untouched memory: pages become resident as sequence
+        // numbers reach them, not at the first packet.
+        self.rcv_ring = rcv_slot::zeroed_ring(self.ring_slots);
+        // The FEC credit table: capacity only (never zero-filled), so the
+        // first recovery does not call the allocator.
+        self.reserve_fec_detected();
     }
 
     /// Capacity for one FEC credit entry per ring slot, taken once and never
