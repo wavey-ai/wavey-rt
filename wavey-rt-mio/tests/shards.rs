@@ -28,8 +28,9 @@ fn session_cfg() -> SessionConfig {
 }
 
 /// A shard group whose engines all live on one poll (the tests drive every
-/// shard from one thread; the queues and wakers are the same as across
-/// threads).
+/// shard from one thread; the queues are the same as across threads). They
+/// share the poll's waker: mio allows one per poll, and asserts it in debug
+/// builds.
 struct Shards {
     group: ShardGroup,
     _poll: Poll,
@@ -39,9 +40,10 @@ struct Shards {
 fn shards(count: usize, cfg: &EngineConfig) -> Shards {
     let group = ShardGroup::bind(any(), count, cfg).unwrap();
     let poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), Token(1_000)).unwrap());
     let engines = (0..count)
         .map(|i| {
-            let waker = Arc::new(Waker::new(poll.registry(), Token(1_000 + i)).unwrap());
+            let waker = Arc::clone(&waker);
             let mut e = group.engine(i, poll.registry(), Token(i), waker).unwrap();
             e.set_listen_config(session_cfg());
             assert_eq!(e.shard(), Some((i, count)));
@@ -371,8 +373,8 @@ fn connection_ids_are_partitioned_per_shard() {
         let poll = Poll::new().unwrap();
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let mut seen = HashSet::new();
+        let waker = Arc::new(Waker::new(poll.registry(), Token(900)).unwrap());
         for index in [0, count / 2, count - 1] {
-            let waker = Arc::new(Waker::new(poll.registry(), Token(900 + index)).unwrap());
             let Ok(mut e) = group.engine(index, poll.registry(), Token(index), waker.clone())
             else {
                 continue; // the same index twice when count is small
@@ -400,7 +402,7 @@ fn connection_ids_are_partitioned_per_shard() {
                 assert!(e.stats(id).is_some());
             }
             // A second engine for the same shard is refused.
-            assert!(group.engine(index, poll.registry(), Token(index), waker).is_err());
+            assert!(group.engine(index, poll.registry(), Token(index), waker.clone()).is_err());
         }
     }
     assert!(ShardGroup::bind(any(), 0, &EngineConfig::default()).is_err());
