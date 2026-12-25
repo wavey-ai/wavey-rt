@@ -33,7 +33,7 @@ gf256-simd = { version = "0.1.0", path = "../third_party/gf256-simd" }
 # Pinned: the crate is 0.0.x and pins its own sub-crates exactly.
 libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 subtle = "2"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 # 1.4.1: first release with `Zeroize for [MaybeUninit<_>]` (the AEAD key wipe).
 zeroize = "1.4.1"
 
