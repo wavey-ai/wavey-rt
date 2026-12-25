@@ -22,10 +22,7 @@ use wavey_rt_core::{
 };
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::uring;
-use wavey_rt_mio::{poll_deadline, WaitStats, Waiter};
-
-#[path = "steal/server.rs"]
-mod steal;
+use wavey_rt_mio::{poll_deadline, Waiter};
 
 const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
 const SOCK_BUF_VIEWER: usize = 128 * 1024;
@@ -1490,28 +1487,11 @@ struct ShardOut {
     rx_unknown: u64,
     /// server-uring: `io_uring_enter` calls that failed (see `RingHealth`).
     ring_errors: u64,
-    /// Packets this thread sent. With `--shard-mode steal` not those of its
-    /// own viewers, so not `wire_pkts`.
-    worker_pkts: u64,
-    /// `--shard-mode steal`: turns of other threads' chunks.
-    steals: u64,
     /// `--serve-stats 1`: µs from ingest to the last viewer of each batch
     /// whose last viewer this thread served.
     fan_us: Vec<u32>,
     /// `--pin 1`: the processor the thread was kept on.
     pinned: Option<usize>,
-}
-
-impl ShardOut {
-    /// Adds what is counted per viewer, not what is the thread's.
-    fn add_counts(&mut self, o: &ShardOut) {
-        self.wire_pkts += o.wire_pkts;
-        self.wire_bytes += o.wire_bytes;
-        self.handshakes += o.handshakes;
-        self.enq_full += o.enq_full;
-        self.joins_refused += o.joins_refused;
-        self.joins_repeated += o.joins_repeated;
-    }
 }
 
 /// What a shard thread is given.
@@ -1981,7 +1961,6 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
     let mut out = st.out;
     out.syscalls = waiter.stats().syscalls + rxm.calls + flusher.sends;
     out.send_errors = flusher.send_errors;
-    out.worker_pkts = out.wire_pkts;
     out.fan_us = fan_us;
     out.cpu_ms = thread_cpu_ms() - cpu_start;
     out
@@ -2524,7 +2503,6 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     out.ring_errors = rf.health.errors;
     out.mid_submits = rf.mid_submits;
     out.full_submits = rf.full_submits;
-    out.worker_pkts = out.wire_pkts;
     out.fan_us = rf.fan_us;
     out.cpu_ms = thread_cpu_ms() - cpu_start;
     out
@@ -2579,14 +2557,6 @@ fn join_queues(shard_sizes: &[usize]) -> (JoinTx, JoinPool, Vec<mpsc::Receiver<J
 /// threads. Ends when every shard has gone; what is still queued when the
 /// run stops is not worked off.
 fn run_join_worker(pool: &JoinPool, encrypt: bool, wakes: &[Arc<ShardWake>], stop: &AtomicBool) {
-    join_worker(pool, encrypt, stop, |shard| {
-        wakes[shard].notify();
-    });
-}
-
-/// `run_join_worker` for any owner of the viewers: `done(shard)` is called
-/// once the result is in that shard's queue.
-fn join_worker(pool: &JoinPool, encrypt: bool, stop: &AtomicBool, done: impl Fn(usize)) {
     loop {
         let job = pool.jobs.lock().unwrap().recv();
         let Ok(job) = job else { break };
@@ -2596,7 +2566,7 @@ fn join_worker(pool: &JoinPool, encrypt: bool, stop: &AtomicBool, done: impl Fn(
         // Never full: one request per viewer is in flight at most and the
         // channel has room for every viewer of the shard.
         if pool.done_txs[job.shard].send(do_join(&job, encrypt)).is_ok() {
-            done(job.shard);
+            wakes[job.shard].notify();
         }
     }
 }
@@ -2643,14 +2613,12 @@ impl ShardWake {
         Self { armed: AtomicBool::new(false), handle, writes: AtomicU64::new(0) }
     }
 
-    /// Producer: work was queued for the shard. Returns whether this woke it.
+    /// Producer: work was queued for the shard.
     #[inline]
-    fn notify(&self) -> bool {
-        let asleep = self.armed.swap(false, Ordering::SeqCst);
-        if asleep {
+    fn notify(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
             self.force();
         }
-        asleep
     }
 
     /// Wakes the shard whatever it is doing (end of the run).
@@ -2685,40 +2653,8 @@ struct FanoutLinks {
     txs: Vec<mpsc::SyncSender<Arc<FanoutBatch>>>,
     wakes: Vec<Arc<ShardWake>>,
     contrib_to_shards: Vec<Vec<usize>>,
+    /// Number of viewers per contributor (for `--serve-stats`).
     viewers_of: Vec<u32>,
-}
-
-/// Where an ingest thread hands its batches.
-trait Publish {
-    /// Number of viewers of a contributor (for `--serve-stats`).
-    fn audience(&self, contrib: usize) -> u32;
-    /// Hands a batch to whoever serves the contributor's audience and sees
-    /// that they are awake. Returns how many had no room for it.
-    fn publish(&mut self, contrib: usize, batch: Arc<FanoutBatch>) -> u64;
-    /// End of the run.
-    fn wake_all(&self);
-}
-
-impl Publish for &FanoutLinks {
-    fn audience(&self, contrib: usize) -> u32 {
-        self.viewers_of[contrib]
-    }
-
-    #[inline]
-    fn publish(&mut self, contrib: usize, batch: Arc<FanoutBatch>) -> u64 {
-        let mut dropped = 0;
-        for &w in &self.contrib_to_shards[contrib] {
-            if self.txs[w].try_send(Arc::clone(&batch)).is_err() {
-                dropped += 1;
-            }
-            self.wakes[w].notify();
-        }
-        dropped
-    }
-
-    fn wake_all(&self) {
-        self.wakes.iter().for_each(|w| w.force());
-    }
 }
 
 /// What an ingest thread reports when it ends.
@@ -2739,7 +2675,7 @@ const INGEST_BATCH_MAX: usize = 64;
 const INGEST_MAX_SLEEP_US: u64 = 50_000;
 
 /// The contributor sessions of one ingest thread.
-struct Ingest<P> {
+struct Ingest<'a> {
     cids: Vec<usize>,
     socks: Vec<mio::net::UdpSocket>,
     sessions: Vec<Session>,
@@ -2747,13 +2683,13 @@ struct Ingest<P> {
     served_at: Vec<u64>,
     builder: BatchBuilder,
     tx_buf: [u8; MAX_DATAGRAM_LEN],
-    links: P,
+    links: &'a FanoutLinks,
     /// `--serve-stats 1`.
     serve_stats: bool,
     out: IngestOut,
 }
 
-impl<P: Publish> Ingest<P> {
+impl Ingest<'_> {
     /// Timers, delivery to the shards and feedback for contributor slot
     /// `i`. Returns whether anything was delivered or sent.
     fn serve(&mut self, i: usize, cur_us: u64) -> bool {
@@ -2770,12 +2706,17 @@ impl<P: Publish> Ingest<P> {
             let builder = &mut self.builder;
             let got = sess.recv_batch_with(cur_us, INGEST_BATCH_MAX, |pkt, data| builder.push(pkt, data));
             if self.serve_stats {
-                self.builder.serve = Some(ServeClock { born_us: cur_us, left: AtomicU32::new(self.links.audience(self.cids[i])) });
+                self.builder.serve = Some(ServeClock { born_us: cur_us, left: AtomicU32::new(self.links.viewers_of[self.cids[i]]) });
             }
             if let Some(batch) = self.builder.take(self.cids[i]) {
                 self.out.in_pkts += got as u64;
                 progressed = true;
-                self.out.dropped_batches += self.links.publish(self.cids[i], batch);
+                for &w in &self.links.contrib_to_shards[self.cids[i]] {
+                    if self.links.txs[w].try_send(Arc::clone(&batch)).is_err() {
+                        self.out.dropped_batches += 1;
+                    }
+                    self.links.wakes[w].notify();
+                }
             }
             if got < INGEST_BATCH_MAX {
                 break;
@@ -2796,7 +2737,7 @@ impl<P: Publish> Ingest<P> {
 /// It sleeps until a datagram arrives or the earliest session deadline (a
 /// feedback or NAK that is due, a hole to give up on), not on a fixed
 /// tick: a tick woke each thread 1,000 times a second for about 25 batches.
-fn run_ingest<P: Publish>(rt: usize, rx_threads: usize, o: &ServerOpts, links: P, stop: &AtomicBool, t0: Instant, end_us: u64) -> IngestOut {
+fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks, stop: &AtomicBool, t0: Instant, end_us: u64) -> IngestOut {
     let cids: Vec<usize> = (0..o.contribs).filter(|c| c % rx_threads == rt).collect();
     let n = cids.len();
     let mut poll = Poll::new().expect("ingest poll");
@@ -2833,7 +2774,9 @@ fn run_ingest<P: Publish>(rt: usize, rx_threads: usize, o: &ServerOpts, links: P
         // At the end, or when a shard has ended the run (`RING_DIED`).
         if now_us >= end_us || stop.load(Ordering::Relaxed) {
             stop.store(true, Ordering::Relaxed);
-            ing.links.wake_all();
+            for wk in &links.wakes {
+                wk.force();
+            }
             break;
         }
         let mut due = end_us.min(now_us + INGEST_MAX_SLEEP_US);
@@ -2991,6 +2934,7 @@ fn assign_shards(viewers: &[ViewerSpec], workers: usize, shard_mode: &str) -> Ve
         }
         return shard_viewers;
     }
+    assert!(matches!(shard_mode, "contiguous" | "striped"), "--shard-mode {shard_mode}: expected split, contiguous, striped or dealt");
     for (i, v) in viewers.iter().enumerate() {
         let w = if shard_mode == "striped" { i % workers } else { (i * workers) / total.max(1) };
         shard_viewers[w].push(v.clone());
@@ -3017,10 +2961,6 @@ fn make_rings(_o: &ServerOpts, _shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec
 
 fn run_fanout_server(args: &[String], want_uring: bool) -> String {
     let (o, viewers) = parse_server_opts(args, DEFAULT_SHARD_MODE);
-    if o.shard_mode == "steal" {
-        assert!(!want_uring, "--shard-mode steal is server-mio's: a chunk's sockets would have to be in every ring (see examples/steal/server.rs)");
-        return steal::run_server(args, &o, &viewers);
-    }
     let o = Arc::new(o);
     let workers = o.workers;
     let total_viewers = viewers.len();
@@ -3127,64 +3067,41 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
 
     let wall_s = t0.elapsed().as_secs_f64();
     let u1 = read_proc_usage();
-    let uring_sock = match (datapath, o.uring_shared_sock) {
-        ("epoll", _) => "",
-        (_, true) => "shared",
-        (_, false) => "connected",
-    };
-    let line = ServerLine {
-        name: if want_uring { "rust-uring" } else { "rust-mio" },
-        datapath,
-        uring_sock,
-        viewers: total_viewers,
-        wall_s,
-        u0,
-        u1,
-        wakes: links.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).sum(),
-    };
-    server_line(&o, &line, &outs, &ins, "")
-}
-
-/// What `server_line` needs besides what the threads report.
-struct ServerLine<'a> {
-    name: &'a str,
-    datapath: &'a str,
-    uring_sock: &'a str,
-    viewers: usize,
-    wall_s: f64,
-    u0: ProcUsage,
-    u1: ProcUsage,
-    /// Wake-ups that reached the kernel.
-    wakes: u64,
-}
-
-/// The JSON line of a sharded server; `more` is appended to its fields.
-fn server_line(o: &ServerOpts, l: &ServerLine, outs: &[ShardOut], ins: &[IngestOut], more: &str) -> String {
-    let ServerLine { name, datapath, uring_sock, viewers: total_viewers, wall_s, u0, u1, wakes } = l;
     let mut tot = ShardOut::default();
     let mut wcpus_json: Vec<String> = Vec::with_capacity(outs.len());
     let mut wpkts_json: Vec<String> = Vec::with_capacity(outs.len());
     let mut fan_us: Vec<i64> = Vec::new();
-    for so in outs {
-        tot.add_counts(so);
+    for so in &outs {
+        tot.wire_pkts += so.wire_pkts;
+        tot.wire_bytes += so.wire_bytes;
+        tot.handshakes += so.handshakes;
         tot.turns += so.turns;
         tot.syscalls += so.syscalls;
+        tot.enq_full += so.enq_full;
         tot.send_errors += so.send_errors;
+        tot.joins_refused += so.joins_refused;
+        tot.joins_repeated += so.joins_repeated;
         tot.mid_submits += so.mid_submits;
         tot.full_submits += so.full_submits;
         tot.rx_unknown += so.rx_unknown;
         tot.ring_errors += so.ring_errors;
-        tot.steals += so.steals;
         fan_us.extend(so.fan_us.iter().map(|&us| i64::from(us)));
         wcpus_json.push(format!("{:.1}", so.cpu_ms));
-        wpkts_json.push(so.worker_pkts.to_string());
+        wpkts_json.push(so.wire_pkts.to_string());
     }
     let in_pkts: u64 = ins.iter().map(|i| i.in_pkts).sum();
     let in_fec_rec: u64 = ins.iter().map(|i| i.fec_rec).sum();
     let dropped_batches: u64 = ins.iter().map(|i| i.dropped_batches).sum();
     let ingest_turns: u64 = ins.iter().map(|i| i.turns).sum();
+    let wakes: u64 = links.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).sum();
     let mbps = (tot.wire_bytes as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
-    let mut more = format!(",\"per_worker_pkts\":[{}],\"steals\":{}{more}", wpkts_json.join(","), tot.steals);
+    let name = if want_uring { "rust-uring" } else { "rust-mio" };
+    let uring_sock = match (datapath, o.uring_shared_sock) {
+        ("epoll", _) => "",
+        (_, true) => "shared",
+        (_, false) => "connected",
+    };
+    let mut more = format!(",\"per_worker_pkts\":[{}]", wpkts_json.join(","));
     if o.pin {
         let cpus: Vec<String> = outs.iter().filter_map(|so| so.pinned).map(|c| c.to_string()).collect();
         more += &format!(",\"pinned_cpus\":[{}]", cpus.join(","));
@@ -3688,46 +3605,6 @@ mod tests {
         }
     }
 
-    /// `--shard-mode steal` serves the same audience, whatever assignment it
-    /// starts from: also when that gives one thread everything (three idle
-    /// ones then take most of it) and when chunks are single viewers.
-    #[test]
-    fn server_mio_delivers_when_idle_threads_steal() {
-        let lab = Lab { contribs: 4, viewers: 48, shards: 4, rate_mbps: 1.0, ..Lab::default() };
-        for extra in ["", "--steal-home contiguous", "--steal-chunk 1 --continue-capped 1", "--steal-chunk 64"] {
-            let out = run_lab(&lab, run_server_mio, &format!("--shard-mode steal --serve-stats 1 {extra}"));
-            assert_eq!(jstr(&out.server, "shard_mode"), "steal");
-            assert_delivered(&out, &lab);
-            assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
-            assert!(jnum(&out.server, "fan_batches") >= (lab.fps * lab.secs) as f64, "{}", out.server);
-            assert_stole(&out);
-        }
-    }
-
-    /// Chunks did move, and sleepers were woken for them (the timer sweep
-    /// alone would deliver everything too, up to 2 ms late).
-    fn assert_stole(out: &LabOut) {
-        for key in ["steals", "chunk_moves", "shard_wakes"] {
-            assert!(jnum(&out.server, key) > 100.0, "{key}: {}", out.server);
-        }
-    }
-
-    /// A viewer that re-keys keeps its place when its chunk is served by
-    /// several threads: the answer of the join worker finds it, wherever the
-    /// chunk is, and the steady viewers lose nothing.
-    #[test]
-    fn server_mio_rekeys_viewers_of_chunks_that_move() {
-        let lab = Lab { contribs: 1, viewers: 32, churn: 16, shards: 4, secs: 3, ..Lab::default() };
-        for joins in ["", "--join-workers 0"] {
-            let out = run_lab(&lab, run_server_mio, &format!("--shard-mode steal --steal-chunk 2 {joins}"));
-            assert_delivered(&out, &lab);
-            assert!(jnum(&out.server, "churn_handshakes") > 0.0, "{}", out.server);
-            assert!(jnum(&out.aud, "churn_joins") > 0.0, "{}", out.aud);
-            assert_eq!(jnum(&out.server, "joins_refused"), 0.0, "{}", out.server);
-            assert_stole(&out);
-        }
-    }
-
     /// `--serve-stats 1`: a batch is counted once, by the shard that served
     /// the last of its viewers, whatever the assignment.
     #[test]
@@ -3735,7 +3612,7 @@ mod tests {
         let lab = Lab::default();
         let out = run_lab(&lab, run_server_mio, "");
         assert!(!out.server.contains("fan_"), "{}", out.server);
-        for mode in ["split", "striped", "steal"] {
+        for mode in ["split", "striped", "dealt"] {
             let out = run_lab(&lab, run_server_mio, &format!("--serve-stats 1 --shard-mode {mode}"));
             assert_delivered(&out, &lab);
             // 2 fragments a frame: one batch per frame, or two.
@@ -3814,7 +3691,7 @@ mod tests {
         assert_eq!(allowed_cpus(), may, "this thread is where it was");
 
         let lab = Lab { shards: 3, ..Lab::default() };
-        for (server, mode) in [(run_server_mio as fn(&[String]) -> String, "split"), (run_server_mio, "steal"), (run_server_uring, "split")] {
+        for (server, mode) in [(run_server_mio as fn(&[String]) -> String, "split"), (run_server_mio, "dealt"), (run_server_uring, "split")] {
             let out = run_lab(&lab, server, &format!("--shard-mode {mode} --pin 1"));
             assert_delivered(&out, &lab);
             let want: Vec<String> = (0..3).map(|w| may[w % may.len()].to_string()).collect();
@@ -3889,6 +3766,14 @@ mod tests {
         let lab = Lab::default();
         let out = run_lab(&lab, run_server_mio, "");
         assert_eq!(jstr(&out.server, "shard_mode"), "split");
+    }
+
+    /// A mode this server does not have is refused, not served as another one
+    /// under the name asked for.
+    #[test]
+    #[should_panic(expected = "--shard-mode steal: expected")]
+    fn an_unknown_shard_mode_is_refused() {
+        assign_shards(&[], 2, "steal");
     }
 
     /// The mass re-key end to end: every viewer asks in the same instant
