@@ -16,11 +16,14 @@
 //!   later send or in [`Runtime::free_sent_payloads`]. The exception, more
 //!   than 128 threads inside a send to one shard at the same instant, is
 //!   counted in [`RuntimeStats::unkept_payloads`]. No library can prevent
-//!   that the allocator lets threads share a heap, as glibc does in a
-//!   process with more threads than it makes heaps (2.44: one for each
-//!   CPU). There a shard can still wait in `malloc` for a stopped thread;
-//!   `MALLOC_ARENA_MAX`, or `mallopt(M_ARENA_MAX, ..)` before the threads
-//!   start, raises the number;
+//!   that the allocator lets threads share a heap: there a shard can still
+//!   wait in its own `malloc` for a thread that was stopped in its. glibc
+//!   does that in a process with more threads than it makes heaps (2.44:
+//!   one for each CPU); `MALLOC_ARENA_MAX`, or `mallopt(M_ARENA_MAX, ..)`
+//!   before the threads start, raises the number. The allocator of macOS
+//!   has heaps for each CPU and none for a thread, so it can happen there
+//!   with any number of threads. An application that must exclude it sets a
+//!   `#[global_allocator]` with a heap for each thread;
 //! * a send costs one queue push; the shard's poll waker is written only
 //!   when the shard is actually asleep (at most one system call per sleep,
 //!   however many threads send);

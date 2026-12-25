@@ -9,9 +9,10 @@ use crate::path::MAX_PATHS;
 ///
 /// The defaults are far from what media needs: each field says how far, as
 /// measured over this repository's simulated and real streams (up to 600
-/// Mbit/s, 0 to 45 % loss, received one by one or in turns of up to 50 ms). Past a bound the session goes on without what was
-/// asked for, as if the datagram had been lost, and works as usual again as
-/// soon as the peer asks for less.
+/// Mbit/s, 0 to 45 % loss, received one by one or in turns of up to 50 ms).
+/// Past a bound the session goes on without what was asked for, as if the
+/// datagram had been lost, and works as usual again as soon as the peer asks
+/// for less.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionLimits {
     /// Encrypted sessions recognise a datagram that arrives a second time.
@@ -25,34 +26,41 @@ pub struct SessionLimits {
     /// can be further behind, but are none of those three anyway.
     pub replay_window: u32,
     /// Row operations of the FEC decoder a peer may cause per millisecond in
-    /// the long run. One is the work of adding an equation about up to 64
-    /// packets to another: about 1,100 instructions. They are estimated from
-    /// the packets missing before the work is done; repairs that would take
-    /// more are dropped, and retransmission heals the loss.
+    /// the long run, whatever it sends. One is an equation or a packet added
+    /// to another equation: 400 to 700 instructions, a quarter of what it
+    /// takes to receive a source packet. They are counted as they are done.
+    /// While there are none left, repairs are dropped as if they had been
+    /// lost, and retransmission heals the loss. Default 512.
     ///
-    /// Default 8,192. No stream of the grids of `examples/wire_diffsim.rs`
-    /// is changed by it, nor by 7,168. With 6,144 some at 320 Mbit/s are,
-    /// where arrivals are 9 ms out of order: with 4,096 one loses 43 frames
-    /// of 48 instead of 30. The most costly of the attacks tried
-    /// (`tests/hostile_session.rs`) gets 670 million instructions a second. A
-    /// server that does not know its senders can set 1,024: enough for 4K
-    /// video with the presets on a link that loses a fifth.
+    /// To hold a peer to less, lower
+    /// [`decoder_rows_per_packet`](Self::decoder_rows_per_packet) as well: a
+    /// peer that floods earns with every datagram.
     pub decoder_rows_per_ms: u32,
-    /// Row operations a peer may save up for a burst. Default 262,144. The
-    /// most seen at the default rate was 206,052, for the first stream above
-    /// after its receiver stood still for 50 ms. With the repairs the presets
-    /// send it was 116,705 at 900 Mbit/s and 30,958 at 324 Mbit/s.
+    /// Row operations a peer may cause for each source packet and repair
+    /// received from it (of an encrypted session: each authentic one), on
+    /// top of that. The faster a stream the more it has to recover, so a
+    /// limit by time alone is too much for a slow one or too little for a
+    /// fast one.
+    ///
+    /// Default 32. Streams of 200 to 600 Mbit/s with 10 to 25 % loss and
+    /// datagrams 9 to 20 ms out of order are not changed by 24 (16 of 288
+    /// are by 20). Repairs alone, sent to be as costly as they can, take 200
+    /// each without a limit.
+    pub decoder_rows_per_packet: u32,
+    /// Row operations a peer may save up for a burst. Default 65,536; those
+    /// streams are not changed by half of that.
     pub decoder_rows_burst: u32,
     /// Row operations for the datagrams of one instant, that is of one turn
     /// of an engine, for each millisecond since the turn before (at least
-    /// one): what other sessions on the thread may have to wait for. A turn
-    /// that comes late has more to do, so it may take more, up to the burst.
-    /// Default 24,576; the most seen was 18,153, at 600 Mbit/s with 25 %
-    /// loss.
+    /// one), on top of what they bring themselves
+    /// ([`decoder_rows_per_packet`](Self::decoder_rows_per_packet)): what
+    /// other sessions on the thread may have to wait for. A turn that comes
+    /// late has more to do, so it may take more, up to the burst. Default
+    /// 32,768; those streams are not changed by 24,576 (2 are by 16,384).
     pub decoder_rows_per_turn: u32,
     /// Memory the FEC decoder may take (bytes). A decoder found to hold more
-    /// when a repair arrives is emptied first. Default 3 MiB; the most seen
-    /// was 1.12 MB, with 25 % loss and 250 ms round trip.
+    /// when a repair arrives is emptied first. Default 3 MiB, which is more
+    /// than it can take (1 MB).
     pub decoder_bytes: u32,
     /// Packets a peer may have looked up per millisecond by naming them in
     /// NAK ranges. Further ranges of a Feedback are ignored; a receiver asks
@@ -67,7 +75,8 @@ pub struct SessionLimits {
     /// the latest after three times that. Default 5 s, so that the memory a
     /// large key frame takes is still there for the next one. `u64::MAX`
     /// keeps it for good. The sessions of a thread share that memory, so the
-    /// shortest time among them applies.
+    /// shortest time among them applies, and what the thread keeps when its
+    /// last session has closed, up to 0.6 MB, stays for the next one.
     pub memory_hold_us: u64,
 }
 
@@ -75,9 +84,10 @@ impl Default for SessionLimits {
     fn default() -> Self {
         Self {
             replay_window: 4_096,
-            decoder_rows_per_ms: 8_192,
-            decoder_rows_burst: 262_144,
-            decoder_rows_per_turn: 24_576,
+            decoder_rows_per_ms: 512,
+            decoder_rows_per_packet: 32,
+            decoder_rows_burst: 65_536,
+            decoder_rows_per_turn: 32_768,
             decoder_bytes: 3 << 20,
             nak_lookups_per_ms: 2_048,
             nak_lookups_burst: 32_768,
@@ -372,51 +382,76 @@ impl ReplayGuard {
     }
 }
 
-/// Work a peer may ask for: so much per millisecond, and up to `burst` saved
-/// while it asks for less.
+/// Work a peer may ask for: so much per millisecond, more for what it sends,
+/// and up to `burst` saved while it asks for less.
 pub(super) struct Budget {
-    /// In thousandths.
-    left: u64,
+    /// In thousandths; less than nothing after work whose cost was not known
+    /// before it was done.
+    left: i64,
     at_us: u64,
-    /// Taken at `at_us`, and the whole milliseconds since the time before
-    /// (at least one).
-    now: u32,
+    /// Spent at `at_us`, earned at it, and the whole milliseconds since the
+    /// time before (at least one).
+    now: u64,
+    earned: u64,
     ms: u32,
 }
 
 impl Budget {
     pub fn full(burst: u32) -> Self {
         Self {
-            left: u64::from(burst) * 1_000,
+            left: i64::from(burst) * 1_000,
             at_us: 0,
             now: 0,
+            earned: 0,
             ms: 1,
         }
     }
 
-    /// Takes `cost`, or nothing and returns false. `at_once` bounds what is
-    /// taken at the same `now_us`, for each millisecond since the last time:
-    /// what arrived in ten milliseconds is ten times as much work.
+    /// It is `now_us`, and what the peer has sent since the last time is good
+    /// for `earned`.
     #[inline]
-    pub fn take(&mut self, now_us: u64, cost: u32, per_ms: u32, burst: u32, at_once: u32) -> bool {
+    pub fn refill(&mut self, now_us: u64, earned: u64, per_ms: u32, burst: u32) {
+        let mut more = earned.saturating_mul(1_000);
         let since = now_us.saturating_sub(self.at_us);
         if since != 0 {
             self.at_us = now_us;
-            self.now = 0;
+            (self.now, self.earned) = (0, 0);
             self.ms = (since / 1_000).clamp(1, u32::MAX.into()) as u32;
-            self.left = self
-                .left
-                .saturating_add(since.saturating_mul(u64::from(per_ms)))
-                .min(u64::from(burst) * 1_000);
+            more = more.saturating_add(since.saturating_mul(u64::from(per_ms)));
         }
-        let now = self.now.saturating_add(cost);
-        match self.left.checked_sub(u64::from(cost) * 1_000) {
-            Some(left) if now <= at_once.saturating_mul(self.ms) => {
-                (self.left, self.now) = (left, now);
-                true
-            }
-            _ => false,
+        self.earned = self.earned.saturating_add(earned);
+        self.left = self
+            .left
+            .saturating_add_unsigned(more)
+            .min(i64::from(burst) * 1_000);
+    }
+
+    /// Whether there is enough left for `cost`. `at_once` bounds what is spent
+    /// at one instant, for each millisecond since the last one: what arrived
+    /// in ten milliseconds is ten times as much work.
+    #[inline]
+    pub fn allows(&self, cost: u32, at_once: u32) -> bool {
+        let most = u64::from(at_once) * u64::from(self.ms);
+        self.left >= i64::from(cost) * 1_000
+            && self.now.saturating_add(cost.into()) <= most.saturating_add(self.earned)
+    }
+
+    #[inline]
+    pub fn charge(&mut self, cost: u64) {
+        let thousandths = i64::try_from(cost.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        self.left = self.left.saturating_sub(thousandths);
+        self.now = self.now.saturating_add(cost);
+    }
+
+    /// Takes `cost`, or nothing and returns false.
+    #[inline]
+    pub fn take(&mut self, now_us: u64, cost: u32, per_ms: u32, burst: u32, at_once: u32) -> bool {
+        self.refill(now_us, 0, per_ms, burst);
+        let enough = self.allows(cost, at_once);
+        if enough {
+            self.charge(cost.into());
         }
+        enough
     }
 }
 
@@ -564,5 +599,38 @@ mod tests {
         for _ in 0..1_000 {
             assert!(none.take(5, 1 << 20, u32::MAX, u32::MAX, u32::MAX));
         }
+    }
+
+    /// What the peer sends pays for work too, at once and up to the burst, and
+    /// work that took more than there was is paid off before there is more.
+    #[test]
+    fn a_budget_grows_with_what_arrives() {
+        let mut b = Budget::full(0);
+        b.refill(1_000, 0, 0, 100);
+        assert!(!b.allows(1, 3));
+        // Ten earned: they count at this instant, beside the three.
+        b.refill(1_000, 10, 0, 100);
+        assert!(b.allows(10, 3) && !b.allows(11, 3));
+        b.charge(10);
+        assert!(!b.allows(1, 3));
+        // What is saved of it is taken a little at a time.
+        b.refill(2_000, 1_000, 0, 100);
+        assert!(b.allows(100, 3) && !b.allows(101, 3));
+        b.refill(3_000, 0, 0, 100);
+        assert!(b.allows(3, 3) && !b.allows(4, 3));
+        // In debt by 400: a millisecond is good for 150.
+        b.charge(500);
+        for (at, enough) in [
+            (3_000, false),
+            (4_000, false),
+            (5_000, false),
+            (6_000, true),
+        ] {
+            b.refill(at, 0, 150, 100);
+            assert_eq!(b.allows(50, 1_000), enough, "{at}");
+        }
+        b.charge(u64::MAX);
+        b.refill(u64::MAX, u64::MAX, u32::MAX, 100);
+        assert!(b.allows(100, u32::MAX) && !b.allows(101, u32::MAX));
     }
 }

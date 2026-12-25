@@ -164,22 +164,40 @@ itself:
 | --- | --- | --- |
 | `unproven_media` | 1 MiB | bytes to one session before step 1; eight times as much before step 2 |
 | `unproven_media_total` | 64 MiB | the same for all sessions before step 1 together |
-| `unproven_timeout` | 30 s | a session that was sent media and never reached step 1 goes; one that was sent nothing after ten times as long |
+| `unproven_timeout` | 30 s | a session before step 1 goes this long after its first media; ten times as long if none could leave; if there was none, not before `heard_timeout` |
 | `heard_timeout` | none | a session between step 1 and step 2 goes after this time |
-| `max_unproven` | 1,024 | sessions before step 1 at once |
+| `max_unproven` | 1,024 | sessions before step 1 that are less than a second old |
 | `max_sessions` | 65,536 | sessions made from hellos at once |
 | `peer_timeout` | 120 s | media sent with nothing at all coming back; quiet time does not count |
 | `max_latency` | 60 s | latency a hello may ask for, unless the engine's own is longer |
 
-A hello over `max_latency` is not answered. At a full table the oldest session before step 2 makes
-room if it is a second old; otherwise the hello is not answered and the caller's retry finds room
-later. `Engine::pop_expired` names sessions the engine removed. While hellos with false addresses use
-up `unproven_media_total` or fill the table, a genuine viewer's first frame comes later than usual: by
-one round trip, or by the time to a free place (up to about a second).
+A hello over `max_latency` is not answered. At a full table a session before step 2 makes room if it
+is a second old: the oldest before step 1, or else one of the address (for IPv6, the /48) that has the
+most between the steps, so that a stranger who fills the table takes only their own places. A caller
+whose address has more sessions than that one takes none. Otherwise the hello is not answered and the
+caller's retry finds room later. `Engine::pop_expired` names sessions the engine removed. Many
+callers behind one address, one NAT for instance, count as one stranger here: when they are the
+largest group at a full table they are the ones that give way, the oldest first.
 
 A caller that waits for a stream to begin sends nothing after its probe, and nothing makes it answer.
 It looks exactly like a caller that has left, so `heard_timeout` is off by default. Set it where every
-caller sends media soon after it connects.
+caller sends media soon after it connects. If the probe of a caller of an earlier release was lost, it
+looks like nobody at all, and still waits for its stream. So a session before step 1 that there was no
+media for stays as well. Hellos with false addresses can leave a quarter of `max_sessions` of those
+behind (or `max_unproven`, if that is more), at 6 to 8 KB each; then the oldest makes room.
+
+While hellos with false addresses use up `unproven_media_total`, a genuine viewer's first frame comes
+one round trip later than usual. While there are more of them than `max_unproven` a second, viewers
+share the places that come free with them, and there is no bound: at N such hellos a second, one try
+in N / `max_unproven` finds a place, and a caller tries every 50 ms. With the defaults half of 200
+viewers that joined during 40,000 hellos a second were connected within a second and the last after
+five; during 10,000 a second the last took two (one run, over loopback). Sessions that exist are not
+affected.
+
+A peer that nothing has come from for `peer_timeout` while it was sent media is gone for the engine.
+If only its link was down for longer than that, it gets no more of the stream when it is back, and
+no message tells it: its application has to connect again when media stays away. Earlier releases
+went on sending for ever, to those that had left as well.
 
 A listener for one upstream gives its place to the first caller to reach step 2, normally with its
 first media. The first hello is reported at once and has a head start of 100 ms; then others are
@@ -197,7 +215,8 @@ trips, and asks again. The first answer's key exchange is done at once, those of
 at a time and at least 2 ms apart (one takes about a quarter of a millisecond), so a flood of forged
 answers neither keeps the engine awake nor holds up its other sessions. An active attacker that
 completes a key exchange of its own is not detected here: that takes pre-shared keys or an
-authenticated handshake.
+authenticated handshake. A caller whose listener sends nothing yet keeps its key pair, which is
+4.4 KB more for each such session; with the first datagram from the listener it is freed.
 
 Clear sessions accept packets from configured path addresses. An encrypted session moves a path to
 a new address only for the newest authentic media, repair or feedback datagram on that path. It

@@ -373,6 +373,8 @@ pub struct FecDecoder {
     unwrap_base_seq: u32,
     unwrap_base_u64: u64,
     unwrap_init: bool,
+    /// Row operations done: see [`work`](Self::work).
+    work: u64,
     /// Statistics.
     pub recovered_fast: u64,
     pub recovered_matrix: u64,
@@ -386,6 +388,9 @@ impl Default for FecDecoder {
 }
 
 impl FecDecoder {
+    /// More than [`heap_bytes`](Self::heap_bytes) can be.
+    pub(crate) const MAX_HEAP: usize = 2 * MAX_PIVOTS * (MAX_WINDOW + MAX_SYMBOL_LEN);
+
     /// Creates an empty decoder. Allocates nothing: every buffer is created
     /// the first time the path that needs it runs (or by [`warm_up`](Self::warm_up)),
     /// so send-only sessions and receivers on clean links never pay for
@@ -411,6 +416,7 @@ impl FecDecoder {
             unwrap_base_seq: 0,
             unwrap_base_u64: 0,
             unwrap_init: false,
+            work: 0,
             recovered_fast: 0,
             recovered_matrix: 0,
             redundant_repairs: 0,
@@ -464,6 +470,16 @@ impl FecDecoder {
             + self.solved.capacity() * std::mem::size_of::<u64>()
             + self.fast_buf.capacity()
             + self.sum_buf.capacity()
+    }
+
+    /// The row operations it has done: how often a packet or an equation was
+    /// added to an equation, which is at most [`MAX_WINDOW`] coefficients and
+    /// [`MAX_SYMBOL_LEN`] bytes of data. The packets of a repair's own window
+    /// take less, eight count as one: those that are here are added all in one
+    /// pass, the others are listed. So do rows that are only looked at.
+    #[inline]
+    pub(crate) fn work(&self) -> u64 {
+        self.work
     }
 
     /// Active pivot equation count.
@@ -535,6 +551,13 @@ impl FecDecoder {
         }
     }
 
+    /// Whether a pending equation may contain packet `seq`: false if there is
+    /// none or it is newer than all they are about.
+    #[inline]
+    pub(crate) fn may_contain(&mut self, seq: u32) -> bool {
+        !self.rows.is_empty() && self.unwrap_seq(seq) <= self.max_end
+    }
+
     /// Substitutes a newly arrived source packet (original or ARQ) into the
     /// pending equations and calls `on_recovered(seq, meta, payload)` for each
     /// packet that solves.
@@ -559,8 +582,10 @@ impl FecDecoder {
         // it. Taking it out of the others leaves them as they are.
         let (mut started, mut ended) = (None, None);
         let mut at = self.rows.partition_point(|row| row.start <= key);
+        let mut looked_at = 0;
         while at > 0 && !self.rows[at - 1].out_of_reach(key) {
             at -= 1;
+            looked_at += 1;
             let row = &mut self.rows[at];
             let i = (key - row.start) as usize;
             let coeff = row.coeffs.get(i).copied().unwrap_or(0);
@@ -569,6 +594,7 @@ impl FecDecoder {
             }
             row.coeffs[i] = 0;
             row.subtract_source(&meta, payload, coeff);
+            self.work += 1;
             if i == 0 {
                 started = Some(at);
             } else if i + 1 == row.coeffs.len() {
@@ -576,6 +602,7 @@ impl FecDecoder {
                 ended = Some(at);
             }
         }
+        self.work += looked_at / 8;
         // What is left of the row that started with it is a new equation.
         // (It comes after the row that ended with it.)
         let oldest_first = started.is_none();
@@ -691,6 +718,7 @@ impl FecDecoder {
     {
         let present_len = present.len();
         let max_sym_pay = symbol.len() - META_PREFIX_LEN;
+        self.work += 1 + (present_len + self.missing_scratch.len()) as u64 / 8;
 
         // Derive each present source's coefficient once (never on the
         // redundant-repair exit) and lay payloads and coefficients out as the
@@ -815,6 +843,7 @@ impl FecDecoder {
             }
             if row.start == cur.start {
                 let factor = cur.clear_start(row);
+                self.work += 1;
                 if cur.coeffs.is_empty() {
                     self.redundant_repairs += 1;
                     recycle(&mut self.spare, cur);
@@ -883,6 +912,7 @@ impl FecDecoder {
             let (first, second) = (at.min(other), at.max(other));
             let (before, after) = self.rows.split_at_mut(second);
             before[first].clear_end(&after[0]);
+            self.work += 1;
             at = first;
         }
     }
@@ -954,6 +984,7 @@ impl FecDecoder {
                         Some(c) if *c != 0 => {
                             let coeff = std::mem::take(c);
                             row.add_data(&eq.data, coeff);
+                            self.work += 1;
                         }
                         _ => {}
                     }

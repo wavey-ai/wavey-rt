@@ -439,8 +439,9 @@ fn feedbacks_cost_bounded_work() {
     }
     let mean = total / u64::from(N);
     println!("source {honest}, feedback mean {mean}, highest {worst} instructions");
-    // The first one does have 8,000 packets to look up and queue.
-    assert!(worst <= 8_000 * 400, "{worst}");
+    // The first one does have 8,000 packets to look up and queue: 380
+    // instructions each with the pinned nightly, 418 with Rust 1.92.
+    assert!(worst <= 8_000 * 450, "{worst}");
     assert!(mean <= 20 * honest, "{mean} against {honest} for a source");
 }
 
@@ -735,41 +736,85 @@ fn memory_taken_in_advance_is_kept() {
     assert_eq!(burst(&mut rx, second, 50_000_000), 0);
 }
 
+/// `n` streams on one thread, each with 30 frames a second for 60 s and a
+/// frame of 900 packets every 4 s, all at other times. Each has a clock of its
+/// own, `apart` µs ahead of the one before, as the engines of a thread may
+/// have. Allocator calls after the first 21 s.
+fn steady_streams(n: u32, apart: u64) -> u64 {
+    let run = move || {
+        let mut buf = [0u8; 2048];
+        let mut all: Vec<_> = (0..n)
+            .map(|i| (session(SessionConfig::default()), 0u32, u64::from(i) * apart))
+            .collect();
+        let mut late = 0;
+        for f in 0..1_800u32 {
+            for (i, ((rx, k), seq, clock)) in all.iter_mut().enumerate() {
+                let ts = *clock + 1_000 + u64::from(f) * 33_333;
+                let frags = if (f + i as u32 * 7) % 120 == 0 { 900u16 } else { 40 };
+                let mut dgrams: Vec<Vec<u8>> = (0..frags)
+                    .map(|q| {
+                        let h = w::header(PacketType::SourceData, 0, 1, *seq + u32::from(q), ts as u32);
+                        w::source(h, (f, q, frags), &[1; 1_200], Some(k))
+                    })
+                    .collect();
+                *seq += u32::from(frags);
+                let before = alloc_calls();
+                for d in &mut dgrams {
+                    assert!(rx.on_datagram(ts, d));
+                }
+                for t in (ts..ts + 33_333).step_by(3_000) {
+                    rx.on_timer(t);
+                    while rx.poll_transmit(t, &mut buf).is_some() {}
+                    while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+                }
+                // Until then a group may still take a page more than those
+                // before, as its frames begin elsewhere in one.
+                if f > 630 {
+                    late += alloc_calls() - before;
+                }
+            }
+        }
+        late
+    };
+    std::thread::spawn(run).join().unwrap()
+}
+
 /// A stream whose frames come in very different sizes takes its memory once:
 /// giving memory back must not turn into allocating it again for each large
-/// frame of an ordinary group of pictures.
+/// frame of an ordinary group of pictures. Nor must streams that share a
+/// thread, and its spare memory, do that to each other, whether or not they
+/// share a clock.
 #[test]
 fn a_steady_stream_does_not_allocate() {
-    let (mut rx, k) = session(SessionConfig::default());
-    let mut buf = [0u8; 2048];
-    let (mut seq, mut late) = (0u32, 0);
-    // 30 frames a second, a frame of 900 packets every 4 s, 60 s in all.
-    for f in 0..1_800u32 {
-        let ts = 1_000 + u64::from(f) * 33_333;
-        let frags = if f % 120 == 0 { 900u16 } else { 40 };
-        let mut dgrams: Vec<Vec<u8>> = (0..frags)
-            .map(|i| {
-                let h = w::header(PacketType::SourceData, 0, 1, seq + u32::from(i), ts as u32);
-                w::source(h, (f, i, frags), &[1; 1_200], Some(&k))
-            })
-            .collect();
-        seq += u32::from(frags);
-        let before = alloc_calls();
-        for d in &mut dgrams {
-            assert!(rx.on_datagram(ts, d));
-        }
-        for t in (ts..ts + 33_333).step_by(3_000) {
-            rx.on_timer(t);
-            while rx.poll_transmit(t, &mut buf).is_some() {}
-            while rx.recv_packet_with(t, |_, _| ()).is_some() {}
-        }
-        // Until then a group may still take a page more than those before,
-        // as its frames begin elsewhere in one.
-        if ts > 21_000_000 {
-            late += alloc_calls() - before;
-        }
+    for (n, apart) in [(1, 0), (2, 0), (2, 6_000_000), (2, 3_600_000_000), (8, 0), (8, 6_000_000)] {
+        let late = steady_streams(n, apart);
+        println!("{n} streams, clocks {apart} us apart: {late} allocations");
+        // (Of many streams the largest frames coincide now more, now less.)
+        assert!(late <= u64::from(n / 4), "{n} streams, clocks {apart} us apart");
     }
-    assert_eq!(late, 0, "allocations after the first groups of pictures");
+}
+
+/// When the last session of a thread has closed, nobody would come by to free
+/// what it needed: that happens at once, but for a little for the next one.
+#[test]
+fn a_thread_without_sessions_holds_next_to_nothing() {
+    for n in [1u32, 32] {
+        let held = std::thread::spawn(move || {
+            let before = live();
+            let mut all: Vec<_> = (0..n).map(|_| session(SessionConfig::default())).collect();
+            for (rx, k) in &mut all {
+                for seq in 0..4_000 / n.min(8) {
+                    assert!(rx.on_datagram(1_000, &mut source(seq, 1_000, &[1; 1_200], k)));
+                }
+            }
+            let peak = live() - before;
+            drop(all);
+            (peak, live() - before)
+        });
+        let (peak, held) = held.join().unwrap();
+        println!("{n} sessions: {peak} bytes, {held} once all have closed");
+        assert!(peak > 4_500_000 && held < 1 << 20, "{n}: {held} of {peak}");
+    }
 }
 
 // ----- Coded repairs -----
@@ -839,13 +884,14 @@ fn seven(seq: u32) -> Option<(SourceMeta, &'static [u8])> {
 }
 
 /// 4,096 repairs for 16 windows of 256 packets that never come, all of a
-/// window at one instant. The mean cost, and the highest of one instant.
-fn repairs_alone(limits: SessionLimits, c: &mut Counter) -> (u64, u64) {
+/// window at one instant. The mean cost, the highest of one instant, and that
+/// of an ordinary source packet.
+fn repairs_alone(limits: SessionLimits, c: &mut Counter) -> (u64, u64, u64) {
     let (mut s, k) = session(SessionConfig {
         limits,
         ..SessionConfig::default()
     });
-    honest_source(c, &mut s, &k);
+    let honest = honest_source(c, &mut s, &k);
     let (mut total, mut highest, mut n) = (0, 0, 0u32);
     for win in 0..16u32 {
         let (base, now) = (1_000 + win * 256, 3_000 + u64::from(win) * 10_000);
@@ -865,7 +911,7 @@ fn repairs_alone(limits: SessionLimits, c: &mut Counter) -> (u64, u64) {
         while s.recv_packet_with(now + 5_000, |_, _| ()).is_some() {}
         s.on_timer(now + 5_000);
     }
-    (total / u64::from(n), highest)
+    (total / u64::from(n), highest, honest)
 }
 
 /// A peer that sends only repairs, each as costly as one can be, must not
@@ -875,20 +921,23 @@ fn repairs_alone(limits: SessionLimits, c: &mut Counter) -> (u64, u64) {
 fn repairs_alone_do_not_buy_unlimited_work() {
     let Some(mut c) = Counter::new() else { return };
     let limits = SessionLimits::default();
-    let (each, turn) = repairs_alone(limits, &mut c);
+    let (each, turn, honest) = repairs_alone(limits, &mut c);
     println!("defaults: {each} instructions a repair, {turn} in the longest turn");
     // Ten milliseconds after the last one, with nothing else to do between.
-    assert!(turn < 160_000_000, "{turn}");
-    let (each, turn) = repairs_alone(
+    // On AVX2 a turn is 21,200 ordinary packets, with GFNI 16,600; the bound
+    // follows the ordinary packet, so it tightens when that gets cheaper.
+    assert!(turn < 24_000 * honest && each < 25 * honest, "{turn} {each}");
+    let (each, turn, honest) = repairs_alone(
         SessionLimits {
-            decoder_rows_per_ms: 512,
-            decoder_rows_burst: 4_096,
+            decoder_rows_per_ms: 64,
+            decoder_rows_per_packet: 0,
+            decoder_rows_burst: 1_024,
             ..limits
         },
         &mut c,
     );
-    println!("512 rows a ms: {each} instructions a repair, {turn} in the longest turn");
-    assert!(turn < 10_000_000 && each < 60_000, "{turn} {each}");
+    println!("64 rows a ms: {each} instructions a repair, {turn} in the longest turn");
+    assert!(turn < 2_000 * honest && each < 5 * honest, "{turn} {each}");
 }
 
 /// A second of 4K video as the mesh sends it, a fifth of it lost in bursts
@@ -964,6 +1013,7 @@ fn video_in_turns(turn_us: u64, limits: SessionLimits) -> (u64, u64, u64) {
 fn honest_video_meets_no_limit_whatever_a_turn_takes() {
     let free = SessionLimits {
         decoder_rows_per_ms: u32::MAX,
+        decoder_rows_per_packet: u32::MAX,
         decoder_rows_burst: u32::MAX,
         decoder_rows_per_turn: u32::MAX,
         ..SessionLimits::default()
@@ -981,14 +1031,15 @@ fn honest_video_meets_no_limit_whatever_a_turn_takes() {
 type Windows = fn(n: u32, turn: u32) -> (u32, u16, u16);
 
 /// One second of `per_ms` repairs a millisecond, none of whose packets ever
-/// come. The instructions of all, and of the most costly turn.
-fn a_second_of_repairs(at: Windows, per_ms: u32, limits: SessionLimits) -> Option<(u64, u64)> {
+/// come. The instructions of all, of the most costly turn, and of an ordinary
+/// source packet.
+fn a_second_of_repairs(at: Windows, per_ms: u32, limits: SessionLimits) -> Option<[u64; 3]> {
     let mut c = Counter::new()?;
     let (mut s, k) = session(SessionConfig {
         limits,
         ..SessionConfig::default()
     });
-    honest_source(&mut c, &mut s, &k);
+    let honest = honest_source(&mut c, &mut s, &k);
     let (mut total, mut highest, mut n) = (0, 0, 0u32);
     for turn in 0..1_000u32 {
         let now = 3_000 + u64::from(turn) * 1_000;
@@ -1009,7 +1060,41 @@ fn a_second_of_repairs(at: Windows, per_ms: u32, limits: SessionLimits) -> Optio
         total += cost;
         highest = highest.max(cost);
     }
-    Some((total, highest))
+    Some([total, highest, honest])
+}
+
+/// The costliest repairs there are, just enough to solve one window of 200
+/// packets after the other, 20 a millisecond. What a peer saved up is spent
+/// after a few; from then on none costs more than 20 source packets.
+#[test]
+fn repairs_that_solve_every_window_are_not_all_done() {
+    let Some(mut c) = Counter::new() else { return };
+    let (mut s, k) = session(SessionConfig::default());
+    let honest = honest_source(&mut c, &mut s, &k);
+    let (mut late, mut solved, mut n) = (0, 0, 0u32);
+    for win in 0..24u32 {
+        let (base, now) = (1_000 + win * 200, 3_000 + u64::from(win) * 10_000);
+        for _ in 0..200 {
+            n += 1;
+            let mut sym = [0u8; MAX_SYMBOL_LEN];
+            let len = encode_repair(base, 200, n as u16, seven, &mut sym).unwrap();
+            let h = w::header(PacketType::CodedRepair, 1, 1, n, 1_000);
+            let mut d = w::repair(h, (base, 200, n as u16), &sym[..len], Some(&k));
+            let cost = c.of(|| {
+                s.on_datagram(now, &mut d);
+            });
+            late += if win < 16 { 0 } else { cost };
+        }
+        if win == 1 {
+            solved = s.stats().pkts_fec_recovered;
+        }
+        while s.recv_packet_with(now + 5_000, |_, _| ()).is_some() {}
+        s.on_timer(now + 5_000);
+    }
+    let each = late / 1_600;
+    println!("{solved} packets solved in the first two windows; later {each} instructions a repair, a source packet {honest}");
+    assert!(solved >= 200, "{solved}");
+    assert!(each <= 20 * honest, "{each}, a source packet {honest}");
 }
 
 /// Keeping at it buys no more than a fraction of a core, whether the windows
@@ -1035,6 +1120,7 @@ fn a_second_of_repairs_costs_bounded_work() {
     ];
     let free = SessionLimits {
         decoder_rows_per_ms: u32::MAX,
+        decoder_rows_per_packet: u32::MAX,
         decoder_rows_burst: u32::MAX,
         decoder_rows_per_turn: u32::MAX,
         ..SessionLimits::default()
@@ -1042,10 +1128,10 @@ fn a_second_of_repairs_costs_bounded_work() {
     for (name, at) in attacks {
         for per_ms in [2, 8, 16, 32] {
             let limits = SessionLimits::default();
-            let Some((total, highest)) = a_second_of_repairs(at, per_ms, limits) else {
+            let Some([total, highest, honest]) = a_second_of_repairs(at, per_ms, limits) else {
                 return;
             };
-            let without = a_second_of_repairs(at, per_ms, free).unwrap().0;
+            let without = a_second_of_repairs(at, per_ms, free).unwrap()[0];
             println!(
                 "{name}, {per_ms} a ms: {} M instructions, {} M in the longest turn; \
                  without limits {} M",
@@ -1053,24 +1139,26 @@ fn a_second_of_repairs_costs_bounded_work() {
                 highest / 1_000_000,
                 without / 1_000_000
             );
-            // 8,192 rows a millisecond would be 9 G; what is charged is a
-            // bound from above, and the decoder does far less.
-            assert!(total < 1_500_000_000, "{name} {per_ms}: {total}");
-            assert!(highest < 100_000_000, "{name} {per_ms}: {highest}");
+            // What was saved up, 512 rows a millisecond and 32 for each
+            // repair. (A row takes a quarter of what a source packet does.)
+            // And what it takes to open a repair.
+            let n = u64::from(per_ms) * 1_000;
+            let most = (65_536 + 512_000 + 32 * n) * honest / 3 + 5 * n * honest;
+            assert!(total < most, "{name} {per_ms}: {total}");
+            assert!(highest < 12_000 * honest, "{name} {per_ms}: {highest}");
             assert!(total < without + without / 8, "{total} against {without}");
         }
-        // A stricter limit holds for every kind of attack. A row is about
-        // 1,100 instructions, and twice that where refusing most repairs
-        // leaves windows that are chained.
+        // A stricter limit holds for every kind of attack.
         let limits = SessionLimits {
-            decoder_rows_per_ms: 512,
-            decoder_rows_burst: 16_384,
+            decoder_rows_per_ms: 64,
+            decoder_rows_per_packet: 0,
+            decoder_rows_burst: 2_048,
             ..SessionLimits::default()
         };
-        let total = a_second_of_repairs(at, 32, limits).unwrap().0;
-        println!("{name}, 32 a ms, 512 rows a ms: {} M", total / 1_000_000);
-        // And up to 10,000 for each repair that is opened and refused.
-        assert!(total < 528_000 * 2_500 + 32_000 * 10_000, "{name}: {total}");
+        let [total, _, honest] = a_second_of_repairs(at, 32, limits).unwrap();
+        println!("{name}, 32 a ms, 64 rows a ms: {} M", total / 1_000_000);
+        let most = 66_048 * honest / 3 + 32_000 * 3 * honest;
+        assert!(total < most, "{name}: {total}");
     }
 }
 
@@ -1105,15 +1193,17 @@ fn sources_for_pending_equations_cost_bounded_work() {
     };
     let free = run(SessionLimits {
         decoder_rows_per_ms: u32::MAX,
+        decoder_rows_per_packet: u32::MAX,
         decoder_rows_burst: u32::MAX,
         decoder_rows_per_turn: u32::MAX,
         ..SessionLimits::default()
     });
     let strict = run(SessionLimits {
-        decoder_rows_per_turn: 1_024,
+        decoder_rows_per_packet: 0,
+        decoder_rows_per_turn: 256,
         ..SessionLimits::default()
     });
-    println!("54 packets: {free} instructions without limits, {strict} with 1,024 rows a turn");
+    println!("54 packets: {free} instructions without limits, {strict} with 256 rows a turn");
     assert!(strict < 3_000_000 && free > 2 * strict, "{strict} of {free}");
 }
 

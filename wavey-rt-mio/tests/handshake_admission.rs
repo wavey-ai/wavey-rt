@@ -725,8 +725,10 @@ fn many_hellos_share_what_they_may_draw() {
     assert!(bytes <= 80 << 20, "{bytes} bytes for {HELLOS} hellos");
 }
 
-/// Sessions nobody ever claims go away again, and there is a limit to how
-/// many there can be meanwhile.
+/// Sessions nobody ever claims go away again when a stream begins, and there
+/// is a limit to how many new ones there can be at once. (How many in all is
+/// `max_sessions`: until there is media for them they cannot be told from
+/// callers whose only probe was lost.)
 #[test]
 fn hellos_do_not_create_sessions_without_limit() {
     const HELLOS: u32 = 3_000;
@@ -746,11 +748,16 @@ fn hellos_do_not_create_sessions_without_limit() {
     }
     let alive = |lst: &Engine| ids.iter().filter(|&&id| lst.is_connected(id)).count();
     let at_once = alive(&lst);
-    for _ in 0..60_000 {
+    for f in 0..6_000 {
+        if f % 100 == 0 {
+            for &id in ids.iter().filter(|_| f < 1_000) {
+                let _ = lst.send_unit(clock.0, id, f, 0, 1, Priority::Ref, &[3; 700]);
+            }
+        }
         clock.step(&mut lst, Duration::from_millis(10));
     }
     let later = alive(&lst);
-    println!("{HELLOS} hellos: {at_once} sessions at once, {later} ten minutes later");
+    println!("{HELLOS} hellos: {at_once} sessions at once, {later} after a minute of media");
     assert!(at_once <= 2_000, "{at_once} sessions");
     assert_eq!(later, 0, "sessions of hellos nobody stood behind");
 }
@@ -928,6 +935,16 @@ fn the_first_frame_does_not_wait_for_a_proof() {
         let (mut dgrams, mut bytes) = (0, 0);
         for _ in 0..100 {
             clock.step(&mut lst, Duration::from_micros(200));
+            // As long as that, or more comes at once than the socket holds.
+            std::thread::sleep(Duration::from_micros(200));
+            let got = drain(&viewer);
+            dgrams += got.0;
+            bytes += got.1;
+        }
+        // Those 20 ms are the engine's; what it has sent takes real time.
+        let start = Instant::now();
+        while bytes < frame && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
             let got = drain(&viewer);
             dgrams += got.0;
             bytes += got.1;

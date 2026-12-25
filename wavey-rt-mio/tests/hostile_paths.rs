@@ -337,11 +337,21 @@ fn probes_keep_the_other_path_of_a_bonded_session_up() {
     );
     assert!(eng.add_path(id, 1, b.local_addr().unwrap()));
     let k = SessionCrypto::from_keys([2; 32], [1; 32]);
-    let (t0, mut n, mut got) = (Instant::now(), 0u32, [0u32; 2]);
-    // A path counts as down 3 s after the last sign of the peer on it.
-    while t0.elapsed() < 3_600 * MS {
+    // A path counts as down 3 s after the last sign of the peer on it, and
+    // gets no more media then. Both have to get some later than that, whenever
+    // a busy machine comes round to it.
+    let (t0, mut n, mut later) = (Instant::now(), 0u32, [false; 2]);
+    while later != [true; 2] {
+        let now = t0.elapsed();
+        assert!(
+            now < 10_000 * MS,
+            "media on each path after 3.4 s: {later:?}"
+        );
         n += 1;
-        let probe = w::bare(w::header(PacketType::PathProbe, 0, id, 1_000, 100));
+        // A probe says the round trip both sides see. (On a busy machine that
+        // is not the 1 ms it would be, and a wrong one is not believed.)
+        let rtt = eng.stats(id).unwrap().srtt_us.max(1_000);
+        let probe = w::bare(w::header(PacketType::PathProbe, 0, id, rtt, rtt / 10));
         a.send_to(&probe, eng.local_addr()).unwrap();
         let mut h = w::header(PacketType::Feedback, 0, id, n, 0);
         h.path_id = 1;
@@ -354,14 +364,12 @@ fn probes_keep_the_other_path_of_a_bonded_session_up() {
         serve(&mut eng, 20 * MS);
         eng.send_frame(Instant::now(), id, n, Priority::Ref, &[1; 500]);
         serve(&mut eng, 20 * MS);
-        got = [&a, &b].map(|s| {
-            let (mut media, mut buf) = (0, [0u8; 2048]);
+        for (s, later) in [&a, &b].into_iter().zip(&mut later) {
+            let mut buf = [0u8; 2048];
             while let Ok(n) = s.recv(&mut buf) {
                 let h = CommonHeader::decode(&buf[..n]).unwrap();
-                media += u32::from(h.pkt_type == PacketType::SourceData);
+                *later |= h.pkt_type == PacketType::SourceData && now > 3_400 * MS;
             }
-            media
-        });
+        }
     }
-    assert!(got[0] > 0 && got[1] > 0, "the last frame: {got:?}");
 }

@@ -77,7 +77,11 @@ const SESSION_BLOCKS: usize = 4;
 const TRIM_AT_ONCE: usize = 256;
 const CLOSE_AT_ONCE: usize = 16;
 /// Buffers of each kind that `trim_pool` keeps although they were not needed.
-const TRIM_KEEPS: usize = 2;
+const TRIM_KEEPS: usize = 4;
+/// Pages of each size and blocks (0.6 MB) that a thread keeps when its last
+/// session has closed: enough for the start of the next one.
+const LAST_PAGES: [usize; 3] = [16, 16, 4];
+const LAST_BLOCKS: usize = 16;
 
 type Block = [RcvSlot; BLOCK_SLOTS];
 /// One of `PAGE_BYTES`, and `PAGE_PAD` to start on a cache line.
@@ -97,8 +101,7 @@ struct Pool {
     /// The fewest pages of each size and blocks parked at once since the last
     /// trim: that many were not needed.
     least: [usize; 4],
-    /// The last trim, and how many there were (wrapping).
-    trimmed_us: u64,
+    /// How many trims there were (wrapping).
     trims: u32,
 }
 
@@ -111,7 +114,6 @@ impl Pool {
             blocks: Vec::with_capacity(POOL_BLOCKS),
             sessions: Arc::new(AtomicUsize::new(0)),
             least: [0; 4],
-            trimmed_us: 0,
             trims: 0,
         }
     }
@@ -130,11 +132,10 @@ impl Pool {
         block
     }
 
-    /// Frees what has stayed parked since the last trim, if that is `hold`
-    /// ago or longer. (Engines that share a thread may not share a clock:
-    /// `trimmed_us` may be in the future.)
-    fn trim(&mut self, now: u64, hold: u64) -> u32 {
-        if now.abs_diff(self.trimmed_us) >= hold {
+    /// Frees what has stayed parked since the last trim, if there was none
+    /// since the caller's last look, at which it was told `seen`.
+    fn trim(&mut self, seen: u32) -> u32 {
+        if seen == self.trims {
             let mut left = TRIM_AT_ONCE;
             for (shelf, least) in self.pages.iter_mut().zip(&mut self.least) {
                 free_oldest(shelf, least, &mut left);
@@ -148,15 +149,22 @@ impl Pool {
                 *least = shelf.len();
             }
             self.least[3] = self.blocks.len();
-            self.trimmed_us = now;
             self.trims = self.trims.wrapping_add(1);
         }
         self.trims
     }
 
     /// Brings the shelves nearer to what the sessions left on the thread may
-    /// keep.
+    /// keep. When there are none left nobody waits, and nobody would come by
+    /// to free the rest later.
     fn session_closed(&mut self) {
+        if self.sessions.load(Relaxed) == 0 {
+            for (shelf, keep) in self.pages.iter_mut().zip(LAST_PAGES) {
+                shelf.truncate(keep);
+            }
+            self.blocks.truncate(LAST_BLOCKS);
+            return;
+        }
         for size in 0..PAGE_BYTES.len() {
             let max = self.at_most(POOL_PAGES[size], SESSION_PAGES[size]);
             let shelf = &mut self.pages[size];
@@ -205,18 +213,21 @@ fn park<T>(shelf: &mut Vec<T>, x: T, max: usize) {
 fn free_oldest<T>(shelf: &mut Vec<T>, least: &mut usize, left: &mut usize) {
     // Parking may have dropped some of them since.
     let unused = (*least).min(shelf.len());
-    let spare = TRIM_KEEPS + (shelf.len() - unused) / 8;
+    let spare = TRIM_KEEPS + (shelf.len() - unused) / 4;
     let n = unused.saturating_sub(spare).min(*left);
     shelf.drain(..n);
     *least -= n;
     *left -= n;
 }
 
-/// Frees the storage that the sessions of this thread have not needed for
-/// `hold` µs. Returns another number each time it has freed all of that: what
-/// was not needed between two such times is freed at the second.
-pub(super) fn trim_pool(now_us: u64, hold: u64) -> u32 {
-    with_pool(|p| p.trim(now_us, hold)).unwrap_or(0)
+/// Frees the storage that the sessions of this thread have not needed for a
+/// while. Returns another number each time it has freed all of that: what was
+/// not needed between two such times is freed at the second. Each session
+/// looks once in its hold time and says what it was told then (0 the first
+/// time): if that number still holds, nobody has done it for as long. No clock
+/// is compared, because engines that share a thread do not share one.
+pub(super) fn trim_pool(seen: u32) -> u32 {
+    with_pool(|p| p.trim(seen)).unwrap_or(0)
 }
 
 thread_local! {
@@ -1239,17 +1250,24 @@ mod tests {
                 s.advance(121, 263);
             }
             assert_eq!(pooled(), (100, [0, 400, 0]));
-            // They close: what stays parked falls to what always may.
+            // They close: what stays parked falls to what always may, and
+            // with the last one to what the next begins with.
+            all.truncate(1);
+            assert_eq!(sessions_here(), 1);
+            assert_eq!(pooled(), (POOL_BLOCKS, [0, POOL_PAGES[1], 0]));
             drop(all);
             assert_eq!(sessions_here(), 0);
-            assert_eq!(pooled(), (POOL_BLOCKS, [0, POOL_PAGES[1], 0]));
+            assert_eq!(pooled(), (LAST_BLOCKS, [0, LAST_PAGES[1], 0]));
 
             let mut s = filled(65_536, 65_536, 1_400);
             assert_eq!(s.in_use().0, 1_024);
             s.reset(70_000);
             assert_eq!(s.in_use(), (0, 0));
             assert!(!s.present(65_535));
-            assert_eq!(pooled(), (POOL_BLOCKS, [0, POOL_PAGES[1], POOL_PAGES[2]]));
+            let (blocks, pages) = pooled();
+            assert_eq!((blocks, pages[2]), (POOL_BLOCKS, POOL_PAGES[2]));
+            drop(s);
+            assert_eq!(pooled(), (LAST_BLOCKS, [0, LAST_PAGES[1], LAST_PAGES[2]]));
         });
     }
 
@@ -1257,7 +1275,6 @@ mod tests {
     #[test]
     fn the_pool_gives_back_what_it_does_not_need() {
         on_new_thread(|| {
-            const HOLD: u64 = 5_000_000;
             let mut s = filled(4_096, 0, 0);
             let mut seq = 0;
             // Bursts of 240 packets (20 pages, 5 blocks at most) or 60.
@@ -1272,29 +1289,31 @@ mod tests {
             let all = (pooled().0 + s.in_use().0, pooled().1[1] + s.in_use().1);
             assert!(all.0 >= 4 && all.1 >= 20, "{all:?}");
             // The first look sees only the time before the burst.
-            assert_eq!(trim_pool(HOLD, HOLD), 1);
+            assert_eq!(trim_pool(0), 1);
             assert_eq!(pooled().1[1] + s.in_use().1, all.1);
             // Large bursts now and then keep what they need.
             for i in 2..5 {
                 burst(&mut s, 60);
                 burst(&mut s, 240);
-                assert_eq!(trim_pool(HOLD * i, HOLD), i as u32);
+                assert_eq!(trim_pool(i - 1), i);
                 assert!(pooled().1[1] + s.in_use().1 >= all.1);
             }
-            // Between two looks nothing happens.
+            // Nothing happens at the look of a session that has not seen the
+            // last trim yet.
             let before = pooled();
-            assert_eq!((trim_pool(HOLD * 5 - 1, HOLD), pooled()), (4, before));
+            assert_eq!((trim_pool(3), pooled()), (4, before));
             // Small bursts do not need all of it.
             burst(&mut s, 60);
-            assert_eq!(trim_pool(HOLD * 5, HOLD), 5);
+            assert_eq!(trim_pool(4), 5);
             burst(&mut s, 60);
-            assert_eq!(trim_pool(HOLD * 6, HOLD), 6);
+            assert_eq!(trim_pool(5), 6);
             let kept = pooled().1[1] + s.in_use().1;
-            assert!((5..=8).contains(&kept), "{kept}");
-            // Without any, next to nothing is parked in the end. A clock that
-            // is behind does not matter.
-            trim_pool(1_000, HOLD);
-            assert_eq!(trim_pool(1_000 + HOLD, HOLD), 8);
+            // They take 5 pages; a few to spare, and the one being filled.
+            let most = 5 + (TRIM_KEEPS + 5 / 4) + 1;
+            assert!((5..=most).contains(&kept) && most < all.1, "{kept}");
+            // Without any, next to nothing is parked in the end.
+            trim_pool(6);
+            assert_eq!(trim_pool(7), 8);
             assert_eq!(pooled(), (TRIM_KEEPS, [0, TRIM_KEEPS, 0]));
             burst(&mut s, 240);
         });
@@ -1309,22 +1328,22 @@ mod tests {
                 s.advance(121, 263);
             }
             assert_eq!(pooled(), (200, [0, 800, 0]));
-            assert_eq!(trim_pool(10, 10), 1);
+            assert_eq!(trim_pool(0), 1);
             assert_eq!(pooled(), (200, [0, 800, 0]));
             for parked in [800 - 256, 800 - 512, 800 - 768] {
-                assert_eq!(trim_pool(20, 10), 1);
+                assert_eq!(trim_pool(1), 1);
                 assert_eq!(pooled(), (200, [0, parked, 0]));
             }
-            assert_eq!(trim_pool(20, 10), 2);
+            assert_eq!(trim_pool(1), 2);
             assert_eq!(pooled(), (TRIM_KEEPS, [0, TRIM_KEEPS, 0]));
             // A session with nothing stored lets the shelves shrink too.
             for s in &mut all {
                 s.reset(300);
             }
             assert_eq!(pooled(), (800, [0, 800, 0]));
-            while let Some(s) = all.pop() {
+            while all.len() > 1 {
                 let before = pooled();
-                drop(s);
+                all.pop();
                 let after = pooled();
                 assert!(before.0 - after.0 <= CLOSE_AT_ONCE);
                 assert!(before.1[1] - after.1[1] <= CLOSE_AT_ONCE);
@@ -1332,6 +1351,9 @@ mod tests {
                 assert_eq!(after.1[1], may);
             }
             assert_eq!(pooled(), (POOL_BLOCKS, [0, POOL_PAGES[1], 0]));
+            // Nobody waits for the last one.
+            drop(all);
+            assert_eq!(pooled(), (LAST_BLOCKS, [0, LAST_PAGES[1], 0]));
         });
     }
 
@@ -1345,7 +1367,7 @@ mod tests {
                 on_new_thread(move || {
                     drop(gone);
                     assert_eq!(sessions_here(), 0);
-                    assert_eq!(pooled(), (POOL_BLOCKS, [0, POOL_PAGES[1], 0]));
+                    assert_eq!(pooled(), (LAST_BLOCKS, [0, LAST_PAGES[1], 0]));
                 });
             }
             assert_eq!(sessions_here(), 0);
@@ -1354,10 +1376,7 @@ mod tests {
             assert_eq!(sessions_here(), 40);
             drop(here);
             let (blocks, pages) = pooled();
-            assert!(
-                blocks <= POOL_BLOCKS && pages[1] <= POOL_PAGES[1],
-                "{blocks} {pages:?}"
-            );
+            assert_eq!((blocks, pages), (LAST_BLOCKS, [0, LAST_PAGES[1], 0]));
         });
     }
 

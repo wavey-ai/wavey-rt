@@ -187,6 +187,8 @@ struct SlotEntry {
     /// not feedback only.
     sends: bool,
     standing: Standing,
+    /// `Silent`, and counts as a new caller.
+    fresh: bool,
     // Line 2.
     /// When this session wants a turn: `Some(0)` is "on the next pass".
     due: Option<u64>,
@@ -275,6 +277,7 @@ impl SlotEntry {
             sends: false,
             unsettled: false,
             standing: Standing::Own,
+            fresh: false,
             told: false,
             told_again: false,
             last_hs_us: 0,
@@ -3082,7 +3085,7 @@ impl Engine {
             }
             None => {}
         }
-        if !self.may_admit(now_us) {
+        if !self.may_admit(now_us, key.0) {
             return;
         }
         if self.hello_pending.len() >= self.hello_queue_cap {
@@ -3157,7 +3160,7 @@ impl Engine {
         };
         if template.crypto.is_none() != pqc.is_some()
             || self.hello_index.contains_key(&key)
-            || !self.may_accept(now_us)
+            || !self.may_accept(now_us, from)
         {
             return;
         }

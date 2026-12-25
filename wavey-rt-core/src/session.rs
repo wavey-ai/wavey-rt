@@ -966,10 +966,6 @@ mod guard;
 use guard::{Budget, Kind, ReplayGuard};
 pub use guard::{Arrival, SessionLimits};
 
-/// Pending equations that are not worth looking for the packets missing
-/// around them. Streams on links that lose a tenth rarely have more.
-const FEW_PENDING: u32 = 32;
-
 /// Largest control datagram held in the session itself: a feedback without
 /// NAK ranges (60 bytes sealed) or an RTT sync.
 const SMALL_CTRL_LEN: usize = 62;
@@ -1169,7 +1165,9 @@ pub struct Session {
     rtt_floor_loose: bool,
     /// Packets the peer may still name in NAK ranges.
     nak_budget: Budget,
-    /// The stream has stopped, and `trim_pool` returned this then.
+    /// What `trim_pool` returned at this session's last look, and at the first
+    /// one since the stream stopped.
+    pool_seen: u32,
     idle_trims: Option<u32>,
 
     // ----- Loss recovery (receiver); all empty unless `lossy` -----
@@ -1199,12 +1197,12 @@ pub struct Session {
     proactive_repair_gap_us: u64,
     /// Sliding-window RLNC decoder.
     fec_dec: FecDecoder,
-    /// Row operations the peer may still make it do, and the end of the
-    /// newest window among its pending equations.
+    /// Row operations the peer may still make it do.
     decoder_budget: Budget,
-    decoder_end: u32,
-    /// What the equations are longer than their windows, in 64 packets.
-    decoder_long: u32,
+    /// Authentic repairs, and source packets and repairs that `decoder_budget`
+    /// has been paid for.
+    repairs_recv: u64,
+    decoder_paid: u64,
     /// Reusable scratch buffer for Feedback NAK range assembly (zero per-feedback alloc).
     naks_scratch: Vec<(u32, u32)>,
     /// Reusable flat buffers for collecting FEC recoveries inside `on_datagram`
@@ -1368,10 +1366,11 @@ impl Session {
             rtt_floor_us: 0,
             rtt_floor_loose: true,
             decoder_budget: Budget::full(limits.decoder_rows_burst),
-            decoder_end: 0,
-            decoder_long: 0,
+            repairs_recv: 0,
+            decoder_paid: 0,
             nak_budget: Budget::full(limits.nak_lookups_burst),
             rcv_trim_at_us: u64::MAX,
+            pool_seen: 0,
             idle_trims: None,
         }
     }
@@ -3070,9 +3069,10 @@ impl Session {
         // recently belated arrival!) in for a possible domino cascade!
         if self.lossy
             && (inserted || cached_belated)
-            && self.fec_dec.active_pivots() > 0
-            && self.may_feed_decoder(now_us, seq)
+            && self.fec_dec.may_contain(seq)
+            && self.may_decode(now_us)
         {
+            let work = self.fec_dec.work();
             self.fec_recovered_meta.clear();
             self.fec_recovered_slab.clear();
             let metas = &mut self.fec_recovered_meta;
@@ -3093,6 +3093,7 @@ impl Session {
                     metas.push((rseq, rmeta, off, rpay.len()));
                 },
             );
+            self.charge_decoder(work);
             let metas = std::mem::take(&mut self.fec_recovered_meta);
             let slab = std::mem::take(&mut self.fec_recovered_slab);
             for &(rseq, rmeta, off, len) in &metas {
@@ -3175,9 +3176,6 @@ impl Session {
             // The copy says what the first one said.
             return true;
         }
-        if !self.may_decode(now_us, &rh) {
-            return true;
-        }
 
         // A sender has a ring of unacknowledged packets at most, so none of
         // its repairs reaches two rings past the packet we wait for. Such an
@@ -3189,6 +3187,7 @@ impl Session {
             self.stats.out_of_window += 1;
             return true;
         }
+        self.repairs_recv += 1;
 
         let rcv = &self.rcv;
         // Most repairs find nothing missing: see that from the slots alone.
@@ -3198,6 +3197,12 @@ impl Session {
             self.fec_dec.note_redundant_repair();
             return true;
         }
+        if !self.may_decode(now_us) {
+            return true;
+        }
+        self.bound_decoder_memory();
+        let rcv = &self.rcv;
+        let work = self.fec_dec.work();
         let expire_floor = self.fec_floor();
         self.fec_recovered_meta.clear();
         self.fec_recovered_slab.clear();
@@ -3216,6 +3221,7 @@ impl Session {
                 metas.push((rseq, rmeta, off, rpay.len()));
             },
         );
+        self.charge_decoder(work);
         if self.fec_dec.active_pivots() > 0 {
             self.set_lossy();
         }
@@ -3238,119 +3244,40 @@ impl Session {
         true
     }
 
-    /// Charges the peer for the work of one repair, if it is about a missing
-    /// packet. False if that is more than the peer may still ask for.
-    ///
-    /// The decoder does not tell what it does, so this is a bound from
-    /// above, by the packets missing nearby. No two pending equations begin
-    /// with the same packet and none begins with one that is here, so a
-    /// repair is reduced by no more of them than its window lacks packets.
-    /// It is then subtracted from those that contain its first packet, which
-    /// begin at most a window before it. How long they are goes by the same
-    /// number. What present packets add is a quarter of an operation each.
-    ///
-    /// Windows that each begin where the one before ends can make every
-    /// pending equation one about the packets of all later ones, so that a
-    /// single datagram takes 100 million instructions. The memory they take
-    /// shows it.
-    #[inline(never)]
-    fn may_decode(&mut self, now_us: u64, rh: &RepairHeader) -> bool {
-        let end = rh.win_base.wrapping_add(u32::from(rh.win_len));
-        if !seq_lt(self.rcv_contig, end) {
-            return true; // Nothing is missing: the decoder only looks.
-        }
-        let pending = self.fec_dec.active_pivots() as u32;
-        if pending == 0 || seq_lt(self.decoder_end, end) {
-            self.decoder_end = end;
-        }
-        let here = u32::from(rh.win_len).div_ceil(4);
-        if pending <= FEW_PENDING {
-            // As good a bound as any, for less than it takes to look.
-            self.decoder_long = 0;
-            let rows = 2 * pending * u32::from(rh.win_len).div_ceil(64);
-            return self.take_rows(now_us, here + rows);
-        }
-        let missing = self.missing_in(rh.win_base, rh.win_len.into());
-        if missing == 0 {
-            return true;
-        }
-        let (held, most) = (self.fec_dec.heap_bytes(), self.cfg.limits.decoder_bytes);
-        if held > most as usize {
-            self.fec_dec = FecDecoder::new();
-            self.fec_dec.warm_up();
-            self.decoder_end = end;
-            return self.take_rows(now_us, here);
-        }
-        // 128 KiB are 64 terms for each of 256 equations.
-        self.decoder_long = (held.saturating_sub(most as usize / 2) >> 17) as u32;
-        let rows = here + self.rows_about(rh.win_base, missing, pending, missing.min(pending));
-        self.take_rows(now_us, rows)
+    /// Whether the peer may make the decoder do more now. What a datagram takes
+    /// shows only when it is done: the caller notes it in `charge_decoder`,
+    /// and the peer may be in debt after it. One that is refused is a repair
+    /// that got lost, or a source packet the pending equations are not told
+    /// of (it is received all the same): resends heal both.
+    fn may_decode(&mut self, now_us: u64) -> bool {
+        let l = &self.cfg.limits;
+        let arrived = self.pkts_recv + self.repairs_recv;
+        let earned = (arrived - self.decoder_paid) * u64::from(l.decoder_rows_per_packet);
+        self.decoder_paid = arrived;
+        self.decoder_budget
+            .refill(now_us, earned, l.decoder_rows_per_ms, l.decoder_rows_burst);
+        self.decoder_budget.allows(1, l.decoder_rows_per_turn)
     }
 
-    /// Row operations for `reduced` equations and all of the `pending` ones
-    /// that may contain packet `seq`, from which on `missing` are missing.
-    fn rows_about(&self, seq: u32, missing: u32, pending: u32, reduced: u32) -> u32 {
-        let mut near = missing;
-        if pending > missing {
-            let reach = crate::fec::MAX_WINDOW as u32 - 1;
-            let floor = self.fec_floor();
-            let base = seq.wrapping_sub(reach);
-            let base = if seq_lt(base, floor) { floor } else { base };
-            near += self.missing_in(base, (seq.wrapping_sub(base)).min(reach));
+    /// The decoder has worked since its count was `before`.
+    #[inline]
+    fn charge_decoder(&mut self, before: u64) {
+        self.decoder_budget.charge(self.fec_dec.work() - before);
+    }
+
+    /// Empties a decoder that holds more than the application wants it to.
+    /// Unless it wants less than a decoder can hold there is nothing to do.
+    fn bound_decoder_memory(&mut self) {
+        let most = self.cfg.limits.decoder_bytes as usize;
+        if most < FecDecoder::MAX_HEAP && self.fec_dec.heap_bytes() > most {
+            self.fec_dec = FecDecoder::new();
+            self.fec_dec.warm_up();
         }
-        (reduced + near.min(pending)) * (1 + near / 64 + self.decoder_long)
     }
 
     /// The oldest packet the decoder may still be asked about.
     fn fec_floor(&self) -> u32 {
         self.rcv_start.wrapping_sub(self.fec_keep_back() as u32)
-    }
-
-    /// Packets from `base` on the decoder would have to solve for: none if
-    /// that is about one that is no longer kept.
-    fn missing_in(&self, base: u32, len: u32) -> u32 {
-        let floor = self.fec_floor();
-        let (mut missing, mut done) = (0, 0);
-        while done < len {
-            let (first, n) = (base.wrapping_add(done), (len - done).min(64));
-            let gaps = !self.rcv.present_bits(first, n) & (u64::MAX >> (64 - n));
-            if gaps != 0 && seq_lt(first.wrapping_add(gaps.trailing_zeros()), floor) {
-                return 0;
-            }
-            missing += gaps.count_ones();
-            done += n;
-        }
-        missing
-    }
-
-    /// The same for a source packet the pending equations may contain. The
-    /// packet itself is kept in any case; without this, equations that
-    /// contain it are of no use until another repair tells of it.
-    #[inline(never)]
-    fn may_feed_decoder(&mut self, now_us: u64, seq: u32) -> bool {
-        if !seq_lt(seq, self.decoder_end) {
-            // Newer than all of them: the decoder only looks.
-            return true;
-        }
-        let pending = self.fec_dec.active_pivots() as u32;
-        let rows = if pending <= FEW_PENDING {
-            pending * (1 + self.decoder_long)
-        } else {
-            self.rows_about(seq, 1, pending, 0)
-        };
-        self.take_rows(now_us, rows)
-    }
-
-    #[inline]
-    fn take_rows(&mut self, now_us: u64, rows: u32) -> bool {
-        let l = &self.cfg.limits;
-        self.decoder_budget.take(
-            now_us,
-            rows,
-            l.decoder_rows_per_ms,
-            l.decoder_rows_burst,
-            l.decoder_rows_per_turn,
-        )
     }
 
     /// Frees receive memory that has not been needed for a while: of the
@@ -3362,7 +3289,8 @@ impl Session {
     fn release_receive_memory(&mut self, now_us: u64) {
         let hold = self.memory_hold_us();
         self.rcv_trim_at_us = now_us.saturating_add(hold);
-        let trims = rcv_store::trim_pool(now_us, hold);
+        let trims = rcv_store::trim_pool(self.pool_seen);
+        self.pool_seen = trims;
         if now_us.saturating_sub(self.last_insert_us) <= hold {
             self.idle_trims = None;
             return;
