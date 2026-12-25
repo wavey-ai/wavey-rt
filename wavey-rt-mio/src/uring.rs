@@ -185,6 +185,7 @@
 //! is_send::<wavey_rt_mio::uring::Waker>();
 //! ```
 
+mod quiet;
 mod sys;
 
 #[cfg(target_endian = "big")]
@@ -1929,6 +1930,9 @@ pub struct Ring {
     #[cfg(test)]
     pub(crate) waits: Waits,
     enters: u64,
+    /// See [`Ring::submit_and_wait_quiet`].
+    quiet: quiet::Quiet,
+    quiet_waits: u64,
     other_syscalls: u64,
     sqes_consumed: u64,
     arms: u64,
@@ -2267,6 +2271,8 @@ impl Ring {
             #[cfg(test)]
             waits: Waits::default(),
             enters: 0,
+            quiet: quiet::Quiet::Unused,
+            quiet_waits: 0,
             other_syscalls,
             sqes_consumed: 0,
             arms: 0,
@@ -3635,6 +3641,7 @@ impl Ring {
     /// registered ring fd (only its thread can) and the sockets'
     /// duplicates. For `shutdown` and `Drop`.
     fn release_descriptors(&mut self) {
+        self.quiet = quiet::Quiet::Unused;
         if self.live && self.issuer == thread_mark() && self.registered_ring_fd() {
             let up = sys::RsrcUpdate {
                 offset: self.enter_fd,
