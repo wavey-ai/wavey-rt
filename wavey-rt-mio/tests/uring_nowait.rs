@@ -106,6 +106,16 @@ fn unanswered(host: Ipv4Addr) -> bool {
 
 #[test]
 fn full_send_buffer_fails_at_submit_and_is_never_parked() {
+    full_send_buffer(true);
+}
+
+/// The same with a request for every send.
+#[test]
+fn full_send_buffer_fails_at_submit_without_batches_too() {
+    full_send_buffer(false);
+}
+
+fn full_send_buffer(batches: bool) {
     if let Err(e) = uring::probe() {
         eprintln!("SKIP: {e}");
         return;
@@ -144,6 +154,7 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     assert_eq!(rc, 0);
 
     let mut ring = Ring::new(&Config::default()).unwrap();
+    ring.set_send_batches(batches);
     let id = ring.register_socket(&sock, 1).unwrap();
     const N: u64 = 48;
     let payload = [0x5au8; 1400];
@@ -201,6 +212,7 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     let bytes = accepted as i32 * payload.len() as i32;
     assert!(sent >= bytes, "{sent} of {bytes} accepted bytes were sent now");
     assert_eq!(ring.stats().sqes, N);
+    assert_eq!(ring.send_batches() > 0, batches);
     assert_eq!(ring.pending_sqes(), 0);
 
     // Wait out neighbour resolution (about 3 s, then the kernel drops what

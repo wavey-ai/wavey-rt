@@ -185,6 +185,7 @@
 //! is_send::<wavey_rt_mio::uring::Waker>();
 //! ```
 
+mod many;
 mod quiet;
 mod sys;
 mod watch;
@@ -604,7 +605,8 @@ pub struct Stats {
     /// `io_uring_register` calls and descriptor duplications/closes
     /// (socket registration; none on the datapath).
     pub other_syscalls: u64,
-    /// SQEs consumed by the kernel.
+    /// Queue entries the kernel has carried out: as requests of the ring, or
+    /// as messages of a `sendmmsg` ([`Ring::set_send_batches`]).
     pub sqes: u64,
     /// CQEs reaped.
     pub cqes: u64,
@@ -1948,6 +1950,8 @@ pub struct Ring {
     #[cfg(test)]
     pub(crate) waits: Waits,
     enters: u64,
+    /// See [`Ring::set_send_batches`].
+    many: Box<many::Many>,
     /// See [`Ring::submit_and_wait_quiet`].
     quiet: quiet::Quiet,
     quiet_waits: u64,
@@ -2293,6 +2297,7 @@ impl Ring {
             quiet: quiet::Quiet::Unused,
             quiet_waits: 0,
             other_syscalls,
+            many: many::Many::new(),
             sqes_consumed: 0,
             arms: 0,
             gso_fallbacks: 0,
@@ -2821,6 +2826,7 @@ impl Ring {
         if matches!(timeout, Some(d) if d.is_zero()) {
             min = 0;
         }
+        self.send_many();
         let to_submit = self.tx.sq_pending();
         if to_submit == 0 {
             let ready = self.rx.refresh_tail();
@@ -2941,15 +2947,20 @@ impl Ring {
                 }
             }
             if self.tx.sq_pending() == 0 {
-                // Every queued send has completed: its memory is free.
-                self.tx.arena_pos = 0;
-                self.tx.slots_used = 0;
-                if !self.closing.is_empty() {
-                    self.release_closed();
-                }
+                self.sends_done();
             }
         }
         Ok(())
+    }
+
+    /// Every queued send has completed: its memory is free.
+    #[inline]
+    fn sends_done(&mut self) {
+        self.tx.arena_pos = 0;
+        self.tx.slots_used = 0;
+        if !self.closing.is_empty() {
+            self.release_closed();
+        }
     }
 
     /// Looks at the completions of the batch the kernel has just taken for
