@@ -17,6 +17,11 @@
 //!               PATHCHK=1 adds an engine's per-datagram path-table calls
 //!   RSS=n       resident memory per session with n receive sessions
 //!   STALL=n     time of the first datagram on each of n new sessions
+//!   HOT=n       n events (datagrams, ticks) at a time: their datagrams are
+//!               copied into a warm buffer first, outside the clock, as a
+//!               socket read leaves them; each group counts with its fastest
+//!               repetition. Without it about half of the time of a clean
+//!               stream is the recorded trace arriving from memory.
 //! ```
 
 use std::collections::BinaryHeap;
@@ -292,6 +297,43 @@ fn replay(tr: &Trace, mode: Mode, o: &Opts) -> (u64, u64, u64, u64) {
     (delivered, sum ^ tmo, fb, rx.stats().pkts_fec_recovered)
 }
 
+/// One repetition of `HOT=n`: lowers `best` (ns, per group of events) to this
+/// one's times. Returns `(delivered, checksum)`.
+#[inline(never)]
+fn replay_hot(tr: &Trace, n: usize, hot: &mut [u8], best: &mut [u64]) -> (u64, u64) {
+    let mut rx = new_rx(tr);
+    let mut out = vec![0u8; MAX_DATAGRAM_LEN];
+    let (mut delivered, mut sum) = (0u64, 0u64);
+    for (evs, best) in tr.evs.chunks(n).zip(best) {
+        for (&(_, off, len), b) in evs.iter().zip(hot.chunks_exact_mut(HOT_STRIDE)) {
+            if len != TICK {
+                b[..len].copy_from_slice(&tr.bytes[off..off + len]);
+            }
+        }
+        let t = Instant::now();
+        for (&(now, _, len), b) in evs.iter().zip(hot.chunks_exact_mut(HOT_STRIDE)) {
+            if len != TICK {
+                rx.on_datagram(now, &mut b[..len]);
+                continue;
+            }
+            rx.on_timer(now);
+            while let Some(x) = rx.recv_packet_with(now, |m, d| m.frame_id as u64 + d[0] as u64) {
+                delivered += 1;
+                sum += x;
+            }
+            while rx.poll_transmit(now, &mut out).is_some() {
+                sum += 1;
+            }
+            sum = sum.wrapping_add(rx.next_timeout_us(now).unwrap_or(0));
+        }
+        *best = (*best).min(t.elapsed().as_nanos() as u64);
+    }
+    (delivered, sum)
+}
+
+/// Not a power of two: buffers then differ in their place within a 4 KiB page.
+const HOT_STRIDE: usize = 1_600;
+
 fn new_rx(tr: &Trace) -> Session {
     let mut s = Session::new(tr.rx_cfg.clone());
     s.seed_rtt_us(tr.rtt_us);
@@ -495,6 +537,24 @@ fn main() {
                 c.label,
                 n,
                 best as f64 / (tr.pkts * n as u64) as f64
+            );
+            continue;
+        }
+        if let Some(n) = env::<usize>("HOT") {
+            let n = n.max(1);
+            let mut hot = vec![0u8; n * HOT_STRIDE];
+            let mut best = vec![u64::MAX; tr.evs.len().div_ceil(n)];
+            let first = replay_hot(&tr, n, &mut hot, &mut best);
+            for _ in 1..reps {
+                assert_eq!(replay_hot(&tr, n, &mut hot, &mut best), first);
+            }
+            println!(
+                "{:36} pkts={} delivered={} sum={:x} | warm input {:.2} ns/pkt",
+                c.label,
+                tr.pkts,
+                first.0,
+                first.1,
+                best.iter().sum::<u64>() as f64 / tr.pkts as f64
             );
             continue;
         }

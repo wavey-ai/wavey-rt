@@ -66,11 +66,11 @@ impl<T> Inner<T> {
         }
     }
 
-    /// After a consumer took an item, or gave up although it was woken: the
-    /// task to wake for the items it leaves behind.
+    /// After a consumer took an item, saw the end, or gave up although it was
+    /// woken: the task to wake for the items it leaves behind, or for the end.
     #[inline]
     fn pass_on(&mut self) -> Option<Waker> {
-        match self.queue.is_empty() {
+        match self.queue.is_empty() && !self.closed {
             true => None,
             false => self.tasks.next(),
         }
@@ -108,7 +108,22 @@ pub(crate) enum Refused<T> {
     Busy(T),
 }
 
+/// Most places that [`Mailbox::owned_by_consumer`] reserves.
+const MAX_RESERVED: usize = 4_096;
+
 impl<T> Mailbox<T> {
+    /// A mailbox for a consumer that also creates and frees it: with storage
+    /// for `max_items` items (up to 4,096), which the producer therefore
+    /// does not have to allocate in its `push`. Memory that one side
+    /// allocates and the other frees makes them share a heap, and its lock
+    /// (see `lent`).
+    pub(crate) fn owned_by_consumer(max_items: usize) -> Self {
+        let mailbox = Self::new(max_items, usize::MAX);
+        let reserved = mailbox.max_items.min(MAX_RESERVED);
+        mailbox.consumer_lock().queue.reserve_exact(reserved);
+        mailbox
+    }
+
     pub(crate) fn new(max_items: usize, max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -213,7 +228,8 @@ impl<T> Mailbox<T> {
         self.dropped.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Producer, at shutdown (may block briefly): no more items will come.
+    /// No more items will come. For the thread that has seen the producer
+    /// end, not for the producer: it waits for the lock.
     pub(crate) fn close(&self) {
         let mut inner = self.consumer_lock();
         inner.closed = true;
@@ -223,6 +239,23 @@ impl<T> Mailbox<T> {
         for (_, waker) in tasks {
             sync::wake(waker);
         }
+    }
+
+    /// [`close`](Self::close) for the producer: false, and nothing done, when
+    /// a consumer is inside the lock and does not let go within the spin
+    /// budget. Wakes every blocked thread but only one task: each that sees
+    /// the end passes the wake-up on, so the list of tasks, the consumers'
+    /// memory, is not freed here.
+    pub(crate) fn try_close(&self) -> bool {
+        let Some(mut inner) = self.producer_lock() else {
+            return false;
+        };
+        inner.closed = true;
+        let task = inner.tasks.next();
+        drop(inner);
+        self.ready.notify_all();
+        self.wake((false, task));
+        true
     }
 
     /// Consumer side went away (set by the handle's `Drop`).
@@ -239,9 +272,35 @@ impl<T> Mailbox<T> {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Consumer, its last act: takes out what is queued, and frees what
+    /// waiting tasks have allocated here. The rest is the producer's memory.
+    pub(crate) fn leave(&self) -> impl Iterator<Item = T> {
+        self.abandon();
+        let mut inner = self.consumer_lock();
+        inner.bytes = 0;
+        self.queued.store(0, Ordering::SeqCst);
+        let tasks = std::mem::replace(&mut inner.tasks, WaitList::new());
+        let items: Vec<_> = inner.queue.drain(..).collect();
+        drop(inner);
+        drop(tasks);
+        items.into_iter().map(|(item, _)| item)
+    }
+
+    /// Keeps everybody else out, as a consumer stopped inside does.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop + '_ {
+        self.consumer_lock()
+    }
+
     /// Items queued right now.
     pub(crate) fn len(&self) -> usize {
         self.consumer_lock().queue.len()
+    }
+
+    /// True when nothing is queued. Lock-free: exact for a producer whose
+    /// consumer does not know the mailbox yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) == 0
     }
 
     /// True when `push_or_refuse` would find room. Lock-free; a pop that
@@ -273,10 +332,10 @@ impl<T> Mailbox<T> {
         }
     }
 
-    /// Consumer: the next item, waiting up to `timeout` (`None`: without
-    /// limit) for one to arrive.
+    /// Consumer: the next item, waiting up to `timeout` (`None`, or longer
+    /// than the clock can count: without limit) for one to arrive.
     pub(crate) fn pop_wait(&self, timeout: Option<Duration>) -> Result<T, Empty> {
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut inner = self.consumer_lock();
         loop {
             if let Some(item) = self.take(&mut inner) {
@@ -368,8 +427,12 @@ impl<T> Drop for Pop<'_, T> {
 /// One answer from an I/O thread to whoever asked, a thread or a task: a
 /// mailbox for a single item that closes when the asked side is dropped
 /// without having answered.
+///
+/// The asking side allocates it and has to free it: with many allocators an
+/// I/O thread that did would wait for a thread stopped inside its `malloc`
+/// (see `lent`). [`Asker::settled`] says when that is possible.
 pub(crate) fn answer<T>() -> (Asked<T>, Asker<T>) {
-    let mailbox = Arc::new(Mailbox::new(1, usize::MAX));
+    let mailbox = Arc::new(Mailbox::owned_by_consumer(1));
     (Asked(Some(Arc::clone(&mailbox))), Asker(mailbox))
 }
 
@@ -394,11 +457,14 @@ impl<T> Asked<T> {
     }
 
     /// Nobody waits for the answer any more.
+    #[cfg(test)]
     pub(crate) fn is_abandoned(&self) -> bool {
         self.0.as_ref().is_none_or(|m| m.is_abandoned())
     }
 }
 
+/// Closing waits for the lock, so an I/O thread answers before it drops this,
+/// also those who no longer listen.
 impl<T> Drop for Asked<T> {
     fn drop(&mut self) {
         if let Some(mailbox) = &self.0 {
@@ -414,7 +480,18 @@ impl<T> Asker<T> {
     /// Test seam: the asker is inside the lock while this lives.
     #[cfg(test)]
     pub(crate) fn hold(&self) -> impl Drop + '_ {
-        self.0.consumer_lock()
+        self.0.hold()
+    }
+
+    /// The asked side is gone from the memory they share: dropping this
+    /// frees it.
+    pub(crate) fn settled(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    /// The answer is not wanted any more.
+    pub(crate) fn abandon(&self) {
+        self.0.abandon();
     }
 
     pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<T, Empty> {
@@ -428,7 +505,7 @@ impl<T> Asker<T> {
 
 impl<T> Drop for Asker<T> {
     fn drop(&mut self) {
-        self.0.abandon();
+        self.abandon();
     }
 }
 
@@ -470,6 +547,28 @@ mod tests {
         assert!(m.has_room());
         assert_eq!(m.pop_wait(Some(Duration::ZERO)), Ok(2));
         assert!(m.has_room() && m.push_or_refuse(3).is_ok());
+    }
+
+    /// The producer finds the storage there: it would otherwise allocate in
+    /// `push` what the consumer frees.
+    #[test]
+    fn a_consumers_mailbox_has_its_storage_before_the_first_push() {
+        for items in [1, 5, 64] {
+            let m = Mailbox::owned_by_consumer(items);
+            let storage = |m: &Mailbox<usize>| {
+                let queue = &m.consumer_lock().queue;
+                (queue.as_slices().0.as_ptr(), queue.capacity())
+            };
+            let before = storage(&m);
+            assert!(before.1 >= items);
+            for i in 0..items {
+                assert!(m.push_or_refuse(i).is_ok());
+            }
+            assert!(matches!(m.push_or_refuse(0), Err(Refused::Full(0))));
+            assert_eq!(storage(&m), before);
+        }
+        let m = Mailbox::<u64>::owned_by_consumer(usize::MAX);
+        assert!(m.consumer_lock().queue.capacity() >= MAX_RESERVED);
     }
 
     #[test]
@@ -523,6 +622,42 @@ mod tests {
         assert!(evicted.is_empty());
         assert_eq!(all, (0..20_000).collect::<Vec<_>>());
         assert_eq!(m.pop_wait(Some(Duration::ZERO)), Err(Empty::Closed));
+    }
+
+    /// The producer's close never waits. It wakes the threads itself and one
+    /// task; each task that sees the end wakes the next, a dropped one too.
+    #[test]
+    fn a_producers_close_reaches_everybody_and_waits_for_nobody() {
+        let m = Arc::new(Mailbox::new(4, usize::MAX));
+        let held = m.hold();
+        assert!(!m.try_close());
+        drop(held);
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                let m = Arc::clone(&m);
+                std::thread::spawn(move || m.pop_wait(None))
+            })
+            .collect();
+        while m.consumer_lock().waiting != 3 {
+            std::thread::yield_now();
+        }
+        let tasks: Vec<_> = (0..4).map(|_| Arc::new(Task::default())).collect();
+        let mut pops: Vec<_> = tasks.iter().map(|_| m.pop()).collect();
+        for (pop, task) in pops.iter_mut().zip(&tasks) {
+            assert!(poll(pop, task).is_pending());
+        }
+        assert!(m.is_empty() && m.try_close());
+        for t in threads {
+            assert_eq!(t.join().unwrap(), Err::<u32, _>(Empty::Closed));
+        }
+        assert_eq!(woken(&tasks), [1, 0, 0, 0]);
+        assert_eq!(poll(&mut pops[0], &tasks[0]), Poll::Ready(None));
+        assert_eq!(woken(&tasks), [1, 1, 0, 0]);
+        drop(pops.remove(1));
+        assert_eq!(woken(&tasks), [1, 1, 1, 0]);
+        assert_eq!(poll(&mut pops[1], &tasks[2]), Poll::Ready(None));
+        assert_eq!(woken(&tasks), [1, 1, 1, 1]);
+        assert_eq!(poll(&mut pops[2], &tasks[3]), Poll::Ready(None));
     }
 
     #[test]
@@ -635,10 +770,12 @@ mod tests {
         assert_eq!(asker.wait(None), Err(Empty::Closed));
 
         let (mut asked, asker) = answer::<u8>();
-        let guard = asker.0.inner.lock().unwrap();
+        let guard = asker.hold();
         assert_eq!(asked.answer(7), Err(7), "never blocks on the asker");
         drop(guard);
-        drop(asker);
-        assert!(asked.is_abandoned());
+        asker.abandon();
+        assert!(asked.is_abandoned() && !asker.settled());
+        assert_eq!(asked.answer(7), Ok(()));
+        assert!(asker.settled(), "answered, it is the asker's to free");
     }
 }

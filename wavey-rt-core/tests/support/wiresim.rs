@@ -10,7 +10,7 @@
 use std::collections::BinaryHeap;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, Priority, Session, SessionConfig,
+    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, Priority, Session, SessionConfig, SessionLimits,
     DEFAULT_MTU_PAYLOAD as MTU,
 };
 
@@ -59,6 +59,7 @@ pub struct SimCase {
     pub mode: DeliveryMode,
     pub ring_slots: usize,
     pub drain: Drain,
+    pub limits: SessionLimits,
 }
 
 impl SimCase {
@@ -78,6 +79,7 @@ impl SimCase {
             mode: DeliveryMode::Tsbpd,
             ring_slots: 32_768,
             drain: Drain::PerPacket,
+            limits: SessionLimits::default(),
         }
     }
 }
@@ -237,6 +239,7 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         fec_window: 32,
         protect_critical_frames: true,
         delivery_mode: c.mode,
+        limits: c.limits,
         ..SessionConfig::default()
     };
     let mut tx_cfg = base_cfg.clone();

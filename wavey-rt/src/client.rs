@@ -8,11 +8,18 @@
 //! # Threads
 //!
 //! Every handle here is `Send + Sync`. The I/O threads never block on the
-//! application and never wait for a lock:
+//! application and never wait for a lock, nor for an application thread that
+//! is not running, wherever it was stopped. That includes the allocator's
+//! locks: neither side frees memory that the other has allocated.
 //!
 //! * [`Sender::send_frame`] is one queue push; the I/O thread's waker is
 //!   written only when that thread is asleep. The frame's bytes are not
-//!   copied: the `Vec` moves to the I/O thread and is sent in place.
+//!   copied: the `Vec` goes to the I/O thread and is sent in place, and a
+//!   later send frees it.
+//! * A received frame is copied once, by the thread that takes it from its
+//!   [`Receiver`], into memory of its own ([`Receiver::recycle`] saves the
+//!   allocation, [`Receiver::recv_frame_with`] the copy as well). The buffer
+//!   it was assembled in goes back to the I/O thread.
 //! * Completed frames wait for the application in a **bounded** queue per
 //!   [`Receiver`] ([`ClientConfig::max_queued_frames`] and
 //!   [`ClientConfig::max_queued_bytes`]). When a consumer falls that far
@@ -24,7 +31,9 @@
 //!   [`ClientConfig::accept_backlog`] places. A connection that finds it
 //!   full is **not** closed (its caller's `connect` has already returned):
 //!   it stays connected and waits in line for a place, counted in
-//!   [`Listener::backlogged_connections`].
+//!   [`Listener::backlogged_connections`]. The line is bounded too: while
+//!   [`ListenerLimits::max_waiting`] connections stand in it, new callers
+//!   are not answered.
 //! * Statistics are published through a lock-free snapshot; reading them
 //!   never waits for an I/O thread.
 //!
@@ -71,8 +80,10 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use crate::lent::Lent;
 use crate::mailbox::{answer, Asked, Asker, Empty, Mailbox, Refused};
 use crate::mesh::{FrameReassembler, MediaLane, ReassembledObject};
+use crate::returns::Returns;
 use crate::stats_cell::StatsCell;
 use crate::tasks::{Admission, TaskGate};
 use crate::wake::WakeGate;
@@ -80,15 +91,17 @@ use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::TrySendError;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{
-    FecMode, OptimizeFor, Priority, SessionConfig, SessionStats, SharedPayload,
+    FecMode, OptimizeFor, Priority, SessionConfig, SessionLimits, SessionStats, SharedPayload,
 };
-use wavey_rt_mio::{Engine, HandshakeWorker, SocketTuning, Waiter};
+use wavey_rt_mio::{
+    queue, AdmissionLimits, Engine, EngineConfig, HandshakeWorker, SocketTuning, Waiter,
+};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -108,10 +121,18 @@ pub struct ClientConfig {
     pub fec_mode: Option<FecMode>,
     /// Optional high-level optimization target (`Latency`, `Stability`, or `Auto`).
     pub optimize_for: Option<OptimizeFor>,
-    /// Maximum time [`Sender::connect`] waits for the 1-RTT handshake.
+    /// Maximum time [`Sender::connect`] waits for the 1-RTT handshake
+    /// (`Duration::MAX`: no limit).
     pub handshake_timeout: Duration,
     /// Maximum in-flight frames held by each [`Receiver`]'s [`FrameReassembler`].
     pub max_reassembly_frames: usize,
+    /// Memory a [`Receiver`] takes for frames on the strength of what their
+    /// headers announce, before the bytes are there (default 4 MiB); see
+    /// [`FrameReassembler::with_reserve`].
+    pub reassembly_reserve_bytes: usize,
+    /// How much work and memory the peer may take; the defaults suit every
+    /// lane.
+    pub session_limits: SessionLimits,
     /// Optional `SO_REUSEPORT` flag for [`Listener::bind`].
     pub reuse_port: bool,
     /// Most completed frames a [`Receiver`] holds for the application
@@ -133,10 +154,12 @@ pub struct ClientConfig {
     /// them). For the caller nothing differs: its frames are received and
     /// held under [`max_queued_frames`](Self::max_queued_frames) /
     /// [`max_queued_bytes`](Self::max_queued_bytes) until the application
-    /// accepts and reads, as for any slow reader. The number of
-    /// connections a listener carries is not bounded here; an application
-    /// that must bound it accepts and drops the receivers it does not
-    /// want (dropping a [`Receiver`] closes its session).
+    /// accepts and reads, as for any slow reader. How many may stand in
+    /// that line is [`ListenerLimits::max_waiting`]; how many connections
+    /// the listener carries in all is
+    /// [`AdmissionLimits::max_sessions`]. An application that wants fewer
+    /// accepts and drops the receivers it does not want (dropping a
+    /// [`Receiver`] closes its session).
     pub accept_backlog: usize,
     /// [`Listener`]: run the key exchange of incoming connections on a
     /// worker thread instead of the I/O thread, so a burst of new
@@ -144,6 +167,38 @@ pub struct ClientConfig {
     pub handshake_worker: bool,
     /// Pin the I/O thread to this CPU (Linux only; default `None`).
     pub pin_core: Option<usize>,
+}
+
+/// Limits of a [`Listener`] ([`Listener::bind_with`]).
+///
+/// Build one with `ListenerLimits::default()` and change the fields you
+/// need; new limits are added here without breaking callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ListenerLimits {
+    /// Most connections that wait in line behind a full accept queue
+    /// ([`ClientConfig::accept_backlog`]). While the line is this long,
+    /// new callers are not answered: they repeat their hello until there is
+    /// room again, or until their
+    /// [`handshake_timeout`](ClientConfig::handshake_timeout). Connections
+    /// whose handshake was under way when the line filled up still join it.
+    /// Default 4,096.
+    pub max_waiting: usize,
+    /// What callers can make the listener do before they have shown that
+    /// they are there, and how many connections it carries. A connection
+    /// whose contributor never sends anything stays open like any quiet
+    /// one; where all of them send soon after they connect,
+    /// [`AdmissionLimits::heard_timeout`] ends it.
+    pub admission: AdmissionLimits,
+}
+
+impl Default for ListenerLimits {
+    fn default() -> Self {
+        Self {
+            max_waiting: 4_096,
+            admission: AdmissionLimits::default(),
+        }
+    }
 }
 
 impl Default for ClientConfig {
@@ -164,6 +219,8 @@ impl ClientConfig {
             optimize_for: None,
             handshake_timeout: Duration::from_secs(5),
             max_reassembly_frames: 128,
+            reassembly_reserve_bytes: FrameReassembler::DEFAULT_RESERVE,
+            session_limits: SessionLimits::default(),
             reuse_port: false,
             max_queued_frames: 1_024,
             max_queued_bytes: 64 * 1024 * 1024,
@@ -206,6 +263,18 @@ impl ClientConfig {
     /// Sets the maximum number of concurrent incomplete frames buffered per receiver.
     pub fn with_max_reassembly_frames(mut self, max_frames: usize) -> Self {
         self.max_reassembly_frames = max_frames.max(8);
+        self
+    }
+
+    /// Bounds the memory each receiver takes for frames ahead of their bytes.
+    pub fn with_reassembly_reserve(mut self, bytes: usize) -> Self {
+        self.reassembly_reserve_bytes = bytes;
+        self
+    }
+
+    /// Sets how much work and memory a peer may take.
+    pub fn with_session_limits(mut self, limits: SessionLimits) -> Self {
+        self.session_limits = limits;
         self
     }
 
@@ -257,6 +326,7 @@ impl ClientConfig {
         if let Some(mode) = self.fec_mode {
             cfg.fec_mode = mode;
         }
+        cfg.limits = self.session_limits;
         cfg
     }
 }
@@ -264,51 +334,25 @@ impl ClientConfig {
 /// Frames that wait for a [`Sender`]'s I/O thread at most.
 const SEND_QUEUE: usize = 256;
 
+/// A frame. The I/O thread holds it until the session has room for it.
 struct SendMsg {
     frame_id: u32,
     priority: Priority,
-    payload: Vec<u8>,
+    payload: SharedPayload,
 }
 
-/// A frame the I/O thread holds until the session has room for it.
-enum Outgoing {
-    /// Short: copied into the session's slab when queued.
-    Copied(SendMsg),
-    /// Long: the application's buffer itself, sent in place.
-    Shared {
-        frame_id: u32,
-        priority: Priority,
-        payload: SharedPayload,
-    },
-}
-
-impl Outgoing {
-    fn new(msg: SendMsg) -> Self {
-        if msg.payload.len() >= crate::SHARE_MIN_BYTES {
-            Self::Shared {
-                frame_id: msg.frame_id,
-                priority: msg.priority,
-                payload: SharedPayload::from_vec(msg.payload),
-            }
-        } else {
-            Self::Copied(msg)
-        }
-    }
-
+impl SendMsg {
     /// False when the session refused the frame (its window is full).
     fn queue(&self, engine: &mut Engine, now: Instant, conn_id: u32) -> bool {
-        match self {
-            Self::Copied(m) => engine
-                .send_frame(now, conn_id, m.frame_id, m.priority, &m.payload)
-                .is_some(),
-            Self::Shared {
-                frame_id,
-                priority,
-                payload,
-            } => engine
-                .send_frame_shared(now, conn_id, *frame_id, *priority, payload)
-                .is_some(),
+        let (id, priority, payload) = (self.frame_id, self.priority, &self.payload);
+        if payload.len() >= crate::SHARE_MIN_BYTES {
+            // The application's buffer itself, sent in place.
+            engine.send_frame_shared(now, conn_id, id, priority, payload)
+        } else {
+            // Copied into the session's slab.
+            engine.send_frame(now, conn_id, id, priority, payload.as_slice())
         }
+        .is_some()
     }
 }
 
@@ -337,14 +381,22 @@ pub struct Sender {
     conn_id: u32,
     lane: MediaLane,
     next_frame_id: AtomicU32,
-    tx: mpsc::SyncSender<SendMsg>,
+    tx: queue::Sender<SendMsg>,
+    /// Payloads that the I/O thread may still be using.
+    lent: Lent,
     gate: Arc<WakeGate>,
     /// Tasks waiting for a place in the queue behind `tx`.
     room: Arc<TaskGate>,
     stop: Arc<AtomicBool>,
     stats: Arc<StatsCell>,
     tuning: SocketTuning,
-    thread: Option<JoinHandle<()>>,
+    /// Answered when the session is connected (true), or when the I/O thread
+    /// has given up. Kept to the end: this side frees it, when that thread
+    /// has long let go of it.
+    connected: Asker<bool>,
+    /// Returns everything the thread owned, for whoever joins it to drop:
+    /// that takes locks and frees memory of application threads.
+    thread: Option<JoinHandle<SenderIo>>,
 }
 
 /// Wakes the waiting tasks when an I/O thread ends, however it ends. Must
@@ -363,12 +415,13 @@ impl Drop for CloseGate {
 /// thread without waiting for it.
 struct Connecting {
     sender: Option<Sender>,
-    /// Answered when the session is connected; dropped unanswered when the
-    /// I/O thread gives up.
-    connected: Asker<()>,
 }
 
 impl Connecting {
+    fn connected(&self) -> &Asker<bool> {
+        &self.sender.as_ref().expect("taken by `finish` or on failure").connected
+    }
+
     fn finish(mut self, connected: bool) -> io::Result<Sender> {
         self.sender.take_if(|_| connected).ok_or_else(|| {
             io::Error::new(
@@ -391,9 +444,10 @@ impl Drop for Connecting {
 impl Sender {
     /// Connects to a `wavey-rt` [`Listener`] at `peer` via a 1-RTT handshake.
     pub fn connect(peer: SocketAddr, cfg: ClientConfig) -> io::Result<Self> {
-        let patience = cfg.handshake_timeout + Duration::from_millis(200);
+        // `None`: a time-out the clock cannot count to is no limit.
+        let patience = cfg.handshake_timeout.checked_add(Duration::from_millis(200));
         let mut connecting = Self::start(peer, cfg)?;
-        let connected = connecting.connected.wait(Some(patience)).is_ok();
+        let connected = connecting.connected().wait(patience) == Ok(true);
         if !connected {
             // Joins the I/O thread, so the socket is closed on return.
             drop(connecting.sender.take());
@@ -410,7 +464,7 @@ impl Sender {
     /// `connect` does.
     pub async fn connect_async(peer: SocketAddr, cfg: ClientConfig) -> io::Result<Self> {
         let connecting = Self::start(peer, cfg)?;
-        let connected = connecting.connected.answer().await.is_some();
+        let connected = connecting.connected().answer().await == Some(true);
         connecting.finish(connected)
     }
 
@@ -463,24 +517,50 @@ impl Sender {
     /// Enqueues a frame with an caller-chosen `frame_id` and `priority`.
     ///
     /// Never blocks: a full queue is `WouldBlock`. The `Vec` is handed to
-    /// the I/O thread as it is and sent in place, without a copy.
+    /// the I/O thread as it is and sent in place, without a copy. A later
+    /// send frees it, [`free_sent_payloads`](Self::free_sent_payloads) or
+    /// the end of the sender.
     pub fn send_frame_with_id(
         &self,
         frame_id: u32,
         priority: Priority,
         payload: Vec<u8>,
     ) -> io::Result<()> {
-        let mut msg = Some(SendMsg {
-            frame_id,
-            priority,
-            payload,
-        });
+        let mut msg = Some(self.message(frame_id, priority, payload));
         self.offer(&mut msg).unwrap_or_else(|| {
             Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "wavey-rt sender queue full",
             ))
         })
+    }
+
+    /// A frame for the queue, however many attempts it takes to get it in.
+    fn message(&self, frame_id: u32, priority: Priority, payload: Vec<u8>) -> SendMsg {
+        SendMsg {
+            frame_id,
+            priority,
+            payload: self.lent.share(payload),
+        }
+    }
+
+    /// Frees all payloads that the I/O thread has finished with, and returns
+    /// their number.
+    ///
+    /// A send does this for two or a few of them, so an application that
+    /// goes on sending has no need of it. One that pauses can free with it
+    /// what was still under way at its last send. Never blocks; it looks at
+    /// every payload under way, so it is not for every send.
+    pub fn free_sent_payloads(&self) -> usize {
+        self.lent.collect()
+    }
+
+    /// Payloads that the I/O thread has to free, because more than 128
+    /// threads were inside a send at the same instant. With many allocators
+    /// it may then wait for the thread that allocated the payload; all
+    /// others are freed by the sending side.
+    pub fn unkept_payloads(&self) -> u64 {
+        self.lent.unkept()
     }
 
     /// Moves the message into the queue if there is a place. `None`: full,
@@ -495,17 +575,14 @@ impl Sender {
         if self.stop.load(Ordering::Acquire) {
             return closed();
         }
-        match self.tx.try_send(msg.take().expect("one message")) {
-            Ok(()) => {
-                // A system call only when the I/O thread is asleep.
-                self.gate.notify();
-                Some(Ok(()))
-            }
-            Err(mpsc::TrySendError::Full(back)) => {
+        // (A system call only when the I/O thread is asleep.)
+        match self.gate.send(&self.tx, msg.take().expect("one message")) {
+            Ok(true) => Some(Ok(())),
+            Err(TrySendError::Full(back)) => {
                 *msg = Some(back);
                 None
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => closed(),
+            Ok(false) | Err(TrySendError::Disconnected(_)) => closed(),
         }
     }
 
@@ -535,11 +612,7 @@ impl Sender {
         priority: Priority,
         payload: Vec<u8>,
     ) -> io::Result<()> {
-        let mut msg = Some(SendMsg {
-            frame_id,
-            priority,
-            payload,
-        });
+        let mut msg = Some(self.message(frame_id, priority, payload));
         Admission::new(&self.room, || self.offer(&mut msg)).await
     }
 
@@ -600,19 +673,20 @@ struct SenderIo {
     waiter: Waiter,
     engine: Engine,
     conn_id: u32,
-    rx: mpsc::Receiver<SendMsg>,
+    rx: queue::Receiver<SendMsg>,
     gate: Arc<WakeGate>,
     room: Arc<TaskGate>,
     stop: Arc<AtomicBool>,
     stats: Arc<StatsCell>,
-    /// Told when the session is connected; `None` once it has been. Dropped
-    /// untold when the thread gives up.
-    handshake: Option<Asked<()>>,
-    hs_deadline: Instant,
+    /// Told when the session is connected (true), or that the thread gives
+    /// up; `None` once it has been.
+    handshake: Option<Asked<bool>>,
+    /// `None`: no limit.
+    hs_deadline: Option<Instant>,
     last_stats_at: Instant,
     /// The frame at the head of the line: refused by the session (window
     /// full), or taken by the look at the queue that precedes a sleep.
-    pending: Option<Outgoing>,
+    pending: Option<SendMsg>,
     /// Places made in the queue that waiting tasks have yet to hear of.
     places: usize,
     _closing: CloseGate,
@@ -653,7 +727,7 @@ impl SenderIo {
         crate::check_socket_tuning("sender", &tuning);
         let conn_id = engine.connect(Instant::now(), peer, cfg.to_session_config());
 
-        let (tx, rx) = mpsc::sync_channel::<SendMsg>(SEND_QUEUE);
+        let (tx, rx) = queue::bounded::<SendMsg>(SEND_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(StatsCell::new());
         let room = Arc::new(TaskGate::new());
@@ -671,7 +745,7 @@ impl SenderIo {
             stop: Arc::clone(&stop),
             stats: Arc::clone(&stats),
             handshake: Some(asked),
-            hs_deadline: now + cfg.handshake_timeout,
+            hs_deadline: now.checked_add(cfg.handshake_timeout),
             last_stats_at: now,
             pending: None,
             places: 0,
@@ -684,21 +758,22 @@ impl SenderIo {
             lane: cfg.lane,
             next_frame_id: AtomicU32::new(0),
             tx,
+            lent: Lent::default(),
             gate,
             room,
             stop,
             stats,
             tuning,
+            connected,
             thread: None,
         };
         let connecting = Connecting {
             sender: Some(sender),
-            connected,
         };
         Ok((io, connecting))
     }
 
-    fn run(mut self) {
+    fn run(mut self) -> Self {
         while !self.stop.load(Ordering::Acquire) {
             match self.turn() {
                 Next::Wait(timeout) => self.wait(timeout),
@@ -706,6 +781,7 @@ impl SenderIo {
             }
         }
         self.publish();
+        self
     }
 
     fn publish(&self) {
@@ -726,11 +802,11 @@ impl SenderIo {
                 let frame = match self.pending.take() {
                     Some(frame) => frame,
                     None => match self.rx.try_recv() {
-                        Ok(msg) => {
+                        Some(msg) => {
                             self.places += 1;
-                            Outgoing::new(msg)
+                            msg
                         }
-                        Err(_) => break,
+                        None => break,
                     },
                 };
                 if !frame.queue(&mut self.engine, now, self.conn_id) {
@@ -748,13 +824,13 @@ impl SenderIo {
         // back to it shortly.
         let mut busy = self.places != 0;
         if let Some(asked) = &mut self.handshake {
-            if self.engine.is_connected(self.conn_id) {
-                match asked.answer(()) {
-                    Ok(()) => self.handshake = None,
-                    Err(()) => busy = true,
+            let connected = self.engine.is_connected(self.conn_id);
+            if connected || self.hs_deadline.is_some_and(|d| now >= d) {
+                match asked.answer(connected) {
+                    Ok(()) if connected => self.handshake = None,
+                    Ok(()) => return Next::GiveUp,
+                    Err(_) => busy = true,
                 }
-            } else if now >= self.hs_deadline {
-                return Next::GiveUp;
             }
         }
 
@@ -763,11 +839,10 @@ impl SenderIo {
         if self.pending.is_some() {
             wait = at_most(wait, Duration::from_millis(1));
         }
-        if self.handshake.is_some() {
-            wait = at_most(wait, self.hs_deadline.saturating_duration_since(after));
-        }
         if busy {
             wait = at_most(wait, crate::BUSY_RETRY);
+        } else if let (Some(_), Some(deadline)) = (&self.handshake, self.hs_deadline) {
+            wait = at_most(wait, deadline.saturating_duration_since(after));
         }
         // Going idle: whoever reads the statistics next sees this pass.
         if wait != Some(Duration::ZERO)
@@ -791,9 +866,9 @@ impl SenderIo {
             let armed = self.handshake.is_none() && self.pending.is_none();
             if armed {
                 self.gate.arm();
-                if let Ok(msg) = self.rx.try_recv() {
+                if let Some(msg) = self.rx.try_recv() {
                     self.places += 1;
-                    self.pending = Some(Outgoing::new(msg));
+                    self.pending = Some(msg);
                 }
             }
             let sleep = !armed || self.pending.is_none();
@@ -816,12 +891,9 @@ fn listener_closed() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed")
 }
 
-/// Buffers the application handed back with [`Receiver::recycle`].
-struct Spare {
-    /// Buffers in `bufs`, so the I/O thread looks without the lock.
-    count: AtomicU64,
-    bufs: Mutex<Vec<Vec<u8>>>,
-}
+/// Buffers that have come back from readers stay for this long after the
+/// last frame, then the I/O thread frees them.
+const BUFFERS_KEPT: Duration = Duration::from_millis(100);
 
 /// Most buffers a [`Receiver`] keeps for reuse.
 const SPARE_BUFFERS: usize = 8;
@@ -843,12 +915,28 @@ struct ListenerShared {
     stats_at_us: AtomicU64,
     epoch: Instant,
     backlogged: AtomicU64,
+    /// Buffers of frames that readers have taken, on their way back.
+    returns: Returns,
 }
 
 impl ListenerShared {
     fn now_us(&self) -> u64 {
         self.epoch.elapsed().as_micros() as u64 + 1
     }
+
+    /// For readers: gives the buffer of a frame back to the I/O thread.
+    fn give_back(&self, buffer: Vec<u8>) {
+        if !self.returns.give(buffer) {
+            self.gate.notify();
+        }
+    }
+}
+
+/// What the I/O thread has for the reader of a session. It allocates this and
+/// frees it, when the [`Receiver`] has let go of it.
+struct Stream {
+    frames: Mailbox<ReassembledObject>,
+    stats: StatsCell,
 }
 
 /// Inbound `wavey-rt` session accepted by a [`Listener`].
@@ -862,9 +950,10 @@ impl ListenerShared {
 /// the session.
 pub struct Receiver {
     conn_id: u32,
-    frames: Arc<Mailbox<ReassembledObject>>,
-    stats: Arc<StatsCell>,
-    spare: Arc<Spare>,
+    stream: Arc<Stream>,
+    /// Buffers handed back with [`recycle`](Self::recycle), and their number.
+    spare: Mutex<Vec<Vec<u8>>>,
+    spare_len: AtomicUsize,
     listener: Arc<ListenerShared>,
 }
 
@@ -876,13 +965,14 @@ impl Receiver {
 
     /// Blocks until the next complete frame arrives, or returns an error when closed.
     pub fn recv_frame(&self) -> io::Result<ReassembledObject> {
-        self.frames.pop_wait(None).map_err(|_| listener_closed())
+        let frame = self.stream.frames.pop_wait(None);
+        frame.map(|f| self.take(f)).map_err(|_| listener_closed())
     }
 
     /// Waits up to `timeout` for the next complete frame.
     pub fn recv_frame_timeout(&self, timeout: Duration) -> io::Result<Option<ReassembledObject>> {
-        match self.frames.pop_wait(Some(timeout)) {
-            Ok(obj) => Ok(Some(obj)),
+        match self.stream.frames.pop_wait(Some(timeout)) {
+            Ok(frame) => Ok(Some(self.take(frame))),
             Err(Empty::Timeout) => Ok(None),
             Err(Empty::Closed) => Err(listener_closed()),
         }
@@ -892,12 +982,69 @@ impl Receiver {
     /// listener is closed and the queue is empty. Cancel-safe: a frame
     /// leaves the queue only when the future returns it.
     pub async fn recv_frame_async(&self) -> io::Result<ReassembledObject> {
-        self.frames.pop().await.ok_or_else(listener_closed)
+        let frame = self.stream.frames.pop().await;
+        frame.map(|f| self.take(f)).ok_or_else(listener_closed)
     }
 
     /// Non-blocking poll for the next complete frame.
     pub fn try_recv_frame(&self) -> Option<ReassembledObject> {
-        self.frames.try_pop()
+        self.stream.frames.try_pop().map(|f| self.take(f))
+    }
+
+    /// Lets `read` have the next frame where it was assembled, instead of
+    /// copying it out as the other methods do: for large frames that are
+    /// only looked at, decoded or written elsewhere. Waits up to `timeout`
+    /// (`Duration::MAX`: without limit); `Ok(None)` when no frame came.
+    ///
+    /// Nobody waits for `read`, however long it takes.
+    pub fn recv_frame_with<R>(
+        &self,
+        timeout: Duration,
+        read: impl FnOnce(&ReassembledObject) -> R,
+    ) -> io::Result<Option<R>> {
+        /// Gives the buffer back, also when `read` panics.
+        struct Lease<'a>(ReassembledObject, &'a ListenerShared);
+        impl Drop for Lease<'_> {
+            fn drop(&mut self) {
+                self.1.give_back(std::mem::take(&mut self.0.payload));
+            }
+        }
+        match self.stream.frames.pop_wait(Some(timeout)) {
+            Ok(frame) => Ok(Some(read(&Lease(frame, &self.listener).0))),
+            Err(Empty::Timeout) => Ok(None),
+            Err(Empty::Closed) => Err(listener_closed()),
+        }
+    }
+
+    /// Moves a frame out of the memory of the I/O thread, which must stay
+    /// that thread's to free (see `returns`), into this thread's.
+    fn take(&self, mut frame: ReassembledObject) -> ReassembledObject {
+        let mut own = self.spare(frame.payload.len());
+        own.extend_from_slice(&frame.payload);
+        self.listener
+            .give_back(std::mem::replace(&mut frame.payload, own));
+        frame
+    }
+
+    /// An empty buffer with room for `len` bytes: a recycled one if its size
+    /// is in proportion.
+    fn spare(&self, len: usize) -> Vec<u8> {
+        if self.spare_len.load(Ordering::Relaxed) != 0 {
+            let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+            let fits = |b: &Vec<u8>| (len..=len.saturating_mul(4).max(4_096)).contains(&b.capacity());
+            // One that does not fit makes room for a buffer of today's size.
+            let found = spare.iter().position(fits).ok_or(spare.len() == SPARE_BUFFERS);
+            let buf = match found {
+                Ok(at) => Some(spare.swap_remove(at)),
+                Err(full) => spare.pop_if(|_| full),
+            };
+            self.spare_len.store(spare.len(), Ordering::Relaxed);
+            drop(spare);
+            if let (Some(buf), Ok(_)) = (buf, found) {
+                return buf;
+            }
+        }
+        Vec::with_capacity(len)
     }
 
     /// Frames dropped because this receiver's queue was full: the consumer
@@ -905,27 +1052,26 @@ impl Receiver {
     /// [`ClientConfig::max_queued_bytes`] bytes behind, and the oldest
     /// queued frames made room for newer ones.
     pub fn dropped_frames(&self) -> u64 {
-        self.frames.dropped()
+        self.stream.frames.dropped()
     }
 
     /// Completed frames waiting in this receiver's queue.
     pub fn queued_frames(&self) -> usize {
-        self.frames.len()
+        self.stream.frames.len()
     }
 
-    /// Hands a frame's buffer back for reuse (optional): the I/O thread
-    /// then assembles a later frame in it instead of allocating. Any
-    /// `Vec<u8>` will do; its contents are discarded.
+    /// Hands a frame's buffer back for reuse (optional): this receiver then
+    /// returns a later frame of about that size in it instead of allocating.
+    /// Any `Vec<u8>` will do; its contents are discarded.
     pub fn recycle(&self, mut buf: Vec<u8>) {
         buf.clear();
         if buf.capacity() == 0 {
             return;
         }
-        if let Ok(mut bufs) = self.spare.bufs.lock() {
-            if bufs.len() < SPARE_BUFFERS {
-                bufs.push(buf);
-                self.spare.count.store(bufs.len() as u64, Ordering::Release);
-            }
+        let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        if spare.len() < SPARE_BUFFERS {
+            spare.push(buf);
+            self.spare_len.store(spare.len(), Ordering::Relaxed);
         }
     }
 
@@ -944,7 +1090,7 @@ impl Receiver {
     pub fn stats(&self) -> Option<SessionStats> {
         // Before the request: asked first, an I/O thread that answers at once
         // would sometimes hand this call the refreshed figures.
-        let found = self.stats.read();
+        let found = self.stream.stats.read();
         let shared = &self.listener;
         let now = shared.now_us();
         shared.stats_read_us.store(now, Ordering::Relaxed);
@@ -976,13 +1122,15 @@ impl Receiver {
         {
             thread::sleep(Duration::from_micros(20));
         }
-        self.stats.read()
+        self.stream.stats.read()
     }
 }
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.frames.abandon();
+        for frame in self.stream.frames.leave() {
+            self.listener.give_back(frame.payload);
+        }
         self.listener.abandoned.store(true, Ordering::SeqCst);
         self.listener.gate.notify();
     }
@@ -997,15 +1145,33 @@ pub struct Listener {
     accepted: Arc<Mailbox<Receiver>>,
     shared: Arc<ListenerShared>,
     tuning: SocketTuning,
-    thread: Option<JoinHandle<()>>,
+    /// Returns what the thread shared with the application, for this side to
+    /// close and drop.
+    thread: Option<JoinHandle<ListenerRest>>,
 }
 
 impl Listener {
     /// Binds a `wavey-rt` listener on `bind_addr` using `cfg`.
     pub fn bind(bind_addr: SocketAddr, cfg: ClientConfig) -> io::Result<Self> {
+        Self::bind_with(bind_addr, cfg, ListenerLimits::default())
+    }
+
+    /// [`bind`](Self::bind) with explicit limits.
+    pub fn bind_with(
+        bind_addr: SocketAddr,
+        cfg: ClientConfig,
+        bounds: ListenerLimits,
+    ) -> io::Result<Self> {
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
-        let mut engine = Engine::bind(poll.registry(), SOCK_TOKEN, bind_addr, cfg.reuse_port)?;
+        let mut config = EngineConfig::default();
+        config.reuse_port = cfg.reuse_port;
+        config.admission = bounds.admission;
+        let mut engine = Engine::bind_with(poll.registry(), SOCK_TOKEN, bind_addr, &config)?;
+        // Contributors send first: one is reported when it has been heard
+        // from (every caller sends a datagram as it connects), so hellos
+        // with false addresses never reach `accept`.
+        engine.set_report_unproven(false);
         let local_addr = engine.local_addr();
         let tuning = engine.socket_tuning();
         crate::check_socket_tuning("listener", &tuning);
@@ -1017,7 +1183,8 @@ impl Listener {
             engine.set_handshake_worker(&worker, Arc::clone(&waker));
         }
 
-        let accepted = Arc::new(Mailbox::new(cfg.accept_backlog.max(1), usize::MAX));
+        let accepted = Arc::new(Mailbox::owned_by_consumer(cfg.accept_backlog));
+        let (returns, returned) = Returns::new();
         let shared = Arc::new(ListenerShared {
             gate: WakeGate::new(waker),
             stop: AtomicBool::new(false),
@@ -1028,11 +1195,14 @@ impl Listener {
             stats_at_us: AtomicU64::new(0),
             epoch: Instant::now(),
             backlogged: AtomicU64::new(0),
+            returns,
         });
         let limits = QueueLimits {
             reassembly: cfg.max_reassembly_frames,
+            reassembly_reserve: cfg.reassembly_reserve_bytes,
             frames: cfg.max_queued_frames.max(1),
             bytes: cfg.max_queued_bytes,
+            waiting: bounds.max_waiting.max(1),
         };
         let (t_accepted, t_shared) = (Arc::clone(&accepted), Arc::clone(&shared));
         let pin = cfg.pin_core;
@@ -1043,7 +1213,7 @@ impl Listener {
                 if let Some(core) = pin {
                     let _ = crate::affinity::pin_current_thread(core);
                 }
-                listener_loop(poll, engine, limits, t_accepted, t_shared)
+                listener_loop(poll, engine, limits, t_accepted, t_shared, returned)
             })?;
 
         Ok(Self {
@@ -1065,7 +1235,9 @@ impl Listener {
         self.tuning
     }
 
-    /// Blocks until a new contributor connects and completes its 1-RTT handshake.
+    /// Blocks until a new contributor connects: until its 1-RTT handshake
+    /// is complete and its first datagram has arrived, which every caller
+    /// sends as it connects.
     pub fn accept(&self) -> io::Result<Receiver> {
         let receiver = self
             .accepted
@@ -1127,7 +1299,15 @@ impl Listener {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.gate.wake_now();
         if let Some(h) = self.thread.take() {
-            let _ = h.join();
+            // Closing takes the queues' locks, which readers may hold: that
+            // wait is for this thread, not for the I/O thread. Readers
+            // drain what is queued, then see the end.
+            if let Ok(rest) = h.join() {
+                for peer in rest.peers.slots.iter().flatten().chain(&rest.ending) {
+                    peer.stream.frames.close();
+                }
+            }
+            self.accepted.close();
         }
     }
 }
@@ -1141,16 +1321,16 @@ impl Drop for Listener {
 #[derive(Clone, Copy)]
 struct QueueLimits {
     reassembly: usize,
+    reassembly_reserve: usize,
     frames: usize,
     bytes: usize,
+    waiting: usize,
 }
 
 struct PeerState {
     conn_id: u32,
     reassembler: FrameReassembler,
-    frames: Arc<Mailbox<ReassembledObject>>,
-    stats: Arc<StatsCell>,
-    spare: Arc<Spare>,
+    stream: Arc<Stream>,
     /// Frames the queue could not take without waiting for its lock (a
     /// consumer was descheduled inside it); handed over on the next pass.
     late: VecDeque<ReassembledObject>,
@@ -1167,7 +1347,7 @@ impl PeerState {
     ) -> bool {
         if self.late.is_empty() {
             let weight = obj.payload.len();
-            match self.frames.push_evicting(obj, weight, evicted) {
+            match self.stream.frames.push_evicting(obj, weight, evicted) {
                 Ok(()) => {
                     self.reuse_buffers(evicted);
                     return false;
@@ -1179,7 +1359,7 @@ impl PeerState {
             if self.late.len() > max_frames {
                 // Same policy as the queue itself: the oldest goes.
                 if let Some(old) = self.late.pop_front() {
-                    self.frames.count_dropped(1);
+                    self.stream.frames.count_dropped(1);
                     self.reassembler.recycle(old.payload);
                 }
             }
@@ -1191,7 +1371,7 @@ impl PeerState {
     fn retry(&mut self, evicted: &mut Vec<ReassembledObject>) -> bool {
         while let Some(obj) = self.late.pop_front() {
             let weight = obj.payload.len();
-            if let Err(obj) = self.frames.push_evicting(obj, weight, evicted) {
+            if let Err(obj) = self.stream.frames.push_evicting(obj, weight, evicted) {
                 self.late.push_front(obj);
                 break;
             }
@@ -1200,21 +1380,18 @@ impl PeerState {
         !self.late.is_empty()
     }
 
-    /// Buffers of dropped frames, and buffers the application returned,
-    /// go back to the reassembler.
+    /// Its session is over: hands over what is left, then closes the queue.
+    /// False when a reader was inside the lock: to be done again on the next
+    /// pass.
+    fn end(&mut self, evicted: &mut Vec<ReassembledObject>) -> bool {
+        self.stream.frames.is_abandoned()
+            || (!self.retry(evicted) && self.stream.frames.try_close())
+    }
+
+    /// Buffers of dropped frames go back to the reassembler.
     fn reuse_buffers(&mut self, evicted: &mut Vec<ReassembledObject>) {
         for old in evicted.drain(..) {
             self.reassembler.recycle(old.payload);
-        }
-        if self.spare.count.load(Ordering::Acquire) != 0 && !self.reassembler.has_spare() {
-            // Never waits: a consumer inside `recycle` keeps its buffer
-            // for the next frame.
-            if let Ok(mut bufs) = self.spare.bufs.try_lock() {
-                if let Some(buf) = bufs.pop() {
-                    self.spare.count.store(bufs.len() as u64, Ordering::Release);
-                    self.reassembler.recycle(buf);
-                }
-            }
         }
     }
 }
@@ -1251,13 +1428,26 @@ impl Peers {
     }
 }
 
+/// What a listener's I/O thread leaves behind. Dropping it frees memory of
+/// application threads.
+struct ListenerRest {
+    peers: Peers,
+    ending: Vec<PeerState>,
+    _unaccepted: VecDeque<(Receiver, bool)>,
+    _leaving: Vec<Arc<Stream>>,
+    _shared: Arc<ListenerShared>,
+    _accepted: Arc<Mailbox<Receiver>>,
+    _returned: queue::Receiver<Vec<u8>>,
+}
+
 fn listener_loop(
     mut poll: Poll,
     mut engine: Engine,
     limits: QueueLimits,
     accepted: Arc<Mailbox<Receiver>>,
     shared: Arc<ListenerShared>,
-) {
+    mut returned: queue::Receiver<Vec<u8>>,
+) -> ListenerRest {
     let mut waiter = Waiter::new(128);
     let mut peers = Peers::default();
     // Connections not yet in the accept queue, oldest first: its lock was
@@ -1267,32 +1457,63 @@ fn listener_loop(
     // Slots whose peer has frames left over from an earlier pass.
     let mut late: Vec<usize> = Vec::new();
     let mut evicted: Vec<ReassembledObject> = Vec::new();
+    let mut last_frame = Instant::now();
+    // Of closed sessions, until their receivers have let go of them.
+    let mut leaving: Vec<Arc<Stream>> = Vec::new();
+    // Peers the engine has given up, until their readers can be told.
+    let mut ending: Vec<PeerState> = Vec::new();
 
     while !shared.stop.load(Ordering::Acquire) {
         let now = Instant::now();
+        if !leaving.is_empty() {
+            leaving.retain(|stream| Arc::strong_count(stream) != 1);
+        }
         let _ = engine.service(now);
 
+        while let Some(cid) = engine.pop_expired() {
+            // The caller is gone. Its reader gets what is queued, then the
+            // end.
+            let Some(&at) = peers.by_id.get(&cid) else {
+                continue;
+            };
+            late.retain(|&l| l != at);
+            if let Some(peer) = peers.remove(at) {
+                if peer.late.is_empty() && peer.stream.frames.is_empty() {
+                    // Nobody has to accept a connection that never said
+                    // anything. (One in line is known to this thread only:
+                    // to drop it waits for nobody.)
+                    unaccepted.retain(|(r, _)| !Arc::ptr_eq(&r.stream, &peer.stream));
+                }
+                ending.push(peer);
+            }
+        }
+        if !ending.is_empty() {
+            ending.retain_mut(|peer| {
+                let over = peer.end(&mut evicted);
+                if over {
+                    leaving.push(Arc::clone(&peer.stream));
+                }
+                !over
+            });
+        }
         while let Some(cid) = engine.pop_accepted() {
-            let frames = Arc::new(Mailbox::new(limits.frames, limits.bytes));
-            let stats = Arc::new(StatsCell::with(engine.stats(cid)));
-            let spare = Arc::new(Spare {
-                count: AtomicU64::new(0),
-                bufs: Mutex::new(Vec::new()),
+            let stream = Arc::new(Stream {
+                frames: Mailbox::new(limits.frames, limits.bytes),
+                stats: StatsCell::with(engine.stats(cid)),
             });
             peers.insert(PeerState {
                 conn_id: cid,
-                reassembler: FrameReassembler::new(limits.reassembly),
-                frames: Arc::clone(&frames),
-                stats: Arc::clone(&stats),
-                spare: Arc::clone(&spare),
+                reassembler: FrameReassembler::new(limits.reassembly)
+                    .with_reserve(limits.reassembly_reserve),
+                stream: Arc::clone(&stream),
                 late: VecDeque::new(),
             });
             unaccepted.push_back((
                 Receiver {
                     conn_id: cid,
-                    frames,
-                    stats,
-                    spare,
+                    stream,
+                    spare: Mutex::default(),
+                    spare_len: AtomicUsize::new(0),
                     listener: Arc::clone(&shared),
                 },
                 false,
@@ -1322,6 +1543,7 @@ fn listener_loop(
                 }
             }
         }
+        engine.set_accepting(unaccepted.len() < limits.waiting);
         if shared.accept_line.load(Ordering::Relaxed) == unaccepted.is_empty() {
             shared
                 .accept_line
@@ -1337,6 +1559,7 @@ fn listener_loop(
 
         // One map lookup per run of packets from a session, not per packet.
         let (mut run_id, mut run_at) = (0u32, usize::MAX);
+        let mut delivered = false;
         while engine.drain_ready(now, 64, usize::MAX, |cid, meta, data| {
             if cid != run_id {
                 run_id = cid;
@@ -1346,6 +1569,11 @@ fn listener_loop(
                 return;
             };
             if let Some(obj) = peer.reassembler.push(meta, data) {
+                delivered = true;
+                // One buffer goes, one that has come back takes its place.
+                if let Some(buffer) = returned.try_recv() {
+                    peer.reassembler.recycle(buffer);
+                }
                 let was_late = !peer.late.is_empty();
                 if peer.deliver(obj, limits.frames, &mut evicted) && !was_late {
                     late.push(run_at);
@@ -1353,15 +1581,26 @@ fn listener_loop(
             }
         }) != 0
         {}
+        if delivered {
+            last_frame = now;
+        } else if now.saturating_duration_since(last_frame) >= BUFFERS_KEPT {
+            // (At most as many as there are places.)
+            for _ in 0..returned.capacity() {
+                if returned.try_recv().is_none() {
+                    break;
+                }
+            }
+        }
 
         if shared.abandoned.swap(false, Ordering::SeqCst) {
             for at in 0..peers.slots.len() {
                 if peers.slots[at]
                     .as_ref()
-                    .is_some_and(|p| p.frames.is_abandoned())
+                    .is_some_and(|p| p.stream.frames.is_abandoned())
                 {
                     if let Some(peer) = peers.remove(at) {
                         engine.remove_session(peer.conn_id);
+                        leaving.push(peer.stream);
                     }
                 }
             }
@@ -1381,7 +1620,7 @@ fn listener_loop(
         if asked || (due && watched) {
             for peer in peers.slots.iter().flatten() {
                 if let Some(s) = engine.stats(peer.conn_id) {
-                    peer.stats.publish(&s);
+                    peer.stream.stats.publish(&s);
                 }
             }
             // The time the figures were taken at, not the time they were
@@ -1390,9 +1629,9 @@ fn listener_loop(
         }
 
         let mut wait = engine.next_timeout(Instant::now());
-        if !late.is_empty() || accept_busy {
+        if !late.is_empty() || !ending.is_empty() || accept_busy {
             // A consumer held a queue's lock: come back shortly.
-            wait = at_most(wait, Duration::from_micros(200));
+            wait = at_most(wait, crate::BUSY_RETRY);
         }
         let mut armed = false;
         if wait != Some(Duration::ZERO) {
@@ -1422,16 +1661,23 @@ fn listener_loop(
         engine.observe(&waiter);
     }
 
-    // Readers drain what is queued, then see the end.
     for peer in peers.slots.iter().flatten() {
         if let Some(s) = engine.stats(peer.conn_id) {
-            peer.stats.publish(&s);
+            peer.stream.stats.publish(&s);
         }
-        peer.frames.close();
     }
     shared.stats_at_us.store(shared.now_us(), Ordering::Release);
-    accepted.close();
+    ListenerRest {
+        peers,
+        ending,
+        _unaccepted: unaccepted,
+        _leaving: leaving,
+        _shared: shared,
+        _accepted: accepted,
+        _returned: returned,
+    }
 }
+
 
 /// A sender's I/O side driven by hand, one pass at a time, connected to a
 /// real [`Listener`]. (What needs no such control is tested through the
@@ -1473,7 +1719,7 @@ mod tests {
     }
 
     fn message(frame_id: u32) -> SendMsg {
-        SendMsg { frame_id, priority: Priority::Ref, payload: vec![1; 60] }
+        SendMsg { frame_id, priority: Priority::Ref, payload: vec![1; 60].into() }
     }
 
     /// The queue is full and more tasks wait than it has places. A frame is
@@ -1516,7 +1762,7 @@ mod tests {
 
         // The answer to whoever waits for the connection.
         let mut rig = rig();
-        let held = rig.connecting.connected.hold();
+        let held = rig.connecting.connected().hold();
         while !rig.io.engine.is_connected(rig.io.conn_id) {
             rig.io.turn();
         }
@@ -1524,7 +1770,7 @@ mod tests {
         drop(held);
         rig.io.turn();
         assert!(rig.io.handshake.is_none());
-        assert!(rig.connecting.connected.wait(Some(Duration::ZERO)).is_ok());
+        assert_eq!(rig.connecting.connected().wait(Some(Duration::ZERO)), Ok(true));
 
         // The news of a place in the queue.
         let sender = rig.connecting.sender.as_ref().unwrap();
@@ -1541,6 +1787,195 @@ mod tests {
         rig.io.turn();
         assert_eq!(task.count(), 1);
         assert!(matches!(poll(&mut send, &task), Ready(Ok(_))));
+    }
+
+    /// The buffers of frames that were read go back to the I/O thread, which
+    /// frees them: many more than fit on the way leave nothing behind, nor
+    /// do those that a dropped receiver never read.
+    #[test]
+    fn the_io_thread_gets_its_buffers_back() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 5);
+        let listener = Listener::bind(any, cfg.clone()).unwrap();
+        let sender = Sender::connect(listener.local_addr(), cfg).unwrap();
+        let receiver = listener.accept().unwrap();
+        for burst in 0..60 {
+            for f in burst * 50..(burst + 1) * 50 {
+                sender.send_frame_with_id(f, Priority::Ref, vec![f as u8; 100]).unwrap();
+            }
+            for _ in 0..50 {
+                let frame = receiver.recv_frame().unwrap();
+                assert_eq!(frame.payload, vec![frame.frame_id as u8; 100]);
+            }
+        }
+        let returns = &listener.shared.returns;
+        let given = || returns.given.load(Ordering::Relaxed);
+        assert_eq!((given(), returns.left()), (3_000, 0));
+
+        // When no more frames come it does not keep them: as many as there is
+        // room for on the way, and more, are gone soon after.
+        while returns.left() < 10 {
+            listener.shared.give_back(vec![0; 8]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while returns.left() != 0 {
+            assert!(Instant::now() < deadline, "kept without need");
+            thread::sleep(Duration::from_millis(5));
+            listener.shared.give_back(vec![0; 8]);
+        }
+        returns.given.store(3_000, Ordering::Relaxed);
+
+        let stream = Arc::clone(&receiver.stream);
+        for f in 0..5u32 {
+            sender.send_frame_with_id(3_000 + f, Priority::Ref, vec![1; 100]).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while stream.frames.len() != 5 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Read in place, also by code that panics.
+        let forever = Duration::MAX;
+        let read = |f: &ReassembledObject| (f.frame_id, f.payload.len());
+        assert_eq!(receiver.recv_frame_with(forever, read).unwrap(), Some((3_000, 100)));
+        assert_eq!(given(), 3_001);
+        let panics = std::panic::AssertUnwindSafe(|| {
+            let _ = receiver.recv_frame_with(forever, |_| panic!("the application's fault"));
+        });
+        assert!(std::panic::catch_unwind(panics).is_err());
+        assert_eq!((given(), stream.frames.len()), (3_002, 3));
+
+        drop(receiver);
+        assert_eq!(stream.frames.len(), 0);
+        assert_eq!((given(), returns.left()), (3_005, 0));
+        // This handle is all that keeps the I/O thread from freeing the
+        // stream, which is its own.
+        assert_eq!(Arc::strong_count(&stream), 2);
+    }
+
+    /// The engine ends the session of a caller that has gone while a reader is
+    /// inside the lock of its queue, stopped there. The I/O thread serves the
+    /// other connections; the reader, and every task, hears of the end when
+    /// the lock is free.
+    #[test]
+    fn a_connection_that_expires_holds_up_no_other() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 5)
+            .with_handshake_timeout(Duration::from_secs(60));
+        let mut limits = ListenerLimits::default();
+        limits.admission.heard_timeout = Duration::from_millis(400);
+        let listener = Listener::bind_with(any, cfg.clone(), limits).unwrap();
+        // This caller connects and says no more.
+        let (mut io, _connecting) = SenderIo::open(listener.local_addr(), cfg.clone()).unwrap();
+        let gone = loop {
+            io.turn();
+            if let Some(receiver) = listener.try_accept() {
+                break receiver;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        let sender = Sender::connect(listener.local_addr(), cfg).unwrap();
+        sender.send_frame_with_id(0, Priority::Ref, vec![7; 100]).unwrap();
+        let alive = listener.accept().unwrap();
+        let tasks = [Woken::new(), Woken::new()];
+        let mut waiting: Vec<_> = tasks.iter().map(|_| Box::pin(gone.recv_frame_async())).collect();
+        for (w, task) in waiting.iter_mut().zip(&tasks) {
+            assert!(poll(w, task).is_pending());
+        }
+
+        let held = gone.stream.frames.hold();
+        let began = Instant::now();
+        let mut f = 0;
+        while began.elapsed() < Duration::from_millis(1_500) {
+            f += 1;
+            sender.send_frame_with_id(f, Priority::Ref, vec![7; 100]).unwrap();
+            let frame = alive.recv_frame_timeout(Duration::from_secs(20)).unwrap();
+            assert!(frame.is_some(), "the I/O thread waits for a reader's lock");
+        }
+        assert_eq!(tasks.iter().map(|t| t.count()).sum::<u64>(), 0);
+        drop(held);
+        // One task is woken, and wakes the other.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for (w, task) in waiting.iter_mut().zip(&tasks) {
+            while task.count() == 0 {
+                assert!(Instant::now() < deadline, "a task never hears of the end");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(matches!(poll(w, task), Ready(Err(_))));
+        }
+        assert!(gone.recv_frame().is_err());
+        // The I/O thread, which owns it, frees the rest.
+        drop(waiting);
+        let stream = Arc::downgrade(&gone.stream);
+        drop(gone);
+        while stream.strong_count() != 0 {
+            assert!(Instant::now() < deadline, "the stream is never freed");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Frames that wait for a reader to leave the lock when the session ends
+    /// are still delivered, in their order, before the end.
+    #[test]
+    fn frames_left_over_when_a_connection_ends_are_delivered() {
+        let stream = Arc::new(Stream {
+            frames: Mailbox::new(8, 1 << 20),
+            stats: StatsCell::with(None),
+        });
+        let mut peer = PeerState {
+            conn_id: 1,
+            reassembler: FrameReassembler::new(4),
+            stream: Arc::clone(&stream),
+            late: VecDeque::new(),
+        };
+        let mut evicted = Vec::new();
+        let frame = |frame_id| ReassembledObject {
+            conn_id: 1,
+            frame_id,
+            priority: Priority::Ref,
+            sender_ts_us: 0,
+            payload: vec![1; 10],
+            fec_healed_frags: 0,
+            rexmit_frags: 0,
+        };
+        assert!(!peer.deliver(frame(0), 8, &mut evicted));
+        let held = stream.frames.hold();
+        for f in 1..4 {
+            assert!(peer.deliver(frame(f), 8, &mut evicted));
+        }
+        assert!(!peer.end(&mut evicted) && !peer.end(&mut evicted));
+        drop(held);
+        assert!(peer.end(&mut evicted));
+        let got: Vec<_> = std::iter::from_fn(|| stream.frames.pop_wait(None).ok()).collect();
+        assert_eq!(got.iter().map(|f| f.frame_id).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    /// A reader stopped while it holds a queue's lock (here: the test, for
+    /// as long as it likes) must not keep the I/O thread from ending.
+    #[test]
+    fn the_io_thread_ends_whoever_holds_a_queues_lock() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let mut listener = Listener::bind(any, ClientConfig::default()).unwrap();
+        let sender = Sender::connect(listener.local_addr(), ClientConfig::default()).unwrap();
+        let receiver = listener.accept().unwrap();
+        let accepted = Arc::clone(&listener.accepted);
+        let held = (accepted.hold(), receiver.stream.frames.hold());
+        listener.shared.stop.store(true, Ordering::SeqCst);
+        listener.shared.gate.wake_now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !listener.thread.as_ref().unwrap().is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the I/O thread waits for a reader's lock"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(held);
+        // The readers see the end once the handle has closed the queues.
+        listener.shutdown_inner();
+        assert!(receiver.recv_frame().is_err());
+        assert!(listener.accept().is_err());
+        drop(sender);
     }
 
     /// The I/O thread ends, for whatever reason, while a task waits for a

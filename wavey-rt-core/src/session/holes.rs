@@ -145,6 +145,16 @@ impl HoleTab {
         self.cand.reserve(holes.saturating_sub(self.cand.len()));
     }
 
+    /// Gives back what an empty table holds beyond room for `holes`.
+    pub fn shrink(&mut self, holes: usize) {
+        if self.v.is_empty() {
+            self.clear();
+            self.v.shrink_to(holes);
+            self.due.shrink_to(2 * holes + 64);
+            self.cand.shrink_to(holes);
+        }
+    }
+
     /// Holes the table can take without growing.
     #[cfg(test)]
     pub fn capacity(&self) -> usize {

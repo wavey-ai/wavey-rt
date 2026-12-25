@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use wavey_rt::{ClientConfig, Listener, MediaLane, Priority, Receiver, Sender};
+use wavey_rt::{ClientConfig, Listener, ListenerLimits, MediaLane, Priority, Receiver, Sender};
 
 const GENEROUS: Duration = Duration::from_secs(40);
 
@@ -135,6 +135,109 @@ fn connections_over_the_accept_backlog_wait_in_line_and_are_not_closed() {
     }
     assert!(listener.try_accept().is_none());
     assert_eq!(listener.backlogged_connections(), 2);
+}
+
+/// The line itself has a limit: while it is full, new callers are not
+/// answered and their `connect` fails, instead of connections nobody
+/// accepts piling up in memory; when `accept` makes room they get in.
+#[test]
+fn the_line_behind_the_accept_queue_is_bounded() {
+    let cfg = ClientConfig::for_lane(MediaLane::AudioOpus1ms, 30).with_accept_backlog(1);
+    let mut limits = ListenerLimits::default();
+    assert_eq!(limits.max_waiting, 4_096);
+    limits.max_waiting = 2;
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let listener = Listener::bind_with(addr, cfg.clone(), limits).unwrap();
+    let hasty = cfg.clone().with_handshake_timeout(Duration::from_millis(400));
+    let mut senders = Vec::new();
+    for n in 0..3u64 {
+        senders.push(Sender::connect(listener.local_addr(), cfg.clone()).unwrap());
+        wait_for("the connection is in line", || {
+            listener.backlogged_connections() >= n
+        });
+        // (The first leaves the line for the queue.)
+        thread::sleep(Duration::from_millis(50));
+    }
+    for _ in 0..3 {
+        assert!(Sender::connect(listener.local_addr(), hasty.clone()).is_err());
+    }
+    assert_eq!(listener.backlogged_connections(), 2);
+    let receivers: Vec<Receiver> = (0..3)
+        .map(|_| listener.accept_timeout(GENEROUS).unwrap().expect("a connection"))
+        .collect();
+    let late = Sender::connect(listener.local_addr(), cfg).unwrap();
+    late.send_audio(vec![4; 40]).unwrap();
+    let receiver = listener.accept_timeout(GENEROUS).unwrap().expect("the late one");
+    let frame = receiver.recv_frame_timeout(GENEROUS).unwrap().expect("its frame");
+    assert_eq!(frame.payload, [4; 40]);
+    drop(receivers);
+}
+
+/// `accept` returns callers, not hellos: a caller is handed over when its
+/// first datagram has arrived (every caller sends one by itself, without
+/// media), and one that never sends any is not handed over at all.
+#[test]
+fn hellos_with_nobody_behind_them_do_not_reach_accept() {
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 150);
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), cfg.clone()).unwrap();
+    let ghost = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    ghost.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for own_id in 1..=50 {
+        ghost.send_to(&lone_hello(own_id), listener.local_addr()).unwrap();
+        let mut buf = [0u8; 2048];
+        let answer = loop {
+            match ghost.recv(&mut buf) {
+                // Setting up an io_uring interrupts a wait of the thread that
+                // did it, once.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                answer => break answer,
+            }
+        };
+        assert!(answer.expect("a ServerHello") > 1_000);
+    }
+    assert!(listener.accept_timeout(Duration::from_millis(300)).unwrap().is_none());
+    // A caller that has sent nothing yet is there all the same.
+    let sender = Sender::connect(listener.local_addr(), cfg).unwrap();
+    let receiver = listener.accept_timeout(GENEROUS).unwrap().expect("the caller");
+    sender.send_keyframe(body(1, 3_000)).unwrap();
+    let frame = receiver.recv_frame_timeout(GENEROUS).unwrap().expect("its frame");
+    assert_eq!(frame.payload, body(1, 3_000));
+    assert!(listener.try_accept().is_none());
+}
+
+fn lone_hello(own_id: u32) -> Vec<u8> {
+    use wavey_rt_core::wire::{
+        CommonHeader, HandshakeKind, HandshakePayload, PacketType, COMMON_HDR_LEN,
+        HANDSHAKE_PAYLOAD_LEN,
+    };
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 150).to_session_config();
+    let kp = wavey_rt_core::HybridKeypair::generate();
+    let ek = kp.mlkem_ek_bytes();
+    let mut d = vec![0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN];
+    CommonHeader {
+        pkt_type: PacketType::Handshake,
+        flags: HandshakeKind::ClientHello as u8,
+        path_id: 0,
+        payload_len: (HANDSHAKE_PAYLOAD_LEN + ek.len()) as u16,
+        conn_id: 0,
+        seq: 0,
+        timestamp_us: 7,
+    }
+    .encode(&mut d);
+    let mut cookie = [0u8; 32];
+    cookie[0] = cfg.delivery_mode.wire_tag();
+    HandshakePayload {
+        pubkey: kp.x25519_public_bytes(),
+        cookie,
+        latency_us: cfg.latency_us as u32,
+        max_payload: cfg.max_payload as u16,
+        fec_enabled: true,
+        encrypted: true,
+        peer_conn_id: own_id,
+    }
+    .encode(&mut d[COMMON_HDR_LEN..]);
+    d.extend_from_slice(&ek);
+    d
 }
 
 /// One `Sender` shared by four threads, one `Receiver` read by two: every
@@ -302,7 +405,7 @@ fn accept_from_several_threads_and_close_releases_blocked_readers() {
     drop((s1, s2));
 }
 
-/// A buffer handed back with `recycle` carries a later frame. The buffer
+/// A buffer handed back with `recycle` carries the next frame. The buffer
 /// is told apart by a capacity no frame of this size is given otherwise.
 #[test]
 fn recycled_buffers_are_reused_for_later_frames() {
@@ -325,19 +428,17 @@ fn recycled_buffers_are_reused_for_later_frames() {
     receiver.recycle(marked);
     // An empty Vec is nothing to reuse and is ignored.
     receiver.recycle(Vec::new());
-    // The I/O thread collects a returned buffer when it next delivers a
-    // frame, and assembles a following frame in it.
-    let deadline = Instant::now() + GENEROUS;
-    let mut f = 1;
-    loop {
-        assert!(Instant::now() < deadline, "the returned buffer never came back");
-        let payload = next(f);
-        if payload.capacity() == MARK {
-            break;
-        }
-        f += 1;
+    assert_eq!(next(1).capacity(), MARK);
+    assert_ne!(next(2).capacity(), MARK, "it is used once");
+
+    // One that is far too large for the frame is not wasted on it, and
+    // eight of them do not keep others out for good.
+    for _ in 0..8 {
+        receiver.recycle(Vec::with_capacity(10_000_000));
     }
-    assert!(f <= 40, "took {f} frames to reuse one buffer");
+    assert!(next(3).capacity() < 100_000);
+    receiver.recycle(Vec::with_capacity(MARK));
+    assert_eq!(next(4).capacity(), MARK);
 }
 
 /// The handles can be shared between threads: checked by the compiler.
@@ -348,4 +449,62 @@ fn handles_are_send_and_sync() {
     send_sync::<Listener>();
     send_sync::<Receiver>();
     send_sync::<ClientConfig>();
+}
+
+/// `Duration::MAX` is how one says "no limit"; it used to panic (the
+/// deadline overflowed the clock).
+#[test]
+fn an_endless_timeout_waits_instead_of_panicking() {
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 60)
+        .with_handshake_timeout(Duration::MAX);
+    let listener = Arc::new(Listener::bind("127.0.0.1:0".parse().unwrap(), cfg.clone()).unwrap());
+    let accepting = thread::spawn({
+        let listener = Arc::clone(&listener);
+        move || listener.accept_timeout(Duration::MAX).unwrap().expect("no limit")
+    });
+    thread::sleep(Duration::from_millis(20));
+    let sender = Sender::connect(listener.local_addr(), cfg).unwrap();
+    let receiver = accepting.join().expect("accept_timeout panicked");
+    let reading = thread::spawn(move || {
+        receiver.recv_frame_timeout(Duration::MAX).unwrap().expect("no limit")
+    });
+    thread::sleep(Duration::from_millis(20));
+    sender.send_audio(vec![7; 90]).unwrap();
+    assert_eq!(reading.join().expect("recv_frame_timeout panicked").payload, [7; 90]);
+
+    let mut config = wavey_rt::RuntimeConfig::default();
+    config.listen = Some(ClientConfig::default().to_session_config());
+    // Almost no limit: the shard computes a sleep from it.
+    config.broadcast_max_wait = Duration::MAX - Duration::from_nanos(1);
+    let rt = Arc::new(wavey_rt::Runtime::bind_with("127.0.0.1:0".parse().unwrap(), config).unwrap());
+    let accepting = thread::spawn({
+        let rt = Arc::clone(&rt);
+        move || rt.accept_timeout(Duration::MAX)
+    });
+    thread::sleep(Duration::from_millis(20));
+    let _sender = Sender::connect(rt.local_addr(), ClientConfig::default()).unwrap();
+    assert!(accepting.join().expect("Runtime::accept_timeout panicked").is_some());
+}
+
+/// An application that has stopped sending gets the memory of its last
+/// frames back when it asks for it. Every frame is counted once, whether it
+/// was long or short, taken with or without waiting: the sending side frees
+/// them all.
+#[test]
+fn the_sending_side_frees_what_it_sent() {
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 60);
+    let (_listener, sender, receiver) = connect(&cfg);
+    for (f, len) in [80, 1_000, 5_000, 40_000].into_iter().enumerate() {
+        sender.send_video(body(f as u32, len), false).unwrap();
+        // Acknowledged or not, it is freed once and not before.
+        let mut freed = 0;
+        wait_for("the I/O thread to finish with a frame", || {
+            freed += sender.free_sent_payloads();
+            freed != 0
+        });
+        assert_eq!(freed, 1, "{len} B");
+        assert_eq!(sender.free_sent_payloads(), 0);
+        assert_eq!(receiver.recv_frame().unwrap().payload.len(), len);
+    }
+    assert_eq!(sender.unkept_payloads(), 0);
 }

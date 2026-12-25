@@ -140,8 +140,71 @@ identically across Rust `wavey-rt-core` and pure Blood `wavey-rt-blood`):
 - **Stateless Retry Cookies:** Keyed BLAKE3 over `[4|6, ip_bytes, port_be, client_pubkey, bucket_be]`
   validated in constant time across the current and previous minute buckets.
 
-Clear sessions accept packets from configured path addresses. Encrypted sessions can update an
-address after authenticating media, repair or feedback traffic.
+### 4.1 What an unanswered hello may do
+
+A source address proves nothing, and one round trip ends before either side has seen the other's
+answer. The engine therefore treats both ends of a new session as provisional. None of this changes
+a message; peers of every release interoperate.
+
+**Listener.** A session made from a hello may send at once, so a viewer's first frame is on its way
+without waiting. Its limits are lifted in two steps:
+
+1. A datagram that names the session's connection ID, which only the ServerHello carries. Every
+   caller sends a 16-byte path probe with it in the pass that handles the ServerHello, one round trip
+   after that left (a caller that measured a round trip under 50 us sends none; releases before this
+   one do not repeat it if it is lost). It shows that somebody is at the address, no more: whoever
+   says hello from an address of their own, even with a recorded hello, can send it.
+2. The first media, repair or feedback that verifies under the session's keys. A viewer sends
+   feedback within 10 ms of its first media, an uploader sends its media.
+
+`EngineConfig::admission` (`AdmissionLimits`) holds the limits, for each engine of a `ShardGroup` by
+itself:
+
+| Limit | Default | Applies to |
+| --- | --- | --- |
+| `unproven_media` | 1 MiB | bytes to one session before step 1; eight times as much before step 2 |
+| `unproven_media_total` | 64 MiB | the same for all sessions before step 1 together |
+| `unproven_timeout` | 30 s | a session that was sent media and never reached step 1 goes; one that was sent nothing after ten times as long |
+| `heard_timeout` | none | a session between step 1 and step 2 goes after this time |
+| `max_unproven` | 1,024 | sessions before step 1 at once |
+| `max_sessions` | 65,536 | sessions made from hellos at once |
+| `peer_timeout` | 120 s | media sent with nothing at all coming back; quiet time does not count |
+| `max_latency` | 60 s | latency a hello may ask for, unless the engine's own is longer |
+
+A hello over `max_latency` is not answered. At a full table the oldest session before step 2 makes
+room if it is a second old; otherwise the hello is not answered and the caller's retry finds room
+later. `Engine::pop_expired` names sessions the engine removed. While hellos with false addresses use
+up `unproven_media_total` or fill the table, a genuine viewer's first frame comes later than usual: by
+one round trip, or by the time to a free place (up to about a second).
+
+A caller that waits for a stream to begin sends nothing after its probe, and nothing makes it answer.
+It looks exactly like a caller that has left, so `heard_timeout` is off by default. Set it where every
+caller sends media soon after it connects.
+
+A listener for one upstream gives its place to the first caller to reach step 2, normally with its
+first media. The first hello is reported at once and has a head start of 100 ms; then others are
+answered as well, 256 candidates at most, until one of them takes the place. The place is then kept,
+however quiet its holder is. With pre-shared keys only a peer that has them gets that far. Without,
+any caller that completes a key exchange and sends media does, so a listener that strangers can reach
+needs pre-shared keys to be sure of its upstream.
+
+**Caller.** A caller that offered a key exchange takes no clear answer and never falls back to a
+clear hello. ML-KEM answers a wrong ciphertext with a wrong secret and no error, so a forged
+ServerHello shows only when nothing verifies. The caller keeps its key pair until a datagram from the
+listener has verified. Until then it keeps up to sixteen different answers, tries the others when
+something arrives that the current keys do not open or when its media stays unanswered for four round
+trips, and asks again. The first answer's key exchange is done at once, those of further answers one
+at a time and at least 2 ms apart (one takes about a quarter of a millisecond), so a flood of forged
+answers neither keeps the engine awake nor holds up its other sessions. An active attacker that
+completes a key exchange of its own is not detected here: that takes pre-shared keys or an
+authenticated handshake.
+
+Clear sessions accept packets from configured path addresses. An encrypted session moves a path to
+a new address only for the newest authentic media, repair or feedback datagram on that path. It
+remembers the sequence numbers that have arrived, per path and packet type (4,096 behind the newest
+by default), and a repeated or older datagram moves no address and feeds no clock. A path probe is
+not authenticated: an encrypted session uses one only while it agrees with the round trips the
+session has measured itself.
 
 **AES-256-GCM** (128-bit post-quantum symmetric security) uses a 12-byte nonce containing
 destination connection ID, sequence, packet type, zero epoch, path ID and a zero byte.
