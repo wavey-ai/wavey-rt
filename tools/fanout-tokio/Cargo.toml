@@ -26,19 +26,18 @@ wavey-rt-mio = { path = "../../wavey-rt-mio", default-features = false }
 debug = 1
 lto = "thin"
 
-[profile.dev.package.aes]
+# Unoptimised, these leave secrets on the stack: docs/crypto-dependencies.md.
+[profile.dev.package.wavey-rt-core]
+opt-level = 2
+[profile.dev.package.gf256-simd]
+opt-level = 2
+[profile.dev.package.secret-bytes]
 opt-level = 3
-[profile.dev.package.aes-gcm]
+[profile.dev.package.keccak-simd]
 opt-level = 3
-[profile.dev.package.blake3]
+[profile.dev.package.ml-kem-simd]
 opt-level = 3
-[profile.dev.package.x25519-dalek]
+[profile.dev.package.x25519-simd]
 opt-level = 3
-[profile.dev.package.fips203]
-opt-level = 3
-[profile.dev.package.libcrux-ml-kem]
-opt-level = 3
-[profile.dev.package.libcrux-sha3]
-opt-level = 3
-[profile.dev.package.sha3]
+[profile.dev.package.aes-gcm-simd]
 opt-level = 3

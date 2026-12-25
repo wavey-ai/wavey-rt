@@ -1,7 +1,6 @@
-# Not a member of the wavey-rt workspace, on purpose: fips204, fips205 and what
-# they need stay out of the lock file, the builds and the dependency trees of the
-# three crates, none of which uses an identity key. Its test runs with theirs all
-# the same, from wavey-rt-core/tests/identity.rs. By hand:
+# Not a member of the wavey-rt workspace: none of the three crates uses an identity
+# key, so the signatures stay out of their lock file, builds and dependency trees. Its
+# test runs with theirs all the same, from wavey-rt-core/tests/identity.rs. By hand:
 #
 #   cargo test --release --manifest-path wavey-rt-identity/Cargo.toml
 [workspace]
@@ -19,17 +18,31 @@ publish = false
 description = "Long-term identities for wavey-rt: ML-DSA-65 signatures over the hybrid handshake, certified by an SLH-DSA-SHA2-128s root"
 
 [dependencies]
-# Neither crate has been audited: ../docs/crypto-dependencies.md.
-# 0.5.2: RUSTSEC-2026-0682 and RUSTSEC-2026-0707.
-fips204 = { version = "0.5.2", default-features = false, features = ["default-rng", "ml-dsa-65"] }
-fips205 = { version = "0.5", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
+# Our own, not audited by anybody outside: ../docs/crypto-dependencies.md.
+ml-dsa-simd = { version = "0.0.0", path = "../third_party/session-crypto/ml-dsa-simd" }
+slh-dsa-simd = { version = "0.0.0", path = "../third_party/session-crypto/slh-dsa-simd" }
 wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
 
-[profile.dev.package.fips204]
+[dev-dependencies]
+# What a call leaves behind, and threads without random bytes.
+keccak-simd = { path = "../third_party/session-crypto/keccak-simd" }
+secret-bytes = { path = "../third_party/session-crypto/secret-bytes" }
+test-support = { path = "../third_party/session-crypto/test-support" }
+
+# Unoptimised, these leave secrets on the stack: ../docs/crypto-dependencies.md.
+[profile.dev.package.wavey-rt-core]
+opt-level = 2
+[profile.dev.package.aes-gcm-simd]
 opt-level = 3
-[profile.dev.package.fips205]
+[profile.dev.package.keccak-simd]
 opt-level = 3
-[profile.dev.package.sha2]
+[profile.dev.package.ml-dsa-simd]
 opt-level = 3
-[profile.dev.package.sha3]
+[profile.dev.package.ml-kem-simd]
+opt-level = 3
+[profile.dev.package.secret-bytes]
+opt-level = 3
+[profile.dev.package.slh-dsa-simd]
+opt-level = 3
+[profile.dev.package.x25519-simd]
 opt-level = 3

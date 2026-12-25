@@ -19,7 +19,7 @@
 
 | Implementation | Directory | Safety & Dependencies | Status | Headline Strengths |
 |---|---|---|---|---|
-| **Rust (`wavey-rt`)** | [`wavey-rt-core/`](wavey-rt-core/), [`wavey-rt-mio/`](wavey-rt-mio/), [`wavey-rt/`](wavey-rt/) | `unsafe` NEON/AVX2/SSSE3 SIMD + `epoll` / `io_uring` / `sendmmsg` / `recvmmsg` / `UDP_SEGMENT` GSO, declared in the project itself: outside `wavey-rt-core` no third-party crates (no `mio`, `socket2`, `libc`, `log`) | **Production** *(crypto unaudited too)* | [Less CPU than Blood](#where-things-stand-25-december-2026) since 25 December: on average 16% serving 256 to 2,048 viewers, 15% point to point. All cryptography in Rust, no C ([what has been audited](docs/crypto-dependencies.md)). Beats WebRTC SFU, RTMP, C `libsrt`, C `librist`, and RaptorQ from `0%` to `35%+` loss (measured 16 to 21 December). |
+| **Rust (`wavey-rt`)** | [`wavey-rt-core/`](wavey-rt-core/), [`wavey-rt-mio/`](wavey-rt-mio/), [`wavey-rt/`](wavey-rt/) | `unsafe` NEON/AVX2/SSSE3 SIMD + `epoll` / `io_uring` / `sendmmsg` / `recvmmsg` / `UDP_SEGMENT` GSO, declared in the project itself: no third-party crates at all, on no system, cryptography included | **Production** *(unaudited crypto)* | [Less CPU than Blood](#where-things-stand-25-december-2026) since 25 December: on average 16% serving 256 to 2,048 viewers, 15% point to point. All cryptography our own, in Rust, no C; **nobody outside has audited it** ([what it was tested against](docs/crypto-dependencies.md)). Beats WebRTC SFU, RTMP, C `libsrt`, C `librist`, and RaptorQ from `0%` to `35%+` loss (measured 16 to 21 December). |
 | **Pure Blood (`wavey-rt-blood`)** | [`wavey-rt-blood/`](wavey-rt-blood/) | **Zero `std.Unsafe`**, **zero third-party packages** (`std` only, pure `io_uring` datapath) | **Pre-alpha / Research** *(unaudited crypto)* | Against the Rust of 23 December ([since overtaken in CPU and memory](#where-things-stand-25-december-2026); the cryptography alone has not been compared again): beats Fair-Rust on **10–0–2** real-WAN workload medians (**`-4.39%`** aggregate CPU, `p = 1.24e-6`), sweeps **12/12** RX peak RSS (up to **`-60.8%`** TX RSS at 128 streams), **`2.36×`** faster ML-KEM-768, **`1.16×`** faster AES-256-GCM, **`100%`** wire & encrypted cross-interop with Rust. |
 
 ---
@@ -45,7 +45,7 @@ With 2,048 viewers the server's peak memory fell from 466 to 76 MB; Blood's was 
 - **More repair packets under loss.** With `epoll`, Rust sent 9 and 10% more packets than Blood in two point-to-point cases with loss, and about 2% more in two others. With `io_uring` it did not. We do not know the reason yet.
 - **`io_uring`.** With the settings of that run, our `io_uring` server used 12% more CPU than Blood's. Sending in larger batches (`--uring-batch-kb 256`, an option of the lab's server) made it 26% less. With several threads that is not the default: in a later test, batches of 48 kB delivered video 0.06 to 0.17 ms later at the median.
 - **Newer than the lab.** What was merged after that run has only been measured [on its own](docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/after-the-lab.md), not against Blood.
-- **No audit.** No outside party has audited [the cryptography that we run](docs/crypto-dependencies.md) at the versions we run, and nobody outside has examined our own AES-GCM.
+- **No audit.** [The cryptography](docs/crypto-dependencies.md) is now all our own. We tested it against the published vectors, OpenSSL and the crates that it replaces, but nobody outside has audited it.
 
 ### How we are re-aligning Rust
 
@@ -53,7 +53,7 @@ Blood showed that this transport needs only a language, its standard library and
 
 | Aim | Today on `main` | Still to do |
 |---|---|---|
-| **No code from others** | 38 outside crates on x86-64 Linux, from 57. All of them come with the cryptography. No C and no assembly files. `mio`, `socket2` and `log` are gone, and [a check](scripts/check_dependencies.sh) stops new ones | Get to none. Our own AES-GCM, X25519, ML-KEM and SHA-3 are in [`session-crypto`](https://github.com/wavey-ai/session-crypto), tested and unaudited; moving `wavey-rt` onto them is under review |
+| **No code from others** | None left: 57 outside crates on 23 December (x86-64 Linux), 0 now, on every system and for tests too. No C and no assembly files. [A check](scripts/check_dependencies.sh) stops new ones. The cryptography is ours, in [`session-crypto`](https://github.com/wavey-ai/session-crypto) | An audit by somebody outside. Faster X25519, BLAKE3 and SHA-3 are being tested |
 | **Few calls into the kernel** | `Engine::turn` sends, sleeps and receives: usually one call for each with `epoll`; with `io_uring` one call to send and sleep, and one to receive | Compare our `io_uring` layer with the other Rust libraries |
 | **Memory only when used** | A new session allocates nothing on the heap; buffers come with the first packets | |
 | **The right instructions at run time** | One build picks AVX2, AVX-512, GFNI or NEON code on the machine it runs on, written in Rust | Faster code for processors without AES instructions |
@@ -110,7 +110,7 @@ Across **12 encrypted real-WAN workloads** (`AES-256-GCM`, up to **128 concurren
 - **Peak Memory (`12/12` RX RSS & `11/12` TX RSS wins, strict Linux `VmHWM`):** Even after matching Rust's `SlabRing::prealloc(4)`, Blood's lazy per-direction slot pools cut peak RSS by **`-60.8%` TX** (`47.7` vs `121.6 MB`) and **`-50.1%` RX** (`35.6` vs `71.2 MB`) at 128 concurrent streams, and **`-19.4%`** on the 2-hop relay (`9.1` vs `11.3 MB`).
 - **Latency Jitter `p99` Trade-Off (Where Fair-Rust Still Leads):** On tight-loss single-stream workloads (`EU-Loss5-Tight-NoGSO`, `USUK-Loss5`, `EU-Clean-160M-GSO`), **Fair-Rust** keeps tighter median `p99` (`0.51–0.75 ms` vs Blood `1.35–4.14 ms`), whereas Blood has lower median `p99` on `EU-Clean-160M-NoGSO` (`1.54` vs `3.50 ms`), `EU-Clean-320M-GSO` (`1.91` vs `2.70 ms`), and `Relay2Hop` (`80.77` vs `82.78 ms`).
 - **Delivery & Wire Cross-Interop:** Across **`443,040` encrypted frames** (`221,520` per engine), Blood delivered **`99.987%`** (`29` bad frames) vs Fair-Rust **`99.977%`** (`51` bad frames) with **`0` bad payload stamps** on both. All **4/4 real-WAN encrypted cross-interop checks** (`Blood → Rust` and `Rust → Blood` on Atlantic 5%-loss and 16-contributor 3%-loss GSO) delivered **`100%` frames (`0` bad)**.
-- **Production Boundary:** Blood `0.0.19` and its `std.crypto` (AES-256-GCM, X25519, BLAKE3, FIPS 203 ML-KEM-768) are **pre-alpha and unaudited** — use the **Rust** crates for production. Our standalone pure-Blood FIPS 203 ML-KEM-768 package extracted from this work is also published separately on stock `blood 0.0.19` at **[`wavey-ai/ml-kem-blood`](https://github.com/wavey-ai/ml-kem-blood)**.
+- **Production Boundary:** Blood `0.0.19` and its `std.crypto` (AES-256-GCM, X25519, BLAKE3, FIPS 203 ML-KEM-768) are **pre-alpha and unaudited** — use the **Rust** crates for production. (Their cryptography is our own as well and has not been audited either; it is not pre-alpha and is tested against published vectors and other implementations: [`docs/crypto-dependencies.md`](docs/crypto-dependencies.md). The Rust side of the measurements above, of 23 December 2026, still used the crates `aes-gcm` and `fips203`.) Our standalone pure-Blood FIPS 203 ML-KEM-768 package extracted from this work is also published separately on stock `blood 0.0.19` at **[`wavey-ai/ml-kem-blood`](https://github.com/wavey-ai/ml-kem-blood)**.
 
 <details>
 <summary><strong>Full 12-Workload Real-WAN Table &amp; 4× Cross-Interop Matrix (Verbatim 120-Run Data)</strong></summary>
@@ -486,12 +486,14 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 | Directory | Language | Role |
 |---|---|---|
 | [`wavey-rt-core/`](wavey-rt-core/) | **Rust** | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD, sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + ML-KEM-768 + AES-GCM session crypto, packet buffers allocated on first use, and `netsim_bench`. |
-| [`third_party/gf256-simd/`](third_party/gf256-simd/) | **Rust** | The GF(256) SIMD kernels of `wavey-rt-core`: an exact copy of one commit of the `gf256-simd` repository. Change them there, then run `scripts/gf256_simd_copy.sh`, which also checks the copy. |
+| [`third_party/gf256-simd/`](third_party/gf256-simd/) | **Rust** | The GF(256) SIMD kernels of `wavey-rt-core`: an exact copy of one commit of the `gf256-simd` repository. Change them there, then run `scripts/third_party_copy.sh`, which also checks the copy. |
+| [`third_party/session-crypto/`](third_party/session-crypto/) | **Rust** | Our own cryptography, **not audited**: AES-256-GCM, ML-KEM-768, X25519, SHA-3, ML-DSA-65, SLH-DSA-SHA2-128s, wiping and random bytes. An exact copy of one commit of the `session-crypto` repository, without its large vector files; the same script. |
 | [`wavey-rt-mio/`](wavey-rt-mio/) | **Rust** | Non-blocking UDP `Engine` (`epoll` or `io_uring` on Linux, `kqueue` on macOS and the BSDs, `poll` elsewhere) with Feistel-masked O(1) connection slab, 1-RTT handshake, Linux `recvmmsg(64)`/`sendmmsg(64)`/`UDP_SEGMENT` GSO batching, and `wan_bench` multi-core WAN harness. Engines also live in the event loop of a `mio` application (`mio` 1.2 or later; not on Windows, illumos and Solaris). |
 | [`wavey-rt/`](wavey-rt/) | **Rust** | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
 | [`wavey-rt-identity/`](wavey-rt-identity/) | **Rust** | Long-term identities for the handshake: ML-DSA-65 signatures over its transcript, certified by an SLH-DSA-SHA2-128s root. None of the three crates uses it. Not a workspace member, not published. |
 | [`tools/fanout-tokio/`](tools/fanout-tokio/) | **Rust** | The tokio comparison servers of the fan-out lab: `server-tokio` (`rust-tokio`, one task per viewer) and `server-tokio-local` (`server-mio`'s own shards, with only their wait on tokio). Not a workspace member, not published: no crate of the workspace depends on tokio, not even for its tests. |
 | [`tools/async-check/`](tools/async-check/) | **Rust** | Tests of the `_async` methods of `wavey-rt` that need other crates: under tokio and smol, and loom models of the wake-up code. Not a workspace member, not published. |
+| [`tools/crypto-check/`](tools/crypto-check/) | **Rust** | Compares our cryptography with the crates it replaced (`aes-gcm`, `fips203`, `libcrux-ml-kem`, `x25519-dalek`, `fips204`, `fips205`, `blake3`, `sha3`), and the ends of a handshake with ends built from those. The only place where they are left. Not a workspace member, not published. |
 | [`tools/os-check/`](tools/os-check/) | **Rust** | Compares the system declarations of `wavey-rt-mio` (`src/os/libc`) with the `libc` and `windows-sys` crates, for 24 targets with `scripts/os_check.sh`, and its poller with `mio`'s, event by event. (`scripts/portable_poller.sh` runs the test suite on the poller of the other systems.) Not a workspace member, not published. |
 | [`wavey-rt-blood/`](wavey-rt-blood/) | **Blood** | Complete parallel **100% safe, zero-dependency** port (`wire`, `gf256` 4-way AVX2/NEON safe SIMD, `fec`, `rtt`, `pacer`, `path`, `crypto`, `session`, `engine`, `netsim_lab`, `wan_lab` pure `io_uring` datapath) + all decision logs (`LAB-LOG.md`, `BEAT-RUST-REPORT.md`) and verbatim raw lab artifacts. |
 
@@ -526,6 +528,23 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -p wavey-rt-core --example 
 # Stream live 4K MPEG-TS over wavey-rt (receiver -> transmitter)
 cargo run --release --example live_ts -- rx --listen 0.0.0.0:9200 --latency-ms 105 --out recovered.ts
 cargo run --release --example live_ts -- tx --dest <RX_IP>:9200 --ts clip.ts --idx clip.ts.idx --latency-ms 105
+```
+
+A program that uses these crates, and may be run in an unoptimised build with keys that matter, needs these lines in its own `Cargo.toml`: without optimisation the cryptography leaves secrets on the stack (and is very slow). Release builds need nothing. [Why, and what else to know about the cryptography](docs/crypto-dependencies.md).
+
+```toml
+[profile.dev.package.wavey-rt-core]
+opt-level = 2
+[profile.dev.package.secret-bytes]
+opt-level = 3
+[profile.dev.package.keccak-simd]
+opt-level = 3
+[profile.dev.package.ml-kem-simd]
+opt-level = 3
+[profile.dev.package.x25519-simd]
+opt-level = 3
+[profile.dev.package.aes-gcm-simd]
+opt-level = 3
 ```
 
 ### Pure Blood (`wavey-rt-blood/`, Experimental / Research)

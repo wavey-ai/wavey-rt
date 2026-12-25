@@ -542,7 +542,7 @@ struct HelloDone {
 }
 
 /// Where the worker leaves results for one engine. The key material in a
-/// queued result is zeroized when it is dropped (`SessionCrypto`'s `Drop`),
+/// queued result is wiped when it is dropped (`SessionCrypto`'s `Drop`),
 /// used or not.
 struct HelloInbox {
     done: Sender<HelloDone>,
@@ -1356,8 +1356,9 @@ pub struct EngineConfig {
     /// While hellos wait, [`Engine::next_timeout`] returns zero: the loop
     /// must come straight back. A loop that calls `service` on a fixed tick
     /// instead sets up only one turn's share of sessions per tick (with
-    /// the default time budget that is one or two where a post-quantum
-    /// handshake costs over 125 microseconds).
+    /// the default time budget that is less than eight where a post-quantum
+    /// handshake costs the listener over 35 microseconds: it takes about 40
+    /// on a Zen 5 server, system calls and the new session included).
     pub handshakes_per_turn: u32,
     /// Time limit (microseconds) for handshake work in one `service` call,
     /// checked between handshakes: a turn starts no new handshake once this

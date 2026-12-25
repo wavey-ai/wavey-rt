@@ -1,0 +1,43 @@
+# Holds our own cryptography (third_party/session-crypto, wavey-rt-core/src/crypto,
+# wavey-rt-identity) against the crates from outside that wavey-rt used before it.
+# Not a member of the wavey-rt workspace, whose crates must not depend on these,
+# not even for their tests.
+#
+#   cargo test --release --manifest-path tools/crypto-check/Cargo.toml
+#   CRYPTO_CHECK_ROUNDS=100 cargo test ...     a hundred times as many random cases
+[workspace]
+
+[package]
+name = "crypto-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+wavey-rt-core = { path = "../../wavey-rt-core" }
+wavey-rt-identity = { path = "../../wavey-rt-identity" }
+aes-gcm-simd = { path = "../../third_party/session-crypto/aes-gcm-simd" }
+keccak-simd = { path = "../../third_party/session-crypto/keccak-simd" }
+ml-dsa-simd = { path = "../../third_party/session-crypto/ml-dsa-simd" }
+ml-kem-simd = { path = "../../third_party/session-crypto/ml-kem-simd" }
+secret-bytes = { path = "../../third_party/session-crypto/secret-bytes" }
+slh-dsa-simd = { path = "../../third_party/session-crypto/slh-dsa-simd" }
+x25519-simd = { path = "../../third_party/session-crypto/x25519-simd" }
+
+# The versions that wavey-rt had until 25 December 2026.
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes"] }
+fips203 = "=0.4.3"
+fips204 = { version = "=0.5.2", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
+x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }
+# These two only as witnesses.
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+sha3 = "0.10"
+
+[profile.dev]
+opt-level = 2

@@ -16,8 +16,7 @@
 //! The kernel is chosen once per process, so the test starts itself once for
 //! each, with `WAVEY_RT_AEAD` set. If the variable is set already, it looks at
 //! that kernel only (`scripts/aarch64_linux.sh` does this: under an emulator a
-//! program cannot start itself). Every kernel but `portable`, which is the
-//! `aes-gcm` crate and does leave copies of the key.
+//! program cannot start itself).
 #![cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -41,6 +40,7 @@ const KERNELS: &[&str] = &[
     "aesni",
     "neon-aes",
     "neon-aes-eor3",
+    "portable",
 ];
 
 thread_local! {
@@ -158,11 +158,9 @@ fn nothing_of_a_key_is_left_on_the_stack() {
         }
     }
     assert!(failed.is_empty(), "left something on the stack: {failed:?}");
-    if aead_kernel() != "portable" {
-        assert!(
-            looked_at.contains(&aead_kernel()),
-            "{} was not looked at",
-            aead_kernel()
-        );
-    }
+    assert!(
+        looked_at.contains(&aead_kernel()),
+        "{} was not looked at",
+        aead_kernel()
+    );
 }

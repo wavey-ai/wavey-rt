@@ -20,7 +20,8 @@
 //! the state are the four lanes of a vector, which takes less than half of the
 //! instructions of the scalar code. Everywhere else, aarch64 included, it is
 //! the scalar code below, as in the `blake3` crate, which has no NEON code for
-//! a single block either. What this module does not have is that crate's code
+//! a single block either. With AVX2 the two hello keys of a session, which do not
+//! depend on each other, are derived side by side. What this module does not have is that crate's code
 //! for hashing several 1 KiB chunks side by side: the longest input here, the
 //! 2.4 KB of a key exchange, has two full ones, once per handshake.
 //!
@@ -28,8 +29,7 @@
 //! its timing does not depend on the key or the input. Key-bearing state is
 //! zeroed on drop.
 
-use super::wipe::wipe;
-use zeroize::Zeroize;
+use secret_bytes::{wipe, with_clean_stack};
 
 #[cfg(target_arch = "x86_64")]
 #[path = "blake3_x86.rs"]
@@ -264,7 +264,7 @@ struct Chunk {
 
 impl Drop for Chunk {
     fn drop(&mut self) {
-        self.cv.zeroize();
+        wipe(&mut self.cv);
         wipe(&mut self.block);
     }
 }
@@ -279,6 +279,16 @@ impl Chunk {
             counter,
             flags,
         }
+    }
+
+    /// Makes the next chunk of this one, where it is: a new one would leave a copy of the
+    /// key on the stack.
+    fn restart(&mut self, key: &Words, counter: u64) {
+        self.cv = *key;
+        self.block = [0; BLOCK_LEN];
+        self.block_len = 0;
+        self.blocks_compressed = 0;
+        self.counter = counter;
     }
 
     fn len(&self) -> usize {
@@ -362,30 +372,47 @@ const fn key_words(key: &[u8; 32]) -> Words {
 }
 
 /// Hashes `input` in one piece. Up to a chunk (1024 bytes) of it needs no tree.
-fn one_shot(key: &Words, flags: u32, input: &[u8]) -> [u8; OUT_LEN] {
-    let mut out = [0u8; OUT_LEN];
-    if input.len() <= CHUNK_LEN {
+fn one_shot(key: &Words, flags: u32, input: &[u8], out: &mut [u8; OUT_LEN]) {
+    if input.len() <= BLOCK_LEN {
+        // One compression, which takes the key from where it is.
+        let mut block = [0; BLOCK_LEN];
+        block[..input.len()].copy_from_slice(input);
+        let only = Node {
+            cv: key,
+            block: &block,
+            counter: 0,
+            block_len: input.len() as u32,
+            flags: flags | CHUNK_START | CHUNK_END,
+        };
+        only.root_into(out);
+        wipe(&mut block);
+    } else if input.len() <= CHUNK_LEN {
         let mut chunk = Chunk::new(key, 0, flags);
         chunk.update(input);
-        chunk.node().root_into(&mut out);
+        chunk.node().root_into(out);
     } else {
-        Hasher::with_key(key, flags).update(input).finalize_into(&mut out);
+        // A hasher holds the key and is made on the stack, with copies on the way.
+        with_clean_stack::<{ 2 * size_of::<Hasher>() }, _>(|| {
+            Hasher::with_key(key, flags)
+                .update(input)
+                .finalize_into(out);
+        });
     }
-    out
 }
 
 /// `BLAKE3(input)`.
 #[cfg(test)]
 pub(super) fn hash(input: &[u8]) -> [u8; OUT_LEN] {
-    one_shot(&IV, 0, input)
+    let mut out = [0; OUT_LEN];
+    one_shot(&IV, 0, input, &mut out);
+    out
 }
 
 /// `BLAKE3-keyed(key, input)`: a MAC / PRF under a 256-bit key.
-pub(super) fn keyed_hash(key: &[u8; 32], input: &[u8]) -> [u8; OUT_LEN] {
+pub(super) fn keyed_hash(key: &[u8; 32], input: &[u8], out: &mut [u8; OUT_LEN]) {
     let mut key = key_words(key);
-    let out = one_shot(&key, KEYED_HASH, input);
-    key.zeroize();
-    out
+    one_shot(&key, KEYED_HASH, input, out);
+    wipe(&mut key);
 }
 
 /// The first half of BLAKE3's key derivation: the key that a context string
@@ -424,8 +451,22 @@ impl DeriveKey {
     }
 
     /// A 256-bit key from `material`.
-    pub(super) fn derive(&self, material: &[u8]) -> [u8; OUT_LEN] {
-        one_shot(&self.0, DERIVE_KEY_MATERIAL, material)
+    pub(super) fn derive(&self, material: &[u8], key: &mut [u8; OUT_LEN]) {
+        one_shot(&self.0, DERIVE_KEY_MATERIAL, material, key);
+    }
+
+    /// [`Self::derive`] for two pieces of material of one block each. Where the processor
+    /// has AVX2 it takes about as long as for one.
+    pub(super) fn derive_two(&self, material: [&Block; 2], keys: [&mut [u8; OUT_LEN]; 2]) {
+        #[cfg(target_arch = "x86_64")]
+        if x86::two_usable() {
+            let flags = DERIVE_KEY_MATERIAL | CHUNK_START | CHUNK_END | ROOT;
+            // SAFETY: `two_usable` has detected AVX2.
+            return unsafe { x86::compress_two(&self.0, material, BLOCK_LEN as u32, flags, keys) };
+        }
+        for (material, key) in material.into_iter().zip(keys) {
+            self.derive(material, key);
+        }
     }
 
     /// The same with the material in pieces and output of any length.
@@ -448,9 +489,9 @@ pub(super) struct Hasher {
 impl Drop for Hasher {
     fn drop(&mut self) {
         // The chunk wipes itself.
-        self.key.zeroize();
+        wipe(&mut self.key);
         for cv in &mut self.cv_stack[..usize::from(self.cv_stack_len)] {
-            cv.zeroize();
+            wipe(cv);
         }
     }
 }
@@ -467,6 +508,7 @@ impl Hasher {
     }
 
     /// The plain hash function.
+    #[cfg(test)]
     pub(super) fn new() -> Self {
         Self::with_key(&IV, 0)
     }
@@ -476,7 +518,6 @@ impl Hasher {
     /// chunks so far.
     fn close_chunk(&mut self) {
         let mut chunks = self.chunk.counter + 1;
-        let next = Chunk::new(&self.key, chunks, self.flags);
         let mut cv = [0; 8];
         self.chunk.node().chaining_value(&mut cv);
         while chunks & 1 == 0 {
@@ -489,8 +530,9 @@ impl Hasher {
         }
         self.cv_stack[usize::from(self.cv_stack_len)] = cv;
         self.cv_stack_len += 1;
-        cv.zeroize();
-        self.chunk = next;
+        wipe(&mut cv);
+        let counter = self.chunk.counter + 1;
+        self.chunk.restart(&self.key, counter);
     }
 
     fn parent<'a>(&'a self, block: &'a Block) -> Node<'a> {
@@ -518,6 +560,7 @@ impl Hasher {
     }
 
     /// The 32-byte hash of the input so far.
+    #[cfg(test)]
     pub(super) fn finalize(&self) -> [u8; OUT_LEN] {
         let mut out = [0u8; OUT_LEN];
         self.finalize_into(&mut out);
@@ -544,7 +587,7 @@ impl Hasher {
             }
             wipe(&mut block);
         }
-        cv.zeroize();
+        wipe(&mut cv);
     }
 }
 
@@ -587,11 +630,20 @@ mod tests {
 
             keyed().update(&data).finalize_into(&mut out);
             assert_eq!(hex(&out), case.keyed_hash, "keyed, len {}", case.input_len);
-            assert_eq!(hex(&keyed_hash(KEY, &data)), case.keyed_hash[..64]);
+            let mut mac = [0; OUT_LEN];
+            keyed_hash(KEY, &data, &mut mac);
+            assert_eq!(hex(&mac), case.keyed_hash[..64]);
 
             VECTORS.hasher().update(&data).finalize_into(&mut out);
-            assert_eq!(hex(&out), case.derive_key, "derive_key, len {}", case.input_len);
-            assert_eq!(hex(&VECTORS.derive(&data)), case.derive_key[..64]);
+            assert_eq!(
+                hex(&out),
+                case.derive_key,
+                "derive_key, len {}",
+                case.input_len
+            );
+            let mut key = [0; OUT_LEN];
+            VECTORS.derive(&data, &mut key);
+            assert_eq!(hex(&key), case.derive_key[..64]);
         }
     }
 
@@ -630,6 +682,29 @@ mod tests {
                 h.finalize_into(&mut out);
                 assert_eq!(hex(&out), case.derive_key[..2 * len], "len {}", case.input_len);
             }
+        }
+    }
+
+    /// Two at once are the same as one after the other, for two that differ, and each
+    /// goes where it belongs.
+    #[test]
+    fn two_keys_at_once_match_one_at_a_time() {
+        for round in 0..200usize {
+            let material: [Block; 2] = [0, 1].map(|lane| {
+                let mut block = [0; BLOCK_LEN];
+                VECTORS
+                    .hasher()
+                    .update(&[lane, round as u8])
+                    .finalize_into(&mut block);
+                block
+            });
+            let mut want = [[0; OUT_LEN]; 2];
+            for (material, want) in material.iter().zip(&mut want) {
+                VECTORS.derive(material, want);
+            }
+            let [mut a, mut b] = [[0; OUT_LEN]; 2];
+            VECTORS.derive_two([&material[0], &material[1]], [&mut a, &mut b]);
+            assert_eq!([a, b], want);
         }
     }
 

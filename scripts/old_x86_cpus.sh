@@ -1,7 +1,8 @@
 #!/bin/bash
-# Runs the quick tests of AES-GCM on x86-64 processors that lack what the kernels
-# need, in QEMU's user mode: that a kernel is offered only where the CPU has all
-# of its instructions shows only on a CPU that has not. x86-64 Linux.
+# Runs the quick tests of the cryptography on x86-64 processors that lack what its
+# vector code needs, in QEMU's user mode: that code is offered only where the CPU has all
+# of its instructions shows only on a CPU that has not. x86-64 Linux. (The kernels' own
+# tests: `scripts/old_x86_cpus.sh` in third_party/session-crypto/aes-gcm-simd.)
 #
 #   QEMU_X86_64=/path/to/qemu-x86_64 scripts/old_x86_cpus.sh
 set -euo pipefail
@@ -16,16 +17,13 @@ build() { # the arguments of cargo test
 unit=$(build --lib) residue=$(build --test residue)
 [ -x "$unit" ] && [ -x "$residue" ]
 
-# Not under emulation: the tests that compare many thousands of inputs. The
-# known answers, the self-test, the selection and the stack are what matters.
-skip=(--skip every_ --skip soak --skip long_inputs --skip counter_blocks --skip single_bit)
 out=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$out"' EXIT
 
 run() { # CPU, the kernels that must be there; the first must be selected
   local log="$out/$1.log" want=${2%%,*} got k
   WAVEY_RT_TEST_EMULATED=1 WAVEY_RT_TEST_REQUIRE=$2 \
-    "$qemu" -cpu "$1" "$unit" --nocapture "${skip[@]}" crypto::aead:: > "$log" 2>&1 || return 1
+    "$qemu" -cpu "$1" "$unit" --nocapture crypto:: > "$log" 2>&1 || return 1
   got=$(sed -n 's/.*selected for this process: //p' "$log")
   echo "$1: selected $got; $(sed -n 's/^test result: //p' "$log")"
   [ "$got" = "$want" ] || { echo "expected $want" >> "$log"; return 1; }

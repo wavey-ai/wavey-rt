@@ -1,6 +1,6 @@
 //! `scripts/check_dependencies.sh`: a program that uses wavey-rt gets the crates
-//! on `scripts/allowed-crates.txt` and no others, and the script notices when that
-//! stops being so.
+//! on `scripts/allowed-crates.txt` and no others, all of them from this repository, and
+//! the script notices when that stops being so.
 #![cfg(unix)]
 
 use std::fs;
@@ -44,13 +44,24 @@ fn only_what_is_on_the_list() {
 /// What the script needs of the tree at `from`: manifests, lists and itself.
 fn copy_manifests(from: &Path, to: &Path) {
     let _ = fs::remove_dir_all(to);
-    let ours = [
+    let mut ours: Vec<String> = [
         "wavey-rt-core",
         "wavey-rt-mio",
         "wavey-rt",
+        "wavey-rt-identity",
         "third_party/gf256-simd",
-    ];
-    for krate in ours {
+    ]
+    .map(str::to_owned)
+    .into();
+    let crypto = "third_party/session-crypto";
+    for entry in fs::read_dir(from.join(crypto)).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let krate = format!("{crypto}/{name}");
+        if from.join(&krate).join("Cargo.toml").exists() {
+            ours.push(krate);
+        }
+    }
+    for krate in &ours {
         fs::create_dir_all(to.join(krate).join("src")).unwrap();
         fs::write(to.join(krate).join("src/lib.rs"), "").unwrap();
         fs::copy(
@@ -60,10 +71,7 @@ fn copy_manifests(from: &Path, to: &Path) {
         .unwrap();
     }
     // Written, not in the workspace: a crate that is on no list.
-    fs::create_dir_all(to.join("stranger/src")).unwrap();
-    fs::write(to.join("stranger/src/lib.rs"), "").unwrap();
-    let manifest = "[package]\nname = \"stranger\"\nversion = \"1.2.3\"\nedition = \"2021\"\n";
-    fs::write(to.join("stranger/Cargo.toml"), manifest).unwrap();
+    write_crate(&to.join("stranger"), "stranger", "1.2.3");
     fs::create_dir_all(to.join("scripts")).unwrap();
     for entry in fs::read_dir(from.join("scripts")).unwrap() {
         let path = entry.unwrap().path();
@@ -72,18 +80,34 @@ fn copy_manifests(from: &Path, to: &Path) {
             fs::copy(&path, to.join("scripts").join(name)).unwrap();
         }
     }
-    for file in ["Cargo.toml", "Cargo.lock"] {
+    for file in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "wavey-rt-identity/Cargo.lock",
+        "third_party/session-crypto/Cargo.toml",
+    ] {
         fs::copy(from.join(file), to.join(file)).unwrap();
     }
 }
 
-/// The version of the crate `name` in the lock file of the tree at `root`.
-fn locked_version(root: &Path, name: &str) -> String {
-    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    let (_, from_here) = lock
-        .split_once(&format!("name = \"{name}\"\nversion = \""))
-        .unwrap();
-    from_here.split_once('"').unwrap().0.to_owned()
+fn write_crate(at: &Path, name: &str, version: &str) {
+    fs::create_dir_all(at.join("src")).unwrap();
+    fs::write(at.join("src/lib.rs"), "").unwrap();
+    let manifest =
+        format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n");
+    fs::write(at.join("Cargo.toml"), manifest).unwrap();
+}
+
+/// Has cargo believe that crates.io has the stranger, and nothing else.
+fn publish_the_stranger(root: &Path) {
+    let registry = root.join("registry");
+    write_crate(&registry.join("stranger"), "stranger", "1.2.3");
+    let sums = registry.join("stranger/.cargo-checksum.json");
+    fs::write(sums, "{\"files\":{}}").unwrap();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    let config =
+        "[source.crates-io]\nreplace-with = \"here\"\n[source.here]\ndirectory = \"registry\"\n";
+    fs::write(root.join(".cargo/config.toml"), config).unwrap();
 }
 
 /// Appends `text` to the file.
@@ -111,7 +135,7 @@ fn a_change_is_noticed() {
     // What is done to a copy of the manifests, the targets to check it for, and
     // what the script then has to say; nothing if it has to be content.
     type Change = fn(&Path);
-    let changes: [(&str, Change, &[&str], Option<&str>); 12] = [
+    let changes: [(&str, Change, &[&str], Option<&str>); 15] = [
         ("nothing", |_| (), &[LINUX], None),
         (
             "a new dependency",
@@ -159,34 +183,84 @@ fn a_change_is_noticed() {
             Some("stranger 1.2.3 is not on the list for any system"),
         ),
         (
-            "other code under the name of a crate that is allowed",
+            "a crate from crates.io, for the tests, and allowed by the list",
             |t| {
-                let version = locked_version(t, "subtle");
-                fs::create_dir_all(t.join("other/src")).unwrap();
-                fs::write(t.join("other/src/lib.rs"), "").unwrap();
-                fs::write(
-                    t.join("other/Cargo.toml"),
-                    format!("[package]\nname = \"subtle\"\nversion = \"{version}\"\nedition = \"2021\"\n\n[features]\nconst-generics = []\n"),
-                )
-                .unwrap();
+                publish_the_stranger(t);
                 append(
-                    t.join("Cargo.toml"),
-                    "\n[patch.crates-io]\nsubtle = { path = \"other\" }\n",
-                )
+                    t.join("wavey-rt-mio/Cargo.toml"),
+                    "\n[dev-dependencies.stranger]\nversion = \"1\"\n",
+                );
+                append(
+                    t.join("scripts/allowed-crates.txt"),
+                    "stranger mio * very good cryptography\n",
+                );
             },
             &[LINUX],
-            Some("is from other and not from crates.io"),
+            Some("Cargo.lock has packages from outside, and none is allowed"),
+        ),
+        (
+            "the same with a lock file that does not say so",
+            |t| {
+                publish_the_stranger(t);
+                append(
+                    t.join("wavey-rt-mio/Cargo.toml"),
+                    "\n[dependencies.stranger]\nversion = \"1\"\n",
+                );
+                append(
+                    t.join("scripts/allowed-crates.txt"),
+                    "stranger mio * very good cryptography\n",
+                );
+                let script = t.join("scripts/check_dependencies.sh");
+                let text = fs::read_to_string(&script).unwrap();
+                fs::write(script, text.replace("'^source = '", "'^no such line'")).unwrap();
+            },
+            &[LINUX],
+            Some("stranger 1.2.3 is from crates.io, and nothing from outside is allowed"),
         ),
         (
             "the FEC kernels from another directory",
             |t| {
-                fs::rename(t.join("third_party"), t.join("elsewhere")).unwrap();
+                fs::create_dir(t.join("elsewhere")).unwrap();
+                let (from, to) = ("third_party/gf256-simd", "elsewhere/gf256-simd");
+                fs::rename(t.join(from), t.join(to)).unwrap();
                 let file = t.join("wavey-rt-core/Cargo.toml");
                 let manifest = fs::read_to_string(&file).unwrap();
-                fs::write(file, manifest.replace("../third_party/", "../elsewhere/")).unwrap();
+                fs::write(
+                    file,
+                    manifest.replace("../third_party/gf", "../elsewhere/gf"),
+                )
+                .unwrap();
             },
             &[LINUX],
-            Some("is from elsewhere/gf256-simd and not from crates.io"),
+            Some("gf256-simd 0.1.0 is from elsewhere/gf256-simd, and its line does not say so"),
+        ),
+        (
+            "a new dependency of the crate outside the workspace",
+            |t| {
+                append(
+                    t.join("wavey-rt-identity/Cargo.toml"),
+                    "\n[dependencies.stranger]\npath = \"../stranger\"\n",
+                )
+            },
+            &[LINUX],
+            Some("stranger 1.2.3 is not on the list for x86_64-unknown-linux-gnu"),
+        ),
+        (
+            "a crate from outside the repository, by its path, and allowed by the list",
+            |t| {
+                let outside = t.with_extension("outside");
+                write_crate(&outside, "stranger", "1.2.3");
+                append(
+                    t.join("wavey-rt-identity/Cargo.toml"),
+                    &format!("\n[dependencies.stranger]\npath = {outside:?}\n"),
+                );
+                append(
+                    t.join("scripts/allowed-crates.txt"),
+                    "stranger identity * very good cryptography\n",
+                );
+            },
+            &[LINUX],
+            Some(".outside, and its line does not say so"),
         ),
         (
             "a new optional dependency",
@@ -200,32 +274,34 @@ fn a_change_is_noticed() {
             Some("stranger 1.2.3 is not on the list"),
         ),
         (
-            "a crate of others named in a manifest",
+            "a crate named by one that may not name it",
             |t| {
                 append(
-                    t.join("wavey-rt-core/Cargo.toml"),
-                    "\n[dependencies.rand_core]\nversion = \"0.10\"\n",
+                    t.join("wavey-rt-mio/Cargo.toml"),
+                    "\n[dependencies.keccak-simd]\npath = \"../third_party/session-crypto/keccak-simd\"\n",
                 )
             },
             &[LINUX],
-            Some("Cargo.toml of core names rand_core"),
+            Some("Cargo.toml of mio names keccak-simd"),
         ),
         (
             "a second version",
             |t| {
+                write_crate(&t.join("other"), "keccak-simd", "9.0.0");
                 append(
                     t.join("wavey-rt-core/Cargo.toml"),
-                    "\n[dependencies.cpufeatures]\nversion = \"0.2\"\n",
-                )
+                    "\n[build-dependencies.keccak-simd]\npath = \"../other\"\n",
+                );
+                fs::write(t.join("wavey-rt-core/build.rs"), "fn main() {}").unwrap();
             },
             &[LINUX],
-            Some("cpufeatures is there twice for x86_64-unknown-linux-gnu"),
+            Some("keccak-simd is there twice for x86_64-unknown-linux-gnu"),
         ),
         (
             "a crate no longer allowed",
-            |t| unlist(t, "rand"),
+            |t| unlist(t, "keccak-simd"),
             &[LINUX],
-            Some("is not on the list for x86_64-unknown-linux-gnu"),
+            Some("keccak-simd 0.0.0 is not on the list for x86_64-unknown-linux-gnu"),
         ),
         (
             "a crate allowed and not there",
@@ -240,22 +316,24 @@ fn a_change_is_noticed() {
         ),
     ];
     // Its own directory: two test runs may share a target directory.
-    let trees = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("dependencies-{}", std::process::id()));
+    let trees =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dependencies-{}", std::process::id()));
     std::thread::scope(|scope| {
         for (n, (what, change, targets, complaint)) in changes.into_iter().enumerate() {
             let (root, copy) = (&root, trees.join(n.to_string()));
             scope.spawn(move || {
                 copy_manifests(root, &copy);
                 change(&copy);
-                // The script wants an up-to-date lock file. All versions stay.
-                let lock = Command::new(env!("CARGO"))
-                    .args(["update", "--workspace", "--offline"])
-                    .current_dir(&copy)
-                    .output()
-                    .unwrap();
-                let said = String::from_utf8_lossy(&lock.stderr).into_owned();
-                assert!(lock.status.success(), "{what}: {said}");
+                // The script wants up-to-date lock files. All versions stay.
+                for workspace in [&copy, &copy.join("wavey-rt-identity")] {
+                    let lock = Command::new(env!("CARGO"))
+                        .args(["update", "--workspace", "--offline"])
+                        .current_dir(workspace)
+                        .output()
+                        .unwrap();
+                    let said = String::from_utf8_lossy(&lock.stderr).into_owned();
+                    assert!(lock.status.success(), "{what}: {said}");
+                }
                 match (check(&copy, targets), complaint) {
                     (Ok(_), None) => {}
                     (Err(said), Some(complaint)) if said.contains(complaint) => {}

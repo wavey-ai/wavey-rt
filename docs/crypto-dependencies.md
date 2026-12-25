@@ -1,111 +1,149 @@
-# Cryptography: what we depend on and who has examined it
+# Cryptography: whose it is, and what it was tested against
 
-As of 25 December 2026, for the versions in `Cargo.lock`. The list of allowed crates is
-[`scripts/allowed-crates.txt`](../scripts/allowed-crates.txt); `scripts/check_dependencies.sh` and
-the test `wavey-rt-core/tests/dependencies.rs` hold the trees to it. Every crate on it has to come
-from crates.io, except our own `gf256-simd`: the table below says nothing about a local or patched copy.
+As of 25 December 2026. **None of the cryptography in wavey-rt has been audited by anybody
+outside.** It is our own code, written from the standards, tested and reviewed by ourselves. An
+audit is a review by an outside party with a published report; there is none, for any part.
 
-**No part of the cryptography that wavey-rt runs has been audited at the version it runs.** We found
-two outside audits, both of versions more than six years old: NCC Group's of `aes-gcm`, and
-Quarkslab's of `curve25519-dalek`, `subtle` and, in passing, `x25519-dalek`. An audit is a review by
-an outside party with a published report. A proof ("formally verified") covers the functions it names
-under stated assumptions, and is not an audit.
+**wavey-rt has no dependencies from outside**, on no system: no crate from crates.io and no code
+from a git repository, in no build, normal, build-time or for tests, of `wavey-rt-core`,
+`wavey-rt-mio`, `wavey-rt` and `wavey-rt-identity`. That is the owner's decision of December 2026: a
+library from outside is one more place where somebody else's compromised account becomes our
+problem. The price is that nobody but us has looked at what replaced them, while `aes-gcm`,
+`curve25519-dalek` and `subtle` had been audited in old versions (2019 and 2020) and `libcrux-ml-kem`
+and `curve25519-dalek` are proved in part. Who prefers those can use the crates with keys from a
+handshake of their own (`SessionCrypto::from_keys`); AES-256-GCM and BLAKE3 stay ours even then.
 
-## Our own code, not audited
+Crates from outside are left only in programs under `tools/` for comparing and measuring, each a
+workspace of its own that nothing depends on and that is not published: `crypto-check` (below),
+`os-check`, `async-check`, `model-check`, `fanout-tokio` and `libsrt-bench` (`libc`, `windows-sys`, `mio`, `loom`,
+`smol`, `tokio`, `socket2`).
 
-- **AES-256-GCM**, `wavey-rt-core/src/crypto/aead`: encrypts and decrypts every packet on nearly
-  every machine (x86-64 with AES-NI, aarch64 with the AES instructions). Nobody outside the project
-  has examined it. It is tested against NIST CAVP and Wycheproof vectors and byte for byte against
-  `aes-gcm`, and tests itself against a known answer before its first use.
-- **BLAKE3**, `src/crypto/blake3.rs`: key derivation and cookies. Tested with the official vectors.
-- **Random bytes**, `src/crypto/random.rs`: a system call and its error handling, no generator.
+[`scripts/allowed-crates.txt`](../scripts/allowed-crates.txt) lists the crates that may be in a
+program; `scripts/check_dependencies.sh` and the test `wavey-rt-core/tests/dependencies.rs` hold the
+trees to it for 16 targets, and fail for anything that is not in this repository, whatever the list
+says.
 
-`aes-gcm` is only the fallback for CPUs without those instructions, and what the tests compare with.
-Its audit says nothing about our kernels.
+## What there is
 
-## The crates we name
+| Crate or file | For | Used by |
+| --- | --- | --- |
+| `aes-gcm-simd` | AES-256-GCM: every packet | `wavey-rt-core` |
+| `ml-kem-simd` | ML-KEM-768 (FIPS 203): handshake | `wavey-rt-core` |
+| `x25519-simd` | X25519 (RFC 7748): handshake | `wavey-rt-core` |
+| `keccak-simd` | SHA-3 and SHAKE (FIPS 202) | `ml-kem-simd`, `ml-dsa-simd` |
+| `secret-bytes` | comparing in constant time, wiping, random bytes of the system | all of them |
+| `wavey-rt-core/src/crypto/blake3.rs` | BLAKE3: session keys, hello tags, cookies | `wavey-rt-core` |
+| `ml-dsa-simd`, `slh-dsa-simd` | ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-128s (FIPS 205): identities | `wavey-rt-identity` only |
+| `test-support` | what a call leaves behind; vector files | tests only |
 
-| Crate | For | Audit | Proof | Open advisories |
-| --- | --- | --- | --- | --- |
-| `aes-gcm` 0.11.1, with `aes` 0.9.4, `ghash` 0.6.0, `polyval` 0.7.3 | AES-256-GCM, fallback | **Old versions only.** NCC Group for MobileCoin, report of 13 Feb 2020, five person-days, commit `a15698fd` of RustCrypto/AEADs: no vulnerability found [1]. Several breaking releases ago for all four. Tags are now compared by `ctutils` 0.4.9, "never independently audited" by its own README | None | None |
-| `x25519-dalek` 3.0.0, with `curve25519-dalek` 5.1.0 | X25519 | **Old versions only.** Quarkslab for Tari Labs, report of 6 Aug 2019, 30 person-days: `curve25519-dalek` 1.2.1, `subtle` 2.1.0, and `x25519-dalek` 0.5.2 in passing; minor issues only [2] | Of the serial code, which is what X25519 runs: in Lean, released with 5.1.0, including X25519 as in RFC 7748 [3]. That proof is of a translation of `curve25519-dalek` made after small patches to its source, two of them to the scalar multiplications that X25519 runs (public keys, shared secrets); it assumes that `subtle` and `zeroize` do what they should, and it is about results, not about constant time. Earlier, in Verus, 280 functions of Signal's copy of 4.1.3 [4]. Neither covers the vector code or the wiping of memory | None (see below) |
-| `libcrux-ml-kem` 0.0.13, with `libcrux-sha3` 0.0.13, `-intrinsics`, `-secrets`, `-platform`, `-traits` | ML-KEM-768 | **None found.** "Still pre-release", says its security policy | In part, by its authors, in F\*: nearly all of the portable and most of the AVX2 arithmetic. **Not** the NEON code (0 of 39 functions of its arithmetic, NTT, compression and serialisation), the generic encryption layer (`ind_cpa`, 0 of 21) or sampling (0 of 5) [5] | None |
-| `subtle` 2.6.1 | Comparisons in constant time | **Old version only**: 2.1.0, by Quarkslab [2] | None | None |
-| `zeroize` 1.9.2 | Wiping keys | None found | None | None |
-| `getrandom` 0.2.17 | Random bytes on Windows, the BSDs, WASI and Linux on rarer CPUs; not in the tree elsewhere | None found | None | None |
+The crates are in the repository `session-crypto`. [`third_party/session-crypto`](../third_party/session-crypto)
+is an exact copy of one commit of it, without four directories of vector files (17 MB) that only its own tests
+read: [`third_party/session-crypto.files`](../third_party/session-crypto.files) names the commit and
+what is left out, `scripts/third_party_copy.sh` checks the copy and replaces it, and
+`wavey-rt-core/tests/third_party_copy.rs` runs the check with the other tests. All of it is Rust with
+`core::arch` intrinsics: no C, no assembly, no build scripts, no proc macros.
 
-Advisories: the RustSec database as of 25 December 2026 [6], every entry for every crate in
-`Cargo.lock` compared with the exact version. The only hit is `proc-macro-error2` (unmaintained),
-which is in the lock file for libcrux's own proofs and is never built.
+## What it was tested against
 
-`subtle` and `zeroize` stay: `curve25519-dalek` needs both, so dropping ours would remove nothing.
+Each crate's README has the details, and says what was not done. In short:
 
-## Decisions
+| | Known answers | The same results as |
+| --- | --- | --- |
+| AES-256-GCM | NIST CAVP, Wycheproof, the GCM specification | OpenSSL 4.1; RustCrypto `aes-gcm` 0.11.1 |
+| ML-KEM-768 | NIST ACVP, Wycheproof, C2SP CCTV | OpenSSL 4.1; `libcrux-ml-kem` 0.0.13; `fips203` 0.4.3 |
+| X25519 | RFC 7748, Wycheproof | OpenSSL 4.1; `x25519-dalek` 3.0.0 |
+| SHA-3, SHAKE | NIST CAVP and ACVP | OpenSSL 4.1; `sha3` 0.10; `libcrux-sha3` 0.0.13 |
+| ML-DSA-65 | NIST ACVP, Wycheproof | OpenSSL; `fips204` 0.5.2, each verifying the other's signatures |
+| SLH-DSA-SHA2-128s | NIST ACVP | OpenSSL; `fips205` 0.5.0, each verifying the other's signatures |
+| BLAKE3 | the official vectors | `blake3` 1.8 |
 
-**X25519: from `x25519-dalek` 2 to 3.** The 4.1.3 that version 2 brings is subject to
-RUSTSEC-2026-0620 (29 Nov 2026): wrong results from the AVX-512 code, which a nightly compiler turns on
-and a CPU such as Zen 5 runs. X25519 does not use that code, so our keys were never wrong; there is no
-fixed 4.x. Against the change: 5.1.0 is less than a month old, and the reviews others have published
-are of 4.1.3. Results are identical for 25 million pairs of random and extreme keys, all 518
-Wycheproof cases and the iterated vector of RFC 7748.
+- **`tools/crypto-check`** holds our crates against the ones that wavey-rt had before, on random and on
+  damaged inputs, and both ends of a whole handshake against ends that are built from the old crates.
+  It is a workspace of its own, nothing depends on it, and it is the only place where crates for
+  cryptography from outside are left. `cargo test --release` there needs a network the first time.
+- **The tests of `wavey-rt-core`** have what those crates answered, recorded
+  (`tests/support/crypto_cases.rs`), the published vectors for AES-GCM through X25519, and the values
+  that the Blood port computes.
+- **`scripts/session_crypto_tests.sh`** runs the tests of the copied crates, but for those that need the
+  vector files that were left out.
+- **Constant time**: the crates have been run under valgrind with their secrets marked, where it knows
+  the instructions, and one instruction after another with several secrets, where it does not. No
+  branch, address or division depended on a secret in the builds that were looked at.
 
-**ML-KEM: libcrux stays.** No pure Rust implementation has an audit that we could find. The others are
-RustCrypto `ml-kem` ("has never been independently audited! Use at your own risk!") and `fips203`
-(claims none); neither has proofs. In February 2026 Symbolic Software reported 13 defects in libcrux
-and `hpke-rs` and disputed how the proofs were advertised [7]; Cryspen answered that not all of
-libcrux is verified, and that nothing is proved about side channels [8]. The tests compare it with
-`fips203` in both directions. To look at again when any of them is audited. On aarch64 we run its
-unproved NEON code. A program that prefers the portable code, most of which is proved, sets
-`LIBCRUX_DISABLE_SIMD128=1` when it is built; what that costs has not been measured.
+What tests do not show: that there is no mistake for inputs nobody tried, nothing about timing on a
+processor or with a compiler that was not looked at, nothing about power analysis or faults. On
+AArch64 the processor's mode for data-independent timing (PSTATE.DIT) is not switched on.
 
-**Signatures: out of `wavey-rt-core`.** Neither the handshake, `wavey-rt-mio` nor `wavey-rt` uses
-ML-DSA-65 or SLH-DSA-SHA2-128s. The code and its tests are in
-[`wavey-rt-identity`](../wavey-rt-identity/), outside the workspace, with `fips204` 0.5.2 and `fips205`
-0.5.0; `wavey-rt-core/tests/identity.rs` runs its test with those of the workspace. Neither is
-audited, nor is any other pure Rust implementation we found: RustCrypto `ml-dsa` and `slh-dsa` say so
-themselves, and `libcrux-ml-dsa` had four advisories in 2026.
+## What a program that uses wavey-rt has to do
 
-**Random bytes: our own call** on Linux, Android and Apple systems. `random.rs` gives the reasons and
-tests short reads, interrupted calls, a missing or forbidden call, and a system that gives nothing.
+**Give its own `Cargo.toml` these lines**, if anybody ever runs an unoptimised build of it with keys
+that matter. The code overwrites what it left on the stack to a certain depth; without optimisation
+it goes many times deeper, and secrets stay there. Cargo takes profiles only from the workspace that is
+built, so wavey-rt cannot do it for you:
 
-## What is left that is not cryptography
-
-`wavey-rt-core` brings 39 crates to x86-64 Linux (54 before) and 34 to aarch64 Linux, Android, macOS
-and iOS, none in two versions. One of them is our own `gf256-simd`, so 38 are from others, as the
-README says; its 57 is the earlier count for all three crates. We cannot remove these without
-replacing a crate above:
-
-- **`libc`**, with `libcrux-platform` everywhere, and `cpufeatures` on aarch64.
-- **`rand`, `rand_core`**, with `libcrux-traits`; traits only, no generator is built.
-- **Build scripts** (8): `curve25519-dalek`, `cpufeatures`, `libc`, `libcrux-ml-kem`, `libcrux-sha3`,
-  `libcrux-intrinsics`, `proc-macro2`, `quote`. None compiles C.
-- **`rustc_version`, `semver`**, for the first of those.
-
-### Proc macros on x86-64
-
-Five more crates (`curve25519-dalek-derive`, `syn`, `quote`, `proc-macro2`, `unicode-ident`) come with
-the vector code of `curve25519-dalek`, which X25519 never runs. No feature turns it off, only a
-compiler flag, and that only the final program can set:
-
-```sh
-RUSTFLAGS='--cfg curve25519_dalek_backend="serial"' cargo build --release
+```toml
+[profile.dev.package.wavey-rt-core]
+opt-level = 2
+[profile.dev.package.secret-bytes]
+opt-level = 3
+[profile.dev.package.keccak-simd]
+opt-level = 3
+[profile.dev.package.ml-kem-simd]
+opt-level = 3
+[profile.dev.package.x25519-simd]
+opt-level = 3
+[profile.dev.package.aes-gcm-simd]
+opt-level = 3
 ```
 
-That leaves 34 crates on x86-64 too, and no proc macro. A handshake then takes 0.8% more instructions
-than without the flag (2,387,000 to 2,368,000 on Zen 5), which is why the repository does not set it.
+and with `wavey-rt-identity` the same for `ml-dsa-simd` and `slh-dsa-simd`. A
+release build needs nothing. It also makes such builds fast enough to use.
 
-## Sources
+Without these lines an unoptimised build is slower than one with the crates from outside was, without
+lines for those, wherever X25519 has to do with somebody else's key (instructions, x86-64):
 
-1. <https://www.nccgroup.com/research/public-report-rustcrypto-aesgcm-and-chacha20pluspoly1305-implementation-review/>
-   (read through web.archive.org)
-2. <https://blog.quarkslab.com/security-audit-of-dalek-libraries.html>, report 19-06-594-REP v1.2
-3. <https://github.com/dalek-cryptography/curve25519-dalek/pull/927>, merged 24 Nov 2026 as `511e2fb`;
-   its limits are in `curve25519-dalek/lean/README.md`, the patches in `lean/translation-patches/`,
-   the assumptions in `lean/ForHumans/AxiomCheck.lean`
-4. <https://verilib.org/cert/5132>, 15 Apr 2026
-5. `libcrux-ml-kem/proofs/verification_status.md` and `SECURITY.md` in
-   <https://github.com/cryspen/libcrux>, read 25 Dec 2026
-6. <https://github.com/RustSec/advisory-db>
-7. <https://eprint.iacr.org/2026/192>, "Verification Theatre". We could not open the paper; this is
-   from its abstract in a search result.
-8. <https://cryspen.com/post/strengths-and-limitations/>, 12 Feb 2026
+| | with crates from outside | now |
+| --- | ---: | ---: |
+| `EphemeralKeypair::derive_session` | 3,899,951 | 7,415,955 (+90%) |
+| `EphemeralKeypair::try_derive_session` refusing a key of low order | 3,728,177 | 7,308,617 (+96%) |
+| `hybrid_encapsulate` refusing a key of low order | 5,392,878 | 7,329,274 (+36%) |
+| `EphemeralKeypair::generate` | 1,365,939 | 1,487,170 (+9%) |
+
+A whole hybrid handshake is quicker in such a build as well: `HybridKeypair::generate` 12.7 to 5.2
+million instructions, `hybrid_encapsulate` 18.0 to 13.5, `decapsulate` 17.1 to 10.1.
+
+**Run the tests for what is left behind with its own compiler and profile**, if that matters to it:
+`cargo test --release -p wavey-rt-core --test residue --test handshake_residue`, and
+`cargo test --release --test residue` in `wavey-rt-identity`. What an optimiser
+puts on the stack is a property of each build. Those that `scripts/x86_64_builds.sh` and
+`scripts/aarch64_linux.sh` name were found to leave nothing on the stack, in registers or in freed
+memory. `opt-level` 1, `"s"` and `"z"`, and `lto = "off"` with more than one codegen unit, are not among
+them: there something of AES-GCM's can be left.
+
+## Systems
+
+Random bytes come from the system, for all of the crates by way of `secret-bytes`: `getrandom` on
+Linux, Android, FreeBSD, DragonFly BSD, NetBSD, illumos and Solaris, `getentropy` on macOS, OpenBSD and
+WASI, CommonCrypto on iOS, `ProcessPrng` on Windows. Where Linux has no such call or a sandbox forbids
+it, `/dev/urandom` is read, once the kernel's generator is seeded. If the system gives none in either
+way, the functions that make keys, answer a handshake or sign **panic**: they return no key.
+
+The tests have been run on Linux, macOS and, those of `secret-bytes`, on Windows. **For all other
+systems it was only checked that it compiles**: `wavey-rt-core` and `wavey-rt-identity` for NetBSD,
+OpenBSD, DragonFly BSD, FreeBSD, illumos, Solaris, WASI, iOS, Android and Windows, and for Linux on x86
+(also x32), Arm, RISC-V 64, LoongArch 64, POWER (32 and 64 bits), s390x and SPARC 64;
+`wavey-rt-mio` and `wavey-rt` for those of them whose sockets they know, which excludes WASI and Linux
+with 32 bits or the high byte first. On a system that is not in the table of
+`secret-bytes/src/random.rs` (`wasm32-unknown-unknown`, Haiku) the crates do not compile.
+
+The vector code for AES-GCM needs the processor's AES instructions: any x86-64 of the last ten years,
+AArch64 with the cryptography extension. Without them a bitsliced version runs, in constant time and
+with 25 to 100 times the instructions for a packet. ML-KEM uses AVX2, AVX-512 or NEON, and X25519 AVX2 or AVX-512 IFMA, where
+there are any.
+
+## Not for the handshake: signatures
+
+Neither the handshake, `wavey-rt-mio` nor `wavey-rt` signs anything. ML-DSA-65 and SLH-DSA-SHA2-128s are
+in [`wavey-rt-identity`](../wavey-rt-identity/), outside the workspace, for programs that carry a
+signature and a certificate themselves; `wavey-rt-core/tests/identity.rs` runs its tests with those of
+the workspace. Keys, contexts and signatures are what they were with `fips204` and `fips205`.
