@@ -944,6 +944,46 @@ fn prefetch<T>(p: *const T) {
     let _ = p;
 }
 
+/// A [`SourceMeta`] and the retransmission flag in two registers.
+///
+/// Passed through memory, the fields are written one by one and read back in
+/// wider pieces. Such a read waits until every earlier store has left the
+/// store queue: the previous packets' payloads, on their way to cold pages.
+#[derive(Clone, Copy)]
+struct PackedMeta {
+    /// Frame id, sender timestamp.
+    ids: u64,
+    /// Payload length, fragment index, fragment count, flags, retransmitted.
+    shape: u64,
+}
+
+impl PackedMeta {
+    #[inline(always)]
+    fn new(m: SourceMeta, retransmitted: bool) -> Self {
+        Self {
+            ids: u64::from(m.frame_id) | u64::from(m.timestamp_us) << 32,
+            shape: u64::from(m.payload_len)
+                | u64::from(m.frag_idx) << 16
+                | u64::from(m.frag_count) << 32
+                | u64::from(m.flags) << 48
+                | u64::from(retransmitted) << 56,
+        }
+    }
+
+    #[inline(always)]
+    fn unpack(self) -> (SourceMeta, bool) {
+        let meta = SourceMeta {
+            payload_len: self.shape as u16,
+            frame_id: self.ids as u32,
+            frag_idx: (self.shape >> 16) as u16,
+            frag_count: (self.shape >> 32) as u16,
+            timestamp_us: (self.ids >> 32) as u32,
+            flags: (self.shape >> 48) as u8,
+        };
+        (meta, self.shape >> 56 != 0)
+    }
+}
+
 /// Control datagrams with their path.
 type CtrlQueue = VecDeque<(u8, Vec<u8>)>;
 
@@ -1132,13 +1172,13 @@ pub struct Session {
 }
 
 /// What a clean datagram, its timer and an idle poll touch is one stretch of
-/// the first ten cache lines (two more hold the waiting control datagram's
-/// neighbours: the path in use).
+/// the first ten cache lines (the path in use is in the two after them).
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(Session, last_insert_us) == 2 * 64);
     assert!(offset_of!(Session, rcv) == 3 * 64);
-    assert!(offset_of!(Session, ctrl_small) <= 8 * 64);
+    assert!(offset_of!(Session, ctrl_small) == 9 * 64);
     assert!(offset_of!(Session, paths) == offset_of!(Session, ctrl_small) + 64);
     assert!(offset_of!(Session, ring_slots) <= 12 * 64);
 };
@@ -1398,7 +1438,9 @@ impl Session {
     ///
     /// What can still allocate on the receive path afterwards: a payload page
     /// or a block of 64 slots when more than 256 packets are held and the
-    /// thread's pool is empty, the hole table beyond 64 holes at once, the
+    /// thread's pool is empty, the table of blocks when a window passes 448
+    /// packets for the first time (at most four times up to 65,536), the
+    /// thread's lists of parked storage beyond 64 sessions, the hole table beyond 64 holes at once, the
     /// credit table beyond 224 packets recovered by FEC within one lap of the
     /// ring, the deferred FEC-credit queue beyond 64 entries (reordering paths
     /// only), and the FEC decoder when a repair cannot be solved at once and
@@ -2788,18 +2830,13 @@ impl Session {
 
         let meta = sh.to_source_meta();
 
-        let inserted = if decrypted_in_slab {
-            self.insert_rcv_packet_in_slab(now_us, seq, meta, plen, false, is_rexmit)
+        let payload = if decrypted_in_slab {
+            None
         } else {
-            self.insert_rcv_packet(
-                now_us,
-                seq,
-                meta,
-                &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen],
-                false,
-                is_rexmit,
-            )
+            Some(&dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen])
         };
+        let inserted =
+            self.insert_rcv_packet::<false>(now_us, seq, PackedMeta::new(meta, is_rexmit), payload);
         let cached_belated = !inserted
             && !decrypted_in_slab
             && self.rcv_init
@@ -2839,7 +2876,7 @@ impl Session {
             let slab = std::mem::take(&mut self.fec_recovered_slab);
             for &(rseq, rmeta, off, len) in &metas {
                 let rpay = &slab[off..off + len];
-                if self.insert_rcv_packet(now_us, rseq, rmeta, rpay, true, false) {
+                if self.insert_recovered(now_us, rseq, rmeta, rpay) {
                     self.stats.pkts_fec_recovered += 1;
                 } else if self.rcv_init && seq_lt(rseq, self.rcv_start) {
                     self.cache_belated_for_fec(rseq, rmeta, rpay, true, false);
@@ -2937,7 +2974,7 @@ impl Session {
         let slab = std::mem::take(&mut self.fec_recovered_slab);
         for &(rseq, rmeta, off, len) in &metas {
             let rpay = &slab[off..off + len];
-            if self.insert_rcv_packet(now_us, rseq, rmeta, rpay, true, false) {
+            if self.insert_recovered(now_us, rseq, rmeta, rpay) {
                 self.stats.pkts_fec_recovered += 1;
             } else if self.rcv_init && seq_lt(rseq, self.rcv_start) {
                 // Cache belatedly-solved packets so subsequent repairs covering
@@ -2985,6 +3022,8 @@ impl Session {
         (self.cfg.fec_window as usize).min(self.ring_slots / 4)
     }
 
+    #[cold]
+    #[inline(never)]
     fn cache_belated_for_fec(
         &mut self,
         seq: u32,
@@ -3061,19 +3100,6 @@ impl Session {
         }
     }
 
-    #[inline]
-    fn insert_rcv_packet_in_slab(
-        &mut self,
-        now_us: u64,
-        seq: u32,
-        meta: SourceMeta,
-        plen: usize,
-        fec_recovered: bool,
-        retransmitted: bool,
-    ) -> bool {
-        self.insert_rcv_packet_impl(now_us, seq, meta, plen, None, fec_recovered, retransmitted)
-    }
-
     /// Hints the CPU to load what receiving a datagram touches of the session
     /// itself. Changes nothing and never blocks.
     ///
@@ -3108,40 +3134,36 @@ impl Session {
         !seq_lt(self.rcv_highest, seq) && self.rcv.present(seq)
     }
 
+    /// Inserts a packet the FEC decoder solved.
     #[inline]
-    fn insert_rcv_packet(
+    fn insert_recovered(
         &mut self,
         now_us: u64,
         seq: u32,
         meta: SourceMeta,
         payload: &[u8],
-        fec_recovered: bool,
-        retransmitted: bool,
     ) -> bool {
-        self.insert_rcv_packet_impl(
-            now_us,
-            seq,
-            meta,
-            payload.len(),
-            Some(payload),
-            fec_recovered,
-            retransmitted,
-        )
+        self.insert_rcv_packet::<true>(now_us, seq, PackedMeta::new(meta, false), Some(payload))
     }
 
-    fn insert_rcv_packet_impl(
+    /// Inserts packet `seq` into the window; false if it is not wanted. Without
+    /// a `payload`, its bytes are already where `RcvStore::reserve` said.
+    ///
+    /// Never inlined: with it compiled into `on_source_data` a clean single
+    /// stream took a fifth longer on Zen 5 (`rx_replay`, `HOT=32`).
+    #[inline(never)]
+    fn insert_rcv_packet<const FEC: bool>(
         &mut self,
         now_us: u64,
         seq: u32,
-        meta: SourceMeta,
-        plen: usize,
+        meta: PackedMeta,
         payload: Option<&[u8]>,
-        fec_recovered: bool,
-        retransmitted: bool,
     ) -> bool {
+        let (meta, retransmitted) = meta.unpack();
+        let fec_recovered = FEC;
         if meta.frag_idx >= meta.frag_count
-            || plen != meta.payload_len as usize
-            || plen > self.cfg.max_payload
+            || payload.is_some_and(|p| p.len() != usize::from(meta.payload_len))
+            || usize::from(meta.payload_len) > self.cfg.max_payload
             || meta.flags & !6 != 0
         {
             return false;
@@ -4315,7 +4337,7 @@ impl Session {
         if self.has_holes() {
             self.expire_head(now_us);
         }
-        if let Some(s) = self.rcv.get(self.rcv_start) {
+        if let Some(&s) = self.rcv.get(self.rcv_start) {
             let meta = s.meta();
             let due = self.playout.delivery_time_us(meta.timestamp_us);
             if (now_us as i64) < due && !self.is_immediate_now() {
@@ -4336,7 +4358,8 @@ impl Session {
                 recovered_by_fec: s.fec_recovered(),
                 retransmitted: s.retransmitted(),
             };
-            let ret = f(info, self.rcv.payload(s));
+            self.rcv.deliver_from(&s);
+            let ret = f(info, self.rcv.payload(&s));
             self.buffered -= 1;
             // The packet stays stored so sliding-window RLNC repairs spanning
             // across `rcv_start` can still subtract it in O(1); `reclaim_rcv`
