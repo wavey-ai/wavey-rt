@@ -7,6 +7,7 @@ mod hostile;
 use hostile::{alloc_calls, live, noise};
 use wavey_rt::client::ClientConfig;
 use wavey_rt::mesh::FrameReassembler;
+use wavey_rt::SessionLimits;
 use wavey_rt_core::{DeliveredPacket, Priority};
 
 #[global_allocator]
@@ -147,4 +148,27 @@ fn shuffled_and_repeated_fragments_reassemble() {
         assert_eq!(done.len(), 1, "round {round}");
         assert_eq!(done[0].payload, frags.concat(), "round {round}");
     }
+}
+
+/// Without a reserve a frame's buffer only follows its bytes; the client's
+/// settings reach the reassembler and the session.
+#[test]
+fn the_bounds_can_be_set() {
+    let mut r = FrameReassembler::new(128).with_reserve(0);
+    let before = live();
+    for frame in 0..128 {
+        assert!(r.push(meta(frame, 0, u16::MAX, 65), &[0; 65]).is_none());
+    }
+    let held = live() - before;
+    assert!(held < 128 << 10, "{held} bytes for 8,320");
+
+    let limits = SessionLimits {
+        decoder_rows_per_ms: 4_096,
+        ..SessionLimits::default()
+    };
+    let cfg = ClientConfig::default()
+        .with_reassembly_reserve(1 << 20)
+        .with_session_limits(limits);
+    assert_eq!(cfg.reassembly_reserve_bytes, 1 << 20);
+    assert_eq!(cfg.to_session_config().limits, limits);
 }
