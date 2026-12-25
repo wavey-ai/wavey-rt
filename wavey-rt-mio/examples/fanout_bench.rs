@@ -1430,7 +1430,7 @@ const SWEEP_US: u64 = 2_000;
 
 /// What a shard reports when it ends.
 #[derive(Default)]
-struct ShardOut {
+pub(crate) struct ShardOut {
     wire_pkts: u64,
     wire_bytes: u64,
     handshakes: u64,
@@ -1469,7 +1469,7 @@ struct ShardOut {
 }
 
 /// What a shard thread is given.
-struct ShardCtx {
+pub(crate) struct ShardCtx {
     /// This shard's index.
     w: usize,
     viewers: Vec<ViewerSpec>,
@@ -1784,52 +1784,47 @@ fn is_churn_join(d: &[u8]) -> bool {
     d.len() >= CHURN_JOIN_LEN && d[0..4] == CHURN_JOIN_MAGIC
 }
 
-/// One fan-out shard on epoll: a connected socket per viewer.
+/// A fan-out shard with a connected socket per viewer: all of it but the
+/// wait. `shard_mio` waits on epoll; tools/fanout-tokio has these same turns
+/// wait on tokio, to measure what that costs.
 ///
-/// A turn of the loop: wait (one `epoll_pwait2`) for feedback, a batch or
-/// the sweep deadline; read the ready viewer sockets (one `recvmmsg`
-/// each); then, viewer by viewer, queue what ingest delivered and send it
-/// while that viewer's state is in cache; then serve the viewers that only
-/// had feedback; then, every 2 ms, run every viewer's timers. Nothing is
-/// held back: feedback is handled in the turn that reads it and a batch
-/// in the turn that takes it.
-fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
-    use std::os::fd::AsRawFd;
-    let cpu_start = thread_cpu_ms();
-    let o = &*cx.opts;
-    let t0 = cx.t0;
-    let mut st = ShardState::new(cx.viewers, o);
-    let n = st.specs.len();
-    let mut socks = Vec::with_capacity(n);
-    for (k, v) in st.specs.iter().enumerate() {
-        let std_s = bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER);
-        let mut mio_s = mio::net::UdpSocket::from_std(std_s);
-        poll.registry().register(&mut mio_s, Token(k + 1), MioInterest::READABLE).unwrap();
-        socks.push(mio_s);
+/// A turn of the loop: wait for feedback, a batch or the sweep deadline;
+/// read the ready viewer sockets (one `recvmmsg` each); then, viewer by
+/// viewer, queue what ingest delivered and send it while that viewer's state
+/// is in cache; then serve the viewers that only had feedback; then, every
+/// 2 ms, run every viewer's timers. Nothing is held back: feedback is
+/// handled in the turn that reads it and a batch in the turn that takes it.
+pub(crate) struct SocketShard<S> {
+    cx: ShardCtx,
+    st: ShardState,
+    /// The viewers' sockets, in the form in which the wait knows them.
+    pub(crate) socks: Vec<S>,
+    flusher: GsoFlusher,
+    rxm: RxMulti,
+    next_sweep_us: u64,
+    fan_us: Vec<u32>,
+    cpu_start: f64,
+}
+
+impl<S: std::os::fd::AsRawFd> SocketShard<S> {
+    /// `watch` has the wait report when viewer `k`'s socket can be read.
+    pub(crate) fn open(mut cx: ShardCtx, mut watch: impl FnMut(usize, std::net::UdpSocket) -> S) -> Self {
+        let cpu_start = thread_cpu_ms();
+        let st = ShardState::new(std::mem::take(&mut cx.viewers), &cx.opts);
+        let socks = st.specs.iter().enumerate().map(|(k, v)| watch(k, bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER))).collect();
+        Self { cx, st, socks, flusher: GsoFlusher::new(), rxm: RxMulti::new(), next_sweep_us: SWEEP_US, fan_us: Vec::new(), cpu_start }
     }
-    let mut waiter = Waiter::new(256);
-    let mut flusher = GsoFlusher::new();
-    let mut rxm = RxMulti::new();
-    let mut next_sweep_us = SWEEP_US;
-    let mut fan_us = Vec::new();
 
-    // Sends what viewer `k` has for this instant, at most `cap` packets.
-    let flush = |st: &mut ShardState, flusher: &mut GsoFlusher, k: usize, now_us: u64, cap: usize| {
-        let (wp, wb) = flusher.flush_fd(&mut st.sessions[k], now_us, socks[k].as_raw_fd(), o.use_gso, cap);
-        st.out.wire_pkts += wp;
-        st.out.wire_bytes += wb;
-        if flusher.capped && o.continue_capped {
-            let due = st.sessions[k].next_timeout_us(now_us).unwrap_or(now_us + 1);
-            st.mark_cont(k, due);
-        }
-    };
-
-    loop {
-        let now_us = t0.elapsed().as_micros() as u64;
+    /// How long the shard may wait before its next turn (µs; 0: look for
+    /// what is ready, do not wait). `None`: the run is over.
+    #[inline]
+    pub(crate) fn next_wait_us(&mut self) -> Option<u64> {
+        let Self { cx, st, next_sweep_us, .. } = self;
+        let now_us = cx.t0.elapsed().as_micros() as u64;
         if now_us >= cx.end_us || cx.stop.load(Ordering::Relaxed) {
-            break;
+            return None;
         }
-        let mut wait_us = st.wait_us(now_us, next_sweep_us);
+        let mut wait_us = st.wait_us(now_us, *next_sweep_us);
         if wait_us > 0 {
             // About to sleep: say so, then look once more (see ShardWake).
             cx.wake.arm();
@@ -1842,17 +1837,37 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
                 wait_us = 0;
             }
         }
-        let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
+        Some(wait_us)
+    }
+
+    /// When the wait must end at the latest, on the run's clock (µs).
+    #[allow(dead_code)] // `shard_mio` needs only `next_wait_us`
+    pub(crate) fn deadline_us(&self) -> u64 {
+        self.next_sweep_us.min(self.st.cont_min_us)
+    }
+
+    /// What follows the wait. `ready`: the viewers whose sockets it named.
+    #[inline]
+    pub(crate) fn turn(&mut self, ready: impl Iterator<Item = usize>) {
+        let Self { cx, st, socks, flusher, rxm, next_sweep_us, fan_us, .. } = self;
+        let (o, t0) = (&*cx.opts, cx.t0);
+        // Sends what viewer `k` has for this instant, at most `cap` packets.
+        let flush = |st: &mut ShardState, flusher: &mut GsoFlusher, k: usize, now_us: u64, cap: usize| {
+            let (wp, wb) = flusher.flush_fd(&mut st.sessions[k], now_us, socks[k].as_raw_fd(), o.use_gso, cap);
+            st.out.wire_pkts += wp;
+            st.out.wire_bytes += wb;
+            if flusher.capped && o.continue_capped {
+                let due = st.sessions[k].next_timeout_us(now_us).unwrap_or(now_us + 1);
+                st.mark_cont(k, due);
+            }
+        };
+
         cx.wake.disarm();
         let mut cur_us = t0.elapsed().as_micros() as u64;
         st.begin_turn(cur_us);
 
-        // 1. Viewer feedback and CHURN_JOIN, from the sockets epoll named.
-        for ev in waiter.iter() {
-            if ev.token == WAKE_TOKEN {
-                continue;
-            }
-            let k = ev.token.0 - 1;
+        // 1. Viewer feedback and CHURN_JOIN, from the sockets the wait named.
+        for k in ready {
             let fd = socks[k].as_raw_fd();
             let mut touched = false;
             loop {
@@ -1900,9 +1915,9 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
                     let k = st.by_contrib[c][vi];
                     cur_us = t0.elapsed().as_micros() as u64;
                     st.enqueue_staged(c, k, cur_us);
-                    flush(&mut st, &mut flusher, k, cur_us, FLUSH_CAP);
+                    flush(st, flusher, k, cur_us, FLUSH_CAP);
                 }
-                st.staged_served(c, t0, &mut fan_us);
+                st.staged_served(c, t0, fan_us);
             }
             st.unstage();
             cur_us = t0.elapsed().as_micros() as u64;
@@ -1916,28 +1931,47 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
             if st.flushed_at[k] == st.out.turns || !st.sessions[k].has_tx_work() {
                 continue;
             }
-            flush(&mut st, &mut flusher, k, cur_us, FLUSH_CAP);
+            flush(st, flusher, k, cur_us, FLUSH_CAP);
         }
 
         // 5. Timer sweep: every viewer's timers run (RTT sync and the
         // receive timers live there); only those with something to send
         // are flushed.
-        if cur_us >= next_sweep_us {
-            next_sweep_us = cur_us + SWEEP_US;
-            for k in 0..n {
+        if cur_us >= *next_sweep_us {
+            *next_sweep_us = cur_us + SWEEP_US;
+            for k in 0..st.sessions.len() {
                 st.sessions[k].on_timer(cur_us);
                 if st.sessions[k].has_tx_work() {
-                    flush(&mut st, &mut flusher, k, cur_us, SWEEP_FLUSH_CAP);
+                    flush(st, flusher, k, cur_us, SWEEP_FLUSH_CAP);
                 }
             }
         }
     }
-    let mut out = st.out;
-    out.syscalls = waiter.stats().syscalls + rxm.calls + flusher.sends;
-    out.send_errors = flusher.send_errors;
-    out.fan_us = fan_us;
-    out.cpu_ms = thread_cpu_ms() - cpu_start;
-    out
+
+    /// The shard's report. `waits`: the system calls the wait made.
+    pub(crate) fn close(self, waits: u64) -> ShardOut {
+        let mut out = self.st.out;
+        out.syscalls = waits + self.rxm.calls + self.flusher.sends;
+        out.send_errors = self.flusher.send_errors;
+        out.fan_us = self.fan_us;
+        out.cpu_ms = thread_cpu_ms() - self.cpu_start;
+        out
+    }
+}
+
+/// One fan-out shard on epoll: [`SocketShard`], with one `epoll_pwait2` a turn.
+fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
+    let mut shard = SocketShard::open(cx, |k, std_s| {
+        let mut mio_s = mio::net::UdpSocket::from_std(std_s);
+        poll.registry().register(&mut mio_s, Token(k + 1), MioInterest::READABLE).unwrap();
+        mio_s
+    });
+    let mut waiter = Waiter::new(256);
+    while let Some(wait_us) = shard.next_wait_us() {
+        let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
+        shard.turn(waiter.iter().filter(|ev| ev.token != WAKE_TOKEN).map(|ev| ev.token.0 - 1));
+    }
+    shard.close(waiter.stats().syscalls)
 }
 
 /// How long a shard's waits may fail without a break before it gives up (µs).
@@ -2550,6 +2584,23 @@ enum WakeHandle {
     Mio(Arc<Waker>),
     #[cfg(target_os = "linux")]
     Uring(uring::Waker),
+    #[allow(dead_code)] // see `OtherWait`
+    Task(TaskWaker),
+}
+
+/// Set by a shard that waits as a task, once it has a waker (before it `arm`s
+/// for the first time).
+pub(crate) type TaskWaker = Arc<std::sync::OnceLock<std::task::Waker>>;
+
+/// server-mio with another wait: how a program that includes this file
+/// (tools/fanout-tokio) runs its shards. Ingest, wake-ups, join workers,
+/// options and statistics stay server-mio's.
+#[derive(Clone, Copy)]
+pub(crate) struct OtherWait {
+    /// `impl` and `datapath` in the JSON line.
+    pub(crate) name: &'static str,
+    pub(crate) datapath: &'static str,
+    pub(crate) shard: fn(ShardCtx, TaskWaker) -> ShardOut,
 }
 
 /// What a shard thread waits on.
@@ -2557,6 +2608,8 @@ enum ShardIo {
     Mio(Poll),
     #[cfg(target_os = "linux")]
     Uring(Box<uring::Ring>),
+    #[allow(dead_code)] // see `OtherWait`
+    Task(OtherWait, TaskWaker),
 }
 
 /// A shard's wake-up, shared with the threads that feed it.
@@ -2605,6 +2658,11 @@ impl ShardWake {
             #[cfg(target_os = "linux")]
             WakeHandle::Uring(w) => {
                 w.wake();
+            }
+            WakeHandle::Task(w) => {
+                if let Some(w) = w.get() {
+                    w.wake_by_ref();
+                }
             }
         }
     }
@@ -2916,8 +2974,8 @@ fn assign_shards(viewers: &[ViewerSpec], workers: usize, shard_mode: &str) -> Ve
     shard_viewers
 }
 
-fn run_server_mio(args: &[String]) -> String {
-    run_fanout_server(args, false)
+pub(crate) fn run_server_mio(args: &[String]) -> String {
+    run_fanout_server(args, false, None)
 }
 
 /// `server-uring`: server-mio's ingest, shards and join workers, with the
@@ -2925,7 +2983,7 @@ fn run_server_mio(args: &[String]) -> String {
 /// io_uring (or the platform none at all) it says so on stderr and serves
 /// with server-mio's epoll shards; the JSON line's `datapath` tells which.
 fn run_server_uring(args: &[String]) -> String {
-    run_fanout_server(args, true)
+    run_fanout_server(args, true, None)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2933,7 +2991,7 @@ fn make_rings(_o: &ServerOpts, _shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec
     Err("io_uring is Linux only".into())
 }
 
-fn run_fanout_server(args: &[String], want_uring: bool) -> String {
+pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option<OtherWait>) -> String {
     let (o, viewers) = parse_server_opts(args, DEFAULT_SHARD_MODE);
     let o = Arc::new(o);
     let workers = o.workers;
@@ -2948,7 +3006,11 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
             Err(why) => eprintln!("server-uring: io_uring is not available here ({why}); serving with server-mio's epoll path"),
         }
     }
-    let datapath = if shard_ios.is_empty() { "epoll" } else { "io_uring" };
+    let mut datapath = if shard_ios.is_empty() { "epoll" } else { "io_uring" };
+    if let Some(other) = other {
+        datapath = other.datapath;
+        shard_ios.extend((0..workers).map(|_| TaskWaker::default()).map(|w| (ShardIo::Task(other, w.clone()), WakeHandle::Task(w))));
+    }
     if shard_ios.is_empty() {
         for _ in 0..workers {
             let p = Poll::new().expect("shard poll");
@@ -3018,6 +3080,7 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
                     ShardIo::Mio(poll) => shard_mio(cx, poll),
                     #[cfg(target_os = "linux")]
                     ShardIo::Uring(ring) => shard_uring(cx, ring),
+                    ShardIo::Task(other, waker) => (other.shard)(cx, waker),
                 };
                 ShardOut { pinned, ..out }
             }));
@@ -3069,11 +3132,11 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
     let ingest_turns: u64 = ins.iter().map(|i| i.turns).sum();
     let wakes: u64 = links.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).sum();
     let mbps = (tot.wire_bytes as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
-    let name = if want_uring { "rust-uring" } else { "rust-mio" };
+    let name = other.map_or(if want_uring { "rust-uring" } else { "rust-mio" }, |o| o.name);
     let uring_sock = match (datapath, o.uring_shared_sock) {
-        ("epoll", _) => "",
-        (_, true) => "shared",
-        (_, false) => "connected",
+        ("io_uring", true) => "shared",
+        ("io_uring", false) => "connected",
+        _ => "",
     };
     let mut more = format!(",\"per_worker_pkts\":[{}]", wpkts_json.join(","));
     if o.pin {
@@ -3178,7 +3241,7 @@ pub(crate) mod tests {
     }
 
     /// A number out of one of the harness's JSON lines.
-    fn jnum(line: &str, key: &str) -> f64 {
+    pub(crate) fn jnum(line: &str, key: &str) -> f64 {
         let pat = format!("\"{key}\":");
         let at = line.find(&pat).unwrap_or_else(|| panic!("no {key} in {line}")) + pat.len();
         let rest = &line[at..];
@@ -3198,13 +3261,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct Lab {
-        contribs: usize,
-        viewers: usize,
-        shards: usize,
-        churn: usize,
-        rate_mbps: f64,
-        fps: u64,
-        secs: u64,
+        pub(crate) contribs: usize,
+        pub(crate) viewers: usize,
+        pub(crate) shards: usize,
+        pub(crate) churn: usize,
+        pub(crate) rate_mbps: f64,
+        pub(crate) fps: u64,
+        pub(crate) secs: u64,
     }
 
     impl Default for Lab {
@@ -4078,6 +4141,31 @@ pub(crate) mod tests {
         wake.force();
         assert_eq!(wake.writes.load(Ordering::Relaxed), 3);
         assert!(woken(&mut poll, &mut events));
+    }
+
+    /// The same for a shard that waits as a task (`OtherWait`): through the
+    /// waker it left, and before it has one there is nobody to wake.
+    #[test]
+    fn a_shard_that_waits_as_a_task_is_woken_through_its_waker() {
+        struct Count(AtomicU32);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let (slot, count) = (TaskWaker::default(), Arc::new(Count(AtomicU32::new(0))));
+        let wake = ShardWake::new(WakeHandle::Task(slot.clone()));
+        let woken = || count.0.load(Ordering::Relaxed);
+        wake.force();
+        slot.set(Arc::clone(&count).into()).unwrap();
+        wake.notify();
+        assert_eq!(woken(), 0, "not asleep");
+        wake.arm();
+        wake.notify();
+        wake.notify();
+        assert_eq!(woken(), 1);
+        wake.force();
+        assert_eq!(woken(), 2);
     }
 
     /// runtime-fanout-5: ingest sleeps until something is due. A fixed
