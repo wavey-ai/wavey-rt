@@ -27,7 +27,7 @@
 //! products are like-lane multiplications too. Carry-less products are plain
 //! 128-bit integers: lane 0 low, lane 1 high.
 
-use super::gcm::{self, Backend, KeyData, Nonce, POLY, POWERS};
+use super::gcm::{self, Backend, Between, KeyData, Nonce, POLY, POWERS};
 use core::arch::aarch64::*;
 
 /// Two `u64` lanes at the alignment of a vector register.
@@ -266,7 +266,7 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
         blocks: &[uint8x16_t; N],
         data: &[uint8x16_t; N],
         count: usize,
-        mut between: impl FnMut(usize),
+        between: &mut impl Between,
     ) -> [uint8x16_t; N] {
         // SAFETY: each load reads one 16-byte round key from `k.rk`; the rest
         // is register-only. AESE xors the round key in *before* SubBytes and
@@ -282,7 +282,7 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
                     for b in s.iter_mut().take(count) {
                         *b = vaesmcq_u8(vaeseq_u8(*b, rk));
                     }
-                    between($r + 1);
+                    between.after($r + 1);
                 )*};
             }
             rounds!(0 1 2 3 4 5 6 7 8 9 10 11 12);
@@ -358,15 +358,19 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
         dst: *mut u8,
     ) -> [uint8x16_t; 8] {
         // SAFETY: forwarded contract.
-        unsafe { chunk_crypt::<EOR3>(k, c, src, dst, |_| ()) }
+        unsafe { chunk_crypt::<EOR3>(k, c, src, dst, &mut ()) }
     }
 
     #[inline(always)]
     unsafe fn chunk_ghash(k: &KeyData, y: uint8x16_t, held: [uint8x16_t; 8]) -> uint8x16_t {
-        let mut hash = ChunkHash::<EOR3>::new(y, held);
-        for i in 0..9 {
-            // SAFETY: the steps in their order.
-            unsafe { hash.step(k, i) };
+        let mut hash = ChunkHash::<EOR3>::new(k, y, held);
+        // Written out, or the sums are in memory at `opt-level` 2.
+        macro_rules! steps {
+            ($($i:literal)*) => {$( hash.step($i); )*};
+        }
+        // SAFETY: the steps in their order.
+        unsafe {
+            steps!(0 1 2 3 4 5 6 7 8);
         }
         hash.y
     }
@@ -380,28 +384,29 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
         src: *const u8,
         dst: *mut u8,
     ) -> (uint8x16_t, [uint8x16_t; 8]) {
-        let mut hash = ChunkHash::<EOR3>::new(y, held);
+        let mut hash = ChunkHash::<EOR3>::new(k, y, held);
         // SAFETY: forwarded contract. `held` is in registers, so nothing the
         // cipher writes can change what is hashed.
-        let out = unsafe { chunk_crypt::<EOR3>(k, c, src, dst, |r| hash.step(k, r - 1)) };
+        let out = unsafe { chunk_crypt::<EOR3>(k, c, src, dst, &mut hash) };
         (hash.y, out)
     }
 }
 
 /// GHASH of a chunk in steps, to be taken between AES rounds.
-struct ChunkHash<const EOR3: bool> {
+struct ChunkHash<'a, const EOR3: bool> {
+    k: &'a KeyData,
     held: [uint8x16_t; 8],
     acc: [uint8x16_t; 3],
     /// The state before the chunk, and after the last step the one after it.
     y: uint8x16_t,
 }
 
-impl<const EOR3: bool> ChunkHash<EOR3> {
+impl<'a, const EOR3: bool> ChunkHash<'a, EOR3> {
     #[inline(always)]
-    fn new(y: uint8x16_t, held: [uint8x16_t; 8]) -> Self {
+    fn new(k: &'a KeyData, y: uint8x16_t, held: [uint8x16_t; 8]) -> Self {
         // SAFETY: register-only, NEON (always present on this target).
         let acc = unsafe { [vdupq_n_u8(0); 3] };
-        Self { held, acc, y }
+        Self { k, held, acc, y }
     }
 
     /// Step `i`: 0 to 7 are the products of the blocks, 8 is the reduction, and
@@ -411,18 +416,27 @@ impl<const EOR3: bool> ChunkHash<EOR3> {
     ///
     /// `Neon<EOR3>`'s CPU features.
     #[inline(always)]
-    unsafe fn step(&mut self, k: &KeyData, i: usize) {
+    unsafe fn step(&mut self, i: usize) {
         // SAFETY: register-only apart from the table loads in `x_mul_acc`
         // (powers 8 down to 1).
         unsafe {
             if i < 8 {
                 let x = vrev64q_u8(self.held[i]);
                 let x = if i == 0 { veorq_u8(x, self.y) } else { x };
-                Neon::<EOR3>::x_mul_acc(&mut self.acc, x, k, 8 - i);
+                Neon::<EOR3>::x_mul_acc(&mut self.acc, x, self.k, 8 - i);
             } else if i == 8 {
                 self.y = Neon::<EOR3>::x_pin(Neon::<EOR3>::x_reduce(&self.acc));
             }
         }
+    }
+}
+
+// SAFETY: the instructions are those of `Neon<EOR3>`.
+unsafe impl<const EOR3: bool> Between for ChunkHash<'_, EOR3> {
+    #[inline(always)]
+    unsafe fn after(&mut self, r: usize) {
+        // SAFETY: the caller's contract; the steps in their order.
+        unsafe { self.step(r - 1) };
     }
 }
 
@@ -439,7 +453,7 @@ unsafe fn chunk_crypt<const EOR3: bool>(
     c: &mut (uint32x4_t, u32),
     src: *const u8,
     dst: *mut u8,
-    between: impl FnMut(usize),
+    between: &mut impl Between,
 ) -> [uint8x16_t; 8] {
     // SAFETY: all of the input is loaded before any output is stored; block `i`
     // is at `16 * i`.

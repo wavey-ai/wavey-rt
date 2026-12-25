@@ -42,7 +42,7 @@
 //! `phi(a)` as a plain little-endian 128-bit integer (low limb in the low
 //! quadword). Carry-less products have the same layout.
 
-use super::gcm::{self, in_memory, Backend, KeyData, Nonce, POLY, POWERS};
+use super::gcm::{self, in_memory, Backend, Between, KeyData, Nonce, POLY, POWERS};
 use core::arch::x86_64::*;
 
 /// `PSHUFB` mask that reverses the 16 bytes of a block.
@@ -364,7 +364,7 @@ macro_rules! define_pin {
         /// The CPU feature.
         #[inline]
         #[target_feature(enable = $feature)]
-        unsafe fn $name(mut v: $v) -> $v {
+        pub(super) unsafe fn $name(mut v: $v) -> $v {
             // SAFETY: there is no instruction in it: `v` goes in and comes out
             // in the same register.
             unsafe {
@@ -376,6 +376,7 @@ macro_rules! define_pin {
 }
 define_pin!(pin_xmm, __m128i, xmm_reg, "sse2");
 define_pin!(pin_ymm, __m256i, ymm_reg, "avx");
+define_pin!(pin_zmm, __m512i, zmm_reg, "avx512f");
 
 /// Round key `r` in every lane.
 ///
@@ -677,8 +678,8 @@ unsafe fn stitched<S: Simd>(
     }
 }
 
-/// AES rounds 1 to 13 of the first `count` blocks, side by side, with
-/// `between(r)` after round `r`.
+/// AES rounds 1 to 13 of the first `count` blocks, side by side, and `between`
+/// them.
 ///
 /// Each instruction loads its round key itself: that is one load a round per
 /// block, of which the processor can do more than it can do rounds, and it
@@ -686,15 +687,15 @@ unsafe fn stitched<S: Simd>(
 ///
 /// # Safety
 ///
-/// AES-NI.
+/// AES-NI, and what `between` needs.
 #[inline(always)]
-unsafe fn rounds(k: &KeyData, s: &mut [__m128i], count: usize, mut between: impl FnMut(usize)) {
+unsafe fn rounds(k: &KeyData, s: &mut [__m128i], count: usize, between: &mut impl Between) {
     macro_rules! rounds {
         ($($r:literal)*) => {$(
             for b in s.iter_mut().take(count) {
                 *b = pin_xmm(_mm_aesenc_si128(*b, round_key::<Xmm>(k, $r)));
             }
-            between($r);
+            between.after($r);
         )*};
     }
     // SAFETY: register-only apart from the round keys.
@@ -837,7 +838,7 @@ macro_rules! block_methods {
             blocks: &[__m128i; N],
             data: &[__m128i; N],
             count: usize,
-            between: impl FnMut(usize),
+            between: &mut impl Between,
         ) -> [__m128i; N] {
             // SAFETY: register-only apart from the round keys. The last round
             // takes `key14 ^ data`, as in `last_round`.

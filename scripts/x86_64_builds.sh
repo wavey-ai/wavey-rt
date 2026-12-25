@@ -23,6 +23,9 @@ export WAVEY_RT_RESIDUE_LONG=1
 #
 # Not here, because it does leave something: `opt-level` 1 and "s", and
 # `lto = "off"` with more than one unit.
+#
+# On a Zen 3 `native` fails in `stack_moves.sh`: the AVX-512 open, which that CPU
+# cannot run, then has one move of 64 bytes of received ciphertext.
 builds="
 thin                $here
 thin-1-unit         $here    -                           CODEGEN_UNITS=1
