@@ -1799,3 +1799,59 @@ fn a_latency_raised_after_a_release_does_not_bring_released_packets_back() {
         assert_eq!(base + u32::from(len), ref_base + u32::from(ref_len));
     }
 }
+
+/// Feedback that lay in the socket until a thread that wakes every
+/// millisecond read it: told how long it may have lain, the session finds
+/// the path's own round trip; not told, it adds the wait.
+#[test]
+fn the_wait_of_feedback_in_the_socket_is_not_round_trip() {
+    const LOOK_US: u64 = 1_000;
+    let run = |path_us: u64, told: bool| {
+        let mut s = Session::new(clear_cfg(1024));
+        let mut rng = Rng(7);
+        let mut now = 1_000_000u64;
+        let (mut worst, mut fseq) = (0u32, 0u32);
+        for i in 0..400u32 {
+            s.try_send_unit(now, i, 0, 1, Priority::Ref, &[1; 100]).unwrap();
+            let sent = drain(&mut s, now);
+            assert_eq!(sent.len(), 1);
+            let arrived = now + path_us;
+            // The looks fall anywhere: up to `LOOK_US` after the arrival.
+            let read = arrived + rng.below(LOOK_US);
+            let seq = CommonHeader::decode(&sent[0]).unwrap().seq;
+            let mut fb = feedback(fseq, read, seq + 1, seq, &[]);
+            fseq += 1;
+            assert!(if told {
+                s.on_datagram_waited(read, LOOK_US, &mut fb)
+            } else {
+                s.on_datagram(read, &mut fb)
+            });
+            drain(&mut s, read);
+            if i >= 200 {
+                worst = worst.max(s.stats().srtt_us);
+            }
+            now += 10_000;
+        }
+        (worst, s.stats().rttvar_us)
+    };
+    for path_us in [300, 4_000, 80_000] {
+        let (told, told_var) = run(path_us, true);
+        let (untold, _) = run(path_us, false);
+        assert!(told.abs_diff(path_us as u32) <= 100, "{path_us}: {told}");
+        assert!(told_var <= 100, "{path_us}: +-{told_var}");
+        assert!(untold > path_us as u32 + 400, "{path_us}: {untold}");
+    }
+}
+
+/// A path that really gets longer or shorter is followed.
+#[test]
+fn a_waited_sample_outside_the_range_moves_the_estimate() {
+    let mut r = crate::rtt::RttEstimator::new();
+    // Nothing to agree with yet.
+    assert_eq!(r.nearest(4_000, 5_000), 5_000);
+    r.update(5_000);
+    assert_eq!(r.nearest(4_500, 5_500), 5_000);
+    assert_eq!(r.nearest(7_000, 8_000), 7_000);
+    assert_eq!(r.nearest(2_000, 3_000), 3_000);
+    assert_eq!(r.nearest(3_000, 3_000), 3_000);
+}

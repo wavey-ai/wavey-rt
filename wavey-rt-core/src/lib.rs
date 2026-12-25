@@ -20,16 +20,14 @@ pub mod session;
 pub mod wire;
 
 pub use crypto::{
-    hybrid_encapsulate, hybrid_encapsulate_authenticated, CookieKey, EphemeralKeypair,
-    HybridKeypair, IdentityCert, IdentityKeypair, IdentityPublicKey, RootCaKeypair,
-    RootCaPublicKey, SessionCrypto, MLDSA65_PK_LEN, MLDSA65_SIG_LEN, MLKEM768_CT_LEN,
-    MLKEM768_EK_LEN, SLH128S_PK_LEN, SLH128S_SIG_LEN,
+    hybrid_encapsulate, CookieKey, EphemeralKeypair, HybridKeypair, SessionCrypto,
+    MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
 pub use fec::{FecDecoder, SourceMeta};
 pub use path::{PathManager, PathPolicy};
 pub use payload::SharedPayload;
 pub use session::{
-    Arrival, DeliveredPacket, DeliveryMode, FecMode, OptimizeFor, SendError, Session,
+    Arrival, DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, OptimizeFor, SendError, Session,
     SessionConfig, SessionLimits, SessionStats,
 };
 pub use wire::{Priority, DEFAULT_MTU_PAYLOAD};

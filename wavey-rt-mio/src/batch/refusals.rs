@@ -71,6 +71,7 @@ impl Refusals {
     }
 
     /// No trains to anybody until `until`.
+    #[cfg(target_os = "linux")]
     pub fn switch_off(&mut self, until: u64) {
         self.off_until = until;
     }

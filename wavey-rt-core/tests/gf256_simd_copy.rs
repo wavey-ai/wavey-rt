@@ -73,7 +73,9 @@ fn a_changed_copy_is_noticed() {
             symlink(outside, copy).unwrap();
         }),
     ];
-    let trees = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gf256_simd_copy");
+    // Its own directory: two test runs may share a target directory.
+    let trees = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("gf256_simd_copy-{}", std::process::id()));
     let _ = fs::remove_dir_all(&trees);
     // Side by side: the script starts a dozen processes, and where starting one
     // is slow (some Macs) that would take half a minute.

@@ -1,10 +1,13 @@
 //! Engine datapath tests over real loopback UDP sockets.
 
-use mio::{Events, Poll, Token};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, EngineStats, IoBackend, Waiter};
+#[cfg(target_os = "linux")]
+use wavey_rt_mio::os::libc::lab as libc;
+use wavey_rt_mio::{
+    Engine, EngineConfig, EngineStats, Events, Interest, IoBackend, Poll, Token, Waiter, Waker,
+};
 
 const ANY: &str = "127.0.0.1:0";
 
@@ -319,12 +322,13 @@ fn receive_repeats_only_while_batches_come_back_full() {
 }
 
 #[test]
-fn waiter_reports_mio_tokens_with_one_syscall_per_wait() {
+fn waiter_reports_tokens_with_one_syscall_per_wait() {
     let mut poll = Poll::new().unwrap();
-    let waker = mio::Waker::new(poll.registry(), Token(5)).unwrap();
-    let mut sock = mio::net::UdpSocket::bind(ANY.parse().unwrap()).unwrap();
+    let waker = Waker::new(poll.registry(), Token(5)).unwrap();
+    let sock = UdpSocket::bind(ANY).unwrap();
+    sock.set_nonblocking(true).unwrap();
     poll.registry()
-        .register(&mut sock, Token(0x7777), mio::Interest::READABLE)
+        .register(&sock, Token(0x7777), Interest::READABLE)
         .unwrap();
     let mut waiter = Waiter::new(8);
     assert_eq!(waiter.wait(&mut poll, Some(Duration::ZERO)).unwrap(), 0);
@@ -340,8 +344,10 @@ fn waiter_reports_mio_tokens_with_one_syscall_per_wait() {
     let ev: Vec<_> = waiter.iter().collect();
     assert_eq!(ev[0].token, Token(0x7777));
     assert!(ev[0].readable && !ev[0].writable);
+    // (The portable poller would go on reporting it.)
+    sock.recv(&mut [0; 4]).unwrap();
 
-    // Sub-millisecond deadlines are honoured (mio alone rounds up to 1 ms).
+    // Sub-millisecond deadlines are honoured (`Poll::poll` rounds up to 1 ms).
     let mut fastest = Duration::MAX;
     for _ in 0..20 {
         let t = Instant::now();
@@ -1149,7 +1155,7 @@ fn privileged_socket_options_apply_when_allowed() {
     assert_eq!(t.busy_poll_us, if may_busy_poll { 50 } else { 0 });
     // Every shard of a group gets the same treatment.
     let group = wavey_rt_mio::ShardGroup::bind(ANY.parse().unwrap(), 2, &cfg).unwrap();
-    let waker = std::sync::Arc::new(mio::Waker::new(poll.registry(), Token(9)).unwrap());
+    let waker = std::sync::Arc::new(Waker::new(poll.registry(), Token(9)).unwrap());
     let shard = group.engine(1, poll.registry(), Token(2), waker).unwrap();
     assert_eq!(shard.socket_tuning(), t);
 }

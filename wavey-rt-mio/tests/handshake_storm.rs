@@ -2,13 +2,14 @@
 //! handshake work is budgeted per turn (or moved to a worker thread), and
 //! every caller is answered in the end.
 
-use mio::{Poll, Token, Waker};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, HandshakeWorker, Waiter};
+#[cfg(unix)]
+use wavey_rt_mio::os::libc::lab as libc;
+use wavey_rt_mio::{Engine, EngineConfig, HandshakeWorker, Poll, Token, Waiter, Waker};
 
 const ANY: &str = "127.0.0.1:0";
 const LISTENER: Token = Token(1);

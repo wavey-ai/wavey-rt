@@ -1,10 +1,11 @@
 //! Kernel ABI for `io_uring`: structs, constants, the three raw syscalls and
 //! an RAII `mmap` wrapper. Layouts follow `include/uapi/linux/io_uring.h`.
 //!
-//! Hand-rolled over `libc::syscall` (no `liburing`, no `io-uring` crate): the
+//! Hand-rolled over C's `syscall` (no `liburing`, no `io-uring` crate): the
 //! ring in the parent module writes each 64-byte SQE in one store and owns
 //! every pointer the kernel sees.
 
+use crate::os::libc;
 use std::io;
 use std::os::fd::RawFd;
 

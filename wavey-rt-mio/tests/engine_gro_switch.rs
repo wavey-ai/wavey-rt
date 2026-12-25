@@ -4,12 +4,13 @@
 //! because it looks at the process's threads.
 #![cfg(target_os = "linux")]
 
-use mio::{Events, Poll, Token, Waker};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wavey_rt_mio::{Engine, EngineConfig, IoBackend, ShardGroup};
+use wavey_rt_mio::os::libc::lab as libc;
+use wavey_rt_mio::os::thread::CpuSet;
+use wavey_rt_mio::{Engine, EngineConfig, Events, IoBackend, Poll, ShardGroup, Token, Waker};
 
 /// From here on `setsockopt(.., SOL_UDP, UDP_GRO, ..)` fails with `EPERM`
 /// on the calling thread, and on no other that exists already.
@@ -58,7 +59,7 @@ fn setsockopt(s: &impl AsRawFd, name: libc::c_int, value: libc::c_int) -> std::i
 }
 
 /// The thread that turns the option on, by its name.
-fn helper() -> Option<libc::pid_t> {
+fn helper() -> Option<i32> {
     std::fs::read_dir("/proc/self/task").unwrap().find_map(|t| {
         let t = t.unwrap();
         let name = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
@@ -66,13 +67,8 @@ fn helper() -> Option<libc::pid_t> {
     })
 }
 
-fn cpus(thread: libc::pid_t) -> Vec<usize> {
-    // SAFETY: plain data, valid when all-zero, passed with its size.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        assert_eq!(libc::sched_getaffinity(thread, size_of_val(&set), &raw mut set), 0);
-        (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect()
-    }
+fn cpus(thread: i32) -> Vec<usize> {
+    CpuSet::of(thread).unwrap().iter().collect()
 }
 
 /// Sends trains for `connection` until `engine` receives them whole.
@@ -96,14 +92,8 @@ fn until_trains(src: &UdpSocket, engine: &mut Engine, to: SocketAddr, connection
 #[test]
 fn another_thread_turns_gro_on() {
     // An I/O thread with a core of its own.
-    // SAFETY: getpid has no preconditions.
-    let all = cpus(unsafe { libc::getpid() });
-    // SAFETY: as in `cpus`; sets the calling thread's CPUs only.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(all[0], &mut set);
-        assert_eq!(libc::sched_setaffinity(0, size_of_val(&set), &raw const set), 0);
-    }
+    let all = cpus(std::process::id() as i32);
+    CpuSet::one(all[0]).unwrap().apply().unwrap();
     assert_eq!(helper(), None);
     let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut cfg = EngineConfig::default();

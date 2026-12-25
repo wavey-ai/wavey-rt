@@ -302,10 +302,10 @@ mod tests {
         HINTS.take()
     }
 
-    fn engine(n: usize) -> (mio::Poll, Engine, Vec<u32>) {
-        let poll = mio::Poll::new().unwrap();
+    fn engine(n: usize) -> (crate::Poll, Engine, Vec<u32>) {
+        let poll = crate::Poll::new().unwrap();
         let at = "127.0.0.1:0".parse().unwrap();
-        let mut eng = Engine::bind(poll.registry(), mio::Token(0), at, false).unwrap();
+        let mut eng = Engine::bind(poll.registry(), crate::Token(0), at, false).unwrap();
         let ids = (0..n).map(|k| add(&mut eng, k, None)).collect();
         (poll, eng, ids)
     }

@@ -7,10 +7,12 @@
 #![cfg(target_os = "linux")]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
+use wavey_rt_mio::os::libc::lab as libc;
+use wavey_rt_mio::os::udp;
 use wavey_rt_mio::{Engine, EngineConfig, EngineStats, IoBackend};
 
 /// Runs `test` once per I/O backend that works here, each time on a thread
@@ -165,7 +167,7 @@ impl Fanout {
                 let sum = words.sum::<u32>();
                 let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
                 p[2..4].copy_from_slice(&sum.to_be_bytes());
-                (socket2::Domain::IPV4, socket2::Protocol::ICMPV4)
+                (libc::AF_INET, libc::IPPROTO_ICMP)
             }
             (IpAddr::V6(from), IpAddr::V6(to)) => {
                 p.extend([0x60, 0, 0, 0, 4, 0, 17, 64]);
@@ -173,7 +175,7 @@ impl Fanout {
                 p.extend(to.octets());
                 p.extend(udp);
                 // (The kernel adds the checksum.)
-                (socket2::Domain::IPV6, socket2::Protocol::ICMPV6)
+                (libc::AF_INET6, libc::IPPROTO_ICMPV6)
             }
             _ => panic!("{from} and {to}"),
         };
@@ -181,9 +183,14 @@ impl Fanout {
             SocketAddr::V4(_) => ("Icmp: InMsgs", icmp_in("Icmp:")),
             SocketAddr::V6(_) => ("Icmp6InMsgs", icmp_in("Icmp6InMsgs")),
         };
-        let raw = socket2::Socket::new(domain, socket2::Type::RAW, Some(protocol)).unwrap();
-        raw.send_to(&p, &SocketAddr::new(from.ip(), 0).into())
-            .unwrap();
+        // SAFETY: the call makes a descriptor, which nothing else owns.
+        // (`std`'s UDP socket sends on any socket with such addresses.)
+        let raw = unsafe {
+            let fd = libc::socket(domain, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            UdpSocket::from_raw_fd(fd)
+        };
+        raw.send_to(&p, SocketAddr::new(from.ip(), 0)).unwrap();
         let limit = Instant::now() + Duration::from_secs(5);
         while icmp_in(counter.split(' ').next().unwrap()) == seen {
             assert!(Instant::now() < limit, "the ICMP message got lost");
@@ -215,14 +222,7 @@ fn path_mtu(to: SocketAddr) -> libc::c_int {
         SocketAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_MTU),
         SocketAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_MTU),
     };
-    let (mut value, mut len) = (0, 4);
-    // SAFETY: live out-parameters, `len` the size of `value`.
-    let rc = unsafe {
-        let value: *mut libc::c_int = &mut value;
-        libc::getsockopt(s.as_raw_fd(), level, name, value.cast(), &mut len)
-    };
-    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-    value
+    udp::option(&s, level, name).unwrap()
 }
 
 fn v4(net: u8, host: u8) -> IpAddr {

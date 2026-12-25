@@ -70,6 +70,17 @@ impl RttEstimator {
         }
     }
 
+    /// The value from `lo` to `hi` that agrees best with the estimate: a
+    /// sample known only to lie in that range. `hi` while there is no estimate.
+    #[inline]
+    pub fn nearest(&self, lo_us: u64, hi_us: u64) -> u64 {
+        if self.measured && lo_us < hi_us {
+            u64::from(self.srtt).clamp(lo_us, hi_us)
+        } else {
+            hi_us
+        }
+    }
+
     /// Syncs smoothed RTT and RTT variance reported by the peer's `PathProbe`.
     pub fn sync_from_peer(&mut self, srtt_us: u64, rttvar_us: u64) {
         let was_measured = self.measured;

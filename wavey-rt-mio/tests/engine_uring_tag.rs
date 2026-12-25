@@ -12,6 +12,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
+use wavey_rt_mio::os::libc::lab as libc;
 use wavey_rt_mio::uring::{self, Config, Event, Ring, SockId, NO_TAG};
 
 fn ring() -> Option<Ring> {

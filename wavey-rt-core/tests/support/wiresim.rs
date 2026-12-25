@@ -10,7 +10,7 @@
 use std::collections::BinaryHeap;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, Priority, Session, SessionConfig, SessionLimits,
+    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, FeedbackMode, Priority, Session, SessionConfig, SessionLimits,
     DEFAULT_MTU_PAYLOAD as MTU,
 };
 
@@ -66,6 +66,13 @@ pub struct SimCase {
     /// The receiver takes in what has arrived every so many µs (0: at once),
     /// as an engine does whose thread is busy.
     pub turn_us: u64,
+    /// When the receiver reports.
+    pub feedback: FeedbackMode,
+    /// Frames per second.
+    pub fps: u64,
+    /// The narrowest link on the way to the receiver (Mbit/s, 0 for none):
+    /// the packets of a frame leave it one after the other.
+    pub link_mbps: f64,
 }
 
 /// Nothing a peer asks for is refused. (Not `memory_hold_us`, which changes no
@@ -113,6 +120,9 @@ impl SimCase {
             limits: SessionLimits::default(),
             pace: Pace::Default,
             turn_us: 0,
+            feedback: FeedbackMode::Steady,
+            fps: 24,
+            link_mbps: 0.0,
         }
     }
 }
@@ -129,6 +139,14 @@ pub struct SimOutcome {
     pub pkts_fec_recovered: u64,
     pub tail_naks: u64,
     pub delivered: u64,
+    /// Feedback datagrams the receiver sent.
+    pub feedback: u64,
+    /// Duplicates the receiver threw away.
+    pub dup: u64,
+    /// From sending a frame to its complete delivery (µs): the mean, and the
+    /// time 99 of 100 complete frames took at most.
+    pub delay_mean_us: u64,
+    pub delay_p99_us: u64,
 }
 
 #[derive(Eq, PartialEq)]
@@ -291,6 +309,7 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
     rx_cfg.local_conn_id = 2;
     rx_cfg.peer_conn_id = 1;
     rx_cfg.crypto = rx_crypto;
+    rx_cfg.feedback = c.feedback;
 
     let mut tx = Session::new(tx_cfg);
     let mut rx = Session::new(rx_cfg);
@@ -298,9 +317,9 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
     rx.seed_rtt_us(c.rtt_ms * 1_000);
 
     let owd_us = (c.rtt_ms * 1_000) / 2;
-    let frame_interval_us = 41_667u64;
-    let frame_bytes = ((c.rate_mbps * 1_000_000.0 / 8.0) / 24.0).round() as usize;
-    let total_frames = c.secs * 24;
+    let frame_interval_us = (1_000_000 + c.fps - 1) / c.fps;
+    let frame_bytes = ((c.rate_mbps * 1_000_000.0 / 8.0) / c.fps as f64).round() as usize;
+    let total_frames = c.secs * c.fps;
     let end_us =
         total_frames * frame_interval_us + c.latency_ms * 1_000 + c.rtt_ms * 2_000 + 200_000;
 
@@ -315,6 +334,7 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         .map(|i| ((i * 37 + i / 7) % 251) as u8)
         .collect();
     let mut last_seq = None;
+    let mut link_free_us = 0.0f64;
     let mut tx_buf = vec![0u8; MAX_DATAGRAM_LEN];
     let mut delivered = 0u64;
 
@@ -405,7 +425,12 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
                 } else {
                     0
                 };
-                let mut arrive_us = now_us + owd_us + jitter;
+                let mut queued_us = 0;
+                if c.link_mbps > 0.0 {
+                    link_free_us = link_free_us.max(now_us as f64) + n as f64 * 8.0 / c.link_mbps;
+                    queued_us = link_free_us as u64 - now_us;
+                }
+                let mut arrive_us = now_us + owd_us + queued_us + jitter;
                 if c.turn_us > 0 {
                     arrive_us = arrive_us.next_multiple_of(c.turn_us);
                 }
@@ -459,6 +484,11 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
     let serial_us = (frame_bytes as u64 * 1_000_000) / 125_000_000;
     let late_limit_us = owd_us + c.latency_ms * 1_000 + serial_us + 10_000;
     let mut bad = 0u64;
+    let mut delays: Vec<u64> = (0..total_frames as usize)
+        .filter(|&f| frame_rx_got[f] == frame_sent_frags[f])
+        .map(|f| frame_rx_done[f] - frame_sent_ts[f])
+        .collect();
+    delays.sort_unstable();
     for fid in 0..total_frames as usize {
         if frame_rx_got[fid] != frame_sent_frags[fid]
             || frame_rx_done[fid].saturating_sub(frame_sent_ts[fid]) > late_limit_us
@@ -482,5 +512,9 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         pkts_fec_recovered: sr.pkts_fec_recovered,
         tail_naks: sr.tail_naks_triggered,
         delivered,
+        feedback: sr.feedback_sent,
+        dup: sr.pkts_dup,
+        delay_mean_us: delays.iter().sum::<u64>() / (delays.len() as u64).max(1),
+        delay_p99_us: delays.get(delays.len() * 99 / 100).map_or(0, |&d| d),
     }
 }

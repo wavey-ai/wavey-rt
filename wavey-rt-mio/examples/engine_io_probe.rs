@@ -18,11 +18,12 @@
 //! engine_io_probe first io=epoll|uring frames=2000
 //! ```
 
-use mio::{Events, Poll, Token};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{poll_deadline, Engine, EngineConfig, UdpGro, Waiter};
+#[cfg(unix)]
+use wavey_rt_mio::os::libc::lab as libc;
+use wavey_rt_mio::{poll_deadline, Engine, EngineConfig, Events, Poll, Token, UdpGro, Waiter};
 
 #[derive(Clone, Copy, Default)]
 struct Usage {
@@ -562,7 +563,7 @@ fn storm_setup(args: &Args, lst: &mut Engine, poll: &Poll) {
     }
     let threads: usize = args.get("worker", 0);
     if threads != 0 {
-        let waker = std::sync::Arc::new(mio::Waker::new(poll.registry(), Token(9)).unwrap());
+        let waker = std::sync::Arc::new(wavey_rt_mio::Waker::new(poll.registry(), Token(9)).unwrap());
         let worker = wavey_rt_mio::HandshakeWorker::spawn(threads, 1_024).unwrap();
         lst.set_handshake_worker(&worker, waker);
     }
@@ -738,7 +739,7 @@ fn run_shards(args: &Args) {
             std::thread::spawn(move || {
                 let mut poll = Poll::new().unwrap();
                 let waker =
-                    std::sync::Arc::new(mio::Waker::new(poll.registry(), Token(2)).unwrap());
+                    std::sync::Arc::new(wavey_rt_mio::Waker::new(poll.registry(), Token(2)).unwrap());
                 let mut eng = group.engine(index, poll.registry(), Token(1), waker).unwrap();
                 eng.set_listen_config(scfg);
                 let mut waiter = Waiter::new(64);

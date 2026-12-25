@@ -85,18 +85,19 @@ mod wake;
 pub use client::{ClientConfig, Listener, ListenerLimits, Receiver, Sender};
 pub use mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 pub use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, FecMode, OptimizeFor, Priority, SendError, SessionConfig,
-    SessionCrypto, SessionLimits, SessionStats, SharedPayload,
+    DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, OptimizeFor, Priority, SendError,
+    SessionConfig, SessionCrypto, SessionLimits, SessionStats, SharedPayload,
 };
 pub use wavey_rt_mio::{
     poll_deadline, AdmissionLimits, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
 };
+/// What [`Engine::bind`] and [`poll_deadline`] take.
+pub use wavey_rt_mio::{Event, Events, Interest, Poll, Registry, Token, Waker};
 
 use budget::{Budget, MAX_BROADCASTS, MAX_QUEUED_BYTES};
 use client::CloseGate;
 use lent::Lent;
 use mailbox::{answer, Asked, Asker, Mailbox, Refused};
-use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -111,7 +112,7 @@ use std::time::{Duration, Instant};
 use sync::MAX_COMMANDS;
 use tasks::{Admission, TaskGate};
 use wake::{CachePadded, WakeGate};
-use wavey_rt_mio::{queue, HandshakeWorker, ShardGroup, Waiter, MAX_SHARDS};
+use wavey_rt_mio::{queue, Gate, HandshakeWorker, ShardGroup, Waiter, MAX_SHARDS};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -158,7 +159,10 @@ pub struct RuntimeConfig {
     /// Number of I/O threads (at least 1, at most 64: `bind_with` refuses
     /// more). All of them share the one bound address.
     pub shards: usize,
-    /// Socket and datapath options of every shard's engine.
+    /// Socket and datapath options of every shard's engine. For a server of
+    /// many viewers look at [`EngineConfig::feedback_wait_us`]: with 1,000
+    /// there, broadcasts to 512 and 1,280 viewers cost 30 and 40% fewer
+    /// processor cycles.
     pub engine: EngineConfig,
     /// Accept incoming 1-RTT connections with this session template (the
     /// same on every shard). Accepted sessions join the broadcast set and
@@ -1218,6 +1222,8 @@ impl Slice {
 struct Shard {
     index: usize,
     poll: Poll,
+    /// For sleeps that datagrams do not end; the waker is in here then.
+    quiet: Option<Gate>,
     waiter: Waiter,
     engine: Engine,
     cmds: queue::Receiver<ShardCmd>,
@@ -1293,7 +1299,9 @@ impl Shard {
         accepted: Option<Arc<Mailbox<(usize, u32)>>>,
     ) -> io::Result<(Self, ShardHandle)> {
         let poll = Poll::new()?;
-        let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
+        let quiet = Gate::new(&poll, WAKE_TOKEN, &config.engine)?;
+        let waker_at = quiet.as_ref().map_or(poll.registry(), Gate::registry);
+        let waker = Arc::new(Waker::new(waker_at, WAKE_TOKEN)?);
         let mut engine = match group {
             Some(g) => g.engine(index, poll.registry(), SOCK_TOKEN, Arc::clone(&waker))?,
             None => Engine::bind_with(poll.registry(), SOCK_TOKEN, bind_addr, &config.engine)?,
@@ -1320,6 +1328,7 @@ impl Shard {
         let shard = Self {
             index,
             poll,
+            quiet,
             waiter: Waiter::new(256),
             engine,
             cmds: rx,
@@ -1424,7 +1433,9 @@ impl Shard {
     /// back to: no system call here, the engine reads its socket on the
     /// next pass as it sends. Otherwise the shard sleeps until a datagram,
     /// a wake-up or `timeout` (`None`: no limit) and tells the engine what
-    /// the poller saw. Before it sleeps the wake gate is armed and the
+    /// the poller saw. (With [`EngineConfig::feedback_wait_us`] datagrams may
+    /// have to wait: then it sleeps where only wake-ups are seen, for that
+    /// time at most.) Before it sleeps the wake gate is armed and the
     /// command queue looked at once more (see `wake`): a command found
     /// there is kept for the next pass and the sleep is called off.
     fn wait(&mut self, timeout: Option<Duration>) {
@@ -1435,6 +1446,12 @@ impl Shard {
                 self.stash = self.cmds.try_recv();
             }
             if self.stash.is_none() && !self.shared.orphans.load(Ordering::SeqCst) {
+                if let Some(quiet) = self.quiet.as_mut() {
+                    if let Ok(true) = self.engine.sleep_quiet(quiet, timeout) {
+                        self.shared.gate.disarm();
+                        return;
+                    }
+                }
                 let _ = self.waiter.wait(&mut self.poll, timeout);
                 self.shared.gate.disarm();
                 self.engine.observe(&self.waiter);
@@ -1480,10 +1497,7 @@ impl Shard {
                 claim,
                 reply,
             } => {
-                let added = match claim.state() {
-                    Claim::GIVEN_UP => Err(NotAdded::GivenUp),
-                    _ => self.add(peer, &cfg, conn_id, claim),
-                };
+                let added = self.add(peer, &cfg, conn_id, claim);
                 self.answer(reply, Answer::Added(added, cfg));
             }
             ShardCmd::SendFrame {
@@ -1565,13 +1579,19 @@ impl Shard {
         conn_id: Option<u32>,
         claim: Arc<Claim>,
     ) -> Result<u32, NotAdded> {
-        if let Some(id) = conn_id {
+        if conn_id.is_some() {
             // A retry after a timeout: the session made for the future that
             // was dropped has this id and goes first.
             self.remove_orphans();
-            if self.engine.latency_us(id).is_some() {
-                return Err(NotAdded::InUse(id));
-            }
+        }
+        // Only after that, which clears the flag: this request is not on the
+        // list yet. Given up before this look, it is refused here; given up
+        // later, the flag is set again and stays until the session is listed.
+        if claim.state() == Claim::GIVEN_UP {
+            return Err(NotAdded::GivenUp);
+        }
+        if let Some(id) = conn_id.filter(|&id| self.engine.latency_us(id).is_some()) {
+            return Err(NotAdded::InUse(id));
         }
         let conn_id = self
             .engine
@@ -2612,6 +2632,34 @@ mod tests {
         rig.shard.turn();
         assert!(rig.shard.engine.stats(ID).unwrap().pkts_sent >= sent);
         assert_eq!((rig.shard.sessions.len(), rig.shard.vacant.len()), (1, 0));
+    }
+
+    /// Given up after the shard began with the request, before the session
+    /// was on the list of those to look at: `add` cleared the flag for it,
+    /// made the session all the same, and nobody removed it.
+    #[test]
+    fn a_request_given_up_while_the_shard_is_at_it_leaves_nothing() {
+        const ID: u32 = 55_555;
+        for id in [Some(ID), None] {
+            let mut rig = rig(RuntimeConfig::default(), 0);
+            let handle = Arc::clone(&rig.handle);
+            let first = ask(&handle, &rig, id, 1);
+            let Some(ShardCmd::AddSession { peer, cfg, conn_id, claim, reply }) =
+                rig.shard.cmds.try_recv()
+            else {
+                panic!("the request");
+            };
+            assert_eq!(claim.state(), Claim::OPEN);
+            drop(first);
+            let added = rig.shard.add(peer, &cfg, conn_id, claim);
+            assert!(matches!(added, Err(NotAdded::GivenUp)), "{id:?}");
+            rig.shard.answer(reply, Answer::Added(added, cfg));
+            assert_eq!(rig.io().sessions.load(Ordering::Relaxed), 0);
+            let second = ask(&handle, &rig, id, 2);
+            rig.shard.turn();
+            assert!(told(&second).is_ok_and(|got| id.is_none_or(|id| got == id)));
+            assert_eq!(rig.io().sessions.load(Ordering::Relaxed), 1);
+        }
     }
 
     /// A timeout and a retry with the same id, submitted before the shard's

@@ -19,6 +19,7 @@
 //!   for the next datagram, wake or deadline ([`Engine::turn`]).
 
 use super::*;
+use crate::os::libc;
 use crate::uring::{self, Event, Ring, SockId};
 use batch::refusals::{Refusals, GSO_RETRY_US};
 use std::os::fd::{AsRawFd, RawFd};
@@ -151,6 +152,9 @@ pub(crate) struct RingTx {
     /// watches the socket: with its multishot receive, 512 sessions had
     /// their p99 21 to 28% later that way.
     may_go_direct: bool,
+    /// The socket was full for some of them. No completion says so: the
+    /// next enter must not wait ([`settle`](Self::settle) comes after it).
+    direct_refused: bool,
 }
 
 impl RingTx {
@@ -174,6 +178,7 @@ impl RingTx {
             fd,
             direct: direct::Direct::new(),
             may_go_direct: false,
+            direct_refused: false,
         }
     }
 
@@ -386,6 +391,7 @@ impl RingTx {
             }
             self.pushed = self.recs.len();
             self.staged = 0;
+            self.direct_refused = true;
         }
     }
 
@@ -470,6 +476,7 @@ impl RingTx {
     /// whether any did.
     fn settle(&mut self, now: u64, mut account: impl FnMut(usize, u32, u64, u64)) -> bool {
         self.now = now;
+        self.direct_refused = false;
         let mut blocked = false;
         let (mut keep, mut pos, mut staged) = (0usize, 0usize, 0usize);
         for i in 0..self.recs.len() {
@@ -565,13 +572,17 @@ impl RingIo {
     /// (the kernel sees both at the first submit, on the thread that makes
     /// it).
     pub fn new(sock: &UdpSocket, gso: bool, own_wait: bool) -> io::Result<Self> {
+        Self::build(sock, gso, own_wait, uring::Config::default())
+    }
+
+    fn build(sock: &UdpSocket, gso: bool, own_wait: bool, base: uring::Config) -> io::Result<Self> {
         uring::probe().map_err(io::Error::from)?;
         let mut ring = Ring::new(&uring::Config {
             recv_buffer_len: RECV_BUFFER_LEN,
             send_arena_bytes: STAGE_BYTES,
             // One socket for the ring's whole life.
             max_sockets: 2,
-            ..uring::Config::default()
+            ..base
         })?;
         let id = ring.register_socket(sock, 0)?;
         if own_wait {
@@ -739,6 +750,31 @@ impl Engine {
         self.ring_push_enter(now_us, most, wait)
     }
 
+    /// As [`ring_enter`](Self::ring_enter), but datagrams do not end the wait
+    /// ([`Ring::submit_and_wait_quiet`]). `false` if they could, or if there
+    /// was no sleep at all.
+    fn ring_enter_quiet(&mut self, now_us: u64, wait: Duration) -> io::Result<bool> {
+        let Some(io) = self.ring.as_mut() else {
+            return Ok(false);
+        };
+        if io.tx.has_unpushed() {
+            io.tx.push(&mut io.ring.0, io.sock, now_us, usize::MAX)?;
+        }
+        if io.tx.direct_refused {
+            return self.ring_enter(now_us, Some(Duration::ZERO)).map(|()| false);
+        }
+        let before = io.ring.0.quiet_waits();
+        let res = io.ring.0.submit_and_wait_quiet(wait);
+        io.enters = io.ring.0.stats().enters;
+        io.yielded = io.ring.0.kernel_has_work();
+        res.map(|_| io.ring.0.quiet_waits() != before)
+    }
+
+    /// Whether a sleep of this engine's thread can be kept from datagrams.
+    pub(crate) fn can_be_quiet(&self) -> bool {
+        (self.ring.as_ref()).is_none_or(|io| io.ring.0.can_be_quiet())
+    }
+
     fn ring_push_enter(
         &mut self,
         now_us: u64,
@@ -752,6 +788,7 @@ impl Engine {
             io.tx.push(&mut io.ring.0, io.sock, now_us, most)?;
         }
         let res = match wait {
+            _ if io.tx.direct_refused => io.ring.0.submit_and_wait(0, None),
             Some(d) if d.is_zero() => io.ring.0.submit_and_wait(0, None),
             wait => io.ring.0.submit_and_wait(1, wait),
         };
@@ -966,7 +1003,7 @@ impl Engine {
                 } else {
                     Interest::READABLE
                 };
-                registry.reregister(&mut self.sock, self.token, interest)?;
+                registry.reregister(&self.sock, self.token, interest)?;
             }
         }
         Ok(())
@@ -1033,6 +1070,9 @@ impl Engine {
         let mut failed = None;
         self.ring_send_in_order(now_us, &mut failed)?;
         self.ring_take(now_us, Some(Duration::ZERO), &mut failed)?;
+        if self.registry.is_some() {
+            self.note_look(now, self.ring_read());
+        }
         self.run_pass(now_us)?;
         self.ring_send_now(now_us, &mut failed)?;
         self.trim_rx();
@@ -1075,9 +1115,7 @@ impl Engine {
             // has just staged has not waited, however long it took.)
             now = Instant::now();
             let expired = deadline.is_some_and(|d| d <= now);
-            let wait = if visible || expired || (self.rx_ready && self.ring_watches()) {
-                // (Or the watch fired during such a submit: it does not
-                // fire again for what is there already.)
+            let wait = if visible || expired {
                 Some(Duration::ZERO)
             } else {
                 let until = deadline.map(|d| d.saturating_duration_since(now));
@@ -1087,8 +1125,27 @@ impl Engine {
                 }
             };
             // This turn's one system call: the staged sends leave and the
-            // thread sleeps until a datagram, a wake or the deadline.
-            self.ring_enter(now_us, wait)?;
+            // thread sleeps until a datagram, a wake or the deadline. (With
+            // `feedback_wait_us`, while many datagrams arrive: they leave,
+            // it sleeps, and it takes what came.)
+            let quiet = self.quiet_wait(wait);
+            // The watch may have fired during a submit. It does not fire
+            // again for what is there already, so only a wait that datagrams
+            // do not end may follow.
+            let wait = if quiet.is_none() && self.rx_ready && self.ring_watches() {
+                Some(Duration::ZERO)
+            } else {
+                wait
+            };
+            if let Some(quiet) = quiet {
+                if self.ring_enter_quiet(now_us, quiet)? {
+                    self.quiet.woke(now);
+                    // Much has come meanwhile, on purpose: read it in one go.
+                    self.read_most = MAX_READ_PER_PASS;
+                }
+            } else {
+                self.ring_enter(now_us, wait)?;
+            }
             // What a submit without a wait brings belongs to the pass, and is
             // handled at its time. (With the time after the pass, the slowest
             // frames of 512 sessions came some 10 ms later.)
@@ -1100,7 +1157,10 @@ impl Engine {
             self.ring_settle(now_us)?;
             // What the watch reported, or the rest of a long burst, before
             // anything is answered.
-            self.ring_take_rest(now_us, got, &mut failed)?;
+            let rest = self.ring_take_rest(now_us, got, &mut failed);
+            self.read_most = READ_MOST;
+            rest?;
+            self.note_look(now, self.ring_read());
             woken |= self.ring_take_woken();
             let arrived = self.ring_read() != read0;
             if arrived || woken {
@@ -1145,6 +1205,7 @@ impl Engine {
 mod tests {
     use super::*;
     use batch::refusals::PLACES;
+    use std::sync::mpsc::RecvTimeoutError;
 
     fn dst(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -1376,6 +1437,7 @@ mod tests {
     /// CPU time of the calling thread, and how long it was ready to run and
     /// had no core (zero from a kernel that does not count it).
     fn thread_times() -> (Duration, Duration) {
+        use crate::os::libc::lab as libc;
         let mut ran = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -1883,6 +1945,118 @@ mod tests {
         let _ = eng.turn(now, Some(now + Duration::from_millis(5)));
         let enters = eng.io_stats().uring_enters - before;
         assert!(enters <= 5_000 / RETRY_US + 8, "{enters} enters in 5 ms");
+    }
+
+    /// Runs `f` while another thread sends `to` a datagram that means nothing
+    /// every 200 µs or so, until `f` returns or fails.
+    fn with_noise<T>(to: SocketAddr, f: impl FnOnce() -> T) -> T {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let sock = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                let gap = Duration::from_micros(150);
+                while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(gap) {
+                    let _ = sock.send_to(&[0x55; 40], to);
+                }
+            });
+            let _stop = stop;
+            f()
+        })
+    }
+
+    /// `EngineConfig::feedback_wait_us` on a ring whose waits datagrams end
+    /// all the same: the engine waits as without the option and does not
+    /// count, or allow for, sleeps that did not happen.
+    #[test]
+    fn a_ring_that_cannot_be_quiet_reports_no_quiet_waits() {
+        if let Err(e) = uring::probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        for refused in [false, true] {
+            let cfg = EngineConfig {
+                io: IoBackend::Uring,
+                feedback_wait_us: 100_000,
+                ..EngineConfig::default()
+            };
+            let mut eng = Engine::open(SocketAddr::from(([127, 0, 0, 1], 0)), &cfg).unwrap();
+            if refused {
+                eng.ring.as_mut().unwrap().ring.0.refuse_quiet();
+            } else {
+                // As before Linux 6.1.
+                let base = uring::Config {
+                    defer_taskrun: false,
+                    ..uring::Config::default()
+                };
+                let ring = RingIo::build(&eng.sock, false, true, base).unwrap();
+                eng.ring = Some(Box::new(ring));
+            }
+            with_noise(eng.local_addr(), || {
+                let end = Instant::now() + Duration::from_secs(20);
+                let mut turns = 0;
+                while turns < 200 {
+                    assert!(Instant::now() < end, "{turns} turns, {:?}", eng.io_stats());
+                    let turn = eng.turn(Instant::now(), None).unwrap();
+                    turns += u32::from(turn.datagrams != 0);
+                }
+            });
+            assert!(eng.quiet.rule.closed_us().is_some(), "enough arrived");
+            assert_eq!(eng.io_stats().quiet_waits, 0, "refused: {refused}");
+        }
+    }
+
+    /// Many messages past the ring find the socket full: no completion says
+    /// so, and the wait that follows must not last until something arrives.
+    #[test]
+    fn a_wait_ends_at_once_when_the_socket_was_full_for_a_direct_call() {
+        let Some((mut eng, id)) = engine_into_a_hole(5_000_000) else {
+            return;
+        };
+        eng.set_gso(false);
+        let now = Instant::now();
+        for unit in 0..24 {
+            eng.send_unit(now, id, unit, 0, 1, Priority::Ref, &[0x5a; 1200])
+                .expect("unit queued");
+        }
+        let now_us = eng.now_us(now);
+        eng.run_pass(now_us).unwrap();
+        assert!(!eng.blocked);
+        eng.ring_enter(now_us, Some(Duration::from_secs(5))).unwrap();
+        assert!(now.elapsed() < Duration::from_secs(2), "{:?}", now.elapsed());
+        assert!(eng.ring.as_ref().unwrap().tx.direct_calls() > 0);
+        eng.ring_settle(now_us).unwrap();
+        assert!(eng.blocked);
+        // The next one waits again.
+        assert!(!eng.ring.as_ref().unwrap().tx.direct_refused);
+    }
+
+    /// The submit that precedes a quiet sleep finds the socket full: the
+    /// engine knows before any sleep, not when the sleep would have ended.
+    #[test]
+    fn a_full_socket_is_not_slept_on() {
+        let Some((mut eng, id)) = engine_into_a_hole(5_000_000) else {
+            return;
+        };
+        if !eng.can_be_quiet() {
+            return eprintln!("SKIP: no DEFER_TASKRUN");
+        }
+        eng.set_gso(false);
+        eng.quiet = crate::feedback_wait::Quiet::new(20_000);
+        with_noise(eng.local_addr(), || {
+            while eng.quiet.waits < 2 {
+                eng.turn(Instant::now(), None).unwrap();
+            }
+            let now = Instant::now();
+            for unit in 0..24 {
+                eng.send_unit(now, id, unit, 0, 1, Priority::Ref, &[0x5a; 1200])
+                    .expect("unit queued");
+            }
+            let waits = eng.quiet.waits;
+            while !eng.blocked {
+                eng.turn(Instant::now(), None).unwrap();
+            }
+            assert_eq!(eng.quiet.waits, waits, "slept with the refusal at hand");
+        });
     }
 
     /// Media that a pass staged is with the kernel before the same pass

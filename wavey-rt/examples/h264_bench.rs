@@ -5,7 +5,6 @@
 //! (LiveKit WebRTC SFU and MediaMTX RTMP), outputting identical `frames.csv`
 //! and `summary.json` metrics plus optional raw Annex-B H.264 capture.
 
-use mio::{Events, Poll, Token};
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
@@ -15,7 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wavey_rt::mesh::{FrameReassembler, MediaLane};
 use wavey_rt_core::{FecMode, OptimizeFor, Priority, SessionConfig};
-use wavey_rt_mio::{poll_deadline, Engine};
+use wavey_rt_mio::{poll_deadline, Engine, Events, Poll, Token};
 
 const UNIT_PAYLOAD: usize = 1300;
 const APP_HDR_LEN: usize = 16; // u64 frame_no_epoch + u64 due_unix_ns
