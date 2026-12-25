@@ -159,7 +159,7 @@ mod linux {
             }
         }
 
-        /// Edge-triggered read interest, as mio registers `READABLE`.
+        /// Edge-triggered read interest, as `Registry::register` asks for it.
         fn add(&self, sock: RawFd, token: u64) {
             let mut ev = libc::epoll_event {
                 events: (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32,

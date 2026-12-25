@@ -158,7 +158,7 @@ impl UdpProxy {
 
                 while !t_stop.load(AtomicOrd::Relaxed) {
                     let now = Instant::now();
-                    // Drain A -> B completely to WouldBlock (mio is edge-triggered!).
+                    // Drain A -> B completely to WouldBlock (the poll is edge-triggered!).
                     while let Ok((n, src)) = a_mio.recv_from(&mut buf) {
                         client_addr = Some(src);
                         let ptype = (buf[0] >> 3) & 7;
@@ -333,7 +333,7 @@ fn run_real_udp_4k_case(
     .unwrap();
     let tx_cid = tx_eng.connect(Instant::now(), proxy_addr, cfg);
 
-    // Separate threads for TX and RX so real kernel UDP + mio scheduling runs concurrently.
+    // Separate threads for TX and RX so real kernel UDP + poll scheduling runs concurrently.
     let stop_rx = Arc::new(AtomicBool::new(false));
     let t_stop_rx = Arc::clone(&stop_rx);
     let total_frames = frames.len();

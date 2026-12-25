@@ -2,7 +2,7 @@
 //!
 //! Provides ergonomic [`Sender`], [`Listener`], and [`Receiver`] handles built
 //! on [`wavey_rt_mio::Engine`] and [`crate::mesh::FrameReassembler`] with
-//! automatic 1-RTT handshakes, background non-blocking `mio` I/O threads, and
+//! automatic 1-RTT handshakes, background non-blocking I/O threads, and
 //! live [`SessionStats`] snapshots.
 //!
 //! # Threads
@@ -370,7 +370,7 @@ const STATS_INTEREST: Duration = Duration::from_secs(2);
 
 /// Outbound `wavey-rt` contributor client.
 ///
-/// Runs a dedicated non-blocking `mio` I/O thread that handles pacing,
+/// Runs a dedicated non-blocking I/O thread that handles pacing,
 /// sliding-window RLNC FEC, coded ARQ, RTT tracking, and keepalives.
 ///
 /// `Sender` is `Send + Sync`: any number of threads may send through one

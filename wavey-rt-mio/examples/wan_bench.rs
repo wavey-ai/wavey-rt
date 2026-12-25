@@ -438,7 +438,7 @@ struct PollSock {
     blocked: bool,
 }
 
-/// The portable datapath: `mio` readiness plus `recvmmsg` / `sendmmsg` /
+/// The portable datapath: `Poll` readiness plus `recvmmsg` / `sendmmsg` /
 /// `sendmsg(UDP_SEGMENT)` on Linux, one `recv` / `send` per datagram
 /// elsewhere.
 ///

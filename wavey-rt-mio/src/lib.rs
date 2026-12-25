@@ -1,9 +1,9 @@
-//! Non-blocking single-threaded Mio UDP transport engine for `wavey-rt`.
+//! Non-blocking single-threaded UDP transport engine for `wavey-rt`.
 //!
 //! Architecture borrowed from `srt-rs` v2 and `rist-rs`:
 //! - **Feistel-permuted 30-bit Connection IDs** for O(1) slab demux without
 //!   hash maps and unpredictable IDs on the wire.
-//! - **Direct Linux `libc::recvmmsg(64)` / `libc::sendmmsg(64)`** batching
+//! - **Direct Linux `recvmmsg(64)` / `sendmmsg(64)`** batching
 //!   (zero wrapper overhead, zero per-call heap allocations), with clean
 //!   portable fallback on macOS/BSD.
 //! - **io_uring on Linux** for engines that wait by themselves
@@ -12,6 +12,12 @@
 //! - **1-RTT `ClientHello` ↔ `ServerHello` connection setup** with automatic
 //!   RTT seeding from packet 1 and idempotent retransmission handling.
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
+//!
+//! An engine waits by itself ([`Engine::open`]), in a [`Poll`] with others
+//! ([`Engine::bind`]), or in an event loop of another crate: `bind` takes a
+//! `&mio::Registry` and a `mio::Token` as they are (see [`AsPoll`] and
+//! [`EngineWaker::from_fn`]). The pollers and the system calls are this
+//! crate's own; it depends on nothing but `wavey-rt-core`.
 
 mod admission;
 mod batch;
@@ -305,7 +311,7 @@ impl SlotEntry {
 }
 
 /// Non-blocking single-threaded `wavey-rt` Engine managing a UDP socket and
-/// up to tens of thousands of concurrent sessions on one Mio loop.
+/// up to tens of thousands of concurrent sessions on one event loop.
 ///
 /// `Engine` is `Send` and `Sync` on every platform: it can be built on one
 /// thread and moved to its I/O thread, and held in shared state. Everything

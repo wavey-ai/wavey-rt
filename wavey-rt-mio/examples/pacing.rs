@@ -1,4 +1,5 @@
-//! Compare Mio's default wait with the transport poller. Measure the time
+//! Compare `Poll::poll` (milliseconds on Linux, printed as `mio`, whose wait
+//! is the same) with the transport's own wait. Measure the time
 //! from the first sender poll to the last fragment, without a socket or peer.
 use std::time::{Duration, Instant};
 use wavey_rt_core::{session::MAX_DATAGRAM_LEN, Priority, Session, SessionConfig};

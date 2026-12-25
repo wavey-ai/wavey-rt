@@ -14,7 +14,7 @@
 //!    into kernel-filled buffers), send errors and wake-ups.
 //!
 //! The epoll datapath pays `epoll_wait` + `recvmmsg` + `sendmmsg` (+
-//! `setsockopt(UDP_SEGMENT)`, + a second `epoll_wait` to clear mio's edge)
+//! `setsockopt(UDP_SEGMENT)`, + a second `epoll_wait` to clear the edge)
 //! for the same turn.
 //!
 //! # Design
