@@ -33,13 +33,14 @@ pub struct SessionLimits {
     /// Default 4,096. That was seen to be enough for 324 Mbit/s with 25 %
     /// loss and 30 % repairs over 256 packets, or 600 Mbit/s over 64, and
     /// half of it for everything else; the most costly of the attacks tried
-    /// (`tests/hostile_session.rs`) got 4.6 billion instructions a second. A server that does not know its senders can set 1,024: enough
-    /// for 4K video with the presets on a link that loses a fifth.
+    /// (`tests/hostile_session.rs`) got 5.1 billion instructions a second. A
+    /// server that does not know its senders can set 1,024: enough for 4K
+    /// video with the presets on a link that loses a fifth.
     pub decoder_rows_per_ms: u32,
     /// Row operations a peer may save up for a burst. Default 262,144. The
     /// most seen at the default rate was 206,052, for the first stream above
-    /// after its receiver stood still for 50 ms; with the repairs the
-    /// presets send, 16,968.
+    /// after its receiver stood still for 50 ms. With the repairs the presets
+    /// send it was 116,705 at 900 Mbit/s and 30,958 at 324 Mbit/s.
     pub decoder_rows_burst: u32,
     /// Row operations for the datagrams of one instant, that is of one turn
     /// of an engine, for each millisecond since the turn before (at least
