@@ -1309,12 +1309,13 @@ struct ServerOpts {
     /// the 8% measured on an aarch64 VM did not show there. See
     /// `shard_uring` for what each costs elsewhere.
     uring_shared_sock: bool,
-    /// `--hold-trains N`, `--hold-kb N` (default [`DEFAULT_HOLD`]): how many
-    /// trains, for different viewers, or kB of them a shard may build before
-    /// it sends them, back to back (`fanout/held.rs` says what that is good
-    /// for). server-uring then also makes one `io_uring_enter` for them all.
+    /// `--hold-trains N`, `--hold-kb N`, `--hold-pkts N` (default
+    /// [`DEFAULT_HOLD`]): how many trains, for different viewers, or kB of
+    /// them a shard may build before it sends them, back to back
+    /// (`fanout/held.rs` says what that is good for), and of how many
+    /// datagrams a train that waits may be. server-uring then also makes one `io_uring_enter` for them all.
     /// `--hold-trains 1` sends every train as soon as it is built. The older
-    /// `--uring-batch-kb N` sets the kB alone, for both servers.
+    /// `--uring-batch-kb N` limits the kB alone, for both servers.
     hold: Hold,
     /// `--uring-arena-kb N` (server-uring; default 256, the ring's own):
     /// the ring's send memory, the upper bound on what can be queued
@@ -1409,32 +1410,37 @@ fn default_join_workers(shards: usize) -> usize {
 /// `--shard-mode` when the option is not given.
 const DEFAULT_SHARD_MODE: &str = "split";
 
-/// `--hold-trains` and `--hold-kb` when the options are not given: up to 32
-/// trains or 16 kB, on Linux.
+/// `--hold-trains`, `--hold-kb` and `--hold-pkts` when the options are not
+/// given: on Linux up to 32 trains or 8 kB, of one datagram each.
 ///
 /// Many viewers of small frames, audio, gain from it. Measured between two
-/// machines with virtio cards (8 shards, a datagram of 160 bytes to every
-/// viewer each 20 ms; CPU of the whole server machine with its interrupts,
-/// 3 to 9 interleaved pairs, 95% intervals):
+/// machines with virtio cards (8 shards, a frame to every viewer each 20 ms;
+/// CPU of the whole server machine with its interrupts, against
+/// `--hold-trains 1`, 6 interleaved pairs, 95% intervals):
 ///
 /// ```text
-/// viewers                          128            512          1,280
-/// server-mio, CPU         -3.8% +- 0.5    -11% +- 4.7    -10% +- 7.8
-/// server-uring, CPU       -4.6% +- 3.0    -15% +- 7.6    -26% +- 6.1
+///                             server-mio         server-uring
+/// 128 viewers, 160 bytes      -4.1% +- 2.2      -7.7% +- 4.1
+/// 512 viewers, 160 bytes     -13.6% +- 3.6     -18.9% +- 3.5
+/// 1,280 viewers, 160 bytes   -17.1% +- 3.7     -28.6% +- 1.9
+/// 512 viewers, 1,398 bytes    -7.5% +- 2.1     -14.0% +- 1.9
 /// ```
 ///
-/// The last viewer of a frame got it up to 0.7 ms sooner (server-uring,
-/// 1,280 viewers), the first up to 0.1 ms later, at the median. One viewer
-/// alone: no difference. More than 32 trains gained nothing more.
+/// The last viewer of a frame got it sooner (0.20 and 0.67 ms with 1,280
+/// viewers), the first up to 0.02 ms later, at the median; p99 over all
+/// viewers was no later in any case. One viewer alone: no difference. More
+/// than 32 trains gained nothing more.
 ///
-/// The 16 kB leave a video frame's train (22 kB at 4 Mbit/s) as it was: sent
-/// at once. Holding six of those (`--hold-kb 128`) did nothing for 128
-/// viewers, and 1 MB made every one of them wait 0.1 ms longer. For more
-/// viewers of video, larger limits have looked better in short trials, with
-/// more datagrams lost at the receivers; that has not been settled.
+/// Trains of several datagrams, video, leave at once. Held (`--hold-pkts 64
+/// --hold-kb N`, N from 8 to 256, 512 and 1,280 viewers), they took
+/// server-mio between 6% less and 5% more CPU, never clear of the noise. With
+/// 48 kB they saved server-uring 13% to 15%, but came later: 0.06 +- 0.04 ms
+/// for 512 viewers of 4 Mbit/s, 0.17 +- 0.11 ms for 1,280 of 3 Mbit/s, at the
+/// median. An option where CPU matters more than a tenth of a millisecond.
 ///
 /// Other platforms are not measured and hold nothing.
-const DEFAULT_HOLD: Hold = if cfg!(target_os = "linux") { Hold { trains: 32, bytes: 16 << 10 } } else { Hold::NONE };
+const DEFAULT_HOLD: Hold =
+    if cfg!(target_os = "linux") { Hold { trains: 32, bytes: 8 << 10, pkts: 1 } } else { Hold::NONE };
 
 /// Packets one flush may send after a batch or feedback, and from the
 /// timer sweep. With `--continue-capped 1` a flush that stops at its cap
@@ -2146,12 +2152,13 @@ impl RingFlusher {
         self.count_sent(ring);
     }
 
-    /// `len` bytes were queued: submit them if no more may wait.
+    /// A train of `len` bytes, `n_pkts` datagrams, was queued: submit what is
+    /// queued if no more may wait.
     #[inline]
-    fn queued(&mut self, ring: &mut uring::Ring, len: usize) {
+    fn queued(&mut self, ring: &mut uring::Ring, len: usize, n_pkts: usize) {
         self.queued.trains += 1;
         self.queued.bytes += len;
-        if self.queued.trains >= self.hold.trains || self.queued.bytes >= self.hold.bytes {
+        if self.hold.is_reached(self.queued.trains, self.queued.bytes, n_pkts) {
             self.submit(ring);
         }
     }
@@ -2235,7 +2242,7 @@ impl RingFlusher {
                 if queued.is_ok() {
                     tot_pkts += pkts as u64;
                     tot_bytes += pos as u64;
-                    self.queued(ring, pos);
+                    self.queued(ring, pos, pkts);
                 } else {
                     self.no_room += 1;
                 }
@@ -2251,7 +2258,7 @@ impl RingFlusher {
             Some(mut buf) => {
                 buf[..bytes.len()].copy_from_slice(bytes);
                 let _ = buf.commit(bytes.len());
-                self.queued(ring, bytes.len());
+                self.queued(ring, bytes.len(), 1);
             }
             None => self.no_room += 1,
         }
@@ -2889,16 +2896,17 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
     ing.out
 }
 
-/// `--hold-trains` and `--hold-kb`, or the older `--uring-batch-kb N` (bytes
-/// only; 0: every train by itself).
+/// `--hold-trains`, `--hold-kb` and `--hold-pkts`, or the older
+/// `--uring-batch-kb N` (bytes only; 0: every train by itself).
 fn parse_hold(args: &[String]) -> Hold {
     match arg_u64(args, "--uring-batch-kb", u64::MAX) as usize {
         usize::MAX => Hold {
             trains: (arg_u64(args, "--hold-trains", DEFAULT_HOLD.trains as u64) as usize).max(1),
             bytes: (arg_u64(args, "--hold-kb", DEFAULT_HOLD.bytes as u64 >> 10) as usize) << 10,
+            pkts: arg_u64(args, "--hold-pkts", DEFAULT_HOLD.pkts as u64) as usize,
         },
         0 => Hold::NONE,
-        kb => Hold { trains: usize::MAX, bytes: kb << 10 },
+        kb => Hold { trains: usize::MAX, bytes: kb << 10, pkts: usize::MAX },
     }
 }
 
@@ -3464,7 +3472,7 @@ pub(crate) mod tests {
             serve: Some(ServeClock { born_us: 0, left: AtomicU32::new(n) }),
         });
         let mut st = ShardState::new(parse_aud_groups("127.0.0.1:9:2:2:80", 1, 0), &parse_server_opts(&argv("--contribs 1".into()), "split").0);
-        for (hold, waits) in [(Hold { trains: 32, bytes: 1 << 20 }, true), (Hold::NONE, false)] {
+        for (hold, waits) in [(Hold { trains: 32, bytes: 1 << 20, pkts: usize::MAX }, true), (Hold::NONE, false)] {
             let mut rf = RingFlusher::new(hold, 0, Instant::now());
             // The first batch is for this shard's two viewers only, the second
             // also for two of another shard, who have not had it yet.
@@ -4276,7 +4284,7 @@ pub(crate) mod tests {
     #[test]
     fn server_uring_that_holds_trains_makes_one_syscall_per_turn() {
         let lab = Lab { viewers: 16, shards: 2, ..Lab::default() };
-        for hold in ["", "--uring-batch-kb 256"] {
+        for hold in ["--hold-trains 64 --hold-kb 256 --hold-pkts 64", "--uring-batch-kb 256"] {
             let out = run_lab(&lab, run_server_uring, hold);
             assert_delivered(&out, &lab);
             if uring_datapath() == "io_uring" {
@@ -4296,7 +4304,7 @@ pub(crate) mod tests {
     fn servers_deliver_with_and_without_held_trains() {
         let lab = Lab { viewers: 48, shards: 1, ..Lab::default() };
         for server in [run_server_mio as fn(&[String]) -> String, run_server_uring] {
-            for hold in ["--hold-trains 1", "--hold-trains 5 --hold-kb 16", ""] {
+            for hold in ["--hold-trains 1", "--hold-trains 5 --hold-kb 16 --hold-pkts 64", ""] {
                 let out = run_lab(&lab, server, hold);
                 assert_delivered(&out, &lab);
                 assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{hold}: {}", out.server);
@@ -4399,15 +4407,16 @@ pub(crate) mod tests {
         };
         assert_eq!(reference.len(), 100, "the reference sends every unit once");
 
-        let all = Hold { trains: usize::MAX, bytes: usize::MAX };
+        let all = Hold { trains: usize::MAX, bytes: usize::MAX, pkts: usize::MAX };
         for (shared, gso, arena, hold) in [
             (false, true, 256usize << 10, all),
             (true, true, 256 << 10, all),
             (false, false, 256 << 10, all),
             (true, true, 64 << 10, all),
             (false, true, 50_000, all),
-            (true, true, 256 << 10, Hold { trains: 3, bytes: 256 << 10 }),
-            (false, true, 256 << 10, Hold { trains: 32, bytes: 5_000 }),
+            (true, true, 256 << 10, Hold { trains: 3, bytes: 256 << 10, pkts: usize::MAX }),
+            (false, true, 256 << 10, Hold { trains: 32, bytes: 5_000, pkts: usize::MAX }),
+            (true, true, 256 << 10, Hold { trains: 32, bytes: 256 << 10, pkts: 1 }),
             (false, true, 256 << 10, Hold::NONE),
             (true, false, 256 << 10, Hold::NONE),
         ] {

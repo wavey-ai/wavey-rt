@@ -25,18 +25,28 @@ use super::{send_fd_gso, MAX_DATAGRAM_LEN, MAX_GSO_BYTES};
 use std::io;
 use std::os::fd::RawFd;
 
-/// How much a shard may build before it sends: whichever is reached first.
+/// What a shard may build before it sends.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Hold {
     /// 1: every train leaves as soon as it is built.
     pub(crate) trains: usize,
     pub(crate) bytes: usize,
+    /// A train of more datagrams than this does not wait, and takes along
+    /// what does.
+    pub(crate) pkts: usize,
 }
 
 impl Hold {
-    pub(crate) const NONE: Hold = Hold { trains: 1, bytes: 0 };
+    pub(crate) const NONE: Hold = Hold { trains: 1, bytes: 0, pkts: 0 };
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) const EMPTY: Hold = Hold { trains: 0, bytes: 0 };
+    pub(crate) const EMPTY: Hold = Hold { trains: 0, bytes: 0, pkts: 0 };
+
+    /// Whether `trains` with `bytes` in all, the last of them of `n_pkts`
+    /// datagrams, are to be sent now.
+    #[inline]
+    pub(crate) fn is_reached(&self, trains: usize, bytes: usize, n_pkts: usize) -> bool {
+        trains >= self.trains || bytes >= self.bytes || n_pkts > self.pkts
+    }
 }
 
 struct Train {
@@ -102,7 +112,7 @@ impl HeldTrains {
         if self.hold.trains > 1 {
             self.held.push(Train { fd, off: self.base, len, seg_len, n_pkts });
             self.base = end;
-            if self.held.len() >= self.hold.trains || self.base >= self.hold.bytes {
+            if self.hold.is_reached(self.held.len(), self.base, n_pkts) {
                 self.release();
             }
         } else {
@@ -201,11 +211,11 @@ mod tests {
             let mut sends = 0;
             for hold in [
                 Hold::NONE,
-                Hold { trains: 2, bytes: 1 << 20 },
-                Hold { trains: 7, bytes: 1 << 20 },
-                Hold { trains: 4096, bytes: 1 << 20 },
-                Hold { trains: 4096, bytes: 1 },
-                Hold { trains: 4096, bytes: 9_000 },
+                Hold { trains: 2, bytes: 1 << 20, pkts: usize::MAX },
+                Hold { trains: 7, bytes: 1 << 20, pkts: usize::MAX },
+                Hold { trains: 4096, bytes: 1 << 20, pkts: usize::MAX },
+                Hold { trains: 4096, bytes: 1, pkts: usize::MAX },
+                Hold { trains: 4096, bytes: 9_000, pkts: usize::MAX },
             ] {
                 let mut f = GsoFlusher::holding(hold);
                 let ends: Vec<_> = (0..VIEWERS).map(|_| pair()).collect();
@@ -214,7 +224,7 @@ mod tests {
                     sent.push(f.flush_fd(&mut session(v), 1_000, tx.as_raw_fd(), use_gso, 64));
                     assert!(f.out.is_empty() || (f.out.held.len() < hold.trains && f.out.base < hold.bytes), "{hold:?}");
                 }
-                if hold == (Hold { trains: 4096, bytes: 1 << 20 }) {
+                if hold == (Hold { trains: 4096, bytes: 1 << 20, pkts: usize::MAX }) {
                     ends.iter().for_each(|(_, rx)| assert_none(rx));
                     assert_eq!(f.out.sends, 0, "all wait");
                 }
@@ -240,7 +250,7 @@ mod tests {
     /// and holds up nobody else's.
     #[test]
     fn a_refused_train_does_not_stop_the_others() {
-        let mut f = GsoFlusher::holding(Hold { trains: 4096, bytes: 1 << 20 });
+        let mut f = GsoFlusher::holding(Hold { trains: 4096, bytes: 1 << 20, pkts: usize::MAX });
         let nowhere = UdpSocket::bind("127.0.0.1:0").unwrap();
         let ends = [pair(), pair()];
         let (n0, _) = f.flush_fd(&mut session(0), 1_000, ends[0].0.as_raw_fd(), true, 64);
@@ -255,14 +265,39 @@ mod tests {
         take(&ends[1].1, n1 as usize);
     }
 
+    /// Trains of one datagram wait, for each other or for one of several
+    /// datagrams, which leaves at once and behind them.
+    #[test]
+    fn a_train_of_several_datagrams_does_not_wait() {
+        let mut f = GsoFlusher::holding(Hold { trains: 32, bytes: 1 << 20, pkts: 1 });
+        let (tx, rx) = pair();
+        let push = |f: &mut GsoFlusher, byte: u8, n: usize| {
+            for i in 0..n {
+                f.out.slot(i * 100)[..100].fill(byte);
+            }
+            f.out.push(tx.as_raw_fd(), n * 100, 100, n, 0).unwrap();
+        };
+        push(&mut f, 1, 1);
+        push(&mut f, 2, 1);
+        assert_none(&rx);
+        push(&mut f, 3, 2);
+        assert!(f.out.is_empty());
+        assert_eq!(take(&rx, 4).iter().map(|d| d[0]).collect::<Vec<_>>(), [1, 2, 3, 3]);
+        push(&mut f, 4, 1);
+        assert_none(&rx);
+        f.out.release();
+        assert_eq!(take(&rx, 1), [vec![4u8; 100]]);
+    }
+
     #[test]
     fn the_options_name_the_limits() {
         let hold = |s: &str| parse_hold(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>());
         assert_eq!(hold(""), DEFAULT_HOLD);
         assert_eq!(hold("--hold-trains 1").trains, 1);
         assert_eq!(hold("--hold-trains 0").trains, 1);
-        assert_eq!(hold("--hold-trains 8 --hold-kb 64"), Hold { trains: 8, bytes: 64 << 10 });
+        assert_eq!(hold("--hold-trains 8 --hold-kb 64"), Hold { trains: 8, bytes: 64 << 10, ..DEFAULT_HOLD });
+        assert_eq!(hold("--hold-pkts 64"), Hold { pkts: 64, ..DEFAULT_HOLD });
         assert_eq!(hold("--uring-batch-kb 0"), Hold::NONE);
-        assert_eq!(hold("--uring-batch-kb 256"), Hold { trains: usize::MAX, bytes: 256 << 10 });
+        assert_eq!(hold("--uring-batch-kb 256"), Hold { trains: usize::MAX, bytes: 256 << 10, pkts: usize::MAX });
     }
 }
