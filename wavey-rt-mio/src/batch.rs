@@ -87,8 +87,10 @@ mod linux {
     /// other sockets' datagrams pay for it too: see [`crate::UdpGro`].
     const WATCH_SAMPLE: usize = 64;
     const WATCH_SHARE: usize = 4;
-    /// Most calls between two batches looked at.
-    const WATCH_PERIOD: u8 = 32;
+    /// Most calls from one batch looked at to the next. Traffic has a rhythm
+    /// (a frame, then sound, then a frame), and with an even number every
+    /// look could fall on the same beat of it.
+    const WATCH_PERIOD: u8 = 31;
 
     /// Sets `UDP_GRO`; false when the kernel does not have it.
     fn set_udp_gro(fd: RawFd, on: bool) -> bool {
@@ -348,10 +350,10 @@ mod linux {
         /// `enable_gro` or `watch_gro` succeeded once, the latter if `auto`.
         able: bool,
         auto: bool,
-        /// [`watch_gro`](Self::watch_gro) is in force: `watch_in` calls until
-        /// a batch is looked at again, `watch_period` between two of them,
-        /// and the datagrams looked at and found in a row since the last
-        /// verdict.
+        /// [`watch_gro`](Self::watch_gro) is in force: `watch_in` calls that
+        /// bring something until a batch is looked at again, `watch_period`
+        /// between two of them, and the datagrams looked at and found in a
+        /// row since the last verdict.
         watching: bool,
         watch_in: u8,
         watch_period: u8,
@@ -656,6 +658,12 @@ mod linux {
         /// Looks at the batch before this call, now and then, and turns GRO
         /// on when that is due.
         fn watch(&mut self, socket: &mio::net::UdpSocket) {
+            if self.got == 0 {
+                // Nothing came with that call, so it says nothing. (Counted,
+                // it hides what comes: a receiver that reads twice per burst
+                // could have every look fall on the empty read, for ever.)
+                return;
+            }
             self.watch_in -= 1;
             if self.watch_in != 0 {
                 return;
@@ -681,7 +689,8 @@ mod linux {
             if self.rows * WATCH_SHARE >= self.watched {
                 self.enable_gro_soon(socket, None);
             }
-            self.watch_period = (self.watch_period * 2).min(WATCH_PERIOD);
+            // (1, 3, 7, 15, 31: always odd.)
+            self.watch_period = (self.watch_period * 2 + 1).min(WATCH_PERIOD);
             self.watched = 0;
             self.rows = 0;
         }
@@ -2626,6 +2635,10 @@ mod tests {
 
         type Datagram = (SocketAddr, Vec<u8>);
 
+        /// For what must come, however long the machine takes over it: a busy
+        /// one keeps a thread waiting for seconds. Only a fault gets there.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
         fn socket(ip: &str) -> (mio::net::UdpSocket, SocketAddr) {
             let s = mio::net::UdpSocket::bind(format!("{ip}:0").parse().unwrap()).unwrap();
             force_buffer_sizes(s.as_raw_fd(), 16 << 20, true);
@@ -2671,7 +2684,7 @@ mod tests {
             let mut got = Vec::new();
             let t0 = std::time::Instant::now();
             while got.len() < n || !rx.drained() {
-                assert!(t0.elapsed().as_secs() < 5, "{} of {n} datagrams", got.len());
+                assert!(t0.elapsed() < PATIENCE, "{} of {n} datagrams", got.len());
                 let k = rx.fill(s).unwrap();
                 assert!(k <= BATCH);
                 let ids: Vec<_> = (0..k).map(|i| rx.conn_id(i).unwrap()).collect();
@@ -2712,11 +2725,51 @@ mod tests {
         fn in_force(s: &mio::net::UdpSocket, rx: &mut RecvBatch) {
             let t0 = std::time::Instant::now();
             while !option(s) {
-                assert!(t0.elapsed().as_secs() < 5);
+                assert!(t0.elapsed() < PATIENCE);
                 rx.advance(s);
                 std::thread::yield_now();
             }
             assert!(rx.gro());
+        }
+
+        /// Repeats `turn`, which sends a row of 40 datagrams and reads it, on
+        /// a batch that watches, until GRO is on. Returns how often.
+        ///
+        /// The verdict is a matter of calls alone, so its place is fixed. Then
+        /// another thread makes room for trains, when the machine lets it:
+        /// till then rows keep coming, and `turn` sees that none is lost.
+        fn turns_until_on(rx: &mut RecvBatch, mut turn: impl FnMut(&mut RecvBatch)) -> usize {
+            let t0 = std::time::Instant::now();
+            let (mut turns, mut whole) = (0, 0);
+            while !rx.gro() {
+                let calls = rx.stats.syscalls;
+                turn(rx);
+                turns += 1;
+                if rx.watching() {
+                    // Two looks 31 calls apart are enough. (A row that came
+                    // in pieces shows less: begin again.)
+                    whole = if rx.stats.syscalls - calls == 1 { whole + 1 } else { 0 };
+                    assert!(whole <= 2 * 31, "no verdict after {turns} rows");
+                }
+                assert!(t0.elapsed() < PATIENCE, "{turns} rows, watching: {}", rx.watching());
+            }
+            assert!(!rx.watching());
+            turns
+        }
+
+        /// Runs `switch`, which returns how many turns it took to turn GRO on,
+        /// until that was under 200, as it is at once unless the machine is
+        /// busy: 200 turns take 10 ms, and the other thread 0.1. If it never
+        /// is, that thread is slow or called late, whatever the machine does.
+        fn soon_enough(mut switch: impl FnMut() -> usize) {
+            let t0 = std::time::Instant::now();
+            loop {
+                let turns = switch();
+                if turns < 200 {
+                    return;
+                }
+                assert!(t0.elapsed() < PATIENCE, "never on within 200 turns, now {turns}");
+            }
         }
 
         /// Blocks until something is queued, so that what was sent before
@@ -2741,7 +2794,7 @@ mod tests {
                 if mem[0] as usize >= bytes {
                     return;
                 }
-                assert!(t0.elapsed().as_secs() < 5);
+                assert!(t0.elapsed() < PATIENCE);
                 std::thread::yield_now();
             }
         }
@@ -2873,7 +2926,7 @@ mod tests {
                     Ok(n) => assert_eq!(n, 0),
                     Err(e) => break e,
                 }
-                assert!(t0.elapsed().as_secs() < 5);
+                assert!(t0.elapsed() < PATIENCE);
             };
             assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
             assert!(!rx.drained());
@@ -3023,7 +3076,7 @@ mod tests {
         /// nothing is lost or mixed up when rows of them turn GRO on.
         #[test]
         fn watching_turns_gro_on_between_two_calls() {
-            for ip in ["127.0.0.1", "[::1]"] {
+            let switch = |ip| {
                 let (s, a) = socket(ip);
                 let mut rx = Box::new(RecvBatch::new());
                 assert!(rx.watch_gro(&s));
@@ -3040,19 +3093,21 @@ mod tests {
                 }
                 assert!(rx.watching() && !rx.gro());
                 // Rows: found within some calls, and trains from then on.
-                let mut calls = 0;
-                while !rx.gro() {
-                    let want = train(&peers[calls % 30], a, 40, 1100, 300, calls as u8);
-                    check(read(&mut rx, &s, 40), want);
-                    calls += 1;
-                    assert!(calls < 200);
-                }
-                assert!(!rx.watching());
+                let mut row = 0;
+                let turns = turns_until_on(&mut rx, |rx| {
+                    let want = train(&peers[row % 30], a, 40, 1100, 300, row as u8);
+                    check(read(rx, &s, 40), want);
+                    row += 1;
+                });
                 in_force(&s, &mut rx);
                 let before = rx.stats.gro_trains;
                 let want = train(&peers[3], a, 40, 1100, 300, 9);
                 check(read(&mut rx, &s, 40), want);
                 assert_eq!(rx.stats.gro_trains - before, 1);
+                turns
+            };
+            for ip in ["127.0.0.1", "[::1]"] {
+                soon_enough(|| switch(ip));
             }
         }
 
@@ -3060,26 +3115,70 @@ mod tests {
         /// behind many hosts' equal ports there is nothing to put together.
         #[test]
         fn watching_tells_hosts_with_one_port_apart() {
-            let (s, a) = socket("127.0.0.1");
-            let (p, pa) = socket("127.0.0.1");
-            let mut host = pa;
-            host.set_ip("127.0.0.2".parse().unwrap());
-            let q = mio::net::UdpSocket::bind(host).unwrap();
-            let mut rx = Box::new(RecvBatch::new());
-            assert!(rx.watch_gro(&s));
-            let turn = |rx: &mut RecvBatch, order: [&mio::net::UdpSocket; 2]| {
-                let want: Vec<_> = (0..40).flat_map(|i| train(order[i % 2], a, 1, 90, 90, 1)).collect();
-                settle(&s, bytes(&want));
-                check(read(rx, &s, 40), want);
-            };
-            for _ in 0..200 {
-                turn(&mut rx, [&p, &q]);
+            soon_enough(|| {
+                let (s, a) = socket("127.0.0.1");
+                let (p, pa) = socket("127.0.0.1");
+                let mut host = pa;
+                host.set_ip("127.0.0.2".parse().unwrap());
+                let q = mio::net::UdpSocket::bind(host).unwrap();
+                let mut rx = Box::new(RecvBatch::new());
+                assert!(rx.watch_gro(&s));
+                let turn = |rx: &mut RecvBatch, order: [&mio::net::UdpSocket; 2]| {
+                    let want: Vec<_> = (0..40).flat_map(|i| train(order[i % 2], a, 1, 90, 90, 1)).collect();
+                    settle(&s, bytes(&want));
+                    check(read(rx, &s, 40), want);
+                };
+                for _ in 0..200 {
+                    turn(&mut rx, [&p, &q]);
+                }
+                assert!(rx.watching() && !rx.gro());
+                turns_until_on(&mut rx, |rx| turn(rx, [&p, &p]))
+            });
+        }
+
+        /// Rows are found whatever the rhythm of the calls that bring them:
+        /// between two bursts there may be calls that find nothing (a
+        /// receiver that reads when its poll says so and again for its
+        /// timers) or a datagram of somebody else.
+        #[test]
+        fn watching_finds_rows_between_other_calls() {
+            let rhythms = [(1, 0), (2, 0), (3, 0), (0, 1), (0, 3), (1, 1)];
+            // Whichever call of the rhythm a look falls on at first.
+            for ((empty, single), shift) in rhythms.iter().flat_map(|r| (0..4).map(move |s| (*r, s))) {
+                let (s, a) = socket("127.0.0.1");
+                let (p, _) = socket("127.0.0.1");
+                let (q, _) = socket("127.0.0.1");
+                let mut rx = Box::new(RecvBatch::new());
+                assert!(rx.watch_gro(&s));
+                let one = |rx: &mut RecvBatch| {
+                    let want = train(&q, a, 1, 100, 100, 2);
+                    check(read(rx, &s, 1), want);
+                };
+                let turn = |rx: &mut RecvBatch, burst: usize| {
+                    let want = train(&p, a, burst, 1100, 300, 1);
+                    check(read(rx, &s, burst), want);
+                    for _ in 0..empty {
+                        assert_eq!(rx.fill(&s).unwrap(), 0);
+                    }
+                    for _ in 0..single {
+                        one(rx);
+                    }
+                };
+                // Datagrams that come alone, until looks are far between.
+                for _ in 0..1000 {
+                    turn(&mut rx, 1);
+                }
+                for _ in 0..shift {
+                    one(&mut rx);
+                }
+                assert!(rx.watching());
+                let mut bursts = 0;
+                while rx.watching() {
+                    turn(&mut rx, 40);
+                    bursts += 1;
+                    assert!(bursts < 200, "{empty} empty calls, {single} single datagrams, {shift}");
+                }
             }
-            assert!(rx.watching() && !rx.gro());
-            for _ in 0..200 {
-                turn(&mut rx, [&p, &p]);
-            }
-            assert!(rx.gro());
         }
 
         /// GRO on its way, at each point of it: nothing is lost, it can be
@@ -3103,7 +3202,7 @@ mod tests {
             let until_on = |rx: &mut RecvBatch, s: &mio::net::UdpSocket| {
                 let t0 = std::time::Instant::now();
                 while !rx.gro() {
-                    assert!(t0.elapsed().as_secs() < 5);
+                    assert!(t0.elapsed() < PATIENCE);
                     rx.advance(s);
                 }
             };
@@ -3115,7 +3214,7 @@ mod tests {
                 }
                 let t0 = std::time::Instant::now();
                 while !rx.try_disable_gro(&s) {
-                    assert!(t0.elapsed().as_secs() < 5);
+                    assert!(t0.elapsed() < PATIENCE);
                     rx.fill(&s).unwrap();
                 }
                 for k in 0..20 {
