@@ -1624,11 +1624,11 @@ pub struct WaitStats {
 /// Waits on a [`Poll`](crate::Poll) for readiness or a deadline with **one
 /// system call** and reports which tokens fired.
 ///
-/// `Poll::poll` rounds waits up to a millisecond on Linux, and
-/// [`poll_deadline`](crate::poll_deadline) works around that with `ppoll`
-/// followed by a zero-timeout `epoll_wait` to collect the events. `Waiter`
-/// calls `epoll_pwait2` (nanosecond timeout, Linux 5.11+) instead, and falls
-/// back to those two where that call is missing.
+/// `Poll::poll` rounds waits up to a millisecond on Linux. `Waiter` calls
+/// `epoll_pwait2` (nanosecond timeout, Linux 5.11+), as
+/// [`poll_deadline`](crate::poll_deadline) does. Where that is missing, both
+/// wait with `ppoll` and collect the events with an `epoll_wait` that does
+/// not wait.
 ///
 /// Pair it with [`Engine::observe`](crate::Engine::observe) so the engine
 /// reads its socket only after the kernel reported it readable.

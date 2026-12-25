@@ -62,13 +62,10 @@ use wavey_rt_core::{
 const RECLAIM_WAITS_US: u64 = 1_000_000;
 
 /// Wait for readiness or a pacing deadline. On Linux, [`Poll::poll`] rounds
-/// positive waits up to a millisecond; this does not (nor does [`Waiter`],
-/// which needs one system call for it where this needs two).
+/// positive waits up to a millisecond; this does not. It is one system call,
+/// `epoll_pwait2` (two where that is missing, see [`Waiter`]).
 pub fn poll_deadline(poll: &mut Poll, events: &mut Events, wait: Duration) -> io::Result<()> {
-    #[cfg(all(any(target_os = "linux", target_os = "android"), not(wavey_rt_scan)))]
-    return events.collect_in_two(poll.handle(), Some(wait)).1;
-    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(wavey_rt_scan))))]
-    poll.poll(events, Some(wait))
+    events.collect(poll.handle(), Some(wait)).1
 }
 
 /// Default UDP socket buffer size (32 MiB to match transport-bench high-rate 4K).

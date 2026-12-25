@@ -198,14 +198,6 @@ impl Events {
     ) -> (u32, io::Result<()>) {
         imp::wait_exactly(poll, &mut self.0, timeout)
     }
-    #[cfg(all(any(target_os = "linux", target_os = "android"), not(wavey_rt_scan)))]
-    pub(crate) fn collect_in_two(
-        &mut self,
-        poll: PollRef<'_>,
-        timeout: Option<Duration>,
-    ) -> (u32, io::Result<()>) {
-        imp::wait_in_two(poll, &mut self.0, timeout)
-    }
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = Event> + '_ {
         self.0.iter().map(|event| {
