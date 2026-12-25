@@ -16,6 +16,7 @@
 //!            batch=N      drain with recv_batch_with(N) instead of recv_packet_with
 //!            seed=N       other losses (thin grid only)
 //!            feedback=on-change  the receiver reports on change only
+//!            link=N       a link of N Mbit/s on the way to the receiver (thin grid only)
 //! ```
 
 #[path = "../tests/support/wiresim.rs"]
@@ -82,6 +83,7 @@ fn main() {
     };
     // Another draw of the losses (thin grid).
     let seed: u64 = args.iter().find_map(|a| a.strip_prefix("seed=")?.parse().ok()).unwrap_or(0);
+    let link_mbps: f64 = args.iter().find_map(|a| a.strip_prefix("link=")?.parse().ok()).unwrap_or(0.0);
     // Cases that overflow the sender ring panic by design; report, don't spam.
     std::panic::set_hook(Box::new(|_| {}));
 
@@ -145,6 +147,7 @@ fn main() {
                                             mode,
                                             secs: 20,
                                             fps,
+                                            link_mbps,
                                             drain,
                                             feedback,
                                             ..SimCase::new(rtt, latency.max(6), loss, rate)

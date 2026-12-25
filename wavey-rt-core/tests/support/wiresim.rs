@@ -64,6 +64,9 @@ pub struct SimCase {
     pub feedback: FeedbackMode,
     /// Frames per second.
     pub fps: u64,
+    /// The narrowest link on the way to the receiver (Mbit/s, 0 for none):
+    /// the packets of a frame leave it one after the other.
+    pub link_mbps: f64,
 }
 
 impl SimCase {
@@ -86,6 +89,7 @@ impl SimCase {
             limits: SessionLimits::default(),
             feedback: FeedbackMode::Steady,
             fps: 24,
+            link_mbps: 0.0,
         }
     }
 }
@@ -287,6 +291,7 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         .map(|i| ((i * 37 + i / 7) % 251) as u8)
         .collect();
     let mut last_seq = None;
+    let mut link_free_us = 0.0f64;
     let mut tx_buf = vec![0u8; MAX_DATAGRAM_LEN];
     let mut delivered = 0u64;
 
@@ -377,8 +382,13 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
                 } else {
                     0
                 };
+                let mut queued_us = 0;
+                if c.link_mbps > 0.0 {
+                    link_free_us = link_free_us.max(now_us as f64) + n as f64 * 8.0 / c.link_mbps;
+                    queued_us = link_free_us as u64 - now_us;
+                }
                 wire.push(InFlight {
-                    arrive_us: now_us + owd_us + jitter,
+                    arrive_us: now_us + owd_us + queued_us + jitter,
                     order,
                     to_rx: true,
                     data: tx_buf[..n].to_vec(),
