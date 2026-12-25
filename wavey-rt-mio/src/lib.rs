@@ -624,9 +624,12 @@ impl ShardGroup {
         let kernel = {
             use std::os::fd::AsRawFd;
             let fd = seats[0].as_ref().map(|s| s.socket.as_raw_fd()).unwrap_or(-1);
+            // One socket gets everything anyway (and may not have a steering
+            // group yet: a second socket on the port creates it).
             config.shard_kernel_steering
-                && batch::attach_conn_id_steering(fd, count as u32, HELLO_KEY_OFFSET as u32)
-                    .is_ok()
+                && (count == 1
+                    || batch::attach_conn_id_steering(fd, count as u32, HELLO_KEY_OFFSET as u32)
+                        .is_ok())
         };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let kernel = false;
@@ -916,11 +919,17 @@ fn open_socket(
     };
     let s2 = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     s2.set_nonblocking(true)?;
-    if reuse_port {
+    let share_port = || {
         #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
-        {
+        if reuse_port {
             let _ = s2.set_reuse_port(true);
         }
+    };
+    // With the option on, Linux may answer a bind to port 0 with a port that
+    // another sharing socket of the same user holds, and split its datagrams
+    // between the two. So a free port is asked for without it.
+    if bind_addr.port() != 0 {
+        share_port();
     }
     // With CAP_NET_ADMIN, Linux grants the full receive size whatever
     // rmem_max says (and the send size past wmem_max, only if the
@@ -979,6 +988,9 @@ fn open_socket(
         let _ = batch::set_busy_poll(s2.as_raw_fd(), config.busy_poll_us);
     }
     s2.bind(&bind_addr.into())?;
+    if bind_addr.port() == 0 {
+        share_port();
+    }
 
     // Linux reports twice the usable size (the other half is bookkeeping).
     let usable = |reported: io::Result<usize>| {
