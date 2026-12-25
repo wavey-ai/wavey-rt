@@ -210,6 +210,7 @@ mod arch {
     pub const SO_SNDBUF: c_int = 7;
     pub const SO_RCVBUF: c_int = 8;
     pub const SO_REUSEPORT: c_int = 15;
+    pub const SO_SNDBUFFORCE: c_int = 32;
 
     pub const MAP_ANONYMOUS: c_int = 0x20;
     #[cfg(not(target_arch = "powerpc64"))]
@@ -244,6 +245,7 @@ mod arch {
     pub const SO_SNDBUF: c_int = 0x1001;
     pub const SO_RCVBUF: c_int = 0x1002;
     pub const SO_REUSEPORT: c_int = 0x200;
+    pub const SO_SNDBUFFORCE: c_int = 31;
 
     pub const MAP_ANONYMOUS: c_int = 0x800;
     pub const MAP_NORESERVE: c_int = 0x400;
@@ -254,7 +256,6 @@ mod arch {
 pub use arch::*;
 
 pub const SO_NO_CHECK: c_int = 11;
-pub const SO_SNDBUFFORCE: c_int = 32;
 pub const SO_RCVBUFFORCE: c_int = 33;
 pub const SO_TIMESTAMPNS: c_int = 35;
 pub const SO_BUSY_POLL: c_int = 46;

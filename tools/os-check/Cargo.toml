@@ -22,11 +22,11 @@ publish = false
 wavey-rt-mio = { path = "../../wavey-rt-mio" }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
-mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
+mio = { version = "1.2", features = ["net", "os-poll", "os-ext"] }
 wavey-rt-core = { path = "../../wavey-rt-core" }

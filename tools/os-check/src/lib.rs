@@ -92,49 +92,16 @@ pub const fn pointee<T, F>(_: fn(*const T) -> *const F) -> usize {
     size_of::<F>()
 }
 
-/// The same name with the same value.
+/// The same name with the same value. (The `libc` crate had nine of them wrong
+/// for 64-bit MIPS up to 0.2.191; Cargo.toml asks for a later one.)
 macro_rules! constants {
     ($($(#[$cfg:meta])* $name:ident)*) => { $(
         $(#[$cfg])*
         const _: () = assert!(
-            ours::$name as i128 == theirs::$name as i128
-                || crate::theirs_is_wrong(stringify!($name), ours::$name as i128),
+            ours::$name as i128 == theirs::$name as i128,
             concat!("the value of ", stringify!($name))
         );
     )* };
-}
-
-/// `libc` 0.2.191 has these right for 32-bit MIPS (as in the kernel's
-/// `arch/mips/include/uapi/asm`), but gives 64-bit MIPS the numbers of the
-/// other architectures (its `new/linux_uapi/asm/mod.rs` and
-/// `new/glibc/sysdeps/unix/linux/mod.rs` list "mips" twice).
-const fn theirs_is_wrong(name: &str, ours: i128) -> bool {
-    let known: [(&str, i128); 8] = [
-        ("SOL_SOCKET", 0xffff),
-        ("SO_SNDBUF", 0x1001),
-        ("SO_RCVBUF", 0x1002),
-        ("SO_REUSEPORT", 0x200),
-        ("SO_REUSEADDR", 4),
-        ("SOCK_DGRAM", 1),
-        ("SOCK_NONBLOCK", 0x80),
-        ("SIGUSR1", 16),
-    ];
-    let mut i = 0;
-    while cfg!(target_arch = "mips64") && i < known.len() {
-        if equal(name.as_bytes(), known[i].0.as_bytes()) {
-            return ours == known[i].1;
-        }
-        i += 1;
-    }
-    false
-}
-
-const fn equal(a: &[u8], b: &[u8]) -> bool {
-    let mut i = 0;
-    while i < a.len() && i < b.len() && a[i] == b[i] {
-        i += 1;
-    }
-    i == a.len() && i == b.len()
 }
 
 /// The same name for the same size and alignment, with fields of the same
