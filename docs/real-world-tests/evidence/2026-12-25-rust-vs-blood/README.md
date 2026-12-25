@@ -114,8 +114,8 @@ to 35.0). The delays did change, for all three servers alike: the slowest 5% of 
 1.7 ms late with the lab's rule, and about 42 ms late with true losses, which is the time from one frame to the
 next. So the fan-out figures in the report, the delays above all, hold for the loss that there was, not for 5,
 10 or 15%. We have not repeated the other fan-out cases. The fan-out lab of 23 December set its loss in the same
-way ([`run_fanout_lab.py`](../../../../scripts/run_fanout_lab.py)), so its percentages are probably too high as
-well.
+way, so its percentages were too high as well. They have been corrected in the main README, and
+[`run_fanout_lab.py`](../../../../scripts/run_fanout_lab.py) now gives the rate alone.
 
 **The lab's driver has been changed** to lose packets one by one on the receiving machine, before they are
 joined, at the rate it states, and to count them. That version has passed a dry run on one machine, not a run
