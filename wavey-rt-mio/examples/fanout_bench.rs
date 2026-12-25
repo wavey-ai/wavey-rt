@@ -536,9 +536,9 @@ impl GsoFlusher {
     }
 
     /// Sends (or holds, see [`GsoFlusher::holding`]) what `sess` has for
-    /// this instant, at most `max_pkts` datagrams. Returns datagrams and
-    /// bytes; those of a held train count although the kernel may still
-    /// refuse it (`HeldTrains::refused`).
+    /// this instant, at most `max_pkts` datagrams, and stops at a train the
+    /// kernel refuses. Returns datagrams and bytes; those of a held train
+    /// count although the kernel may still refuse it (`HeldTrains::refused`).
     pub(crate) fn flush_fd(
         &mut self,
         sess: &mut Session,
@@ -551,15 +551,25 @@ impl GsoFlusher {
         let mut tot_bytes = 0u64;
         self.capped = false;
         if !use_gso || !cfg!(target_os = "linux") {
+            let asks = self.out.has_refused(fd);
             for _ in 0..max_pkts {
                 let Some((_, wlen)) = sess.poll_transmit(now_us, self.out.slot(0)) else {
+                    if asks && tot_pkts > 0 {
+                        self.out.forgive(fd);
+                    }
                     return (tot_pkts, tot_bytes);
                 };
-                if self.out.push(fd, wlen, 0, 1, 0).is_err() {
+                if self.out.push_datagram(fd, wlen, !asks).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += 1;
                 tot_bytes += wlen as u64;
+                if !asks && self.out.has_refused(fd) {
+                    return (tot_pkts, tot_bytes);
+                }
+            }
+            if asks {
+                self.out.forgive(fd);
             }
             self.capped = max_pkts > 0;
             return (tot_pkts, tot_bytes);
@@ -1313,7 +1323,8 @@ struct ServerOpts {
     /// [`DEFAULT_HOLD`]): how many trains, for different viewers, or kB of
     /// them a shard may build before it sends them, back to back
     /// (`fanout/held.rs` says what that is good for), and of how many
-    /// datagrams a train that waits may be. server-uring then also makes one `io_uring_enter` for them all.
+    /// datagrams a train that waits may be. server-uring then also makes one
+    /// `io_uring_enter` for them all.
     /// `--hold-trains 1` sends every train as soon as it is built. The older
     /// `--uring-batch-kb N` limits the kB alone, for both servers.
     hold: Hold,
@@ -1415,21 +1426,28 @@ const DEFAULT_SHARD_MODE: &str = "split";
 ///
 /// Many viewers of small frames, audio, gain from it. Measured between two
 /// machines with virtio cards (8 shards, a frame to every viewer each 20 ms;
-/// CPU of the whole server machine with its interrupts, against
-/// `--hold-trains 1`, 6 interleaved pairs, 95% intervals):
+/// CPU of the whole server machine with its interrupts, against the server
+/// that sent every train as built, 6 to 18 interleaved pairs, 95% intervals):
 ///
 /// ```text
 ///                             server-mio         server-uring
-/// 128 viewers, 160 bytes      -4.1% +- 2.2      -7.7% +- 4.1
-/// 512 viewers, 160 bytes     -13.6% +- 3.6     -18.9% +- 3.5
-/// 1,280 viewers, 160 bytes   -17.1% +- 3.7     -28.6% +- 1.9
+/// 128 viewers, 160 bytes      -2.6% +- 1.1      -7.9% +- 3.1
+/// 512 viewers, 160 bytes     -10.5% +- 2.3     -16.5% +- 1.4
+/// 1,280 viewers, 160 bytes   -17.1% +- 2.0     -24.3% +- 2.8
 /// 512 viewers, 1,398 bytes    -7.5% +- 2.1     -14.0% +- 1.9
 /// ```
 ///
-/// The last viewer of a frame got it sooner (0.20 and 0.67 ms with 1,280
-/// viewers), the first up to 0.02 ms later, at the median; p99 over all
-/// viewers was no later in any case. One viewer alone: no difference. More
-/// than 32 trains gained nothing more.
+/// Over all viewers no case was later at the median, p95 or p99; with 1,280
+/// the last viewer of a frame got it 0.24 and 0.64 ms sooner (median). The
+/// first viewer pays for that: 0.02 ms at the median, and at p95 0.12 +-
+/// 0.04 ms (server-mio) and 0.17 +- 0.04 ms (server-uring) with 1,280
+/// viewers, 0.07 +- 0.02 ms with 512 on server-uring, nothing in the other
+/// cases. One viewer alone: no difference. More than 32 trains gained
+/// nothing more.
+///
+/// With `--gso 0` every datagram is a train of one, so those of video wait
+/// too. 128 viewers of 4 Mbit/s: CPU -10% +- 6 and -20% +- 1, p99 0.12 +-
+/// 0.10 and 0.57 +- 0.07 ms sooner, the first viewer no later.
 ///
 /// Trains of several datagrams, video, leave at once. Held (`--hold-pkts 64
 /// --hold-kb N`, N from 8 to 256, 512 and 1,280 viewers), they took
@@ -2370,8 +2388,11 @@ fn make_rings(o: &ServerOpts, shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec<(
 /// pays an `epoll_pwait2` and a `recvmmsg` per ready socket, a turn that
 /// only has feedback to take costs that one call. Trains are built in the
 /// ring's send arena (no copy) and submitted by the rule `shard_mio` sends
-/// by ([`DEFAULT_HOLD`]), so nothing leaves later than it does there; what
-/// is queued when the turn ends leaves with the wait.
+/// by ([`DEFAULT_HOLD`]), but not at the end of every step, which would cost
+/// a call each time: what the answers and the batches leave queued waits for
+/// the trains of the viewers with feedback, within the same limits. Before
+/// the timer sweep it is submitted; what is queued when the turn ends leaves
+/// with the wait.
 ///
 /// Two socket models (`--uring-sock`). `shared`, the default, uses one
 /// unconnected socket per shard, names the viewer in every send and finds
@@ -4417,6 +4438,7 @@ pub(crate) mod tests {
             (true, true, 256 << 10, Hold { trains: 3, bytes: 256 << 10, pkts: usize::MAX }),
             (false, true, 256 << 10, Hold { trains: 32, bytes: 5_000, pkts: usize::MAX }),
             (true, true, 256 << 10, Hold { trains: 32, bytes: 256 << 10, pkts: 1 }),
+            (true, false, 256 << 10, DEFAULT_HOLD),
             (false, true, 256 << 10, Hold::NONE),
             (true, false, 256 << 10, Hold::NONE),
         ] {
@@ -4462,6 +4484,9 @@ pub(crate) mod tests {
             assert_eq!(ring.stats().send_errors, 0);
             if arena == 50_000 {
                 assert!(rf.full_submits > 0, "a second train cannot wait in a 50 kB arena");
+            }
+            if hold == DEFAULT_HOLD {
+                assert!(rf.mid_submits < 25, "without GSO datagrams share a submit too: {}", rf.mid_submits);
             }
             if hold == Hold::NONE {
                 assert!(rf.mid_submits >= 4, "a submit per train");

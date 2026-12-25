@@ -16,7 +16,13 @@
 //! are built, so there is a limit to what is held ([`Hold`];
 //! `DEFAULT_HOLD` says what was measured). A session takes the moment its
 //! train was built for the moment it was sent, so round-trip samples include
-//! that wait: some tens of microseconds with the default limits.
+//! that wait: by estimate up to 0.1 ms with the default limits.
+//!
+//! The other price is that the kernel's answer comes late. A flush that is
+//! refused a send must end there, or it takes a whole frame out of the
+//! session for a socket that is full. So a train that is sent at once
+//! reports its own refusal ([`HeldTrains::push`]), and a socket that refused
+//! a held datagram is remembered ([`HeldTrains::has_refused`]).
 //!
 //! No kernel feature is involved, and no system call can block here
 //! (`MSG_DONTWAIT`).
@@ -32,7 +38,7 @@ pub(crate) struct Hold {
     pub(crate) trains: usize,
     pub(crate) bytes: usize,
     /// A train of more datagrams than this does not wait, and takes along
-    /// what does.
+    /// what does. Without GSO every datagram is a train.
     pub(crate) pkts: usize,
 }
 
@@ -49,6 +55,7 @@ impl Hold {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Train {
     /// A socket of the shard. It outlives the train: nothing is held from one
     /// turn to the next, and a shard closes its sockets when it ends.
@@ -74,6 +81,9 @@ pub(crate) struct HeldTrains {
     /// Datagrams and bytes in held trains the kernel refused. Whoever pushed
     /// them had been told that they were on their way.
     pub(crate) refused: (u64, u64),
+    /// Sockets that refused a datagram sent without GSO, see
+    /// [`HeldTrains::has_refused`]. Almost always none.
+    full: Vec<RawFd>,
 }
 
 impl HeldTrains {
@@ -90,6 +100,7 @@ impl HeldTrains {
             sends: 0,
             send_errors: 0,
             refused: (0, 0),
+            full: Vec::new(),
         }
     }
 
@@ -102,34 +113,62 @@ impl HeldTrains {
 
     /// The first `len` bytes of the train being built are done: `n_pkts`
     /// datagrams of `seg_len` bytes (the last may be shorter) for `fd`. It is
-    /// sent now or held; an error is that of a train sent now. The next
-    /// train begins with the `next` bytes behind this one (a datagram that
-    /// did not fit in).
+    /// held, or sent now behind those that are. An error is that of this
+    /// train: it is lost, and the socket takes no more for now, so the caller
+    /// leaves the rest in the session. The next train begins with the `next`
+    /// bytes behind this one (a datagram that did not fit in).
     #[inline]
     pub(crate) fn push(&mut self, fd: RawFd, len: usize, seg_len: usize, n_pkts: usize, next: usize) -> io::Result<()> {
-        let end = self.base + len;
-        let mut sent = Ok(());
-        if self.hold.trains > 1 {
-            self.held.push(Train { fd, off: self.base, len, seg_len, n_pkts });
+        self.hold_or_send(Train { fd, off: self.base, len, seg_len, n_pkts }, true, next)
+    }
+
+    /// As [`HeldTrains::push`] without GSO: one datagram of `len` bytes.
+    /// `may_wait` false: it is sent now, whatever the limits.
+    #[inline]
+    pub(crate) fn push_datagram(&mut self, fd: RawFd, len: usize, may_wait: bool) -> io::Result<()> {
+        self.hold_or_send(Train { fd, off: self.base, len, seg_len: 0, n_pkts: 1 }, may_wait, 0)
+    }
+
+    /// Whether `fd` refused a datagram sent without GSO since
+    /// [`HeldTrains::forgive`]. A flush may have many of those for one
+    /// viewer, all of them lost if they are held for a socket that is full.
+    /// So a flush ends when this turns true, and the next ones for that
+    /// socket hold nothing, as each send says whether there is room for
+    /// another, until one of them has gone through whole.
+    #[inline]
+    pub(crate) fn has_refused(&self, fd: RawFd) -> bool {
+        self.full.contains(&fd)
+    }
+
+    pub(crate) fn forgive(&mut self, fd: RawFd) {
+        self.full.retain(|&f| f != fd);
+    }
+
+    #[inline]
+    fn hold_or_send(&mut self, train: Train, may_wait: bool, next: usize) -> io::Result<()> {
+        let end = train.off + train.len;
+        if may_wait && !self.hold.is_reached(self.held.len() + 1, end, train.n_pkts) {
+            self.held.push(train);
             self.base = end;
-            if self.hold.is_reached(self.held.len(), self.base, n_pkts) {
-                self.release();
-            }
-        } else {
-            sent = self.send(fd, 0, len, seg_len, n_pkts);
+            return Ok(());
         }
-        if next > 0 && self.base != end {
-            self.buf.copy_within(end..end + next, self.base);
+        self.release();
+        let sent = self.send(&train);
+        if next > 0 {
+            self.buf.copy_within(end..end + next, 0);
         }
         sent
     }
 
     #[inline]
-    fn send(&mut self, fd: RawFd, off: usize, len: usize, seg_len: usize, n_pkts: usize) -> io::Result<()> {
+    fn send(&mut self, t: &Train) -> io::Result<()> {
         self.sends += 1;
-        let r = send_fd_gso(fd, &self.buf[off..off + len], seg_len, n_pkts);
+        let r = send_fd_gso(t.fd, &self.buf[t.off..t.off + t.len], t.seg_len, t.n_pkts);
         if r.is_err() {
             self.send_errors += 1;
+            if t.seg_len == 0 && !self.has_refused(t.fd) {
+                self.full.push(t.fd);
+            }
         }
         r.map(drop)
     }
@@ -139,10 +178,10 @@ impl HeldTrains {
     #[inline]
     pub(crate) fn release(&mut self) {
         for i in 0..self.held.len() {
-            let Train { fd, off, len, seg_len, n_pkts } = self.held[i];
-            if self.send(fd, off, len, seg_len, n_pkts).is_err() {
-                self.refused.0 += n_pkts as u64;
-                self.refused.1 += len as u64;
+            let t = self.held[i];
+            if self.send(&t).is_err() {
+                self.refused.0 += t.n_pkts as u64;
+                self.refused.1 += t.len as u64;
             }
         }
         self.held.clear();
@@ -265,28 +304,136 @@ mod tests {
         take(&ends[1].1, n1 as usize);
     }
 
-    /// Trains of one datagram wait, for each other or for one of several
-    /// datagrams, which leaves at once and behind them.
+    /// A session with one unit for each of `lens`.
+    fn units(lens: &[usize]) -> Session {
+        let mut s = make_session(77, 2, 80, 1024, 0, DeliveryMode::Immediate, FecMode::Off, None, true, false);
+        for (i, &len) in lens.iter().enumerate() {
+            s.try_send_unit(1_000, i as u32, 0, 1, Priority::Ref, &vec![i as u8; len]).unwrap();
+        }
+        s
+    }
+
+    /// Viewers with one datagram wait, for each other or for one with a train
+    /// of several, which leaves at once and behind them. Without GSO (which
+    /// only Linux has) every datagram is a train of one.
     #[test]
     fn a_train_of_several_datagrams_does_not_wait() {
-        let mut f = GsoFlusher::holding(Hold { trains: 32, bytes: 1 << 20, pkts: 1 });
-        let (tx, rx) = pair();
-        let push = |f: &mut GsoFlusher, byte: u8, n: usize| {
-            for i in 0..n {
-                f.out.slot(i * 100)[..100].fill(byte);
+        for use_gso in [true, false] {
+            let trains = use_gso && cfg!(target_os = "linux");
+            let mut f = GsoFlusher::holding(Hold { trains: 32, bytes: 1 << 20, pkts: 1 });
+            let ends = [pair(), pair(), pair(), pair()];
+            let flush = |f: &mut GsoFlusher, v: usize, lens: &[usize]| {
+                let (pkts, _) = f.flush_fd(&mut units(lens), 1_000, ends[v].0.as_raw_fd(), use_gso, 64);
+                assert_eq!(pkts, lens.len() as u64);
+            };
+            flush(&mut f, 0, &[100]);
+            flush(&mut f, 1, &[100]);
+            ends.iter().for_each(|(_, rx)| assert_none(rx));
+            flush(&mut f, 2, &[500; 5]);
+            assert_eq!(f.out.is_empty(), trains, "gso {use_gso}");
+            f.out.release();
+            assert_eq!(f.out.sends, if trains { 3 } else { 7 });
+            for (v, n) in [(0, 1), (1, 1), (2, 5)] {
+                take(&ends[v].1, n);
             }
-            f.out.push(tx.as_raw_fd(), n * 100, 100, n, 0).unwrap();
-        };
-        push(&mut f, 1, 1);
-        push(&mut f, 2, 1);
-        assert_none(&rx);
-        push(&mut f, 3, 2);
-        assert!(f.out.is_empty());
-        assert_eq!(take(&rx, 4).iter().map(|d| d[0]).collect::<Vec<_>>(), [1, 2, 3, 3]);
-        push(&mut f, 4, 1);
+            flush(&mut f, 3, &[100]);
+            assert_none(&ends[3].1);
+            f.out.release();
+            take(&ends[3].1, 1);
+        }
+    }
+
+    /// A session with a frame of 150 datagrams.
+    fn large_frame() -> Session {
+        let mut s = make_session(77, 2, 80, 1024, 0, DeliveryMode::Immediate, FecMode::Off, None, true, false);
+        assert_eq!(s.send_frame(1_000, 0, Priority::Idr, &vec![0x5a; 150 * MTU]), Some(150));
+        s
+    }
+
+    /// A socket that takes no more ends the flush, trains held or not: what
+    /// has not been built stays in the session, for a flush that may have
+    /// more luck. The trains of others are not in it.
+    #[test]
+    fn a_refused_train_ends_its_flush() {
+        for use_gso in [true, false] {
+            let trains = use_gso && cfg!(target_os = "linux");
+            // Datagrams taken from the session by a flush, and by the next.
+            let cost = |hold: Hold| {
+                let mut s = large_frame();
+                let nowhere = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let (tx, rx) = pair();
+                let mut f = GsoFlusher::holding(hold);
+                f.flush_fd(&mut units(&[100]), 1_000, tx.as_raw_fd(), use_gso, FLUSH_CAP);
+                let mut told = 0;
+                let taken = [1_000, 2_000].map(|now| {
+                    let before = s.stats().pkts_sent;
+                    told += f.flush_fd(&mut s, now, nowhere.as_raw_fd(), use_gso, FLUSH_CAP).0;
+                    assert!(!f.capped, "it did not end at its cap");
+                    assert!(f.out.is_empty(), "nothing waits behind a refusal");
+                    s.stats().pkts_sent - before
+                });
+                assert_eq!(told, f.out.refused.0, "gso {use_gso}: a refused datagram that was counted is counted out again");
+                take(&rx, 1);
+                taken
+            };
+            let at_once = cost(Hold::NONE);
+            assert!(at_once.iter().all(|&n| if trains { n > 1 } else { n == 1 }), "a train, or one datagram: {at_once:?}");
+            let held = cost(DEFAULT_HOLD);
+            if trains || DEFAULT_HOLD == Hold::NONE {
+                assert_eq!(held, at_once, "gso {use_gso}");
+            } else {
+                // As many as were held when the answer came, but only once.
+                assert!(held[0] <= 1 + (DEFAULT_HOLD.bytes / MTU) as u64, "{held:?}");
+                assert_eq!(held[1], 1);
+            }
+            assert_eq!(cost(Hold { trains: 5, bytes: 1 << 20, pkts: 1 }), if trains { at_once } else { [4, 1] });
+        }
+    }
+
+    /// A flush also ends when a datagram that had waited is refused and the
+    /// one it left with is not. Here nobody listens, so every other send is
+    /// told of the one before it (ECONNREFUSED).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_datagram_that_had_waited_ends_the_flush() {
+        let (tx, rx) = pair();
+        drop(rx);
+        // More than one try: the kernel limits how often it says so.
+        let ended = (0..20).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = tx.send(b"first");
+            let mut f = GsoFlusher::holding(Hold { trains: 4, bytes: 1 << 20, pkts: 1 });
+            let (told, _) = f.flush_fd(&mut large_frame(), 1_000, tx.as_raw_fd(), false, FLUSH_CAP);
+            (told, f.out.sends, f.out.refused.0, f.capped) == (4, 4, 2, false)
+        });
+        assert!(ended);
+    }
+
+    /// Without GSO a socket that refused gets every datagram by itself until
+    /// a flush has gone through whole; then its datagrams wait again.
+    #[test]
+    fn a_socket_that_refused_is_asked_before_more_is_held_for_it() {
+        let mut f = GsoFlusher::holding(Hold { trains: 32, bytes: 1 << 20, pkts: 1 });
+        // It has no peer yet, so it refuses.
+        let (tx, rx) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+        rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let flush = |s: &mut Session, f: &mut GsoFlusher| f.flush_fd(s, 1_000, tx.as_raw_fd(), false, 64);
+        flush(&mut units(&[100]), &mut f);
+        f.out.release();
+        assert_eq!(f.out.refused.0, 1);
+        assert_eq!(flush(&mut units(&[100; 3]), &mut f), (0, 0));
+        assert_eq!((f.out.sends, f.out.send_errors), (2, 2), "one more, which got its answer");
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        assert_eq!(flush(&mut units(&[]), &mut f), (0, 0));
+        assert!(f.out.has_refused(tx.as_raw_fd()), "nothing was sent, so nothing is known");
+        assert_eq!(flush(&mut units(&[100; 3]), &mut f).0, 3);
+        assert!(f.out.is_empty(), "sent at once");
+        take(&rx, 3);
+        assert_eq!(flush(&mut units(&[100; 3]), &mut f).0, 3);
         assert_none(&rx);
         f.out.release();
-        assert_eq!(take(&rx, 1), [vec![4u8; 100]]);
+        take(&rx, 3);
+        assert_eq!((f.out.send_errors, f.out.refused.0), (2, 1));
     }
 
     #[test]
