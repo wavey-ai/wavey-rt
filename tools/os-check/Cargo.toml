@@ -1,0 +1,32 @@
+# Holds the system layer of wavey-rt-mio (wavey-rt-mio/src/os) against the
+# crates it stands in for. Not a member of the wavey-rt workspace, whose crates
+# must not depend on these.
+#
+#   scripts/os_check.sh            # the declarations, for every target
+#   cargo test                     # also the behaviour, on this machine
+#
+# src/lib.rs compares every constant, struct and function signature with the
+# `libc` crate (`windows-sys` on Windows) while it is compiled: a target is
+# checked by `cargo check --target ...`, without running or linking anything.
+# tests/like_mio.rs runs the same scenes on mio's poller and on this one, and
+# engines in a mio event loop.
+[workspace]
+
+[package]
+name = "os-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wavey-rt-mio = { path = "../../wavey-rt-mio" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
+wavey-rt-core = { path = "../../wavey-rt-core" }
