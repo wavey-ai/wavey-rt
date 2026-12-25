@@ -130,10 +130,9 @@ fn io_uring_is_refused_where_it_does_not_exist() {
     );
 }
 
-/// `Auto` gives an engine that waits by itself the ring where it works,
-/// and leaves an engine bound to a caller's poll on the poller.
+/// `Auto` is the poller, for engines that wait by themselves too.
 #[test]
-fn auto_picks_the_ring_only_for_engines_that_wait_by_themselves() {
+fn auto_is_the_poller() {
     if std::env::var_os("WAVEY_RT_ENGINE_IO").is_some() {
         eprintln!("SKIP: WAVEY_RT_ENGINE_IO replaces Auto in this run");
         return;
@@ -142,12 +141,7 @@ fn auto_picks_the_ring_only_for_engines_that_wait_by_themselves() {
     let bound = Engine::bind(poll.registry(), mio::Token(0), any(), false).unwrap();
     assert_eq!(bound.io_backend(), IoBackend::Epoll);
     let own = Engine::open(any(), &EngineConfig::default()).unwrap();
-    let want = if backends().contains(&IoBackend::Uring) {
-        IoBackend::Uring
-    } else {
-        IoBackend::Epoll
-    };
-    assert_eq!(own.io_backend(), want);
+    assert_eq!(own.io_backend(), IoBackend::Epoll);
     assert!(own.waker().is_some());
 }
 

@@ -1116,16 +1116,11 @@ pub struct EngineConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IoBackend {
-    /// io_uring where it works and can carry the wait, the poller otherwise.
+    /// The library's choice: today the poller, on every system.
     ///
-    /// An engine that waits by itself ([`Engine::open`],
-    /// [`ShardGroup::open_engine`]) gets io_uring when
-    /// `uring::probe` passes (Linux 6.0+, not under
-    /// Docker's default seccomp profile). An engine registered with its
-    /// caller's poll ([`Engine::bind_with`], [`ShardGroup::engine`]) gets
-    /// the poller: there the ring cannot fold the wait into its one system
-    /// call, and it would tie the engine to the first thread that calls
-    /// `service`.
+    /// io_uring needs fewer system calls, but in the measurements so far it
+    /// saved no CPU time and no latency, and on a congested egress it cost
+    /// more of both system calls and CPU. Name [`IoBackend::Uring`] to use it.
     ///
     /// The environment variable `WAVEY_RT_ENGINE_IO` (`epoll` or `uring`)
     /// replaces this choice for every engine configured with `Auto`, as if
@@ -1180,13 +1175,13 @@ impl Default for EngineConfig {
 /// What [`EngineConfig::io`] comes to for one engine.
 enum Chosen {
     Epoll,
-    /// `required`: the configuration (or the environment) named io_uring,
-    /// so a ring that cannot be built is an error instead of a fallback.
+    /// Named by the configuration or the environment, so a ring that cannot
+    /// be built is an error.
     #[cfg(target_os = "linux")]
-    Ring { required: bool },
+    Ring,
 }
 
-fn choose_backend(io: IoBackend, own_wait: bool) -> io::Result<Chosen> {
+fn choose_backend(io: IoBackend) -> io::Result<Chosen> {
     static FORCED: OnceLock<Option<IoBackend>> = OnceLock::new();
     let io = match io {
         IoBackend::Auto => FORCED
@@ -1206,7 +1201,7 @@ fn choose_backend(io: IoBackend, own_wait: bool) -> io::Result<Chosen> {
             #[cfg(target_os = "linux")]
             {
                 uring::probe().map_err(io::Error::from)?;
-                Ok(Chosen::Ring { required: true })
+                Ok(Chosen::Ring)
             }
             #[cfg(not(target_os = "linux"))]
             Err(io::Error::new(
@@ -1214,14 +1209,7 @@ fn choose_backend(io: IoBackend, own_wait: bool) -> io::Result<Chosen> {
                 "io_uring is a Linux interface",
             ))
         }
-        IoBackend::Auto => {
-            #[cfg(target_os = "linux")]
-            if own_wait && uring::is_available() {
-                return Ok(Chosen::Ring { required: false });
-            }
-            let _ = own_wait;
-            Ok(Chosen::Epoll)
-        }
+        IoBackend::Auto => Ok(Chosen::Epoll),
     }
 }
 
@@ -1572,8 +1560,8 @@ impl Engine {
     /// # }
     /// ```
     ///
-    /// With [`IoBackend::Auto`] such an engine runs on io_uring where that
-    /// works and on the poller elsewhere; the loop is the same. Other
+    /// The loop is the same on the poller and on io_uring
+    /// ([`EngineConfig::io`]). Other
     /// threads end a wait through [`Engine::waker`]. The engine may be
     /// built on one thread and moved to another, but once
     /// [`turn`](Self::turn) or [`service`](Self::service) has been called
@@ -1595,24 +1583,20 @@ impl Engine {
         let std_sock: std::net::UdpSocket = s2.into();
         let local_addr = std_sock.local_addr()?;
         let mut sock = UdpSocket::from_std(std_sock);
-        let own_wait = matches!(wait, WaitSource::Own);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let gso = config.gso && batch::Sender::probe_gso(&sock);
         #[cfg(target_os = "linux")]
-        let ring = match choose_backend(config.io, own_wait)? {
+        let ring = match choose_backend(config.io)? {
             Chosen::Epoll => None,
-            Chosen::Ring { required } => match ring_io::RingIo::new(&sock, gso, own_wait) {
-                Ok(io) => Some(Box::new(io)),
-                Err(e) if required => return Err(e),
-                // The probe passed but this ring could not be had (memory
-                // limits, say): the poller does the same job.
-                Err(_) => None,
-            },
+            Chosen::Ring => {
+                let own_wait = matches!(wait, WaitSource::Own);
+                Some(Box::new(ring_io::RingIo::new(&sock, gso, own_wait)?))
+            }
         };
         #[cfg(target_os = "linux")]
         let ring_mode = ring.is_some();
         #[cfg(not(target_os = "linux"))]
-        let ring_mode = match choose_backend(config.io, own_wait)? {
+        let ring_mode = match choose_backend(config.io)? {
             Chosen::Epoll => false,
         };
         // The socket joins a poll before the ring arms its receive (that
