@@ -466,9 +466,9 @@ struct PollIo {
     /// Take GSO trains from the kernel whole (`--gro`).
     #[cfg(target_os = "linux")]
     gro: bool,
-    /// Has `UDP_GRO` on from the start: see [`PollIo::new`].
+    /// A socket that has `UDP_GRO` on from the start: see [`PollIo::new`].
     #[cfg(target_os = "linux")]
-    _gro_on: Option<mio::net::UdpSocket>,
+    _gro_on: Option<Box<dyn std::os::fd::AsFd + Send>>,
     #[cfg(target_os = "linux")]
     tx: LinuxBatchTx,
     /// Socket of the datagrams waiting in `tx`.
@@ -493,9 +493,9 @@ impl PollIo {
         let mut rx = Box::new(RecvBatch::new());
         #[cfg(target_os = "linux")]
         let gro_on = want_gro()
-            .then(|| mio::net::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).ok())
-            .flatten()
-            .filter(|s| rx.enable_gro(s));
+            .then(|| bind_udp(SocketAddr::from(([127, 0, 0, 1], 0))))
+            .filter(|s| rx.enable_gro(s))
+            .map(|s| Box::new(s) as _);
         Self {
             poll: Poll::new().expect("poll"),
             waiter: Waiter::new(16),
