@@ -2870,6 +2870,17 @@ impl Session {
         self.last_rx_path = common.path_id;
         self.ensure_rcv_init();
 
+        // A sender has a ring of unacknowledged packets at most, so none of
+        // its repairs reaches two rings past the packet we wait for. Such an
+        // equation could not be of use before the stream got there, and would
+        // take up room in the decoder until then.
+        let win_end = rh.win_base.wrapping_add(u32::from(rh.win_len) - 1);
+        let ahead = i64::from(win_end.wrapping_sub(self.rcv_start) as i32);
+        if ahead >= 2 * self.ring_slots as i64 {
+            self.stats.out_of_window += 1;
+            return true;
+        }
+
         let rcv_ring = &self.rcv_ring;
         let rcv_slab = &self.rcv_slab;
         let rcv_mask = self.rcv_mask;
@@ -4464,6 +4475,47 @@ mod tests {
         assert!(s.emit_repair(101, job, &mut buf).is_none());
         s.snd_first = 3;
         assert!(s.emit_repair(102, job, &mut buf).is_none());
+    }
+
+    /// A repair about packets the sender cannot have sent yet is counted and
+    /// dropped; one about packets a ring ahead still waits for them.
+    #[test]
+    fn repairs_beyond_any_send_window_stay_out_of_the_decoder() {
+        const RING: u32 = 1024;
+        let start = u32::MAX - 100; // The window crosses the sequence wrap.
+        let mut s = Session::new(SessionConfig {
+            ring_slots: RING as usize,
+            ..SessionConfig::default()
+        });
+        assert!(s.start_receiver_at(start));
+        let mut feed = |ahead: u32, win_len: u16| {
+            let mut d = vec![0x5A; MEDIA_HDR_LEN + 200];
+            RepairHeader {
+                common: CommonHeader {
+                    pkt_type: PacketType::CodedRepair,
+                    flags: 0,
+                    path_id: 0,
+                    payload_len: 200,
+                    conn_id: 1,
+                    seq: 0,
+                    timestamp_us: 0,
+                },
+                win_base: start.wrapping_add(ahead),
+                win_len,
+                seed: 7,
+            }
+            .encode(&mut d)
+            .unwrap();
+            assert!(s.on_datagram(1_000, &mut d));
+            (s.fec_dec.active_pivots(), s.stats().out_of_window)
+        };
+        assert_eq!(feed(2 * RING - 255, 256), (0, 1), "the last packet is too far");
+        for far in [2 * RING, 100_000, 1 << 30, i32::MAX as u32 - 255] {
+            assert_eq!(feed(far, 256).0, 0, "{far}");
+        }
+        assert_eq!(feed(2 * RING - 256, 256), (1, 5));
+        assert_eq!(feed(0, 256), (2, 5));
+        assert_eq!(feed(RING, 32), (3, 5));
     }
 
     /// A caller that skips the idle polls and reports the idle time instead

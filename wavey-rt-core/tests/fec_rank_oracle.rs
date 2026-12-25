@@ -9,6 +9,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use wavey_rt_core::fec::{coeff_for, encode_repair, FecDecoder, SourceMeta, MAX_SYMBOL_LEN};
 
+/// Equations the decoder keeps pending at most.
+const TABLE: usize = 512;
+
+/// Most heap a decoder may hold: every buffer of a full table at its largest,
+/// and as much again for the lists.
+const HEAP: usize = TABLE * (256 + MAX_SYMBOL_LEN) + 128 * 1024;
+
 /// Product in GF(2^8) modulo x^8 + x^4 + x^3 + x^2 + 1, one bit at a time.
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut p = 0;
@@ -626,37 +633,48 @@ impl Receiver {
     }
 }
 
-/// 257 lost packets take 257 equations, one more than the decoder keeps: the
-/// last one must still be used, not refused because the table is full.
+/// One lost packet more than the decoder keeps equations: the last equation
+/// must still be used, not refused because the table is full.
 #[test]
 fn full_table_still_solves() {
-    const LOST: usize = 257;
-    let mut rx = Receiver::new(LOST, u32::MAX - 100);
-    let mut delivered = Vec::new();
-    for seed in 0..LOST as u16 + 8 {
-        let base = seed as usize % 2;
-        delivered.extend(rx.feed(Event::Repair {
-            base,
-            len: 256,
-            seed,
-        }));
-        assert!(rx.dec.active_pivots() <= 256);
-        if !delivered.is_empty() {
-            assert!(seed as usize + 1 >= LOST, "solved from too few equations");
-            break;
+    const LOST: usize = TABLE + 1;
+    let run = |salt: usize| {
+        let mut rx = Receiver::new(LOST, u32::MAX - 100);
+        for i in 0..LOST {
+            assert_eq!(rx.dec.active_pivots(), i);
+            let got = rx.feed(Event::Repair {
+                // Three overlapping stretches, none with enough equations of
+                // its own.
+                base: [0, 128, LOST - 256][i % 3],
+                len: 256,
+                seed: (salt * LOST + i) as u16,
+            });
+            if !got.is_empty() {
+                return got;
+            }
         }
-    }
-    // Newest first: see `insert_and_solve` for what depends on it.
-    assert_eq!(delivered, (0..LOST).rev().collect::<Vec<_>>());
-    assert_eq!(rx.dec.active_pivots(), 0);
+        vec![]
+    };
+    // One equation short, each packet has a chance of 1 in 256 to be solvable
+    // already. Take a stream where none is.
+    let all = (0..100).map(run).find(|got| got.len() == LOST);
+    // Newest first: see `deliver_solved` for what depends on it.
+    assert_eq!(all.unwrap(), (0..LOST).rev().collect::<Vec<_>>());
 }
 
-/// With more equations pending than the decoder keeps, the oldest go: the
-/// repair window has left them behind, the newest are still being completed.
+/// With more equations pending than the decoder keeps, the oldest stay (their
+/// resends come first) and so do those the repair window still covers. What
+/// goes is what the window has just left behind.
 #[test]
-fn overflow_gives_up_the_oldest() {
-    const PAIRS: usize = 300;
+fn overflow_keeps_the_oldest_and_the_newest() {
+    const PAIRS: usize = TABLE + 44;
     let mut rx = Receiver::new(2 * PAIRS, 0);
+    // Where an earlier, abandoned stream got to is of no concern.
+    let sym = [1; 100];
+    rx.dec
+        .on_repair(1_000_000, 2, 0, &sym, |_| None, |_| false, |_, _, _| ());
+    assert_eq!(rx.dec.active_pivots(), 1);
+    rx.dec.clear();
     for i in 0..PAIRS {
         let ev = Event::Repair {
             base: 2 * i,
@@ -664,13 +682,143 @@ fn overflow_gives_up_the_oldest() {
             seed: 7,
         };
         assert_eq!(rx.feed(ev), []);
-        assert_eq!(rx.dec.active_pivots(), (i + 1).min(256));
+        assert_eq!(rx.dec.active_pivots(), (i + 1).min(TABLE));
     }
     for i in 0..PAIRS {
         let got = rx.feed(Event::Source(2 * i));
-        let kept = i >= PAIRS - 256;
+        let kept = i < TABLE - 1 || i == PAIRS - 1;
         assert_eq!(got, if kept { vec![2 * i + 1] } else { vec![] }, "pair {i}");
     }
+}
+
+/// More is lost than the repairs make up for, so equations pile up until the
+/// resends come, and there are more than the table takes. The resends are lossy
+/// too: what the kept equations are for is the packets lost twice. Giving up
+/// the oldest equations, each just before its resends, recovers next to none.
+#[test]
+fn equations_kept_through_an_overflow_repair_lost_resends() {
+    const PACKETS: usize = 20_000;
+    const WINDOW: usize = 64;
+    const RTT: usize = 5_000;
+    let mut r = Rng::new(3);
+    let mut rx = Receiver::new(PACKETS, u32::MAX - 9_000);
+    let mut lost_twice = 0;
+    let mut recovered = 0;
+    let mut full = 0;
+    for pos in 0..PACKETS {
+        if !r.chance(250) {
+            recovered += rx.feed(Event::Source(pos)).len();
+        }
+        if pos >= RTT && !rx.have.contains(&(pos - RTT)) {
+            if r.chance(250) {
+                lost_twice += 1;
+            } else {
+                recovered += rx.feed(Event::Source(pos - RTT)).len();
+            }
+        }
+        if pos >= WINDOW && pos % 5 == 0 && !r.chance(250) {
+            recovered += rx
+                .feed(Event::Repair {
+                    base: pos + 1 - WINDOW,
+                    len: WINDOW,
+                    seed: r.next() as u16,
+                })
+                .len();
+            full += (rx.dec.active_pivots() == TABLE) as usize;
+        }
+    }
+    println!("{recovered} recovered, {lost_twice} never, table full {full} times");
+    assert!(full > 500, "the table never overflowed: {full}");
+    assert!(recovered > 1_200, "recovered only {recovered}");
+}
+
+/// Repairs whose windows are chained, each starting on the last packet of the
+/// one before with nothing received, or overlapping more. An equation reduced
+/// by its neighbours must not come to cover all their windows: that takes tens
+/// of megabytes and milliseconds per repair.
+#[test]
+fn chained_windows_stay_narrow() {
+    for (step, len) in [(255u32, 256u16), (128, 256), (1, 256), (31, 32), (200, 256)] {
+        let mut dec = FecDecoder::new();
+        let sym = [0x5A; MAX_SYMBOL_LEN];
+        for i in 0..2048u32 {
+            let base = (u32::MAX - 100_000).wrapping_add(i * step);
+            // Holes in some windows, so that not all starts are taken.
+            let have = |q: u32| q.wrapping_mul(0x9E37_79B9) >> 30 == 0 && step == 200;
+            let meta = SourceMeta {
+                frag_count: 1,
+                ..SourceMeta::default()
+            };
+            let known = |q: u32| have(q).then_some((meta, &[][..]));
+            dec.on_repair(base, len, i as u16, &sym, known, |_| false, |_, _, _| {});
+            assert!(dec.active_pivots() <= TABLE);
+            assert!(
+                dec.heap_bytes() <= HEAP,
+                "step {step} repair {i}: {} bytes",
+                dec.heap_bytes()
+            );
+        }
+        assert!(dec.active_pivots() > 200, "{}", dec.active_pivots());
+    }
+}
+
+/// An equation that solves to something that cannot be a packet, because a
+/// corrupt repair went into it, is dropped before it reaches other rows.
+#[test]
+fn corrupt_solution_stays_out_of_the_other_rows() {
+    let mut rx = Receiver::new(4, 77);
+    let r = |base, len, seed| Event::Repair { base, len, seed };
+    assert_eq!(rx.feed(r(0, 4, 1)), []);
+    assert_eq!(rx.feed(r(2, 2, 2)), []);
+
+    // Together with the second row this determines packet 3, as one with a
+    // fragment index far beyond its fragment count.
+    let mut sym = [0u8; MAX_SYMBOL_LEN];
+    let sent = rx.sent.clone();
+    let get = |q: u32| sent.get(q as usize - 77).map(|(m, p)| (*m, p.as_slice()));
+    let n = encode_repair(79, 2, 3, get, &mut sym).unwrap();
+    sym[6] ^= 0xFF;
+    let none = |_: u32| None;
+    let got = rx.dec.on_repair(
+        79,
+        2,
+        3,
+        &sym[..n],
+        none,
+        |_| false,
+        |q, _, _| panic!("{q}"),
+    );
+    assert_eq!(got, 0);
+    assert_eq!(rx.dec.active_pivots(), 2);
+
+    // Both rows still say what they said (`feed` compares the bytes).
+    assert_eq!(rx.feed(Event::Source(3)), [2]);
+    assert_eq!(rx.feed(Event::Source(0)), [1]);
+}
+
+/// A repair that says nothing new is counted, whether it is a copy of a
+/// pending one or follows from several.
+#[test]
+fn repairs_that_say_nothing_new_are_counted() {
+    let mut rx = Receiver::new(8, 5);
+    let r = |base, len, seed| Event::Repair { base, len, seed };
+    assert_eq!(rx.feed(r(0, 8, 1)), []);
+    assert_eq!(rx.feed(r(2, 5, 9)), []);
+    assert_eq!((rx.dec.active_pivots(), rx.dec.redundant_repairs), (2, 0));
+    for (i, ev) in [r(0, 8, 1), r(2, 5, 9), r(0, 8, 1)].into_iter().enumerate() {
+        assert_eq!(rx.feed(ev), []);
+        assert_eq!(
+            (rx.dec.active_pivots(), rx.dec.redundant_repairs),
+            (2, i as u64 + 1)
+        );
+    }
+    // Nothing missing in the window: no equation at all.
+    for pos in 2..7 {
+        rx.feed(Event::Source(pos));
+    }
+    let before = rx.dec.redundant_repairs;
+    assert_eq!(rx.feed(r(2, 5, 4)), []);
+    assert_eq!(rx.dec.redundant_repairs, before + 1);
 }
 
 /// Equations about sequence numbers far ahead, which nothing will ever
@@ -679,7 +827,7 @@ fn overflow_gives_up_the_oldest() {
 fn far_ahead_equations_are_displaced() {
     let mut rx = Receiver::new(64, 1_000);
     let mut r = Rng::new(5);
-    for i in 0..600u32 {
+    for i in 0..2 * TABLE as u32 {
         let mut sym = vec![0u8; 200];
         sym.iter_mut().for_each(|b| *b = r.next() as u8);
         let base = 1_000_000 + i * 300;
@@ -694,7 +842,7 @@ fn far_ahead_equations_are_displaced() {
         );
         assert_eq!(n, 0);
     }
-    assert_eq!(rx.dec.active_pivots(), 256, "the table is full of them");
+    assert_eq!(rx.dec.active_pivots(), TABLE, "the table is full of them");
     for pos in (0..64).filter(|p| !(20..28).contains(p)) {
         assert_eq!(rx.feed(Event::Source(pos)), []);
     }
@@ -767,13 +915,13 @@ fn hostile_repairs_are_contained() {
                     assert!(m.frag_idx < m.frag_count);
                 });
             }
-            assert!(dec.active_pivots() <= 256);
+            assert!(dec.active_pivots() <= TABLE);
             if r.chance(30) {
                 floor = floor.wrapping_add(r.below(200) as u32);
                 dec.evict_before(floor);
             }
         }
-        assert!(dec.heap_bytes() < 257 * 16 * 1024, "{}", dec.heap_bytes());
+        assert!(dec.heap_bytes() <= HEAP, "{}", dec.heap_bytes());
 
         // Everything up to here is given up; the next burst decodes.
         let first = floor.wrapping_add(1 << 30);
