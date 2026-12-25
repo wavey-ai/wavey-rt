@@ -328,6 +328,12 @@ fn media_queued_behind_a_hello_burst_is_delivered_by_the_same_pass() {
             .send_unit(now, mid, round, 0, 1, Priority::Ref, &unit)
             .is_some());
         media.service(now).unwrap();
+        // On Linux a loopback datagram is queued when the send returns. macOS
+        // hands it to another thread: 4 to 10 us later as a rule, 2.5 ms at
+        // worst in 200,000 sends on a busy machine.
+        if !cfg!(target_os = "linux") {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let before = lst.io_stats();
         let rx_before = lst.stats(lst_mid).unwrap().pkts_recv;
 
