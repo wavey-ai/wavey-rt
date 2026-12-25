@@ -2501,6 +2501,8 @@ mod tests {
         waits: usize,
         /// The wait that fails (and every one after it).
         fail_at: Option<usize>,
+        /// Every wait fails once this many datagrams have left.
+        done_after: Option<usize>,
     }
 
     impl Io for MockIo {
@@ -2549,6 +2551,9 @@ mod tests {
             self.waits += 1;
             if self.fail_at.is_some_and(|n| self.waits >= n) {
                 return Err(io::Error::other("broken wait"));
+            }
+            if self.done_after.is_some_and(|n| wire_lens(&self.sent).len() >= n) {
+                return Err(io::Error::other("done"));
             }
             Ok(())
         }
@@ -2685,26 +2690,30 @@ mod tests {
 
     /// A send that is refused before its datagram is taken from the session
     /// (no completion will ever tell) is tried again in the next turn, not
-    /// when the session is next due.
+    /// when the session is next due. (The loops run until both frames have
+    /// left. Neither they nor the sessions have a deadline that a busy
+    /// machine would miss.)
     #[test]
     fn a_refused_session_is_visited_again_in_the_next_turn() {
+        const PATIENCE_US: u64 = 60_000_000;
         for gso in [false, true] {
             let mut frame = vec![1u8; 3 * MTU];
             let plan = TxPlan {
                 fps: 24,
                 total_frames: 1,
                 frame_interval_us: 41_666,
-                end_us: 20_000,
+                end_us: PATIENCE_US,
                 gso,
             };
             let refusing = || MockIo {
                 refuse_turn: Some(1),
+                done_after: Some(6),
                 sleep: true,
                 ..MockIo::default()
             };
-            let check = |io: &MockIo| {
-                assert!(io.sent.is_empty() || io.sent_at[0] == 2, "gso={gso}: {:?}", io.sent_at);
-                assert!(wire_lens(&io.sent).len() >= 6, "gso={gso}: both frames left");
+            let check = |io: &MockIo, end: io::Error| {
+                assert_eq!(end.to_string(), "done", "gso={gso}: both frames left");
+                assert_eq!(io.sent_at[0], 2, "gso={gso}: {:?}", io.sent_at);
                 assert_eq!(io.slept[0], Duration::ZERO, "gso={gso}: no sleep after a refusal");
             };
             let paced = |cid| {
@@ -2712,21 +2721,22 @@ mod tests {
                     local_conn_id: cid,
                     peer_conn_id: cid ^ 3,
                     ring_slots: 64,
+                    latency_us: PATIENCE_US,
                     max_bw_bps: 125_000_000,
                     ..SessionConfig::default()
                 })
             };
             let mut io = refusing();
             let mut two = [paced(1), paced(5)];
-            tx_loop(&mut io, vec![], &mut two, &mut frame, &plan).unwrap();
-            check(&io);
+            let end = tx_loop(&mut io, vec![], &mut two, &mut frame, &plan).unwrap_err();
+            check(&io, end);
             let mut io = refusing();
             let mut groups = [TxGroup {
                 sessions: vec![paced(1), paced(5)],
                 gate: Gate::new(2),
             }];
-            swarm_tx_loop(&mut io, vec![], &mut groups, &mut frame, &plan, 0).unwrap();
-            check(&io);
+            let end = swarm_tx_loop(&mut io, vec![], &mut groups, &mut frame, &plan, 0);
+            check(&io, end.unwrap_err());
         }
     }
 
