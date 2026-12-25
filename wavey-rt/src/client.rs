@@ -422,8 +422,8 @@ impl Sender {
     ///
     /// Never blocks: a full queue is `WouldBlock`. The `Vec` is handed to
     /// the I/O thread as it is and sent in place, without a copy. A later
-    /// send frees it, or the end of the sender: up to 1,024 payloads or
-    /// 8 MiB can wait for that. (What exceeds this the I/O thread frees.)
+    /// send frees it, or the end of the sender: up to 32 MiB can wait for
+    /// that. (What exceeds this the I/O thread frees.)
     pub fn send_frame_with_id(
         &self,
         frame_id: u32,

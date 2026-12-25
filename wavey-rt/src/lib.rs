@@ -658,8 +658,8 @@ impl Runtime {
     ///
     /// Never blocks and copies nothing: the `Vec` goes to the shard, whose
     /// session sends from it in place. A later send to the same shard frees
-    /// it, or the end of the runtime: up to 1,024 payloads or 8 MiB per
-    /// shard can wait for that. (What exceeds this the shard frees.)
+    /// it, or the end of the runtime: up to 32 MiB per shard can wait for
+    /// that. (What exceeds this the shard frees.)
     pub fn try_send_frame(
         &self,
         shard_idx: usize,
