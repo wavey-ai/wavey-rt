@@ -288,9 +288,10 @@ mod tests {
         for _ in 0..n {
             send(&lent, 0);
         }
-        // One of class 0 a send, two of another.
+        // One of class 0 a send, two of another. 1 MiB may be left of each.
         let left = lent.shelves[0].lock().unwrap().classes.each_ref().map(VecDeque::len);
-        assert!((0..CLASSES).all(|c| left[c] <= few(c)), "{left:?}");
+        let bounded = |c: usize| left[c] * (4_096 << (2 * c)) <= 1 << 20;
+        assert!((0..CLASSES).all(bounded), "{left:?}");
     }
 
     /// The I/O side holds `held` small payloads for a peer that does not
@@ -316,6 +317,21 @@ mod tests {
         drop((io, silent));
         assert!(lent.collect() >= held + UNDER_WAY);
         assert_eq!(kept(&lent), 0);
+    }
+
+    /// The memory of a burst does not stay for as long as there are sends of
+    /// that size: they free more than they add.
+    #[test]
+    fn a_burst_is_given_back_by_as_many_sends() {
+        let lent = Lent::default();
+        let burst = if cfg!(miri) { 40 } else { 500 };
+        let io: Vec<_> = (0..burst).map(|_| send(&lent, 20_000)).collect();
+        assert_eq!(kept(&lent), burst);
+        drop(io);
+        for _ in 0..burst {
+            send(&lent, 20_000);
+        }
+        assert!(kept(&lent) * 20_000 <= 1 << 20, "{} left", kept(&lent));
     }
 
     #[test]

@@ -1690,6 +1690,19 @@ mod tests {
         let given = || returns.given.load(Ordering::Relaxed);
         assert_eq!((given(), returns.left()), (3_000, 0));
 
+        // When no more frames come it does not keep them: as many as there is
+        // room for on the way, and more, are gone soon after.
+        while returns.left() < 10 {
+            listener.shared.give_back(vec![0; 8]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while returns.left() != 0 {
+            assert!(Instant::now() < deadline, "kept without need");
+            thread::sleep(Duration::from_millis(5));
+            listener.shared.give_back(vec![0; 8]);
+        }
+        returns.given.store(3_000, Ordering::Relaxed);
+
         let stream = Arc::clone(&receiver.stream);
         for f in 0..5u32 {
             sender.send_frame_with_id(3_000 + f, Priority::Ref, vec![1; 100]).unwrap();
