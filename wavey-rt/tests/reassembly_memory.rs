@@ -114,6 +114,80 @@ fn an_ordinary_frame_takes_one_allocation() {
     }
 }
 
+/// The first half of a frame of `frags` whole fragments of `conn_id`.
+fn half(r: &mut FrameReassembler, conn_id: u32, frame: u32, frags: u16) {
+    for i in 0..frags / 2 {
+        let mut m = meta(frame, i, frags, 1_316);
+        m.conn_id = conn_id;
+        assert!(r.push(m, &[7; 1_316]).is_none());
+    }
+}
+
+/// Allocations for a frame of 1,000 whole fragments of `conn_id`.
+fn allocations(r: &mut FrameReassembler, conn_id: u32, frame: u32) -> u64 {
+    let before = alloc_calls();
+    let mut done = false;
+    for i in 0..1_000 {
+        let mut m = meta(frame, i, 1_000, 1_316);
+        m.conn_id = conn_id;
+        done |= r.push(m, &[7; 1_316]).is_some();
+    }
+    assert!(done);
+    alloc_calls() - before
+}
+
+/// One reassembler for many connections: frames of all of them in step take
+/// one allocation each, and one that announces all it can does not change
+/// that for the others.
+#[test]
+fn each_connection_has_its_own_reserve() {
+    for (conns, frags) in [(4u32, 1_292u16), (16, 380), (64, 99)] {
+        let mut r = FrameReassembler::new(128);
+        for frame in 0..32 {
+            let mut m = meta(frame, 0, u16::MAX, 1_316);
+            m.conn_id = 999;
+            assert!(r.push(m, &[7; 1_316]).is_none());
+        }
+        let mut calls = 0;
+        for frame in 0..4 {
+            let before = alloc_calls();
+            for i in 0..frags {
+                for c in 0..conns {
+                    let mut m = meta(frame, i, frags, 1_316);
+                    m.conn_id = c;
+                    assert_eq!(r.push(m, &[7; 1_316]).is_some(), i + 1 == frags);
+                }
+            }
+            // The first also size the tables.
+            calls += if frame == 0 { 0 } else { alloc_calls() - before };
+        }
+        let each = calls as f64 / f64::from(3 * conns);
+        println!("{conns} connections of {frags} fragments: {each:.2} allocations a frame");
+        assert!(each < 1.4, "{conns} {frags}: {each}");
+    }
+}
+
+/// Frames that are never finished give their part of the reserve back when
+/// they are pushed out, and when their connection closes.
+#[test]
+fn what_unfinished_frames_reserved_is_given_back() {
+    let mut r = FrameReassembler::new(3);
+    for frame in 0..50 {
+        half(&mut r, 1, frame, 3_000);
+    }
+    for frame in 50..53 {
+        half(&mut r, 1, frame, 4);
+    }
+    // Each of these pushes a small one out, or finds the table empty.
+    assert!(allocations(&mut r, 1, 100) <= 2);
+    for round in 0..20 {
+        half(&mut r, 1, 200 + round, 3_000);
+        half(&mut r, 1, 300 + round, 3_000);
+        r.clear_connection(1);
+    }
+    assert!(allocations(&mut r, 1, 400) <= 2);
+}
+
 /// Frames come out byte for byte whatever order their fragments come in and
 /// however often each is repeated.
 #[test]

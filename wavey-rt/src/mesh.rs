@@ -81,7 +81,7 @@ struct PartialObject {
     fec_healed: u16,
     rexmits: u16,
     payload: Vec<u8>,
-    // What of the reassembler's reserve the payload was given in advance.
+    // What of its connection's reserve the payload was given in advance.
     reserved: usize,
     // Where each fragment is, by index, once one has arrived out of order (0
     // allocs on in-order 4K frames): `spans` those that came behind all
@@ -134,7 +134,7 @@ impl PartialObject {
 ///
 /// The buffer of a frame is allocated once, at the size its first fragment
 /// announces. A header can announce anything, so what is allocated ahead of
-/// the bytes is bounded over all frames in progress: see
+/// the bytes is bounded over all frames a connection has in progress: see
 /// [`with_reserve`](Self::with_reserve).
 ///
 /// Frame buffers can be reused: hand a finished frame's `payload` back with
@@ -151,10 +151,6 @@ pub struct FrameReassembler {
     spare: Vec<Vec<u8>>,
     /// See [`with_reserve`](Self::with_reserve).
     reserve: usize,
-    /// Over the frames in `active`: bytes allocated on the strength of what
-    /// their headers announce, and bytes received.
-    reserved: usize,
-    held: usize,
     pub completed: u64,
     pub evicted_incomplete: u64,
 }
@@ -163,6 +159,9 @@ pub struct FrameReassembler {
 const SPARE_BUFFERS: usize = 4;
 /// Largest buffer allocated for a frame before its bytes are there.
 const MAX_AHEAD: usize = 4 * 1024 * 1024;
+/// Frames of one connection that are looked through when another begins. A
+/// connection with more in progress gets nothing ahead of the bytes.
+const MAX_COUNTED: usize = 256;
 
 impl FrameReassembler {
     pub fn new(max_active: usize) -> Self {
@@ -173,8 +172,6 @@ impl FrameReassembler {
             current: None,
             spare: Vec::new(),
             reserve: Self::DEFAULT_RESERVE,
-            reserved: 0,
-            held: 0,
             completed: 0,
             evicted_incomplete: 0,
         }
@@ -184,12 +181,17 @@ impl FrameReassembler {
     /// frame of the largest size that is allocated in one piece.
     pub const DEFAULT_RESERVE: usize = MAX_AHEAD;
 
-    /// Bounds the memory taken for what fragment headers announce: `bytes`,
-    /// and twice what has been received of the frames in progress. A frame
-    /// that finds this used up still arrives, but its buffer grows with its
-    /// fragments, by doubling, instead of being allocated once. With the
-    /// default that begins when more than 4 MiB of frames start at the same
-    /// moment.
+    /// Bounds the memory taken for what the fragment headers of one
+    /// connection announce: `bytes`, and twice what has been received of its
+    /// frames in progress. A frame that finds this used up still arrives,
+    /// but its buffer grows with its fragments, by doubling: a few more
+    /// allocations and copies, and up to twice its size at the end. With the
+    /// default that begins when more than 4 MiB of frames of one connection
+    /// start at the same moment.
+    ///
+    /// Each connection has its own reserve, so that none can use up that of
+    /// the others: a reassembler many of them share can take this much for
+    /// each that has frames in progress.
     pub fn with_reserve(mut self, bytes: usize) -> Self {
         self.reserve = bytes;
         self
@@ -197,14 +199,7 @@ impl FrameReassembler {
 
     /// Discard pending objects when a connection closes, before reusing its ID.
     pub fn clear_connection(&mut self, conn_id: u32) {
-        let (reserved, held) = (&mut self.reserved, &mut self.held);
-        self.active.retain(|&(cid, _), obj| {
-            if cid == conn_id {
-                *reserved -= obj.reserved;
-                *held -= obj.payload.len();
-            }
-            cid != conn_id
-        });
+        self.active.retain(|&(cid, _), _| cid != conn_id);
         self.order.retain(|&(cid, _)| cid != conn_id);
         self.current = None;
     }
@@ -247,6 +242,22 @@ impl FrameReassembler {
         Vec::with_capacity(capacity)
     }
 
+    /// What may still be allocated for `conn_id` ahead of the bytes.
+    fn warranted(&self, conn_id: u32) -> usize {
+        let (mut reserved, mut held, mut frames) = (0, 0, 0);
+        let of_conn = self.active.range((conn_id, 0)..=(conn_id, u32::MAX));
+        for (_, obj) in of_conn.take(MAX_COUNTED + 1) {
+            reserved += obj.reserved;
+            held += obj.payload.len();
+            frames += 1;
+        }
+        if frames > MAX_COUNTED {
+            return 0;
+        }
+        let most = self.reserve.saturating_add(2 * held);
+        most.saturating_sub(reserved)
+    }
+
     /// Returns a complete frame on receipt of its last missing fragment.
     pub fn push(&mut self, meta: DeliveredPacket, data: &[u8]) -> Option<ReassembledObject> {
         let key = (meta.conn_id, meta.frame_id);
@@ -283,16 +294,12 @@ impl FrameReassembler {
                         .pop_front()
                         .expect("entry for each active object");
                     if let Some(old) = self.active.remove(&oldest) {
-                        self.reserved -= old.reserved;
-                        self.held -= old.payload.len();
                         self.recycle_used(old.payload);
                     }
                     self.evicted_incomplete += 1;
                 }
                 let announced = (fc * data.len()).min(MAX_AHEAD);
-                let warranted = self.reserve.saturating_add(2 * self.held);
-                let reserved = announced.min(warranted.saturating_sub(self.reserved));
-                self.reserved += reserved;
+                let reserved = announced.min(self.warranted(meta.conn_id));
                 let payload = self.buffer(reserved.max(announced.min(4 * data.len())));
                 self.active.insert(
                     key,
@@ -381,14 +388,11 @@ impl FrameReassembler {
             entry.fec_healed += u16::from(meta.recovered_by_fec);
             entry.rexmits += u16::from(meta.retransmitted);
         }
-        self.held += data.len();
         if entry.received != entry.frag_count {
             return None;
         }
 
         let mut obj = self.active.remove(&key)?;
-        self.reserved -= obj.reserved;
-        self.held -= obj.payload.len();
         self.current = None;
         if self.order.front() == Some(&key) {
             self.order.pop_front();
