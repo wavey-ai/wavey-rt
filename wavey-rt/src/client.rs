@@ -67,7 +67,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{
-    FecMode, OptimizeFor, Priority, SessionConfig, SessionStats, SharedPayload,
+    FecMode, OptimizeFor, Priority, SessionConfig, SessionLimits, SessionStats, SharedPayload,
 };
 use wavey_rt_mio::{Engine, HandshakeWorker, SocketTuning, Waiter};
 
@@ -93,6 +93,13 @@ pub struct ClientConfig {
     pub handshake_timeout: Duration,
     /// Maximum in-flight frames held by each [`Receiver`]'s [`FrameReassembler`].
     pub max_reassembly_frames: usize,
+    /// Memory a [`Receiver`] takes for frames on the strength of what their
+    /// headers announce, before the bytes are there (default 4 MiB); see
+    /// [`FrameReassembler::with_reserve`].
+    pub reassembly_reserve_bytes: usize,
+    /// How much work and memory the peer may take; the defaults suit every
+    /// lane.
+    pub session_limits: SessionLimits,
     /// Optional `SO_REUSEPORT` flag for [`Listener::bind`].
     pub reuse_port: bool,
     /// Most completed frames a [`Receiver`] holds for the application
@@ -145,6 +152,8 @@ impl ClientConfig {
             optimize_for: None,
             handshake_timeout: Duration::from_secs(5),
             max_reassembly_frames: 128,
+            reassembly_reserve_bytes: FrameReassembler::DEFAULT_RESERVE,
+            session_limits: SessionLimits::default(),
             reuse_port: false,
             max_queued_frames: 1_024,
             max_queued_bytes: 64 * 1024 * 1024,
@@ -187,6 +196,18 @@ impl ClientConfig {
     /// Sets the maximum number of concurrent incomplete frames buffered per receiver.
     pub fn with_max_reassembly_frames(mut self, max_frames: usize) -> Self {
         self.max_reassembly_frames = max_frames.max(8);
+        self
+    }
+
+    /// Bounds the memory each receiver takes for frames ahead of their bytes.
+    pub fn with_reassembly_reserve(mut self, bytes: usize) -> Self {
+        self.reassembly_reserve_bytes = bytes;
+        self
+    }
+
+    /// Sets how much work and memory a peer may take.
+    pub fn with_session_limits(mut self, limits: SessionLimits) -> Self {
+        self.session_limits = limits;
         self
     }
 
@@ -238,6 +259,7 @@ impl ClientConfig {
         if let Some(mode) = self.fec_mode {
             cfg.fec_mode = mode;
         }
+        cfg.limits = self.session_limits;
         cfg
     }
 }
@@ -840,6 +862,7 @@ impl Listener {
         });
         let limits = QueueLimits {
             reassembly: cfg.max_reassembly_frames,
+            reassembly_reserve: cfg.reassembly_reserve_bytes,
             frames: cfg.max_queued_frames.max(1),
             bytes: cfg.max_queued_bytes,
         };
@@ -945,6 +968,7 @@ impl Drop for Listener {
 #[derive(Clone, Copy)]
 struct QueueLimits {
     reassembly: usize,
+    reassembly_reserve: usize,
     frames: usize,
     bytes: usize,
 }
@@ -1085,7 +1109,8 @@ fn listener_loop(
             });
             peers.insert(PeerState {
                 conn_id: cid,
-                reassembler: FrameReassembler::new(limits.reassembly),
+                reassembler: FrameReassembler::new(limits.reassembly)
+                    .with_reserve(limits.reassembly_reserve),
                 frames: Arc::clone(&frames),
                 stats: Arc::clone(&stats),
                 spare: Arc::clone(&spare),

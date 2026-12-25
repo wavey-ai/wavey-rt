@@ -6,6 +6,7 @@ use mio::{Poll, Token};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveredPacket, Priority, SessionConfig, SessionStats, SharedPayload};
 use wavey_rt_mio::{Engine, Waiter};
@@ -80,19 +81,61 @@ struct PartialObject {
     fec_healed: u16,
     rexmits: u16,
     payload: Vec<u8>,
-    // Lazily allocated only if fragments arrive out of order (0 allocs on
-    // in-order 4K frames). Offsets fit in u32 even for 65535 fragments.
-    spans: Vec<Option<(u32, u32)>>,
+    // What of the reassembler's reserve the payload was given in advance.
+    reserved: usize,
+    // Where each fragment is, by index, once one has arrived out of order (0
+    // allocs on in-order 4K frames): `spans` those that came behind all
+    // others, `late` the rest. Offsets fit in u32 even for 65535 fragments.
+    spans: Vec<(u16, u32, u32)>,
+    late: BTreeMap<u16, (u32, u32)>,
     ordered: bool,
     // Remember per-fragment lengths for fast backfill if an out-of-order
     // fragment arrives mid-frame (only needed when transitioning ordered -> unordered).
     ordered_ends: Vec<u32>,
 }
 
+impl PartialObject {
+    /// Notes the fragment `fi` that is about to be appended to the payload
+    /// of an object whose fragments do not come in order. False if it was
+    /// here before.
+    fn place(&mut self, fi: u16, len: usize) -> bool {
+        let start = self.payload.len() as u32;
+        let end = start + len as u32;
+        if self.spans.last().is_none_or(|s| s.0 < fi) {
+            self.spans.push((fi, start, end));
+            return true;
+        }
+        if self.spans.binary_search_by_key(&fi, |s| s.0).is_ok() || self.late.contains_key(&fi) {
+            return false;
+        }
+        self.late.insert(fi, (start, end));
+        true
+    }
+
+    /// Where the fragments are, in order of their index.
+    fn in_order(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let mut late = self.late.iter().map(|(&i, &(a, z))| (i, a, z)).peekable();
+        let mut spans = self.spans.iter().copied().peekable();
+        std::iter::from_fn(move || {
+            let (_, start, end) = match (late.peek(), spans.peek()) {
+                (Some(l), Some(s)) if l.0 < s.0 => late.next(),
+                (Some(_), None) => late.next(),
+                _ => spans.next(),
+            }?;
+            Some(start as usize..end as usize)
+        })
+    }
+}
+
 /// Bounded sliding-window object reassembler for Needletail edges.
 ///
 /// Reassembles variable-size 4K fMP4 frames (up to 1,500+ fragments) and
 /// single-packet 1 ms Opus / PCM audio frames with bounded memory (`max_active`).
+///
+/// The buffer of a frame is allocated once, at the size its first fragment
+/// announces. A header can announce anything, so what is allocated ahead of
+/// the bytes is bounded over all frames in progress: see
+/// [`with_reserve`](Self::with_reserve).
 ///
 /// Frame buffers can be reused: hand a finished frame's `payload` back with
 /// [`recycle`](Self::recycle) and a later frame is assembled in it instead
@@ -106,12 +149,20 @@ pub struct FrameReassembler {
     current: Option<(u32, u32)>,
     /// Buffers handed back by [`recycle`](Self::recycle).
     spare: Vec<Vec<u8>>,
+    /// See [`with_reserve`](Self::with_reserve).
+    reserve: usize,
+    /// Over the frames in `active`: bytes allocated on the strength of what
+    /// their headers announce, and bytes received.
+    reserved: usize,
+    held: usize,
     pub completed: u64,
     pub evicted_incomplete: u64,
 }
 
 /// Most buffers a [`FrameReassembler`] keeps for reuse.
 const SPARE_BUFFERS: usize = 4;
+/// Largest buffer allocated for a frame before its bytes are there.
+const MAX_AHEAD: usize = 4 * 1024 * 1024;
 
 impl FrameReassembler {
     pub fn new(max_active: usize) -> Self {
@@ -121,14 +172,39 @@ impl FrameReassembler {
             order: VecDeque::with_capacity(max_active.max(1)),
             current: None,
             spare: Vec::new(),
+            reserve: Self::DEFAULT_RESERVE,
+            reserved: 0,
+            held: 0,
             completed: 0,
             evicted_incomplete: 0,
         }
     }
 
+    /// What [`with_reserve`](Self::with_reserve) is unless set: 4 MiB, one
+    /// frame of the largest size that is allocated in one piece.
+    pub const DEFAULT_RESERVE: usize = MAX_AHEAD;
+
+    /// Bounds the memory taken for what fragment headers announce: `bytes`,
+    /// and twice what has been received of the frames in progress. A frame
+    /// that finds this used up still arrives, but its buffer grows with its
+    /// fragments, by doubling, instead of being allocated once. With the
+    /// default that begins when more than 4 MiB of frames start at the same
+    /// moment.
+    pub fn with_reserve(mut self, bytes: usize) -> Self {
+        self.reserve = bytes;
+        self
+    }
+
     /// Discard pending objects when a connection closes, before reusing its ID.
     pub fn clear_connection(&mut self, conn_id: u32) {
-        self.active.retain(|&(cid, _), _| cid != conn_id);
+        let (reserved, held) = (&mut self.reserved, &mut self.held);
+        self.active.retain(|&(cid, _), obj| {
+            if cid == conn_id {
+                *reserved -= obj.reserved;
+                *held -= obj.payload.len();
+            }
+            cid != conn_id
+        });
         self.order.retain(|&(cid, _)| cid != conn_id);
         self.current = None;
     }
@@ -140,6 +216,14 @@ impl FrameReassembler {
         if buf.capacity() != 0 && self.spare.len() < SPARE_BUFFERS {
             buf.clear();
             self.spare.push(buf);
+        }
+    }
+
+    /// Keeps the buffer of a frame that is over for reuse, unless it is
+    /// larger than the bytes that arrived in it warrant.
+    fn recycle_used(&mut self, buf: Vec<u8>) {
+        if !oversized(&buf) {
+            self.recycle(buf);
         }
     }
 
@@ -199,11 +283,17 @@ impl FrameReassembler {
                         .pop_front()
                         .expect("entry for each active object");
                     if let Some(old) = self.active.remove(&oldest) {
-                        self.recycle(old.payload);
+                        self.reserved -= old.reserved;
+                        self.held -= old.payload.len();
+                        self.recycle_used(old.payload);
                     }
                     self.evicted_incomplete += 1;
                 }
-                let payload = self.buffer((fc * data.len()).min(4 * 1024 * 1024));
+                let announced = (fc * data.len()).min(MAX_AHEAD);
+                let warranted = self.reserve.saturating_add(2 * self.held);
+                let reserved = announced.min(warranted.saturating_sub(self.reserved));
+                self.reserved += reserved;
+                let payload = self.buffer(reserved.max(announced.min(4 * data.len())));
                 self.active.insert(
                     key,
                     PartialObject {
@@ -214,7 +304,9 @@ impl FrameReassembler {
                         fec_healed: 0,
                         rexmits: 0,
                         payload,
+                        reserved,
                         spans: Vec::new(),
+                        late: BTreeMap::new(),
                         ordered: true,
                         ordered_ends: Vec::new(),
                     },
@@ -238,14 +330,16 @@ impl FrameReassembler {
                 }
                 entry.payload.extend_from_slice(data);
                 // Track end offset only when a non-standard fragment length appears
-                // (all fragments except possibly the last are uniform MTU on ordered streams).
-                if !entry.ordered_ends.is_empty()
-                    || (entry.received > 0
-                        && data.len() * (entry.received as usize + 1) != entry.payload.len())
+                // (all fragments except possibly the last, which completes the
+                // object, are uniform MTU on ordered streams).
+                if fi + 1 < fc
+                    && (!entry.ordered_ends.is_empty()
+                        || (entry.received > 0
+                            && data.len() * (entry.received as usize + 1) != entry.payload.len()))
                 {
                     if entry.ordered_ends.is_empty() {
                         let unit = (entry.payload.len() - data.len()) / entry.received as usize;
-                        entry.ordered_ends.reserve(fc);
+                        entry.ordered_ends.reserve(fc.min(4 * (fi + 1)));
                         for i in 1..=entry.received as usize {
                             entry.ordered_ends.push((i * unit) as u32);
                         }
@@ -256,53 +350,45 @@ impl FrameReassembler {
                 entry.fec_healed += u16::from(meta.recovered_by_fec);
                 entry.rexmits += u16::from(meta.retransmitted);
             } else {
-                // Transition from ordered fast path to sparse `spans` table.
+                // Transition from ordered fast path to the `spans` list.
                 entry.ordered = false;
-                entry.spans = vec![None; fc];
-                if entry.received > 0 {
-                    if entry.ordered_ends.is_empty() {
-                        let unit = entry.payload.len() / entry.received as usize;
-                        for i in 0..entry.received as usize {
-                            entry.spans[i] = Some(((i * unit) as u32, ((i + 1) * unit) as u32));
-                        }
-                    } else {
-                        let mut prev = 0u32;
-                        for (i, &end) in entry.ordered_ends.iter().enumerate() {
-                            entry.spans[i] = Some((prev, end));
-                            prev = end;
-                        }
-                        entry.ordered_ends.clear();
+                let received = entry.received as usize;
+                entry.spans.reserve(fc.min(4 * received.max(16)));
+                if entry.ordered_ends.is_empty() {
+                    let unit = entry.payload.len() / received.max(1);
+                    entry.spans.extend(
+                        (0..received).map(|i| (i as u16, (i * unit) as u32, ((i + 1) * unit) as u32)),
+                    );
+                } else {
+                    let mut prev = 0u32;
+                    for (i, &end) in entry.ordered_ends.iter().enumerate() {
+                        entry.spans.push((i as u16, prev, end));
+                        prev = end;
                     }
+                    entry.ordered_ends = Vec::new();
                 }
-                if fi == 0 {
-                    entry.sender_ts_us = meta.sender_ts_us;
-                }
-                let start = entry.payload.len();
-                entry.payload.extend_from_slice(data);
-                entry.spans[fi] = Some((start as u32, entry.payload.len() as u32));
-                entry.received += 1;
-                entry.fec_healed += u16::from(meta.recovered_by_fec);
-                entry.rexmits += u16::from(meta.retransmitted);
             }
-        } else {
-            if entry.spans[fi].is_some() {
+        }
+        if !entry.ordered {
+            if !entry.place(meta.frag_idx, data.len()) {
                 return None;
             }
             if fi == 0 {
                 entry.sender_ts_us = meta.sender_ts_us;
             }
-            let start = entry.payload.len();
             entry.payload.extend_from_slice(data);
-            entry.spans[fi] = Some((start as u32, entry.payload.len() as u32));
             entry.received += 1;
             entry.fec_healed += u16::from(meta.recovered_by_fec);
             entry.rexmits += u16::from(meta.retransmitted);
         }
+        self.held += data.len();
         if entry.received != entry.frag_count {
             return None;
         }
 
-        let obj = self.active.remove(&key)?;
+        let mut obj = self.active.remove(&key)?;
+        self.reserved -= obj.reserved;
+        self.held -= obj.payload.len();
         self.current = None;
         if self.order.front() == Some(&key) {
             self.order.pop_front();
@@ -312,13 +398,16 @@ impl FrameReassembler {
         // Sessions normally deliver in sequence, so transfer the original
         // allocation directly. Repack only shuffled or interleaved input.
         let payload = if obj.ordered {
+            if oversized(&obj.payload) {
+                obj.payload.shrink_to_fit();
+            }
             obj.payload
         } else {
             let mut sorted = self.buffer(obj.payload.len());
-            for (start, end) in obj.spans.into_iter().flatten() {
-                sorted.extend_from_slice(&obj.payload[start as usize..end as usize]);
+            for at in obj.in_order() {
+                sorted.extend_from_slice(&obj.payload[at]);
             }
-            self.recycle(obj.payload);
+            self.recycle_used(obj.payload);
             sorted
         };
         self.completed += 1;
@@ -332,6 +421,12 @@ impl FrameReassembler {
             rexmit_frags: obj.rexmits,
         })
     }
+}
+
+/// Whether a buffer is far larger than what is in it. Never so for a frame
+/// of equal fragments and a shorter last one, in a new or a recycled buffer.
+fn oversized(buf: &Vec<u8>) -> bool {
+    buf.capacity() > 8 * buf.len() + 16 * 1024
 }
 
 /// Forward one upstream to independent downstream sessions without waiting
