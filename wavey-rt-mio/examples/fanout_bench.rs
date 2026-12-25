@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use wavey_rt_core::crypto::{hybrid_encapsulate, HybridKeypair, MLKEM768_CT_LEN, MLKEM768_EK_LEN};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
-    SharedPayload, DEFAULT_MTU_PAYLOAD as MTU,
+    DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, Priority, Session, SessionConfig,
+    SessionCrypto, SharedPayload, DEFAULT_MTU_PAYLOAD as MTU,
 };
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::uring;
@@ -651,6 +651,24 @@ pub(crate) fn make_session(
     prealloc_tx: bool,
     prealloc_rx: bool,
 ) -> Session {
+    let steady = FeedbackMode::Steady;
+    make_session_reporting(steady, conn_id, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, prealloc_tx, prealloc_rx)
+}
+
+/// [`make_session`] with a choice of when it reports what it received.
+fn make_session_reporting(
+    feedback: FeedbackMode,
+    conn_id: u32,
+    rtt_ms: u64,
+    lat_ms: u64,
+    ring_slots: usize,
+    fec_win: u16,
+    mode: DeliveryMode,
+    fec: FecMode,
+    crypto: Option<SessionCrypto>,
+    prealloc_tx: bool,
+    prealloc_rx: bool,
+) -> Session {
     let mut cfg = SessionConfig::broadcast_video(lat_ms * 1_000);
     cfg.local_conn_id = conn_id;
     cfg.peer_conn_id = conn_id;
@@ -661,6 +679,7 @@ pub(crate) fn make_session(
     cfg.max_bw_bps = 4_000_000_000;
     cfg.pacer_quantum_us = 2_000;
     cfg.crypto = crypto;
+    cfg.feedback = feedback;
     let mut s = Session::new(cfg);
     s.seed_rtt_us(rtt_ms * 1_000);
     if prealloc_tx {
@@ -919,6 +938,14 @@ fn run_aud_rx(args: &[String]) -> String {
     let encrypt = arg_u64(args, "--encrypt", 1) != 0;
     let workers = arg_u64(args, "--workers", 4).max(1).min(viewers.max(1) as u64) as usize;
     let delay_stats = arg_u64(args, "--delay-stats", 0) != 0;
+    // Leave the first frames out of them: contributors start unevenly.
+    let delay_skip = arg_u64(args, "--delay-skip-ms", 0) * fps / 1_000;
+    // When the viewers report to the server.
+    let feedback = match arg_str(args, "--feedback", "steady").as_str() {
+        "steady" => FeedbackMode::Steady,
+        "on-change" => FeedbackMode::OnChange,
+        other => panic!("--feedback steady|on-change, not {other}"),
+    };
     // Take the server's GSO trains from the kernel whole (Linux 5.0+).
     let gro = arg_u64(args, "--gro", 1) != 0;
 
@@ -937,6 +964,8 @@ fn run_aud_rx(args: &[String]) -> String {
         bad_stamps: u64,
         fec_rec: u64,
         pkts_drop: u64,
+        pkts_dup: u64,
+        feedback_sent: u64,
         churn_joins: u64,
         steady_jits: Vec<u64>,
         heavy_jits: Vec<u64>,
@@ -990,7 +1019,7 @@ fn run_aud_rx(args: &[String]) -> String {
                     poll.registry().register(&mut mio_s, Token(k), MioInterest::READABLE).unwrap();
                     socks.push(mio_s);
                     let crypto = make_viewer_crypto(vid, false, encrypt);
-                    sessions.push(make_session((10_000 + vid) as u32, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, false, true));
+                    sessions.push(make_session_reporting(feedback, (10_000 + vid) as u32, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, false, true));
                     exp_cid.push(viewer_sub(vid, contribs, heavy_viewers) as u32);
                     is_heavy.push(vid < heavy_viewers);
                     let ch = churn_viewers > 0 && li >= viewers.saturating_sub(churn_viewers);
@@ -1040,7 +1069,8 @@ fn run_aud_rx(args: &[String]) -> String {
                                             let ct: [u8; MLKEM768_CT_LEN] = d[40..40 + MLKEM768_CT_LEN].try_into().unwrap();
                                             if let Some(new_c) = kp.decapsulate(&srv_x, &ct, None) {
                                                 let crypto_opt = if encrypt { Some(new_c) } else { None };
-                                                sessions[k] = make_session(
+                                                sessions[k] = make_session_reporting(
+                                                    feedback,
                                                     (10_000 + vids[k]) as u32,
                                                     rtt_ms,
                                                     lat_ms,
@@ -1156,6 +1186,8 @@ fn run_aud_rx(args: &[String]) -> String {
                     bad_stamps,
                     fec_rec: 0,
                     pkts_drop: 0,
+                    pkts_dup: 0,
+                    feedback_sent: 0,
                     churn_joins,
                     steady_jits: Vec::new(),
                     heavy_jits: Vec::new(),
@@ -1167,6 +1199,8 @@ fn run_aud_rx(args: &[String]) -> String {
                     let st = sessions[k].stats();
                     ws.fec_rec += st.pkts_fec_recovered;
                     ws.pkts_drop += st.pkts_dropped;
+                    ws.pkts_dup += st.pkts_dup;
+                    ws.feedback_sent += st.feedback_sent;
                     let mut deltas = Vec::new();
                     let mut min_d = i64::MAX;
                     let mut ok_k = 0u64;
@@ -1176,7 +1210,7 @@ fn run_aud_rx(args: &[String]) -> String {
                             let d = frame_done[k][f] as i64 - frame_sts[k][f] as i64;
                             deltas.push(d);
                             min_d = min_d.min(d);
-                            if delay_stats && !is_churn[k] {
+                            if delay_stats && !is_churn[k] && f as u64 >= delay_skip {
                                 ws.dones.push(FrameDone { contrib: exp_cid[k], frame: f as u32, done_us: frame_done[k][f], delay_us: d + t0_wall_us });
                             }
                         }
@@ -1219,6 +1253,8 @@ fn run_aud_rx(args: &[String]) -> String {
     let mut bad_stamps = 0u64;
     let mut fec_rec = 0u64;
     let mut pkts_drop = 0u64;
+    let mut pkts_dup = 0u64;
+    let mut feedback_sent = 0u64;
     let mut churn_joins = 0u64;
     let mut all_jits = Vec::new();
     let mut steady_jits = Vec::new();
@@ -1235,6 +1271,8 @@ fn run_aud_rx(args: &[String]) -> String {
         bad_stamps += w.bad_stamps;
         fec_rec += w.fec_rec;
         pkts_drop += w.pkts_drop;
+        pkts_dup += w.pkts_dup;
+        feedback_sent += w.feedback_sent;
         churn_joins += w.churn_joins;
         all_jits.extend(w.all_jits);
         steady_jits.extend(w.steady_jits);
@@ -1258,7 +1296,7 @@ fn run_aud_rx(args: &[String]) -> String {
     let join_p99 = pct(&mut join_lats, 99);
     let delay_json = if delay_stats { format!(",{}", delay_stats_json(dones)) } else { String::new() };
     format!(
-        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
+        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"pkts_dup\":{pkts_dup},\"feedback_sent\":{feedback_sent},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
         all_tot.saturating_sub(all_ok),
         steady_tot.saturating_sub(steady_ok),
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),

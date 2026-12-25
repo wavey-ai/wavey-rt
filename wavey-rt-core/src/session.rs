@@ -167,6 +167,8 @@ pub struct SessionConfig {
     /// How much work and memory the peer may take. The defaults suit every
     /// preset.
     pub limits: SessionLimits,
+    /// When a receiver reports to the sender. Ends that only send ignore it.
+    pub feedback: FeedbackMode,
 }
 
 impl Default for SessionConfig {
@@ -186,6 +188,7 @@ impl Default for SessionConfig {
             path_policy: PathPolicy::BestPath,
             crypto: None,
             limits: SessionLimits::default(),
+            feedback: FeedbackMode::default(),
         }
     }
 }
@@ -944,6 +947,9 @@ use holes::{DueKeys, HoleTab};
 mod guard;
 use guard::{Budget, Kind, ReplayGuard};
 pub use guard::{Arrival, SessionLimits};
+mod report;
+pub use report::FeedbackMode;
+use report::Reported;
 
 /// Pending equations that are not worth looking for the packets missing
 /// around them. Streams on links that lose a tenth rarely have more.
@@ -1124,6 +1130,8 @@ pub struct Session {
     rcv_loss_ppm: u32,
     /// What the last datagram said about the peer's address.
     last_arrival: Arrival,
+    /// Only kept in `FeedbackMode::OnChange`.
+    reported: Reported,
 
     // ----- Less often -----
     /// `pkts_recv`, `bytes_recv` and `feedback_sent` are kept above.
@@ -1341,6 +1349,7 @@ impl Session {
             fec_recovered_slab: Vec::new(),
             replay: ReplayGuard::new(limits.replay_window),
             last_arrival: Arrival::Unproven,
+            reported: Reported::default(),
             rtt_ceiling_us: 0,
             rtt_floor_us: 0,
             rtt_floor_loose: true,
@@ -4322,7 +4331,7 @@ impl Session {
         }
 
         // 4. Periodic feedback & per-hole re-NAK check.
-        let need_periodic_fb = self.feedback_due() && now_us >= self.next_fb_us;
+        let need_periodic_fb = self.report_due_us().is_some_and(|due| now_us >= due);
         let need_renak = self.lossy && self.has_due_renak(now_us);
         if self.fb_pending_immediate || need_renak || need_periodic_fb {
             self.emit_feedback(now_us, self.fb_pending_immediate || need_renak);
@@ -4341,6 +4350,7 @@ impl Session {
 
     // Preserve feedback between video frames and across a lost ACK.
     // A new source or tail probe restarts feedback after a quiet spell.
+    // (`FeedbackMode::Steady`; see `report_due_us`.)
     #[inline]
     fn feedback_due(&self) -> bool {
         self.rcv_init
@@ -4441,6 +4451,7 @@ impl Session {
     }
 
     fn emit_feedback(&mut self, now_us: u64, include_naks: bool) {
+        self.note_report(include_naks);
         self.fb_pending_immediate = false;
         self.fb_pkts_since = 0;
         self.next_fb_us = now_us + FEEDBACK_INTERVAL_US;
@@ -4795,7 +4806,8 @@ impl Session {
     /// been freed. An engine folds this into its timer, or an idle session
     /// keeps the memory its last burst took.
     pub fn next_receive_reclaim_us(&self) -> Option<u64> {
-        (self.rcv_trim_at_us != u64::MAX && !self.feedback_due()).then_some(self.rcv_trim_at_us)
+        (self.rcv_trim_at_us != u64::MAX && self.report_due_us().is_none())
+            .then_some(self.rcv_trim_at_us)
     }
 
     /// Next wake-up timestamp (µs) needed by timers, pacer, or TSBPD delivery.
@@ -4849,8 +4861,8 @@ impl Session {
             }
         }
         if self.rcv_init {
-            if self.feedback_due() {
-                min(self.next_fb_us);
+            if let Some(due) = self.report_due_us() {
+                min(due);
             }
             if self.has_holes() {
                 let iv = self.renak_interval_us();

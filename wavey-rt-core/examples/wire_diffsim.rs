@@ -18,7 +18,7 @@
 #[path = "../tests/support/wiresim.rs"]
 mod wiresim;
 
-use wavey_rt_core::{DeliveryMode, FecMode};
+use wavey_rt_core::{DeliveryMode, FecMode, FeedbackMode};
 use wiresim::{simulate, Drain, SimCase};
 
 struct Sel {
@@ -72,6 +72,13 @@ fn main() {
         Some(max) => Drain::Batch(max.parse().expect("batch=<packets per call>")),
         None => Drain::PerPacket,
     };
+    let feedback = if has("feedback=on-change") {
+        FeedbackMode::OnChange
+    } else {
+        FeedbackMode::Steady
+    };
+    // Another draw of the losses (thin grid).
+    let seed: u64 = args.iter().find_map(|a| a.strip_prefix("seed=")?.parse().ok()).unwrap_or(0);
     // Cases that overflow the sender ring panic by design; report, don't spam.
     std::panic::set_hook(Box::new(|_| {}));
 
@@ -93,6 +100,7 @@ fn main() {
                                         fec_mode: fec,
                                         jitter_us: jitter,
                                         drain,
+                                        feedback,
                                         ..SimCase::new(rtt, latency, loss, rate)
                                     };
                                     let Ok(o) = std::panic::catch_unwind(|| {
@@ -101,8 +109,50 @@ fn main() {
                                         println!("case {n} PANIC");
                                         continue;
                                     };
-                                    println!("tcase {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} | bad={}/{} pro={} carq={} rxm={} fecrec={} wh={:016x} sh={:x}",
-                                        fec_tag(fec), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.wire_hash, o.rx_stats_hash);
+                                    println!("tcase {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} | bad={}/{} pro={} carq={} rxm={} fecrec={} fb={} dup={} mean={} p99={} wh={:016x} sh={:x}",
+                                        fec_tag(fec), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.feedback, o.dup, o.delay_mean_us, o.delay_p99_us, o.wire_hash, o.rx_stats_hash);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if has("thin") {
+        let mut n = 0u64;
+        for &rtt in &[2u64, 20, 80, 200] {
+            for &latency in &[rtt / 2 + 6, rtt * 3 / 2, rtt * 2 + 30, rtt * 4 + 80] {
+                for &loss in &[0.0f64, 0.5, 2.0, 5.0, 12.0] {
+                    for &burst in &[1.0f64, 4.0] {
+                        for &(rate, fps) in &[(0.1f64, 50u64), (0.1, 200), (0.5, 15), (4.0, 24), (4.0, 60)] {
+                            for &fec in &[FecMode::Adaptive, FecMode::Off] {
+                                for &jitter in &[0u64, 3000] {
+                                    for &mode in &[DeliveryMode::Immediate, DeliveryMode::Tsbpd] {
+                                        n += 1;
+                                        if !sel.take(n) {
+                                            continue;
+                                        }
+                                        let c = SimCase {
+                                            burst_len: burst,
+                                            fec_mode: fec,
+                                            jitter_us: jitter,
+                                            mode,
+                                            secs: 20,
+                                            fps,
+                                            drain,
+                                            feedback,
+                                            ..SimCase::new(rtt, latency.max(6), loss, rate)
+                                        };
+                                        let Ok(o) = std::panic::catch_unwind(|| simulate(&c, 0x7417_FEED ^ n ^ (seed << 32))) else {
+                                            println!("case {n} PANIC");
+                                            continue;
+                                        };
+                                        println!("ncase {n} rtt={rtt} lat={} loss={loss} burst={burst} rate={rate} fps={fps} fec={} jit={jitter} mode={} | bad={}/{} pro={} carq={} rxm={} fecrec={} tails={} dlv={} fb={} dup={} mean={} p99={} wh={:016x} sh={:x}",
+                                            c.latency_ms, fec_tag(fec), mode.wire_tag(), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.tail_naks, o.delivered, o.feedback, o.dup, o.delay_mean_us, o.delay_p99_us, o.wire_hash, o.rx_stats_hash);
+                                    }
                                 }
                             }
                         }
@@ -144,6 +194,7 @@ fn main() {
                                                 outage_ms: if n % 5 == 0 { 30 } else { 0 },
                                                 outage_every_ms: if n % 5 == 0 { 1500 } else { 0 },
                                                 drain,
+                                                feedback,
                                                 ..SimCase::new(rtt, latency, loss, rate)
                                             };
                                             let Ok(o) = std::panic::catch_unwind(|| {
@@ -152,8 +203,8 @@ fn main() {
                                                 println!("case {n} PANIC");
                                                 continue;
                                             };
-                                            println!("xcase {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} mode={} enc={} | bad={}/{} pro={} carq={} rxm={} fecrec={} tails={} dlv={} wh={:016x} sh={:x}",
-                                                fec_tag(fec), mode.wire_tag(), u8::from(encrypted), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.tail_naks, o.delivered, o.wire_hash, o.rx_stats_hash);
+                                            println!("xcase {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} mode={} enc={} | bad={}/{} pro={} carq={} rxm={} fecrec={} tails={} dlv={} fb={} dup={} mean={} p99={} wh={:016x} sh={:x}",
+                                                fec_tag(fec), mode.wire_tag(), u8::from(encrypted), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.tail_naks, o.delivered, o.feedback, o.dup, o.delay_mean_us, o.delay_p99_us, o.wire_hash, o.rx_stats_hash);
                                         }
                                     }
                                 }
@@ -188,6 +239,7 @@ fn main() {
                                         fec_mode: fec,
                                         jitter_us: jitter,
                                         drain,
+                                        feedback,
                                         ..SimCase::new(rtt, latency, loss, rate)
                                     };
                                     let Ok(o) = std::panic::catch_unwind(|| {
@@ -196,8 +248,8 @@ fn main() {
                                         println!("case {n} PANIC");
                                         continue;
                                     };
-                                    println!("case {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} out={outage} | bad={}/{} pro={} carq={} rxm={} fecrec={} tails={} wh={:016x} sh={:x}",
-                                        fec_tag(fec), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.tail_naks, o.wire_hash, o.rx_stats_hash);
+                                    println!("case {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} out={outage} | bad={}/{} pro={} carq={} rxm={} fecrec={} tails={} fb={} dup={} mean={} p99={} wh={:016x} sh={:x}",
+                                        fec_tag(fec), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.tail_naks, o.feedback, o.dup, o.delay_mean_us, o.delay_p99_us, o.wire_hash, o.rx_stats_hash);
                                 }
                             }
                         }
