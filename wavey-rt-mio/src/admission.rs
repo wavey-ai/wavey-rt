@@ -322,7 +322,14 @@ struct Answer {
     latency_us: u32,
     rtt_us: u64,
     seen: u8,
+    echoed: bool,
     failed: bool,
+}
+
+impl Answer {
+    fn rank(&self) -> (bool, u8) {
+        (self.echoed, self.seen)
+    }
 }
 
 struct RawAnswer {
@@ -330,9 +337,16 @@ struct RawAnswer {
     id: u32,
     tag: u64,
     seen: u8,
+    echoed: bool,
     rtt_us: u64,
     hs: HandshakePayload,
     ct: Box<[u8; MLKEM768_CT_LEN]>,
+}
+
+impl RawAnswer {
+    fn rank(&self) -> (bool, u8) {
+        (self.echoed, self.seen)
+    }
 }
 
 impl Opening {
@@ -438,15 +452,18 @@ impl Engine {
             return;
         }
         // A key exchange was offered, so only a key exchange is an answer,
-        // whatever happened before; and one to a hello this caller sent.
+        // whatever happened before.
         if data.len() != HELLO_LEN + MLKEM768_CT_LEN
             || common.payload_len as usize != HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN
             || !matches_pqc_params(e.session.as_ref().unwrap().config(), hs)
-            || !op.hellos.contains(&common.timestamp_us)
         {
             self.adm.stats.answers_ignored += 1;
             return;
         }
+        // A listener returns the timestamp of the hello it answers. An
+        // answer without one of this caller's comes second to any with.
+        let echoed = op.hellos.contains(&common.timestamp_us);
+        let rtt_us = if echoed { rtt_us } else { 0 };
         let ct: Box<[u8; MLKEM768_CT_LEN]> = Box::new(
             data[HELLO_LEN..HELLO_LEN + MLKEM768_CT_LEN]
                 .try_into()
@@ -457,6 +474,9 @@ impl Engine {
         let tag = self.hello_index.hasher().hash_one(&data[COMMON_HDR_LEN..]);
         if let Some(a) = op.answers.iter_mut().find(|a| a.tag == tag) {
             a.seen = a.seen.saturating_add(1);
+            if echoed && !a.echoed {
+                (a.echoed, a.rtt_us) = (true, rtt_us);
+            }
             return;
         }
         let mut raw = RawAnswer {
@@ -464,11 +484,12 @@ impl Engine {
             id: common.conn_id,
             tag,
             seen: 1,
+            echoed,
             rtt_us,
             hs: hs.clone(),
             ct,
         };
-        if !op.tried {
+        if echoed && !op.tried {
             // The first answer, in practice the only one: at once.
             op.tried = true;
             self.complete_answer(now_us, &raw);
@@ -491,7 +512,10 @@ impl Engine {
         }
         self.adm.answers_seen += 1;
         let waiting = &mut self.adm.answers;
-        if waiting.iter().any(|w| w.tag == tag) {
+        if let Some(w) = waiting.iter_mut().find(|w| w.tag == tag) {
+            if raw.rank() > w.rank() {
+                *w = raw;
+            }
             return;
         }
         if waiting.len() < ANSWERS_PER_PASS {
@@ -504,12 +528,10 @@ impl Engine {
             .hasher()
             .hash_one((tag, self.adm.answers_seen))
             % self.adm.answers_seen;
-        if raw.seen > 1 {
-            let least = (0..waiting.len()).min_by_key(|&i| waiting[i].seen).unwrap();
-            if waiting[least].seen < raw.seen {
-                waiting[least] = raw;
-            }
-        } else if let Some(w) = waiting.get_mut(pick as usize).filter(|w| w.seen == 1) {
+        let least = (0..waiting.len()).min_by_key(|&i| waiting[i].rank()).unwrap();
+        if waiting[least].rank() < raw.rank() {
+            waiting[least] = raw;
+        } else if let Some(w) = waiting.get_mut(pick as usize).filter(|w| w.rank() == raw.rank()) {
             *w = raw;
         }
     }
@@ -545,7 +567,7 @@ impl Engine {
             let others = || (0..ANSWERS).filter(move |&i| i != active);
             let at = others()
                 .find(|&i| op.answers[i].failed)
-                .or_else(|| others().min_by_key(|&i| op.answers[i].seen))
+                .or_else(|| others().min_by_key(|&i| op.answers[i].rank()))
                 .unwrap();
             op.answers.remove(at);
             op.active -= usize::from(at < active);
@@ -557,13 +579,14 @@ impl Engine {
             latency_us: raw.hs.latency_us,
             rtt_us: raw.rtt_us,
             seen: raw.seen,
+            echoed: raw.echoed,
             failed: false,
         });
         // The one in use stays until it has had its chance, unless this
         // one comes again and again and that one does not.
         let new = op.answers.len() - 1;
         let current = &op.answers[op.active];
-        if !e.connected || current.failed || op.answers[new].seen > current.seen {
+        if !e.connected || current.failed || op.answers[new].rank() > current.rank() {
             self.use_answer(idx, now_us, new);
         }
     }
@@ -651,7 +674,7 @@ impl Engine {
             let fresh = |op: &Opening| {
                 (0..op.answers.len())
                     .filter(|&i| !op.answers[i].failed)
-                    .max_by_key(|&i| op.answers[i].seen)
+                    .max_by_key(|&i| op.answers[i].rank())
             };
             let next = fresh(op).or_else(|| {
                 // All had their turn: round again (the path may have been

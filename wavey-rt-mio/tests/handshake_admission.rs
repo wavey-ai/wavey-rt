@@ -158,6 +158,8 @@ struct Observer {
     after: usize,
     hello: Option<(u32, u32)>,
     forged: u64,
+    /// Added to the timestamp the forged answers return.
+    echo_off: u32,
     client_hellos: Vec<usize>,
     /// The listener's ServerHellos do not arrive (lost) while this is true.
     lose_answers: bool,
@@ -174,6 +176,7 @@ impl Observer {
             after: 0,
             hello: None,
             forged: 0,
+            echo_off: 0,
             client_hellos: Vec::new(),
             lose_answers: false,
         }
@@ -194,6 +197,7 @@ impl Observer {
         let mut key = [9u8; 32];
         key[..8].copy_from_slice(&self.forged.to_le_bytes());
         let body = pqc_body(&self.cfg, key, 0x0099_0000 + self.forged as u32);
+        let ts = ts.wrapping_add(self.echo_off);
         hello(HandshakeKind::ServerHello, id, ts, &body, &ct)
     }
 
@@ -431,20 +435,18 @@ fn a_caller_with_only_forged_answers_asks_again() {
 }
 
 /// Off the path the attacker has to guess: a forged answer that does not
-/// return the timestamp of one of the caller's hellos is not even tried.
+/// return the timestamp of one of the caller's hellos gives way at once to
+/// one that does, with no further hello.
 #[test]
-fn an_answer_to_no_hello_is_ignored() {
+fn an_answer_that_returns_no_timestamp_comes_second() {
     let mut j = Joined::new();
-    j.net.lose_answers = true;
-    assert!(j.until(|j| j.net.hello.is_some()).is_some());
-    let (ts, id) = j.net.hello.unwrap();
-    for off in [1u32, 1_000, 1 << 20, u32::MAX - ts] {
-        j.net.hello = Some((ts.wrapping_add(off).wrapping_add(7_777_777), id));
-        j.net.inject(1);
-        std::thread::sleep(Duration::from_millis(2));
-        j.caller.service(Instant::now()).unwrap();
-        assert!(!j.caller.is_connected(j.id), "connected to nobody");
-    }
+    j.net.before = 3;
+    j.net.echo_off = 7_777_777;
+    assert!(j.until(|j| j.caller.is_connected(j.id)).is_some());
+    let media = j.media_passes_both_ways(false);
+    println!("up {:?}, down {:?}", media[0], media[1]);
+    assert!(media.iter().all(Option::is_some), "{media:?}");
+    assert!(j.net.client_hellos.len() <= 2, "{:?}", j.net.client_hellos);
 }
 
 /// The caller's own answer of the first round trip is what it uses when
