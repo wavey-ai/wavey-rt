@@ -44,15 +44,31 @@ instead of 45.
 
 | | server's CPU time | all cycles on its CPUs | median delay | last viewer |
 | --- | --- | --- | --- | --- |
-| fat LTO, epoll (13 runs) | -1.8 % [-3.4, 0.0] | -1.2 % [-2.9, +1.8] | -1.9 % | -2.1 % |
-| PGO and fat LTO, epoll (13) | **-11.7 % [-13.6, -10.1]** | **-6.4 % [-8.1, -3.2]** | -7.0 % | -11.6 % |
-| PGO and fat LTO, io_uring (10) | **-9.7 % [-12.2, -7.1]** | -7.9 % [-14.8, -3.0] | -10.3 % | -14.8 % |
-| PGO, `runtime_fan` with 160-byte frames (12) | -5.3 % [-8.2, -1.3] | -5.1 % [-15.9, +6.1] | -1.7 % [-3.6, +9.6] | -4.7 % [-15.3, +6.9] |
+| fat LTO, epoll (10 runs) | -2.4 % [-4.5, -1.4] | -1.3 % [-3.6, -0.3] | -1.8 % | -4.5 % [-8.3, +2.9] |
+| PGO and fat LTO, epoll (10) | **-12.6 % [-14.0, -11.8]** | **-6.8 % [-10.3, -5.9]** | -7.5 % | -9.4 % [-13.5, 0.0] |
+| PGO and fat LTO, io_uring (10) * | **-9.7 % [-12.2, -7.1]** | -7.9 % [-14.8, -3.0] | -10.3 % | -14.8 % |
+| PGO, `runtime_fan` with 160-byte frames (12) * | -5.3 % [-8.2, -1.3] | -5.1 % [-15.9, +6.1] | -1.7 % [-3.6, +9.6] | -4.7 % [-15.3, +6.9] |
 
 "All cycles" includes the kernel's work for the viewers' sockets, which over loopback is done on the
 server's CPUs. The training never ran `runtime_fan`. The 99th percentile did not change measurably.
-Fat LTO alone is at the edge of what these runs can show; two earlier sets of 10 runs, which counted the
-server's own cycles, gave -4.4 % [-6.4, -0.7] and -4.2 % [-7.3, -2.3].
+(* Measured before `netsim_bench` was part of the training.)
+
+User cycles per datagram of one engine with 512 sessions (10 runs each), and of the simulated lossy
+links of `netsim_bench` (12):
+
+| | thin LTO | fat LTO | PGO and fat LTO |
+| --- | --- | --- | --- |
+| receive 1,316 B | 2,124 | -6.8 % | -16.2 % |
+| receive 8 x 1,316 B | 1,144 | -0.4 % | -3.8 % |
+| receive 160 B | 1,484 | -6.9 % | -17.1 % |
+| receive 160 B, 2,048 sessions | 1,821 | -5.3 % | -11.7 % |
+| send 8 x 1,316 B | 808 | -2.6 % | -5.5 % |
+| send 1,316 B | 1,732 | -7.0 % | -13.2 % |
+| send 160 B | 1,452 | -9.2 % | -15.5 % |
+| `netsim_bench`, whole run | 1,541 M | -1.9 % | -3.6 % |
+
+The training has to run everything that matters: before `netsim_bench` was part of it, the code for
+losses counted as code that never runs, and that line was 1.5 % slower than thin LTO.
 
 ## What was not worth it
 

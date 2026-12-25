@@ -39,7 +39,8 @@ flags="${RUSTFLAGS:-} -Cllvm-args=-disable-preinline"
 # choice of them gives every function another name, and then the profile is for
 # nothing, without a word.
 RUSTFLAGS="$flags -Cprofile-generate=$out/raw" CARGO_TARGET_DIR=$out/generate \
-  cargo build --release --target "$target" --workspace --example engine_fan --example engine_scale
+  cargo build --release --target "$target" --workspace --example engine_fan --example engine_scale \
+  --example netsim_bench
 bin=$out/generate/$target/release/examples
 
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
@@ -55,6 +56,10 @@ for io in epoll uring; do
     env $run IO=$io ENC=1 WARM=20 MEAS=40 EVENTS=0 "$bin/engine_scale"
   done
 done
+# Losses and what is done about them: what has not run is compiled as code that
+# never does, and would be slower than without a profile.
+"$bin/netsim_bench"
+
 # Nor does the profile say anything about the kernels: one that this CPU did not
 # use in the training would be compiled as code that never runs.
 "$profdata" merge --no-function='6crypto4aead' -o "$out/merged.profdata" "$out/raw"
