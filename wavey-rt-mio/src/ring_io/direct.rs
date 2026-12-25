@@ -51,6 +51,29 @@ unsafe impl Send for Direct {}
 // SAFETY: a shared `&Direct` reaches the plain counters only.
 unsafe impl Sync for Direct {}
 
+/// Writes `addr` to the head of `to` and nothing behind it, and returns its
+/// length: the kernel reads no further, so the rest need not be cleared for
+/// every message.
+#[inline]
+fn write_addr(to: &mut libc::sockaddr_storage, addr: SocketAddr) -> libc::socklen_t {
+    let at = ptr::from_mut(to);
+    // SAFETY: the storage is larger than either address and as aligned.
+    // Neither has padding, so all of the storage stays initialized.
+    let len = unsafe {
+        match addr {
+            SocketAddr::V4(v4) => {
+                at.cast::<libc::sockaddr_in>().write(v4.into());
+                mem::size_of::<libc::sockaddr_in>()
+            }
+            SocketAddr::V6(v6) => {
+                at.cast::<libc::sockaddr_in6>().write(v6.into());
+                mem::size_of::<libc::sockaddr_in6>()
+            }
+        }
+    };
+    len as libc::socklen_t
+}
+
 impl Direct {
     pub fn new() -> Box<Self> {
         // SAFETY: zeroed addresses, iovecs, headers and counters are valid
@@ -71,11 +94,9 @@ impl Direct {
                     iov_base: bytes.as_ptr().cast_mut().cast(),
                     iov_len: bytes.len(),
                 };
-                let (addr, len) = batch::addr_to_storage(r.dst);
-                self.addrs[i] = addr;
                 let h = &mut self.hdrs[i].msg_hdr;
+                h.msg_namelen = write_addr(&mut self.addrs[i], r.dst);
                 h.msg_name = ptr::from_mut(&mut self.addrs[i]).cast();
-                h.msg_namelen = len;
                 h.msg_iov = &mut self.iovs[i];
                 h.msg_iovlen = 1;
                 h.msg_control = ptr::null_mut();

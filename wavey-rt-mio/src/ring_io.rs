@@ -26,6 +26,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 
 mod direct;
+#[cfg(test)]
+mod watch_tests;
 
 /// Datagrams staged before they are submitted in the middle of a pass:
 /// the epoll backend's send batch. A larger figure saves enters in a pass

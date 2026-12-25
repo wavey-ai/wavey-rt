@@ -169,6 +169,66 @@ fn a_datagram_at_any_moment_wakes_the_engine() {
     }
 }
 
+/// A turn reads part of what waits in the socket and answers a session in
+/// the same turn. The submit of that answer reports nothing new, which must
+/// not hide that the rest is still there: no other datagram may come for it.
+#[test]
+fn a_backlog_behind_an_answer_is_not_slept_over() {
+    const STRAYS: u64 = 1_500;
+    for io in backends() {
+        let (mut tx, ids, mut rx) = joined(io, UdpGro::Auto, 1);
+        let quiet = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < quiet {
+            turn(&mut tx, 500);
+            turn(&mut rx, 500);
+        }
+        // A frame to answer, then more strays than one turn reads.
+        let frame = vec![0x77; 90_000];
+        tx.send_frame(Instant::now(), ids[0], 0, Priority::Ref, &frame).unwrap();
+        let sent = Instant::now() + Duration::from_millis(20);
+        while Instant::now() < sent {
+            tx.service(Instant::now()).unwrap();
+        }
+        let s = std::net::UdpSocket::bind(any()).unwrap();
+        let mut stray = [0u8; 32];
+        stray[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        for _ in 0..STRAYS {
+            s.send_to(&stray, rx.local_addr()).unwrap();
+        }
+        let before = rx.io_stats();
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut most = 0;
+        loop {
+            assert!(Instant::now() < end, "{io:?}: never idle");
+            let now = Instant::now();
+            let turn = rx.turn(now, Some(now + Duration::from_millis(100))).unwrap();
+            take(&mut rx);
+            most = most.max(turn.datagrams);
+            // (Media that became ready ends a turn too.)
+            if turn.timed_out {
+                break;
+            }
+        }
+        let after = rx.io_stats();
+        let read = after.recv_packets - before.recv_packets;
+        // The engine believes the socket empty. If it is not, one datagram
+        // more brings the forgotten ones with it. (Counted like this, a
+        // small socket buffer that dropped some strays does not matter.)
+        s.send_to(&stray, rx.local_addr()).unwrap();
+        let mut last = 0;
+        while last == 0 {
+            assert!(Instant::now() < end, "{io:?}: the last one was not read");
+            let now = Instant::now();
+            last = rx.turn(now, Some(now + Duration::from_secs(1))).unwrap().datagrams;
+        }
+        assert_eq!(last, 1, "{io:?}: asleep with datagrams waiting, {read} read");
+        if io == IoBackend::Uring {
+            assert!(read > most as u64, "one turn read all {read}: nothing was tested");
+            assert!(after.send_packets > before.send_packets, "nothing was answered");
+        }
+    }
+}
+
 /// A receiver of many sessions answers them in few calls, and all of them.
 #[test]
 fn many_sessions_are_answered_in_few_calls() {
