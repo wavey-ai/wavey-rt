@@ -58,7 +58,7 @@
 
 use aes_gcm_simd::{Aes256Gcm, Kernel};
 use ml_kem_simd::{DecapsulationKey, EncapsulationKey};
-use secret_bytes::{wipe, with_clean_stack, Mask, Secret};
+use secret_bytes::{wipe, wipe_registers, with_clean_stack, Mask, Secret};
 use std::net::SocketAddr;
 use x25519_simd::SecretKey;
 
@@ -126,8 +126,14 @@ impl std::fmt::Debug for CookieKey {
 
 impl CookieKey {
     pub fn random() -> Self {
+        Self::random_from(random::fill)
+    }
+
+    /// Here and below, where the random bytes come from is an argument, so that a test can
+    /// say what is asked for: a key that is made from too few of them looks like any other.
+    fn random_from(fill: impl FnOnce(&mut [u8])) -> Self {
         let mut key = Self { secret: [0; 32] };
-        random::fill(&mut key.secret);
+        fill(&mut key.secret);
         key
     }
 
@@ -138,7 +144,7 @@ impl CookieKey {
     /// Computes a 32-byte stateless cookie for `(peer, client_pubkey, bucket)`.
     pub fn compute(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64) -> [u8; 32] {
         let mut cookie = [0; 32];
-        cleanly::<HASHING, _>(|| self.mac(peer, client_pubkey, bucket, &mut cookie));
+        cleanly::<HASHING_SHORT, _>(|| self.mac(peer, client_pubkey, bucket, &mut cookie));
         cookie
     }
 
@@ -177,7 +183,7 @@ impl CookieKey {
         bucket: u64,
         cookie: &[u8; 32],
     ) -> bool {
-        let answer = cleanly::<HASHING, _>(|| {
+        let answer = cleanly::<HASHING_SHORT, _>(|| {
             let mut ok = false;
             // Bucket 0 has none before it.
             for bucket in (bucket.saturating_sub(1)..=bucket).rev() {
@@ -212,43 +218,15 @@ fn whole(answer: bool) -> u64 {
 const HANDSHAKE: usize = 24 * 1024;
 /// The same for calculating a tag, and comparing it with another.
 const HASHING: usize = 2 * 1024;
-
-/// [`secret_bytes::wipe_registers`], and the two registers that it leaves out.
-///
-/// The mask register `k0` of AVX-512: `asm!`, which it uses, cannot name it. After a KEM
-/// operation there are 32 bits of a secret message in it. The compiler takes `k0` first
-/// where it is free, as it is here; `tests/handshake_residue.rs` finds out whether it did.
-///
-/// `x18` of AArch64: Apple, Windows and Android keep it for themselves, but elsewhere the
-/// compiler uses it like any other, and X25519 leaves a part of a field element in it.
-#[inline(always)]
-fn wipe_registers() {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        #[target_feature(enable = "avx512f,avx512bw")]
-        fn wipe_k0() {
-            use std::arch::x86_64::{_cvtmask64_u64, _mm512_movepi8_mask, _mm512_setzero_si512};
-            let zero = std::hint::black_box(_mm512_setzero_si512());
-            std::hint::black_box(_cvtmask64_u64(_mm512_movepi8_mask(zero)));
-        }
-        use std::arch::is_x86_feature_detected as has;
-        if has!("avx512f") && has!("avx512bw") {
-            // SAFETY: the processor has both.
-            unsafe { wipe_k0() }
-        }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "freebsd"),
-        not(target_env = "ohos"),
-        not(miri)
-    ))]
-    // SAFETY: there is no instruction in it.
-    unsafe {
-        std::arch::asm!("", in("x18") 0u64, options(nomem, nostack, preserves_flags));
-    }
-    secret_bytes::wipe_registers();
-}
+/// The same if the message has no more than [`SHORT`] bytes, as those of a hello and of a
+/// cookie: they have to be cheap, for anybody may ask for them. (On AArch64 it takes a
+/// little more than 512.)
+const HASHING_SHORT: usize = if cfg!(target_arch = "x86_64") {
+    512
+} else {
+    1024
+};
+const SHORT: usize = 128;
 
 /// Runs `f`, then overwrites what it has left on the stack and in the registers. What it
 /// returns must be public.
@@ -257,6 +235,16 @@ fn cleanly<const N: usize, R>(f: impl FnOnce() -> R) -> R {
     let result = with_clean_stack::<N, _>(f);
     wipe_registers();
     result
+}
+
+/// The same for calculating the tag of a message of `len` bytes.
+#[inline(always)]
+fn cleanly_hashing<R>(len: usize, f: impl FnOnce() -> R) -> R {
+    if len <= SHORT {
+        cleanly::<HASHING_SHORT, _>(f)
+    } else {
+        cleanly::<HASHING, _>(f)
+    }
 }
 
 /// Ephemeral X25519 keypair (classical fallback / unit helper; derives AES-256-GCM keys).
@@ -273,11 +261,14 @@ impl std::fmt::Debug for EphemeralKeypair {
 
 impl EphemeralKeypair {
     pub fn generate() -> Self {
+        Self::generate_from(random::fill)
+    }
+
+    fn generate_from(fill: impl FnOnce(&mut [u8])) -> Self {
         let mut bytes = Secret::<[u8; 32]>::zeroed();
-        random::fill(&mut bytes[..]);
+        fill(&mut bytes[..]);
+        // It wipes the stack and the registers.
         let (secret, public) = SecretKey::from_bytes(&bytes);
-        // `x25519-simd` does it too, but not to those that `secret-bytes` leaves out.
-        wipe_registers();
         Self { secret, public }
     }
 
@@ -326,6 +317,10 @@ impl EphemeralKeypair {
 /// The client generates a `HybridKeypair`, sends `(x25519_public_bytes(),
 /// mlkem_ek_bytes())` in `ClientHello`, and completes the handshake in 1 RTT
 /// upon receiving `(server_x25519, mlkem_ct)` in `ServerHello`.
+///
+/// While it waits for that it takes about 10.5 KB of the heap: the ML-KEM key is kept
+/// expanded, so that its matrix is not made a second time when the answer comes. A program
+/// that opens many thousands of connections at once may notice.
 pub struct HybridKeypair {
     x25519_secret: SecretKey,
     x25519_public: [u8; 32],
@@ -343,9 +338,13 @@ impl std::fmt::Debug for HybridKeypair {
 impl HybridKeypair {
     /// Generates a fresh ephemeral X25519 + ML-KEM-768 keypair.
     pub fn generate() -> Self {
+        Self::generate_from(random::fill)
+    }
+
+    fn generate_from(fill: impl FnOnce(&mut [u8])) -> Self {
         // The X25519 secret, and the seed `d || z` of the ML-KEM key.
         let mut bytes = Secret::<[u8; 32 + 64]>::zeroed();
-        random::fill(&mut bytes[..]);
+        fill(&mut bytes[..]);
         Self::from_random(&bytes)
     }
 
@@ -411,12 +410,21 @@ pub fn hybrid_encapsulate(
     client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
     psk: Option<&[u8]>,
 ) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], SessionCrypto)> {
+    encapsulate_from(random::fill, client_x25519, client_mlkem_ek, psk)
+}
+
+fn encapsulate_from(
+    fill: impl FnOnce(&mut [u8]),
+    client_x25519: &[u8; 32],
+    client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
+    psk: Option<&[u8]>,
+) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], SessionCrypto)> {
     // FIPS 203 modulus check first: an invalid key costs no entropy and no
     // scalar multiplication.
     let ek = EncapsulationKey::new(client_mlkem_ek).ok()?;
     // The X25519 secret, and the message `m` of the encapsulation.
     let mut bytes = Secret::<[u8; 32 + 32]>::zeroed();
-    random::fill(&mut bytes[..]);
+    fill(&mut bytes[..]);
     encapsulate_with(&ek, client_x25519, psk, &bytes)
 }
 
@@ -436,9 +444,9 @@ fn encapsulate_with(
         x25519_simd::shared_secret(x25519_secret, client_x25519, &mut x_ss).ok()?;
         x25519_simd::public_key(x25519_secret, &mut server_x25519);
         // The function that takes `m` is not in the interface that `ml-kem-simd`
-        // documents, because `m` must be random: here it is, from the caller above. The
-        // documented one asks the system itself, and only by `getrandom(2)`: see
-        // `random.rs`.
+        // documents, because `m` must be random: whoever knows it knows the shared secret.
+        // Here it is, from the caller above, and the tests below find out if it is not.
+        // The documented one would ask the system a second time.
         ml_kem_simd::internal::encapsulate(client_mlkem_ek, m, &mut mlkem_ct, &mut pq_ss);
         Some(derive_hybrid_aes256(
             &x_ss,
@@ -608,13 +616,15 @@ impl SessionCrypto {
     /// Authenticate the canonical hello bytes (confirmation field zeroed).
     pub fn sign_hello(&self, message: &[u8]) -> [u8; 32] {
         let mut tag = [0; 32];
-        cleanly::<HASHING, _>(|| blake3::keyed_hash(&self.keys.tx_hello, message, &mut tag));
+        cleanly_hashing(message.len(), || {
+            blake3::keyed_hash(&self.keys.tx_hello, message, &mut tag);
+        });
         tag
     }
 
     pub fn verify_hello(&self, message: &[u8], tag: &[u8; 32]) -> bool {
         // Whoever sees the tag that was expected can send it.
-        let answer = cleanly::<HASHING, _>(|| {
+        let answer = cleanly_hashing(message.len(), || {
             let mut expected = Secret::zeroed();
             blake3::keyed_hash(&self.keys.rx_hello, message, &mut expected);
             whole(constant_time_eq(&expected, tag))
@@ -1029,6 +1039,148 @@ mod tests {
             out
         });
         assert_eq!(ours, cases::HANDSHAKE);
+    }
+
+    /// The bytes that [`known`] gives, none of them zero and no two alike.
+    const KNOWN: [u8; 96] = {
+        let mut bytes = [0; 96];
+        let mut i = 0;
+        while i < 96 {
+            bytes[i] = i as u8 + 1;
+            i += 1;
+        }
+        bytes
+    };
+
+    /// A source of known bytes, once, that says how many were asked for.
+    fn known(asked: &mut usize) -> impl FnOnce(&mut [u8]) + '_ {
+        |bytes| {
+            *asked = bytes.len();
+            bytes.copy_from_slice(&KNOWN[..bytes.len()]);
+        }
+    }
+
+    /// Everything about a key that depends on the random bytes: public keys, and the
+    /// ML-KEM key in the form of the standard, which ends with `z`.
+    fn all_of(key: &HybridKeypair) -> Vec<u8> {
+        let mut dk = [0; 2400];
+        key.mlkem.write_bytes(&mut dk);
+        let mut shared = [0; 32];
+        // Of the X25519 secret, more than its public key does not come out.
+        let peer = x25519_public(&[7; 32]);
+        key.x25519_secret.shared_secret(&peer, &mut shared).unwrap();
+        [&key.x25519_public[..], &shared, &key.mlkem_ek_bytes(), &dk].concat()
+    }
+
+    /// All that a key needs is asked for, and all of it goes into the key. Nothing else
+    /// would notice if it was less: such a key looks and works like any other, but anybody
+    /// who knows of the mistake has the session keys.
+    #[test]
+    fn all_of_the_random_bytes_are_used() {
+        let mut asked = 0;
+        let key = HybridKeypair::generate_from(known(&mut asked));
+        assert_eq!(asked, 96);
+        assert_eq!(all_of(&key), all_of(&HybridKeypair::from_random(&KNOWN)));
+
+        let peer = HybridKeypair::generate();
+        let (x, ek) = (peer.x25519_public_bytes(), peer.mlkem_ek_bytes());
+        let mut asked = 0;
+        let ours = encapsulate_from(known(&mut asked), &x, &ek, None).unwrap();
+        assert_eq!(asked, 64);
+        let random = KNOWN[..64].try_into().unwrap();
+        let ek = EncapsulationKey::new(&ek).unwrap();
+        let expected = encapsulate_with(&ek, &x, None, random).unwrap();
+        assert_eq!((ours.0, ours.1), (expected.0, expected.1));
+        assert_eq!(ours.2.sign_hello(b"m"), expected.2.sign_hello(b"m"));
+
+        let mut asked = 0;
+        let key = EphemeralKeypair::generate_from(known(&mut asked));
+        assert_eq!(asked, 32);
+        assert_eq!(key.public, x25519_public(KNOWN[..32].try_into().unwrap()));
+
+        let mut asked = 0;
+        let key = CookieKey::random_from(known(&mut asked));
+        assert_eq!(asked, 32);
+        assert_eq!(key.secret, KNOWN[..32]);
+    }
+
+    /// Whether every 32 bytes of the one differ from those of the other.
+    fn differ_everywhere(one: &[u8], other: &[u8]) -> bool {
+        let mut parts = one.chunks(32).zip(other.chunks(32));
+        one.len() == other.len() && parts.all(|(a, b)| a != b)
+    }
+
+    /// The same through the functions that everybody calls, with the system's bytes: two
+    /// calls agree in nothing, and what they give is not what zeroes would.
+    #[test]
+    fn every_part_of_a_new_key_is_new() {
+        let zeroes = HybridKeypair::from_random(&[0; 96]);
+        let keys = [HybridKeypair::generate(), HybridKeypair::generate()];
+        let [a, b, zero] = [&keys[0], &keys[1], &zeroes].map(all_of);
+        assert!(differ_everywhere(&a, &b));
+        assert!(differ_everywhere(&a, &zero) && differ_everywhere(&b, &zero));
+
+        // The server's answers to one client.
+        let (x, ek) = (keys[0].x25519_public_bytes(), keys[0].mlkem_ek_bytes());
+        let answers = [(); 2].map(|()| hybrid_encapsulate(&x, &ek, None).unwrap());
+        let ek = EncapsulationKey::new(&ek).unwrap();
+        let zero = encapsulate_with(&ek, &x, None, &[0; 64]).unwrap();
+        let [a, b, zero] = [&answers[0], &answers[1], &zero]
+            .map(|(server_x, ct, crypto)| [&server_x[..], ct, &crypto.sign_hello(b"m")].concat());
+        assert!(differ_everywhere(&a, &b));
+        assert!(differ_everywhere(&a, &zero) && differ_everywhere(&b, &zero));
+
+        let keys = [EphemeralKeypair::generate(), EphemeralKeypair::generate()];
+        assert_ne!(keys[0].public, keys[1].public);
+        assert!(keys.iter().all(|k| k.public != x25519_public(&[0; 32])));
+
+        let keys = [CookieKey::random(), CookieKey::random()];
+        for part in 0..4 {
+            let [a, b] = [0, 1].map(|i| &keys[i].secret[8 * part..8 * part + 8]);
+            assert!(a != b && a != [0; 8] && b != [0; 8]);
+        }
+    }
+
+    /// Each of the 256 bits of a hello tag and of a cookie counts.
+    #[test]
+    fn a_tag_with_one_wrong_bit_is_refused() {
+        let (tx, rx) = ([0x11; 32], [0x22; 32]);
+        let ends = [
+            SessionCrypto::from_keys(tx, rx),
+            SessionCrypto::from_keys(rx, tx),
+        ];
+        let tag = ends[0].sign_hello(b"hello");
+        assert!(ends[1].verify_hello(b"hello", &tag));
+
+        let key = CookieKey::from_bytes([0x31; 32]);
+        let (peer, client) = ("198.51.100.7:9000".parse().unwrap(), [0x7C; 32]);
+        let cookie = key.compute(peer, &client, 100);
+        for bucket in [100, 101] {
+            assert!(key.verify(peer, &client, bucket, &cookie));
+        }
+        for bit in 0..256 {
+            let (mut tag, mut cookie) = (tag, cookie);
+            tag[bit / 8] ^= 1 << (bit % 8);
+            assert!(!ends[1].verify_hello(b"hello", &tag), "bit {bit}");
+            cookie[bit / 8] ^= 1 << (bit % 8);
+            for bucket in [100, 101] {
+                assert!(!key.verify(peer, &client, bucket, &cookie), "bit {bit}");
+            }
+        }
+    }
+
+    /// The key that every cookie of a server is made with is in the structure itself.
+    #[test]
+    fn a_dropped_cookie_key_is_zero() {
+        let mut slot = std::mem::MaybeUninit::new(CookieKey::from_bytes([0xA7; 32]));
+        let at = slot.as_mut_ptr();
+        // SAFETY: there is a key, which is not used again: afterwards only its memory is
+        // read, which is still ours, and of which any bytes are a value.
+        let left = unsafe {
+            std::ptr::drop_in_place(at);
+            at.cast::<[u8; size_of::<CookieKey>()]>().read_volatile()
+        };
+        assert_eq!(left, [0; 32]);
     }
 
     /// Fresh keys agree, a corrupted ciphertext does not, and encapsulation keys with an

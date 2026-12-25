@@ -11,8 +11,12 @@ keywords.workspace = true
 categories.workspace = true
 documentation = "https://docs.rs/wavey-rt-core"
 readme = "../README.md"
-# It needs test-support, which Cargo leaves out of the package: see below.
-exclude = ["tests/handshake_residue.rs"]
+# They need test-support, which Cargo leaves out of the package: see below.
+exclude = [
+    "tests/handshake_residue.rs",
+    "tests/random_source.rs",
+    "tests/support/leftovers.rs",
+]
 description = "Sans-I/O broadcast-grade real-time video transport core (frame-native, SIMD sliding-window RLNC FEC + coded ARQ, 1-RTT crypto, multipath)"
 
 # Our own crates and nothing else, on no system: scripts/check_dependencies.sh holds
