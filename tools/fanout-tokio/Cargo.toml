@@ -1,4 +1,6 @@
-# Not a member of the wavey-rt workspace: tokio is only ever in this lock file.
+# Not a member of the wavey-rt workspace: tokio is only ever in this crate's
+# lock file. That file is committed, so that a lab run months later compares
+# with the same tokio.
 [workspace]
 
 [package]
@@ -12,7 +14,8 @@ libc = "0.2"
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
-# As the lab builds fanout_bench (--no-default-features).
+# Without default features, as scripts/run_fanout_lab.py builds fanout_bench:
+# the engines of one run must not differ in their crypto.
 wavey-rt-core = { path = "../../wavey-rt-core", default-features = false }
 wavey-rt-mio = { path = "../../wavey-rt-mio", default-features = false }
 
