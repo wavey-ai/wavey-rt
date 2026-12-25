@@ -918,13 +918,20 @@ fn the_first_frame_does_not_wait_for_a_proof() {
         lst.set_listen_config(big.clone());
         let viewer = socket();
         let kp = HybridKeypair::generate();
-        viewer
-            .send_to(&client_hello(&big, &kp, 5), lst.local_addr())
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(5));
+        let hello = client_hello(&big, &kp, 5);
+        let start = Instant::now();
+        let mut hellos = 0;
         let mut clock = Clock::new();
         let mut id = None;
         while id.is_none() {
+            // A caller repeats its hello: the system may lose one, also on
+            // loopback.
+            if start.elapsed() >= hellos * Duration::from_millis(500) {
+                assert!(hellos < 20, "no session after {hellos} hellos");
+                viewer.send_to(&hello, lst.local_addr()).unwrap();
+                hellos += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
             clock.step(&mut lst, Duration::from_micros(100));
             id = lst.pop_accepted();
         }
