@@ -11,7 +11,8 @@ use std::time::Duration;
 
 pub type Handle = OwnedFd;
 pub type Ref<'a> = BorrowedFd<'a>;
-pub type List = Vec<libc::epoll_event>;
+pub type Raw = libc::epoll_event;
+pub type List = Vec<Raw>;
 /// (The kernel forgets a socket when it is closed.)
 pub type Place = ();
 pub fn keep((): Place) {}

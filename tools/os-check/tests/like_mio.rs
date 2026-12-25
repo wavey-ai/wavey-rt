@@ -279,8 +279,9 @@ fn both_wait_alike() {
     scene::<Ours>();
 }
 
-/// Frames from one engine to another, both in a poll of mio's: `mio::Registry`
-/// and `mio::Token` as they are, and mio's waker through a closure.
+/// Frames from one engine to another, both in a poll of mio's, as the
+/// documentation of `wavey_rt_mio` has it: `mio::Registry` and `mio::Token` as
+/// they are, mio's waker through a closure, and tokens compared as numbers.
 #[test]
 fn engines_live_in_a_mio_event_loop() {
     for with_waiter in [false, true] {
@@ -299,6 +300,7 @@ fn engines_live_in_a_mio_event_loop() {
         let mut events = mio::Events::with_capacity(8);
         let mut waiter = Waiter::new(8);
         let (mut woken, mut sent, mut got) = (false, 0, 0);
+        let mut heard = 0;
         let end = Instant::now() + Duration::from_secs(20);
         while !(woken && got == 50) {
             assert!(Instant::now() < end, "woken: {woken}, {got} of {sent}");
@@ -326,7 +328,25 @@ fn engines_live_in_a_mio_event_loop() {
             } else {
                 poll.poll(&mut events, wait).unwrap();
                 woken |= events.iter().any(|e| e.token() == mio::Token(9));
+                for event in &events {
+                    let of = [&tx, &rx].map(|e| event.token().0 == e.token().0);
+                    assert!(of != [false; 2] || event.token() == mio::Token(9));
+                    heard += u32::from(of != [false; 2]);
+                }
             }
+        }
+        assert!(with_waiter || heard > 0);
+
+        // An engine that was shut down has left the poll.
+        for mut engine in [tx, rx] {
+            engine.shutdown().unwrap();
+            // (Until what was under way to the other one is there.)
+            let quiet = Some(Duration::from_millis(20));
+            while waiter.wait(&mut poll.registry(), quiet).unwrap() > 0 {}
+            let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+            from.send_to(&[0; 40], engine.local_addr()).unwrap();
+            let time = Some(Duration::from_millis(50));
+            assert_eq!(waiter.wait(&mut poll.registry(), time).unwrap(), 0);
         }
     }
 }

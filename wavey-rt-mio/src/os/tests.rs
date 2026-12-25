@@ -364,6 +364,28 @@ fn a_wait_in_two_calls_is_as_exact() {
     assert_eq!(wait(None), (1, 1));
 }
 
+/// The names that code written for mio uses.
+#[test]
+fn a_poll_is_used_as_in_mio() {
+    use super::{Events, Poll, Token, Waker};
+    const EITHER: Interest = Interest::READABLE.add(Interest::WRITABLE);
+    assert_eq!(EITHER, BOTH);
+    assert_eq!(EITHER, Interest::READABLE | Interest::WRITABLE);
+    let mut poll = Poll::new().unwrap();
+    let wakers = [1, 2].map(|t| Waker::new(poll.registry(), Token(t)).unwrap());
+    wakers.iter().for_each(|w| w.wake().unwrap());
+    let mut events = Events::with_capacity(4);
+    poll.poll(&mut events, LONG).unwrap();
+    let mut seen = Vec::new();
+    for event in &events {
+        assert!(event.is_readable());
+        seen.push(event.token());
+    }
+    assert!(seen.iter().copied().eq(events.iter().map(|e| e.token())));
+    seen.sort_unstable();
+    assert_eq!(seen, [Token(1), Token(2)]);
+}
+
 #[test]
 fn timeouts_are_never_cut_short() {
     let ms = |t| super::whole_ms(Some(t));

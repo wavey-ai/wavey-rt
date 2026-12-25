@@ -8,7 +8,8 @@ use std::time::Duration;
 
 pub type Handle = OwnedFd;
 pub type Ref<'a> = BorrowedFd<'a>;
-pub type List = Vec<libc::kevent>;
+pub type Raw = libc::kevent;
+pub type List = Vec<Raw>;
 /// (The kernel forgets a socket when it is closed.)
 pub type Place = ();
 pub fn keep((): Place) {}

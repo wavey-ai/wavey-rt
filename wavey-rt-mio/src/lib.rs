@@ -14,10 +14,28 @@
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
 //!
 //! An engine waits by itself ([`Engine::open`]), in a [`Poll`] with others
-//! ([`Engine::bind`]), or in an event loop of another crate: `bind` takes a
-//! `&mio::Registry` and a `mio::Token` as they are (see [`AsPoll`] and
-//! [`EngineWaker::from_fn`]). The pollers and the system calls are this
-//! crate's own; it depends on nothing but `wavey-rt-core`.
+//! ([`Engine::bind`]), or in an event loop of another crate (next section).
+//! The pollers and the system calls are this crate's own; it depends on
+//! nothing but `wavey-rt-core`.
+//!
+//! # In a `mio` event loop
+//!
+//! On Linux, Android, Apple's systems and the BSDs, and from `mio` 1.2 on,
+//! `bind` takes a `&mio::Registry` and a `mio::Token` as they are (see
+//! [`AsPoll`]). The rest differs a little:
+//!
+//! * whose event it is: `event.token().0 == engine.token().0`;
+//! * to wake the engine: `EngineWaker::from_fn(move || waker.wake())` with
+//!   mio's `Waker` ([`EngineWaker::from_fn`]);
+//! * to wait to the nanosecond: `waiter.wait(&mut poll.registry(), ..)`
+//!   ([`Waiter::wait`]).
+//!
+//! On Windows, illumos and Solaris an engine cannot join a `mio` poll. Let it
+//! wait by itself on a thread of its own, or move the loop to this crate's
+//! [`Poll`]. That, [`Events`], [`Event`], [`Interest`], [`Registry`],
+//! [`Token`] and [`Waker`] go by the names they have in `mio` and are used
+//! the same way; mio's `event::Source`, priority events,
+//! `Event::is_write_closed` and `Events::capacity` have no counterpart here.
 
 mod admission;
 mod batch;
@@ -1544,6 +1562,11 @@ impl EngineWaker {
     }
 }
 
+/// A `wake` that panics leaves nothing half done here. (What it leaves behind
+/// in the caller's closure is for the caller to know.)
+impl std::panic::UnwindSafe for EngineWaker {}
+impl std::panic::RefUnwindSafe for EngineWaker {}
+
 impl From<Arc<Waker>> for EngineWaker {
     fn from(waker: Arc<Waker>) -> Self {
         Self(WakerKind::Poll(waker))
@@ -2216,6 +2239,8 @@ impl Engine {
         self.hello_budget_us = budget_us;
     }
 
+    /// The token this engine's events come with. (In a `mio` event loop,
+    /// compare the numbers: `event.token().0 == engine.token().0`.)
     #[inline]
     pub fn token(&self) -> Token {
         self.token

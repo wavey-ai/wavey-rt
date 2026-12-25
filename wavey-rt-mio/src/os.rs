@@ -121,6 +121,11 @@ impl Interest {
     pub const READABLE: Interest = Interest(1);
     pub const WRITABLE: Interest = Interest(2);
 
+    /// Both. (`|` does the same, but not in a constant.)
+    #[allow(clippy::should_implement_trait)]
+    pub const fn add(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
     pub const fn is_readable(self) -> bool {
         self.0 & 1 != 0
     }
@@ -132,7 +137,7 @@ impl Interest {
 impl std::ops::BitOr for Interest {
     type Output = Self;
     fn bitor(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+        self.add(other)
     }
 }
 
@@ -144,6 +149,12 @@ pub struct Event {
 }
 
 impl Event {
+    #[inline]
+    fn of(raw: &imp::Raw) -> Self {
+        let (token, what) = imp::event(raw);
+        Self { token, what }
+    }
+
     /// The token of the socket or [`Waker`] this is about.
     #[inline]
     pub fn token(&self) -> Token {
@@ -201,10 +212,32 @@ impl Events {
     }
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = Event> + '_ {
-        self.0.iter().map(|event| {
-            let (token, what) = imp::event(event);
-            Event { token, what }
-        })
+        self.0.iter().map(Event::of)
+    }
+}
+
+impl<'a> IntoIterator for &'a Events {
+    type Item = Event;
+    type IntoIter = Iter<'a>;
+    #[inline]
+    fn into_iter(self) -> Iter<'a> {
+        Iter(self.0.iter())
+    }
+}
+
+/// [`Events::iter`] under a name, for `for event in &events`. (Not its type:
+/// that would cost a loop over a [`Waiter`](crate::Waiter) an instruction.)
+pub struct Iter<'a>(std::slice::Iter<'a, imp::Raw>);
+
+impl Iterator for Iter<'_> {
+    type Item = Event;
+    #[inline]
+    fn next(&mut self) -> Option<Event> {
+        self.0.next().map(Event::of)
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
     }
 }
 
@@ -269,7 +302,10 @@ impl Registry {
 /// socket.send_to(b"hello", socket.local_addr()?)?;
 /// let mut events = Events::with_capacity(8);
 /// poll.poll(&mut events, Some(Duration::from_secs(5)))?;
-/// assert_eq!(events.iter().next().unwrap().token(), Token(7));
+/// for event in &events {
+///     assert_eq!(event.token(), Token(7));
+/// }
+/// # assert_eq!(events.iter().count(), 1);
 /// # Ok(()) }
 /// ```
 #[derive(Debug)]
@@ -304,9 +340,20 @@ impl Poll {
 /// [`Waiter`](crate::Waiter) can wait on: a [`Poll`] or its [`Registry`].
 ///
 /// On Linux, Android, Apple's systems and the BSDs it is also anything else
-/// that lends an `epoll` or `kqueue` descriptor, so an engine can live in an
-/// event loop this crate knows nothing about (`&mio::Registry` for one). The
-/// events there carry the token as their user data, and are edge-triggered.
+/// that lends an `epoll` or `kqueue` descriptor (`AsFd`), so an engine can live
+/// in an event loop this crate knows nothing about: a `&mio::Registry` for
+/// one, from `mio` 1.2 on. The events there carry the token as their user data,
+/// and are edge-triggered.
+///
+/// On Windows, illumos and Solaris there is no such descriptor. There an
+/// engine can wait by itself on a thread of its own
+/// ([`Engine::open`](crate::Engine::open)), next to another crate's loop.
+#[diagnostic::on_unimplemented(
+    message = "an engine cannot wait in a `{Self}` on this system",
+    label = "neither this crate's `Poll` or `Registry` nor, where the system has them, \
+             something that lends an `epoll` or `kqueue` descriptor (`AsFd`)",
+    note = "`mio::Registry` lends one from mio 1.2 on, but not on Windows, illumos and Solaris"
+)]
 pub trait AsPoll {
     #[doc(hidden)]
     fn handle(&self) -> PollRef<'_>;
