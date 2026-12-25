@@ -8,6 +8,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use wavey_rt_core::wire::{COMMON_HDR_LEN, HANDSHAKE_PAYLOAD_LEN};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
 use wavey_rt_mio::{Engine, EngineConfig, ShardGroup, UdpGro};
 
@@ -82,14 +83,21 @@ fn media_is_the_same_with_and_without_gro() {
             let id_b = id_b.unwrap();
             // Odd sizes, so that frames end in short fragments.
             let frame: Vec<u8> = (0..30_011).map(|i| (i * 31 + 7) as u8).collect();
-            let want = 20 * 2 * frame.len();
             let mut got = 0;
             let mut fid = 0;
             let deadline = Instant::now() + Duration::from_secs(10);
-            while got < want {
+            loop {
+                let want = fid as usize * 2 * frame.len();
+                // With `Auto` the option is on some moments after the first
+                // frames: go on until it has shown.
+                let trains = a.io_stats().gro_trains.min(b.io_stats().gro_trains);
+                let more = fid < 20 || (gro == UdpGro::Auto && trains <= 10);
+                if !more && got == want {
+                    break;
+                }
                 assert!(Instant::now() < deadline, "{got} of {want} bytes, gro {gro:?}");
                 let now = Instant::now();
-                if fid < 20 {
+                if more {
                     a.send_frame(now, id_a, fid, Priority::Ref, &frame).unwrap();
                     b.send_frame(now, id_b, fid, Priority::Ref, &frame).unwrap();
                     fid += 1;
@@ -106,7 +114,6 @@ fn media_is_the_same_with_and_without_gro() {
                 }
                 let _ = poll.poll(&mut events, Some(Duration::from_millis(1)));
             }
-            assert_eq!(got, want);
             for (e, from) in [(&a, &b), (&b, &a)] {
                 let st = e.io_stats();
                 assert!(st.recv_packets <= from.io_stats().send_packets, "{st:?}");
@@ -150,7 +157,9 @@ fn auto_does_not_pay_for_datagrams_that_stay_alone() {
     }
     assert!(!e.io_stats().gro_active);
     // The same senders in rows: now it pays.
-    for _ in 0..40 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !e.io_stats().gro_active {
+        assert!(Instant::now() < deadline);
         for s in many.iter().take(10) {
             for _ in 0..10 {
                 s.send_to(&stray(0x1234_5678, 90), e.local_addr()).unwrap();
@@ -161,7 +170,6 @@ fn auto_does_not_pay_for_datagrams_that_stay_alone() {
             e.service(Instant::now()).unwrap();
         }
     }
-    assert!(e.io_stats().gro_active);
 }
 
 /// A pass reads its 2,048 datagrams, not 2,048 trains, asks to be called
@@ -205,32 +213,36 @@ fn the_limit_of_a_pass_counts_datagrams() {
     assert_eq!(e.io_stats().recv_syscalls, calls);
 }
 
+/// The engines of a group, each with a poll of its own as on its own thread
+/// (and a poll can have one waker).
 struct Shards {
     group: ShardGroup,
-    poll: Poll,
+    polls: Vec<Poll>,
     engines: Vec<Engine>,
+    /// The engines' clock runs this far ahead.
+    ahead: Duration,
 }
 
 fn shards(count: usize, cfg: &EngineConfig) -> Shards {
     let group = ShardGroup::bind(any("127.0.0.1"), count, cfg).unwrap();
-    let poll = Poll::new().unwrap();
-    let engines = (0..count)
+    let (polls, engines) = (0..count)
         .map(|i| {
-            let waker = Arc::new(Waker::new(poll.registry(), Token(100 + i)).unwrap());
-            let mut e = group.engine(i, poll.registry(), Token(i), waker).unwrap();
+            let poll = Poll::new().unwrap();
+            let waker = Arc::new(Waker::new(poll.registry(), Token(1)).unwrap());
+            let mut e = group.engine(i, poll.registry(), Token(0), waker).unwrap();
             e.set_listen_config(session_cfg());
             e.set_rx_gating(true);
             // The first pass reads in any case; later ones only on demand.
             e.service(Instant::now()).unwrap();
-            e
+            (poll, e)
         })
-        .collect();
-    Shards { group, poll, engines }
+        .unzip();
+    Shards { group, polls, engines, ahead: Duration::ZERO }
 }
 
 impl Shards {
-    /// Services the engines as their owners would (woken by a readable
-    /// socket or by their waker) until `n` more datagrams were read.
+    /// Services the engines as their owners would (each woken by its
+    /// readable socket or by its waker) until `n` more datagrams were read.
     fn run(&mut self, n: u64) {
         let start = self.read();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -238,16 +250,19 @@ impl Shards {
         let mut quiet = 0;
         while quiet < 3 {
             assert!(Instant::now() < deadline, "{} of {n}", self.read() - start);
-            self.poll.poll(&mut events, Some(Duration::from_millis(5))).unwrap();
-            for ev in &events {
-                let i = ev.token().0 % 100;
-                if ev.token().0 < 100 {
-                    self.engines[i].set_rx_gating(false);
+            let mut idle = true;
+            for (poll, engine) in self.polls.iter_mut().zip(&mut self.engines) {
+                poll.poll(&mut events, Some(Duration::from_millis(1))).unwrap();
+                if events.is_empty() {
+                    continue;
                 }
-                self.engines[i].service(Instant::now()).unwrap();
-                self.engines[i].set_rx_gating(true);
+                idle = false;
+                if events.iter().any(|ev| ev.token() == Token(0)) {
+                    engine.note_readable();
+                }
+                engine.service(Instant::now() + self.ahead).unwrap();
             }
-            quiet = if events.is_empty() && self.read() - start >= n { quiet + 1 } else { 0 };
+            quiet = if idle && self.read() - start >= n { quiet + 1 } else { 0 };
         }
     }
 
@@ -258,6 +273,30 @@ impl Shards {
     fn read(&self) -> u64 {
         self.sum(|s| s.recv_packets)
     }
+
+    /// Sends `count` trains of these datagrams, `ids` being their
+    /// connections in turn, and lets the shards read them, ten at a time.
+    fn trains(&mut self, src: &UdpSocket, count: usize, ids: &[u32]) {
+        let train: Vec<_> = ids.iter().map(|&id| stray(id, 200)).collect();
+        for sent in (0..count).step_by(10) {
+            let n = (count - sent).min(10);
+            for _ in 0..n {
+                send_train(src, self.group.local_addr(), &train);
+            }
+            self.run((n * ids.len()) as u64);
+        }
+    }
+
+    /// How many shards take trains.
+    fn active(&self) -> u64 {
+        self.sum(|s| u64::from(s.gro_active))
+    }
+}
+
+/// `n` datagrams of a train for shard 0 of 4, every `every`th of them for
+/// shard 1.
+fn mixed(n: usize, every: usize) -> Vec<u32> {
+    (0..n).map(|i| if i % every == every - 1 { 101 } else { 100 }).collect()
 }
 
 /// The kernel steers a train by its first datagram. All of one connection:
@@ -283,30 +322,97 @@ fn a_train_reaches_the_shard_of_its_connection() {
 
 /// A train of several connections, as a network card's receive path builds
 /// it from one peer socket: every datagram still reaches its own shard, and
-/// the group stops taking trains, idle shards included, so that the kernel
-/// steers datagram by datagram again.
+/// a few of them among thousands do not cost the group its trains. (Two
+/// ordinary sessions of one peer, thirty frames a second each, make a
+/// handful such trains a minute.)
 #[test]
-fn a_train_across_shards_is_forwarded_once_and_ends_gro_for_the_group() {
+fn a_few_datagrams_of_other_shards_do_not_end_gro() {
     let mut s = shards(4, &cfg(UdpGro::On));
     let src = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let dst = s.group.local_addr();
-    let mixed: Vec<_> = (0..40).map(|i| stray(100 + i % 2, 200)).collect();
-    send_train(&src, dst, &mixed);
-    s.run(40);
-    assert_eq!(s.sum(|x| x.shard_forwarded), 20);
-    assert_eq!(s.sum(|x| x.shard_received), 20);
+    let all = |id: u32| vec![id; 60];
+    // One in the first train, then one in 20 for a while: under the limit.
+    s.trains(&src, 1, &mixed(60, 60));
+    s.trains(&src, 80, &all(102));
+    assert_eq!((s.active(), s.sum(|x| x.shard_forwarded)), (4, 1));
+    s.trains(&src, 220, &mixed(60, 20));
+    let sent = (1 + 80 + 220) * 60;
+    assert_eq!(s.sum(|x| x.shard_forwarded), 1 + 220 * 3);
+    assert_eq!(s.sum(|x| x.shard_received), 1 + 220 * 3);
     assert_eq!(s.sum(|x| x.shard_dropped), 0);
-    assert_eq!(s.engines[1].io_stats().shard_received, 20, "101 belongs to shard 1");
-    for (i, e) in s.engines.iter().enumerate() {
-        assert!(!e.io_stats().gro_active, "shard {i} still takes trains");
+    assert_eq!(s.engines[1].io_stats().shard_received, 1 + 220 * 3, "101 belongs to shard 1");
+    assert_eq!((s.read(), s.sum(|x| x.gro_segments)), (sent, sent));
+    assert_eq!(s.active(), 4);
+}
+
+/// When many are for other shards the group stops taking trains, idle
+/// shards included, so that the kernel steers datagram by datagram again;
+/// and after a minute it tries once more.
+#[test]
+fn trains_across_shards_end_gro_for_the_group_for_a_minute() {
+    for mode in [UdpGro::On, UdpGro::Auto] {
+        let mut s = shards(4, &cfg(mode));
+        let src = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.active() < 4 || s.sum(|x| x.gro_trains) == 0 {
+            assert!(Instant::now() < deadline);
+            s.trains(&src, 1, &[100; 60]);
+        }
+        // One in ten: over the limit, but not before enough were counted.
+        let cross = mixed(60, 10);
+        s.trains(&src, 10, &cross);
+        assert_eq!(s.active(), 4);
+        s.trains(&src, 140, &cross);
+        assert_eq!(s.active(), 0, "{mode:?}: some shard still takes trains");
+        // The kernel now takes trains apart ahead of the queue. (Of one
+        // connection here: a mixed train of a sender on this host reaches
+        // one socket whole in any case, only a network card's does not.)
+        let before = (s.sum(|x| x.gro_trains), s.sum(|x| x.shard_forwarded));
+        assert_eq!(s.sum(|x| x.shard_received), before.1);
+        s.ahead = Duration::from_secs(40);
+        s.trains(&src, 100, &[101; 60]);
+        assert_eq!((s.sum(|x| x.gro_trains), s.sum(|x| x.shard_forwarded)), before);
+        assert_eq!(s.active(), 0);
+        // A minute later the peer sends to one shard at a time: trains
+        // again, for good, on every shard.
+        s.ahead = Duration::from_secs(61);
+        s.trains(&src, 100, &[103; 60]);
+        assert_eq!(s.active(), 4, "{mode:?}");
+        assert!(s.sum(|x| x.gro_trains) > before.0 + 50, "{mode:?}");
+        s.trains(&src, 100, &[102; 60]);
+        assert_eq!(s.active(), 4, "{mode:?}");
+        assert_eq!(s.sum(|x| x.shard_forwarded), before.1);
+        // And if it mixes them again, it ends again.
+        s.trains(&src, 150, &cross);
+        assert_eq!(s.active(), 0, "{mode:?}");
+        assert_eq!(s.sum(|x| x.shard_dropped), 0);
     }
-    // The kernel's own GSO trains are now taken apart ahead of the queue.
-    let (trains, forwarded) = (s.sum(|x| x.gro_trains), s.sum(|x| x.shard_forwarded));
-    let train: Vec<_> = (0..20).map(|_| stray(103, 200)).collect();
-    send_train(&src, dst, &train);
-    s.run(20);
-    assert_eq!(s.sum(|x| x.gro_trains), trains);
-    assert_eq!(s.sum(|x| x.shard_forwarded), forwarded);
+}
+
+/// ClientHellos carry no connection id of the receiver's; a card can merge
+/// a burst of them for several shards. They are forwarded, and do not count
+/// against GRO: they stop when the callers are connected.
+#[test]
+fn hellos_for_other_shards_do_not_end_gro() {
+    let mut s = shards(4, &cfg(UdpGro::On));
+    let src = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // The caller's id is the last word of the handshake payload.
+    let at = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN - 4;
+    let hellos: Vec<_> = (0..60u32)
+        .map(|i| {
+            let mut d = stray(0, 300);
+            d[at..at + 4].copy_from_slice(&(100 + i).to_be_bytes());
+            d
+        })
+        .collect();
+    for _ in 0..15 {
+        for _ in 0..10 {
+            send_train(&src, s.group.local_addr(), &hellos);
+        }
+        s.run(600);
+    }
+    assert_eq!(s.sum(|x| x.gro_segments), 9_000);
+    assert_eq!(s.sum(|x| x.shard_forwarded), 9_000 / 4 * 3);
+    assert_eq!(s.active(), 4);
 }
 
 /// One shard finds that trains would pay: the group's other sockets take
@@ -315,17 +421,25 @@ fn a_train_across_shards_is_forwarded_once_and_ends_gro_for_the_group() {
 fn a_shard_that_turns_gro_on_does_so_for_its_group() {
     let mut s = shards(4, &cfg(UdpGro::Auto));
     let src = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let train: Vec<_> = (0..40).map(|_| stray(102, 200)).collect();
-    for _ in 0..4 {
-        send_train(&src, s.group.local_addr(), &train);
-        s.run(40);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while s.active() < 4 {
+        assert!(Instant::now() < deadline, "{} of 4", s.active());
+        s.trains(&src, 1, &[102; 40]);
     }
-    for (i, e) in s.engines.iter().enumerate() {
-        assert!(e.io_stats().gro_active, "shard {i}");
+    for i in [0, 1, 3] {
+        assert_eq!(s.engines[i].io_stats().recv_packets, 0, "shard {i}");
+    }
+    // The option itself follows a moment later, on every socket.
+    for id in 100..104 {
+        let shard = s.group.shard_of(id);
+        while s.engines[shard].io_stats().gro_trains == 0 {
+            assert!(Instant::now() < deadline, "shard {shard}");
+            s.trains(&src, 1, &[id; 40]);
+        }
     }
     let st = s.engines[2].io_stats();
-    assert!(st.gro_trains > 0 && st.gro_trains < 4, "{st:?}");
-    assert_eq!(st.recv_packets, 160);
+    assert!(st.gro_segments < st.recv_packets, "the first ones came singly: {st:?}");
+    assert_eq!(s.sum(|x| x.shard_forwarded), 0);
 }
 
 /// Without kernel steering the engines forward anyway: trains are no worse
@@ -336,10 +450,9 @@ fn forwarding_groups_keep_gro() {
     c.shard_kernel_steering = false;
     let mut s = shards(3, &c);
     let src = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let mixed: Vec<_> = (0..30).map(|i| stray(300 + i % 3, 200)).collect();
-    send_train(&src, s.group.local_addr(), &mixed);
-    s.run(30);
-    assert_eq!(s.sum(|x| x.shard_forwarded), 20);
-    assert_eq!(s.sum(|x| x.shard_received), 20);
-    assert!(s.engines.iter().all(|e| e.io_stats().gro_active));
+    let ids: Vec<_> = (0..30).map(|i| 300 + i % 3).collect();
+    s.trains(&src, 300, &ids);
+    assert_eq!(s.sum(|x| x.shard_forwarded), 300 * 20);
+    assert_eq!(s.sum(|x| x.shard_received), 300 * 20);
+    assert_eq!(s.active(), 3);
 }

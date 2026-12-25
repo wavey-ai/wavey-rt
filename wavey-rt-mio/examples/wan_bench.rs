@@ -608,6 +608,7 @@ impl Io for PollIo {
                     }
                     total += n;
                     if self.rx.drained() {
+                        self.rx.trim();
                         self.socks[i].ready = false;
                         break;
                     }

@@ -8,8 +8,10 @@ mod linux {
     use std::io;
     use std::mem::{self, MaybeUninit};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
     use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 
     pub use super::BATCH;
@@ -28,7 +30,14 @@ mod linux {
     /// many messages are offered per call as make up this much
     /// ([`offer_for`]). (Few long trains and later many short ones: up to
     /// twice this.)
+    ///
+    /// The first call that meets long trains does not know of them yet and
+    /// may fill all [`BATCH`] slots, 4 MiB. [`RecvBatch::trim`] gives back
+    /// what is over this.
     const TRAIN_ROOM: usize = 1 << 19;
+    /// Slots emptied per [`RecvBatch::trim`], half a megabyte at most: the
+    /// kernel needs some 20 us for that.
+    const TRIM_SLOTS: usize = 8;
     /// Calls without such a train before [`BATCH`] messages are offered
     /// again.
     const TRAIN_CALLS: u8 = 64;
@@ -70,21 +79,12 @@ mod linux {
     /// 1,700 to 2,700 instructions per datagram on the way through a network
     /// device; for datagrams nothing can be made of, `UDP_GRO` costs 300 to
     /// 500 there (a socket lookup and a pass through the coalescing lists).
+    /// The lookup, about 200 of them, stays until the socket is closed, and
+    /// other sockets' datagrams pay for it too: see [`crate::UdpGro`].
     const WATCH_SAMPLE: usize = 64;
     const WATCH_SHARE: usize = 4;
     /// Most calls between two batches looked at.
     const WATCH_PERIOD: u8 = 32;
-
-    /// True when the kernel knows `UDP_GRO`.
-    fn has_udp_gro(fd: RawFd) -> bool {
-        let mut value: libc::c_int = 0;
-        let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: a live `c_int` and a length that is its size.
-        let rc = unsafe {
-            libc::getsockopt(fd, libc::SOL_UDP, UDP_GRO, (&raw mut value).cast(), &raw mut len)
-        };
-        rc == 0
-    }
 
     /// Sets `UDP_GRO`; false when the kernel does not have it.
     fn set_udp_gro(fd: RawFd, on: bool) -> bool {
@@ -100,6 +100,117 @@ mod linux {
             )
         };
         rc == 0
+    }
+
+    /// The thread that prepares `UDP_GRO` for sockets already in use.
+    ///
+    /// The first such socket on a host makes the kernel rewrite some of its
+    /// own code on every CPU, and `setsockopt` returns when that is done:
+    /// 0.16 ms on a machine with 64 cores (0.2 us while another socket has
+    /// the option). The slots for trains are fresh memory, which the kernel
+    /// clears page by page as it is first used: for a batch of 20 datagrams
+    /// some 30 us. An I/O thread waits for neither. It orders the slots,
+    /// takes them into use when they are ready, and only then orders the
+    /// option, so that no train arrives without room ([`GroSwitch`]).
+    ///
+    /// One thread per process, asleep; it ends with the last batch that
+    /// ever watched ([`RecvBatch::watch_gro`]).
+    struct GroSwitcher(mpsc::Sender<Arc<GroSwitch>>);
+
+    /// One batch on its way to `UDP_GRO`. The thread works on it while
+    /// `stage` is `MAKE_ROOM` or `SET_OPTION`, the batch otherwise.
+    struct GroSwitch {
+        stage: AtomicU8,
+        /// The slots, and how many of them to have ready for use.
+        room: Mutex<Option<Mapping>>,
+        slots: usize,
+        /// Woken when they are, and again when all is done: an idle engine
+        /// would not come to look.
+        waker: Option<Arc<mio::Waker>>,
+        /// A duplicate of the socket. Taken out by whoever comes first: the
+        /// thread, or the batch when it is dropped. The thread holds the
+        /// lock until it has closed the descriptor again.
+        socket: Mutex<Option<OwnedFd>>,
+    }
+    const MAKE_ROOM: u8 = 0;
+    const ROOM_MADE: u8 = 1;
+    const SET_OPTION: u8 = 2;
+    const OPTION_SET: u8 = 3;
+
+    /// (Nothing panics with one of these locks held.)
+    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl GroSwitcher {
+        /// The process's thread, started if there is none.
+        fn get() -> Option<Arc<Self>> {
+            static CURRENT: Mutex<Weak<GroSwitcher>> = Mutex::new(Weak::new());
+            let mut current = lock(&CURRENT);
+            if let Some(running) = current.upgrade() {
+                return Some(running);
+            }
+            let (tx, orders) = mpsc::channel::<Arc<GroSwitch>>();
+            std::thread::Builder::new()
+                .name("udp-gro".into())
+                .stack_size(64 << 10)
+                .spawn(move || {
+                    leave_the_io_core();
+                    orders.iter().for_each(|order| order.carry_out());
+                })
+                .ok()?;
+            let started = Arc::new(Self(tx));
+            *current = Arc::downgrade(&started);
+            Some(started)
+        }
+
+        /// (The thread runs as long as `self` is there.)
+        fn order(&self, order: &Arc<GroSwitch>, stage: u8) {
+            order.stage.store(stage, Ordering::Release);
+            let _ = self.0.send(Arc::clone(order));
+        }
+    }
+
+    impl GroSwitch {
+        /// On the thread.
+        fn carry_out(&self) {
+            if self.stage.load(Ordering::Acquire) == MAKE_ROOM {
+                let mut room = Mapping::new(BATCH * TRAIN_STRIDE);
+                if let Some(room) = &mut room {
+                    (0..self.slots).for_each(|i| room.touch(slot_offset(i)));
+                }
+                *lock(&self.room) = room;
+                self.stage.store(ROOM_MADE, Ordering::Release);
+            } else {
+                let mut socket = lock(&self.socket);
+                if let Some(fd) = socket.take() {
+                    set_udp_gro(fd.as_raw_fd(), true);
+                }
+                self.stage.store(OPTION_SET, Ordering::Release);
+            }
+            if let Some(waker) = &self.waker {
+                let _ = waker.wake();
+            }
+        }
+    }
+
+    /// A new thread has the core and the priority of the one that started
+    /// it, here often an I/O thread with a core of its own. It must not
+    /// compete with that one: this moves the calling thread to the CPUs the
+    /// process started with (those of its first thread) and to the normal
+    /// scheduling class. Where that is refused the thread stays as it is.
+    fn leave_the_io_core() {
+        // SAFETY: plain data, valid when all-zero, passed with its size;
+        // the calls change nothing but the calling thread.
+        unsafe {
+            let mut cpus: libc::cpu_set_t = mem::zeroed();
+            let size = mem::size_of_val(&cpus);
+            if libc::sched_getaffinity(libc::getpid(), size, &raw mut cpus) == 0 {
+                libc::sched_setaffinity(0, size, &raw const cpus);
+            }
+            let normal: libc::sched_param = mem::zeroed();
+            libc::sched_setscheduler(0, libc::SCHED_OTHER, &raw const normal);
+        }
     }
 
     /// A private anonymous mapping: zero-filled, resident only where it was
@@ -133,6 +244,13 @@ mod linux {
             Some(Self { base: NonNull::new(p.cast())?, len })
         }
 
+        /// Makes the page at `offset` resident.
+        fn touch(&mut self, offset: usize) {
+            assert!(offset < self.len);
+            // SAFETY: a byte inside the mapping, which `&mut self` owns.
+            unsafe { self.base.as_ptr().add(offset).write_volatile(0) };
+        }
+
         /// Gives the pages from `offset` on back to the system.
         fn release_from(&mut self, offset: usize) {
             // SAFETY: a page-aligned range inside the mapping. Nothing in it
@@ -147,6 +265,10 @@ mod linux {
             };
         }
     }
+
+    // SAFETY: memory this value alone owns, reached through `&mut self` or by
+    // the batch that has taken the value.
+    unsafe impl Send for Mapping {}
 
     impl Drop for Mapping {
         fn drop(&mut self) {
@@ -200,8 +322,8 @@ mod linux {
         /// datagram `i` is message `i` and this is not filled in.
         items: [Item; BATCH],
         by_message: bool,
-        /// Segment size of each message that came with control data (bit
-        /// `i` of `marked`); `UNKNOWN` when it was cut off.
+        /// Segment size of each message that came with one (bit `i` of
+        /// `marked`); `UNKNOWN` when it was cut off.
         segs: [usize; BATCH],
         marked: u64,
         /// Messages of the last call, and the first not fully handed out.
@@ -212,7 +334,16 @@ mod linux {
         done: usize,
         /// The last call returned fewer messages than were offered.
         short: bool,
+        /// The option is on, or ordered: a train can arrive at any time.
         gro: bool,
+        /// The first switch while receiving, until it is complete.
+        switching: Option<Arc<GroSwitch>>,
+        /// Who does it. Kept to the end: a thread that exits holds up the
+        /// others of its process for a moment.
+        switcher: Option<Arc<GroSwitcher>>,
+        /// `enable_gro` or `watch_gro` succeeded once, the latter if `auto`.
+        able: bool,
+        auto: bool,
         /// [`watch_gro`](Self::watch_gro) is in force: `watch_in` calls until
         /// a batch is looked at again, `watch_period` between two of them,
         /// and the datagrams looked at and found in a row since the last
@@ -239,8 +370,9 @@ mod linux {
     unsafe impl Send for RecvBatch {}
     // SAFETY: a shared `&RecvBatch` reaches plain data only (`stats` and
     // flags). The raw pointers are followed solely by methods that take
-    // `&mut self`, and there is no interior mutability, so threads holding
-    // `&RecvBatch` cannot race. Any new `&self` method must keep to that.
+    // `&mut self`, and there is no interior mutability but in the `Arc`s of
+    // a switch, which are `Sync` themselves, so threads holding `&RecvBatch`
+    // cannot race. Any new `&self` method must keep to that.
     unsafe impl Sync for RecvBatch {}
 
     /// A zero-filled heap block, to be freed as a `Box<T>`. Nothing is written
@@ -258,6 +390,13 @@ mod linux {
 
     impl Drop for RecvBatch {
         fn drop(&mut self) {
+            if let Some(order) = self.switching.take() {
+                // No duplicate of the socket may outlive its owner, or the
+                // port would stay taken for a moment. If the thread is just
+                // at it, this waits for that one call, as long as closing
+                // the only socket with `UDP_GRO` takes in any case.
+                drop(lock(&order.socket).take());
+            }
             // SAFETY: both blocks came from `zeroed_block` (the global
             // allocator, the layout of their type) and are freed once
             // (`enable_gro` takes `plain` out when it frees it).
@@ -305,6 +444,10 @@ mod linux {
                 done: 0,
                 short: false,
                 gro: false,
+                switching: None,
+                switcher: None,
+                able: false,
+                auto: false,
                 watching: false,
                 watch_in: 1,
                 watch_period: 1,
@@ -325,21 +468,106 @@ mod linux {
         ///
         /// A socket with GRO on must be read with a batch on which this was
         /// called: elsewhere a train is cut short and lost.
+        ///
+        /// For the time before a socket is in use: this can take a fraction
+        /// of a millisecond ([`enable_gro_soon`](Self::enable_gro_soon) does
+        /// not).
         pub fn enable_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
-            let fd = socket.as_raw_fd();
             self.watching = false;
-            if self.plain.is_none() {
-                self.gro = set_udp_gro(fd, true);
-                return self.gro;
+            if self.gro && self.switching.is_some() {
+                return true;
             }
+            self.switching = None;
             // Room first, so that no train can arrive without it.
-            let room = self.wide.take().or_else(|| Mapping::new(BATCH * TRAIN_STRIDE));
-            let Some(wide) = room else {
+            let wide = match self.plain {
+                Some(_) => match Mapping::new(BATCH * TRAIN_STRIDE) {
+                    None => return false,
+                    wide => wide,
+                },
+                None => None,
+            };
+            self.gro = set_udp_gro(socket.as_raw_fd(), true);
+            if self.gro {
+                self.able = true;
+                if let Some(wide) = wide {
+                    self.widen(wide);
+                }
+            }
+            self.gro
+        }
+
+        /// [`enable_gro`](Self::enable_gro) for a socket in use on which
+        /// [`watch_gro`](Self::watch_gro) or `enable_gro` succeeded before
+        /// (false otherwise). It does not wait for the kernel: the first
+        /// time another thread does what takes long, and some of the next
+        /// receive calls take over what it has done ([`gro`](Self::gro) is
+        /// true from then on). `waker` is woken when there is something to
+        /// take over, for a caller that would not receive without a reason;
+        /// it may also call [`advance`](Self::advance).
+        pub fn enable_gro_soon(
+            &mut self,
+            socket: &mio::net::UdpSocket,
+            waker: Option<&Arc<mio::Waker>>,
+        ) -> bool {
+            self.watching = false;
+            if self.gro || self.switching.is_some() {
+                return true;
+            }
+            if !self.able {
+                return false;
+            }
+            if self.plain.is_none() {
+                // The socket had the option before. What the kernel prepared
+                // for it is there until the socket is closed.
+                return self.enable_gro(socket);
+            }
+            let Some(switcher) = &self.switcher else {
                 return false;
             };
-            if !set_udp_gro(fd, true) {
-                return false;
+            let order = Arc::new(GroSwitch {
+                stage: AtomicU8::new(MAKE_ROOM),
+                room: Mutex::new(None),
+                // As many as the last call filled will do to begin with.
+                slots: self.got.max(8),
+                waker: waker.cloned(),
+                socket: Mutex::new(None),
+            });
+            switcher.order(&order, MAKE_ROOM);
+            self.switching = Some(order);
+            true
+        }
+
+        /// Takes over what the other thread has done since
+        /// [`enable_gro_soon`](Self::enable_gro_soon), if there is anything.
+        /// [`fill`](Self::fill) does so too. The datagrams of the last `fill`
+        /// are gone.
+        pub fn advance(&mut self, socket: &mio::net::UdpSocket) {
+            let (Some(order), Some(switcher)) = (&self.switching, &self.switcher) else {
+                return;
+            };
+            match order.stage.load(Ordering::Acquire) {
+                ROOM_MADE => {
+                    let (order, switcher) = (Arc::clone(order), Arc::clone(switcher));
+                    let room = lock(&order.room).take();
+                    let twin = socket.as_fd().try_clone_to_owned();
+                    let (Some(wide), Ok(twin)) = (room, twin) else {
+                        // No memory or no descriptor: it stays as it is.
+                        self.switching = None;
+                        self.able = false;
+                        return;
+                    };
+                    self.widen(wide);
+                    self.gro = true;
+                    *lock(&order.socket) = Some(twin);
+                    switcher.order(&order, SET_OPTION);
+                }
+                OPTION_SET => self.switching = None,
+                _ => {}
             }
+        }
+
+        /// Receives into slots with room for trains from now on.
+        fn widen(&mut self, wide: Mapping) {
             for i in 0..BATCH {
                 // SAFETY: as in `new`; slot `i` lies inside the mapping
                 // (its offset is under a page, and the stride has room for
@@ -357,36 +585,72 @@ mod linux {
             }
             // No header points at the plain slots any more, and no item.
             self.listed = 0;
+            self.got = 0;
+            self.next = 0;
             if let Some(plain) = self.plain.take() {
                 // SAFETY: made by `zeroed_block`, freed once.
                 drop(unsafe { Box::from_raw(plain.as_ptr()) });
             }
             self.wide = Some(wide);
             self.control = CONTROL_BYTES;
-            self.gro = true;
-            true
         }
 
-        /// [`enable_gro`](Self::enable_gro), but once the datagrams that
-        /// arrive show that it would pay: when enough of them come in rows
-        /// of one sender and one length, which is what a train is made of.
-        /// Many small senders keep the plain receive path, with nothing to
-        /// pay in the kernel's network layer either. False when the kernel
-        /// has no `UDP_GRO`.
+        /// [`enable_gro_soon`](Self::enable_gro_soon), but once the datagrams
+        /// that arrive show that it would pay: when enough of them come in
+        /// rows of one sender and one length, which is what a train is made
+        /// of. Many small senders keep the plain receive path, with nothing
+        /// to pay in the kernel's network layer either. False when the
+        /// kernel has no `UDP_GRO`.
         ///
         /// For a batch that serves this one socket.
         pub fn watch_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
-            if self.gro {
+            if self.gro || self.switching.is_some() {
                 return true;
             }
-            self.watching = self.plain.is_some() && has_udp_gro(socket.as_raw_fd());
+            if self.plain.is_some() {
+                // Turning off what is off changes nothing and tells whether
+                // the kernel has the option and lets this process set it.
+                if self.switcher.is_none() && set_udp_gro(socket.as_raw_fd(), false) {
+                    self.switcher = GroSwitcher::get();
+                }
+                self.able = self.switcher.is_some();
+            }
+            self.auto = true;
+            self.watching = self.able;
+            self.watch_in = 1;
+            self.watch_period = 1;
+            self.watched = 0;
+            self.rows = 0;
             self.watching
         }
 
-        /// A receive call while watching: looks at the batch before it, now
-        /// and then, and turns GRO on when that is due.
+        /// After [`try_disable_gro`](Self::try_disable_gro): back to what
+        /// was in force before, [`watch_gro`](Self::watch_gro) or
+        /// [`enable_gro`](Self::enable_gro). Does nothing on a batch on which
+        /// neither succeeded.
+        pub fn resume_gro(&mut self, socket: &mio::net::UdpSocket) {
+            if self.able && !self.gro && !self.watching {
+                if self.auto {
+                    self.watch_gro(socket);
+                } else {
+                    self.enable_gro_soon(socket, None);
+                }
+            }
+        }
+
+        /// A receive call while watching or switching.
         #[cold]
         #[inline(never)]
+        fn attend(&mut self, socket: &mio::net::UdpSocket) {
+            if self.watching {
+                self.watch(socket);
+            } else {
+                self.advance(socket);
+            }
+        }
+
+        /// Looks at the batch before this call, now and then, and turns GRO
+        /// on when that is due.
         fn watch(&mut self, socket: &mio::net::UdpSocket) {
             self.watch_in -= 1;
             if self.watch_in != 0 {
@@ -411,7 +675,7 @@ mod linux {
                 return;
             }
             if self.rows * WATCH_SHARE >= self.watched {
-                self.enable_gro(socket);
+                self.enable_gro_soon(socket, None);
             }
             self.watch_period = (self.watch_period * 2).min(WATCH_PERIOD);
             self.watched = 0;
@@ -428,7 +692,13 @@ mod linux {
             let fd = socket.as_raw_fd();
             self.watching = false;
             if !self.gro {
+                // (A switch that has only just begun ends here.)
+                self.switching = None;
                 return true;
+            }
+            self.advance(socket);
+            if self.switching.is_some() {
+                return false;
             }
             if !self.drained() || !set_udp_gro(fd, false) {
                 return false;
@@ -475,6 +745,7 @@ mod linux {
         }
 
         /// True while the kernel may hand over trains.
+        #[inline]
         pub fn gro(&self) -> bool {
             self.gro
         }
@@ -494,6 +765,29 @@ mod linux {
         /// out without a system call.
         pub fn holds_more(&self) -> bool {
             self.next < self.got
+        }
+
+        /// Gives back some of the memory that a burst of long trains took
+        /// beyond what the next calls will use (see `TRAIN_ROOM`), and with
+        /// it the datagrams of the last [`fill`](Self::fill). Usually there
+        /// is nothing to do; after such a burst, call it until
+        /// [`oversized`](Self::oversized) says no, at times when nothing is
+        /// urgent.
+        #[inline]
+        pub fn trim(&mut self) {
+            if self.oversized() {
+                self.touched = self.offer.max(self.touched.saturating_sub(TRIM_SLOTS));
+                self.listed = 0;
+                if let Some(wide) = &mut self.wide {
+                    wide.release_from(self.touched * TRAIN_STRIDE);
+                }
+            }
+        }
+
+        /// True when [`trim`](Self::trim) would give memory back.
+        #[inline]
+        pub fn oversized(&self) -> bool {
+            self.touched > self.offer && !self.holds_more()
         }
 
         /// The next datagrams, [`BATCH`] at most, in the order they arrived:
@@ -530,8 +824,8 @@ mod linux {
         /// One `recvmmsg`. The messages of the call before it are done with.
         #[inline]
         fn receive(&mut self, socket: &mio::net::UdpSocket) -> io::Result<()> {
-            if self.watching {
-                self.watch(socket);
+            if self.watching || self.switching.is_some() {
+                self.attend(socket);
             }
             self.got = 0;
             self.next = 0;
@@ -541,12 +835,6 @@ mod linux {
                 self.train_calls -= 1;
                 if self.train_calls == 0 {
                     self.offer = BATCH;
-                } else if self.touched > self.offer {
-                    // Slots that will not be used for a while.
-                    self.touched = self.offer;
-                    if let Some(wide) = &mut self.wide {
-                        wide.release_from(self.offer * TRAIN_STRIDE);
-                    }
                 }
             }
             let offer = self.offer;
@@ -582,10 +870,16 @@ mod linux {
                 let m = &mut m.msg_hdr;
                 let cut = m.msg_flags & libc::MSG_CTRUNC;
                 if m.msg_controllen as u64 | cut as u64 != 0 {
+                    // Control data that was cut off can only have been the
+                    // segment size while there are trains. (Without GRO no
+                    // room is offered: the kernel sets the flag on every
+                    // message of a socket with some other such option.)
+                    let lost = (cut != 0 && self.gro).then_some(UNKNOWN);
                     // SAFETY: the kernel has just filled this header in.
-                    let seg = unsafe { gro_segment(m) };
-                    self.segs[i] = seg.unwrap_or(if cut != 0 { UNKNOWN } else { WHOLE });
-                    self.marked |= 1 << i;
+                    if let Some(seg) = unsafe { gro_segment(m) }.or(lost) {
+                        self.segs[i] = seg;
+                        self.marked |= 1 << i;
+                    }
                 }
                 // The kernel put its own lengths here and changed nothing
                 // else that it reads: with these two set back, the header is
@@ -679,7 +973,7 @@ mod linux {
         }
     }
 
-    /// `RecvBatch::segs`: the message is one datagram.
+    /// Segment size of a message that came without one: it is one datagram.
     const WHOLE: usize = usize::MAX;
     /// `RecvBatch::segs`: control data was cut off, and what is left does
     /// not say how to take the message apart.
@@ -1201,8 +1495,8 @@ pub struct RxStats {
     /// Datagrams that arrived in such trains.
     pub gro_segments: u64,
     /// Messages dropped because their segment size was cut off with the
-    /// rest of their control data (another option on the socket used up the
-    /// room; nothing in this crate sets one).
+    /// rest of their control data (with `UDP_GRO` on and another option on
+    /// the socket that uses up the room; nothing in this crate sets one).
     pub unsplit: u64,
 }
 
@@ -1261,13 +1555,13 @@ pub fn train_len(packets: &[Packet]) -> usize {
     n
 }
 
-/// Portable receive side: one `recvfrom` per datagram.
 impl Default for RecvBatch {
     fn default() -> Self {
         Self::new()
     }
 }
 
+/// Portable receive side: one `recvfrom` per datagram.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub struct RecvBatch {
     buf: Box<[u8; MAX_DATAGRAM_LEN + 64]>,
@@ -1293,9 +1587,18 @@ impl RecvBatch {
     pub fn enable_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
         false
     }
+    pub fn enable_gro_soon(
+        &mut self,
+        _socket: &mio::net::UdpSocket,
+        _waker: Option<&std::sync::Arc<mio::Waker>>,
+    ) -> bool {
+        false
+    }
+    pub fn advance(&mut self, _socket: &mio::net::UdpSocket) {}
     pub fn watch_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
         false
     }
+    pub fn resume_gro(&mut self, _socket: &mio::net::UdpSocket) {}
     pub fn try_disable_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
         true
     }
@@ -1309,6 +1612,10 @@ impl RecvBatch {
         false
     }
     pub fn has_trains(&self) -> bool {
+        false
+    }
+    pub fn trim(&mut self) {}
+    pub fn oversized(&self) -> bool {
         false
     }
 
@@ -2362,6 +2669,35 @@ mod tests {
             got
         }
 
+        /// `UDP_GRO` as the kernel has it.
+        fn option(s: &mio::net::UdpSocket) -> bool {
+            let mut value: libc::c_int = 0;
+            let mut len = 4;
+            // SAFETY: a live `c_int` and a length that is its size.
+            let rc = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_UDP,
+                    104,
+                    (&raw mut value).cast(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            value != 0
+        }
+
+        /// Waits until GRO, on its way, is in force.
+        fn in_force(s: &mio::net::UdpSocket, rx: &mut RecvBatch) {
+            let t0 = std::time::Instant::now();
+            while !option(s) {
+                assert!(t0.elapsed().as_secs() < 5);
+                rx.advance(s);
+                std::thread::yield_now();
+            }
+            assert!(rx.gro());
+        }
+
         /// Blocks until something is queued, so that what was sent before
         /// (by this thread) can be read in one call.
         fn settle(s: &mio::net::UdpSocket, bytes: usize) {
@@ -2598,6 +2934,39 @@ mod tests {
             want.extend(train(&p, a, 3, 40, 40, 3));
             check(read(&mut rx, &s, 34), want);
             assert_eq!((rx.stats.gro_trains, rx.stats.unsplit), (2, 0));
+            // Nothing but such data is no train.
+            let want = train(&p, a, 1, 1100, 1100, 4);
+            check(read(&mut rx, &s, 1), want);
+            assert!(!rx.has_trains());
+        }
+
+        /// The same option on a socket without GRO, which offers no room
+        /// for control data: the kernel marks every message as cut short,
+        /// and there is nothing wrong with any of them. Never on, watching,
+        /// or off again (there is room then, but too little of it).
+        #[test]
+        fn other_control_messages_without_gro() {
+            for state in 0..3 {
+                let (s, a) = socket("127.0.0.1");
+                let mut rx = Box::new(RecvBatch::new());
+                match state {
+                    0 => {}
+                    1 => assert!(rx.watch_gro(&s)),
+                    _ => {
+                        assert!(rx.enable_gro(&s));
+                        assert_eq!(rx.fill(&s).unwrap(), 0);
+                        assert!(rx.try_disable_gro(&s));
+                        rx.set_control_room(16);
+                    }
+                }
+                opt(&s, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1);
+                let (p, _) = socket("127.0.0.1");
+                let mut want = train(&p, a, 5, 100, 70, 1);
+                want.extend(train(&p, a, 1, 1100, 1100, 2));
+                check(read(&mut rx, &s, 6), want);
+                assert_eq!((rx.stats.packets, rx.stats.unsplit), (6, 0), "state {state}");
+                assert!(!rx.has_trains());
+            }
         }
 
         /// A train whose segment size was cut off cannot be taken apart: it
@@ -2658,11 +3027,114 @@ mod tests {
                     assert!(calls < 200);
                 }
                 assert!(!rx.watching());
+                in_force(&s, &mut rx);
                 let before = rx.stats.gro_trains;
                 let want = train(&peers[3], a, 40, 1100, 300, 9);
                 check(read(&mut rx, &s, 40), want);
                 assert_eq!(rx.stats.gro_trains - before, 1);
             }
+        }
+
+        /// A row is of one sender, and a sender is an address and a port:
+        /// behind many hosts' equal ports there is nothing to put together.
+        #[test]
+        fn watching_tells_hosts_with_one_port_apart() {
+            let (s, a) = socket("127.0.0.1");
+            let (p, pa) = socket("127.0.0.1");
+            let mut host = pa;
+            host.set_ip("127.0.0.2".parse().unwrap());
+            let q = mio::net::UdpSocket::bind(host).unwrap();
+            let mut rx = Box::new(RecvBatch::new());
+            assert!(rx.watch_gro(&s));
+            let turn = |rx: &mut RecvBatch, order: [&mio::net::UdpSocket; 2]| {
+                let want: Vec<_> = (0..40).flat_map(|i| train(order[i % 2], a, 1, 90, 90, 1)).collect();
+                settle(&s, bytes(&want));
+                check(read(rx, &s, 40), want);
+            };
+            for _ in 0..200 {
+                turn(&mut rx, [&p, &q]);
+            }
+            assert!(rx.watching() && !rx.gro());
+            for _ in 0..200 {
+                turn(&mut rx, [&p, &p]);
+            }
+            assert!(rx.gro());
+        }
+
+        /// GRO on its way, at each point of it: nothing is lost, it can be
+        /// called off, and the port is free when batch and socket are gone.
+        #[test]
+        fn gro_is_turned_on_beside_the_receiving_thread() {
+            let (p, _) = socket("127.0.0.1");
+            let order = |steps: usize| {
+                let (s, a) = socket("127.0.0.1");
+                let mut rx = Box::new(RecvBatch::new());
+                assert!(!rx.enable_gro_soon(&s, None), "not on a batch that never asked");
+                assert!(rx.watch_gro(&s));
+                assert!(rx.enable_gro_soon(&s, None));
+                assert!(!rx.gro() && !rx.watching() && !option(&s));
+                for k in 0..steps {
+                    let want = train(&p, a, 40, 1000, 800, k as u8);
+                    check(read(&mut rx, &s, 40), want);
+                }
+                (s, a, rx)
+            };
+            let until_on = |rx: &mut RecvBatch, s: &mio::net::UdpSocket| {
+                let t0 = std::time::Instant::now();
+                while !rx.gro() {
+                    assert!(t0.elapsed().as_secs() < 5);
+                    rx.advance(s);
+                }
+            };
+            for i in 0..60 {
+                let (s, a, mut rx) = order(i % 6);
+                if i % 2 == 0 {
+                    // The very moment the option has been ordered.
+                    until_on(&mut rx, &s);
+                }
+                let t0 = std::time::Instant::now();
+                while !rx.try_disable_gro(&s) {
+                    assert!(t0.elapsed().as_secs() < 5);
+                    rx.fill(&s).unwrap();
+                }
+                for k in 0..20 {
+                    let want = train(&p, a, 40, 1000, 800, k);
+                    check(read(&mut rx, &s, 40), want);
+                    assert!(!rx.has_trains() && !option(&s), "on after it was turned off");
+                }
+                // Back to watching, and on after all.
+                rx.resume_gro(&s);
+                assert!(rx.watching() && !option(&s));
+                assert!(rx.enable_gro_soon(&s, None));
+                in_force(&s, &mut rx);
+                let want = train(&p, a, 40, 1000, 800, 7);
+                check(read(&mut rx, &s, 40), want);
+                assert!(rx.has_trains());
+            }
+            for i in 0..300 {
+                let (s, a, mut rx) = order(0);
+                if i % 3 != 0 {
+                    until_on(&mut rx, &s);
+                }
+                drop(s);
+                drop(rx);
+                drop(std::net::UdpSocket::bind(a).expect("the port is free"));
+            }
+        }
+
+        /// A batch that is not read learns that its slots are ready.
+        #[test]
+        fn the_switch_wakes_an_idle_receiver() {
+            let mut poll = mio::Poll::new().unwrap();
+            let waker = std::sync::Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
+            let (s, _) = socket("127.0.0.1");
+            let mut rx = Box::new(RecvBatch::new());
+            assert!(rx.watch_gro(&s) && rx.enable_gro_soon(&s, Some(&waker)));
+            let mut events = mio::Events::with_capacity(4);
+            poll.poll(&mut events, Some(std::time::Duration::from_secs(5))).unwrap();
+            assert!(!events.is_empty());
+            rx.advance(&s);
+            assert!(rx.gro());
         }
 
         /// GRO goes off only when that loses nothing.
@@ -2747,15 +3219,26 @@ mod tests {
             assert_eq!(resident(&rx), 0);
             assert_eq!(singles(&mut rx, 63), 1);
             assert!(resident(&rx) <= 63 * 4096, "{}", resident(&rx));
-            // Sixty trains at once touch as many slots...
+            // Sixty trains at once touch as many slots. They are read by one
+            // call, and no other may come for long...
             let want: Vec<_> = (0..60).flat_map(|i| train(&p, a, 48, 1200, 1200, i)).collect();
             settle(&s, bytes(&want));
+            let before = rx.stats.syscalls;
             check(read(&mut rx, &s, want.len()), want);
-            assert_eq!(rx.stats.gro_trains, 60);
-            // ...and the next call gives the memory back but for that of
-            // the eight slots which will be offered.
-            assert_eq!(rx.fill(&s).unwrap(), 0);
+            assert_eq!((rx.stats.gro_trains, rx.stats.syscalls - before), (60, 1));
+            assert!(resident(&rx) > 3 << 20);
+            // ...so the memory goes back at once but for that of the eight
+            // slots which will be offered. Bit by bit: each takes time.
+            let mut trims = 0;
+            while rx.oversized() {
+                let before = resident(&rx);
+                rx.trim();
+                assert!(before - resident(&rx) <= 8 * (1 << 16), "{before}");
+                trims += 1;
+            }
+            assert_eq!(trims, 7);
             assert!(resident(&rx) <= 1 << 19, "{}", resident(&rx));
+            assert!(rx.item_mut(0).is_none());
             for i in 0..20 {
                 let want: Vec<_> = (0..20).flat_map(|k| train(&p, a, 40, 1200, 1200, i + k)).collect();
                 settle(&s, bytes(&want));
@@ -2782,6 +3265,63 @@ mod tests {
             }
             // (The first slots still hold what the long trains took.)
             assert!(resident(&rx) <= 1 << 20, "{}", resident(&rx));
+            // Nothing goes back while the batch holds datagrams.
+            for _ in 0..64 {
+                rx.fill(&s).unwrap();
+            }
+            let want: Vec<_> = (0..60).flat_map(|i| train(&p, a, 48, 1200, 1200, i)).collect();
+            settle(&s, bytes(&want));
+            let mut got = Vec::new();
+            while got.len() < want.len() {
+                for i in 0..rx.fill(&s).unwrap() {
+                    let (from, d) = rx.item_mut(i).unwrap();
+                    got.push((from, d.to_vec()));
+                }
+                rx.trim();
+            }
+            while rx.oversized() {
+                rx.trim();
+            }
+            check(got, want);
+            assert!(resident(&rx) <= 1 << 20, "{}", resident(&rx));
+        }
+
+        /// The same through an engine that goes quiet after the burst.
+        #[test]
+        fn an_idle_engine_does_not_keep_the_memory_of_a_burst() {
+            // SAFETY: sysconf reads a constant.
+            if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+                println!("skipped: written for 4 KiB pages");
+                return;
+            }
+            use std::time::Duration;
+            let poll = mio::Poll::new().unwrap();
+            let cfg = crate::EngineConfig {
+                gro: crate::UdpGro::On,
+                ..crate::EngineConfig::default()
+            };
+            let any = "127.0.0.1:0".parse().unwrap();
+            let mut e = crate::Engine::bind_with(poll.registry(), mio::Token(0), any, &cfg).unwrap();
+            let (p, _) = socket("127.0.0.1");
+            // Fewer datagrams than one pass reads.
+            let want: Vec<_> = (0..42)
+                .flat_map(|i| train(&p, e.local_addr(), 48, 1200, 1200, i))
+                .collect();
+            e.set_rx_gating(true);
+            settle(&e.sock, bytes(&want));
+            e.service(std::time::Instant::now()).unwrap();
+            // It asks for a few more turns until that is done, then rests.
+            let mut turns = 0;
+            while e.next_timeout(std::time::Instant::now()) == Some(Duration::ZERO) {
+                e.service(std::time::Instant::now()).unwrap();
+                turns += 1;
+                assert!(turns < 10);
+            }
+            assert!(turns > 1);
+            let st = e.io_stats();
+            assert_eq!((st.recv_packets, st.gro_trains, st.recv_syscalls), (2016, 42, 1));
+            let kept = resident(e.rx_batch.as_ref().unwrap());
+            assert!(kept <= 1 << 19, "{kept} bytes");
         }
     }
 }

@@ -1041,10 +1041,7 @@ fn run_aud_rx(args: &[String]) -> String {
 
                     for ev in events.iter() {
                         let k = ev.token().0;
-                        loop {
-                            let Ok(n) = rx.fill(&socks[k]) else {
-                                break;
-                            };
+                        while let Ok(n) = rx.fill(&socks[k]) {
                             for i in 0..n {
                                 if let Some((peer, d)) = rx.item_mut(i) {
                                     peers[k] = Some(peer);
@@ -1106,6 +1103,7 @@ fn run_aud_rx(args: &[String]) -> String {
                             }
                         }
                     }
+                    rx.trim();
 
                     if cur_us >= next_tick_us {
                         next_tick_us = cur_us + 2_000;
