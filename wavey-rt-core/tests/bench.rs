@@ -66,6 +66,8 @@ fn fastest_of_reports_the_minimum_and_the_spread() {
 #[test]
 fn bench_gf256_and_fec_and_datapath() {
     let reps = bench_repeat();
+    // Applies `WAVEY_RT_GF256`, which the kernels do not read.
+    let _ = gf256::level();
 
     // 1. SIMD GF(2^8) mul_add throughput over 1316-byte video packets.
     let src = vec![0xABu8; 1316];

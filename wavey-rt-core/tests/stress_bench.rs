@@ -1382,6 +1382,8 @@ fn bench_gf256_ab() {
     use std::hint::black_box;
     use wavey_rt_core::gf256;
 
+    // Applies `WAVEY_RT_GF256`, which the kernels do not read.
+    let _ = gf256::level();
     let s0 = vec![0xA1u8; 1316];
     let s1 = vec![0xB2u8; 1316];
     let s2 = vec![0xC3u8; 1316];
