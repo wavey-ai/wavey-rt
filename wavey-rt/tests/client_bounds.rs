@@ -185,8 +185,15 @@ fn hellos_with_nobody_behind_them_do_not_reach_accept() {
     for own_id in 1..=50 {
         ghost.send_to(&lone_hello(own_id), listener.local_addr()).unwrap();
         let mut buf = [0u8; 2048];
-        let n = ghost.recv(&mut buf).expect("a ServerHello");
-        assert!(n > 1_000);
+        let answer = loop {
+            match ghost.recv(&mut buf) {
+                // Setting up an io_uring interrupts a wait of the thread that
+                // did it, once.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                answer => break answer,
+            }
+        };
+        assert!(answer.expect("a ServerHello") > 1_000);
     }
     assert!(listener.accept_timeout(Duration::from_millis(300)).unwrap().is_none());
     // A caller that has sent nothing yet is there all the same.
