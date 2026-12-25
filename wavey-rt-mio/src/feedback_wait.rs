@@ -2,8 +2,8 @@
 //! arrives ([`FeedbackWait`]), and the engine's use of that
 //! ([`EngineConfig::feedback_wait_us`](crate::EngineConfig::feedback_wait_us)).
 
-use crate::{Engine, Waiter};
-use mio::{Interest, Token};
+use crate::{Engine, EngineConfig, Waiter};
+use mio::{Interest, Registry, Token};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -78,18 +78,27 @@ impl FeedbackWait {
     }
 }
 
-/// A poll with nothing but an engine's waker in it, nested in the poll that
-/// also has the socket: a wait on this one is not ended by datagrams, a wait
-/// on the other is ended by both.
-pub(crate) struct Gate {
-    pub poll: mio::Poll,
-    pub waiter: Waiter,
+/// A poll with nothing but a thread's waker in it, nested in the poll that
+/// also has its engine's socket: a wait on this one is not ended by datagrams,
+/// a wait on the other is ended by both.
+///
+/// Shared with `wavey-rt`, whose shards wait in polls of their own; not part
+/// of the public interface.
+#[doc(hidden)]
+pub struct Gate {
+    poll: mio::Poll,
+    waiter: Waiter,
 }
 
 impl Gate {
-    /// `None` on systems whose polls do not nest: every wait is open there.
-    /// `all` reports the gate's events under `token`.
-    pub fn new(all: &mio::Poll, token: Token) -> io::Result<Option<Self>> {
+    /// `None` if `config` does not ask for closed waits, and on systems whose
+    /// polls do not nest: every wait is open then, and the waker belongs in
+    /// `all`. Otherwise it belongs in [`registry`](Self::registry), and `all`
+    /// reports it under `token`.
+    pub fn new(all: &mio::Poll, token: Token, config: &EngineConfig) -> io::Result<Option<Self>> {
+        if config.feedback_wait_us == 0 {
+            return Ok(None);
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsRawFd;
@@ -110,16 +119,26 @@ impl Gate {
         }
     }
 
+    /// Where the waker is to be registered.
+    pub fn registry(&self) -> &Registry {
+        self.poll.registry()
+    }
+
     /// Sleeps until the waker fires or `timeout` passes. (A wake that ended a
     /// wait on the outer poll is reported here once more.)
-    pub fn wait(&mut self, timeout: Duration) -> io::Result<()> {
+    fn wait(&mut self, timeout: Duration) -> io::Result<()> {
         self.waiter.wait(&mut self.poll, Some(timeout)).map(drop)
+    }
+
+    /// System calls made here so far.
+    pub(crate) fn syscalls(&self) -> u64 {
+        self.waiter.stats().syscalls
     }
 }
 
 /// An engine's [`FeedbackWait`] and what it needs to know.
 pub(crate) struct Quiet {
-    rule: FeedbackWait,
+    pub rule: FeedbackWait,
     /// Datagrams read from the socket up to the last look.
     read: u64,
     /// How long the datagrams that are being read may have lain in the
@@ -139,7 +158,8 @@ impl Quiet {
         }
     }
 
-    /// The engine woke from a closed wait it began at `from`.
+    /// The engine woke from a closed wait it began at `from`. Not for a wait
+    /// that was to be closed and could not be: nothing lay in the socket.
     #[inline]
     pub fn woke(&mut self, from: Instant) {
         self.waits += 1;
@@ -153,11 +173,37 @@ impl Engine {
     #[inline]
     pub(crate) fn quiet_wait(&self, wait: Option<Duration>) -> Option<Duration> {
         let cap = Duration::from_micros(self.quiet.rule.closed_us()?);
-        // (A full socket says in the open wait when it has room.)
-        if self.blocked || wait == Some(Duration::ZERO) {
+        // (While the socket is full the wait stays open: it is the poll that
+        // tells when there is room. What a sleeping ring submits may find it
+        // full as well: `Ring::submit_and_wait_quiet` does not sleep then.)
+        if self.blocked || wait == Some(Duration::ZERO) || !self.can_be_quiet() {
             return None;
         }
         Some(wait.map_or(cap, |w| w.min(cap)))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn can_be_quiet(&self) -> bool {
+        true
+    }
+
+    /// Sleeps in `gate`, for at most `wait`, if this wait is to be closed.
+    /// `false`: it is not, nothing was done, and the caller waits in the poll
+    /// that has the socket. After `true` the next `service` reads the socket;
+    /// there is nothing to [`observe`](Engine::observe).
+    ///
+    /// For `wavey-rt`, as [`Gate`] is.
+    #[doc(hidden)]
+    pub fn sleep_quiet(&mut self, gate: &mut Gate, wait: Option<Duration>) -> io::Result<bool> {
+        let Some(wait) = self.quiet_wait(wait) else {
+            return Ok(false);
+        };
+        let from = Instant::now();
+        gate.wait(wait)?;
+        // Only a read tells what has arrived.
+        self.rx_ready = true;
+        self.quiet.woke(from);
+        Ok(true)
     }
 
     /// The socket has been read; `read` datagrams in all since the engine

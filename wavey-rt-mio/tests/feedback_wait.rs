@@ -12,9 +12,14 @@ use wavey_rt_mio::{uring, Engine, EngineConfig, IoBackend};
 
 const ANY: &str = "127.0.0.1:0";
 
+/// Those whose sleep can be kept from datagrams.
 fn backends() -> Vec<IoBackend> {
     match uring::probe() {
-        Ok(_) => vec![IoBackend::Epoll, IoBackend::Uring],
+        Ok(caps) if caps.defer_taskrun => vec![IoBackend::Epoll, IoBackend::Uring],
+        Ok(_) => {
+            eprintln!("SKIP: io_uring: no DEFER_TASKRUN");
+            vec![IoBackend::Epoll]
+        }
         Err(e) => {
             eprintln!("SKIP: io_uring: {e}");
             vec![IoBackend::Epoll]
@@ -29,6 +34,16 @@ fn config(io: IoBackend, feedback_wait_us: u32) -> EngineConfig {
     cfg
 }
 
+/// Sets its flag when it goes, also when a failed assertion takes it down:
+/// the scope that waits for the thread would never end otherwise.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
 /// Runs `f` while another thread sends `to` a datagram that means nothing
 /// every 200 µs or so.
 fn with_noise<T>(to: SocketAddr, f: impl FnOnce() -> T) -> T {
@@ -41,10 +56,22 @@ fn with_noise<T>(to: SocketAddr, f: impl FnOnce() -> T) -> T {
                 std::thread::sleep(Duration::from_micros(150));
             }
         });
-        let out = f();
-        stop.store(true, Relaxed);
-        out
+        let _stop = Stop(&stop);
+        f()
     })
+}
+
+/// A test that fails says so instead of hanging.
+#[test]
+fn a_failure_amid_the_noise_ends_the_noise() {
+    let sink = UdpSocket::bind(ANY).unwrap();
+    let to = sink.local_addr().unwrap();
+    let (done, failed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let failed = std::panic::catch_unwind(|| with_noise(to, || panic!("on purpose")));
+        let _ = done.send(failed.is_err());
+    });
+    assert_eq!(failed.recv_timeout(Duration::from_secs(10)), Ok(true));
 }
 
 /// Turns until the rule has closed the waits.
@@ -306,6 +333,22 @@ fn a_ring_sleeps_through_datagrams_but_not_through_a_wake() {
             }
         });
     }
+
+    // A send that the kernel turns down is reported at once, not after the
+    // sleep: a full socket is to be offered its datagrams again soon.
+    let nowhere = SocketAddr::from(([127, 0, 0, 1], 0));
+    ring.push_send_to(id, nowhere, b"d").unwrap();
+    let (t, waits) = (Instant::now(), ring.quiet_waits());
+    assert!(ring.submit_and_wait_quiet(NAP * 20).unwrap() >= 1);
+    assert!(t.elapsed() < NAP * 10, "{:?}", t.elapsed());
+    assert_eq!(ring.quiet_waits(), waits);
+    let mut refused = 0;
+    let mut cq = ring.completions();
+    while let Some(ev) = cq.next() {
+        refused += u32::from(matches!(ev, Event::SendError { .. }));
+    }
+    drop(cq);
+    assert_eq!(refused, 1);
 
     // It takes no time at all if it is given none, and ends with the ring.
     ring.submit_and_wait_quiet(Duration::ZERO).unwrap();

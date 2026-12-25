@@ -102,8 +102,10 @@ impl Ring {
     /// sockets' receive buffers, so these must hold it.
     ///
     /// What is queued is submitted before the sleep, and a datagram that such
-    /// a submit happens to bring waits for the end of the sleep too. A wake
-    /// that is already pending is not slept through.
+    /// a submit happens to bring waits for the end of the sleep too. If one of
+    /// the sends failed there is no sleep, as in the ordinary wait: a full
+    /// socket is to be offered its datagrams again soon. A wake that is
+    /// already pending is not slept through either.
     /// ([`Event::Wake`](super::Event::Wake) itself may come with the next
     /// call, which then does not sleep.)
     ///
@@ -140,12 +142,16 @@ impl Ring {
                 return Ok(ready);
             }
         }
+        let mut failed = false;
+        self.failed_sends(|_, _| failed = true);
+        if failed {
+            return Ok(self.ready());
+        }
         let pending = |w: &super::WakeShared| w.pending.load(Ordering::Acquire);
         let crowded = self.rx.refresh_tail() > self.rx.cq_entries / 2;
         if let (Quiet::Ready(ep), Some(wake), false) = (&self.quiet, &self.rx.wake, crowded) {
             // A wake that comes after this look finds the epoll armed.
             if !pending(wake) && !timeout.is_zero() {
-                self.quiet_waits += 1;
                 if let Err(e) = sleep(ep.as_raw_fd(), timeout) {
                     match e.raw_os_error() {
                         Some(libc::ENOSYS | libc::EPERM) => self.quiet = Quiet::Refused,
@@ -153,6 +159,7 @@ impl Ring {
                     }
                     return self.submit_and_wait(1, Some(timeout));
                 }
+                self.quiet_waits += 1;
             }
         }
         // Not `submit`: with completions from before the sleep at hand that
@@ -169,9 +176,22 @@ impl Ring {
         Ok(self.rx.refresh_tail() as usize)
     }
 
-    /// Sleeps made by [`Ring::submit_and_wait_quiet`], each one system call
-    /// that [`Stats::enters`](super::Stats::enters) does not count.
+    /// Sleeps made by [`Ring::submit_and_wait_quiet`] that datagrams could not
+    /// end, each one system call that [`Stats::enters`](super::Stats::enters)
+    /// does not count.
     pub fn quiet_waits(&self) -> u64 {
         self.quiet_waits
+    }
+
+    /// `false` where datagrams end every wait of this ring's thread: they do
+    /// without `DEFER_TASKRUN`, and once the kernel has refused the epoll.
+    pub(crate) fn can_be_quiet(&self) -> bool {
+        self.defer_taskrun && !matches!(self.quiet, Quiet::Refused)
+    }
+
+    /// As if the kernel had refused the epoll.
+    #[cfg(test)]
+    pub(crate) fn refuse_quiet(&mut self) {
+        self.quiet = Quiet::Refused;
     }
 }

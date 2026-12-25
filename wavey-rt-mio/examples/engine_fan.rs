@@ -14,7 +14,8 @@
 //! `ulimit -n` above 1,024). When all are there the server prints `ready`,
 //! waits a second and sends. Both print one JSON line. The viewers' delays are
 //! measured from the server's clock and given without the smallest one, which
-//! contains the difference of the clocks.
+//! contains the difference of the clocks; `last` is the viewer that had a frame
+//! last.
 
 use mio::{Poll, Token};
 use std::net::SocketAddr;
@@ -191,7 +192,7 @@ fn view() {
     let (viewers, threads): (usize, usize) = (arg("viewers", 512), arg("threads", 8));
     let (fps, secs): (u64, u64) = (arg("fps", 24), arg("secs", 4));
     let peer: SocketAddr = arg("peer", "127.0.0.1:21480".parse().unwrap());
-    let outs: Vec<(usize, Vec<i64>)> = std::thread::scope(|s| {
+    let outs: Vec<(usize, Vec<(usize, i64)>)> = std::thread::scope(|s| {
         let threads: Vec<_> = (0..threads)
             .map(|t| {
                 s.spawn(move || {
@@ -206,30 +207,37 @@ fn view() {
         threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
     let connected: usize = outs.iter().map(|o| o.0).sum();
-    let mut late: Vec<i64> = outs.into_iter().flat_map(|o| o.1).collect();
-    late.sort_unstable();
-    let p = |p: f64| {
-        let at = |i: usize| {
-            late.get(i.min(late.len().saturating_sub(1)))
-                .copied()
-                .unwrap_or(0)
-        };
-        (at((late.len() as f64 * p) as usize) - at(0)) as f64 / 1e3
+    let late: Vec<(usize, i64)> = outs.into_iter().flat_map(|o| o.1).collect();
+    let least = late.iter().map(|l| l.1).min().unwrap_or(0);
+    // Every viewer's frames, and of each frame the viewer that had it last.
+    let mut all: Vec<i64> = late.iter().map(|l| l.1 - least).collect();
+    let mut last = vec![0; (fps * secs) as usize];
+    late.iter()
+        .for_each(|&(fid, at)| last[fid] = last[fid].max(at - least));
+    all.sort_unstable();
+    last.sort_unstable();
+    let p = |of: &[i64], p: f64| {
+        let i = (of.len() as f64 * p) as usize;
+        of.get(i.min(of.len().saturating_sub(1)))
+            .map_or(0.0, |&us| us as f64 / 1e3)
     };
     println!(
-        "{{\"role\":\"engine-view\",\"connected\":{connected},\"frames_ok\":{},\"frames_total\":{},\"delay_p50_ms\":{:.3},\"delay_p95_ms\":{:.3},\"delay_p99_ms\":{:.3},\"delay_p999_ms\":{:.3}}}",
-        late.len(),
+        "{{\"role\":\"engine-view\",\"connected\":{connected},\"frames_ok\":{},\"frames_total\":{},\"delay_p50_ms\":{:.3},\"delay_p95_ms\":{:.3},\"delay_p99_ms\":{:.3},\"delay_p999_ms\":{:.3},\"delay_mean_ms\":{:.4},\"last_p50_ms\":{:.3},\"last_p95_ms\":{:.3}}}",
+        all.len(),
         viewers as u64 * fps * secs,
-        p(0.5),
-        p(0.95),
-        p(0.99),
-        p(0.999),
+        p(&all, 0.5),
+        p(&all, 0.95),
+        p(&all, 0.99),
+        p(&all, 0.999),
+        all.iter().sum::<i64>() as f64 / 1e3 / all.len().max(1) as f64,
+        p(&last, 0.5),
+        p(&last, 0.95),
     );
 }
 
 /// Runs `n` viewers until nothing has come for a second; returns how many
-/// connected and each complete frame's age (µs, by two clocks).
-fn viewer_thread(n: usize, peer: SocketAddr, frames: usize) -> (usize, Vec<i64>) {
+/// connected and each complete frame's number and age (µs, by two clocks).
+fn viewer_thread(n: usize, peer: SocketAddr, frames: usize) -> (usize, Vec<(usize, i64)>) {
     let mut poll = Poll::new().unwrap();
     let local: SocketAddr = if peer.is_ipv6() {
         "[::]:0"
@@ -278,7 +286,7 @@ fn viewer_thread(n: usize, peer: SocketAddr, frames: usize) -> (usize, Vec<i64>)
                 let have = &mut got[k * frames + fid];
                 *have += 1;
                 if *have == count {
-                    late.push(wall_us() as i64 - stamp as i64);
+                    late.push((fid, wall_us() as i64 - stamp as i64));
                     last = Instant::now() + Duration::from_secs(1);
                 }
             }
