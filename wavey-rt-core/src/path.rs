@@ -213,6 +213,20 @@ impl PathManager {
         self.table.as_slice()
     }
 
+    /// How many datagrams a packet of `priority` is at most: two if a second
+    /// path may get a copy.
+    #[inline]
+    pub(crate) fn copies(&self, priority: Priority) -> usize {
+        let twice = match self.policy {
+            PathPolicy::BestPath => false,
+            PathPolicy::FullDuplicate => true,
+            PathPolicy::BondedWithCriticalDup => {
+                matches!(priority, Priority::Audio | Priority::Idr)
+            }
+        };
+        1 + usize::from(twice && self.paths().len() > 1)
+    }
+
     /// Chooses the primary (and optional duplicate backup) path IDs for a
     /// packet of `priority` at `now_us`.
     pub fn select_paths(&mut self, priority: Priority, now_us: u64) -> (u8, Option<u8>) {
