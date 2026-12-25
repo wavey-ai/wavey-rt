@@ -75,9 +75,9 @@ pub enum FeedbackMode {
     /// some 14 ms, which is answered at once: one datagram more for a report
     /// lost, or two if the latency is less than some three round trips. Slow
     /// streams with a lossy way back feel it most. At 10 frames a second and
-    /// 20 % of the reports lost, a server sent 4 % of its packets again
-    /// instead of 0.7 %, and the mode saved it next to nothing; with 5 % lost
-    /// it was 0.8 % instead of none, and a fifth of the processor time saved.
+    /// 20 % of the reports lost, a server sent 4 % of its packets again, not
+    /// 0.7 %, and saved 6 to 17 % of its processor time; with 5 % lost it was
+    /// 0.8 % instead of none, and 21 to 31 % of the processor time saved.
     /// The sender measures the round trip once a frame.
     ///
     /// A sender that is held up by its window gets less through if its ring
