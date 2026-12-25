@@ -8,7 +8,8 @@
 //!
 //! [`Bell`] is what ends a wait from another thread: a UDP socket on the
 //! loopback interface that sends to itself, which needs nothing but `std` on
-//! any system.
+//! any system. A datagram can get lost there too, so no wait counts on one:
+//! see [`LONGEST`].
 
 use super::{libc, Interest, Source, Token};
 use std::io;
@@ -29,7 +30,7 @@ mod sys {
         socket.as_raw_fd()
     }
     /// To the nanosecond where there is `ppoll`.
-    pub fn poll(list: &mut [Entry], timeout: Option<Duration>) -> std::ffi::c_int {
+    pub fn poll(list: &mut [Entry], timeout: Duration) -> std::ffi::c_int {
         let (first, count) = (list.as_mut_ptr(), list.len() as libc::nfds_t);
         #[cfg(any(
             target_os = "linux",
@@ -38,16 +39,15 @@ mod sys {
             target_os = "solaris"
         ))]
         {
-            let limit = timeout.map(|t| libc::timespec {
-                tv_sec: t.as_secs().try_into().unwrap_or(libc::time_t::MAX),
-                // (Under a thousand million: fits every `long`.)
-                tv_nsec: t.subsec_nanos() as _,
-            });
-            let limit = limit.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-            // SAFETY: the list is live and as long as said, the timeout live
-            // or null, and the thread's signal mask stays as it is. The
-            // kernel answers for a descriptor that is not open (`POLLNVAL`).
-            unsafe { libc::ppoll(first, count, limit, std::ptr::null()) }
+            // (At most `LONGEST`: both fit whatever type they have.)
+            let limit = libc::timespec {
+                tv_sec: timeout.as_secs() as _,
+                tv_nsec: timeout.subsec_nanos() as _,
+            };
+            // SAFETY: the list is live and as long as said, the timeout is
+            // live, and the thread's signal mask stays as it is. The kernel
+            // answers for a descriptor that is not open (`POLLNVAL`).
+            unsafe { libc::ppoll(first, count, &raw const limit, std::ptr::null()) }
         }
         #[cfg(not(any(
             target_os = "linux",
@@ -57,7 +57,7 @@ mod sys {
         )))]
         // SAFETY: as above.
         unsafe {
-            libc::poll(first, count, crate::os::whole_ms(timeout))
+            libc::poll(first, count, crate::os::whole_ms(Some(timeout)))
         }
     }
 }
@@ -72,8 +72,8 @@ mod sys {
     pub fn raw(socket: Source<'_>) -> Raw {
         socket.as_raw_socket() as Raw
     }
-    pub fn poll(list: &mut [Entry], timeout: Option<Duration>) -> std::ffi::c_int {
-        let limit = crate::os::whole_ms(timeout);
+    pub fn poll(list: &mut [Entry], timeout: Duration) -> std::ffi::c_int {
+        let limit = crate::os::whole_ms(Some(timeout));
         // SAFETY: the list is live and as long as said. The system answers
         // for a socket that is not open (`POLLNVAL`).
         unsafe { libc::WSAPoll(list.as_mut_ptr(), list.len() as u32, limit) }
@@ -122,7 +122,7 @@ impl Shared {
         // sees the new version (`wait` does the two in the other order).
         self.version.fetch_add(1, Ordering::SeqCst);
         if self.waiting.load(Ordering::SeqCst) {
-            let _ = self.bell.ring();
+            self.bell.ring();
         }
     }
 }
@@ -133,9 +133,16 @@ struct Bell {
     /// Connected to itself: the system takes no datagram from elsewhere.
     socket: UdpSocket,
     /// It was rung, and the wait that will hear it is not over. Later rings
-    /// have nothing to add.
+    /// have nothing to add. This is what counts: the datagram only ends the
+    /// system's call early.
     rung: AtomicBool,
 }
+
+/// The longest that a wait asks the system for at once; then it looks at
+/// [`Bell::rung`] and goes on. Without that, one lost datagram would leave
+/// the poll deaf, as no later ring sends another. An idle poll wakes up ten
+/// times a second for it, inside its wait.
+const LONGEST: Duration = Duration::from_millis(100);
 
 impl Bell {
     fn new() -> io::Result<Self> {
@@ -148,18 +155,15 @@ impl Bell {
         })
     }
 
-    fn ring(&self) -> io::Result<()> {
+    /// Ends the current wait or the next one: at once, or after [`LONGEST`]
+    /// if the system loses the datagram or does not take it.
+    fn ring(&self) {
         if self.rung.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return;
         }
-        loop {
-            match self.socket.send(&[1]) {
-                Ok(_) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.rung.store(false, Ordering::Release);
-                    return Err(e);
-                }
+        while let Err(e) = self.socket.send(&[1]) {
+            if e.kind() != io::ErrorKind::Interrupted {
+                break;
             }
         }
     }
@@ -272,9 +276,11 @@ pub fn remove(poll: Ref<'_>, socket: Source<'_>) -> io::Result<()> {
     }
 }
 
+pub type Raw = (Token, What);
+
 /// The events of the last wait, and the lists of it.
 pub struct List {
-    events: Vec<(Token, What)>,
+    events: Vec<Raw>,
     room: usize,
     /// The bell first, then the sockets of `members`, as of `version`.
     entries: Vec<Entry>,
@@ -304,7 +310,7 @@ impl List {
     pub fn clear(&mut self) {
         self.events.clear();
     }
-    pub fn iter(&self) -> std::slice::Iter<'_, (Token, What)> {
+    pub fn iter(&self) -> std::slice::Iter<'_, Raw> {
         self.events.iter()
     }
 
@@ -385,7 +391,7 @@ impl List {
             true
         });
         if left_over {
-            let _ = poll.bell.ring();
+            poll.bell.ring();
         }
     }
 }
@@ -405,18 +411,25 @@ fn wait_for_event(poll: Ref<'_>, list: &mut List, timeout: Option<Duration>) -> 
         list.follow(poll);
         // Rung already: do not count on its datagram.
         let early = poll.bell.rung.load(Ordering::Acquire);
-        let limit = if early { Some(Duration::ZERO) } else { left };
-        if sys::poll(&mut list.entries, limit) < 0 {
+        let limit = match left {
+            _ if early => Duration::ZERO,
+            Some(left) => left.min(LONGEST),
+            None => LONGEST,
+        };
+        let ready = sys::poll(&mut list.entries, limit);
+        if ready < 0 {
             return Err(io::Error::last_os_error());
         }
         let rung = early || list.entries[0].revents != 0;
         if rung {
             poll.bell.reset();
         }
-        if list.gather(poll, rung) || !rung {
+        let time_is_up = ready == 0 && !early && left == Some(limit);
+        if list.gather(poll, rung) || time_is_up {
             return Ok(());
         }
-        // The sockets are others now: wait on for the rest of the time.
+        // `LONGEST` is over, or the sockets are others now: wait on for the
+        // rest of the time.
         left = end
             .map(|end| end.saturating_duration_since(Instant::now()))
             .or(left);
@@ -453,7 +466,7 @@ impl What {
     }
 }
 
-pub fn event(event: &(Token, What)) -> (Token, What) {
+pub fn event(event: &Raw) -> (Token, What) {
     *event
 }
 
@@ -477,6 +490,82 @@ impl Waker {
 
     pub fn wake(&self) -> io::Result<()> {
         self.fired.store(true, Ordering::Release);
-        self.poll.bell.ring()
+        self.poll.bell.ring();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The datagram of a wake goes elsewhere. The wake still ends the wait,
+    /// and so does one that found the bell rung and sent nothing.
+    #[test]
+    fn a_wake_is_heard_when_its_datagram_is_lost() {
+        let (poll, mut list) = (create().unwrap(), List::with_capacity(4));
+        let (lost, late) = (Waker::new(&poll, 1), Waker::new(&poll, 2));
+        let (lost, late) = (lost.unwrap(), late.unwrap());
+        let bell = &poll.bell.socket;
+        let itself = bell.local_addr().unwrap();
+        let elsewhere = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // (Without a limit last: that would be a test without an end.)
+        for timeout in [Some(Duration::from_secs(5)), None] {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    bell.connect(elsewhere.local_addr().unwrap()).unwrap();
+                    lost.wake().unwrap();
+                    bell.connect(itself).unwrap();
+                    late.wake().unwrap();
+                });
+                let mut seen = Vec::new();
+                while seen.len() < 2 {
+                    wait(&poll, &mut list, timeout).unwrap();
+                    assert!(!list.is_empty(), "deaf after {seen:?}");
+                    seen.extend(list.iter().map(|(token, _)| token.0));
+                }
+                seen.sort_unstable();
+                assert_eq!(seen, [1, 2]);
+            });
+            // The bell is as good as new.
+            lost.wake().unwrap();
+            wait(&poll, &mut list, timeout).unwrap();
+            assert_eq!(list.len(), 1);
+        }
+        elsewhere.set_nonblocking(true).unwrap();
+        assert!(elsewhere.recv(&mut [0; 8]).is_ok(), "none was lost");
+    }
+
+    /// A socket that was closed without having left is forgotten, and the
+    /// wait goes on.
+    #[test]
+    fn a_closed_socket_does_not_end_the_wait() {
+        const TIME: Duration = Duration::from_millis(30);
+        let (poll, mut list) = (create().unwrap(), List::with_capacity(4));
+        // (No descriptor of this process gets so high a number, where a
+        // closed one's can be another test's by now.)
+        poll.members().sockets.push(Member {
+            id: 0,
+            socket: 1_000_000,
+            token: Token(1),
+            interest: Interest::READABLE,
+        });
+        poll.changed();
+        let start = Instant::now();
+        wait(&poll, &mut list, Some(TIME)).unwrap();
+        assert!(list.is_empty() && start.elapsed() >= TIME);
+        assert!(poll.members().sockets.is_empty());
+    }
+
+    /// Neither more nor less than was asked for, also across [`LONGEST`].
+    #[test]
+    fn a_long_wait_ends_on_time() {
+        let (poll, mut list) = (create().unwrap(), List::with_capacity(4));
+        for time in [LONGEST, LONGEST * 2 + Duration::from_micros(300)] {
+            let start = Instant::now();
+            wait(&poll, &mut list, Some(time)).unwrap();
+            assert!(list.is_empty() && start.elapsed() >= time);
+        }
     }
 }

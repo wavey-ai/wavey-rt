@@ -15,8 +15,9 @@
 //! * `scan` elsewhere (Windows, illumos, Solaris), on `WSAPoll` or
 //!   `ppoll(2)`. It reports a socket for as long as it is readable
 //!   (level-triggered), and each wait costs time in proportion to the number
-//!   of sockets. Building with `--cfg wavey_rt_scan` selects it on any Unix,
-//!   which is how it is tested.
+//!   of sockets. A thread with nothing to do wakes up ten times a second
+//!   inside its wait. Building with `--cfg wavey_rt_scan` selects it on any
+//!   Unix, which is how it is tested (`scripts/portable_poller.sh`).
 //!
 //! Shared with `wavey-rt`, the tests and the lab programs. What applications
 //! use of it is exported at the root of the crate; the rest is not part of
