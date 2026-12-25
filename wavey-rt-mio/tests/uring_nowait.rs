@@ -11,8 +11,9 @@
 //! socket, until neighbour resolution gives up about three seconds later.
 //!
 //! Skips (and passes) when io_uring is unavailable, when the machine has
-//! only a loopback interface, or when the kernel says that the chosen
-//! address does answer.
+//! no route from a private IPv4 address (a guess at an unused address of a
+//! public network would send to a stranger), or when the kernel says that
+//! the chosen address does answer.
 #![cfg(target_os = "linux")]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -115,9 +116,10 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
         .connect("192.0.2.1:9")
         .and_then(|()| scout.local_addr())
     {
-        Ok(SocketAddr::V4(a)) if !a.ip().is_loopback() => *a.ip(),
+        // On a public network the address next door is a stranger's.
+        Ok(SocketAddr::V4(a)) if a.ip().is_private() => *a.ip(),
         other => {
-            eprintln!("SKIP: no non-loopback IPv4 route ({other:?})");
+            eprintln!("SKIP: no IPv4 route from a private address ({other:?})");
             return;
         }
     };

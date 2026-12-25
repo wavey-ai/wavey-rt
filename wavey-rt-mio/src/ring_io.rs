@@ -1350,7 +1350,8 @@ mod tests {
     /// A ring-backed engine with a minimal send buffer and one session to
     /// a neighbour that does not answer ARP, whose queued datagrams stay
     /// charged to the socket (the way `tests/uring_nowait.rs` fills one).
-    /// Needs a non-loopback IPv4 route; `None` (skip) without one.
+    /// Needs an IPv4 route from a private address; `None` (skip) without
+    /// one.
     fn engine_into_a_hole(latency_us: u64) -> Option<(Engine, u32)> {
         use std::os::fd::AsRawFd;
         if let Err(e) = uring::probe() {
@@ -1362,9 +1363,10 @@ mod tests {
             .connect("192.0.2.1:9")
             .and_then(|()| scout.local_addr())
         {
-            Ok(SocketAddr::V4(a)) if !a.ip().is_loopback() => *a.ip(),
+            // On a public network the address next door is a stranger's.
+            Ok(SocketAddr::V4(a)) if a.ip().is_private() => *a.ip(),
             other => {
-                eprintln!("SKIP: no non-loopback IPv4 route ({other:?})");
+                eprintln!("SKIP: no IPv4 route from a private address ({other:?})");
                 return None;
             }
         };
