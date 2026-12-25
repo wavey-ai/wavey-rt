@@ -30,10 +30,11 @@ pub struct SessionLimits {
     /// the packets missing before the work is done; repairs that would take
     /// more are dropped, and retransmission heals the loss.
     ///
-    /// Default 4,096. That was seen to be enough for 324 Mbit/s with 25 %
-    /// loss and 30 % repairs over 256 packets, or 600 Mbit/s over 64, and
-    /// half of it for everything else; the most costly of the attacks tried
-    /// (`tests/hostile_session.rs`) got 5.1 billion instructions a second. A
+    /// Default 8,192. No stream of the grids of `examples/wire_diffsim.rs`
+    /// is changed by it, nor by 7,168. With 6,144 some at 320 Mbit/s are,
+    /// where arrivals are 9 ms out of order: with 4,096 one loses 43 frames
+    /// of 48 instead of 30. The most costly of the attacks tried
+    /// (`tests/hostile_session.rs`) gets 670 million instructions a second. A
     /// server that does not know its senders can set 1,024: enough for 4K
     /// video with the presets on a link that loses a fifth.
     pub decoder_rows_per_ms: u32,
@@ -83,7 +84,7 @@ impl Default for SessionLimits {
     fn default() -> Self {
         Self {
             replay_window: 4_096,
-            decoder_rows_per_ms: 4_096,
+            decoder_rows_per_ms: 8_192,
             decoder_rows_burst: 262_144,
             decoder_rows_per_turn: 24_576,
             decoder_bytes: 3 << 20,

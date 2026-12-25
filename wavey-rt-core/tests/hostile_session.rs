@@ -1023,13 +1023,10 @@ fn a_second_of_repairs_costs_bounded_work() {
                 highest / 1_000_000,
                 without / 1_000_000
             );
-            // 4,096 rows a millisecond, 1,100 instructions each and somewhat
-            // more for equations that chained windows have made longer.
-            assert!(total < 6_000_000_000, "{name} {per_ms}: {total}");
+            // 8,192 rows a millisecond would be 9 G; what is charged is a
+            // bound from above, and the decoder does far less.
+            assert!(total < 1_500_000_000, "{name} {per_ms}: {total}");
             assert!(highest < 100_000_000, "{name} {per_ms}: {highest}");
-            // Without limits up to 6 G.
-            let solvable = name.starts_with("a window");
-            assert!(!solvable || total < 1_500_000_000, "{name}: {total}");
             assert!(total < without + without / 8, "{total} against {without}");
         }
         // A stricter limit holds for every kind of attack. A row is about

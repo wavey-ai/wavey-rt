@@ -10,7 +10,7 @@
 #[path = "support/wiresim.rs"]
 mod wiresim;
 
-use wavey_rt_core::FecMode;
+use wavey_rt_core::{FecMode, SessionLimits};
 use wiresim::{simulate, SimCase};
 
 fn bad_frames(c: &SimCase, seeds: std::ops::Range<u64>) -> u64 {
@@ -59,5 +59,46 @@ fn bad_frames_are_no_more_than_before() {
         let bad = bad_frames(&case, 11..15);
         println!("{name}: {bad} bad frames, limit {limit}");
         assert!(bad <= limit, "{name}: {bad} bad frames, limit {limit}");
+    }
+}
+
+/// What a hostile peer may cost is limited; an honest one must not notice.
+/// Fast streams that lose a quarter and arrive 9 ms out of order ask the most
+/// of the decoder: each of these was changed by 4,096 row operations a
+/// millisecond, the first from 30 late frames of 48 to 43.
+#[test]
+fn the_limits_on_hostile_work_change_no_honest_stream() {
+    let free = SessionLimits {
+        decoder_rows_per_ms: u32::MAX,
+        decoder_rows_burst: u32::MAX,
+        decoder_rows_per_turn: u32::MAX,
+        decoder_bytes: u32::MAX,
+        nak_lookups_per_ms: u32::MAX,
+        nak_lookups_burst: u32::MAX,
+        ..SessionLimits::default()
+    };
+    // Numbers and seeds of the full grid of `examples/wire_diffsim.rs`.
+    for (n, rtt, latency) in [
+        (2_874u64, 3, 32),
+        (4_314, 6, 44),
+        (6_330, 100, 250),
+        (7_194, 100, 420),
+    ] {
+        let case = |limits| SimCase {
+            burst_len: 4.0,
+            outage_ms: 30,
+            outage_every_ms: 1_500,
+            secs: 2,
+            jitter_us: 9_000,
+            limits,
+            ..SimCase::new(rtt, latency, 25.0, 320.0)
+        };
+        let run = |limits| simulate(&case(limits), 0xCAFE_BABE ^ n);
+        let (with, without) = (run(SessionLimits::default()), run(free));
+        println!(
+            "stream {n}: {} late frames, {} without limits",
+            with.frames_bad, without.frames_bad
+        );
+        assert_eq!(with.wire_hash, without.wire_hash, "stream {n}");
     }
 }
