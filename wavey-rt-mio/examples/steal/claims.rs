@@ -14,13 +14,13 @@
 //! - `take` moves a chunk from marked to held if it is marked and not held:
 //!   one compare-exchange. Marking a chunk that is held is remembered, and
 //!   nobody else can take it meanwhile.
-//! - dropping a claim clears its held bit: one `fetch_and`, which also tells
-//!   the holder whether the chunk was marked again since.
+//! - dropping a claim clears its held bit: one `fetch_and`. If the chunk was
+//!   marked again meanwhile, it can be taken again from then on.
 //!
 //! Because every transition is on the same word, there is one order of
 //! events per chunk and no window in which a mark is lost: it lands either
-//! before the holder lets go (who then sees it) or after (and the chunk can
-//! be taken by whoever looks). Nothing here blocks, spins, allocates or makes
+//! before the holder lets go (who finds it on its next look) or after (and the
+//! chunk can be taken by whoever looks). Nothing here blocks, spins, allocates or makes
 //! a system call; a compare-exchange is repeated only when another thread
 //! changed the word, that is, made progress.
 //!
@@ -29,7 +29,13 @@
 //! [`can_take`](Claims::can_take) once more, and sleeps only if that says no.
 //! Whoever marks does so *before* it looks for the announcement (`SeqCst`).
 //! Then one of the two sees the other. A holder must look again after
-//! dropping a claim, as any worker loop does.
+//! dropping a claim, as any worker loop does: a mark that came while it held
+//! the chunk woke, if anybody, the home thread, which could not take it.
+//!
+//! For that reason a thief takes whatever it finds. A version that left a
+//! worker its only marked chunk (`min_backlog` 2) broke the rule: the home
+//! thread slept because the chunk was held, and the thief, having let go,
+//! because it was not allowed to take it.
 //!
 //! What a deque of task ids (crossbeam-deque, st3) would add is an order and
 //! room for tasks that come into being. Chunks here are fixed and a chunk is
@@ -111,19 +117,6 @@ impl<T> Claims<T> {
         free(self.homes[home].word.0.load(Ordering::SeqCst))
     }
 
-    /// How many chunks of `home` can be taken now, if it has at least
-    /// `min_backlog` marked or in work; 0 otherwise.
-    #[inline]
-    fn to_steal(&self, home: usize, min_backlog: u32) -> u32 {
-        let w = self.homes[home].word.0.load(Ordering::SeqCst);
-        let backlog = (w as u32 | (w >> HELD) as u32).count_ones();
-        if backlog >= min_backlog {
-            free(w).count_ones()
-        } else {
-            0
-        }
-    }
-
     /// Takes the first marked chunk of `home` after index `after`, going
     /// round: a worker that passes the index it took last serves its chunks
     /// in turn, however often some of them are marked.
@@ -133,16 +126,13 @@ impl<T> Claims<T> {
         self.acquire(home, |free| (free.rotate_right(from).trailing_zeros() + from) % MAX_PER_HOME as u32)
     }
 
-    /// Takes a chunk from the worker (not `me`) with the most of them waiting,
-    /// among those that have at least `min_backlog` marked or in work. With 1 a
-    /// thief takes all it can find; with 2 it leaves a worker the only chunk
-    /// it has and has perhaps just been woken for.
+    /// Takes a chunk from the worker (not `me`) with the most of them waiting.
     #[inline]
-    pub fn steal(&self, me: usize, min_backlog: u32) -> Option<Claim<'_, T>> {
+    pub fn steal(&self, me: usize) -> Option<Claim<'_, T>> {
         // A victim can lose its chunk to somebody else between the look and
         // the attempt; as many looks as there are workers, then leave it.
         for _ in 0..self.homes.len() {
-            let victim = self.victim(me, min_backlog)?;
+            let victim = self.victim(me)?;
             // From the far end: the owner goes up from the last it took.
             if let Some(c) = self.acquire(victim, |free| 31 - free.leading_zeros()) {
                 return Some(c);
@@ -151,12 +141,12 @@ impl<T> Claims<T> {
         None
     }
 
-    fn victim(&self, me: usize, min_backlog: u32) -> Option<usize> {
+    fn victim(&self, me: usize) -> Option<usize> {
         let n = self.homes.len();
         // Starting at the neighbour, so that thieves do not all pick the same.
         (1..n)
             .map(|d| (me + d) % n)
-            .map(|h| (self.to_steal(h, min_backlog), h))
+            .map(|h| (self.ready(h).count_ones(), h))
             .filter(|&(ready, _)| ready > 0)
             .reduce(|best, x| if x.0 > best.0 { x } else { best })
             .map(|(_, h)| h)
@@ -165,15 +155,20 @@ impl<T> Claims<T> {
     /// Whether `me` would get a chunk now, its own or one to steal: the look
     /// before sleeping.
     #[inline]
-    pub fn can_take(&self, me: usize, min_backlog: u32) -> bool {
-        self.ready(me) != 0 || self.victim(me, min_backlog).is_some()
+    pub fn can_take(&self, me: usize) -> bool {
+        self.ready(me) != 0 || self.victim(me).is_some()
     }
 
     /// Takes chunk `i` of `home` whether it is marked or not (for work the
     /// caller finds by itself, such as timers), or marks it if somebody
     /// holds it, who will then see that there is more to do.
+    ///
+    /// # Panics
+    /// If `home` has no chunk `i`. (Not only for debugging: the bit of a chunk
+    /// 32 would be the held bit of chunk 0.)
     #[inline]
     pub fn take_or_mark(&self, home: usize, i: usize) -> Option<Claim<'_, T>> {
+        assert!(i < self.len(home), "worker {home} has no chunk {i}");
         let word = &self.homes[home].word.0;
         let (marked, held) = (1u64 << i, 1u64 << (HELD as usize + i));
         let mut w = word.load(Ordering::Relaxed);
@@ -218,9 +213,10 @@ impl<T> Claims<T> {
 /// the panic left it.
 pub struct Claim<'a, T> {
     claims: &'a Claims<T>,
-    /// The worker the chunk is at home with, and its index there.
-    pub home: usize,
-    pub i: usize,
+    /// Private, and never changed: `deref` relies on them naming the chunk
+    /// whose held bit this claim set.
+    home: usize,
+    i: usize,
     /// A claim is to its chunk what a `&mut T` is, also in what may be sent
     /// or shared between threads. (Without this it would be `Sync` for a `T`
     /// that is not.)
@@ -232,15 +228,28 @@ impl<'a, T> Claim<'a, T> {
     fn new(claims: &'a Claims<T>, home: usize, i: usize) -> Self {
         Self { claims, home, i, own: PhantomData }
     }
+
+    /// The worker the chunk is at home with.
+    #[inline]
+    pub fn home(&self) -> usize {
+        self.home
+    }
+
+    /// The chunk's index there.
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.i
+    }
 }
 
 impl<T> Deref for Claim<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        // SAFETY: this claim set the chunk's held bit, no other claim on it
-        // can come into being until `drop` clears it, and claims are the only
-        // way to the cell while `Claims` is shared.
+        // SAFETY: this claim set the held bit of this very chunk (`home` and
+        // `i` are as they were then), no other claim on it can come into
+        // being until `drop` clears it (nothing else clears a held bit), and
+        // claims are the only way to the cell while `Claims` is shared.
         unsafe { &*self.claims.homes[self.home].chunks[self.i].0.get() }
     }
 }
@@ -271,21 +280,21 @@ mod tests {
     #[test]
     fn a_marked_chunk_is_taken_once_and_a_mark_while_it_is_held_is_kept() {
         let c = Claims::new(vec![vec![10, 11, 12], vec![20]]);
-        assert!(c.take(0, 31).is_none() && !c.can_take(0, 1));
+        assert!(c.take(0, 31).is_none() && !c.can_take(0));
         c.mark(0, 0b101);
         c.mark(0, 0b001); // twice is once
         assert_eq!(c.ready(0), 0b101);
         let mut a = c.take(0, 31).unwrap();
-        assert_eq!((a.home, a.i, *a), (0, 0, 10));
+        assert_eq!((a.home(), a.index(), *a), (0, 0, 10));
         *a += 1;
         c.mark(0, 0b001);
         assert_eq!(c.ready(0), 0b100, "held: nobody else gets it");
         let b = c.take(0, 0).unwrap();
-        assert_eq!(b.i, 2);
+        assert_eq!(b.index(), 2);
         assert!(c.take(0, 31).is_none());
         drop(a);
         let a = c.take(0, 2).unwrap();
-        assert_eq!((a.i, *a), (0, 11), "marked again while it was held");
+        assert_eq!((a.index(), *a), (0, 11), "marked again while it was held");
         drop((a, b));
         assert_eq!(c.ready(0), 0);
         assert_eq!(c.into_chunks().collect::<Vec<_>>(), [11, 11, 12, 20]);
@@ -300,28 +309,55 @@ mod tests {
                 c.mark(0, u32::MAX);
                 let got = c.take(0, last).unwrap();
                 assert_eq!(*got, want, "round {round}");
-                last = got.i as u32;
+                last = got.index() as u32;
             }
         }
     }
 
     #[test]
-    fn a_thief_goes_to_the_longest_queue_and_leaves_a_worker_its_only_chunk() {
+    fn a_thief_goes_to_the_longest_queue_and_takes_what_its_owner_reaches_last() {
         let c = Claims::new(vec![vec![0; 4], vec![1; 4], vec![2; 4]]);
-        assert!(c.steal(0, 1).is_none());
+        assert!(c.steal(0).is_none() && !c.can_take(0));
         c.mark(1, 0b1);
-        assert!(c.steal(0, 2).is_none() && !c.can_take(0, 2));
-        assert!(c.can_take(0, 1) && c.can_take(1, 2));
         c.mark(2, 0b111);
-        let a = c.steal(0, 2).unwrap();
-        assert_eq!((a.home, a.i), (2, 2), "from the end its owner reaches last");
-        // A chunk in work counts: worker 1 holds one and has another waiting.
-        c.mark(1, 0b10);
-        let own = c.take(1, 31).unwrap();
-        let (b, d) = (c.steal(0, 2).unwrap(), c.steal(0, 2).unwrap());
-        assert_eq!((b.home, d.home), (2, 1));
-        assert!(c.steal(1, 2).is_some_and(|x| x.home == 2));
-        drop((a, own, b, d));
+        let a = c.steal(0).unwrap();
+        assert_eq!((a.home(), a.index(), *a), (2, 2, 2));
+        let (b, d, e) = (c.steal(0).unwrap(), c.steal(0).unwrap(), c.steal(0));
+        assert_eq!((b.home(), d.home()), (2, 1));
+        assert!(e.is_some_and(|x| x.home() == 2) && !c.can_take(1), "all of it, also a worker's only chunk");
+        drop((a, b, d));
+    }
+
+    /// The sleep rule when a chunk is marked again in a thief's hands: its
+    /// home thread cannot take it and sleeps, so the thief must find it.
+    #[test]
+    fn a_mark_on_a_stolen_chunk_is_found_by_the_thief_when_it_lets_go() {
+        let c = Claims::new(vec![vec![0, 1], vec![9]]);
+        c.mark(0, 0b10);
+        let stolen = c.steal(1).unwrap();
+        c.mark(0, 0b10);
+        assert!(!c.can_take(0), "the home thread looks, finds nothing it can take and sleeps");
+        drop(stolen);
+        assert!(c.can_take(1), "the thief looks after letting go, and does not");
+        assert_eq!(c.steal(1).map(|x| *x), Some(1));
+    }
+
+    /// The bit of a chunk 32 is the held bit of chunk 0: asking for it must not
+    /// free a chunk somebody holds. (In a release build a shift by 64 wraps
+    /// without a panic of its own.)
+    #[test]
+    fn a_chunk_that_does_not_exist_is_refused_and_frees_nothing() {
+        let c = Claims::new(vec![vec![String::from("a"), String::from("b")]]);
+        c.mark(0, 0b1);
+        let mut held = c.take(0, 31).unwrap();
+        for i in [2, 31, 32, 64] {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.take_or_mark(0, i).is_some()));
+            assert!(r.is_err(), "chunk {i}");
+        }
+        c.mark(0, 0b1);
+        assert!(c.take(0, 31).is_none(), "a second claim on a chunk that is held");
+        held.push('z');
+        assert_eq!(*held, "az");
     }
 
     #[test]
@@ -376,14 +412,14 @@ mod tests {
                     sc.spawn(move || {
                         let mut last = 31;
                         loop {
-                            while let Some(mut ch) = c.take(me, last).or_else(|| c.steal(me, 1)) {
+                            while let Some(mut ch) = c.take(me, last).or_else(|| c.steal(me)) {
                                 assert_eq!(ch.holder.replace(me), None);
-                                if ch.home == me {
-                                    last = ch.i as u32;
+                                if ch.home() == me {
+                                    last = ch.index() as u32;
                                 } else {
                                     steals.fetch_add(1, Ordering::Relaxed);
                                 }
-                                let (home, i) = (ch.home, ch.i);
+                                let (home, i) = (ch.home(), ch.index());
                                 ch.served += todo[home][i].swap(0, Ordering::Relaxed);
                                 assert_eq!(ch.holder.take(), Some(me));
                             }
@@ -393,7 +429,7 @@ mod tests {
                             armed[me].store(true, Ordering::SeqCst);
                             // Everybody else may be asleep, so a sleeper
                             // looks at the others' chunks too.
-                            while armed[me].load(Ordering::SeqCst) && !c.can_take(me, 1) {
+                            while armed[me].load(Ordering::SeqCst) && !c.can_take(me) {
                                 std::thread::park();
                             }
                             armed[me].store(false, Ordering::SeqCst);

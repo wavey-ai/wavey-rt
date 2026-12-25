@@ -25,9 +25,8 @@
 //!   holder reads it after it has the chunk, so a session never sees time go
 //!   backwards.
 //! - A thread serves its own chunks first and then takes the last chunk of
-//!   the thread with the most of them waiting, if that thread has at least
-//!   `--steal-min` (1) marked or in work. When a batch marks more than one
-//!   chunk of a thread, ingest wakes that many sleeping threads to help.
+//!   the thread with the most of them waiting. When a batch marks more than
+//!   one chunk of a thread, ingest wakes that many sleeping threads to help.
 //!
 //! **With io_uring** the ring stays with its thread (`SINGLE_ISSUER`,
 //! `DEFER_TASKRUN`: one thread submits and enters, others get `EEXIST`), and
@@ -36,12 +35,20 @@
 //! of the other threads are registered too: one per thread with the shared
 //! socket model, all of the server's with connected ones. (A viewer must hear
 //! from the port it always heard from, so the thief cannot use its own
-//! socket.) Receiving is harder: a multishot receive delivers into the
-//! buffers of the ring it was armed on, so the home thread would have to copy
-//! each datagram into an inbox of a chunk that is away. That is not written:
-//! with epoll, where stealing is cheap, dealing every stream's viewers to all
-//! threads beforehand (`--shard-mode dealt`) balances as well or better, at
-//! the price of more wake-ups. The figures are in this file's commits.
+//! socket.) Receiving takes more: a multishot receive delivers into the
+//! buffers of the ring it was armed on, and only the home thread reaps them.
+//! For a chunk that is away it would have to copy the datagram into an inbox,
+//! or let the thief read it where it is and take the buffer back afterwards.
+//! Neither is written or measured.
+//!
+//! **Is it worth having?** Open, and for a run on real machines to decide.
+//! Dealing every stream's viewers to all threads beforehand (`--shard-mode
+//! dealt`) is far less code. On a shared machine (indications, few runs) it
+//! balanced lossy neighbours better than stealing and delivered as much, at
+//! the price of twice the context switches and more CPU at low load. With F4
+//! overloaded, stealing delivered more frames than `split` in each of 7 runs
+//! and than `dealt` in most, but none of them delivered enough. The figures
+//! are in the commits.
 
 #[path = "claims.rs"]
 mod claims;
@@ -57,10 +64,8 @@ const TURN_US: u64 = 500;
 const SWEEP_SLACK_US: u64 = 500;
 
 pub(super) struct StealOpts {
-    /// Viewers per chunk, at most.
+    /// Viewers per chunk, at most (but see [`cut`]).
     chunk: usize,
-    /// See [`Claims::steal`].
-    min_backlog: u32,
     /// The assignment of viewers to threads that stealing starts from.
     home: String,
 }
@@ -69,7 +74,6 @@ impl StealOpts {
     pub(super) fn parse(args: &[String]) -> Self {
         Self {
             chunk: (arg_u64(args, "--steal-chunk", 2) as usize).clamp(1, 64),
-            min_backlog: arg_u64(args, "--steal-min", 1) as u32,
             home: arg_str(args, "--steal-home", "split"),
         }
     }
@@ -145,6 +149,8 @@ struct Chunk {
     server: usize,
     /// How often that changed.
     moves: u64,
+    /// How often its timers ran.
+    sweeps: u64,
 }
 
 /// What the threads share.
@@ -159,7 +165,31 @@ struct Shared {
     /// Per contributor: the chunks of its audience, as a mask per thread.
     audience: Vec<Vec<(usize, u32)>>,
     viewers_of: Vec<u32>,
-    min_backlog: u32,
+}
+
+impl Shared {
+    /// The sockets of a chunk that epoll named since the last call. Cleared
+    /// here, before they are read: what arrives after that names them again.
+    #[inline]
+    fn take_readable(&self, id: usize) -> u64 {
+        self.rx_ready[id].0.swap(0, Ordering::SeqCst)
+    }
+
+    /// How long thread `me` may sleep when nothing is due for `wait_us`: not
+    /// at all if there is a chunk to take. The announcement comes before the
+    /// look (see [`Claims`]); who sleeps can be woken by `notify`.
+    #[inline]
+    fn before_sleep(&self, me: usize, wait_us: u64) -> u64 {
+        if wait_us == 0 {
+            return 0;
+        }
+        self.wakes[me].arm();
+        if self.claims.can_take(me) {
+            0
+        } else {
+            wait_us
+        }
+    }
 }
 
 #[repr(align(128))]
@@ -172,19 +202,30 @@ fn chunk_id(home: usize, i: usize) -> usize {
 
 /// Cuts one thread's viewers into chunks of at most `size` viewers of one
 /// contributor each. If that makes more chunks than a thread can be home to,
-/// chunks are larger and mix contributors.
+/// it takes the smallest size that does not; chunks mix contributors only if
+/// no size will do. The server's line says what came of it (`shapes`).
 fn cut(mut viewers: Vec<ViewerSpec>, size: usize) -> Vec<Vec<ViewerSpec>> {
     viewers.sort_by_key(|v| v.contrib_id);
-    let by_stream: Vec<Vec<ViewerSpec>> = viewers
-        .chunk_by(|a, b| a.contrib_id == b.contrib_id)
-        .flat_map(|same| same.chunks(size).map(<[_]>::to_vec))
-        .collect();
-    if by_stream.len() <= MAX_PER_HOME {
-        return by_stream;
+    for size in size..=64 {
+        let chunks: Vec<Vec<ViewerSpec>> = viewers
+            .chunk_by(|a, b| a.contrib_id == b.contrib_id)
+            .flat_map(|same| same.chunks(size).map(<[_]>::to_vec))
+            .collect();
+        if chunks.len() <= MAX_PER_HOME {
+            return chunks;
+        }
     }
     let size = viewers.len().div_ceil(MAX_PER_HOME).max(size);
     assert!(size <= 64, "{} viewers for one thread, at most {}", viewers.len(), 64 * MAX_PER_HOME);
     viewers.chunks(size).map(<[_]>::to_vec).collect()
+}
+
+/// Of all chunks: how many there are, the viewers of the largest, and how
+/// many serve more than one stream.
+fn shapes(homes: &[Vec<Vec<ViewerSpec>>]) -> (usize, usize, usize) {
+    let all = || homes.iter().flatten();
+    let mixed = all().filter(|c| c.iter().any(|v| v.contrib_id != c[0].contrib_id)).count();
+    (all().count(), all().map(Vec::len).max().unwrap_or(0), mixed)
 }
 
 /// An ingest thread's way to the chunks.
@@ -241,7 +282,11 @@ struct Worker<'a> {
     fan_us: Vec<u32>,
 }
 
-impl Worker<'_> {
+impl<'a> Worker<'a> {
+    fn new(me: usize, sh: &'a Shared, o: &'a ServerOpts, join_tx: Option<JoinTx>, t0: Instant) -> Self {
+        Self { me, sh, o, join_tx, t0, flusher: GsoFlusher::new(), rxm: RxMulti::new(), steals: 0, pkts: 0, fan_us: Vec::new() }
+    }
+
     #[inline]
     fn now_us(&self) -> u64 {
         self.t0.elapsed().as_micros() as u64
@@ -264,7 +309,7 @@ impl Worker<'_> {
     /// One turn of a chunk: `shard_mio`'s, for the chunk's viewers.
     fn serve(&mut self, mut claim: Claim<'_, Chunk>) {
         use std::os::fd::AsRawFd;
-        let (home, id) = (claim.home, chunk_id(claim.home, claim.i));
+        let (home, id) = (claim.home(), chunk_id(claim.home(), claim.index()));
         let ch = &mut *claim;
         if ch.server != self.me {
             ch.server = self.me;
@@ -275,7 +320,7 @@ impl Worker<'_> {
         ch.st.begin_turn(cur_us);
 
         // 1. Viewer feedback and CHURN_JOIN, from the sockets epoll named.
-        let mut ready = self.sh.rx_ready[id].0.swap(0, Ordering::SeqCst);
+        let mut ready = self.sh.take_readable(id);
         while ready != 0 {
             let k = ready.trailing_zeros() as usize;
             ready &= ready - 1;
@@ -341,6 +386,7 @@ impl Worker<'_> {
         // 5. Timers.
         if cur_us + SWEEP_SLACK_US >= ch.next_sweep_us {
             ch.next_sweep_us = cur_us + SWEEP_US;
+            ch.sweeps += 1;
             for k in 0..ch.st.specs.len() {
                 ch.st.sessions[k].on_timer(cur_us);
                 if ch.st.sessions[k].has_tx_work() {
@@ -359,6 +405,32 @@ impl Worker<'_> {
         }
     }
 
+    /// The timers of this thread's own chunks. One that is being served
+    /// elsewhere is marked, and whoever has it sees to them.
+    fn sweep(&mut self) {
+        for i in 0..self.sh.claims.len(self.me) {
+            if let Some(c) = self.sh.claims.take_or_mark(self.me, i) {
+                self.serve(c);
+            }
+        }
+    }
+
+    /// Serves one chunk that has work: the next of this thread's own after
+    /// `last`, else another thread's. Returns whether there was one.
+    fn serve_next(&mut self, last: &mut u32) -> bool {
+        let sh = self.sh;
+        if let Some(c) = sh.claims.take(self.me, *last) {
+            *last = c.index() as u32;
+            self.serve(c);
+        } else if let Some(c) = sh.claims.steal(self.me) {
+            self.steals += 1;
+            self.serve(c);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn run(&mut self, mut poll: Poll, stop: &AtomicBool, end_us: u64) -> WaitStats {
         let (me, sh) = (self.me, self.sh);
         let mut waiter = Waiter::new(256);
@@ -370,14 +442,7 @@ impl Worker<'_> {
                 return waiter.stats();
             }
             let due_us = next_sweep_us.min(sh.cont_us[me].0.load(Ordering::SeqCst));
-            let mut wait_us = due_us.saturating_sub(now_us).min(SWEEP_US);
-            if wait_us > 0 {
-                // About to sleep: say so, then look once more (see `Claims`).
-                sh.wakes[me].arm();
-                if sh.claims.can_take(me, sh.min_backlog) {
-                    wait_us = 0;
-                }
-            }
+            let wait_us = sh.before_sleep(me, due_us.saturating_sub(now_us).min(SWEEP_US));
             let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
             sh.wakes[me].disarm();
             let turn_us = self.now_us();
@@ -406,21 +471,11 @@ impl Worker<'_> {
                 let now_us = self.now_us();
                 if now_us >= next_sweep_us {
                     next_sweep_us = now_us + SWEEP_US;
-                    for i in 0..sh.claims.len(me) {
-                        if let Some(c) = sh.claims.take_or_mark(me, i) {
-                            self.serve(c);
-                        }
-                    }
+                    self.sweep();
                 } else if now_us > turn_us + TURN_US {
                     break;
                 }
-                if let Some(c) = sh.claims.take(me, last) {
-                    last = c.i as u32;
-                    self.serve(c);
-                } else if let Some(c) = sh.claims.steal(me, sh.min_backlog) {
-                    self.steals += 1;
-                    self.serve(c);
-                } else {
+                if !self.serve_next(&mut last) {
                     break;
                 }
             }
@@ -428,14 +483,26 @@ impl Worker<'_> {
     }
 }
 
-/// The server's line for `--shard-mode steal`.
-pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]) -> String {
-    let so = StealOpts::parse(args);
+/// The threads' chunks with their sockets, and what feeds them.
+struct Parts {
+    sh: Shared,
+    /// Per thread.
+    polls: Vec<Poll>,
+    /// Per contributor.
+    tails: Vec<Option<FeedTail>>,
+    join_tx: JoinTx,
+    join_pool: JoinPool,
+    /// See [`shapes`].
+    shapes: (usize, usize, usize),
+}
+
+fn build(o: &ServerOpts, so: &StealOpts, viewers: &[ViewerSpec]) -> Parts {
     let workers = o.workers;
     assert!(so.home != "steal", "--steal-home: contiguous, striped, split or dealt");
     let homes: Vec<Vec<Vec<ViewerSpec>>> = assign_shards(viewers, workers, &so.home).into_iter().map(|v| cut(v, so.chunk)).collect();
+    let shapes = shapes(&homes);
 
-    let mut tails: Vec<Option<FeedTail>> = (0..o.contribs).map(|_| Some(FeedTail::new())).collect();
+    let tails: Vec<Option<FeedTail>> = (0..o.contribs).map(|_| Some(FeedTail::new())).collect();
     let mut sizes = vec![0; workers * MAX_PER_HOME];
     let mut audience: Vec<Vec<(usize, u32)>> = vec![Vec::new(); o.contribs];
     let mut viewers_of = vec![0; o.contribs];
@@ -453,7 +520,6 @@ pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]
     }
     let (join_tx, join_pool, done_rxs) = join_queues(&sizes);
     let mut done_rxs: Vec<_> = done_rxs.into_iter().map(Some).collect();
-    let join_tx = (o.join_workers > 0).then_some(join_tx);
 
     let (mut polls, mut wakes) = (Vec::with_capacity(workers), Vec::with_capacity(workers));
     let mut owned: Vec<Vec<Chunk>> = Vec::with_capacity(workers);
@@ -481,6 +547,7 @@ pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]
                 next_sweep_us: SWEEP_US,
                 server: home,
                 moves: 0,
+                sweeps: 0,
             }
         };
         owned.push(chunks.into_iter().enumerate().map(build).collect());
@@ -493,8 +560,15 @@ pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]
         wakes,
         audience,
         viewers_of,
-        min_backlog: so.min_backlog,
     };
+    Parts { sh, polls, tails, join_tx, join_pool, shapes }
+}
+
+/// The server's line for `--shard-mode steal`.
+pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]) -> String {
+    let so = StealOpts::parse(args);
+    let Parts { sh, polls, mut tails, join_tx, join_pool, shapes: (chunks, largest, mixed) } = build(o, &so, viewers);
+    let join_tx = (o.join_workers > 0).then_some(join_tx);
 
     let u0 = read_proc_usage();
     let t0 = Instant::now();
@@ -517,12 +591,9 @@ pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]
             .map(|(me, poll)| {
                 let join_tx = join_tx.clone();
                 sc.spawn(move || {
-                    if o.pin && !pin_thread(me) {
-                        eprintln!("server: thread {me} could not be pinned");
-                    }
+                    let pinned = o.pin.then(|| pin_shard(me)).flatten();
                     let cpu_start = thread_cpu_ms();
-                    let mut w =
-                        Worker { me, sh, o, join_tx, t0, flusher: GsoFlusher::new(), rxm: RxMulti::new(), steals: 0, pkts: 0, fan_us: Vec::new() };
+                    let mut w = Worker::new(me, sh, o, join_tx, t0);
                     let waits = w.run(poll, stop, end_us);
                     ShardOut {
                         turns: waits.waits,
@@ -532,6 +603,7 @@ pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]
                         worker_pkts: w.pkts,
                         fan_us: w.fan_us,
                         cpu_ms: thread_cpu_ms() - cpu_start,
+                        pinned,
                         ..ShardOut::default()
                     }
                 })
@@ -557,16 +629,16 @@ pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]
 
     // What was counted per chunk goes to the line's totals.
     let wakes = sh.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).sum();
-    let (mut moves, mut n_chunks) = (0, 0);
+    let (mut moves, mut sweeps_min) = (0, u64::MAX);
     for ch in sh.claims.into_chunks() {
-        n_chunks += 1;
         moves += ch.moves;
+        sweeps_min = sweeps_min.min(ch.sweeps);
         outs[0].add_counts(&ch.st.out);
     }
     let line = ServerLine { name: "rust-mio", datapath: "epoll", uring_sock: "", viewers: viewers.len(), wall_s, u0, u1, wakes };
     let more = format!(
-        ",\"steal_home\":\"{}\",\"steal_chunk\":{},\"steal_min\":{},\"chunks\":{n_chunks},\"chunk_moves\":{moves}",
-        so.home, so.chunk, so.min_backlog
+        ",\"steal_home\":\"{}\",\"steal_chunk_asked\":{},\"steal_chunk\":{largest},\"mixed_chunks\":{mixed},\"chunks\":{chunks},\"chunk_moves\":{moves},\"chunk_sweeps_min\":{sweeps_min}",
+        so.home, so.chunk
     );
     server_line(o, &line, &outs, &ins, &more)
 }
@@ -646,12 +718,100 @@ mod tests {
         assert_eq!(Arc::strong_count(&b), 2, "the last one stays with the writer");
     }
 
+    fn opts(contribs: usize, n: usize, more: &str) -> (Vec<String>, ServerOpts, Vec<ViewerSpec>) {
+        let a = format!("--contribs {contribs} --aud-groups 127.0.0.1:10000:{n}:2:80 {more}");
+        let args: Vec<String> = a.split_whitespace().map(str::to_string).collect();
+        let (o, viewers) = parse_server_opts(&args, DEFAULT_SHARD_MODE);
+        (args, o, viewers)
+    }
+
+    fn parts(more: &str) -> (Parts, ServerOpts) {
+        let (args, o, mut viewers) = opts(2, 16, more);
+        viewers.sort_by_key(|v| v.contrib_id);
+        (build(&o, &StealOpts::parse(&args), &viewers), o)
+    }
+
+    fn wakes(sh: &Shared) -> Vec<u64> {
+        sh.wakes.iter().map(|w| w.writes.load(Ordering::Relaxed)).collect()
+    }
+
+    /// The steps that nothing else shows when they are missing: the timers
+    /// run every 2 ms whatever happens, and a run delivers everything, up to
+    /// 2 ms late. A batch marks its whole audience and wakes who sleeps; who
+    /// goes to sleep says so first and stays awake if there is work.
+    #[test]
+    fn a_batch_wakes_who_sleeps_and_nobody_sleeps_on_work() {
+        // Stream 0 has its 8 viewers with threads 0 and 1, stream 1 with 2 and 3.
+        let (p, _o) = parts("--workers 4 --steal-home contiguous --steal-chunk 2");
+        let sh = &p.sh;
+        assert_eq!((p.shapes, &sh.audience[0]), ((8, 2, 0), &vec![(0, 0b11), (1, 0b11)]));
+        for me in [0, 2, 3] {
+            assert_eq!(sh.before_sleep(me, 700), 700, "nothing to do");
+        }
+        let mut links = StealLinks { sh, tails: p.tails, helper: 0 };
+        links.publish(0, batch(0));
+        assert_eq!([0, 1, 2, 3].map(|w| sh.claims.ready(w)), [0b11, 0b11, 0, 0]);
+        assert_eq!(wakes(sh), [1, 0, 1, 1], "all but thread 1, which never said that it sleeps");
+        // Nobody may sleep now, with chunks of their own to serve or without.
+        for me in 0..4 {
+            assert_eq!(sh.before_sleep(me, 700), 0, "thread {me}");
+        }
+        // But they said that they would before they looked: a batch that comes
+        // after the look wakes them.
+        links.publish(0, batch(1));
+        assert_eq!(wakes(sh), [2, 1, 2, 2]);
+    }
+
+    /// An idle thread serves another's chunk, and what it leaves the chunk in
+    /// is what the home thread finds.
+    #[test]
+    fn a_thread_without_work_serves_another_threads_chunk() {
+        let (p, o) = parts("--workers 2 --steal-chunk 64");
+        let t0 = Instant::now();
+        let (mut a, mut b) = (Worker::new(0, &p.sh, &o, None, t0), Worker::new(1, &p.sh, &o, None, t0));
+        assert!(!b.serve_next(&mut 31), "nobody has work");
+        p.sh.claims.mark(0, 0b1);
+        assert!(b.serve_next(&mut 31) && !b.serve_next(&mut 31));
+        p.sh.claims.mark(0, 0b1);
+        assert!(a.serve_next(&mut 31) && !b.serve_next(&mut 31));
+        assert_eq!((a.steals, b.steals), (0, 1));
+        let ch = p.sh.claims.take_or_mark(0, 0).unwrap();
+        assert_eq!((ch.moves, ch.st.out.turns), (2, 2), "there and back");
+    }
+
+    /// The sweep reaches every chunk of a thread, and one that is away is
+    /// marked for its timers.
+    #[test]
+    fn a_sweep_runs_the_timers_of_every_chunk() {
+        let (p, o) = parts("--workers 1 --steal-chunk 1");
+        let claims = &p.sh.claims;
+        assert_eq!(claims.len(0), 16);
+        let mut w = Worker::new(0, &p.sh, &o, None, Instant::now().checked_sub(Duration::from_millis(10)).unwrap());
+        let away = claims.take_or_mark(0, 5).unwrap();
+        w.sweep();
+        assert_eq!(claims.ready(0), 0, "held");
+        drop(away);
+        assert_eq!(claims.ready(0), 1 << 5);
+        let sweeps: Vec<u64> = (0..16).map(|i| claims.take_or_mark(0, i).unwrap().sweeps).collect();
+        assert_eq!(sweeps, (0..16).map(|i| u64::from(i != 5)).collect::<Vec<_>>());
+    }
+
+    /// Edge-triggered: a socket epoll names while its chunk is being served
+    /// must be named for the next turn, so its bit goes before the read.
+    #[test]
+    fn a_sockets_ready_bit_is_cleared_before_it_is_read() {
+        let (p, _o) = parts("--workers 1");
+        let bits = &p.sh.rx_ready[chunk_id(0, 1)].0;
+        bits.store(0b11, Ordering::SeqCst);
+        assert_eq!(p.sh.take_readable(chunk_id(0, 1)), 0b11);
+        assert_eq!(bits.load(Ordering::SeqCst), 0);
+        bits.fetch_or(0b01, Ordering::SeqCst);
+        assert_eq!(p.sh.take_readable(chunk_id(0, 1)), 0b01);
+    }
+
     #[test]
     fn chunks_hold_one_stream_each_until_there_are_too_many() {
-        let args = |contribs: usize, n: usize| -> Vec<ViewerSpec> {
-            let a = format!("--contribs {contribs} --aud-groups 127.0.0.1:10000:{n}:2:80");
-            parse_server_opts(&a.split(' ').map(str::to_string).collect::<Vec<_>>(), DEFAULT_SHARD_MODE).1
-        };
+        let args = |contribs: usize, n: usize| opts(contribs, n, "").2;
         for (contribs, n, size, want) in [(4, 64, 8, 8), (1, 64, 8, 8), (3, 10, 8, 3), (2, 256, 8, 32), (1, 0, 8, 0)] {
             let chunks = cut(args(contribs, n), size);
             assert_eq!(chunks.len(), want, "{contribs} {n} {size}");
@@ -663,5 +823,17 @@ mod tests {
             assert!(chunks.len() <= MAX_PER_HOME && chunks.iter().all(|c| c.len() <= 64), "{contribs} {n}");
             assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), n);
         }
+        // The line tells what was run, not what was asked for: the lab's
+        // 1,280 viewers in chunks of 2 are chunks of 5, of one stream each.
+        // Streams share chunks only when there are more than 32.
+        let run = |contribs: usize, n: usize| {
+            let homes: Vec<_> = assign_shards(&args(contribs, n), 8, "split").into_iter().map(|v| cut(v, 2)).collect();
+            shapes(&homes)
+        };
+        assert_eq!(run(4, 1_280), (256, 5, 0));
+        assert_eq!(run(8, 512), (256, 2, 0));
+        assert_eq!(run(7, 1_280).2, 0);
+        let (chunks, largest, mixed) = run(40, 1_280);
+        assert!(chunks <= 256 && largest == 5 && mixed > 0, "{chunks} {largest} {mixed}");
     }
 }
