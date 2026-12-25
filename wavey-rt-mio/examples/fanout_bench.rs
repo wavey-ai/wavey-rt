@@ -31,6 +31,8 @@ use wavey_rt_mio::{poll_deadline, RecvBatch, Waiter};
 #[path = "fanout/held.rs"]
 mod held;
 use held::{HeldTrains, Hold};
+#[path = "fanout/ring_hold.rs"]
+mod ring_hold;
 
 pub(crate) const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
 pub(crate) const SOCK_BUF_VIEWER: usize = 128 * 1024;
@@ -1328,6 +1330,10 @@ struct ServerOpts {
     /// `--hold-trains 1` sends every train as soon as it is built. The older
     /// `--uring-batch-kb N` limits the kB alone, for both servers.
     hold: Hold,
+    /// The same for server-uring, whose defaults depend on the number of
+    /// shards (`fanout/ring_hold.rs`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ring_hold: Hold,
     /// `--uring-arena-kb N` (server-uring; default 256, the ring's own):
     /// the ring's send memory, the upper bound on what can be queued
     /// between two submits whatever `--hold-kb` says.
@@ -2388,7 +2394,8 @@ fn make_rings(o: &ServerOpts, shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec<(
 /// pays an `epoll_pwait2` and a `recvmmsg` per ready socket, a turn that
 /// only has feedback to take costs that one call. Trains are built in the
 /// ring's send arena (no copy) and submitted by the rule `shard_mio` sends
-/// by ([`DEFAULT_HOLD`]), but not at the end of every step, which would cost
+/// by ([`DEFAULT_HOLD`]; one shard alone holds more, see
+/// `fanout/ring_hold.rs`), but not at the end of every step, which would cost
 /// a call each time: what the answers and the batches leave queued waits for
 /// the trains of the viewers with feedback, within the same limits. Before
 /// the timer sweep it is submitted; what is queued when the turn ends leaves
@@ -2413,7 +2420,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     let n = st.specs.len();
     let shared = o.uring_shared_sock;
     let mut socks = UringSocks::open(&mut ring, &st.specs, shared).expect("server-uring: sockets");
-    let mut rf = RingFlusher::new(o.hold, cx.w, t0);
+    let mut rf = RingFlusher::new(o.ring_hold, cx.w, t0);
     let mut next_sweep_us = SWEEP_US;
 
     // Queues what viewer `k` has for this instant, at most `cap` packets.
@@ -2920,11 +2927,16 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
 /// `--hold-trains`, `--hold-kb` and `--hold-pkts`, or the older
 /// `--uring-batch-kb N` (bytes only; 0: every train by itself).
 fn parse_hold(args: &[String]) -> Hold {
+    parse_hold_or(args, DEFAULT_HOLD)
+}
+
+/// [`parse_hold`] with `default` for what is not given.
+fn parse_hold_or(args: &[String], default: Hold) -> Hold {
     match arg_u64(args, "--uring-batch-kb", u64::MAX) as usize {
         usize::MAX => Hold {
-            trains: (arg_u64(args, "--hold-trains", DEFAULT_HOLD.trains as u64) as usize).max(1),
-            bytes: (arg_u64(args, "--hold-kb", DEFAULT_HOLD.bytes as u64 >> 10) as usize) << 10,
-            pkts: arg_u64(args, "--hold-pkts", DEFAULT_HOLD.pkts as u64) as usize,
+            trains: (arg_u64(args, "--hold-trains", default.trains as u64) as usize).max(1),
+            bytes: (arg_u64(args, "--hold-kb", default.bytes as u64 >> 10) as usize) << 10,
+            pkts: arg_u64(args, "--hold-pkts", default.pkts as u64) as usize,
         },
         0 => Hold::NONE,
         kb => Hold { trains: usize::MAX, bytes: kb << 10, pkts: usize::MAX },
@@ -2960,6 +2972,7 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
             other => panic!("--uring-sock {other}: expected connected or shared"),
         },
         hold: parse_hold(args),
+        ring_hold: ring_hold::parse_ring_hold(args, workers),
         uring_arena_kb: (arg_u64(args, "--uring-arena-kb", 256) as usize).clamp(64, 16 << 10),
         no_uring: arg_u64(args, "--no-uring", 0) != 0,
         serve_stats: arg_u64(args, "--serve-stats", 0) != 0,
