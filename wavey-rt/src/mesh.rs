@@ -493,8 +493,8 @@ impl MeshRelay {
             tx_conns.push(tx_engine.connect(now, peer, cfg.clone()));
         }
         Ok(Self {
+            waiter: Waiter::for_poll(&poll, 128),
             poll,
-            waiter: Waiter::new(128),
             run: Vec::new(),
             units: Vec::with_capacity(RELAY_RUN),
             rx_engine,
@@ -595,7 +595,8 @@ impl MeshRelay {
         } else {
             // From here on an engine reads its socket only after the
             // poller reported it readable.
-            self.waiter.wait(&mut self.poll, Some(wait))?;
+            self.waiter
+                .wait_until(&mut self.poll, now, now.checked_add(wait))?;
             self.rx_engine.observe(&self.waiter);
             self.tx_engine.observe(&self.waiter);
         }

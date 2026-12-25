@@ -39,6 +39,8 @@
 
 mod admission;
 mod ahead;
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+mod alarm;
 mod batch;
 mod feedback_wait;
 mod held;
@@ -737,7 +739,7 @@ struct ShardShared {
 ///         let mut poll = Poll::new()?;
 ///         let waker = Arc::new(Waker::new(poll.registry(), Token(1))?);
 ///         let mut engine = group.engine(index, poll.registry(), Token(0), waker)?;
-///         let mut waiter = Waiter::new(64);
+///         let mut waiter = Waiter::for_poll(&poll, 64);
 ///         loop {
 ///             let now = std::time::Instant::now();
 ///             let wait = engine.next_timeout(now);
@@ -2018,8 +2020,8 @@ impl Engine {
                     waker: Waker::new(waker_at, OWN_WAKER)?,
                 });
                 let own = Box::new(OwnPoll {
+                    waiter: Waiter::for_poll(&poll, 8),
                     poll,
-                    waiter: Waiter::new(8),
                     waker,
                     gate,
                 });
@@ -3815,7 +3817,8 @@ impl Engine {
                     continue;
                 }
             }
-            own.waiter.wait(&mut own.poll, wait)?;
+            let until = wait.and_then(|w| now.checked_add(w));
+            own.waiter.wait_until(&mut own.poll, now, until)?;
             self.observe(&own.waiter);
             if expired {
                 woken |= own.waker.take();

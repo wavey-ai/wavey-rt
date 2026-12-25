@@ -1159,3 +1159,249 @@ fn privileged_socket_options_apply_when_allowed() {
     let shard = group.engine(1, poll.registry(), Token(2), waker).unwrap();
     assert_eq!(shard.socket_tuning(), t);
 }
+
+/// A waiter that keeps its deadlines reports what the other kind does, and
+/// nothing of the timer it keeps them in.
+#[test]
+fn a_waiter_for_one_poll_keeps_its_deadline_between_waits() {
+    let mut poll = Poll::new().unwrap();
+    let waker = Waker::new(poll.registry(), Token(usize::MAX)).unwrap();
+    let mut waiter = Waiter::for_poll(&poll, 8);
+    assert_eq!(waiter.wait(&mut poll, Some(Duration::ZERO)).unwrap(), 0);
+
+    // Many waits for one deadline: every one ends for the waker, the last
+    // for the deadline, and never before it.
+    const WAKES: u64 = 6;
+    let mut fastest = Duration::MAX;
+    for round in 0..10 {
+        let from = Instant::now();
+        let deadline = from + Duration::from_micros(20_300);
+        let mut woken = 0;
+        loop {
+            if woken < WAKES {
+                waker.wake().unwrap();
+            }
+            let n = waiter
+                .wait_until(&mut poll, a_moment_ago(), Some(deadline))
+                .unwrap();
+            assert_eq!(waiter.iter().count(), n);
+            if n == 0 {
+                break;
+            }
+            assert!(n == 1 && waiter.fired(Token(usize::MAX)), "round {round}");
+            woken += 1;
+        }
+        let took = from.elapsed();
+        assert!(
+            woken == WAKES && Instant::now() >= deadline,
+            "round {round}: {woken} wakes, {took:?}"
+        );
+        fastest = fastest.min(took);
+    }
+    if cfg!(target_os = "linux") {
+        assert!(fastest < Duration::from_micros(20_950), "{fastest:?}");
+    }
+    let st = waiter.stats();
+    assert_eq!((st.waits, st.timeouts), (1 + 10 * (WAKES + 1), 11));
+    if cfg!(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        not(wavey_rt_scan)
+    )) {
+        assert_eq!(
+            st.syscalls,
+            st.waits + 10,
+            "the timer is set once per deadline"
+        );
+    }
+
+    // The deadline is moved out while the timer runs, and then taken away:
+    // the timer set for the old one ends no wait.
+    let from = Instant::now();
+    let far = from + Duration::from_millis(60);
+    for deadline in [from + Duration::from_millis(5), far] {
+        share_a_deadline(&mut waiter, &mut poll, &waker, deadline);
+    }
+    assert_eq!(
+        waiter
+            .wait_until(&mut poll, Instant::now(), Some(far))
+            .unwrap(),
+        0
+    );
+    assert!(Instant::now() >= far);
+    let near = Instant::now() + Duration::from_millis(5);
+    share_a_deadline(&mut waiter, &mut poll, &waker, near);
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            waker.wake().unwrap();
+        });
+        let from = Instant::now();
+        assert_eq!(
+            waiter.wait(&mut poll, None).unwrap(),
+            1,
+            "without a deadline only the waker ends it"
+        );
+        assert!(from.elapsed() >= Duration::from_millis(40));
+    });
+}
+
+/// Woken out of real sleeps by another thread, a waiter that keeps its
+/// deadline takes to the timer.
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+fn a_waiter_for_one_poll_takes_to_its_timer_when_it_sleeps() {
+    let mut poll = Poll::new().unwrap();
+    let waker = Waker::new(poll.registry(), Token(3)).unwrap();
+    let mut waiter = Waiter::for_poll(&poll, 8);
+    let end = Instant::now() + Duration::from_millis(400);
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+                waker.wake().unwrap();
+            }
+        });
+        while Instant::now() < end {
+            let deadline = Instant::now() + Duration::from_millis(20);
+            while waiter
+                .wait_until(&mut poll, Instant::now(), Some(deadline))
+                .unwrap()
+                != 0
+            {}
+            assert!(Instant::now() >= deadline);
+        }
+    });
+    let st = waiter.stats();
+    assert!(st.syscalls > st.waits, "no wait used the timer: {st:?}");
+}
+
+/// With room for one event, that of the timer takes a wait to itself and
+/// hides nothing: the wait counts as one that ended at its deadline.
+#[test]
+fn a_waiter_for_one_poll_with_room_for_one_event_loses_none() {
+    let mut poll = Poll::new().unwrap();
+    let waker = Waker::new(poll.registry(), Token(7)).unwrap();
+    let mut waiter = Waiter::for_poll(&poll, 1);
+    for _ in 0..5 {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        share_a_deadline(&mut waiter, &mut poll, &waker, deadline);
+        // The timer fires first, then the waker.
+        std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(2),
+        );
+        waker.wake().unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        let mut woken = 0;
+        while woken == 0 {
+            assert!(Instant::now() < limit, "the wake was lost");
+            woken = waiter
+                .wait_until(&mut poll, Instant::now(), Some(deadline))
+                .unwrap();
+        }
+        assert!(waiter.fired(Token(7)));
+    }
+}
+
+/// A wait that is given this as the time passes for a sleep, however soon an
+/// event ends it, and only sleeps make a deadline worth a timer.
+fn a_moment_ago() -> Instant {
+    Instant::now() - Duration::from_micros(50)
+}
+
+/// Wakes and waits several times under one deadline, which then has the timer
+/// set for it.
+fn share_a_deadline(waiter: &mut Waiter, poll: &mut Poll, waker: &Waker, deadline: Instant) {
+    for _ in 0..6 {
+        waker.wake().unwrap();
+        let woken = waiter.wait_until(poll, a_moment_ago(), Some(deadline));
+        assert_eq!(woken.unwrap(), 1);
+    }
+}
+
+/// Given another poll it still ends its waits in time, also those that share
+/// a deadline: the timer is in the first poll and would not end them.
+#[test]
+fn a_waiter_for_one_poll_waits_on_another_like_any() {
+    let (first, mut other) = (Poll::new().unwrap(), Poll::new().unwrap());
+    let waker = Waker::new(other.registry(), Token(3)).unwrap();
+    let mut waiter = Waiter::for_poll(&first, 8);
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let from = Instant::now();
+        for _ in 0..3 {
+            waiter
+                .wait(&mut other, Some(Duration::from_millis(3)))
+                .unwrap();
+        }
+        assert!(from.elapsed() >= Duration::from_millis(9));
+        let deadline = Instant::now() + Duration::from_millis(50);
+        share_a_deadline(&mut waiter, &mut other, &waker, deadline);
+        while waiter
+            .wait_until(&mut other, Instant::now(), Some(deadline))
+            .unwrap()
+            != 0
+        {}
+        assert!(Instant::now() >= deadline);
+        done.send(()).unwrap();
+    });
+    let ended = ended.recv_timeout(Duration::from_secs(10));
+    assert!(ended.is_ok(), "a wait never ended, or the thread died");
+}
+
+/// The timer fires among other events: they are all reported, in the order in
+/// which they came.
+#[test]
+fn a_waiter_for_one_poll_reports_what_came_before_and_after_its_timer() {
+    let mut poll = Poll::new().unwrap();
+    let wakers: Vec<Waker> = (1..4)
+        .map(|i| Waker::new(poll.registry(), Token(i)).unwrap())
+        .collect();
+    let mut waiter = Waiter::for_poll(&poll, 8);
+    for _ in 0..5 {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        share_a_deadline(&mut waiter, &mut poll, &wakers[0], deadline);
+        wakers[0].wake().unwrap();
+        std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+        );
+        wakers[1].wake().unwrap();
+        wakers[2].wake().unwrap();
+        // (Under the deadline that is over: for another one the timer would
+        // be set anew, and what it did before forgotten.)
+        let n = waiter
+            .wait_until(&mut poll, Instant::now(), Some(deadline))
+            .unwrap();
+        let mut seen: Vec<usize> = waiter.iter().map(|ready| ready.token.0).collect();
+        if !cfg!(all(target_os = "linux", not(wavey_rt_scan))) {
+            seen.sort_unstable();
+        }
+        assert_eq!((n, &seen[..]), (3, &[1, 2, 3][..]));
+    }
+}
+
+/// The timer ends a wait as late as the thread allows the kernel to end its
+/// timeouts, so that no thread is woken earlier, and more often, than before.
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+fn a_waiter_for_one_poll_has_the_slack_of_its_thread() {
+    const SLACK: Duration = Duration::from_millis(20);
+    std::thread::spawn(|| {
+        let mut poll = Poll::new().unwrap();
+        let waker = Waker::new(poll.registry(), Token(3)).unwrap();
+        let mut waiter = Waiter::for_poll(&poll, 8);
+        // Set after the waiter was made: what counts is the wait.
+        let slack = SLACK.as_nanos() as libc::c_ulong;
+        // SAFETY: the call takes a number and changes this thread only.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, slack) }, 0);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        share_a_deadline(&mut waiter, &mut poll, &waker, deadline);
+        let n = waiter
+            .wait_until(&mut poll, Instant::now(), Some(deadline))
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(Instant::now() >= deadline + SLACK, "the timer was set");
+    })
+    .join()
+    .unwrap();
+}

@@ -1633,6 +1633,14 @@ pub struct Ready {
     pub writable: bool,
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+use crate::alarm::Alarm;
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+use std::os::fd::AsRawFd as _;
+/// Under what a [`Waiter::for_poll`]'s own timer is registered.
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+const ALARM: Token = Token(Alarm::DATA as usize);
+
 /// Counters of a [`Waiter`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WaitStats {
@@ -1657,9 +1665,14 @@ pub struct WaitStats {
 ///
 /// Pair it with [`Engine::observe`](crate::Engine::observe) so the engine
 /// reads its socket only after the kernel reported it readable.
+///
+/// Built with [`for_poll`](Self::for_poll) it also keeps the deadline from
+/// one wait to the next, which most loops should have.
 pub struct Waiter {
     events: Events,
     stats: WaitStats,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+    alarm: Option<Alarm>,
 }
 
 impl Waiter {
@@ -1669,7 +1682,46 @@ impl Waiter {
         Self {
             events: Events::with_capacity(capacity),
             stats: WaitStats::default(),
+            #[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+            alarm: None,
         }
+    }
+
+    /// A waiter for a loop that waits on `poll` and no other, and is mostly
+    /// woken by events before its deadline comes. The waits are those of a
+    /// waiter from [`new`](Self::new), and cost less on Linux: a deadline
+    /// that several sleeps have in common is a timer in the poll, set once,
+    /// where it would be started and cancelled with every sleep. Deadlines
+    /// that are new each time, or have few sleeps, are waited for as `new`
+    /// does.
+    ///
+    /// Nothing else may wait on `poll` while this waiter lives: not another
+    /// waiter, not [`Poll::poll`](crate::Poll::poll), not a poll that `poll`
+    /// is registered with. It would be told of the timer, as an event that
+    /// nobody registered, with the token `0x616c_6172_6d5f_9e37`. That token
+    /// is taken: register nothing under it.
+    ///
+    /// Do not use it once `poll` is dropped: a poll made after that may pass
+    /// for the old one, and a deadline be missed. The timer takes a file
+    /// descriptor; if there is none left, or the system has no such timer,
+    /// this is `new`.
+    ///
+    /// The timer ends a wait as late as a timeout may: by the timer slack of
+    /// the thread, which is 50 µs unless `PR_SET_TIMERSLACK` changed it (a
+    /// loop that wants to be more punctual sets it before its first wait) and
+    /// nothing for a real-time thread.
+    pub fn for_poll(poll: &(impl AsPoll + ?Sized), capacity: usize) -> Self {
+        #[allow(unused_mut)]
+        let mut waiter = Self::new(capacity);
+        #[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+        {
+            let poll = poll.handle();
+            let register = |timer: &_| crate::os::watch(poll, timer, ALARM);
+            waiter.alarm = Alarm::new(poll.as_raw_fd(), register).ok();
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan))))]
+        let _ = poll;
+        waiter
     }
 
     /// Blocks until a registered source is ready, a waker fires or
@@ -1683,7 +1735,45 @@ impl Waiter {
         poll: &mut (impl AsPoll + ?Sized),
         timeout: Option<std::time::Duration>,
     ) -> io::Result<usize> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+        if self.alarm.is_some() {
+            let now = std::time::Instant::now();
+            // (Out of the clock's range: no limit.)
+            return self.wait_until(poll, now, timeout.and_then(|t| now.checked_add(t)));
+        }
         self.wait_on(poll.handle(), timeout)
+    }
+
+    /// [`wait`](Self::wait) with a deadline in place of a timeout. `now` is
+    /// the time, or a moment ago: the wait may end that much after the
+    /// deadline. (A waiter from [`for_poll`](Self::for_poll) takes deadlines
+    /// less than 2 µs apart for one, and may end a wait that much early.)
+    pub fn wait_until(
+        &mut self,
+        poll: &mut (impl AsPoll + ?Sized),
+        now: std::time::Instant,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<usize> {
+        let poll = poll.handle();
+        #[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+        if let Some(alarm) = self.alarm.as_mut() {
+            let (timeout, calls) = alarm.prepare(poll.as_raw_fd(), now, deadline);
+            self.stats.syscalls += calls;
+            let set = alarm.is_set();
+            let n = self.wait_on(poll, timeout)?;
+            if set && self.events.take(ALARM) {
+                self.stats.timeouts += u64::from(n == 1);
+                if let Some(alarm) = self.alarm.as_mut() {
+                    alarm.fired();
+                }
+                return Ok(n - 1);
+            }
+            if let (1.., Some(alarm)) = (n, self.alarm.as_mut()) {
+                alarm.woken(now);
+            }
+            return Ok(n);
+        }
+        self.wait_on(poll, deadline.map(|d| d.saturating_duration_since(now)))
     }
 
     fn wait_on(

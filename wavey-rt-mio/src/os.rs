@@ -199,6 +199,14 @@ impl Events {
         self.0.clear();
     }
 
+    /// Takes the event registered under `token` out; the others keep their
+    /// order. False if there was none.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+    pub(crate) fn take(&mut self, token: Token) -> bool {
+        let at = self.0.iter().position(|raw| imp::event(raw).0 == token);
+        at.map(|at| self.0.remove(at)).is_some()
+    }
+
     /// Waits like [`Poll::poll`], but to the nanosecond where the system can.
     /// Returns the number of system calls it took as well. After an error
     /// there are no events.
@@ -413,6 +421,12 @@ cfg_scan! {
             (**self).handle()
         }
     }
+}
+
+/// Has `poll` report when `fd` becomes readable (a timer, for one).
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+pub(crate) fn watch(poll: PollRef<'_>, fd: &std::os::fd::OwnedFd, token: Token) -> io::Result<()> {
+    imp::add(poll, fd.as_fd(), token.0, Interest::READABLE)
 }
 
 /// A socket's membership of a poll, which ends with this value. Drop it

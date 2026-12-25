@@ -697,6 +697,8 @@ struct SenderIo {
     /// `None`: no limit.
     hs_deadline: Option<Instant>,
     last_stats_at: Instant,
+    /// The time that the last [`Next::Wait`] counts from.
+    asked_at: Instant,
     /// The frame at the head of the line: refused by the session (window
     /// full), or taken by the look at the queue that precedes a sleep.
     pending: Option<SendMsg>,
@@ -748,8 +750,8 @@ impl SenderIo {
         let now = Instant::now();
 
         let io = Self {
+            waiter: Waiter::for_poll(&poll, 64),
             poll,
-            waiter: Waiter::new(64),
             engine,
             conn_id,
             rx,
@@ -760,6 +762,7 @@ impl SenderIo {
             handshake: Some(asked),
             hs_deadline: now.checked_add(cfg.handshake_timeout),
             last_stats_at: now,
+            asked_at: now,
             pending: None,
             places: 0,
             _closing: CloseGate(Arc::clone(&room)),
@@ -848,6 +851,7 @@ impl SenderIo {
         }
 
         let after = Instant::now();
+        self.asked_at = after;
         let mut wait = self.engine.next_timeout(after);
         if self.pending.is_some() {
             wait = at_most(wait, Duration::from_millis(1));
@@ -886,7 +890,9 @@ impl SenderIo {
             }
             let sleep = !armed || self.pending.is_none();
             if sleep {
-                let _ = self.waiter.wait(&mut self.poll, timeout);
+                let from = self.asked_at;
+                let until = timeout.and_then(|t| from.checked_add(t));
+                let _ = self.waiter.wait_until(&mut self.poll, from, until);
             }
             if armed {
                 self.gate.disarm();
@@ -1461,7 +1467,7 @@ fn listener_loop(
     shared: Arc<ListenerShared>,
     mut returned: queue::Receiver<Vec<u8>>,
 ) -> ListenerRest {
-    let mut waiter = Waiter::new(128);
+    let mut waiter = Waiter::for_poll(&poll, 128);
     let mut peers = Peers::default();
     // Connections not yet in the accept queue, oldest first: its lock was
     // busy, or it is full and they wait in line for a place. The flag says
@@ -1641,7 +1647,8 @@ fn listener_loop(
             shared.stats_at_us.store(stats_now, Ordering::Release);
         }
 
-        let mut wait = engine.next_timeout(Instant::now());
+        let now = Instant::now();
+        let mut wait = engine.next_timeout(now);
         if !late.is_empty() || !ending.is_empty() || accept_busy {
             // A consumer held a queue's lock: come back shortly.
             wait = at_most(wait, crate::BUSY_RETRY);
@@ -1668,7 +1675,7 @@ fn listener_loop(
             engine.note_readable();
             continue;
         }
-        let _ = waiter.wait(&mut poll, wait);
+        let _ = waiter.wait_until(&mut poll, now, wait.and_then(|w| now.checked_add(w)));
         if armed {
             shared.gate.disarm();
         }

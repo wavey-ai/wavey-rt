@@ -1225,6 +1225,9 @@ struct Shard {
     /// For sleeps that datagrams do not end; the waker is in here then.
     quiet: Option<Gate>,
     waiter: Waiter,
+    /// The time that the timeout of the last [`turn`](Self::turn) counts
+    /// from.
+    asked_at: Instant,
     engine: Engine,
     cmds: queue::Receiver<ShardCmd>,
     /// A command taken by the look at the queue that precedes a sleep.
@@ -1327,9 +1330,10 @@ impl Shard {
         });
         let shard = Self {
             index,
+            waiter: Waiter::for_poll(&poll, 256),
+            asked_at: Instant::now(),
             poll,
             quiet,
-            waiter: Waiter::new(256),
             engine,
             cmds: rx,
             stash: None,
@@ -1415,6 +1419,7 @@ impl Shard {
             return Some(Duration::ZERO);
         }
         let now = Instant::now();
+        self.asked_at = now;
         let mut wait = self.engine.next_timeout(now);
         if self.places != 0 || !self.unanswered.is_empty() {
             // A task held a lock for longer than a few spins.
@@ -1452,7 +1457,9 @@ impl Shard {
                         return;
                     }
                 }
-                let _ = self.waiter.wait(&mut self.poll, timeout);
+                let from = self.asked_at;
+                let until = timeout.and_then(|t| from.checked_add(t));
+                let _ = self.waiter.wait_until(&mut self.poll, from, until);
                 self.shared.gate.disarm();
                 self.engine.observe(&self.waiter);
                 return;
