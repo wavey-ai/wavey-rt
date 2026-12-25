@@ -1653,7 +1653,9 @@ mod tests {
                 assert_eq!(frame.payload, vec![frame.frame_id as u8; 100]);
             }
         }
-        assert_eq!(listener.shared.returns.left(), 0);
+        let returns = &listener.shared.returns;
+        let given = || returns.given.load(Ordering::Relaxed);
+        assert_eq!((given(), returns.left()), (3_000, 0));
 
         let stream = Arc::clone(&receiver.stream);
         for f in 0..5u32 {
@@ -1666,7 +1668,7 @@ mod tests {
         }
         drop(receiver);
         assert_eq!(stream.frames.len(), 0);
-        assert_eq!(listener.shared.returns.left(), 0);
+        assert_eq!((given(), returns.left()), (3_005, 0));
         // This handle is all that keeps the I/O thread from freeing the
         // stream, which is its own.
         assert_eq!(Arc::strong_count(&stream), 2);

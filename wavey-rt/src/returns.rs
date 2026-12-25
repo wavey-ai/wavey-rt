@@ -24,6 +24,9 @@ pub(crate) struct Returns {
     left: Mutex<Vec<Vec<u8>>>,
     /// Their number.
     left_len: AtomicUsize,
+    /// Buffers given back so far.
+    #[cfg(test)]
+    pub(crate) given: AtomicUsize,
 }
 
 impl Returns {
@@ -33,6 +36,8 @@ impl Returns {
             way,
             left: Mutex::new(Vec::new()),
             left_len: AtomicUsize::new(0),
+            #[cfg(test)]
+            given: AtomicUsize::new(0),
         };
         (returns, home)
     }
@@ -45,6 +50,8 @@ impl Returns {
         if buffer.capacity() == 0 {
             return true;
         }
+        #[cfg(test)]
+        self.given.fetch_add(1, Ordering::Relaxed);
         let refused = match self.way.try_send(buffer) {
             Err(TrySendError::Full(back)) => Some(back),
             // (Once the I/O thread has ended nobody needs its heap: the
