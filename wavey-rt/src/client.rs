@@ -754,6 +754,9 @@ impl Receiver {
     /// the figures as of the previous call (or of the accept). A caller
     /// that looks only once wants [`stats_now`](Self::stats_now).
     pub fn stats(&self) -> Option<SessionStats> {
+        // Before the request: asked first, an I/O thread that answers at once
+        // would sometimes hand this call the refreshed figures.
+        let found = self.stats.read();
         let shared = &self.listener;
         let now = shared.now_us();
         shared.stats_read_us.store(now, Ordering::Relaxed);
@@ -765,7 +768,7 @@ impl Receiver {
             // call only if the I/O thread is asleep.
             shared.gate.notify();
         }
-        self.stats.read()
+        found
     }
 
     /// [`stats`](Self::stats) as of this call: asks the I/O thread for
