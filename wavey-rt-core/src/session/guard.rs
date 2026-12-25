@@ -620,7 +620,12 @@ mod tests {
         assert!(b.allows(3, 3) && !b.allows(4, 3));
         // In debt by 400: a millisecond is good for 150.
         b.charge(500);
-        for (at, enough) in [(3_000, false), (4_000, false), (5_000, false), (6_000, true)] {
+        for (at, enough) in [
+            (3_000, false),
+            (4_000, false),
+            (5_000, false),
+            (6_000, true),
+        ] {
             b.refill(at, 0, 150, 100);
             assert_eq!(b.allows(50, 1_000), enough, "{at}");
         }

@@ -173,7 +173,11 @@ impl Waiting {
     /// names only if there is no other. None if there is nobody, or if the
     /// newcomer's host has more sessions than the one that would lose its
     /// place: such a host takes no more from those that have fewer.
-    pub(super) fn gives_way(&self, newcomer: SocketAddr, last: impl Fn(u32) -> bool) -> Option<u32> {
+    pub(super) fn gives_way(
+        &self,
+        newcomer: SocketAddr,
+        last: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
         let (host, slot) = self
             .order()
             .find(|&(_, slot)| !last(slot))
@@ -281,9 +285,8 @@ mod tests {
                 }
                 _ => {}
             }
-            let count = |f: &dyn Fn(&SocketAddr) -> bool| {
-                all.iter().filter(|c| c.2 && f(&c.1)).count()
-            };
+            let count =
+                |f: &dyn Fn(&SocketAddr) -> bool| all.iter().filter(|c| c.2 && f(&c.1)).count();
             let waits = || all.iter().filter(|c| c.2);
             let first = |f: &dyn Fn(&SocketAddr) -> bool| waits().position(|c| f(&c.1));
             let want = waits()

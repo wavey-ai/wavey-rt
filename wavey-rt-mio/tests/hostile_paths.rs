@@ -343,7 +343,10 @@ fn probes_keep_the_other_path_of_a_bonded_session_up() {
     let (t0, mut n, mut later) = (Instant::now(), 0u32, [false; 2]);
     while later != [true; 2] {
         let now = t0.elapsed();
-        assert!(now < 10_000 * MS, "media on each path after 3.4 s: {later:?}");
+        assert!(
+            now < 10_000 * MS,
+            "media on each path after 3.4 s: {later:?}"
+        );
         n += 1;
         // A probe says the round trip both sides see. (On a busy machine that
         // is not the 1 ms it would be, and a wrong one is not believed.)
