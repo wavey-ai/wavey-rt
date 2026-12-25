@@ -55,8 +55,12 @@ pub enum FeedbackMode {
     /// fewer. A single viewer saves its sender 5 % at most.
     ///
     /// It is not a way to lower delay. On a server with processor time to
-    /// spare the median video frame came 0.02 to 0.04 ms later. Where the
-    /// server is short of it, frames do come sooner, since few reports
+    /// spare the median video frame came 0.02 to 0.04 ms later. It was 0.1
+    /// to 0.35 ms where one machine played both ends, for frames of two
+    /// packets to 32 to 512 viewers: with no reports in between, the server
+    /// falls idle after each frame and starts the next one slower. 16 steady
+    /// viewers among the others were enough to undo that. Where the server
+    /// is short of processor time, frames do come sooner, since few reports
     /// arrive while it still sends: with 1,280 viewers of video on one
     /// processor the last viewer had 95 of 100 frames within 4.7 ms instead
     /// of 7.6 ms. The same goes for one machine that plays many viewers.
