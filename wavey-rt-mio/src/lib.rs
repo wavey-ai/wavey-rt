@@ -3577,6 +3577,7 @@ impl Engine {
             || !self.hello_fifo.is_empty()
             || !self.hello_done.is_empty()
             || !self.hello_replies.is_empty()
+            || self.adm.has_answers()
         {
             return Some(Duration::ZERO);
         }

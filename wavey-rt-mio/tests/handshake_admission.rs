@@ -158,6 +158,8 @@ struct Observer {
     after: usize,
     hello: Option<(u32, u32)>,
     forged: u64,
+    /// How many different ones there are.
+    distinct: u64,
     /// Added to the timestamp the forged answers return.
     echo_off: u32,
     client_hellos: Vec<usize>,
@@ -176,6 +178,7 @@ impl Observer {
             after: 0,
             hello: None,
             forged: 0,
+            distinct: u64::MAX,
             echo_off: 0,
             client_hellos: Vec::new(),
             lose_answers: false,
@@ -191,12 +194,13 @@ impl Observer {
     /// timestamp and connection id. Every one is different.
     fn well_formed(&mut self) -> Vec<u8> {
         let (ts, id) = self.hello.expect("a hello has passed");
+        let k = 1 + self.forged % self.distinct;
         self.forged += 1;
         let mut ct = [7u8; MLKEM768_CT_LEN];
-        ct[..8].copy_from_slice(&self.forged.to_le_bytes());
+        ct[..8].copy_from_slice(&k.to_le_bytes());
         let mut key = [9u8; 32];
-        key[..8].copy_from_slice(&self.forged.to_le_bytes());
-        let body = pqc_body(&self.cfg, key, 0x0099_0000 + self.forged as u32);
+        key[..8].copy_from_slice(&k.to_le_bytes());
+        let body = pqc_body(&self.cfg, key, 0x0099_0000 + k as u32);
         let ts = ts.wrapping_add(self.echo_off);
         hello(HandshakeKind::ServerHello, id, ts, &body, &ct)
     }
@@ -398,10 +402,27 @@ fn a_clear_answer_to_a_key_exchange_is_never_taken() {
 /// wherever it falls and whichever side has something to send.
 #[test]
 fn a_forged_answer_does_not_keep_the_genuine_one_out() {
-    for (before, after) in [(1, 0), (0, 1), (1, 1), (3, 0), (3, 3), (40, 40)] {
+    const NEW: u64 = u64::MAX;
+    for (before, after, distinct) in [
+        (1, 0, NEW),
+        (0, 1, NEW),
+        (1, 1, NEW),
+        (3, 0, NEW),
+        (3, 3, NEW),
+        (40, 40, NEW),
+        // The same ones again each time, as the listener's comes again.
+        (3, 3, 6),
+        (40, 40, 80),
+    ] {
         for listener_first in [false, true] {
+            if distinct == 80 && !listener_first {
+                // An uploader has to try them one after another: it gets
+                // there, but not within this test's five seconds.
+                continue;
+            }
             let mut j = Joined::new();
             (j.net.before, j.net.after) = (before, after);
+            j.net.distinct = distinct;
             assert!(j.until(|j| j.caller.is_connected(j.id)).is_some());
             assert!(j.caller.is_encrypted(j.id));
             let media = j.media_passes_both_ways(listener_first);

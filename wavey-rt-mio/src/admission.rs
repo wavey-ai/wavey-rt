@@ -75,7 +75,8 @@ pub struct AdmissionLimits {
     /// The same for all sessions together whose caller has not been heard
     /// from. A caller that is heard gives its share back at once; the share
     /// of one that never is stays taken for ten times
-    /// [`unproven_timeout`](Self::unproven_timeout), which bounds what
+    /// [`unproven_timeout`](Self::unproven_timeout) (an hour at most),
+    /// which bounds what
     /// hellos with false addresses can draw from the engine over time
     /// (with the defaults 64 MiB, then 1.8 Mbit/s). When it is used up, a
     /// new viewer's first frame waits for its first datagram: one round
@@ -115,6 +116,8 @@ const EVICT_AGE_US: u64 = 1_000_000;
 /// A session that was sent nothing, and the share of the media budget of a
 /// session that never answered, last this many times the timeout.
 const LONG: u64 = 10;
+/// The latter no longer than this, also where sessions never time out.
+const DEBT_MAX_US: u64 = 3_600_000_000;
 /// What a caller that has been heard may be sent until it proves its keys,
 /// in units of [`AdmissionLimits::unproven_media`].
 const HEARD_SHARE: u64 = 8;
@@ -144,13 +147,15 @@ const PROBES: u8 = 3;
 /// Timestamps of sent hellos a caller remembers: 6.4 s of retries.
 const HELLOS_KEPT: usize = 128;
 /// Answers a caller keeps the keys of until one of them is confirmed.
-const ANSWERS: usize = 9;
-/// Key exchanges a pass completes for answers after a caller's first.
-const ANSWERS_PER_PASS: usize = 8;
+const ANSWERS: usize = 16;
+/// Answers after a caller's first that wait for their key exchange, and
+/// how many a pass completes (about a quarter of a millisecond each).
+const ANSWERS_WAITING: usize = 32;
+const ANSWERS_PER_PASS: usize = 2;
 /// Answers a caller remembers having seen without keeping their keys.
 const TAGS: usize = 256;
 /// Longest time between two hellos of a caller that is in doubt.
-const DOUBT_RETRY_MAX_US: u64 = 2_000_000;
+const DOUBT_RETRY_MAX_US: u64 = 500_000;
 
 /// What a listener knows about the peer of a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,8 +208,8 @@ pub(crate) struct Admission {
     /// candidate the application was told about (0: none).
     single_since_us: u64,
     single_reported: u32,
-    /// Answers after a caller's first, waiting for the next pass, and how
-    /// many arrived since the last one.
+    /// Answers after a caller's first, waiting for their key exchange, and
+    /// how many have come since the list was last empty.
     answers: Vec<RawAnswer>,
     answers_seen: u64,
     pub(crate) stats: AdmissionStats,
@@ -326,9 +331,14 @@ struct Answer {
     failed: bool,
 }
 
+/// Which answers go first: those that return a timestamp of the caller's,
+/// and of them those that have come more than once. How much more often
+/// does not count, or an attacker could buy the first place with copies.
+type Rank = (bool, bool);
+
 impl Answer {
-    fn rank(&self) -> (bool, u8) {
-        (self.echoed, self.seen)
+    fn rank(&self) -> Rank {
+        (self.echoed, self.seen > 1)
     }
 }
 
@@ -344,8 +354,8 @@ struct RawAnswer {
 }
 
 impl RawAnswer {
-    fn rank(&self) -> (bool, u8) {
-        (self.echoed, self.seen)
+    fn rank(&self) -> Rank {
+        (self.echoed, self.seen > 1)
     }
 }
 
@@ -472,10 +482,15 @@ impl Engine {
         // The listener repeats its answer unchanged (but for the
         // timestamp) for every hello.
         let tag = self.hello_index.hasher().hash_one(&data[COMMON_HDR_LEN..]);
-        if let Some(a) = op.answers.iter_mut().find(|a| a.tag == tag) {
+        if let Some(k) = op.answers.iter().position(|a| a.tag == tag) {
+            let a = &mut op.answers[k];
             a.seen = a.seen.saturating_add(1);
             if echoed && !a.echoed {
                 (a.echoed, a.rtt_us) = (true, rtt_us);
+            }
+            let better = !a.failed && a.rank() > op.answers[op.active].rank();
+            if better {
+                self.use_answer(idx, now_us, k);
             }
             return;
         }
@@ -497,7 +512,7 @@ impl Engine {
         }
         // Another one. Which is the listener's cannot be told from the
         // message, so none is refused; but each costs a key exchange, so a
-        // pass completes a bounded number, picked at random from all that
+        // pass completes few and few wait, picked at random from all that
         // came (an attacker that puts any number in front of the
         // listener's does not keep that out), those seen before first (the
         // listener's comes again with every hello).
@@ -518,7 +533,7 @@ impl Engine {
             }
             return;
         }
-        if waiting.len() < ANSWERS_PER_PASS {
+        if waiting.len() < ANSWERS_WAITING {
             waiting.push(raw);
             return;
         }
@@ -536,15 +551,24 @@ impl Engine {
         }
     }
 
-    /// Completes the key exchanges of the answers left by
-    /// [`server_hello`](Self::server_hello). At most `ANSWERS_PER_PASS`.
+    /// Completes `ANSWERS_PER_PASS` of the key exchanges left by
+    /// [`server_hello`](Self::server_hello). While any are left the engine
+    /// has another pass to make.
+    #[cold]
     pub(crate) fn complete_answers(&mut self, now_us: u64) {
-        self.adm.answers_seen = 0;
-        for raw in std::mem::take(&mut self.adm.answers) {
+        for _ in 0..ANSWERS_PER_PASS {
+            let waiting = &mut self.adm.answers;
+            let Some(next) = (0..waiting.len()).max_by_key(|&i| waiting[i].rank()) else {
+                break;
+            };
+            let raw = waiting.swap_remove(next);
             let e = &self.slots[raw.slot as usize];
-            if e.local_id == raw.id && e.session.is_some() {
+            if e.local_id == raw.id && e.opening.is_some() {
                 self.complete_answer(now_us, &raw);
             }
+        }
+        if self.adm.answers.is_empty() {
+            self.adm.answers_seen = 0;
         }
     }
 
@@ -583,7 +607,7 @@ impl Engine {
             failed: false,
         });
         // The one in use stays until it has had its chance, unless this
-        // one comes again and again and that one does not.
+        // one has come again and that one has not.
         let new = op.answers.len() - 1;
         let current = &op.answers[op.active];
         if !e.connected || current.failed || op.answers[new].rank() > current.rank() {
@@ -1213,7 +1237,7 @@ impl Engine {
                 if e.spent != 0 {
                     // What was sent to an address nobody answered from
                     // counts for a while longer.
-                    let long = self.adm.unproven_us.saturating_mul(LONG);
+                    let long = self.adm.unproven_us.saturating_mul(LONG).min(DEBT_MAX_US);
                     let back = e.last_hs_us.saturating_add(long);
                     match self.adm.debts.back_mut() {
                         Some(d) if d.0.saturating_add(1_000_000) >= back => d.1 += e.spent,
