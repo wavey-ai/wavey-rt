@@ -1,7 +1,7 @@
 //! Exhaustive interleaving checks of the code that hands things to and from
-//! I/O threads: `wavey-rt-mio/src/{queue,jobs}.rs` and
-//! `wavey-rt/src/{wake,reply}.rs`, as they are in the library (see
-//! `build.rs`).
+//! I/O threads without a lock: `wavey-rt-mio/src/{queue,jobs}.rs` and
+//! `wavey-rt/src/wake.rs`, as they are in the library (see `build.rs`).
+//! (`tools/async-check` has the mailboxes, the tasks and the budget.)
 //!
 //! ```text
 //! cd tools/model-check
@@ -74,9 +74,8 @@ mod sync {
         atomic!(AtomicU64, u64, |a: &real::AtomicU64, o| a.fetch_add(0, o));
     }
 
-    /// Not a lock at all: `queue` and `reply` say that theirs is always
-    /// free, because something else already gives one thread at a time the
-    /// value. loom fails the check if two uses are not in a
+    /// Not a lock at all: `queue` says that its locks are always free,
+    /// because something else already gives one thread at a time the value. loom fails the check if two uses are not in a
     /// happens-before order without any help from here.
     pub struct Mutex<T>(loom::cell::UnsafeCell<T>);
 
@@ -176,9 +175,6 @@ mod queue {
 }
 mod wake {
     include!(concat!(env!("OUT_DIR"), "/wake.rs"));
-}
-mod reply {
-    include!(concat!(env!("OUT_DIR"), "/reply.rs"));
 }
 mod jobs {
     include!(concat!(env!("OUT_DIR"), "/jobs.rs"));
@@ -317,8 +313,7 @@ fn gate(senders: u32, each: u32) {
             let (tx, gate) = (tx.clone(), gate.clone());
             loom::thread::spawn(move || {
                 for i in 0..each {
-                    tx.try_send(i).unwrap();
-                    gate.notify();
+                    assert!(gate.send(&tx, i).is_ok());
                 }
             });
         }
@@ -357,32 +352,32 @@ fn wake_gate_loses_no_wake_up_with_two_senders() {
 /// command.
 #[test]
 fn a_waiting_caller_learns_that_the_consumer_is_gone() {
+    /// Tells the caller when it is dropped, answered or not.
+    struct Asked(Arc<loom::sync::Notify>);
+    impl Drop for Asked {
+        fn drop(&mut self) {
+            self.0.notify();
+        }
+    }
     enum Cmd {
         Frame,
-        Query(reply::Reply<u32>),
+        Query(#[allow(dead_code)] Asked),
     }
     up_to_preemptions(3, || {
         let (tx, mut rx) = queue::bounded::<Cmd>(2);
-        let frames = tx.clone();
+        let gate = Arc::new(wake::WakeGate::new(Arc::new(sync::Waker::new())));
+        let (frames, theirs) = (tx.clone(), gate.clone());
         loom::thread::spawn(move || {
-            let _ = frames.try_send(Cmd::Frame);
+            let _ = theirs.send(&frames, Cmd::Frame);
         });
         loom::thread::spawn(move || {
-            if let Some(Cmd::Query(reply)) = rx.try_recv() {
-                reply.send(5);
-            }
+            drop(rx.try_recv());
             drop(rx);
         });
-        let (reply, answer) = reply::reply();
-        // `ShardHandle::control`, with the fence of `WakeGate::notify`.
-        if tx.try_send(Cmd::Query(reply)).is_ok() {
-            loom::sync::atomic::fence(loom::sync::atomic::Ordering::SeqCst);
-            if !tx.is_closed() {
-                match answer.wait(None) {
-                    Ok(5) | Err(_) => {}
-                    Ok(other) => panic!("answered {other}"),
-                }
-            }
+        let told = Arc::new(loom::sync::Notify::new());
+        // As in `ShardHandle::push`.
+        if let Ok(true) = gate.send(&tx, Cmd::Query(Asked(told.clone()))) {
+            told.wait();
         }
     });
 }

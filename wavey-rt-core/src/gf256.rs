@@ -10,9 +10,11 @@
 //! - x86 SSSE3 / AVX2: split-nibble `pshufb` / `vpshufb`, 32 / 64 bytes per
 //!   iteration, four sources in one pass;
 //! - x86 GFNI: one `vgf2p8affineqb` per source vector against a
-//!   per-coefficient 8x8 bit matrix (256-bit, or 512-bit with masked tails),
-//!   eight sources in one pass; opt-in, because it has never run on real
-//!   hardware (see [`detect`]);
+//!   per-coefficient 8x8 bit matrix (the instruction's own multiply uses the
+//!   AES polynomial `0x11B`), eight sources in one pass, loads aligned to the
+//!   sources where these allow it; 256-bit vectors with VEX encodings, or with
+//!   AVX-512VL's three-input XOR and masked tails, or 512-bit vectors (see
+//!   [`detect`] for which is chosen where);
 //! - a branchless split-nibble scalar fallback everywhere else.
 //!
 //! The implementation ([`Level`]) is detected once and cached. The window
@@ -166,28 +168,34 @@ pub enum Level {
     Ssse3 = 3,
     /// x86 AVX2 `vpshufb` kernels, 32 bytes per vector.
     Avx2 = 4,
-    /// x86 GFNI `vgf2p8affineqb` on 256-bit vectors (AVX2 encoding). Opt-in:
-    /// see [`detect`].
+    /// x86 GFNI `vgf2p8affineqb` on 256-bit vectors, for CPUs without AVX-512
+    /// (VEX encodings, tails finished with 16-byte vectors).
     Gfni = 5,
-    /// x86 GFNI on 512-bit vectors with masked tails (AVX-512F/BW/VL). Opt-in:
-    /// see [`detect`].
+    /// x86 GFNI on 512-bit vectors with masked tails (AVX-512F/BW/VL). The
+    /// default on AMD family 1Ah, one server part of which was measured; opt-in
+    /// elsewhere (see [`detect`]).
     Gfni512 = 6,
     /// [`Level::Neon`] plus a carry-less-multiply kernel with deferred
     /// reduction for windows of 20 or more sources of 512 bytes or more
     /// (baseline NEON instructions; the default on Apple silicon, where it
     /// was measured).
     NeonClmul = 7,
+    /// x86 GFNI on 256-bit vectors with the AVX-512VL encodings: three-input
+    /// XOR and masked tails, but no 512-bit register, neither in the kernels
+    /// nor in the code that drives them.
+    GfniVl = 8,
 }
 
 impl Level {
     /// Every level, slowest first.
-    pub const ALL: [Level; 7] = [
+    pub const ALL: [Level; 8] = [
         Level::Scalar,
         Level::Neon,
         Level::NeonClmul,
         Level::Ssse3,
         Level::Avx2,
         Level::Gfni,
+        Level::GfniVl,
         Level::Gfni512,
     ];
 
@@ -200,6 +208,7 @@ impl Level {
             Level::Ssse3 => "ssse3",
             Level::Avx2 => "avx2",
             Level::Gfni => "gfni",
+            Level::GfniVl => "gfni-vl",
             Level::Gfni512 => "gfni512",
             Level::NeonClmul => "neon-clmul",
         }
@@ -225,7 +234,7 @@ impl Level {
                     && std::arch::is_x86_feature_detected!("gfni")
             }
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Level::Gfni512 => {
+            Level::GfniVl | Level::Gfni512 => {
                 std::arch::is_x86_feature_detected!("avx512f")
                     && std::arch::is_x86_feature_detected!("avx512bw")
                     && std::arch::is_x86_feature_detected!("avx512vl")
@@ -246,6 +255,7 @@ impl Level {
             5 => Level::Gfni,
             6 => Level::Gfni512,
             7 => Level::NeonClmul,
+            8 => Level::GfniVl,
             _ => Level::Scalar,
         }
     }
@@ -256,26 +266,52 @@ pub fn supported_levels() -> impl Iterator<Item = Level> {
     Level::ALL.into_iter().filter(|l| l.is_supported())
 }
 
-/// The level chosen for this CPU when nothing overrides it: the fastest
-/// supported one that also passes [`self_test`].
+/// The level chosen for this CPU when nothing overrides it: the first of the
+/// order below that the CPU supports and that passes [`self_test`].
 ///
-/// `Gfni` and `Gfni512` are never chosen automatically. Neither could be
-/// executed, let alone measured, on any machine available during development
-/// (QEMU does not emulate GFNI; a bit-exact software model of the instruction
-/// is what the tests run), so a CPU that has GFNI (Zen 4 and later, Ice Lake
-/// and later) keeps the AVX2 kernels until someone opts in with [`set_level`]
-/// or `WAVEY_RT_GF256=gfni` / `gfni512`. Opting in is safe: [`self_test`]
-/// refuses a level that computes anything but the reference result. To
-/// promote `Gfni` to the default, run on such a machine
-/// `cargo test --release -p wavey-rt-core gf256 -- --nocapture` and
-/// `cargo run --release -p wavey-rt-core --example gf_bench` with and
-/// without `WAVEY_RT_GF256=gfni`, and add it in front of `Avx2` below with
-/// the measured numbers. `Gfni512` additionally uses 512-bit vectors, which
-/// can cost clock frequency on some Intel parts.
+/// On x86: `Gfni512` on AMD family 1Ah (Zen 5), then `GfniVl`, `Gfni`, `Avx2`,
+/// `Ssse3`. Measured on an EPYC 9845 (Zen 5c) with `examples/gf_levels.rs`;
+/// instructions / core cycles per call. The sources lie as slots of a session's
+/// ring do, 16 bytes past a cache line each, or, in the rows marked *, back to
+/// back, no two at the same offset:
 ///
-/// `NeonClmul` is chosen on Apple targets only, the one aarch64 core family
-/// it was measured on (other cores have different multiplier and table-lookup
-/// port layouts); elsewhere it is opt-in the same way (`neon-clmul`). It
+/// ```text
+///   sources x bytes          Avx2          Gfni        GfniVl       Gfni512
+///   1 x 1316, ^=         530 / 94      325 / 79      303 / 76      202 / 65
+///   4 x 188              415 / 65      259 / 52      216 / 47      180 / 42
+///   4 x 1316           1579 / 308     771 / 139     690 / 133      426 / 90
+///   8 x 1316           3146 / 656    1387 / 247    1169 / 224     696 / 142
+///   8 x 1316 *         3146 / 658    1336 / 322    1152 / 309     682 / 236
+///   32 x 188           2610 / 437    1505 / 309    1128 / 234     715 / 239
+///   32 x 1316        12368 / 2571   5658 / 1106    4521 / 974    2475 / 696
+///   32 x 1316 *      12368 / 2597   5407 / 1433   4457 / 1423   2423 / 1165
+///   32 x 1456        13492 / 2862   5910 / 1206   4854 / 1114    2649 / 800
+/// ```
+///
+/// A session copies what it receives, and frames given to `send_frame`, into
+/// ring slots. Frames given to `send_frame_shared` (in `wavey-rt`, those of
+/// 2 KiB or more and all broadcasts) stay in the caller's buffer, packets back
+/// to back, and there the wide vectors gain less (see `align_min`).
+///
+/// - `Gfni512` is limited to the family it was measured on, by one part of it.
+///   There the core held the same clock whichever level ran and in plain code
+///   beside it, and no level was faster for the first repair after 0.05 to
+///   10 ms of sleep. That the rest of the family agrees is an assumption:
+///   mobile Zen 5 is reported to have 256-bit execution units, which would
+///   take a 512-bit instruction in two halves. Later families are not assumed.
+///   Some Intel parts lower their clock, or run slowly for some microseconds
+///   while they power up, when 512-bit vectors are used now and then, which
+///   is exactly how a paced sender uses them; there `GfniVl` stays on 256-bit
+///   vectors. To extend the rule, run that example's `count`, `idle` and `mix`
+///   modes on the part in question. `WAVEY_RT_GF256=gfni512` opts in anywhere.
+/// - `GfniVl` and `Gfni` are chosen wherever they exist, although only this one
+///   CPU was measured: one affine instruction replaces the six of a table
+///   lookup, and uops.info lists it with at least the throughput of a single
+///   `vpshufb` on every core that has it (Ice Lake to Arrow Lake, Zen 4, Zen 5).
+///
+/// On aarch64, `NeonClmul` is chosen on Apple targets only, the one core
+/// family it was measured on (other cores have different multiplier and
+/// table-lookup port layouts); elsewhere it is opt-in (`neon-clmul`). It
 /// differs from `Neon` only for windows of 20 or more full-length sources of
 /// 512 bytes or more: up to 1.36x faster on Apple performance cores, 1.01-1.07x
 /// on efficiency cores (the table beside its thresholds has every case).
@@ -285,10 +321,73 @@ pub fn detect() -> Level {
     } else {
         Level::Neon
     };
-    [Level::Avx2, Level::Ssse3, neon]
-        .into_iter()
-        .find(|&l| l.is_supported() && self_test(l))
-        .unwrap_or(Level::Scalar)
+    [
+        Level::Gfni512,
+        Level::GfniVl,
+        Level::Gfni,
+        Level::Avx2,
+        Level::Ssse3,
+        neon,
+    ]
+    .into_iter()
+    .filter(|&l| l != Level::Gfni512 || wide_vectors_measured())
+    .find(|&l| l.is_supported() && self_test(l))
+    .unwrap_or(Level::Scalar)
+}
+
+/// Whether this CPU belongs to a family on which 512-bit kernels were measured
+/// to win without slowing anything beside them ([`wide_vectors_for`]).
+fn wide_vectors_measured() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::__cpuid;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::__cpuid;
+        // `Gfni512` support implies CPUID exists; asking for it first keeps
+        // these two instructions (which trap in a virtual machine) off CPUs
+        // where the answer cannot matter.
+        if !Level::Gfni512.is_supported() {
+            return false;
+        }
+        // SAFETY: the level above needs CPUID, and every processor that has
+        // it answers these two leaves.
+        #[allow(unused_unsafe)] // The minimum Rust version still asks for `unsafe`.
+        let (vendor, sig) = unsafe { (__cpuid(0), __cpuid(1).eax) };
+        return wide_vectors_for((vendor.ebx, vendor.edx, vendor.ecx), sig);
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// The rule for choosing 512-bit vectors by default, on the vendor string and
+/// signature of CPUID leaves 0 and 1: AMD family 1Ah and nothing else. One
+/// member of it was measured ([`detect`] says which); families after it are
+/// unknown, so they wait on [`Level::GfniVl`] until someone measures them.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+fn wide_vectors_for(vendor: (u32, u32, u32), sig: u32) -> bool {
+    amd_family(vendor, sig) == 0x1A
+}
+
+/// The CPU family encoded in CPUID leaf 1 `eax`, or 0 unless the vendor string
+/// (leaf 0 `ebx`, `edx`, `ecx`) is `AuthenticAMD`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+fn amd_family(vendor: (u32, u32, u32), sig: u32) -> u32 {
+    let amd = (
+        u32::from_le_bytes(*b"Auth"),
+        u32::from_le_bytes(*b"enti"),
+        u32::from_le_bytes(*b"cAMD"),
+    );
+    if vendor != amd {
+        return 0;
+    }
+    let base = (sig >> 8) & 0xF;
+    // The extended field only counts on top of a saturated base family.
+    if base == 0xF {
+        base + ((sig >> 20) & 0xFF)
+    } else {
+        base
+    }
 }
 
 // The self-test workload: a fixed list of kernel calls over a fixed pool of
@@ -326,6 +425,9 @@ struct StCase {
     /// Source `k` is multiplied by `c0 + k * cstep` (wrapping).
     c0: u8,
     cstep: u8,
+    /// Every source sits [`ST_SLOT_AT`] bytes past a 64-byte boundary, like
+    /// the slots of a session's ring chunk, instead of at an offset of its own.
+    slots: bool,
 }
 
 const fn st(op: StOp, copy: bool, n: u16, len: u16, rag: u8, c0: u8, cstep: u8) -> StCase {
@@ -337,10 +439,18 @@ const fn st(op: StOp, copy: bool, n: u16, len: u16, rag: u8, c0: u8, cstep: u8) 
         rag,
         c0,
         cstep,
+        slots: false,
     }
 }
 
-const ST_CASES: [StCase; 29] = [
+/// [`st`] for full-length sources that share one offset from a cache line.
+const fn st_slots(op: StOp, copy: bool, n: u16, len: u16, c0: u8, cstep: u8) -> StCase {
+    let mut case = st(op, copy, n, len, 0, c0, cstep);
+    case.slots = true;
+    case
+}
+
+const ST_CASES: [StCase; 33] = [
     // Nine sources: a full batch and a remainder at every level, through the
     // window driver. 203 bytes end in an 11-byte vector tail, 150 in a 16-byte
     // step and a 6-byte scalar tail, 7 are scalar only.
@@ -380,12 +490,23 @@ const ST_CASES: [StCase; 29] = [
     st(StOp::One, true, 1, 150, 0, 200, 0),
     st(StOp::Assign, true, 1, 203, 0, 3, 0),
     st(StOp::One, true, 1, 7, 0, 173, 0),
+    // Sources that share one offset from a cache line, long enough for the
+    // loops to start on their vector boundary ([`Backend::ALIGN`]). Seventeen
+    // are two full batches and a remainder: a `=` pass, then `^=` passes. In
+    // place the source is the output, whose offset the tests check.
+    st_slots(StOp::Sum, true, 17, 300, 61, 103),
+    st_slots(StOp::Sum, false, 8, 300, 67, 107),
+    st_slots(StOp::One, false, 1, 1045, 71, 0),
+    st_slots(StOp::Assign, true, 1, 1045, 79, 0),
     // The 16-byte prefix kernel, every coefficient.
     st(StOp::Prefix, false, 256, 16, 0, 0, 1),
 ];
 
 /// Bytes every self-test source is cut from.
 const ST_POOL_LEN: usize = 2304;
+/// Offset of the [`StCase::slots`] sources from a cache line (and so from any
+/// vector boundary).
+const ST_SLOT_AT: usize = 21;
 /// What the output holds before a case runs.
 const ST_FILL: u8 = 0x5A;
 /// Bytes of output over all cases.
@@ -424,7 +545,12 @@ const fn st_src(case: &StCase, k: usize) -> (usize, usize) {
                 2 if k % 7 == 3 => len / 2 + k,
                 _ => len,
             };
-            ((k * 83) % (ST_POOL_LEN - 544), l)
+            let at = if case.slots {
+                ST_SLOT_AT + 64 * k
+            } else {
+                (k * 83) % (ST_POOL_LEN - 544)
+            };
+            (at, l)
         }
     }
 }
@@ -466,7 +592,12 @@ const fn st_expect() -> [u8; ST_TOTAL] {
     out
 }
 
-static ST_POOL: [u8; ST_POOL_LEN] = st_pool();
+/// Bytes at a fixed distance from a cache line, so that which loops a case
+/// takes does not depend on where the linker or the stack puts it.
+#[repr(C, align(64))]
+struct CacheAligned<const N: usize>([u8; N]);
+
+static ST_POOL: CacheAligned<ST_POOL_LEN> = CacheAligned(st_pool());
 static ST_EXPECT: [u8; ST_TOTAL] = st_expect();
 
 /// Runs every self-test case with `level`'s kernels into `out`.
@@ -475,7 +606,7 @@ static ST_EXPECT: [u8; ST_TOTAL] = st_expect();
 /// `level.is_supported()` must hold.
 unsafe fn st_run(level: Level, out: &mut [u8; ST_TOTAL]) {
     const MAX_N: usize = 256;
-    let pool: &'static [u8] = &ST_POOL;
+    let pool: &'static [u8] = &ST_POOL.0;
     let src = |case: &StCase, k: usize| -> &'static [u8] {
         let (at, l) = st_src(case, k);
         &pool[at..at + l]
@@ -542,24 +673,24 @@ fn st_matches(level: Level, expect: &[u8; ST_TOTAL]) -> bool {
     if !level.is_supported() {
         return false;
     }
-    let mut out = [ST_FILL; ST_TOTAL];
+    let mut out = CacheAligned([ST_FILL; ST_TOTAL]);
     // SAFETY: `level` is supported (checked above).
-    unsafe { st_run(level, &mut out) };
-    out == *expect
+    unsafe { st_run(level, &mut out.0) };
+    out.0 == *expect
 }
 
 /// Runs `level`'s kernels on a small fixed workload (every entry point, every
 /// coefficient, direct windows, the window driver with and without shorter
-/// sources, the many-source kernels, vector and scalar tails) and reports
-/// whether all bytes equal the reference result. Returns `false` for
-/// unsupported levels.
+/// sources, the many-source kernels, loops started on the sources' vector
+/// boundary, vector and scalar tails) and reports whether all bytes equal the
+/// reference result. Returns `false` for unsupported levels.
 ///
 /// This is the guard that lets a level be selected on hardware it was never
 /// run on before: a level that computes anything else on this CPU is never
 /// activated. The reference result is computed at compile time, so the check
-/// runs the kernels once and compares: 3 to 5 microseconds on Apple M4
-/// (it was 36 while it also ran the scalar code at run time). Called once per
-/// level change.
+/// runs the kernels once and compares: 42,000 to 100,000 instructions at the
+/// x86 vector levels (it was several times slower while it also ran the scalar
+/// code at run time). Called once per level change.
 #[cold]
 pub fn self_test(level: Level) -> bool {
     st_matches(level, &ST_EXPECT)
@@ -676,6 +807,12 @@ trait Backend {
     const BATCH: usize;
     /// Whether [`Backend::xor3`] is a single instruction.
     const XOR3: bool = false;
+    /// 16-byte backends: remainders of at least this many bytes (1 to 15) are
+    /// finished with one overlapping vector, shorter ones with a byte loop.
+    const TAIL_VEC_MIN: usize = 1;
+    /// Whether [`kern`] shifts its loops so that sources sharing one offset
+    /// from a vector boundary are loaded aligned (from [`align_min`] bytes).
+    const ALIGN: bool = false;
 
     unsafe fn konst(c: u8) -> Self::K;
     unsafe fn load(p: *const u8) -> Self::V;
@@ -772,6 +909,43 @@ unsafe fn fold2<B: Backend, const N: usize>(
     (d0, d1)
 }
 
+/// Shortest destination for which [`kern`] aligns its loads to the sources:
+/// from here on the extra head vector costs less than the line-crossing loads
+/// it saves. Always at least two vectors, so head and tail never overlap.
+///
+/// Core cycles on an EPYC 9845 (Zen 5c), sources 16 bytes past a cache line
+/// (as in a heap-allocated ring chunk), `dst` at an odd offset; plain loops ->
+/// shifted loops, whether or not the thresholds below choose them:
+///
+/// ```text
+///   sources x bytes       512-bit         256-bit, VL
+///   1 x 1316             75 -> 65         85 -> 78
+///   4 x 188              43 -> 50         47 -> 52
+///   4 x 564              85 -> 63         83 -> 80
+///   8 x 316              90 -> 73         92 -> 86
+///   8 x 1316            249 -> 141       316 -> 224
+///   32 x 188            234 -> 249       233 -> 244
+///   32 x 1316          1188 -> 718      1444 -> 983
+/// ```
+///
+/// This serves ring slots: frames copied on sending and everything received.
+/// The packets of a frame sent by reference start one payload length apart,
+/// 1316 bytes say, so eight of them have no common boundary and take the plain
+/// loops: 8 x 1316 B is then 236 cycles on 512-bit vectors instead of 142, and
+/// 32 x 1316 B is 1165 instead of 696.
+///
+/// The table levels do not do this: they are bound by their shuffles, and
+/// aligned sources made AVX2 only 1% faster there.
+const fn align_min(width: usize, sources: usize) -> usize {
+    if sources >= 8 {
+        256
+    } else if width >= 64 {
+        512
+    } else {
+        1024
+    }
+}
+
 /// The one kernel behind every vector level:
 /// `dst[..len] (= | ^=) sum_j c[j] * s[j][..len]` in a single pass over `dst`
 /// (`COPY` selects `=`, which never reads `dst`).
@@ -795,8 +969,41 @@ unsafe fn kern<B: Backend, const N: usize, const COPY: bool>(
         k[j] = B::konst(c[j]);
         j += 1;
     }
-    let pre = B::pre::<N, COPY>(dst, &s, &k, len);
     let w = B::WIDTH;
+    // Where every source sits at the same distance from a vector boundary (the
+    // slots of one ring chunk do), start the loops at their first boundary, so
+    // that no load straddles a cache line. The bytes before it come from one
+    // vector over the first `w` bytes, computed now and stored last: like
+    // `pre`, it agrees with the loops wherever the two overlap.
+    let (mut dst, mut s, mut len) = (dst, s, len);
+    let start = dst;
+    let mut head = B::zero();
+    let mut shifted = false;
+    if B::ALIGN && len >= align_min(w, N) {
+        let at = s[0] as usize;
+        let mut apart = 0;
+        let mut j = 1;
+        while j < N {
+            apart |= s[j] as usize ^ at;
+            j += 1;
+        }
+        // `w` is a power of two.
+        if apart & (w - 1) == 0 && at & (w - 1) != 0 {
+            let d = if COPY { B::zero() } else { B::load(dst) };
+            head = fold::<B, N>(d, &s, &k, 0);
+            let by = w - (at & (w - 1));
+            // SAFETY: `by < w <= len / 2`.
+            dst = dst.add(by);
+            len -= by;
+            let mut j = 0;
+            while j < N {
+                s[j] = s[j].add(by);
+                j += 1;
+            }
+            shifted = true;
+        }
+    }
+    let pre = B::pre::<N, COPY>(dst, &s, &k, len);
     let mut i = 0usize;
     // A single source leaves the 16-byte backends short of work per
     // iteration: take four vectors at a time.
@@ -842,16 +1049,13 @@ unsafe fn kern<B: Backend, const N: usize, const COPY: bool>(
         i += w;
     }
     B::tail::<N, COPY>(dst, &s, &k, &c, i, len, pre);
+    if shifted {
+        B::store(start, head);
+    }
 }
 
-/// Remainders of at least this many bytes are finished with one overlapping
-/// vector instead of a byte loop. Shorter ones (the 4 bytes left by 1316-
-/// and 564-byte MPEG-TS payloads) stay on the byte loop: with the vector
-/// they measured 0.985-0.994x at 1316 B and 0.96-0.98x at 564 B on Apple M4.
-const TAIL_VEC_MIN: usize = 8;
-
 /// The last 16 bytes of the result, for lengths that end in a vector tail
-/// (`len % 16 >= TAIL_VEC_MIN`): computed here, before the loops store
+/// (`len % 16 >= B::TAIL_VEC_MIN`): computed here, before the loops store
 /// anything, and written by [`tail128`] after them.
 ///
 /// Doing it first keeps the load of `dst[len - 16..]` clear of the loop's
@@ -869,7 +1073,7 @@ unsafe fn pre128<B: Backend, const N: usize, const COPY: bool>(
     k: &[B::K; N],
     len: usize,
 ) -> B::V {
-    if len % 16 >= TAIL_VEC_MIN && len >= 16 {
+    if len % 16 >= B::TAIL_VEC_MIN && len >= 16 {
         let off = len - 16;
         let d = if COPY { B::zero() } else { B::load(dst.add(off)) };
         fold::<B, N>(d, s, k, off)
@@ -904,7 +1108,7 @@ unsafe fn tail128<B: Backend, const N: usize, const COPY: bool>(
     if r == 0 {
         return;
     }
-    if r >= TAIL_VEC_MIN && len >= 16 {
+    if r >= B::TAIL_VEC_MIN && len >= 16 {
         B::store(dst.add(len - 16), pre);
         return;
     }
@@ -934,6 +1138,9 @@ unsafe fn tail128<B: Backend, const N: usize, const COPY: bool>(
 trait KernelSet {
     /// Sources fused per pass over `dst`.
     const BATCH: usize;
+    /// Whether runs of full-length sources skip the staging driver
+    /// ([`direct_runs`]).
+    const DIRECT: bool = false;
     /// See [`kern`] for the contract.
     unsafe fn k<const N: usize, const COPY: bool>(
         dst: *mut u8,
@@ -1084,7 +1291,79 @@ unsafe fn stairs<S: KernelSet>(
 /// The CPU must support `S`'s instruction set.
 #[inline(always)]
 unsafe fn window<S: KernelSet, const COPY: bool>(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
-    window_from::<S, COPY>(dst, srcs, coeffs, false)
+    if !S::DIRECT {
+        return window_from::<S, COPY>(dst, srcs, coeffs, false);
+    }
+    let done = direct_runs::<S, COPY>(dst, srcs, coeffs);
+    if COPY && done == 0 {
+        window_from::<S, true>(dst, srcs, coeffs, false)
+    } else if done < srcs.len().min(coeffs.len()) {
+        // SAFETY: with `done > 0` every byte of `dst` has been written.
+        window_from::<S, false>(dst, &srcs[done..], &coeffs[done..], false)
+    }
+}
+
+/// Applies the leading full-length sources of a window in passes of
+/// [`KernelSet::BATCH`], reading pointers and coefficients straight from the
+/// slices, and returns how many sources that covered (zero: nothing written).
+/// What is left, shorter sources included, is for [`window_from`].
+///
+/// # Safety
+/// As [`window`].
+#[inline(always)]
+unsafe fn direct_runs<S: KernelSet, const COPY: bool>(
+    dst: &mut [u8],
+    srcs: &[&[u8]],
+    coeffs: &[u8],
+) -> usize {
+    /// One `N`-way pass over `srcs[at..at + N]` if all of them cover `dst`.
+    #[inline(always)]
+    unsafe fn pass<S: KernelSet, const N: usize, const COPY: bool>(
+        dst: &mut [u8],
+        srcs: &[&[u8]],
+        coeffs: &[u8],
+        at: usize,
+    ) -> bool {
+        let len = dst.len();
+        let (Some(w), Some(cw)) = (srcs.get(at..at + N), coeffs.get(at..at + N)) else {
+            return false;
+        };
+        let mut s = [std::ptr::null::<u8>(); N];
+        let mut c = [0u8; N];
+        let mut full = true;
+        let mut j = 0;
+        while j < N {
+            full &= w[j].len() >= len;
+            s[j] = w[j].as_ptr();
+            c[j] = cw[j];
+            j += 1;
+        }
+        if !full {
+            return false;
+        }
+        // SAFETY: `N` sources of at least `len` bytes, none overlapping `dst`
+        // (`&` versus `&mut`).
+        if COPY && at == 0 {
+            S::k_inline::<N, true>(dst.as_mut_ptr(), s, c, len);
+        } else {
+            S::k_inline::<N, false>(dst.as_mut_ptr(), s, c, len);
+        }
+        true
+    }
+    if dst.is_empty() {
+        return 0;
+    }
+    let mut at = 0;
+    if S::BATCH == 8 {
+        while pass::<S, 8, COPY>(dst, srcs, coeffs, at) {
+            at += 8;
+        }
+    } else if S::BATCH == 4 {
+        while pass::<S, 4, COPY>(dst, srcs, coeffs, at) {
+            at += 4;
+        }
+    }
+    at
 }
 
 /// [`window`], optionally leaving out the full-length sources: with
@@ -1335,13 +1614,14 @@ mod scalar {
 /// generic kernels for payload backend `$B` and 16-byte prefix backend `$P`.
 #[allow(unused_macros)]
 macro_rules! vector_level {
-    ($name:ident, $feat:literal, $B:ty, $P:ty) => {
+    ($name:ident, $feat:literal, $B:ty, $P:ty $(, direct $direct:expr)?) => {
         mod $name {
             use super::*;
 
             pub(super) struct Ks;
             impl KernelSet for Ks {
                 const BATCH: usize = <$B as Backend>::BATCH;
+                $(const DIRECT: bool = $direct;)?
                 #[inline(always)]
                 unsafe fn k<const N: usize, const COPY: bool>(
                     dst: *mut u8,
@@ -1418,6 +1698,10 @@ mod arm {
         type K = (uint8x16_t, uint8x16_t);
         const WIDTH: usize = 16;
         const BATCH: usize = 4;
+        // The 4 bytes left by 1316- and 564-byte MPEG-TS payloads stay on the
+        // byte loop: with the vector they measured 0.985-0.994x at 1316 B and
+        // 0.96-0.98x at 564 B on Apple M4.
+        const TAIL_VEC_MIN: usize = 8;
 
         #[inline(always)]
         unsafe fn konst(c: u8) -> Self::K {
@@ -1929,6 +2213,7 @@ mod x86 {
         type K = __m256i;
         const WIDTH: usize = 32;
         const BATCH: usize = AFFINE_BATCH;
+        const ALIGN: bool = true;
 
         #[inline(always)]
         unsafe fn konst(c: u8) -> Self::K {
@@ -1991,6 +2276,94 @@ mod x86 {
         }
     }
 
+    /// [`Gfni256`] with the AVX-512VL encodings: three-input XOR and a single
+    /// masked vector for any tail, still on 32-byte vectors.
+    pub(super) struct GfniVl;
+    impl Backend for GfniVl {
+        type V = __m256i;
+        type K = __m256i;
+        const WIDTH: usize = 32;
+        const BATCH: usize = AFFINE_BATCH;
+        const ALIGN: bool = true;
+        const XOR3: bool = true;
+
+        #[inline(always)]
+        unsafe fn konst(c: u8) -> Self::K {
+            Gfni256::konst(c)
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const u8) -> Self::V {
+            Gfni256::load(p)
+        }
+        #[inline(always)]
+        unsafe fn store(p: *mut u8, v: Self::V) {
+            Gfni256::store(p, v)
+        }
+        #[inline(always)]
+        unsafe fn zero() -> Self::V {
+            Gfni256::zero()
+        }
+        #[inline(always)]
+        unsafe fn xor(a: Self::V, b: Self::V) -> Self::V {
+            Gfni256::xor(a, b)
+        }
+        #[inline(always)]
+        unsafe fn xor3(a: Self::V, b: Self::V, c: Self::V) -> Self::V {
+            _mm256_ternarylogic_epi64::<0x96>(a, b, c)
+        }
+        #[inline(always)]
+        unsafe fn mul(k: Self::K, v: Self::V) -> Self::V {
+            Gfni256::mul(k, v)
+        }
+        // The masked tail reads only bytes the loops never touch.
+        type Pre = ();
+        #[inline(always)]
+        unsafe fn pre<const N: usize, const COPY: bool>(
+            _dst: *mut u8,
+            _s: &[*const u8; N],
+            _k: &[Self::K; N],
+            _len: usize,
+        ) {
+        }
+        #[inline(always)]
+        unsafe fn tail<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: &[*const u8; N],
+            k: &[Self::K; N],
+            _c: &[u8; N],
+            i: usize,
+            len: usize,
+            _pre: (),
+        ) {
+            let r = len - i;
+            if r == 0 {
+                return;
+            }
+            // As in [`Gfni512`]: `kern` leaves fewer than 32 bytes, and the
+            // masked-off bytes past `len` are neither read nor written.
+            let m: __mmask32 = (1u32 << r) - 1;
+            let mut d = if COPY {
+                _mm256_setzero_si256()
+            } else {
+                _mm256_maskz_loadu_epi8(m, dst.add(i) as *const i8)
+            };
+            let load = |j: usize| _mm256_maskz_loadu_epi8(m, s[j].add(i) as *const i8);
+            let mut j = 0;
+            while j + 2 <= N {
+                d = Self::xor3(
+                    d,
+                    Self::mul(k[j], load(j)),
+                    Self::mul(k[j + 1], load(j + 1)),
+                );
+                j += 2;
+            }
+            if j < N {
+                d = Self::xor(d, Self::mul(k[j], load(j)));
+            }
+            _mm256_mask_storeu_epi8(dst.add(i) as *mut i8, m, d);
+        }
+    }
+
     /// `vgf2p8affineqb` on 64-byte vectors, three-input XOR (`vpternlogq`)
     /// and a single masked vector for any tail.
     pub(super) struct Gfni512;
@@ -1999,6 +2372,7 @@ mod x86 {
         type K = __m512i;
         const WIDTH: usize = 64;
         const BATCH: usize = AFFINE_BATCH;
+        const ALIGN: bool = true;
         const XOR3: bool = true;
 
         #[inline(always)]
@@ -2063,11 +2437,14 @@ mod x86 {
             } else {
                 _mm512_maskz_loadu_epi8(m, dst.add(i) as *const i8)
             };
+            let load = |j: usize| _mm512_maskz_loadu_epi8(m, s[j].add(i) as *const i8);
             let mut j = 0;
-            while j < N {
-                let v = _mm512_maskz_loadu_epi8(m, s[j].add(i) as *const i8);
-                d = _mm512_xor_si512(d, _mm512_gf2p8affine_epi64_epi8::<0>(v, k[j]));
-                j += 1;
+            while j + 2 <= N {
+                d = Self::xor3(d, Self::mul(k[j], load(j)), Self::mul(k[j + 1], load(j + 1)));
+                j += 2;
+            }
+            if j < N {
+                d = Self::xor(d, Self::mul(k[j], load(j)));
             }
             _mm512_mask_storeu_epi8(dst.add(i) as *mut i8, m, d);
         }
@@ -2077,15 +2454,85 @@ mod x86 {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 vector_level!(ssse3, "ssse3", x86::Ssse3, x86::Ssse3);
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-vector_level!(avx2, "avx2", x86::Avx2, x86::Ssse3);
+vector_level!(avx2, "avx2", x86::Avx2, x86::Ssse3, direct true);
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-vector_level!(gfni, "avx2,gfni", x86::Gfni256, x86::Gfni128);
+vector_level!(gfni, "avx2,gfni", x86::Gfni256, x86::Gfni128, direct true);
+/// [`x86::GfniVl`]'s kernels under a window driver that is compiled without
+/// AVX-512, which is why this level is not one [`vector_level!`] line. The
+/// kernels ask for 256-bit vectors by name, but the driver around them is plain
+/// code: allowed AVX-512, the compiler turned its length scan and staging
+/// arrays into 512-bit instructions (9 micro-ops for a window of 10 sources, 18
+/// for one of 32), which this level exists to avoid. The price is one call per
+/// full batch, 0.5-3.6% more instructions in a whole `encode_repair` of 16 to
+/// 48 sources of 188 bytes or more. The test
+/// `gfni_vl_has_no_512_bit_instruction` reads the machine code.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod gfni_vl {
+    pub(super) use super::gfni::prefix;
+    use super::*;
+
+    struct Ks;
+    impl KernelSet for Ks {
+        const BATCH: usize = <x86::GfniVl as Backend>::BATCH;
+        const DIRECT: bool = true;
+        #[inline(always)]
+        unsafe fn k<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: [*const u8; N],
+            c: [u8; N],
+            len: usize,
+        ) {
+            k::<N, COPY>(dst, s, c, len)
+        }
+        /// Not expanded in place: the driver lacks the kernels' features.
+        #[inline(always)]
+        unsafe fn k_inline<const N: usize, const COPY: bool>(
+            dst: *mut u8,
+            s: [*const u8; N],
+            c: [u8; N],
+            len: usize,
+        ) {
+            k::<N, COPY>(dst, s, c, len)
+        }
+    }
+
+    /// # Safety
+    /// See [`kern`]; the CPU must support this level.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,gfni")]
+    pub(super) unsafe fn k<const N: usize, const COPY: bool>(
+        dst: *mut u8,
+        s: [*const u8; N],
+        c: [u8; N],
+        len: usize,
+    ) {
+        kern::<x86::GfniVl, N, COPY>(dst, s, c, len)
+    }
+    /// A whole window of `N` full-length sources (see [`kn`]).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,gfni")]
+    pub(super) unsafe fn small<const N: usize, const COPY: bool>(
+        dst: *mut u8,
+        s: [*const u8; N],
+        c: [u8; N],
+        len: usize,
+    ) {
+        kn::<Ks, N, COPY>(dst, s, c, len)
+    }
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn win_add(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
+        window::<Ks, false>(dst, srcs, coeffs)
+    }
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn win_copy(dst: &mut [u8], srcs: &[&[u8]], coeffs: &[u8]) {
+        window::<Ks, true>(dst, srcs, coeffs)
+    }
+}
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 vector_level!(
     gfni512,
     "avx512f,avx512bw,avx512vl,avx2,gfni",
     x86::Gfni512,
-    x86::Gfni128
+    x86::Gfni128,
+    direct true
 );
 
 /// Calls `$f` of the module implementing `$lv`.
@@ -2102,6 +2549,8 @@ macro_rules! dispatch {
             Level::Avx2 => avx2::$f $(::<$($g),*>)? ($($a),*),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Level::Gfni => gfni::$f $(::<$($g),*>)? ($($a),*),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Level::GfniVl => gfni_vl::$f $(::<$($g),*>)? ($($a),*),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Level::Gfni512 => gfni512::$f $(::<$($g),*>)? ($($a),*),
             _ => scalar::$f $(::<$($g),*>)? ($($a),*),
@@ -2637,23 +3086,31 @@ mod tests {
     }
 
     /// Software stand-in for the GFNI backends: the same affine matrices,
-    /// vector width, batch size and tail strategy, with every "instruction"
-    /// modelled bit-exactly in portable code. QEMU cannot emulate GFNI or
-    /// AVX-512, so this is what exercises the eight-source kernels, the
-    /// `BATCH = 8` window paths and the masked-tail logic on machines without
-    /// those instructions.
+    /// vector width, batch size, load alignment and tail strategy, with every
+    /// "instruction" modelled bit-exactly in portable code. QEMU cannot emulate
+    /// GFNI or AVX-512, so this is what exercises the eight-source kernels,
+    /// the `BATCH = 8` window paths and the masked-tail logic on machines
+    /// without those instructions.
     struct Model<const W: usize>;
+    thread_local! {
+        /// Loads by [`Model`] that touched two cache lines.
+        static CROSSINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     impl<const W: usize> Backend for Model<W> {
         type V = [u8; W];
         type K = u64;
         const WIDTH: usize = W;
         const BATCH: usize = 8;
         const XOR3: bool = W == 64;
+        const ALIGN: bool = W > 16;
 
         unsafe fn konst(c: u8) -> u64 {
             GF_AFFINE[c as usize]
         }
         unsafe fn load(p: *const u8) -> [u8; W] {
+            if p as usize % 64 + W > 64 {
+                CROSSINGS.with(|n| n.set(n.get() + 1));
+            }
             std::ptr::read_unaligned(p as *const [u8; W])
         }
         unsafe fn store(p: *mut u8, v: [u8; W]) {
@@ -2714,6 +3171,7 @@ mod tests {
     struct ModelKs<const W: usize>;
     impl<const W: usize> KernelSet for ModelKs<W> {
         const BATCH: usize = 8;
+        const DIRECT: bool = true;
         unsafe fn k<const N: usize, const COPY: bool>(
             dst: *mut u8,
             s: [*const u8; N],
@@ -2819,6 +3277,43 @@ mod tests {
         }
     }
 
+    /// The point of [`Backend::ALIGN`], which no comparison of outputs can
+    /// see: slots of a ring chunk that share one offset from a cache line are
+    /// read without crossing lines, but for the one head vector per source,
+    /// and packets lying back to back, which share none, are read plainly.
+    #[test]
+    fn sources_sharing_an_offset_are_loaded_aligned() {
+        fn crossings<const W: usize>(
+            chunk: &[u8],
+            first: usize,
+            stride: usize,
+            len: usize,
+        ) -> usize {
+            let srcs: Vec<&[u8]> = (0..8)
+                .map(|k| &chunk[first + k * stride..][..len])
+                .collect();
+            // The `=` form never reads `dst`, so every load is a source's.
+            let mut dst = vec![0u8; len];
+            CROSSINGS.with(|n| n.set(0));
+            // SAFETY: the model backend is portable code.
+            unsafe { window::<ModelKs<W>, true>(&mut dst, &srcs, &[2, 3, 5, 7, 11, 13, 17, 19]) };
+            CROSSINGS.with(|n| n.get())
+        }
+        let buf = Rng(77).bytes(9 * 1472 + 64);
+        let chunk = &buf[buf.as_ptr().align_offset(64)..];
+        let len = 1316;
+        // A ring chunk's slots 16 bytes off a line, as the allocator puts
+        // them: one 64-byte head per source; a 32-byte one stays in its line.
+        assert_eq!(crossings::<64>(chunk, 16, 1472, len), 8);
+        assert_eq!(crossings::<32>(chunk, 16, 1472, len), 0);
+        // On the boundary there is nothing to shift.
+        assert_eq!(crossings::<64>(chunk, 0, 1472, len), 0);
+        // One shared frame cut every 1316 bytes: no shift can align all eight
+        // packets, so none is tried, and each of the 20 whole vectors of each
+        // packet crosses.
+        assert_eq!(crossings::<64>(chunk, 16, len, len), 8 * 20);
+    }
+
     #[test]
     fn self_test_accepts_every_supported_level() {
         for lv in Level::ALL {
@@ -2838,7 +3333,7 @@ mod tests {
             let srcs: Vec<&[u8]> = (0..case.n as usize)
                 .map(|k| {
                     let (at, l) = st_src(case, k);
-                    &ST_POOL[at..at + l]
+                    &ST_POOL.0[at..at + l]
                 })
                 .collect();
             let coeffs: Vec<u8> = (0..case.n as usize).map(|k| st_coef(case, k)).collect();
@@ -2911,12 +3406,96 @@ mod tests {
             );
         }
         assert!(ST_CASES.iter().any(|c| c.op == StOp::Assign));
+        // Two full batches of full-length sources, which the levels with
+        // `DIRECT` take without staging: `=` then `^=`, and `^=` twice.
+        for copy in [false, true] {
+            assert!(
+                sums().any(|c| c.copy == copy
+                    && c.n as usize > 2 * MAX_BATCH
+                    && full(c) == c.n as usize),
+                "copy={copy}"
+            );
+        }
+        // Loops shifted to the sources' vector boundary, for 256-bit and
+        // 512-bit vectors: over two full batches, a small window, one source,
+        // and in place, where the output is the source.
+        assert_eq!(ST_POOL.0.as_ptr() as usize % 64, 0);
+        for w in [32usize, 64] {
+            let shifts = |c: &StCase, from: usize, n: usize| {
+                let at = st_src(c, from).0 % w;
+                at != 0
+                    && (from..from + n)
+                        .all(|k| st_src(c, k).0 % w == at && st_src(c, k).1 >= c.len as usize)
+                    && c.len as usize >= align_min(w, n)
+            };
+            assert!(
+                sums().any(|c| c.copy && c.n > 16 && shifts(c, 0, 8) && shifts(c, 8, 8)),
+                "w={w}"
+            );
+            assert!(
+                sums().any(|c| !c.copy && c.n == 8 && shifts(c, 0, 8)),
+                "w={w}"
+            );
+            assert!(
+                ST_CASES
+                    .iter()
+                    .any(|c| c.op == StOp::One && !c.copy && shifts(c, 0, 1)),
+                "w={w}"
+            );
+            let mut off = 0;
+            assert!(
+                ST_CASES.iter().any(|c| {
+                    let at = off;
+                    off += c.len as usize;
+                    c.op == StOp::Assign && at % w != 0 && c.len as usize >= align_min(w, 1)
+                }),
+                "w={w}"
+            );
+        }
         // Tails: an overlapping vector (remainder of 8 or more), a 16-byte
         // step followed by a byte loop, and fewer than 16 bytes in all.
         let lens = || ST_CASES.iter().map(|c| c.len as usize);
-        assert!(lens().any(|l| l > 64 && l % 16 >= TAIL_VEC_MIN));
-        assert!(lens().any(|l| l > 64 && l % 32 >= 16 && l % 16 != 0 && l % 16 < TAIL_VEC_MIN));
+        assert!(lens().any(|l| l > 64 && l % 16 >= 8));
+        assert!(lens().any(|l| l > 64 && l % 32 >= 16 && l % 16 != 0 && l % 16 < 8));
         assert!(lens().any(|l| l < 16));
+    }
+
+    #[test]
+    fn amd_family_decoding() {
+        let amd = (0x6874_7541, 0x6974_6E65, 0x444D_4163);
+        let intel = (0x756E_6547, 0x4965_6E69, 0x6C65_746E);
+        // CPUID signatures of an EPYC 9845 (Zen 5c), an EPYC 9654 (Zen 4), an
+        // EPYC 7713 (Zen 3) and a Xeon 8480+ (Sapphire Rapids).
+        assert_eq!(amd_family(amd, 0x00B1_0F10), 0x1A);
+        assert_eq!(amd_family(amd, 0x00A1_0F11), 0x19);
+        assert_eq!(amd_family(amd, 0x00A0_0F11), 0x19);
+        assert_eq!(amd_family(intel, 0x000C_06F2), 0);
+        assert_eq!(amd_family(intel, 0x00B1_0F10), 0);
+        assert_eq!(amd_family(amd, 0x0000_0623), 6);
+    }
+
+    /// 512-bit vectors are the default on AMD family 1Ah only: not on Zen 4,
+    /// Zen 3 or Intel, and not on families that do not exist yet.
+    #[test]
+    fn wide_vectors_are_for_the_measured_family_only() {
+        let amd = (0x6874_7541, 0x6974_6E65, 0x444D_4163);
+        let intel = (0x756E_6547, 0x4965_6E69, 0x6C65_746E);
+        // EPYC 9845 (measured), then the same family by assumption: a mobile
+        // Zen 5 (model 24h).
+        assert!(wide_vectors_for(amd, 0x00B1_0F10));
+        assert!(wide_vectors_for(amd, 0x00B2_0F40));
+        // Zen 4, Zen 3, and the families after 1Ah.
+        assert!(!wide_vectors_for(amd, 0x00A1_0F11));
+        assert!(!wide_vectors_for(amd, 0x00A0_0F11));
+        for ext in 0x0C..=0xFFu32 {
+            assert!(
+                !wide_vectors_for(amd, (ext << 20) | 0x1_0F10),
+                "extended family {ext:#x}"
+            );
+        }
+        // Sapphire Rapids, and AMD's signature under another vendor.
+        assert!(!wide_vectors_for(intel, 0x000C_06F2));
+        assert!(!wide_vectors_for(intel, 0x00B1_0F10));
     }
 
     #[test]
@@ -2935,9 +3514,8 @@ mod tests {
         );
         assert_eq!(all[0], Level::Scalar);
         assert!(all.contains(&detect()));
-        // Levels that were never run on real hardware, or only measured on
-        // one core family, are opt-in: detection never picks them by itself.
-        assert!(!matches!(detect(), Level::Gfni | Level::Gfni512));
+        // Levels only measured on one core family are opt-in elsewhere.
+        assert!(detect() != Level::Gfni512 || wide_vectors_measured());
         #[cfg(not(target_vendor = "apple"))]
         assert_ne!(detect(), Level::NeonClmul);
         #[cfg(target_arch = "aarch64")]
@@ -2951,13 +3529,30 @@ mod tests {
         );
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            let want = [Level::Avx2, Level::Ssse3]
+            // What the operating system says about the CPU, where it says it:
+            // the rule must not be its own oracle.
+            #[cfg(target_os = "linux")]
+            if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+                let field = |name: &str| {
+                    let line = info.lines().find(|l| l.starts_with(name))?;
+                    Some(line.split_once(':')?.1.trim().to_string())
+                };
+                let zen5 = field("vendor_id").as_deref() == Some("AuthenticAMD")
+                    && field("cpu family").as_deref() == Some("26");
+                assert_eq!(
+                    detect() == Level::Gfni512,
+                    zen5 && Level::Gfni512.is_supported()
+                );
+            }
+            let wide = wide_vectors_measured().then_some(Level::Gfni512);
+            let want = wide
                 .into_iter()
+                .chain([Level::GfniVl, Level::Gfni, Level::Avx2, Level::Ssse3])
                 .find(|l| l.is_supported())
                 .unwrap_or(Level::Scalar);
-            assert_eq!(detect(), want, "the best table level, GFNI or not");
-            // Opting in still works wherever the CPU has it.
-            for lv in [Level::Gfni, Level::Gfni512] {
+            assert_eq!(detect(), want);
+            // Opting in works wherever the CPU has the instructions.
+            for lv in [Level::Gfni, Level::GfniVl, Level::Gfni512] {
                 assert_eq!(self_test(lv), lv.is_supported());
             }
         }
@@ -3454,6 +4049,403 @@ mod tests {
             let mut got = vec![0xEEu8; len];
             mul_sum_copy(&mut got, &[&src, &s1, &s2, &s3], &[c0, c1, c2, c3]);
             assert_eq!(got, ref_copy, "mul_sum_copy mismatch len={len}");
+        }
+    }
+
+    /// Buffers fenced by inaccessible pages, so that a kernel that reads or
+    /// writes one byte too far is killed instead of going unnoticed.
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        target_pointer_width = "64"
+    ))]
+    mod fenced {
+        use super::*;
+        use std::ffi::{c_int, c_void};
+        extern "C" {
+            fn mmap(
+                at: *mut c_void,
+                n: usize,
+                prot: c_int,
+                flags: c_int,
+                fd: c_int,
+                off: i64,
+            ) -> *mut c_void;
+            fn mprotect(at: *mut c_void, n: usize, prot: c_int) -> c_int;
+            fn munmap(at: *mut c_void, n: usize) -> c_int;
+        }
+        const PROT_NONE: c_int = 0;
+        const PROT_READ_WRITE: c_int = 3;
+        const MAP_PRIVATE_ANON: c_int = if cfg!(target_os = "macos") {
+            0x1002
+        } else {
+            0x22
+        };
+        /// A multiple of every page size in use (4, 16 and 64 KiB).
+        const PAGE: usize = 65_536;
+        const MAX: usize = 1472;
+        const LINE: usize = 64;
+
+        /// `PAGE` usable bytes with an inaccessible page on either side.
+        struct Fence(*mut u8);
+        impl Fence {
+            fn new() -> Self {
+                // SAFETY: a fresh private anonymous mapping, of which only
+                // the middle page is made accessible.
+                unsafe {
+                    let p = mmap(
+                        std::ptr::null_mut(),
+                        3 * PAGE,
+                        PROT_NONE,
+                        MAP_PRIVATE_ANON,
+                        -1,
+                        0,
+                    );
+                    assert!(p as isize != -1, "mmap");
+                    let mid = (p as *mut u8).add(PAGE);
+                    assert_eq!(
+                        mprotect(mid as *mut c_void, PAGE, PROT_READ_WRITE),
+                        0,
+                        "mprotect"
+                    );
+                    Fence(mid)
+                }
+            }
+            /// `len` bytes that end `pad` bytes before the upper fence, or
+            /// start `pad` bytes after the lower one.
+            #[allow(clippy::mut_from_ref)]
+            fn at(&self, high: bool, pad: usize, len: usize) -> &mut [u8] {
+                assert!(pad + len <= PAGE);
+                let off = if high { PAGE - pad - len } else { pad };
+                // SAFETY: inside the accessible page; the tests below hold
+                // one slice per fence at a time.
+                unsafe { std::slice::from_raw_parts_mut(self.0.add(off), len) }
+            }
+        }
+        impl Drop for Fence {
+            fn drop(&mut self) {
+                // SAFETY: unmaps exactly what `new` mapped.
+                unsafe { munmap(self.0.sub(PAGE) as *mut c_void, 3 * PAGE) };
+            }
+        }
+
+        fn vector_levels() -> impl Iterator<Item = Level> {
+            supported_levels().filter(|&l| l != Level::Scalar)
+        }
+
+        /// The products of `src` with every coefficient, and those added to
+        /// `base`, from the log/exp reference.
+        fn products(src: &[u8], base: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            (0..=255u8)
+                .map(|c| {
+                    let prod: Vec<u8> = src.iter().map(|&s| mul(s, c)).collect();
+                    let sum = prod.iter().zip(base).map(|(a, b)| a ^ b).collect();
+                    (prod, sum)
+                })
+                .unzip()
+        }
+
+        /// The three one-source kernels for one placement and coefficient.
+        #[allow(clippy::too_many_arguments)]
+        #[inline]
+        fn one_source(
+            lv: Level,
+            c: u8,
+            src: &[u8],
+            dst: &mut [u8],
+            base: &[u8],
+            prod: &[u8],
+            sum: &[u8],
+            place: (bool, usize, usize),
+        ) {
+            let len = dst.len();
+            let what = |op: &str| {
+                format!("{op} {lv:?} c={c} len={len} (high, src pad, dst pad)={place:?}")
+            };
+            // SAFETY (all three): `lv` is supported.
+            dst.copy_from_slice(&base[..len]);
+            unsafe { mul_add_lv(lv, dst, src, c) };
+            assert!(*dst == sum[..len], "{}", what("mul_add"));
+            dst.copy_from_slice(&base[..len]);
+            unsafe { mul_copy_lv(lv, dst, src, c) };
+            assert!(*dst == prod[..len], "{}", what("mul_copy"));
+            dst.copy_from_slice(src);
+            unsafe { mul_assign_lv(lv, dst, c) };
+            assert!(*dst == prod[..len], "{}", what("mul_assign"));
+        }
+
+        /// The fence works: a child process that touches the byte on either
+        /// side of a fenced buffer dies from it.
+        #[test]
+        fn a_step_over_the_fence_is_fatal() {
+            const VAR: &str = "GF256_TEST_FENCE_STEP";
+            if let Ok(step) = std::env::var(VAR) {
+                let f = Fence::new();
+                let b = f.at(step == "above", 0, 100);
+                b.fill(1);
+                let p = if step == "above" {
+                    b.as_ptr().wrapping_add(100)
+                } else {
+                    b.as_ptr().wrapping_sub(1)
+                };
+                // SAFETY: none; faulting here is the point of this child.
+                std::hint::black_box(unsafe { std::ptr::read_volatile(p) });
+                std::process::exit(0);
+            }
+            for step in ["above", "below"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "gf256::tests::fenced::a_step_over_the_fence_is_fatal",
+                    ])
+                    .env(VAR, step)
+                    .output()
+                    .unwrap();
+                use std::os::unix::process::ExitStatusExt;
+                assert!(
+                    matches!(out.status.signal(), Some(10 | 11)),
+                    "reading one byte {step} the buffer: {:?}",
+                    out.status
+                );
+            }
+        }
+
+        /// Every coefficient at every length from 0 to a full slot, with the
+        /// source and the destination touching the upper and the lower fence.
+        #[test]
+        fn one_source_every_coefficient_and_length_at_the_fence() {
+            let mut rng = Rng(0xFE2C_ED00_1234_5678);
+            let (pool, base) = (rng.bytes(MAX), rng.bytes(MAX));
+            let (prod, sum) = products(&pool, &base);
+            let (sf, df) = (Fence::new(), Fence::new());
+            // Unoptimised builds take every 17th coefficient.
+            let step = if cfg!(debug_assertions) { 17 } else { 1 };
+            for lv in vector_levels() {
+                for len in 0..=MAX {
+                    for high in [true, false] {
+                        let src = sf.at(high, 0, len);
+                        src.copy_from_slice(&pool[..len]);
+                        for c in (len % step..256).step_by(step) {
+                            let dst = df.at(high, 0, len);
+                            one_source(
+                                lv,
+                                c as u8,
+                                src,
+                                dst,
+                                &base,
+                                &prod[c],
+                                &sum[c],
+                                (high, 0, 0),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The full product of every coefficient, every length up to a full
+        /// slot and every source alignment within a cache line (with the
+        /// destination at an unrelated one): 24 million cases per level and
+        /// kernel, so only on request, in a release build.
+        #[test]
+        #[ignore = "exhaustive: seconds per level in release, hours without"]
+        fn one_source_every_coefficient_length_and_alignment() {
+            let mut rng = Rng(0xA11C_A5E5_0000_0001);
+            let (pool, base) = (rng.bytes(MAX), rng.bytes(MAX));
+            let (prod, sum) = products(&pool, &base);
+            std::thread::scope(|s| {
+                for lv in vector_levels() {
+                    let (pool, base, prod, sum) = (&pool, &base, &prod, &sum);
+                    s.spawn(move || {
+                        let (sf, df) = (Fence::new(), Fence::new());
+                        let mut cases = 0u64;
+                        for len in 0..=MAX {
+                            for pad in 0..LINE {
+                                let src = sf.at(true, pad, len);
+                                src.copy_from_slice(&pool[..len]);
+                                let dpad = (pad * 27 + len) % LINE;
+                                for c in 0..256 {
+                                    let dst = df.at(true, dpad, len);
+                                    one_source(
+                                        lv,
+                                        c as u8,
+                                        src,
+                                        dst,
+                                        base,
+                                        &prod[c],
+                                        &sum[c],
+                                        (true, pad, dpad),
+                                    );
+                                    cases += 1;
+                                }
+                            }
+                        }
+                        println!("{lv:?}: {cases} cases of each of 3 kernels");
+                    });
+                }
+            });
+        }
+
+        /// Windows at every pair of source and destination alignments within
+        /// a cache line, against both fences: sources that share one offset
+        /// (which the GFNI levels load aligned) and sources that do not.
+        #[test]
+        fn windows_at_every_alignment_at_the_fence() {
+            let mut rng = Rng(0x0FF5_E70F_CAC4_E111);
+            let ns = [1usize, 2, 3, 4, 5, 8, 9, 17];
+            // Around every threshold of `align_min`, and the payload sizes.
+            let lens = [
+                48usize, 63, 64, 65, 188, 255, 256, 257, 319, 511, 512, 513, 564, 1023, 1024, 1025,
+                1200, 1316, 1456,
+            ];
+            let nmax = ns[ns.len() - 1];
+            let pool: Vec<Vec<u8>> = (0..nmax).map(|_| rng.bytes(MAX)).collect();
+            let base = rng.bytes(MAX);
+            let sf: Vec<Fence> = (0..nmax).map(|_| Fence::new()).collect();
+            let df = Fence::new();
+            let step = if cfg!(debug_assertions) { 13 } else { 1 };
+            for (ni, &n) in ns.iter().enumerate() {
+                for (li, &len) in lens.iter().enumerate() {
+                    let coeffs: Vec<u8> = (0..n).map(|_| (rng.next() >> 9) as u8).collect();
+                    let full: Vec<&[u8]> = pool[..n].iter().map(|p| &p[..len]).collect();
+                    let mut want = [vec![0u8; len], base[..len].to_vec()];
+                    ref_window(&mut want[0], &full, &coeffs, true);
+                    ref_window(&mut want[1], &full, &coeffs, false);
+                    for spad in ((ni + li) % step..LINE).step_by(step) {
+                        // Even and odd placements take turns at the two
+                        // fences; offsets shared, then spread by 36 bytes.
+                        for (high, spread) in [(true, 0), (false, 0), (spad % 2 == 0, 36)] {
+                            let srcs: Vec<&[u8]> = (0..n)
+                                .map(|k| {
+                                    let b = sf[k].at(high, (spad + k * spread) % LINE, len);
+                                    b.copy_from_slice(&pool[k][..len]);
+                                    &*b
+                                })
+                                .collect();
+                            for dpad in ((spad + ni) % step..LINE).step_by(step) {
+                                for lv in vector_levels() {
+                                    for copy in [true, false] {
+                                        let dst = df.at(high, dpad, len);
+                                        dst.copy_from_slice(&base[..len]);
+                                        // SAFETY: `lv` is supported.
+                                        unsafe {
+                                            if copy {
+                                                mul_sum_copy_lv(lv, dst, &srcs, &coeffs);
+                                            } else {
+                                                mul_sum_add_lv(lv, dst, &srcs, &coeffs);
+                                            }
+                                        }
+                                        assert!(
+                                            *dst == want[!copy as usize][..],
+                                            "{lv:?} n={n} len={len} copy={copy} high={high} spread={spread} \
+                                             src pad={spad} dst pad={dpad}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Every coefficient in every lane of every multi-source kernel, at a
+        /// length with a tail and one that takes the shifted loops.
+        #[test]
+        fn every_coefficient_in_every_lane() {
+            let mut rng = Rng(0x1A4E_C0EF_F1C1_E475);
+            let pool: Vec<Vec<u8>> = (0..8).map(|_| rng.bytes(MAX)).collect();
+            let base = rng.bytes(MAX);
+            let sf: Vec<Fence> = (0..8).map(|_| Fence::new()).collect();
+            let df = Fence::new();
+            for n in 2..=8usize {
+                for len in [77usize, 1316] {
+                    let srcs: Vec<&[u8]> = (0..n)
+                        .map(|k| {
+                            let b = sf[k].at(true, 0, len);
+                            b.copy_from_slice(&pool[k][..len]);
+                            &*b
+                        })
+                        .collect();
+                    for c in 0..=255u8 {
+                        // Lane `k` runs through all 256 values as `c` does.
+                        let coeffs: Vec<u8> = (0..n as u8)
+                            .map(|k| c.wrapping_add(k.wrapping_mul(37)))
+                            .collect();
+                        let mut want = base[..len].to_vec();
+                        ref_window(&mut want, &srcs, &coeffs, false);
+                        for lv in vector_levels() {
+                            let dst = df.at(true, 0, len);
+                            dst.copy_from_slice(&base[..len]);
+                            // SAFETY: `lv` is supported.
+                            unsafe { mul_sum_add_lv(lv, dst, &srcs, &coeffs) };
+                            assert!(*dst == want[..], "{lv:?} n={n} len={len} c={c}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Level::GfniVl`] promises to stay off 512-bit registers. Nothing in its
+    /// output shows whether it does (the compiler once broke the promise in
+    /// the window driver), so this reads the machine code of this very test
+    /// binary. Only optimised builds can fail it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gfni_vl_has_no_512_bit_instruction() {
+        use std::io::{BufRead, BufReader};
+        let child = std::process::Command::new("objdump")
+            .args(["-d", "--no-show-raw-insn"])
+            .arg(std::env::current_exe().unwrap())
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let Ok(mut child) = child else {
+            println!("skipped: no objdump on this machine");
+            return;
+        };
+        let mut bad = Vec::new();
+        // To show that the names still match and a 512-bit register is seen:
+        // this level's window drivers, its instructions on 256-bit registers,
+        // and the 512-bit ones of the level that is meant to have them.
+        let (mut drivers, mut narrow, mut wide) = (0, 0, 0);
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let (mut func, mut line) = (String::new(), String::new());
+        while out.read_line(&mut line).unwrap() > 0 {
+            if line.ends_with(">:\n") {
+                func.clear();
+                func.push_str(line.trim_end());
+                drivers += (func.contains("7gfni_vl") && func.contains("win_")) as usize;
+            } else if func.contains("7gfni_vl") {
+                narrow += line.contains("%ymm") as usize;
+                if line.contains("%zmm") {
+                    bad.push(format!("{func} {}", line.trim()));
+                }
+            } else if func.contains("7gfni512") {
+                wide += line.contains("%zmm") as usize;
+            }
+            line.clear();
+        }
+        assert!(child.wait().unwrap().success());
+        assert!(
+            drivers >= 2 && narrow > 0 && wide > 0,
+            "{drivers} {narrow} {wide}"
+        );
+        assert!(
+            bad.is_empty(),
+            "512-bit instructions in GfniVl:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// The shifted loops are entered exactly for sources that share a
+    /// misalignment: `align_min` always leaves room for a head vector and a
+    /// tail that do not meet.
+    #[test]
+    fn align_min_leaves_two_vectors() {
+        for width in [32usize, 64] {
+            for n in 1..=8 {
+                assert!(align_min(width, n) >= 2 * width);
+            }
         }
     }
 }

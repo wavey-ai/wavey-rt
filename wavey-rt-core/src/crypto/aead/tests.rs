@@ -99,7 +99,7 @@ impl Rng {
 
 const CANARY: u8 = 0xC3;
 
-/// A byte window at a chosen offset from 16-byte alignment, with canary bytes
+/// A byte window at a chosen offset from 64-byte alignment, with canary bytes
 /// on both sides: a kernel that writes outside the slice it was given is
 /// caught by `check`.
 struct Window {
@@ -111,21 +111,21 @@ struct Window {
 impl Window {
     fn new(capacity: usize) -> Self {
         Self {
-            buf: vec![CANARY; capacity + 64],
+            buf: vec![CANARY; capacity + 256],
             off: 0,
             len: 0,
         }
     }
 
-    /// Places a window of `len` bytes whose address is `align` modulo 16.
+    /// Places a window of `len` bytes whose address is `align` modulo 64.
     fn place(&mut self, align: usize, len: usize) -> &mut [u8] {
-        assert!(align < 16 && len + 64 <= self.buf.len());
+        assert!(align < 64 && len + 256 <= self.buf.len());
         self.buf.fill(CANARY);
         let base = self.buf.as_ptr() as usize;
-        self.off = (16 - base % 16) % 16 + 16 + align;
+        self.off = (64 - base % 64) % 64 + 64 + align;
         self.len = len;
         let w = &mut self.buf[self.off..self.off + len];
-        assert_eq!(w.as_ptr() as usize % 16, align);
+        assert_eq!(w.as_ptr() as usize % 64, align);
         w
     }
 
@@ -230,7 +230,7 @@ impl Tamper {
     }
 }
 
-/// Alignments (modulo 16) of the source, the destination and the AAD.
+/// Alignments (modulo 64) of the source, the destination and the AAD.
 #[derive(Clone, Copy, Debug)]
 struct Align(usize, usize, usize);
 
@@ -498,7 +498,7 @@ fn kernels_on_this_cpu() {
         use std::arch::is_x86_feature_detected as has;
         println!(
             "x86_64 features detected: ssse3={} sse4.1={} aes={} pclmulqdq={} avx={} avx2={} \
-             vaes={} vpclmulqdq={} avx512f={}",
+             vaes={} vpclmulqdq={} bmi2={} avx512f={} avx512bw={} avx512vl={}",
             has!("ssse3"),
             has!("sse4.1"),
             has!("aes"),
@@ -507,7 +507,10 @@ fn kernels_on_this_cpu() {
             has!("avx2"),
             has!("vaes"),
             has!("vpclmulqdq"),
+            has!("bmi2"),
             has!("avx512f"),
+            has!("avx512bw"),
+            has!("avx512vl"),
         );
         assert_eq!(
             Kernel::VaesAvx2.is_supported(),
@@ -523,6 +526,38 @@ fn kernels_on_this_cpu() {
             Kernel::VaesVpclmulAvx2.is_supported(),
             Kernel::VaesAvx2.is_supported() && has!("vpclmulqdq")
         );
+        assert_eq!(
+            Kernel::VaesVpclmulAvx512.is_supported(),
+            Kernel::VaesVpclmulAvx2.is_supported()
+                && has!("bmi2")
+                && has!("avx512f")
+                && has!("avx512bw")
+                && has!("avx512vl")
+        );
+        // Automatic on the processors it was measured on, by the operating
+        // system's account of which processor this is and not by ours.
+        #[cfg(target_os = "linux")]
+        {
+            let info = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+            let field = |name| {
+                let line = info.lines().find(|l| l.starts_with(name)).unwrap();
+                line.split_once(": ").unwrap().1.trim().to_owned()
+            };
+            let (vendor, family) = (field("vendor_id"), field("cpu family"));
+            println!("vendor_id={vendor} family={family}");
+            assert_eq!(
+                processor(),
+                (
+                    vendor.as_bytes().try_into().unwrap(),
+                    family.parse().unwrap()
+                )
+            );
+            assert_eq!(
+                Kernel::automatic().any(|k| k == Kernel::VaesVpclmulAvx512),
+                Kernel::VaesVpclmulAvx512.is_supported()
+                    && (vendor.as_str(), family.as_str()) == ("AuthenticAMD", "26")
+            );
+        }
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -541,7 +576,7 @@ fn kernels_on_this_cpu() {
             "kernel {:22} supported={supported:5} self-test={:5} automatic={}",
             kernel.name(),
             supported && self_test(kernel),
-            Kernel::AUTOMATIC.contains(&kernel),
+            Kernel::automatic().any(|k| k == kernel),
         );
         if supported {
             assert!(self_test(kernel), "{} fails its self-test", kernel.name());
@@ -559,6 +594,27 @@ fn kernels_on_this_cpu() {
                 "required kernel {name} is not supported by this CPU"
             );
         }
+    }
+}
+
+/// Which processors get 512-bit vectors without being asked: only those of the
+/// measured family.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn avx512_is_automatic_only_where_it_was_measured() {
+    for (vendor, family, automatic) in [
+        (b"AuthenticAMD", 0x1A, true),  // Zen 5
+        (b"AuthenticAMD", 0x19, false), // Zen 3 and Zen 4
+        (b"AuthenticAMD", 0x17, false),
+        (b"HygonGenuine", 0x18, false),
+        (b"GenuineIntel", 0x06, false),
+        (b"GenuineIntel", 0x1A, false),
+    ] {
+        assert_eq!(
+            measured_with_avx512((*vendor, family)),
+            automatic,
+            "{vendor:?} {family:#x}"
+        );
     }
 }
 
@@ -581,9 +637,9 @@ fn kernel_names_round_trip() {
     assert_eq!(Kernel::AUTOMATIC.last(), Some(&Kernel::Portable));
     #[cfg(target_arch = "x86_64")]
     assert_eq!(
-        Kernel::AUTOMATIC[0],
-        Kernel::VaesVpclmulAvx2,
-        "the kernel for the production CPU comes first"
+        Kernel::AUTOMATIC[..2],
+        [Kernel::VaesVpclmulAvx512, Kernel::VaesVpclmulAvx2],
+        "the widest vectors come first"
     );
 }
 
@@ -593,11 +649,7 @@ fn kernel_names_round_trip() {
 
 #[test]
 fn selection_prefers_the_first_usable_automatic_kernel() {
-    let first = Kernel::AUTOMATIC
-        .iter()
-        .copied()
-        .find(|k| k.is_supported())
-        .unwrap();
+    let first = Kernel::automatic().find(|k| k.is_supported()).unwrap();
     assert_eq!(choose(None), first);
     // The process-wide choice is that one too, unless the environment forces
     // another (the lab does that; then it must be a supported kernel).
@@ -633,11 +685,7 @@ fn selection_honours_a_forced_kernel() {
 
 #[test]
 fn selection_skips_a_kernel_that_fails_its_self_test() {
-    let supported: Vec<Kernel> = Kernel::AUTOMATIC
-        .iter()
-        .copied()
-        .filter(|k| k.is_supported())
-        .collect();
+    let supported: Vec<Kernel> = Kernel::automatic().filter(|k| k.is_supported()).collect();
     // Fail the first n kernels: the next one is chosen.
     for n in 0..supported.len() {
         let chosen = choose_with(None, |k| k.is_supported() && !supported[..n].contains(&k));
@@ -740,6 +788,98 @@ fn self_test_covers_every_route() {
         // Two, so that the second is chained to the first.
         assert!(SELF_TEST_CASES.iter().any(|c| c.1 > 2 * chunk), "{chunk}: chunks of AAD");
     }
+}
+
+/// The same for `vaes-vpclmulqdq-avx512`, which divides a message in its own
+/// way (`pass` in `x86_avx512.rs`).
+#[test]
+fn self_test_covers_every_route_of_the_512_bit_kernel() {
+    const CHUNK: usize = 512;
+    const LAST: usize = 560;
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!((x86_avx512::CHUNK, x86_avx512::LAST), (CHUNK, LAST));
+
+    struct Route {
+        /// AAD, payload and lengths are one GHASH group.
+        short: bool,
+        chunks: usize,
+        /// Bytes after the chunks, and the vectors they take with the tag's
+        /// counter block.
+        rem: usize,
+        vectors: usize,
+        aad: usize,
+    }
+    let routes = SELF_TEST_CASES.map(|(len, aad)| {
+        let short = aad.div_ceil(16) < 4 && aad.div_ceil(16) + len.div_ceil(16) < 16;
+        let (mut chunks, mut rem) = (0, len);
+        while !short && rem > LAST {
+            chunks += 1;
+            rem -= CHUNK;
+        }
+        let vectors = rem.div_ceil(16) / 4 + 1;
+        Route {
+            short,
+            chunks,
+            rem,
+            vectors,
+            aad,
+        }
+    });
+    let has = |what: &str, route: &dyn Fn(&Route) -> bool| {
+        assert!(routes.iter().any(route), "{what}");
+    };
+
+    // Each number of vectors is code of its own.
+    for v in 1..=4 {
+        has(&format!("a whole message in {v} vectors"), &|r| {
+            r.short && r.vectors == v
+        });
+    }
+    for v in 1..=9 {
+        has(&format!("{v} vectors at the end"), &|r| {
+            !r.short && r.vectors == v
+        });
+    }
+    for short in [true, false] {
+        for blocks in 0..4 {
+            has(
+                &format!("short={short}: {blocks} blocks beside the tag's counter"),
+                &|r| r.short == short && r.rem.div_ceil(16) % 4 == blocks,
+            );
+        }
+        // The last vector but one is masked too.
+        has(
+            &format!("short={short}: a partial block before the last vector"),
+            &|r| r.short == short && r.rem % 64 > 48,
+        );
+        has(
+            &format!("short={short}: whole vectors and an empty one"),
+            &|r| r.short == short && r.rem > 0 && r.rem % 64 == 0,
+        );
+        has(&format!("short={short}: no AAD"), &|r| {
+            r.short == short && r.aad == 0
+        });
+    }
+    // The end is one GHASH group or two, and the state it starts from is that
+    // of the AAD or the four lanes of a chunk.
+    for after_chunk in [false, true] {
+        for two in [false, true] {
+            has(&format!("chunks={after_chunk}, two groups={two}"), &|r| {
+                !r.short && (r.chunks > 0) == after_chunk && (r.vectors > 4) == two
+            });
+        }
+    }
+    has("a chunk after a chunk", &|r| r.chunks > 1);
+    has("the least that a chunk leaves", &|r| {
+        r.chunks > 0 && r.rem == LAST + 1 - CHUNK
+    });
+    has("the most that a chunk leaves", &|r| {
+        !r.short && r.rem == LAST
+    });
+    has("one vector of AAD", &|r| {
+        !r.short && (1..=64).contains(&r.aad)
+    });
+    has("several vectors of AAD", &|r| !r.short && r.aad > 128);
 }
 
 // ---------------------------------------------------------------------------
@@ -941,6 +1081,36 @@ fn every_alignment_matches_rustcrypto() {
                         tamper,
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Every combination of source and destination alignment modulo 64, the widest
+/// vector and a cache line, at a few lengths.
+#[test]
+fn every_alignment_in_a_cache_line_matches_rustcrypto() {
+    for kernel in kernels() {
+        let mut rng = Rng(0x5EED_0008 ^ kernel as u64);
+        let key_bytes: [u8; 32] = rng.bytes();
+        let key = key_for(kernel, &key_bytes);
+        let oracle = Oracle::new(&key_bytes);
+        let mut arena = Arena::new(1316, 24);
+        for len in [1, 48, 63, 64, 65, 188, 256, 561, 1316] {
+            let (aad, plain) = (rng.vec(24), rng.vec(len));
+            for n in 0..64 * 64 {
+                let align = Align(n / 64, n % 64, (n * 7) % 64);
+                let tamper = (n % 16 == 0).then(|| Tamper::pick(rng.below(1 << 20)));
+                check_case(
+                    &key,
+                    &oracle,
+                    &mut arena,
+                    rng.bytes(),
+                    &aad,
+                    &plain,
+                    align,
+                    tamper,
+                );
             }
         }
     }
@@ -1160,7 +1330,7 @@ fn plaintext_limit_keeps_the_counter_from_wrapping() {
 /// The counter blocks that follow `skipped` data blocks.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn counter_blocks_after(nonce: &[u8; 12], skipped: u64) -> Vec<[u8; 16]> {
-    (0..64u64)
+    (0..208u64)
         .map(|j| {
             let mut block = [0u8; 16];
             block[..12].copy_from_slice(nonce);
@@ -1321,6 +1491,204 @@ fn a_key_is_built_over_anything() {
             let mut out = [0u8; 60];
             let tag = key.seal(tc16::NONCE, &tc16::AAD, &tc16::PLAIN, &mut out);
             assert_eq!((out, tag), (tc16::CIPHER, tc16::TAG), "{}", kernel.name());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What stays on the stack
+// ---------------------------------------------------------------------------
+
+/// `vaes-vpclmulqdq-avx512` keeps the key in the key: neither key setup nor a
+/// seal or an open leaves a round key or a power of the hash key on the stack,
+/// where nothing would wipe it.
+///
+/// This is about the compiled code. It failed when a part of the pass was a
+/// closure without the kernel's target features that the compiler had not
+/// inlined here: every intrinsic in it was then a call with its operands in
+/// memory. It needs optimised code; the workspace's `dev` profile has that for
+/// this crate.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod stack {
+    use super::*;
+    use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::hint::black_box;
+
+    /// `pthread_attr_t`: 56 bytes in glibc and in musl.
+    #[repr(C, align(16))]
+    struct Attr([u64; 8]);
+
+    type Start = extern "C" fn(*mut c_void) -> *mut c_void;
+
+    extern "C" {
+        fn pthread_attr_init(attr: *mut Attr) -> i32;
+        fn pthread_attr_setstack(attr: *mut Attr, base: *mut c_void, size: usize) -> i32;
+        fn pthread_attr_destroy(attr: *mut Attr) -> i32;
+        fn pthread_create(id: *mut usize, attr: *const Attr, f: Start, arg: *mut c_void) -> i32;
+        fn pthread_join(id: usize, result: *mut *mut c_void) -> i32;
+    }
+
+    /// Runs `f` well below the frames that the thread uses on its way out, so
+    /// that those do not overwrite what `f` leaves.
+    #[inline(never)]
+    fn further_down(f: &mut dyn FnMut()) {
+        let mut pad = [0u8; 48 * 1024];
+        black_box(&mut pad);
+        f();
+        black_box(&mut pad);
+    }
+
+    extern "C" fn start(arg: *mut c_void) -> *mut c_void {
+        // SAFETY: `arg` is the `&mut &mut dyn FnMut()` of `Stack::after`, which
+        // waits for this thread.
+        further_down(unsafe { *arg.cast::<&mut dyn FnMut()>() });
+        std::ptr::null_mut()
+    }
+
+    /// Memory that serves as a thread's stack and can be read as plain bytes
+    /// once the thread has ended.
+    struct Stack(*mut u8);
+
+    impl Stack {
+        const LAYOUT: Layout = match Layout::from_size_align(256 * 1024, 4096) {
+            Ok(layout) => layout,
+            Err(_) => panic!(),
+        };
+
+        fn new() -> Self {
+            // SAFETY: the size is not zero.
+            let base = unsafe { alloc_zeroed(Self::LAYOUT) };
+            if base.is_null() {
+                handle_alloc_error(Self::LAYOUT);
+            }
+            Self(base)
+        }
+
+        /// The whole stack after `f` has run on it. `f` must not panic.
+        fn after(&mut self, mut f: impl FnMut()) -> &[u8] {
+            let size = Self::LAYOUT.size();
+            let mut f: &mut dyn FnMut() = &mut f;
+            let (mut attr, mut id) = (Attr([0; 8]), 0usize);
+            // SAFETY: the block is `size` bytes, aligned to a page, and has no
+            // other user until the thread has been joined; `f` outlives the
+            // thread for the same reason.
+            unsafe {
+                self.0.write_bytes(0, size);
+                assert_eq!(pthread_attr_init(&mut attr), 0);
+                assert_eq!(pthread_attr_setstack(&mut attr, self.0.cast(), size), 0);
+                assert_eq!(
+                    pthread_create(&mut id, &attr, start, (&raw mut f).cast()),
+                    0
+                );
+                assert_eq!(pthread_join(id, std::ptr::null_mut()), 0);
+                assert_eq!(pthread_attr_destroy(&mut attr), 0);
+                std::slice::from_raw_parts(self.0, size)
+            }
+        }
+    }
+
+    impl Drop for Stack {
+        fn drop(&mut self) {
+            // SAFETY: allocated in `new` with this layout.
+            unsafe { dealloc(self.0, Self::LAYOUT) }
+        }
+    }
+
+    /// The quadwords that no stack may hold, with their names: all of the key
+    /// tables, and the sums of the two limbs of each power of the hash key.
+    fn secrets(key: &Key) -> Vec<(u64, String)> {
+        // SAFETY: the callers' key is not `Portable`.
+        let k = unsafe { key.tables() };
+        let mut all = Vec::new();
+        for (i, [a, b]) in k.h.iter().enumerate() {
+            let p = k.h.len() - i;
+            all.push((*a, format!("H^{p}")));
+            all.push((*b, format!("H^{p}")));
+            all.push((a ^ b, format!("H^{p} sum")));
+        }
+        for (i, x) in k.hx.iter().enumerate() {
+            all.push((*x, format!("hx{i}")));
+        }
+        for (r, rk) in k.rk.iter().enumerate() {
+            for half in rk.chunks(8) {
+                all.push((
+                    u64::from_le_bytes(half.try_into().unwrap()),
+                    format!("rk{r}"),
+                ));
+            }
+        }
+        all
+    }
+
+    /// The names of the secrets that are somewhere in `stack`.
+    fn found(stack: &[u8], secrets: &[(u64, String)]) -> Vec<String> {
+        let set: HashSet<u64> = secrets.iter().map(|s| s.0).collect();
+        let mut names: Vec<String> = stack
+            .windows(8)
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+            .filter(|x| *x != 0 && set.contains(x))
+            .flat_map(|x| {
+                secrets
+                    .iter()
+                    .filter(move |s| s.0 == x)
+                    .map(|s| s.1.clone())
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn no_key_material_is_left_on_the_stack() {
+        let kernel = Kernel::VaesVpclmulAvx512;
+        if !kernel.is_supported() {
+            return;
+        }
+        let mut stack = Stack::new();
+        let mut rng = Rng(0x5EED_0009);
+        let key_bytes = Box::new(rng.bytes::<32>());
+        let mut slot = Box::new(MaybeUninit::<Key>::uninit());
+
+        let mut built = false;
+        let left = stack
+            .after(|| built = Key::init(&mut slot, kernel, &key_bytes))
+            .to_vec();
+        assert!(built);
+        // SAFETY: `init` returned `true`. (Not dropped, so not wiped: it is no
+        // secret.)
+        let key = unsafe { slot.assume_init_ref() };
+        let secrets = secrets(key);
+        assert_eq!(found(&left, &secrets), [""; 0], "after key setup");
+
+        // The search finds what there is to find.
+        let left = stack.after(|| {
+            // SAFETY: not `Portable`.
+            black_box(unsafe { key.tables() }.rk);
+        });
+        assert_eq!(found(left, &secrets).len(), 15, "a copy of the round keys");
+
+        // One length or more for each route through the kernel.
+        for len in [
+            0, 48, 100, 188, 208, 209, 240, 300, 357, 400, 480, 512, 560, 1200, 1316, 4000,
+        ] {
+            let (nonce, aad, plain) = (rng.bytes::<12>(), rng.vec(24), rng.vec(len));
+            let mut buf = plain.clone();
+            let mut tag = [0u8; 16];
+            let left = stack.after(|| tag = key.seal_in_place(nonce, &aad, &mut buf));
+            assert_eq!(found(left, &secrets), [""; 0], "after sealing {len} bytes");
+
+            let mut bad_tag = tag;
+            bad_tag[len % 16] ^= 1;
+            let mut opened = true;
+            let left = stack.after(|| opened = key.open_in_place(nonce, &aad, &mut buf, &bad_tag));
+            assert_eq!(found(left, &secrets), [""; 0], "after refusing {len} bytes");
+            assert!(!opened);
+            let left = stack.after(|| opened = key.open_in_place(nonce, &aad, &mut buf, &tag));
+            assert_eq!(found(left, &secrets), [""; 0], "after opening {len} bytes");
+            assert!(opened && buf == plain);
         }
     }
 }

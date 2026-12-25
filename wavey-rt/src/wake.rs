@@ -56,7 +56,9 @@
 
 use mio::Waker;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::sync::Arc;
+use wavey_rt_mio::queue;
 
 /// Keeps a value on cache lines of its own (two lines: adjacent-line
 /// prefetchers pull the neighbour in as well).
@@ -101,6 +103,22 @@ impl WakeGate {
             self.wakes.fetch_add(1, Ordering::Relaxed);
             let _ = self.waker.wake();
         }
+    }
+
+    /// Producer side: puts `item` into the I/O thread's queue and tells the
+    /// thread. `Ok(false)`: the thread ended just now. It may not have seen
+    /// the item, which then lies in the queue for good, so nobody must wait
+    /// for an answer to it. An `item` that was refused comes back.
+    #[inline]
+    pub(crate) fn send<T>(
+        &self,
+        queue: &queue::Sender<T>,
+        item: T,
+    ) -> Result<bool, TrySendError<T>> {
+        queue.try_send(item)?;
+        // (With the fence that `is_closed` asks for.)
+        self.notify();
+        Ok(!queue.is_closed())
     }
 
     /// Wakes the I/O thread whatever its state (shutdown).

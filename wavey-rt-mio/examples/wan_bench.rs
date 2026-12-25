@@ -14,7 +14,8 @@
 //! * `--io epoll` (and every other system): `recvmmsg(64)` / `sendmmsg(64)` /
 //!   `sendmsg` + `UDP_SEGMENT` control message on Linux, one call per
 //!   datagram elsewhere, with a single-syscall wait ([`wavey_rt_mio::Waiter`])
-//!   whose readiness report decides whether a socket is read at all.
+//!   whose readiness report decides whether a socket is read at all. GSO
+//!   trains arrive whole (`UDP_GRO`, Linux 5.0+) unless `--gro 0` is given.
 //! * `--io auto` (default): the ring when [`wavey_rt_mio::uring::probe`] says
 //!   it works here, else the epoll path. The choice is printed on stderr; the
 //!   JSON line on stdout is the same for both. Without `--io`, the
@@ -34,6 +35,8 @@ use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
     DEFAULT_MTU_PAYLOAD as MTU,
 };
+#[cfg(target_os = "linux")]
+use wavey_rt_mio::RecvBatch;
 use wavey_rt_mio::Waiter;
 
 const BUF_BYTES: usize = 32 * 1024 * 1024;
@@ -352,89 +355,6 @@ fn recv_failure(e: &io::Error) -> RecvFailure {
 #[cfg(target_os = "linux")]
 const BATCH: usize = 64;
 
-// Fast Linux recvmmsg(64) batch helper: initializes descriptors once and resets
-// only `0..last_cnt` on subsequent calls, with `msg_name = null` when connected!
-#[cfg(target_os = "linux")]
-struct LinuxBatchRx {
-    bufs: Vec<[u8; DGRAM_CAP]>,
-    iovs: Vec<libc::iovec>,
-    addrs: Vec<libc::sockaddr_in>,
-    msgs: Vec<libc::mmsghdr>,
-    last_cnt: usize,
-    last_connected: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxBatchRx {
-    fn new() -> Self {
-        // SAFETY (all three): all-zero is a valid value of these plain C structs.
-        Self {
-            bufs: vec![[0u8; DGRAM_CAP]; BATCH],
-            iovs: vec![unsafe { std::mem::zeroed() }; BATCH],
-            addrs: vec![unsafe { std::mem::zeroed() }; BATCH],
-            msgs: vec![unsafe { std::mem::zeroed() }; BATCH],
-            last_cnt: BATCH,
-            last_connected: false,
-        }
-    }
-
-    /// One `recvmmsg`: the number of datagrams now in `bufs[..n]` (lengths
-    /// in `msgs[i].msg_len`), at least one.
-    fn recv(&mut self, fd: libc::c_int, connected: bool) -> io::Result<usize> {
-        let reset_n = if connected != self.last_connected {
-            self.last_connected = connected;
-            BATCH
-        } else {
-            self.last_cnt
-        };
-        for i in 0..reset_n {
-            self.iovs[i].iov_base = self.bufs[i].as_mut_ptr() as *mut libc::c_void;
-            self.iovs[i].iov_len = DGRAM_CAP;
-            if connected {
-                self.msgs[i].msg_hdr.msg_name = std::ptr::null_mut();
-                self.msgs[i].msg_hdr.msg_namelen = 0;
-            } else {
-                self.msgs[i].msg_hdr.msg_name =
-                    &mut self.addrs[i] as *mut libc::sockaddr_in as *mut libc::c_void;
-                self.msgs[i].msg_hdr.msg_namelen =
-                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            }
-            self.msgs[i].msg_hdr.msg_iov = &mut self.iovs[i];
-            self.msgs[i].msg_hdr.msg_iovlen = 1;
-            self.msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
-            self.msgs[i].msg_hdr.msg_controllen = 0;
-            self.msgs[i].msg_hdr.msg_flags = 0;
-            self.msgs[i].msg_len = 0;
-        }
-        // SAFETY: `msgs` holds BATCH headers whose iovecs and name slots
-        // point into `bufs` and `addrs`, which live as long as `self`.
-        let n = unsafe {
-            libc::recvmmsg(
-                fd,
-                self.msgs.as_mut_ptr(),
-                BATCH as libc::c_uint,
-                libc::MSG_DONTWAIT,
-                std::ptr::null_mut(),
-            )
-        };
-        if n <= 0 {
-            // Read first: nothing below may touch errno.
-            let e = io::Error::last_os_error();
-            self.last_cnt = 0;
-            return Err(e);
-        }
-        self.last_cnt = n as usize;
-        Ok(n as usize)
-    }
-
-    #[inline]
-    fn peer(&self, i: usize) -> SocketAddr {
-        let sa = self.addrs[i];
-        let ip = std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
-        SocketAddr::from((ip, u16::from_be(sa.sin_port)))
-    }
-}
-
 #[cfg(target_os = "linux")]
 struct LinuxBatchTx {
     bufs: Vec<[u8; DGRAM_CAP]>,
@@ -542,7 +462,10 @@ struct PollIo {
     waiter: Waiter,
     socks: Vec<PollSock>,
     #[cfg(target_os = "linux")]
-    rx: LinuxBatchRx,
+    rx: Box<RecvBatch>,
+    /// Take GSO trains from the kernel whole (`--gro`).
+    #[cfg(target_os = "linux")]
+    gro: bool,
     #[cfg(target_os = "linux")]
     tx: LinuxBatchTx,
     /// Socket of the datagrams waiting in `tx`.
@@ -563,7 +486,9 @@ impl PollIo {
             waiter: Waiter::new(16),
             socks: Vec::new(),
             #[cfg(target_os = "linux")]
-            rx: LinuxBatchRx::new(),
+            rx: Box::new(RecvBatch::new()),
+            #[cfg(target_os = "linux")]
+            gro: want_gro(),
             #[cfg(target_os = "linux")]
             tx: LinuxBatchTx::new(),
             #[cfg(target_os = "linux")]
@@ -633,6 +558,10 @@ impl Io for PollIo {
 
     fn add(&mut self, mut sock: mio::net::UdpSocket, connected: bool) -> usize {
         let tok = self.socks.len();
+        #[cfg(target_os = "linux")]
+        if self.gro {
+            self.rx.enable_gro(&sock);
+        }
         self.poll
             .registry()
             .register(&mut sock, Token(tok), Interest::READABLE)
@@ -659,10 +588,8 @@ impl Io for PollIo {
             let mut errors = 0usize;
             #[cfg(target_os = "linux")]
             {
-                use std::os::fd::AsRawFd;
-                let fd = self.socks[i].sock.as_raw_fd();
                 loop {
-                    let n = match self.rx.recv(fd, connected) {
+                    let n = match self.rx.fill(&self.socks[i].sock) {
                         Ok(n) => n,
                         Err(e) => {
                             if self.recv_failed(i, &e, &mut errors) {
@@ -675,16 +602,19 @@ impl Io for PollIo {
                     // handed the batch over: not before any arrival in it.
                     let ts = if restamp { Instant::now() } else { now };
                     for j in 0..n {
-                        let peer = if connected { None } else { Some(self.rx.peer(j)) };
-                        let len = self.rx.msgs[j].msg_len as usize;
-                        f(ts, i, peer, &mut self.rx.bufs[j][..len]);
+                        if let Some((peer, d)) = self.rx.item_mut(j) {
+                            f(ts, i, (!connected).then_some(peer), d);
+                        }
                     }
                     total += n;
-                    if n < BATCH {
+                    if self.rx.drained() {
+                        self.rx.trim();
                         self.socks[i].ready = false;
                         break;
                     }
-                    if total >= max {
+                    // The batch serves every socket: hand out all of a read
+                    // before the next one.
+                    if total >= max && !self.rx.holds_more() {
                         break;
                     }
                 }
@@ -1160,6 +1090,14 @@ enum AnyIo {
     Poll(Box<PollIo>),
     #[cfg(target_os = "linux")]
     Uring(Box<UringIo>),
+}
+
+/// `--gro 0` turns `UDP_GRO` off on the epoll datapath (default: on where
+/// the kernel has it).
+#[cfg(target_os = "linux")]
+fn want_gro() -> bool {
+    let args: Vec<String> = env::args().collect();
+    arg_u64(&args, "--gro", 1) != 0
 }
 
 fn make_io(kind: IoKind) -> AnyIo {

@@ -50,13 +50,7 @@ fn main() {
                 ),
                 ("use std::sync::Arc;", "use crate::sync::Arc;"),
                 ("use mio::Waker;", "use crate::sync::Waker;"),
-            ],
-        ),
-        (
-            "wavey-rt/src/reply.rs",
-            &[
-                ("use std::sync::{Arc, Mutex", "use crate::sync::{Arc, Mutex"),
-                ("use std::thread::", "use crate::thread::"),
+                ("use wavey_rt_mio::queue;", "use crate::queue;"),
             ],
         ),
     ] {

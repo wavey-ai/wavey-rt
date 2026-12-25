@@ -177,6 +177,11 @@ pub struct Receiver<T> {
 }
 
 impl<T> Receiver<T> {
+    /// Messages the queue holds at most.
+    pub fn capacity(&self) -> usize {
+        self.shared.slots.len()
+    }
+
     /// The next message; `None` when there is none, or when its sender has
     /// not finished writing it (and has therefore yet to tell this thread).
     /// Never waits.

@@ -1638,7 +1638,11 @@ impl Completions<'_> {
                     if let Some(w) = &rx.wake {
                         // Cleared before the caller looks at its queues, so
                         // a waker that finds `pending` set was seen.
-                        w.pending.store(false, Ordering::Release);
+                        // A swap, not a store: a store may stay in this
+                        // core's store buffer while the caller reads its
+                        // queue. A producer in between would queue work,
+                        // find a wake pending and write nothing.
+                        w.pending.swap(false, Ordering::AcqRel);
                     }
                     return Some(Event::Wake);
                 }

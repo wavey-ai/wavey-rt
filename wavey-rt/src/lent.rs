@@ -7,65 +7,132 @@
 //! the application side keeps a handle to each payload it hands over and
 //! lets go of it, in a later send, once the I/O thread's handles are gone:
 //! the last handle, and with it the memory, is an application thread's.
+//!
+//! # How much memory that is
+//!
+//! There is no limit to how much is kept, because a limit would be reached
+//! when the I/O side holds the most, and from then on it would free payloads
+//! itself. None is needed: a handle to a payload that the I/O thread still
+//! holds costs nothing (the command budget and the sessions' send windows
+//! bound those), so what counts is the payloads it has finished with and
+//! nobody has collected. A send adds one payload and first looks at the
+//! [`LOOKS`] of about the same size that were looked at longest ago. While
+//! at most `n` of that size are under way, one round through what is kept
+//! leaves those `n` and the ones added during the round, which are half as
+//! many as there were; so there are never more than about `2.5 n`, and when
+//! payloads finish in the order they were sent no more than `n + 1` of them
+//! are finished ones. In bytes that is the same give or take the factor of
+//! four within a [class](class_of). Without the classes a few thousand
+//! small payloads that one silent peer holds up would hide the large ones
+//! that all others have acknowledged.
+//!
+//! What was under way when the application stopped sending stays until it
+//! sends again, or calls [`collect`](Lent::collect).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use wavey_rt_core::SharedPayload;
 
 /// Shelves are taken with `try_lock`, the first free one each time. A
 /// thread stopped with one in its hands holds nobody up, and with fewer
 /// sending threads than this at once each finds a free one.
 const SHELVES: usize = 32;
-/// Most bytes kept, counting [`OVERHEAD`] per payload. What exceeds this is
-/// not kept: the I/O thread frees it. As much as a shard's command queue may
-/// hold ([`MAX_QUEUED_BYTES`](crate::MAX_QUEUED_BYTES)).
-const MAX_BYTES: usize = crate::MAX_QUEUED_BYTES;
-const OVERHEAD: usize = 64;
+const CLASSES: usize = 8;
 /// Payloads looked at per send: more than one, so that a shelf empties
 /// faster than it fills.
 const LOOKS: usize = 2;
 
 type Finished = [Option<SharedPayload>; LOOKS];
 
+/// Under 4 KiB, under 16 KiB and so on, up to 16 MiB and more.
+fn class_of(bytes: usize) -> usize {
+    let class = (bytes | 1).ilog2().saturating_sub(10) / 2;
+    (class as usize).min(CLASSES - 1)
+}
+
+#[derive(Default)]
+struct Shelf {
+    /// Those looked at longest ago first.
+    classes: [VecDeque<SharedPayload>; CLASSES],
+    /// Payloads in all classes.
+    len: usize,
+    /// The class [`collect_next`](Self::collect_next) begins with.
+    next: usize,
+}
+
+impl Shelf {
+    /// Looks at the next payloads of `class` and takes out the finished.
+    #[inline]
+    fn collect(&mut self, class: usize) -> Finished {
+        let kept = &mut self.classes[class];
+        let finished = std::array::from_fn(|_| {
+            let oldest = kept.pop_front()?;
+            if oldest.handle_count() > 1 {
+                // Not finished; it must not hide the ones behind it.
+                kept.push_back(oldest);
+                return None;
+            }
+            Some(oldest)
+        });
+        self.len -= finished.iter().flatten().count();
+        finished
+    }
+
+    /// The same in the classes that have something, in turn.
+    fn collect_next(&mut self) -> Finished {
+        for class in (self.next..self.next + CLASSES).map(|c| c % CLASSES) {
+            if !self.classes[class].is_empty() {
+                self.next = class + 1;
+                return self.collect(class);
+            }
+        }
+        Finished::default()
+    }
+}
+
 /// The handles that the application side keeps. No I/O thread touches it.
 #[derive(Default)]
 pub(crate) struct Lent {
-    /// The longest kept first.
-    shelves: [Mutex<VecDeque<SharedPayload>>; SHELVES],
+    shelves: [Mutex<Shelf>; SHELVES],
     /// No shelf after this one has anything. Changed with the lock of the
     /// shelf concerned held.
     last: AtomicUsize,
-    bytes: AtomicUsize,
+    unkept: AtomicU64,
 }
 
 impl Lent {
-    /// Keeps a handle to `payload`, which is about to go to the I/O thread,
-    /// and frees some of those that the I/O thread has finished with.
-    pub(crate) fn keep(&self, payload: &SharedPayload) {
+    /// Keeps a handle to `payload`, which occupies `bytes` and is about to
+    /// go to the I/O thread, and frees some of those that the I/O thread has
+    /// finished with. Once per payload: two handles kept would each take the
+    /// other for the I/O thread's.
+    pub(crate) fn keep(&self, payload: &SharedPayload, bytes: usize) {
         let free = |i: usize| Some((i, self.shelves[i].try_lock().ok()?));
         let Some((at, mut shelf)) = (0..SHELVES).find_map(free) else {
+            self.unkept.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let finished = self.take_back(&mut shelf);
-        let size = payload.len() + OVERHEAD;
-        if self.bytes.load(Ordering::Relaxed) + size <= MAX_BYTES {
-            self.bytes.fetch_add(size, Ordering::Relaxed);
-            shelf.push_back(payload.clone());
-            if at > self.last.load(Ordering::Relaxed) {
-                self.last.fetch_max(at, Ordering::Relaxed);
-            }
+        let class = class_of(bytes);
+        let finished = shelf.collect(class);
+        let others = match shelf.len == shelf.classes[class].len() {
+            true => Finished::default(),
+            false => shelf.collect_next(),
+        };
+        shelf.classes[class].push_back(payload.clone());
+        shelf.len += 1;
+        if at > self.last.load(Ordering::Relaxed) {
+            self.last.fetch_max(at, Ordering::Relaxed);
         }
         // Freed with the shelf open to others again.
         drop(shelf);
-        drop(finished);
+        drop((finished, others));
 
         // What several threads at once have left on later shelves.
         let last = self.last.load(Ordering::Relaxed);
         if last != 0 {
             if let Ok(mut shelf) = self.shelves[last].try_lock() {
-                let finished = self.take_back(&mut shelf);
-                if shelf.is_empty() {
+                let finished = shelf.collect_next();
+                if shelf.len == 0 {
                     let _ = self.last.compare_exchange(
                         last,
                         last - 1,
@@ -79,17 +146,28 @@ impl Lent {
         }
     }
 
-    fn take_back(&self, shelf: &mut MutexGuard<'_, VecDeque<SharedPayload>>) -> Finished {
-        std::array::from_fn(|_| {
-            let oldest = shelf.pop_front()?;
-            if oldest.handle_count() > 1 {
-                // Not finished; it must not hide the ones behind it.
-                shelf.push_back(oldest);
-                return None;
+    /// Frees everything the I/O thread has finished with; returns the
+    /// number of payloads. (What is on a shelf in other hands stays.)
+    pub(crate) fn collect(&self) -> usize {
+        let mut freed = 0;
+        for shelf in &self.shelves {
+            let Ok(mut shelf) = shelf.try_lock() else {
+                continue;
+            };
+            let before = shelf.len;
+            for class in &mut shelf.classes {
+                class.retain(|payload| payload.handle_count() > 1);
             }
-            self.bytes.fetch_sub(oldest.len() + OVERHEAD, Ordering::Relaxed);
-            Some(oldest)
-        })
+            shelf.len = shelf.classes.iter().map(VecDeque::len).sum();
+            freed += before - shelf.len;
+        }
+        freed
+    }
+
+    /// Payloads that found every shelf in other hands. The I/O thread frees
+    /// those, and may wait for an application thread when it does.
+    pub(crate) fn unkept(&self) -> u64 {
+        self.unkept.load(Ordering::Relaxed)
     }
 }
 
@@ -102,17 +180,20 @@ mod tests {
         SharedPayload::from_vec(vec![1; len])
     }
 
+    fn keep(lent: &Lent, payload: &SharedPayload) {
+        lent.keep(payload, payload.len());
+    }
+
     /// Payloads kept, after a check of the books.
     fn kept(lent: &Lent) -> usize {
         let last = lent.last.load(Ordering::Relaxed);
-        let (mut n, mut bytes) = (0, 0);
+        let mut n = 0;
         for (i, shelf) in lent.shelves.iter().enumerate() {
             let shelf = shelf.lock().unwrap();
-            assert!(i <= last || shelf.is_empty(), "shelf {i} is forgotten");
-            n += shelf.len();
-            bytes += shelf.iter().map(|p| p.len() + OVERHEAD).sum::<usize>();
+            assert!(i <= last || shelf.len == 0, "shelf {i} is forgotten");
+            assert_eq!(shelf.len, shelf.classes.iter().map(|c| c.len()).sum::<usize>());
+            n += shelf.len;
         }
-        assert_eq!(bytes, lent.bytes.load(Ordering::Relaxed));
         n
     }
 
@@ -121,32 +202,66 @@ mod tests {
         let lent = Lent::default();
         let bytes: Arc<[u8]> = vec![7u8; 100].into();
         let io = SharedPayload::from_arc(bytes.clone());
-        lent.keep(&io);
+        keep(&lent, &io);
         // Many more sends, each finished with at once.
         for _ in 0..100 {
-            lent.keep(&payload(10));
+            keep(&lent, &payload(10));
         }
         assert_eq!(io.handle_count(), 2, "still kept");
         assert_eq!(kept(&lent), 2, "it and the latest");
         drop(io);
         assert_eq!(Arc::strong_count(&bytes), 2, "the I/O side was not the last");
-        lent.keep(&payload(10));
+        keep(&lent, &payload(10));
         assert_eq!(Arc::strong_count(&bytes), 1, "freed by the next send");
         assert_eq!(kept(&lent), 1);
     }
 
+    /// However much the I/O side holds, it never has the last handle; and
+    /// all of it is freed by as many sends.
     #[test]
-    fn what_is_kept_is_bounded() {
+    fn there_is_no_amount_from_which_payloads_are_not_kept() {
         let lent = Lent::default();
-        let large: Vec<_> = (0..12).map(|_| payload(MAX_BYTES / 10)).collect();
-        large.iter().for_each(|p| lent.keep(p));
-        assert_eq!(kept(&lent), 9);
-        assert_eq!(large.iter().filter(|p| p.handle_count() == 1).count(), 3);
-        drop(large);
-        for _ in 0..10 {
-            lent.keep(&payload(0));
+        let n = if cfg!(miri) { 40 } else { 4_000 };
+        let io: Vec<_> = (0..n).map(|i| payload(i * 50)).collect();
+        for p in &io {
+            // (100 MiB each, were it so.)
+            lent.keep(p, p.len() + 100 * (1 << 20));
+        }
+        assert!(io.iter().all(|p| p.handle_count() == 2));
+        assert_eq!((kept(&lent), lent.unkept()), (n, 0));
+        drop(io);
+        for _ in 0..n {
+            keep(&lent, &payload(0));
         }
         assert_eq!(kept(&lent), 1);
+    }
+
+    /// The I/O side holds `held` small payloads for a peer that does not
+    /// acknowledge, and a few large ones that come and go. The small ones
+    /// do not hide the large ones that are finished.
+    #[test]
+    fn what_is_finished_is_bounded_by_what_is_under_way() {
+        let lent = Lent::default();
+        let (held, sends) = if cfg!(miri) { (50, 60) } else { (5_000, 3_000) };
+        let silent: Vec<_> = (0..held).map(|_| payload(1_300)).collect();
+        silent.iter().for_each(|p| keep(&lent, p));
+        const UNDER_WAY: usize = 6;
+        let mut io = VecDeque::new();
+        for _ in 0..sends {
+            let p = payload(100_000);
+            keep(&lent, &p);
+            io.push_back(p);
+            if io.len() > UNDER_WAY {
+                io.pop_front();
+            }
+            let finished = kept(&lent) - held - io.len();
+            assert!(finished <= UNDER_WAY + 1, "{finished} not collected");
+        }
+        assert!(silent.iter().all(|p| p.handle_count() == 2));
+        // The application pauses: it can ask.
+        drop((io, silent));
+        assert!(lent.collect() >= held + UNDER_WAY);
+        assert_eq!(kept(&lent), 0);
     }
 
     #[test]
@@ -154,15 +269,16 @@ mod tests {
         let lent = Lent::default();
         let mut held: Vec<_> = lent.shelves.iter().map(|s| s.lock().unwrap()).collect();
         let one = payload(1);
-        lent.keep(&one);
-        assert_eq!(one.handle_count(), 1, "none is free: not kept");
+        keep(&lent, &one);
+        assert_eq!((one.handle_count(), lent.unkept()), (1, 1), "none is free: not kept");
+        assert_eq!(lent.collect(), 0);
         held.pop();
-        lent.keep(&one);
-        assert_eq!(one.handle_count(), 2, "the free shelf was found");
+        keep(&lent, &one);
+        assert_eq!((one.handle_count(), lent.unkept()), (2, 1), "the free shelf was found");
         drop((held, one));
         // One thread alone empties the later shelves too.
         for _ in 0..2 * SHELVES {
-            lent.keep(&payload(1));
+            keep(&lent, &payload(1));
         }
         assert_eq!(kept(&lent), 1);
         assert_eq!(lent.last.load(Ordering::Relaxed), 0);
@@ -177,8 +293,9 @@ mod tests {
                 s.spawn(|| {
                     let mut out = VecDeque::new();
                     for i in 0..each {
-                        let p = payload(i % 50);
-                        lent.keep(&p);
+                        // Of three classes.
+                        let p = payload((i % 50) * 400);
+                        keep(&lent, &p);
                         assert_eq!(p.handle_count(), 2, "a free shelf was not found");
                         out.push_back(p);
                         if out.len() > 20 {
@@ -188,8 +305,9 @@ mod tests {
                 });
             }
         });
+        assert_eq!(lent.unkept(), 0);
         for _ in 0..8 * 25 * SHELVES {
-            lent.keep(&payload(1));
+            keep(&lent, &payload(1));
         }
         assert_eq!(kept(&lent), 1);
     }

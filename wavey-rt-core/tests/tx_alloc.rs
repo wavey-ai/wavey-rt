@@ -47,7 +47,13 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOC: Counting = Counting;
 
 /// `(allocator calls, bytes requested)` made by `f` on this thread.
+///
+/// The GF(256) level is resolved first. The first session of a process does
+/// that, once, and with `WAVEY_RT_GF256` set the standard library hands the
+/// variable's value over in a fresh `String`: a cost of the process, which
+/// would otherwise be charged to whichever test happens to run first.
 fn counted<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let _ = wavey_rt_core::gf256::level();
     let (c0, b0) = (CALLS.with(Cell::get), BYTES.with(Cell::get));
     let r = f();
     (r, CALLS.with(Cell::get) - c0, BYTES.with(Cell::get) - b0)
