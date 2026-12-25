@@ -1288,7 +1288,7 @@ mod linux {
         }
     }
 
-    fn addr_to_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    pub(crate) fn addr_to_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
         let mut st: MaybeUninit<libc::sockaddr_storage> = MaybeUninit::zeroed();
         match addr {
             SocketAddr::V4(v4) => {
@@ -1330,6 +1330,8 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::addr_to_storage;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{RecvBatch, Sender};
 
