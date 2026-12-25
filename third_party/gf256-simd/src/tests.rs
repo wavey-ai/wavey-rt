@@ -771,6 +771,25 @@ fn a_level_set_during_detection_wins() {
     }
 }
 
+/// A level missing from [`Level::ALL`] would be left out of every test that
+/// runs all levels, and could not be named.
+#[test]
+fn every_level_is_listed_once() {
+    // A new level does not compile until it has a place in this chain.
+    let next = |l: &Level| match l {
+        Level::Scalar => Some(Level::Neon),
+        Level::Neon => Some(Level::NeonClmul),
+        Level::NeonClmul => Some(Level::Ssse3),
+        Level::Ssse3 => Some(Level::Avx2),
+        Level::Avx2 => Some(Level::Gfni),
+        Level::Gfni => Some(Level::GfniVl),
+        Level::GfniVl => Some(Level::Gfni512),
+        Level::Gfni512 => None,
+    };
+    let chain: Vec<Level> = core::iter::successors(Some(Level::Scalar), next).collect();
+    assert_eq!(chain, Level::ALL);
+}
+
 #[test]
 fn level_names_and_detection() {
     for &lv in Level::ALL {

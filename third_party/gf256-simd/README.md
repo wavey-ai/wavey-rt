@@ -33,8 +33,12 @@ Look elsewhere if
   uses table lookups, so timing depends on the values;
 - you compute **several parity rows from the same data**, as a block
   Reed-Solomon encoder does. No kernel here keeps more than one output row in
-  registers; `rusty_erasure`, `fgf`, `tape-reed-solomon`, `reed-solomon-turbo`
-  and ISA-L have such kernels and do better (see below);
+  registers. Others do, and need fewer instructions in eight of the nine 4-row
+  lines below. Which one needs the fewest depends on the CPU and the length:
+  `rusty_erasure` on the 7713, and on the M4 up to 1,316 bytes;
+  `rustfs-erasure-codec` on the M4 at 65,536 bytes; ISA-L on the 9845 at 188
+  bytes and `fgf` at 65,536. `fgf` is a poor choice elsewhere: 1.4 to 23 times
+  the instructions of this crate in the other eight lines;
 - you mostly multiply **single long sources**: there other crates are level with
   this one or ahead of it (see below);
 - you need WebAssembly SIMD, SVE, POWER or RISC-V vectors, which get the portable
@@ -124,16 +128,17 @@ So, in instructions:
 - **four output rows**: others need up to 46% fewer. Only for 1,316 bytes on the
   9845 is this crate level with them.
 
-8 and 32 sources were measured too and fit the first line. All counts are in
-[`compare/results`](compare/results). Those files also hold core cycles, but from
-machines that others were using, so they are no result. As far as they go, on the
-two EPYCs, they are less kind to this crate than the instructions: for four rows
-the best of the others took 1.2 to 2.7 times fewer cycles, and for one row it was
-ahead by more than 2% in 19 of 72 cases (18 shapes, two machines, two runs each)
-and behind by more than 2% in 38.
+8 and 32 sources were measured too and fit the first line. All counts are in the
+folder `compare/results` of the crate's repository; the packaged crate, and the
+copies other repositories keep, come without the folder `compare`. Those files
+also hold core cycles, but from machines that others were using, so they are no
+result. As far as they go, on the two EPYCs, they are less kind to this crate than
+the instructions: for four rows the best of the others took 1.2 to 2.7 times fewer
+cycles, and for one row it was ahead by more than 2% in 19 of 72 cases (18 shapes,
+two machines, two runs each) and behind by more than 2% in 38.
 
-Versions, options and the check each contender had to pass first are in
-[`compare`](compare); run it with
+Versions, options and the check each contender had to pass first are in `compare`
+too. To run it:
 
 ```text
 cd compare && cargo run --release -- --json out.json
@@ -173,7 +178,7 @@ start-up if the latency of the first real call matters.
   length up to 1472 bytes, with the buffers touching an inaccessible page;
 - on request (`cargo test --release -- --ignored`), every coefficient, length
   and source alignment: 24 million cases for each of three kernels and each level;
-- under Miri on x86-64, every level there with the 24 tests that are short enough
+- under Miri on x86-64, every level there with the 25 tests that are short enough
   for it; nine long ones are not. The `neon-clmul` kernel cannot be: Miri does
   not implement its multiply instruction;
 - no allocation, and first use racing with level changes on several threads;

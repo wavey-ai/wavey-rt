@@ -30,6 +30,10 @@ if [ $# -eq 2 ]; then
     of_commit "$commit" > "$list"
 fi
 
+if [ -L "$copy" ]; then
+    echo "third_party/$copy is a link, not a copy" >&2
+    exit 1
+fi
 commit=$(sed -n 's/^commit //p' "$list")
 tmp=$(mktemp)
 names=$(mktemp)
@@ -42,6 +46,7 @@ trap 'rm -f "$tmp" "$names"' EXIT
         while read -r hash file; do
             mode=100644
             [ ! -x "$file" ] || mode=100755
+            [ ! -L "$file" ] || mode=120000
             printf '%s blob %s\t%s\n' "$mode" "$hash" "$file"
         done) | sort -k 4
 } > "$tmp"

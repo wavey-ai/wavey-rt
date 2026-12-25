@@ -21,7 +21,9 @@ aes-gcm = "0.11"
 fips204 = "0.5"
 fips205 = "0.5"
 # The FEC kernels: an exact copy of another repository, see
-# scripts/gf256_simd_copy.sh.
+# scripts/gf256_simd_copy.sh. Cargo leaves out the path when it packages this
+# crate, so gf256-simd has to be on crates.io before the next release of this
+# crate, and of wavey-rt-mio and wavey-rt if they need that release.
 gf256-simd = { version = "0.1.0", path = "../third_party/gf256-simd" }
 getrandom = "0.2"
 # ML-KEM-768 (FIPS 203): formally verified, AVX2 / NEON selected at run time.

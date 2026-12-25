@@ -12,10 +12,19 @@ Different from that module:
 - `xor_slice`, and `mul_add` with coefficient 1, use a kernel of the active
   level from 128 bytes on instead of a 16-byte loop, and need no loop over
   single bytes
-- counted in instructions through wavey-rt-core against e10c8b7, at 38 lengths
-  from 0 to 1472 bytes: nothing above it but these two XORs at short lengths,
-  `xor_slice` at 0, 33 and 48 bytes by 1 to 3, `mul_add` with coefficient 1 at
-  ten lengths from 1 to 96 bytes by 1 to 9
+- instructions against e10c8b7, counted through wavey-rt-core on Zen 3 and Zen 5
+  with thin LTO, as wavey-rt builds. Not more than there, except:
+  - these two XORs at short lengths, of 38 from 0 to 1472 bytes: `xor_slice` at 0,
+    33 and 48 bytes by 1 to 3, `mul_add` with coefficient 1 at ten lengths from 1
+    to 96 bytes by 1 to 9
+  - `mul_sum_copy` and `mul_sum_add` called directly with 5 to 8 sources that all
+    have the length of `dst`, by up to 7 (0.3% at 1316 bytes on Zen 3, 1.1% on
+    Zen 5); no other number of sources up to 64, at seven lengths from 1 to 1472
+- without LTO, wavey-rt's `encode_repair` and its recovery of one lost packet take
+  up to 4 instructions more per source than at e10c8b7 (2.1% at most), or about 2
+  fewer, depending on the closure they are compiled with: the compiler now expands
+  `mul_sum_copy` in them, and the loop that collects the sources may run out of
+  registers. Out of line, that function costs 11 to 20 more per call instead
 - the environment variable `WAVEY_RT_GF256` is gone; use `set_level`
 - `mul_add_4` and `mul_copy_4` are gone; use `mul_sum_add` and `mul_sum_copy`
 - `Level` is `#[non_exhaustive]` and `Level::ALL` a slice, so that a level can be

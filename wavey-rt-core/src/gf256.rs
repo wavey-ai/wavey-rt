@@ -79,3 +79,48 @@ pub fn mul_copy_4(
     let len = s.iter().fold(dst.len(), |l, s| l.min(s.len()));
     mul_sum_copy(&mut dst[..len], &s, &[c0, c1, c2, c3]);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both functions against sums made with [`mul`], at every length around a
+    /// vector, with four different coefficients, and with each of the five
+    /// slices in turn being the shortest.
+    #[test]
+    fn four_sources_match_reference() {
+        const C: [u8; 4] = [7, 131, 1, 254];
+        const PAST: usize = 5;
+        let bytes = |k: usize| -> Vec<u8> {
+            (0..200)
+                .map(|i| (i * [37, 19, 41, 97, 53][k] + 11 * k + (i >> 3)) as u8)
+                .collect()
+        };
+        let src: [Vec<u8>; 4] = core::array::from_fn(bytes);
+        let old = bytes(4);
+        for len in (0..=130).chain([188]) {
+            for shortest in 0..5 {
+                let s: [&[u8]; 4] =
+                    core::array::from_fn(|k| &src[k][..len + if k == shortest { 0 } else { PAST }]);
+                let end = len + if shortest == 4 { 0 } else { PAST };
+                let want = |add: bool| -> Vec<u8> {
+                    let mut d = old[..end].to_vec();
+                    for i in 0..len {
+                        let sum = (0..4).fold(0, |x, k| x ^ mul(src[k][i], C[k]));
+                        d[i] = sum ^ if add { old[i] } else { 0 };
+                    }
+                    d
+                };
+                let what = format!("len {len}, shortest {shortest}");
+
+                let mut d = old[..end].to_vec();
+                mul_add_4(&mut d, s[0], C[0], s[1], C[1], s[2], C[2], s[3], C[3]);
+                assert_eq!(d, want(true), "mul_add_4, {what}");
+
+                let mut d = old[..end].to_vec();
+                mul_copy_4(&mut d, s[0], C[0], s[1], C[1], s[2], C[2], s[3], C[3]);
+                assert_eq!(d, want(false), "mul_copy_4, {what}");
+            }
+        }
+    }
+}
