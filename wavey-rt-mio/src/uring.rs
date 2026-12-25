@@ -41,6 +41,11 @@
 //!   one submit: payloads, addresses and `msghdr`/`iovec`/`cmsg` slots live
 //!   in a fixed arena and a fixed slot pool that are reused after each
 //!   submit. Nothing is allocated per send.
+//! * **Many sends**: two or more to named peers that wait together leave in
+//!   one `sendmmsg` before the enter, because a request costs the kernel more
+//!   than a further message of that call does
+//!   ([`Ring::set_send_batches`]). So does a single one where nothing waits.
+//!   What it refuses goes through the ring.
 //! * **GSO refused**: a train the kernel will not send as GSO (`EMSGSIZE`
 //!   for a path MTU below the segment size, `EINVAL`, `EIO`) is queued
 //!   again as plain datagrams before its submit returns, while its bytes
@@ -185,6 +190,7 @@
 //! is_send::<wavey_rt_mio::uring::Waker>();
 //! ```
 
+mod kept;
 mod many;
 mod quiet;
 mod sys;
@@ -385,9 +391,10 @@ pub struct Config {
     /// instead of holding a duplicate descriptor per socket. Off by
     /// default, for two measured reasons. It did not make sends faster
     /// (`uring_udp_bench micro`: within noise at 1, 8 and 32 sends per
-    /// syscall). And before Linux 6.13 a file removed from the fixed table
-    /// is only released when every request that was in flight at that
-    /// moment has ended, which with multishot receives armed on other
+    /// syscall), and it rules out [`Ring::set_send_batches`], which does.
+    /// And before Linux 6.13 a file removed from the fixed table is only
+    /// released when every request that was in flight at that moment has
+    /// ended, which with multishot receives armed on other
     /// sockets means "when the ring is dropped": a deregistered socket
     /// keeps its port and buffers until then. Turn it on only for rings
     /// whose sockets live as long as the ring (one socket per shard).
@@ -396,7 +403,7 @@ pub struct Config {
     /// Register the ring fd with the issuer thread (no fd lookup per
     /// `io_uring_enter`). Off by default: three series of
     /// `uring_udp_bench micro` and the fan-out scenario showed no
-    /// difference outside the noise (x86_64 unmeasured), and the
+    /// difference outside the noise (nor did a Zen 5 on Linux 7.3), and the
     /// registration belongs to the thread, which can only give it up
     /// itself: a ring with it that is dropped on another thread stays
     /// alive in the kernel, sockets and all, until its own thread exits,
@@ -604,7 +611,8 @@ pub struct Stats {
     /// `io_uring_enter` calls.
     pub enters: u64,
     /// `io_uring_register` calls and descriptor duplications/closes
-    /// (socket registration; none on the datapath).
+    /// (socket registration; none on the datapath), and the calls that set the
+    /// timer of a deadline which several waits share.
     pub other_syscalls: u64,
     /// Queue entries the kernel has carried out: as requests of the ring, or
     /// as messages of a `sendmmsg` ([`Ring::set_send_batches`]).
@@ -1326,8 +1334,8 @@ struct RxState {
     refused_addrs: VecDeque<SocketAddr>,
     wake: Option<Arc<WakeShared>>,
     wake_armed: bool,
-    /// A timer the ring watches ([`Ring::watch_alarm`]), whether its poll is
-    /// armed, and whether it has gone off since the owner last asked.
+    /// The timer of `kept`, whether its poll is armed, and whether it has
+    /// gone off.
     alarm: Option<RawFd>,
     alarm_armed: bool,
     alarm_rang: bool,
@@ -1959,6 +1967,8 @@ pub struct Ring {
     enters: u64,
     /// See [`Ring::set_send_batches`].
     many: Box<many::Many>,
+    /// See [`Ring::submit_and_wait_until`].
+    kept: kept::Kept,
     /// See [`Ring::submit_and_wait_quiet`].
     quiet: quiet::Quiet,
     quiet_waits: u64,
@@ -2308,6 +2318,7 @@ impl Ring {
             quiet_waits: 0,
             other_syscalls,
             many: many::Many::new(),
+            kept: kept::Kept::default(),
             sqes_consumed: 0,
             arms: 0,
             gso_fallbacks: 0,
@@ -2757,18 +2768,27 @@ impl Ring {
     /// time, in the same single `io_uring_enter`. Before that, a burst of
     /// more than a datagram or two is submitted first and the wait is a
     /// second call for the time that is left.
+    ///
+    /// A deadline that several waits in a row have in common (a loop that
+    /// receives between two ticks) is set once, in a timer that the ring
+    /// keeps, and not anew for each of them.
     pub fn submit_and_wait_until(
         &mut self,
         min_complete: u32,
         deadline: Instant,
     ) -> io::Result<usize> {
-        let left = deadline.saturating_duration_since(Instant::now());
+        self.wait_until(min_complete, deadline)
+    }
+
+    /// [`Ring::submit_and_wait_until`] with a timer for this wait alone.
+    fn wait_timed(&mut self, min: u32, now: Instant, deadline: Instant) -> io::Result<usize> {
+        let left = deadline.saturating_duration_since(now);
         if self.tx.sq_pending() == 0 || left.is_zero() {
-            return self.submit_and_wait(min_complete, Some(left));
+            return self.submit_wait(min, Some(left), 0);
         }
         if let Some(clock) = self.abs_clock {
             let at = Some(clock.mono(deadline));
-            match self.submit_wait(min_complete, at, sys::ENTER_ABS_TIMER) {
+            match self.submit_wait(min, at, sys::ENTER_ABS_TIMER) {
                 // An unknown flag is refused before anything is submitted.
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) && self.live => {
                     self.abs_clock = None;
@@ -2777,19 +2797,19 @@ impl Ring {
             }
         }
         if self.tx.sq_pending() <= LATE_TIMER_SENDS && self.tx.arena_pos <= LATE_TIMER_BYTES {
-            return self.submit_and_wait(min_complete, Some(left));
+            return self.submit_wait(min, Some(left), 0);
         }
         self.submit()?;
-        self.submit_and_wait(
-            min_complete,
-            Some(deadline.saturating_duration_since(Instant::now())),
-        )
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.submit_wait(min, Some(left), 0)
     }
 
     /// Submits everything queued (sends, receive arms, recycled buffers) and
     /// waits for at least `min_complete` completions, at most `timeout`
-    /// (`None`: no limit), in a single `io_uring_enter`. Returns the number
-    /// of completions ready for [`Ring::completions`]; `Ok(0)` on timeout.
+    /// (`None`: no limit), in a single `io_uring_enter`. (Two or more sends to
+    /// named peers go ahead of it in a call of their own, see
+    /// [`Ring::set_send_batches`].) Returns the number of completions ready
+    /// for [`Ring::completions`]; `Ok(0)` on timeout.
     ///
     /// Successful sends produce no completion, so `min_complete == 1` means
     /// "one received datagram, error or wake". Prefer 1: under
@@ -2807,6 +2827,9 @@ impl Ring {
         min_complete: u32,
         timeout: Option<Duration>,
     ) -> io::Result<usize> {
+        if min_complete != 0 {
+            self.forget_deadline();
+        }
         self.submit_wait(min_complete, timeout, 0)
     }
 
@@ -2831,12 +2854,13 @@ impl Ring {
         if self.rx.hk || !self.closing.is_empty() {
             self.housekeeping()?;
         }
+        self.skip_alarm();
         self.rx.publish();
         let mut min = min_complete.min(self.rx.cq_entries);
-        if matches!(timeout, Some(d) if d.is_zero()) {
+        if matches!(timeout, Some(d) if d.is_zero()) || self.alarm_is_over() {
             min = 0;
         }
-        self.send_many();
+        self.send_many(min);
         let to_submit = self.tx.sq_pending();
         if to_submit == 0 {
             let ready = self.rx.refresh_tail();
@@ -2853,6 +2877,7 @@ impl Ring {
         }
         let rc = self.enter_timed(to_submit, min, timeout, timer);
         self.after_enter(rc)?;
+        self.skip_alarm();
         Ok(self.rx.refresh_tail() as usize)
     }
 

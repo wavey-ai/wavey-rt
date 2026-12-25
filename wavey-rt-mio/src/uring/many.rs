@@ -4,9 +4,9 @@
 //! and pays for it with a request: the kernel reads the queue entry, takes
 //! the socket, sets the request up, copies the message header into it and
 //! completes it. A `sendmmsg` has nothing of that to do for its second and
-//! every further message. So the few sends of an ordinary turn go through the
-//! ring, and from [`FROM`] messages on they are handed over together before
-//! the enter. (The commit that added this file has the measurements.)
+//! every further message. So a send that is alone goes through the ring, and
+//! from [`FROM`] messages on they are handed over together before the enter.
+//! (The commit that added this file has the measurements.)
 //!
 //! What the kernel does not take in that call stays queued and goes through
 //! the ring like any other send. Every refusal is therefore reported, tagged
@@ -19,10 +19,9 @@ use std::ptr;
 use super::{sys, Ring, Sqe};
 use crate::os::libc;
 
-/// From so many messages on.
+/// From so many messages on, before a wait.
 const FROM: u32 = 2;
-/// Messages a call: the scratch below is what a core's first cache holds
-/// next to the messages.
+/// Messages a call.
 const CALL: usize = 64;
 
 pub(super) struct Many {
@@ -81,8 +80,9 @@ impl Ring {
     /// (they do by default) rather than as a request each.
     ///
     /// It concerns sends to an address, on sockets held by descriptor
-    /// ([`Config::fixed_files`](super::Config::fixed_files) off), from a few
-    /// messages a submit on. Nothing else can be told from it: they leave in
+    /// ([`Config::fixed_files`](super::Config::fixed_files) off): two or more
+    /// before a wait, and any number where nothing waits, which then takes no
+    /// `io_uring_enter`. Nothing else can be told from it: they leave in
     /// the same order and before anything else that is queued, and one that
     /// fails is reported in the same [`Event`](super::Event). To switch it off
     /// is for measuring, and for a process that may not call `sendmmsg`.
@@ -99,20 +99,23 @@ impl Ring {
     /// Hands the sends at the head of the queue over in as few calls as it
     /// takes, and leaves the rest of the queue to the enter that follows.
     #[inline]
-    pub(super) fn send_many(&mut self) {
+    pub(super) fn send_many(&mut self, min: u32) {
         // (A batch the kernel has taken in part is being watched for refused
         // trains, and so is one that asks whether trains work again.)
-        if self.tx.sq_pending() >= FROM
+        // (Without a wait there is no enter to ride on, and a single send is
+        // cheaper as a call too.)
+        let from = if min == 0 { 1 } else { FROM };
+        if self.tx.sq_pending() >= from
             && self.many.on
             && self.tx.file_flag == 0
             && !self.scan_armed
             && self.tx.probing.is_empty()
         {
-            self.send_many_now();
+            self.send_many_now(from as usize);
         }
     }
 
-    fn send_many_now(&mut self) {
+    fn send_many_now(&mut self, from: usize) {
         let tx = &mut self.tx;
         let pending = tx.sq_pending();
         let (head, mask) = (tx.sq_head, tx.sq_mask);
@@ -139,7 +142,7 @@ impl Ring {
                 n += 1;
             }
             // The last few are not worth a call of their own.
-            if n < FROM as usize {
+            if n < from {
                 break;
             }
             self.many.calls += 1;
@@ -170,9 +173,9 @@ impl Ring {
             // SAFETY: both indices are masked into the entry array; the
             // kernel has not been told of either.
             unsafe {
-                let from = sqes.add((head.wrapping_add(done + k) & mask) as usize);
+                let entry = sqes.add((head.wrapping_add(done + k) & mask) as usize);
                 sqes.add((head.wrapping_add(k) & mask) as usize)
-                    .write(*from);
+                    .write(*entry);
             }
         }
         self.tx.sq_tail = head.wrapping_add(left);

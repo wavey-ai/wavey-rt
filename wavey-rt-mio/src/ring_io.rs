@@ -30,7 +30,6 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 
 mod direct;
-mod sleep;
 #[cfg(test)]
 mod watch_tests;
 
@@ -595,8 +594,8 @@ pub(crate) struct RingIo {
     /// datagrams still in the socket. Sampled as the enter returns, before
     /// anything that arrives later can set the same flag.
     yielded: bool,
-    /// (Behind the ring, which polls its timer: fields are dropped in order.)
-    sleep: sleep::Sleep,
+    /// When the wait of the next sleep was reckoned.
+    asked: Option<Instant>,
 }
 
 impl RingIo {
@@ -630,11 +629,6 @@ impl RingIo {
         } else {
             None
         };
-        let sleep = if own_wait {
-            sleep::Sleep::new(&mut ring)
-        } else {
-            sleep::Sleep::default()
-        };
         let mut tx = RingTx::new(sock.as_raw_fd(), gso, if own_wait { RETRY_US } else { 0 });
         tx.may_go_direct = own_wait;
         Ok(Self {
@@ -647,7 +641,7 @@ impl RingIo {
             datagrams: 0,
             watches: own_wait,
             yielded: false,
-            sleep,
+            asked: None,
         })
     }
 }
@@ -830,7 +824,10 @@ impl Engine {
         let res = match wait {
             _ if io.tx.direct_refused => io.ring.0.submit_and_wait(0, None),
             Some(d) if d.is_zero() => io.ring.0.submit_and_wait(0, None),
-            wait => io.sleep.sleep(&mut io.ring.0, wait),
+            wait => {
+                let from = io.asked.take().unwrap_or_else(Instant::now);
+                io.ring.0.submit_and_wait_from(from, wait)
+            }
         };
         io.enters = io.ring.0.stats().enters;
         io.yielded = io.ring.0.kernel_has_work();
@@ -1186,7 +1183,7 @@ impl Engine {
                 }
             } else {
                 if let Some(io) = self.ring.as_mut() {
-                    io.sleep.from(now);
+                    io.asked = Some(now);
                 }
                 self.ring_enter(now_us, wait)?;
             }
@@ -1207,9 +1204,6 @@ impl Engine {
             self.note_look(now, self.ring_read());
             woken |= self.ring_take_woken();
             let arrived = self.ring_read() != read0;
-            if let Some(io) = self.ring.as_mut() {
-                io.sleep.woke(&mut io.ring.0, arrived || woken);
-            }
             if arrived || woken {
                 // What the datagrams call for (feedback, NAKs, repairs,
                 // handshake answers) leaves before the caller gets the

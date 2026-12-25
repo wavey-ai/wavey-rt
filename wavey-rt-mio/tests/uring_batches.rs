@@ -107,8 +107,8 @@ fn sends_that_wait_together_leave_in_few_calls_and_in_order() {
             "successful sends leave no completion"
         );
         assert_eq!(ring.pending_sqes(), 0);
-        // (A single one that is left over goes through the ring.)
-        calls += (n / 64 + usize::from(n % 64 > 1)) as u64;
+        // (Nothing waits here, so a single one that is left over is a call too.)
+        calls += n.div_ceil(64) as u64;
         sends += n as u64;
         assert_eq!(ring.send_batches(), calls, "{n} sends");
         for k in 0..n {
@@ -126,13 +126,12 @@ fn sends_that_wait_together_leave_in_few_calls_and_in_order() {
     let after = ring.stats();
     assert_eq!(after.sends - before.sends, sends);
     assert_eq!(after.sqes - before.sqes, sends);
-    // Only the 65th of 65 took an enter of its own.
-    assert_eq!(after.enters - before.enters, 1);
+    assert_eq!(after.enters - before.enters, 0);
     peers.iter().for_each(expect_nothing);
 }
 
-/// One send alone, sends on a connected socket and a ring told not to: no
-/// `sendmmsg`.
+/// One send alone before a wait, sends on a connected socket and a ring told
+/// not to: no `sendmmsg`.
 #[test]
 fn what_is_not_a_batch_goes_through_the_ring() {
     let Some(mut ring) = ring_with(&Config::default()) else {
@@ -142,9 +141,12 @@ fn what_is_not_a_batch_goes_through_the_ring() {
     connected.connect(peer.local_addr().unwrap()).unwrap();
     let id = ring.register_socket(&sock, 1).unwrap();
     let con = ring.register_socket(&connected, 2).unwrap();
+    let wait = std::time::Duration::from_millis(1);
     ring.push_send_to(id, to(&peer).unwrap(), b"alone").unwrap();
-    ring.submit().unwrap();
-    expect(&peer, b"alone", "one send");
+    let enters = ring.stats().enters;
+    ring.submit_and_wait(1, Some(wait)).unwrap();
+    expect(&peer, b"alone", "one send that rides on a wait");
+    assert_eq!(ring.stats().enters - enters, 1);
     for i in 0..9u8 {
         ring.push_send(con, &[i]).unwrap();
     }
@@ -164,6 +166,14 @@ fn what_is_not_a_batch_goes_through_the_ring() {
         assert_eq!(ring.send_batches(), u64::from(on));
         assert_eq!(ring.stats().enters - enters, u64::from(!on));
     }
+    // Alone and with no wait to ride on: one call, and no enter.
+    let before = (ring.stats().enters, ring.send_batches());
+    ring.push_send_to(id, to(&peer).unwrap(), b"at once")
+        .unwrap();
+    ring.submit().unwrap();
+    expect(&peer, b"at once", "one send and no wait");
+    let after = (ring.stats().enters, ring.send_batches());
+    assert_eq!(after, (before.0, before.1 + 1));
     // Fixed files have no descriptor to name in the call.
     let cfg = Config {
         fixed_files: true,

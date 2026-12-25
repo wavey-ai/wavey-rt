@@ -227,7 +227,7 @@ pub(crate) struct Alarm {
     /// for when the thread first sets the timer, and again after an engine has
     /// changed it, which it does once it holds media for a playout time.
     slack: Option<(u32, Duration)>,
-    /// The slack counts up to this.
+    /// More slack than this counts as none.
     most: Duration,
 }
 
@@ -258,7 +258,9 @@ impl Alarm {
         })
     }
 
-    /// For a wait whose own timeouts have no slack: at most `most` of it.
+    /// For a wait whose own timeouts have no slack: a thread with more than
+    /// `most`, as every thread has that has not asked for less, gets none here
+    /// either.
     pub fn sharper(mut self, most: Duration) -> Self {
         self.most = most;
         self
@@ -288,7 +290,8 @@ impl Alarm {
             Step::Timeout(t) => (t, 0),
             Step::Keep => (None, 0),
             Step::Set(left) => {
-                let slack = self.slack().min(self.most);
+                let slack = Some(self.slack()).filter(|s| *s <= self.most);
+                let slack = slack.unwrap_or_default();
                 if self.set(left.saturating_add(slack)) {
                     return (None, 1);
                 }
