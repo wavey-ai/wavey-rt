@@ -1434,6 +1434,38 @@ pub struct Completions<'r> {
 }
 
 impl Completions<'_> {
+    /// Completions waiting, as of a look at the kernel's end of the queue.
+    pub(crate) fn waiting(&mut self) -> usize {
+        self.rx.refresh_tail() as usize
+    }
+
+    /// The connection id (bytes 4 to 8) in the datagram that completion `k`
+    /// from here brought with its address
+    /// ([`arm_recv_from`](Ring::arm_recv_from)); 0 if it is too short or the
+    /// completion is something else, `None` behind the last one known.
+    #[inline]
+    pub(crate) fn conn_id(&self, k: usize) -> Option<u32> {
+        let rx = &*self.rx;
+        if k >= rx.cq_tail.wrapping_sub(rx.cq_head) as usize {
+            return None;
+        }
+        // SAFETY: as in `next`: the entry lies in `head..tail`.
+        let cqe = unsafe { *rx.cqes.add((rx.cq_head.wrapping_add(k as u32) & rx.cq_mask) as usize) };
+        let bid = cqe.flags >> sys::CQE_BUFFER_SHIFT;
+        if cqe.user_data >> 56 != K_RECVMSG
+            || cqe.flags & sys::CQE_F_BUFFER == 0
+            || cqe.res < (RECVMSG_OVERHEAD + 8) as i32
+            || bid >= rx.buf_count
+        {
+            return Some(0);
+        }
+        // SAFETY: as in `next`: `bid` is a buffer of the pool, the kernel
+        // wrote at least this far into it, and it is ours until this
+        // completion has been taken.
+        let at = unsafe { rx.pool.add(bid as usize * rx.buf_len as usize + RECVMSG_OVERHEAD + 4) };
+        Some(u32::from_be_bytes(unsafe { at.cast::<[u8; 4]>().read() }))
+    }
+
     /// The next completion, or `None` when the queue is empty.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<Event<'_>> {
@@ -3730,6 +3762,53 @@ mod tests {
             assert_eq!(ring.submit_and_wait_until(1, deadline).unwrap(), 0);
             assert!(Instant::now() >= deadline);
             assert_eq!(ring.stats().enters - before, enters, "{n} x {len} bytes");
+        }
+    }
+
+    /// `conn_id(k)` is what `next` will show in the datagram `k` places on;
+    /// 0 for a datagram too short for one and for anything that is no
+    /// datagram.
+    #[test]
+    fn ids_read_ahead_are_those_of_the_datagrams() {
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = sock.local_addr().unwrap();
+        let mut ring = Ring::new(&Config::default()).unwrap();
+        let id = ring.register_socket(&sock, 0).unwrap();
+        ring.arm_recv_from(id).unwrap();
+        ring.submit().unwrap();
+        let lens = [100, 0, 7, 8, 3, 1200, 9, 40];
+        for (i, &len) in lens.iter().enumerate() {
+            let d: Vec<u8> = (0..len).map(|b| (b * 7 + i * 31 + 1) as u8).collect();
+            peer.send_to(&d, to).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = 0;
+        while seen < lens.len() {
+            assert!(Instant::now() < deadline, "{seen} datagrams");
+            let wait = Instant::now() + Duration::from_millis(20);
+            ring.submit_and_wait_until((lens.len() - seen) as u32, wait).unwrap();
+            let mut cq = ring.completions();
+            let n = cq.waiting();
+            let ahead: Vec<_> = (0..n).map(|k| cq.conn_id(k).unwrap()).collect();
+            assert_eq!(cq.conn_id(n), None);
+            // Every completion here is a datagram.
+            for want in ahead {
+                match cq.next() {
+                    Some(Event::Recv { data, .. }) => {
+                        assert_eq!(data.len(), lens[seen]);
+                        let id = data.get(4..8);
+                        let id = id.map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
+                        assert_eq!(want, id, "{} bytes", data.len());
+                        seen += 1;
+                    }
+                    e => panic!("{e:?}"),
+                }
+            }
         }
     }
 

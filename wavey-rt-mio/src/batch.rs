@@ -950,6 +950,17 @@ mod linux {
             self.listed = n;
         }
 
+        /// The connection id (bytes 4 to 8) in datagram `i` of the last
+        /// [`fill`](Self::fill), 0 if it is shorter; `None` where
+        /// [`item_mut`](Self::item_mut) has nothing.
+        #[inline]
+        pub(crate) fn conn_id(&mut self, i: usize) -> Option<u32> {
+            let (_, d) = self.item_mut(i)?;
+            Some(d.first_chunk::<8>().map_or(0, |&[_, _, _, _, a, b, c, d]| {
+                u32::from_be_bytes([a, b, c, d])
+            }))
+        }
+
         /// Returns `(sender_addr, mutable_payload_slice)` for datagram `i`
         /// of the last [`fill`](Self::fill) call.
         #[inline]
@@ -1598,6 +1609,11 @@ impl RecvBatch {
     pub fn trim(&mut self) {}
     pub fn oversized(&self) -> bool {
         false
+    }
+
+    /// One datagram a batch: there is none to look ahead to.
+    pub(crate) fn conn_id(&mut self, _i: usize) -> Option<u32> {
+        None
     }
 
     /// True when the last [`fill`](Self::fill) found the queue empty.
@@ -2658,8 +2674,12 @@ mod tests {
                 assert!(t0.elapsed().as_secs() < 5, "{} of {n} datagrams", got.len());
                 let k = rx.fill(s).unwrap();
                 assert!(k <= BATCH);
+                let ids: Vec<_> = (0..k).map(|i| rx.conn_id(i).unwrap()).collect();
+                assert_eq!(rx.conn_id(k), None);
                 for i in 0..k {
                     let (from, d) = rx.item_mut(i).unwrap();
+                    let id = d.get(4..8).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
+                    assert_eq!(ids[i], id, "datagram {i} of {} bytes", d.len());
                     got.push((from, d.to_vec()));
                     // The slice is the caller's: writing it over must not
                     // show in any other datagram.

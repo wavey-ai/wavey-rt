@@ -818,7 +818,13 @@ impl Engine {
                 ring, tx, woken, ..
             } = &mut *io;
             let mut cq = ring.0.completions();
-            while let Some(ev) = cq.next() {
+            let mut ahead = (self.spread_out() && cq.waiting() >= DISTANCE)
+                .then(|| self.look_ahead(|k| cq.conn_id(k)));
+            loop {
+                if let Some(next) = ahead.as_mut() {
+                    self.hint(next, cq.conn_id(DISTANCE));
+                }
+                let Some(ev) = cq.next() else { break };
                 any = true;
                 match ev {
                     Event::Recv {
@@ -928,11 +934,7 @@ impl Engine {
         while got < MAX_READ_PER_PASS {
             match rx.fill(&self.sock) {
                 Ok(n) => {
-                    for i in 0..n {
-                        if let Some((from, slice)) = rx.item_mut(i) {
-                            self.handle_incoming_dgram(now_us, from, slice);
-                        }
-                    }
+                    self.take_batch(&mut rx, n, now_us);
                     got += n;
                     if rx.drained() {
                         break;

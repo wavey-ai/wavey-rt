@@ -687,6 +687,27 @@ impl SessionCrypto {
         self.keys.rx.open(nonce_bytes, aad, cipher, out, tag)
     }
 
+    /// Hints the CPU to load the key that opens the peer's packets.
+    #[inline]
+    pub(crate) fn prefetch_rx(&self) {
+        Self::prefetch_key(&self.keys.rx);
+    }
+
+    /// Hints the CPU to load the key that seals this side's packets.
+    #[inline]
+    pub(crate) fn prefetch_tx(&self) {
+        Self::prefetch_key(&self.keys.tx);
+    }
+
+    #[inline]
+    fn prefetch_key(key: &aead::Key) {
+        const LINES: usize = std::mem::size_of::<aead::Key>().div_ceil(64);
+        let first = std::ptr::from_ref(key).cast::<[u8; 64]>();
+        for line in 0..LINES {
+            crate::session::prefetch(first.wrapping_add(line));
+        }
+    }
+
     /// Decrypts and authenticates `payload` in place against `aad` and `tag`.
     ///
     /// Returns `false` if authentication fails; `payload` is then the

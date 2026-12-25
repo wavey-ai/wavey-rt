@@ -693,6 +693,27 @@ impl SndRing {
         Some(&mut block[idx & CHUNK_MASK])
     }
 
+    #[inline]
+    fn prefetch_tables(&self, idx: usize) {
+        let ci = idx >> CHUNK_SHIFT;
+        prefetch(self.occ.as_ptr().wrapping_add(ci));
+        prefetch(self.chunks.as_ptr().wrapping_add(ci));
+    }
+
+    #[inline]
+    fn prefetch_packet(&self, idx: usize) {
+        if let Some(chunk) = self.chunks.get(idx >> CHUNK_SHIFT) {
+            if let Some(slots) = &chunk.slots {
+                prefetch(&slots[idx & CHUNK_MASK]);
+            }
+            if let Some(data) = &chunk.data {
+                let at = data.as_ptr().wrapping_add((idx & CHUNK_MASK) * SLOT_STRIDE);
+                prefetch(at);
+                prefetch(at.wrapping_add(64));
+            }
+        }
+    }
+
     /// Stores `slot` at `idx` with its payload copied into the private chunk.
     #[inline]
     fn put_copy(&mut self, idx: usize, slot: SndSlot, payload: &[u8]) {
@@ -963,8 +984,10 @@ struct SmallCtrl {
 }
 
 /// Hints the CPU to load the cache line at `p`, which need not be valid.
+/// (For the engine crates; not a stable interface.)
+#[doc(hidden)]
 #[inline(always)]
-fn prefetch<T>(p: *const T) {
+pub fn prefetch<T>(p: *const T) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
@@ -3481,10 +3504,11 @@ impl Session {
     /// itself. Changes nothing and never blocks.
     ///
     /// For an engine with many sessions that has a batch of datagrams in hand:
-    /// call it for the session a few datagrams (6 to 12) ahead of the one being
+    /// call it for the session a few datagrams ahead of the one being
     /// processed, and [`prefetch_rx_buffers`](Self::prefetch_rx_buffers) for
-    /// the one 2 to 4 ahead. With a few sessions, all in cache, it gains
-    /// nothing. Does nothing on other CPUs than x86-64.
+    /// a nearer one (3 and 1 ahead in `wavey-rt-mio`, which does this by
+    /// itself). With a few sessions, all in cache, it gains nothing. Does
+    /// nothing on other CPUs than x86-64.
     #[inline]
     pub fn prefetch_rx(&self) {
         const HOT_LINES: usize = std::mem::offset_of!(Session, last_arrival).div_ceil(64);
@@ -3495,13 +3519,59 @@ impl Session {
     }
 
     /// Hints the CPU to load the slots of the next packet to arrive in order
-    /// and of the next one to deliver, and the place of the next payload.
-    /// Reads the session, so call [`prefetch_rx`](Self::prefetch_rx) first,
-    /// some datagrams earlier.
+    /// and of the next one to deliver, the place of the next payload and, if
+    /// the session is encrypted, the key that opens it. Reads the session, so
+    /// call [`prefetch_rx`](Self::prefetch_rx) first, some datagrams earlier.
     #[inline]
     pub fn prefetch_rx_buffers(&self) {
         self.rcv
             .prefetch(self.rcv_highest.wrapping_add(1), self.rcv_start);
+        if let Some(crypto) = &self.cfg.crypto {
+            crypto.prefetch_rx();
+        }
+    }
+
+    /// Hints the CPU to load the slot of the next packet to deliver. Reads the
+    /// session: call [`prefetch_rx`](Self::prefetch_rx) first, for a session
+    /// a few places ahead of the one whose media is taken.
+    #[inline]
+    pub fn prefetch_delivery(&self) {
+        self.rcv.prefetch_slot(self.rcv_start);
+    }
+
+    /// Hints the CPU to load what [`poll_transmit`](Self::poll_transmit)
+    /// touches of the session itself on top of what
+    /// [`prefetch_rx`](Self::prefetch_rx) loads. Changes nothing, reads
+    /// nothing and never blocks.
+    #[inline]
+    pub fn prefetch_tx(&self) {
+        const FIRST: usize = std::mem::offset_of!(Session, pacer) / 64;
+        const END: usize = std::mem::offset_of!(Session, snd_echo_memo).div_ceil(64);
+        let first = std::ptr::from_ref(self).cast::<[u8; 64]>();
+        for line in FIRST..END {
+            prefetch(first.wrapping_add(line));
+        }
+    }
+
+    /// Hints the CPU to load the key that seals this side's packets and the
+    /// tables that lead to the next packet to send. Reads the session, so call
+    /// [`prefetch_rx`](Self::prefetch_rx) and
+    /// [`prefetch_tx`](Self::prefetch_tx) first, some sessions earlier.
+    #[inline]
+    pub fn prefetch_tx_buffers(&self) {
+        if let Some(crypto) = &self.cfg.crypto {
+            crypto.prefetch_tx();
+        }
+        self.snd
+            .prefetch_tables(self.snd_next_new as usize & self.snd_mask);
+    }
+
+    /// Hints the CPU to load the next packet to send. Reads the tables, so
+    /// call [`prefetch_tx_buffers`](Self::prefetch_tx_buffers) first.
+    #[inline]
+    pub fn prefetch_tx_packet(&self) {
+        self.snd
+            .prefetch_packet(self.snd_next_new as usize & self.snd_mask);
     }
 
     /// Packet `seq`, not behind the window, is stored. Nothing is stored above

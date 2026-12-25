@@ -14,6 +14,7 @@
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
 
 mod admission;
+mod ahead;
 mod batch;
 mod jobs;
 /// Shared with `wavey-rt`; not part of the public interface.
@@ -32,6 +33,7 @@ pub use batch::{Ready, WaitStats, Waiter};
 pub use batch::RecvBatch;
 
 use admission::{Admission, Opening, Standing};
+use ahead::DISTANCE;
 use jobs::Jobs;
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
@@ -160,30 +162,57 @@ impl Feistel30 {
     }
 }
 
+/// Laid out by use: finding a datagram's session, checking its address and
+/// scheduling its turn read the first two of three cache lines
+/// ([`HOT_LINES`](Self::HOT_LINES)).
+#[repr(C, align(64))]
 struct SlotEntry {
-    gen: u16,
+    /// Boxed: a slot is under 200 bytes, so growing or scanning the slot
+    /// table does not move or touch 2.8 KB of session state per entry.
+    session: Option<Box<Session>>,
+    peer: SocketAddr,
     local_id: u32,
     peer_id: u32,
-    peer: SocketAddr,
+    gen: u16,
     connected: bool,
-    is_caller: bool,
     /// The peer has not shown yet that it is the right one: the slot takes
     /// the paths in `admission` instead of the ones here. False means
     /// connected and confirmed.
     unsettled: bool,
+    /// An entry for this slot is in `Engine::due_now` (at most one).
+    in_now: bool,
+    queued: bool,
+    is_caller: bool,
+    /// The application has queued media on this session: its turns send, and
+    /// not feedback only.
+    sends: bool,
     standing: Standing,
+    // Line 2.
+    /// When this session wants a turn: `Some(0)` is "on the next pass".
+    due: Option<u64>,
+    /// The key of this slot's entry in `Engine::deadlines`, if it has one.
+    /// It equals `due` for a future deadline; while the slot is due at once
+    /// (or being served) it may still hold the previous deadline.
+    in_tree: Option<u64>,
+    sent: u64,
+    dropped: u64,
+    rejected: u64,
+    // Less often.
     /// [`Engine::pop_accepted`] has returned this session or will; and it
     /// has, and will or did once more (a single-place listener).
     told: bool,
     told_again: bool,
+    strikes: u8,
+    /// An entry for this slot is in `Engine::hello_replies`.
+    hs_reply_due: bool,
+    /// The caller proved it holds the session keys: `pqc_reply` was freed.
+    pqc_confirmed: bool,
     /// A caller's last ClientHello left; a listener's session was accepted.
     last_hs_us: u64,
     hs_sent_ts32: u32,
     /// Listener side: the timestamp of the newest retransmitted ClientHello
     /// this turn read for the session; its ServerHello echoes it.
     hs_reply_ts32: u32,
-    /// An entry for this slot is in `Engine::hello_replies`.
-    hs_reply_due: bool,
     /// A caller's side of the handshake, with the ephemeral X25519 +
     /// ML-KEM-768 key pair: dropped once the peer is confirmed.
     opening: Option<Box<Opening>>,
@@ -191,33 +220,22 @@ struct SlotEntry {
     /// share, kept while the caller may still ask for it again (see
     /// [`ServerPqc`]; read it through [`SlotEntry::pqc`]).
     pqc_reply: Option<Box<PqcReply>>,
-    /// The caller proved it holds the session keys: `pqc_reply` was freed.
-    pqc_confirmed: bool,
-    /// Boxed: a slot is about 200 bytes, so growing or scanning the slot
-    /// table does not move or touch 2.8 KB of session state per entry.
-    session: Option<Box<Session>>,
-    /// When this session wants a turn: `Some(0)` is "on the next pass".
-    due: Option<u64>,
-    /// The key of this slot's entry in `Engine::deadlines`, if it has one.
-    /// It equals `due` for a future deadline; while the slot is due at once
-    /// (or being served) it may still hold the previous deadline.
-    in_tree: Option<u64>,
-    /// An entry for this slot is in `Engine::due_now` (at most one).
-    in_now: bool,
-    queued: bool,
-    sent: u64,
-    dropped: u64,
-    rejected: u64,
     /// Bytes sent to an accepted session before it was proven, since when
     /// (0: none), and since when it may not be sent more (0: it may).
     spent: u64,
     media_since_us: u64,
     closed_since_us: u64,
     /// For the check that the peer still answers: `sent + dropped` at the
-    /// last look, and how many looks in a row it had not.
+    /// last look, and how many looks in a row it had not (`strikes`).
     watch_sent: u64,
-    strikes: u8,
 }
+
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(SlotEntry, due) == 64 || cfg!(not(target_pointer_width = "64")));
+    assert!(offset_of!(SlotEntry, rejected) + 8 <= 64 * SlotEntry::HOT_LINES);
+    assert!(size_of::<SlotEntry>() == 192 || cfg!(not(target_pointer_width = "64")));
+};
 
 /// `(x25519_pub, mlkem768_ct)` of a post-quantum ServerHello: one
 /// allocation of 1,120 bytes.
@@ -244,6 +262,8 @@ enum ServerPqc<'a> {
 }
 
 impl SlotEntry {
+    const HOT_LINES: usize = 2;
+
     fn vacant(gen: u16, peer: SocketAddr) -> Self {
         Self {
             gen,
@@ -252,6 +272,7 @@ impl SlotEntry {
             peer,
             connected: false,
             is_caller: false,
+            sends: false,
             unsettled: false,
             standing: Standing::Own,
             told: false,
@@ -286,6 +307,7 @@ impl SlotEntry {
         self.pqc_reply = None;
         self.pqc_confirmed = false;
         self.hs_reply_due = false;
+        self.sends = false;
         self.sent = 0;
         self.dropped = 0;
         self.rejected = 0;
@@ -2457,11 +2479,17 @@ impl Engine {
         }
     }
 
+    /// The slot and generation that `conn_id` stands for, if this engine
+    /// picked it; any numbers otherwise.
+    #[inline]
+    fn place_of(&self, conn_id: u32) -> (usize, u16) {
+        let plain = self.feistel.decode(conn_id);
+        ((plain & 0xF_FFFF) as usize, ((plain >> 20) & 0x3FF) as u16)
+    }
+
     #[inline]
     fn slot_of(&self, conn_id: u32) -> Option<usize> {
-        let plain = self.feistel.decode(conn_id);
-        let idx = (plain & 0xF_FFFF) as usize;
-        let gen = ((plain >> 20) & 0x3FF) as u16;
+        let (idx, gen) = self.place_of(conn_id);
         if let Some(e) = self.slots.get(idx) {
             if e.gen == gen && e.session.is_some() && e.local_id == conn_id {
                 return Some(idx);
@@ -2684,6 +2712,7 @@ impl Engine {
         if res.is_none() {
             self.slots[idx].rejected += 1;
         } else {
+            self.slots[idx].sends = true;
             self.schedule(idx, Some(0));
         }
         res
@@ -2732,6 +2761,7 @@ impl Engine {
         if res.is_err() {
             self.slots[idx].rejected += 1;
         } else {
+            self.slots[idx].sends = true;
             self.schedule(idx, Some(0));
         }
         res
@@ -2762,6 +2792,7 @@ impl Engine {
         if res.is_none() {
             self.slots[idx].rejected += 1;
         } else {
+            self.slots[idx].sends = true;
             self.schedule(idx, Some(0));
         }
         res
@@ -2818,6 +2849,7 @@ impl Engine {
         if res.is_err() {
             self.slots[idx].rejected += 1;
         } else {
+            self.slots[idx].sends = true;
             self.schedule(idx, Some(0));
         }
         res
@@ -2895,6 +2927,7 @@ impl Engine {
         let now_us = self.now_us(now);
         let per_session = max_per_session.max(1);
         let mut total = 0usize;
+        let hints = self.hint_first_ready();
         for _ in 0..self.ready.len() {
             if total >= max_total {
                 break;
@@ -2902,6 +2935,9 @@ impl Engine {
             let Some(i) = self.ready.pop_front() else {
                 break;
             };
+            if hints {
+                self.hint_next_ready();
+            }
             let e = &mut self.slots[i];
             e.queued = false;
             let cid = e.local_id;
@@ -3697,7 +3733,11 @@ impl Engine {
             self.flush_pending(now_us)?;
         }
         self.collect_due(now_us);
+        let hints = self.hint_first_turns();
         while let Some(idx) = self.work.pop_front() {
+            if hints {
+                self.hint_next_turns();
+            }
             if self.slots[idx].unsettled {
                 if let Err(e) = self.serve_unsettled(idx, now_us) {
                     return self.end_pass(idx, e);
@@ -3769,6 +3809,32 @@ impl Engine {
         false
     }
 
+    /// Handles the `n` datagrams of the last `fill`.
+    #[inline(always)]
+    fn take_batch(&mut self, rx: &mut batch::RecvBatch, n: usize, now_us: u64) {
+        if n >= DISTANCE && self.spread_out() {
+            return self.take_batch_ahead(rx, n, now_us);
+        }
+        for i in 0..n {
+            if let Some((from, slice)) = rx.item_mut(i) {
+                self.handle_incoming_dgram(now_us, from, slice);
+            }
+        }
+    }
+
+    /// [`take_batch`](Self::take_batch) with hints for the sessions of the
+    /// datagrams that follow each one.
+    #[inline(never)]
+    fn take_batch_ahead(&mut self, rx: &mut batch::RecvBatch, n: usize, now_us: u64) {
+        let mut ahead = self.look_ahead(|k| rx.conn_id(k));
+        for i in 0..n {
+            self.hint(&mut ahead, rx.conn_id(i + DISTANCE));
+            if let Some((from, slice)) = rx.item_mut(i) {
+                self.handle_incoming_dgram(now_us, from, slice);
+            }
+        }
+    }
+
     /// One receive call per readable burst: it is repeated only while the
     /// kernel fills every message offered (Linux `recvmmsg`; one datagram
     /// per call elsewhere), until `MAX_READ_PER_PASS` datagrams were read;
@@ -3790,11 +3856,7 @@ impl Engine {
                 }
                 Ok(n) => {
                     let strays = self.shard.as_ref().map_or(0, |l| l.strays);
-                    for i in 0..n {
-                        if let Some((from, slice)) = rx.item_mut(i) {
-                            self.handle_incoming_dgram(now_us, from, slice);
-                        }
-                    }
+                    self.take_batch(&mut rx, n, now_us);
                     if rx.has_trains() {
                         if let Some(link) = self.shard.as_mut() {
                             link.train_strays += link.strays - strays;
