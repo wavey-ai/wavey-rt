@@ -5,6 +5,7 @@
 //! * [`hex`] and [`unhex`].
 //! * [`residue`]: what a call leaves on the stack that was made from a secret.
 //! * [`registers`]: the same for the registers.
+//! * `sandbox` (Linux): threads for which some system calls fail.
 //! * `trace` (x86-64 Linux): whether the compiled code takes the same way and the same
 //!   addresses for every secret, one instruction after the other.
 //!
@@ -18,6 +19,11 @@ pub mod json;
 pub mod registers;
 pub mod residue;
 pub mod rsp;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod sandbox;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     target_pointer_width = "64"

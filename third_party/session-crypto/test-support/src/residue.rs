@@ -92,15 +92,16 @@ pub fn left_behind<S: Copy>(secrets: [S; 2], mut call: impl FnMut(&S)) -> Vec<Le
     left
 }
 
-/// How much further down the stack the call wrote than the `wiped` bytes that it
-/// overwrote with zeroes at its end; `None` if there are not as many zeroes in a row.
-/// What the call does after that, to free memory say, writes over the upper ones again:
-/// for `wiped`, take a few kB less than what the function wipes.
+/// How much the call left further down the stack than the `wiped` bytes that it overwrote
+/// with zeroes at its end, in bytes: words that are not zero, whatever they are. `None` if
+/// there are not as many zeroes in a row. What the call does after that, to free memory
+/// say, writes over the upper ones again: for `wiped`, take a few kB less than what the
+/// function wipes.
 ///
-/// A few bytes, up to [`OF_THE_WIPE`], are of the function that does the wiping. If it is
-/// more, something in the call needed more of the stack than was wiped, and if
-/// [`left_behind`] found nothing, that is only because what lies there was not made from
-/// the secret, in this build.
+/// A few bytes, up to [`OF_THE_WIPE`], are of the function that does the wiping, and of one
+/// that wiped its own part of the stack before, further down. If it is more, something in
+/// the call needed more of the stack than was wiped, and if [`left_behind`] found nothing,
+/// that is only because what lies there was not made from the secret, in this build.
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     target_pointer_width = "64"
@@ -114,14 +115,15 @@ pub fn deeper_than_wiped(wiped: usize, mut call: impl FnMut()) -> Option<usize> 
     let mut deeper = 0;
     for position in 0..4 {
         let after = stack.after_on(PAINT, position, &mut call);
-        let deepest = after.iter().position(|b| *b != PAINT)?;
         // Where the lowest run of zeroes begins that is long enough.
         let mut zeroes = 0;
         let end = after.iter().position(|b| {
             zeroes = if *b == 0 { zeroes + 1 } else { 0 };
             zeroes == wiped
         })?;
-        deeper = deeper.max(end + 1 - wiped - deepest);
+        let below = after[..end + 1 - wiped].chunks(8);
+        let left = below.filter(|word| word.iter().any(|b| ![0, PAINT].contains(b)));
+        deeper = deeper.max(8 * left.count());
     }
     Some(deeper)
 }

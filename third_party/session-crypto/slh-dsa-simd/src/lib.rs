@@ -55,7 +55,9 @@ mod tree;
 mod verify;
 
 use internal::Kernel;
-use secret_bytes::{fill_random, memcheck, wipe, with_clean_stack, RandomError, Secret};
+use secret_bytes::{
+    fill_random, memcheck, wipe, wipe_registers, with_clean_stack, RandomError, Secret,
+};
 
 /// The length of a public key.
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -169,6 +171,8 @@ impl SigningKey {
     /// caller to wipe.
     pub fn write_to(&self, out: &mut [u8; SECRET_KEY_LEN]) {
         out.copy_from_slice(&**self.0);
+        // It went through them.
+        wipe_registers();
     }
 
     /// The public key.
@@ -238,14 +242,15 @@ impl SigningKey {
             randomness,
             signature,
         );
-        // Nothing that this sees is secret. The stack is wiped so that a test can
-        // expect nothing at all to be left. For that the answer is written to one
-        // byte: with one that is returned comes the rest of a register, which is what
+        // Nothing that this sees is secret. The stack and the registers are wiped so that
+        // a test can expect nothing at all to be left. For that the answer is written to
+        // one byte: with one that is returned comes the rest of a register, which is what
         // was there before, and which the caller may put on its own stack.
         let mut good = false;
         with_clean_stack::<{ internal::STACK }, _>(|| {
             good = self.public_key().verify(message, context, signature);
         });
+        wipe_registers();
         if !good {
             wipe(signature);
             return Err(SignError::Fault);

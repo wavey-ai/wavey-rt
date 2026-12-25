@@ -53,7 +53,8 @@ the private key passes over, and the finished signature.
 
 **Secrets** are wiped when dropped, and 48 kB of the stack after each call that handles
 them, which is more than these need. That holds for optimised builds; a build with
-`opt-level = 0` needs more, and leaves words there that depend on secrets.
+`opt-level = 0` needs more, and leaves words there that depend on secrets. The registers
+are wiped too, on x86-64 and AArch64.
 
 ## What is checked
 
@@ -70,7 +71,7 @@ them, which is more than these need. That holds for optimised builds; a build wi
 | The samplers | against a simple version, with limits that make them need many more blocks than real seeds do |
 | Branches and addresses | valgrind, with and without AVX2: `tests/memcheck.rs` |
 | Divisions | none in the compiled code, x86-64 and AArch64 |
-| What is left on the stack | nothing made from a secret, but for what is public, and no call goes deeper than what it wipes: `tests/residue.rs`, x86-64 and AArch64 |
+| What is left on the stack and in registers | nothing made from a secret, but for what is public, and no call goes deeper than what it wipes: `tests/residue.rs`, x86-64 and AArch64 |
 
 The vectors of NIST and Wycheproof run a second time without AVX2, and so do the tests of
 the arithmetic. All of it is run with the pinned compiler, and with Rust 1.92, the oldest

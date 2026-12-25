@@ -25,7 +25,7 @@ mod scan;
 #[path = "support/stack.rs"]
 mod stack;
 
-use aes_gcm_simd::Kernel;
+use aes_gcm_simd::{Aes256Gcm, Kernel};
 
 /// Lengths that take every way to end a message after none, one and several
 /// chunks of each size, and the packet sizes; every length to 300 if
@@ -75,4 +75,30 @@ fn nothing_of_a_key_is_left_on_the_stack() {
         "{} was not looked at",
         Kernel::selected()
     );
+}
+
+/// Setting up a key overwrites `SETUP_STACK` of `src/key.rs` afterwards, or
+/// `SETUP_STACK_VECTOR` with a vector kernel. It uses no more, whatever is in it.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_key_set_up_goes_no_deeper_than_it_wipes() {
+    use std::mem::MaybeUninit;
+    use test_support::residue::{deeper_than_wiped, OF_THE_WIPE};
+    for kernel in Kernel::all().filter(|k| k.is_supported()) {
+        // Less than is wiped: what the call does afterwards writes over some of it.
+        let wiped = if kernel.name() == "portable" || cfg!(debug_assertions) {
+            12 * 1024
+        } else {
+            1536
+        };
+        let mut slot = MaybeUninit::uninit();
+        let deeper = deeper_than_wiped(wiped, || {
+            assert!(Aes256Gcm::new_in(&mut slot, kernel, &[0x5A; 32]).is_some());
+        });
+        println!("{kernel}: {deeper:?} deeper");
+        assert!(
+            cfg!(debug_assertions) || deeper.is_some_and(|n| n <= OF_THE_WIPE),
+            "{kernel} goes deeper than it wipes: {deeper:?}"
+        );
+    }
 }

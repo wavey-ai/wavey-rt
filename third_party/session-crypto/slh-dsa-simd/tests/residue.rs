@@ -1,5 +1,5 @@
-//! What is left on the stack: nothing that depends on the secret key. Run it with
-//! `--release`.
+//! What is left on the stack and in the registers: nothing that depends on the secret
+//! key. Run it with `--release`.
 #![cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -9,7 +9,8 @@
 use slh_dsa_simd::internal::{self, Kernel};
 use slh_dsa_simd::{SigningKey, SECRET_KEY_LEN, SIGNATURE_LEN};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use test_support::residue::{assert_none, left_behind};
+use test_support::registers::left_in_registers;
+use test_support::residue::{assert_none, left_behind, Left};
 
 /// One test at a time. A key is on the heap, its address on the stack, and the C
 /// library has several heaps, one of which it gives to each new thread: with others
@@ -59,10 +60,24 @@ fn a_small_stack() {
 }
 
 fn check<S: Copy>(what: &str, secrets: [S; 2], call: impl FnMut(&S)) {
-    let left = left_behind(secrets, call);
-    println!("{what}: {} words", left.len());
-    if !cfg!(debug_assertions) {
-        assert_none(&left);
+    check_but_for(what, secrets, |_| false, call);
+}
+
+/// `fine` says which words may be left.
+fn check_but_for<S: Copy>(
+    what: &str,
+    secrets: [S; 2],
+    fine: impl Fn(&Left) -> bool,
+    mut call: impl FnMut(&S),
+) {
+    let stack = left_behind(secrets, &mut call);
+    let registers = left_in_registers(secrets, &mut call);
+    for (place, mut left) in [("stack", stack), ("registers", registers)] {
+        left.retain(|l| !fine(l));
+        println!("{what}, {place}: {} words", left.len());
+        if !cfg!(debug_assertions) {
+            assert_none(&left);
+        }
     }
 }
 
@@ -95,16 +110,12 @@ fn for_everybody() {
         SigningKey::from_seeds(sk_seed, sk_prf, &[7; 16]).write_to(&mut stored);
     });
     let keys = keys();
-    let mut left = left_behind(keys, |key| {
+    // The public key is compared where nothing is wiped.
+    let public = |left: &Left| left.is_part_of([&keys[0][32..], &keys[1][32..]]);
+    check_but_for("from_bytes and sign_deterministic", keys, public, |key| {
         SigningKey::from_bytes(key)
             .unwrap()
             .sign_deterministic(b"message", b"context", &mut signature)
             .unwrap();
     });
-    // The public key is compared where nothing is wiped.
-    left.retain(|left| !left.is_part_of([&keys[0][32..], &keys[1][32..]]));
-    println!("from_bytes and sign_deterministic: {} words", left.len());
-    if !cfg!(debug_assertions) {
-        assert_none(&left);
-    }
 }

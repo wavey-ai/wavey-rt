@@ -7,7 +7,8 @@ What every crate of this workspace needs to handle secrets:
 - `wipe`, `wipe_slice`, `Secret`, `Wiping`, `with_clean_stack`, `wipe_registers`:
   overwriting secrets that are no longer needed;
 - `fill_random`: random bytes from the operating system, or an error. No other
-  source;
+  source. Where Linux has no `getrandom(2)` or a sandbox forbids it, the kernel's
+  generator is read from `/dev/urandom`;
 - `memcheck`: marks memory as secret, so that valgrind reports a branch or an
   index on it. Empty in normal builds.
 

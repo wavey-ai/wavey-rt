@@ -52,3 +52,29 @@ fn says_if_a_call_goes_deeper_than_it_wipes() {
     let nothing = residue::deeper_than_wiped(4000, use_and_wipe::<4400, 100>);
     assert!(nothing.is_none());
 }
+
+/// A call that wipes its own part of the stack goes deeper than the one that made it wipes.
+#[test]
+fn what_a_function_further_down_has_wiped_counts() {
+    #[inline(never)]
+    fn fill<const N: usize>(with: u8) {
+        black_box([with; N]);
+    }
+    #[inline(never)]
+    fn further_down<const LAST: u8>() {
+        let room = black_box([7u8; 3000]);
+        fill::<3500>(7);
+        fill::<4000>(LAST);
+        black_box(&room);
+    }
+    let both = residue::deeper_than_wiped(3500, || {
+        further_down::<0>();
+        fill::<4000>(0);
+    });
+    assert!(both.is_some_and(|n| n <= residue::OF_THE_WIPE), "{both:?}");
+    let one = residue::deeper_than_wiped(3500, || {
+        further_down::<9>();
+        fill::<4000>(0);
+    });
+    assert!(one.is_some_and(|n| n > 2500), "{one:?}");
+}

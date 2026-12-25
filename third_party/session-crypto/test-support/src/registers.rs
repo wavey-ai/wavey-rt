@@ -45,12 +45,45 @@ fn protect(page: usize, protection: c_int) {
 
 /// Opens the page, so that the read can go on. If the page was open and it was something
 /// else that was not allowed, that happens again, and is the end of the program then.
-extern "C" fn open(number: c_int) {
+///
+/// (Linux gives every handler on x86-64 all three arguments, also one that `signal` has
+/// installed.)
+extern "C" fn open(number: c_int, _info: *const c_void, _context: *mut c_void) {
     if CLOSED.swap(false, Ordering::Relaxed) {
         protect(PAGE_AT.load(Ordering::Relaxed), PROT_READ_AND_WRITE);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        // SAFETY: it is what the kernel has given to this handler.
+        unsafe {
+            all_in_use(_context.cast());
+        }
     } else {
         // SAFETY: what the program would do without this handler.
         unsafe { signal(number, SIG_DFL) };
+    }
+}
+
+/// Next to the registers the kernel writes which kinds of them the processor takes to be in
+/// use (`XSTATE_BV`). If the mask registers of AVX-512, say, are all zero, that may be so
+/// or not: it depends on whether another program has run in between. So this says that all
+/// are, of those that the processor has. Their contents are there in any case.
+///
+/// # Safety
+///
+/// `context` must be the third argument of the handler of a signal.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn all_in_use(context: *mut u8) {
+    /// x87, SSE, AVX and the three kinds of AVX-512.
+    const REGISTERS: u64 = 0xE7;
+    // SAFETY: `uc_mcontext.fpregs` of `ucontext_t`; `struct _fpx_sw_bytes` of
+    // <asm/sigcontext.h> at 464 of what it points to, and after 512 bytes the header of
+    // XSAVE's area, if the first number is the one that says so.
+    unsafe {
+        let area = context.add(224).cast::<*mut u8>().read();
+        if !area.is_null() && area.add(464).cast::<u32>().read() == 0x4650_5853 {
+            let supported = area.add(472).cast::<u64>().read();
+            let in_use = area.add(512).cast::<u64>();
+            in_use.write(in_use.read() | (supported & REGISTERS));
+        }
     }
 }
 

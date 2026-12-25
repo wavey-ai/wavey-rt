@@ -69,6 +69,17 @@ fn avx512(secret: &[u64; 256], out: &mut [u64; 64]) {
     sums(secret, out);
 }
 
+/// Leaves 64 bits of the secret in the mask register `k0`, which `asm!` cannot name: the
+/// compiler takes it first. Nothing else is left by it that is not wiped as above.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+fn mask(secret: &[u64; 256], out: &mut u64) {
+    use core::arch::x86_64::{__m512i, _mm512_movepi8_mask};
+    // SAFETY: the secret has as many bytes, and any are a vector.
+    let bytes: __m512i = unsafe { core::ptr::read_unaligned(secret.as_ptr().cast()) };
+    *out = _mm512_movepi8_mask(bytes);
+}
+
 type Work = Box<dyn FnMut(&[u64; 256])>;
 
 #[test]
@@ -82,6 +93,12 @@ fn registers_are_wiped() {
     if std::is_x86_feature_detected!("avx512f") {
         // SAFETY: the processor has AVX-512F.
         work.push(("avx512", Box::new(move |s| unsafe { avx512(s, &mut out) })));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512bw") {
+        let mut out = 0;
+        // SAFETY: the processor has AVX-512BW, and so AVX-512F.
+        work.push(("mask", Box::new(move |s| unsafe { mask(s, &mut out) })));
     }
     for (name, work) in &mut work {
         let left = left_in_registers(SECRETS, &mut *work);

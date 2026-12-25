@@ -12,7 +12,7 @@ use crate::{
 };
 use keccak_simd::shake256;
 use secret_bytes::memcheck::mark_public;
-use secret_bytes::{fill_random, with_clean_stack, Mask, RandomError, Secret};
+use secret_bytes::{fill_random, wipe_registers, with_clean_stack, Mask, RandomError, Secret};
 
 /// What is wiped of the stack after each function that handles secrets, in bytes:
 /// more than any of them uses, says `tests/residue.rs`, for the build that it runs in.
@@ -21,6 +21,16 @@ use secret_bytes::{fill_random, with_clean_stack, Mask, RandomError, Secret};
 /// and without, with AVX-512, and with Rust 1.92. Without optimisation nothing like it
 /// is: such a build leaves words on the stack that depend on secrets.
 const STACK: usize = 48 * 1024;
+
+/// Runs `f`, then overwrites what it has left on the stack and in the registers. It
+/// returns no secret, and no `bool` or short number that was made from one: that would
+/// come in a register with whatever is above it.
+#[inline(always)]
+fn cleanly<R>(f: impl FnOnce() -> R) -> R {
+    let result = with_clean_stack::<STACK, _>(f);
+    wipe_registers();
+    result
+}
 
 /// How often signing is tried (Appendix C, Table 3).
 const MAX_ATTEMPTS: usize = 814;
@@ -82,7 +92,7 @@ impl SigningKey {
     /// The key that the standard makes from this seed, `xi` (Algorithm 6).
     #[must_use]
     pub fn from_seed(seed: &[u8; SEED_LEN]) -> Self {
-        with_clean_stack::<STACK, _>(|| {
+        cleanly(|| {
             let mut bytes = Secret::<[u8; 128]>::zeroed();
             shake256(&[seed, &[K as u8, L as u8]], &mut *bytes);
             let (rho, bytes) = bytes.split_first_chunk().expect("32 of 128");
@@ -103,7 +113,7 @@ impl SigningKey {
     /// they should be, and the rest is what follows from them and `rho`; only `K`
     /// can be anything.
     pub fn from_expanded(bytes: &[u8; EXPANDED_KEY_LEN]) -> Result<Self, Error> {
-        with_clean_stack::<STACK, _>(|| {
+        cleanly(|| {
             let (rho, rest) = bytes.split_first_chunk().expect("a key is longer");
             let (key_seed, rest) = rest.split_at(32);
             let (_hash, rest) = rest.split_at(64);
@@ -134,7 +144,7 @@ impl SigningKey {
     /// Writes the key in the standard's expanded form (Algorithm 24). The caller has
     /// to wipe it.
     pub fn write_expanded(&self, out: &mut [u8; EXPANDED_KEY_LEN]) {
-        with_clean_stack::<STACK, _>(|| self.encode(out));
+        cleanly(|| self.encode(out));
     }
 
     /// `skEncode` (Algorithm 24). The stack is for the caller to wipe.
@@ -216,7 +226,8 @@ impl SigningKey {
         randomness: &[u8; 32],
     ) -> Result<[u8; SIGNATURE_LEN], Error> {
         let mut signature = [0; SIGNATURE_LEN];
-        let done = with_clean_stack::<STACK, _>(|| {
+        let mut done = false;
+        cleanly(|| {
             let mut rho = Secret::<[u8; 64]>::zeroed();
             shake256(&[&*self.private.seed, randomness, mu], &mut *rho);
             let mut work = Work {
@@ -230,8 +241,8 @@ impl SigningKey {
                 rounded: Secret::zeroed(),
                 hint: Secret::zeroed(),
             };
-            (0..MAX_ATTEMPTS)
-                .any(|i| self.attempt(mu, &rho, (i * L) as u16, &mut work, &mut signature))
+            done = (0..MAX_ATTEMPTS)
+                .any(|i| self.attempt(mu, &rho, (i * L) as u16, &mut work, &mut signature));
         });
         if done {
             Ok(signature)

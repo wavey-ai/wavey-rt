@@ -90,7 +90,8 @@ instructions that are not there.
 * The real kernels for x86-64, as they are compiled: `slh-dsa-simd/tools/kernels.py`
   finds a jump or an address in them that depends on more than the pointers and the
   number of steps. `tools/check.sh` does not run it.
-* What is left on the stack, and that 64 kB of it are enough: `tests/residue.rs`.
+* What is left on the stack and in the registers, and that 64 kB of the stack are enough:
+  `tests/residue.rs`.
 
 ## Limits
 
@@ -113,4 +114,5 @@ instructions that are not there.
   opt-level = 3
   ```
 * Power and electromagnetic radiation are not considered.
-* What was in registers is not wiped.
+* The registers are wiped on x86-64 and AArch64 only, and not while the work is going on: a
+  signal that comes then has the kernel write them to the stack.

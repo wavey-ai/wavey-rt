@@ -233,6 +233,7 @@ fn wots_sign<E: Engine<L>, const L: usize>(
 
 /// The root of a tree, and if something is to be signed the signature by one of its
 /// leaves: `xmss_node` and `xmss_sign`.
+#[inline(never)]
 pub fn xmss<E: Engine<L>, const L: usize>(
     signer: Signer<E>,
     layer: u8,
@@ -266,6 +267,7 @@ pub fn xmss<E: Engine<L>, const L: usize>(
 /// The signature with a few-time key, and its public key: `fors_sign` and
 /// `fors_pkFromSig`. The tree of 4096 leaves is done in eight parts, and then what is
 /// above them.
+#[inline(never)]
 pub fn fors_sign<E: Engine<L>, const L: usize>(
     signer: Signer<E>,
     tree: u64,

@@ -13,17 +13,23 @@ use crate::sha256::{with_engine, Engine, Sha256};
 use crate::signature::{split_mut, LAYERS};
 use crate::tree::{fors_sign, xmss, Signer, HEIGHT};
 use crate::{verify, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SIGNATURE_LEN};
-use secret_bytes::{memcheck, with_clean_stack};
+use secret_bytes::{memcheck, wipe_registers, with_clean_stack};
 
 /// More of the stack than anything here needs, which is 26 kB with sixteen lanes:
 /// `tests/residue.rs` says if it is not. That is in optimised builds. In others it is
 /// far from enough, but so much more is needed there, 1.3 MB, that wiping it would be
 /// too much for many a thread. See the limits in the documentation of the crate.
+///
+/// Below, `run` is never inlined, nor are the two functions of `tree.rs` that it calls. For
+/// what is in one function the compiler may take a place of its own on the stack each time,
+/// for every engine and for things that are never there at once: 57 kB with Rust 1.92 and
+/// `lto = "fat"`.
 pub(crate) const STACK: usize = 40 * 1024;
 
 /// Writes `PK.root` for the first 48 bytes of a secret key: `SK.seed`, `SK.prf` and
 /// `PK.seed`.
 pub fn public_root(kernel: Kernel, seeds: &[u8; 48], root: &mut [u8; 16]) {
+    #[inline(never)]
     fn run<E: Engine<L>, const L: usize>(engine: E, seeds: &[u8; 48], root: &mut [u8; 16]) {
         let [sk_seed, _, pk_seed] = seeds.as_chunks::<16>().0 else {
             unreachable!()
@@ -35,7 +41,8 @@ pub fn public_root(kernel: Kernel, seeds: &[u8; 48], root: &mut [u8; 16]) {
         };
         *root = bytes(xmss(signer, LAYERS as u8 - 1, 0, None));
     }
-    with_clean_stack::<STACK, _>(|| with_engine!(kernel, e => run(e, seeds, root)))
+    with_clean_stack::<STACK, _>(|| with_engine!(kernel, e => run(e, seeds, root)));
+    wipe_registers();
 }
 
 /// Signs a message in parts. `randomness` is `addrnd`, or `PK.seed` for the
@@ -47,6 +54,7 @@ pub fn sign(
     randomness: &[u8; 16],
     signature: &mut [u8; SIGNATURE_LEN],
 ) {
+    #[inline(never)]
     fn run<E: Engine<L>, const L: usize>(
         engine: E,
         key: &[u8; SECRET_KEY_LEN],
@@ -81,6 +89,7 @@ pub fn sign(
     with_clean_stack::<STACK, _>(|| {
         with_engine!(kernel, e => run(e, key, message, randomness, signature));
     });
+    wipe_registers();
     memcheck::mark_public(signature);
 }
 

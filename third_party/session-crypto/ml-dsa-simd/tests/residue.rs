@@ -1,5 +1,5 @@
-//! What is left on the stack: nothing that was made from a secret. Run it with
-//! `--release`.
+//! What is left on the stack and in the registers: nothing that was made from a secret.
+//! Run it with `--release`.
 #![cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -8,6 +8,7 @@
 
 use keccak_simd::shake256;
 use ml_dsa_simd::{SigningKey, EXPANDED_KEY_LEN, SIGNATURE_LEN};
+use test_support::registers::left_in_registers;
 use test_support::residue::{assert_none, deeper_than_wiped, left_behind, Left, OF_THE_WIPE};
 
 const SEEDS: [[u8; 32]; 2] = [[0x5A; 32], [0xC3; 32]];
@@ -76,14 +77,38 @@ fn only_pieces_of_what_is_public_are_public() {
 ///
 /// And that the call needs no more of the stack than it wipes, wherever its secrets are.
 fn check<S: Copy>(what: &str, secrets: [S; 2], public: &[Public; 2], mut call: impl FnMut(&S)) {
-    let mut left = left_behind(secrets, &mut call);
-    // The allocator leaves its addresses and sizes, too, and these depend on what it
-    // did before. What was made from a secret does not: with the same secret it is the
-    // same, and the other way round it is there the other way round, every time.
-    let [a, b] = secrets;
+    let stack = left(secrets, public, |s| left_behind(s, &mut call));
+    let registers = left(secrets, public, |s| left_in_registers(s, &mut call));
+    let deeper = deeper_than_wiped(WIPED - 4096, || call(&secrets[0]));
+    println!(
+        "{what}: {} words, {} in registers, {deeper:?} deeper",
+        stack.len(),
+        registers.len()
+    );
+    if !cfg!(debug_assertions) {
+        assert_none(&stack);
+        assert_none(&registers);
+        assert!(
+            deeper.is_some_and(|n| n <= OF_THE_WIPE),
+            "{what} goes deeper than it wipes: {deeper:?}"
+        );
+    }
+}
+
+/// What `look` finds with two secrets that was made from them and is not public.
+///
+/// The allocator leaves its addresses and sizes, too, and these depend on what it did
+/// before. What was made from a secret does not: with the same secret it is the same, and
+/// the other way round it is there the other way round, every time.
+fn left<S: Copy>(
+    [a, b]: [S; 2],
+    public: &[Public; 2],
+    mut look: impl FnMut([S; 2]) -> Vec<Left>,
+) -> Vec<Left> {
+    let mut left = look([a, b]);
     for _ in 0..5 {
-        let same = left_behind([a, a], &mut call);
-        let swapped = left_behind([b, a], &mut call);
+        let same = look([a, a]);
+        let swapped = look([b, a]);
         left.retain(|l| {
             let [x, y] = l.bytes;
             let depth = l.depth;
@@ -92,20 +117,12 @@ fn check<S: Copy>(what: &str, secrets: [S; 2], public: &[Public; 2], mut call: i
         });
     }
     left.retain(|l| !is_public(l, public));
-    let deeper = deeper_than_wiped(WIPED - 4096, || call(&a));
-    println!("{what}: {} words, {deeper:?} deeper", left.len());
-    if !cfg!(debug_assertions) {
-        assert_none(&left);
-        assert!(
-            deeper.is_some_and(|n| n <= OF_THE_WIPE),
-            "{what} goes deeper than it wipes: {deeper:?}"
-        );
-    }
+    left
 }
 
 /// One test and not three, so that no other thread allocates.
 #[test]
-fn nothing_is_left_on_the_stack() {
+fn nothing_is_left_behind() {
     only_pieces_of_what_is_public_are_public();
     of_the_key();
     of_the_mask();

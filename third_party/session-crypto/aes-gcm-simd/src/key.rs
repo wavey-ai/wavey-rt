@@ -11,9 +11,18 @@ pub(crate) fn within_limits(aad_len: usize, len: usize) -> bool {
 }
 
 /// How many bytes of the stack key setup may have used, which are overwritten
-/// after it: the deepest of the kernels, with room to spare for builds with
-/// debug assertions. It costs as much as a `memset` of this size, once per key.
+/// after it. It costs as much as a `memset` of this size, once per key.
+///
+/// The portable kernel needs the most, and any kernel does in a build with debug
+/// assertions, where the intrinsics may be calls.
 const SETUP_STACK: usize = 16 * 1024;
+/// The same for the vector kernels as they are built for use, which keep nearly
+/// everything in registers. 16 KiB took a fifth of the time of a key set-up.
+const SETUP_STACK_VECTOR: usize = if cfg!(debug_assertions) {
+    SETUP_STACK
+} else {
+    2 * 1024
+};
 
 /// An AES-256-GCM key: the expanded key and the kernel that made it, in one
 /// flat piece of memory that owns nothing else. Wiped whole on drop.
@@ -63,7 +72,11 @@ impl RawKey {
         unsafe {
             p.write_bytes(0, 1);
             let store = &raw mut (*p).store;
-            secret_bytes::with_clean_stack::<SETUP_STACK, _>(|| (ops.setup)(store, key));
+            if kernel == Kernel::PORTABLE {
+                secret_bytes::with_clean_stack::<SETUP_STACK, _>(|| (ops.setup)(store, key));
+            } else {
+                secret_bytes::with_clean_stack::<SETUP_STACK_VECTOR, _>(|| (ops.setup)(store, key));
+            }
             (&raw mut (*p).ops).write(ops);
             (&raw mut (*p).kernel).write(kernel);
         }
