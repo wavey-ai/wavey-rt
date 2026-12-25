@@ -3818,8 +3818,8 @@ impl Engine {
     /// Handles the `n` datagrams of the last `fill`.
     #[inline(always)]
     fn take_batch(&mut self, rx: &mut batch::RecvBatch, n: usize, now_us: u64) {
-        if self.spread_out(n, |k| rx.conn_id(k)) {
-            return self.take_batch_ahead(rx, n, now_us);
+        if n >= DISTANCE && self.crowded() && self.take_batch_ahead(rx, n, now_us) {
+            return;
         }
         for i in 0..n {
             if let Some((from, slice)) = rx.item_mut(i) {
@@ -3829,9 +3829,15 @@ impl Engine {
     }
 
     /// [`take_batch`](Self::take_batch) with hints for the sessions of the
-    /// datagrams that follow each one.
+    /// datagrams that follow each one. False: this batch is not worth them,
+    /// and nothing was done. (Decided here, out of line: next to the loop in
+    /// `take_batch` it cost an engine with one session 10 instructions a
+    /// datagram.)
     #[inline(never)]
-    fn take_batch_ahead(&mut self, rx: &mut batch::RecvBatch, n: usize, now_us: u64) {
+    fn take_batch_ahead(&mut self, rx: &mut batch::RecvBatch, n: usize, now_us: u64) -> bool {
+        if !self.spread_out(n, |k| rx.conn_id(k)) {
+            return false;
+        }
         let mut ahead = self.look_ahead(|k| rx.conn_id(k));
         for i in 0..n {
             self.hint(&mut ahead, rx.conn_id(i + DISTANCE));
@@ -3839,6 +3845,7 @@ impl Engine {
                 self.handle_incoming_dgram(now_us, from, slice);
             }
         }
+        true
     }
 
     /// One receive call per readable burst: it is repeated only while the
