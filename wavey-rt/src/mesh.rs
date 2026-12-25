@@ -5,7 +5,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::time::{Duration, Instant};
-use wavey_rt_core::{DeliveredPacket, Priority, SessionConfig, SessionStats, SharedPayload};
+use wavey_rt_core::{
+    DeliveredPacket, FeedbackMode, Priority, SessionConfig, SessionStats, SharedPayload,
+};
 #[cfg(test)]
 use wavey_rt_mio::Events;
 use wavey_rt_mio::{Engine, Poll, Token, Waiter};
@@ -27,6 +29,12 @@ pub enum MediaLane {
 
 impl MediaLane {
     /// Builds the tuned [`SessionConfig`] for this lane with `max_recovery_ms` ceiling.
+    ///
+    /// It serves both ends, so [`SessionConfig::feedback`] is
+    /// [`FeedbackMode::Steady`] as in every bare configuration. An end that
+    /// receives from a sender with many receivers sets
+    /// [`FeedbackMode::OnChange`]; [`ClientConfig`](crate::ClientConfig) and
+    /// [`MeshRelay`] do so by themselves.
     pub fn session_config(self, max_recovery_ms: u64) -> SessionConfig {
         let us = max_recovery_ms.max(1) * 1_000;
         match self {
@@ -438,6 +446,10 @@ fn oversized(buf: &Vec<u8>) -> bool {
 /// With two or more downstreams a forwarded unit is not copied per
 /// downstream: each run of received units is gathered in one buffer that
 /// every downstream session sends from in place.
+///
+/// To its upstream the relay is a receiver, and reports as
+/// [`FeedbackMode::OnChange`] says: its upstream may serve many relays. Use
+/// [`with_feedback`](Self::with_feedback) for another mode.
 pub struct MeshRelay {
     poll: Poll,
     waiter: Waiter,
@@ -452,6 +464,14 @@ pub struct MeshRelay {
     tx_conns: Vec<u32>,
     forwarded_pkts: u64,
     forwarded_bytes: u64,
+}
+
+/// The relay's side of the session with its upstream.
+fn upstream_config(cfg: &SessionConfig, feedback: FeedbackMode) -> SessionConfig {
+    SessionConfig {
+        feedback,
+        ..cfg.clone()
+    }
 }
 
 /// One received unit in `MeshRelay::run`.
@@ -480,7 +500,7 @@ impl MeshRelay {
         let poll = Poll::new()?;
         let cfg = lane.session_config(max_recovery_ms);
         let mut rx_engine = Engine::bind(poll.registry(), RELAY_RX_TOK, listen_addr, false)?;
-        rx_engine.set_single_listener(cfg.clone());
+        rx_engine.set_single_listener(upstream_config(&cfg, FeedbackMode::OnChange));
         let tx_bind: SocketAddr = if listen_addr.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
         } else {
@@ -506,6 +526,16 @@ impl MeshRelay {
             forwarded_pkts: 0,
             forwarded_bytes: 0,
         })
+    }
+
+    /// Sets when the relay reports to its upstream (default
+    /// [`FeedbackMode::OnChange`]). It holds for upstreams that connect from
+    /// now on: call it before the first [`step`](Self::step). When the
+    /// downstream receivers report is their own matter.
+    pub fn with_feedback(mut self, mode: FeedbackMode) -> Self {
+        self.rx_engine
+            .set_single_listener(upstream_config(&self.config, mode));
+        self
     }
 
     pub fn listen_addr(&self) -> SocketAddr {
@@ -539,6 +569,11 @@ impl MeshRelay {
 
     pub fn forwarded_bytes(&self) -> u64 {
         self.forwarded_bytes
+    }
+
+    /// What the relay has received from its current upstream, and reported.
+    pub fn upstream_stats(&self) -> Option<SessionStats> {
+        self.rx_engine.stats(self.upstream?)
     }
 
     pub fn downstream_stats(&self, idx: usize) -> Option<SessionStats> {

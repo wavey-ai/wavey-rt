@@ -50,7 +50,9 @@ fn sdk_1rtt_contributor_delivers_video_and_audio_frames() {
 
 #[test]
 fn sdk_receiver_reports_as_told() {
-    let steady = ClientConfig::for_lane(MediaLane::Video4k, 40);
+    let default = ClientConfig::for_lane(MediaLane::Video4k, 40);
+    assert_eq!(default.to_session_config().feedback, FeedbackMode::OnChange);
+    let steady = default.with_feedback(FeedbackMode::Steady);
     assert_eq!(steady.to_session_config().feedback, FeedbackMode::Steady);
     let cfg = steady.clone().with_feedback(FeedbackMode::OnChange);
     assert_eq!(cfg.to_session_config().feedback, FeedbackMode::OnChange);

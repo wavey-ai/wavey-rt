@@ -433,7 +433,7 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 | [`wavey-rt-blood/`](wavey-rt-blood/) | **Blood** | Complete parallel **100% safe, zero-dependency** port (`wire`, `gf256` 4-way AVX2/NEON safe SIMD, `fec`, `rtt`, `pacer`, `path`, `crypto`, `session`, `engine`, `netsim_lab`, `wan_lab` pure `io_uring` datapath) + all decision logs (`LAB-LOG.md`, `BEAT-RUST-REPORT.md`) and verbatim raw lab artifacts. |
 
 ```rust
-use wavey_rt::{SessionConfig, mesh::MediaLane};
+use wavey_rt::{FeedbackMode, SessionConfig, mesh::MediaLane};
 
 // 1. Broadcast 4K contribution ingest (replaces C SRT & C RIST)
 let ingest = SessionConfig::broadcast_video(105_000); // 105 ms TSBPD playout
@@ -443,6 +443,10 @@ let backbone = MediaLane::Video4k.session_config(300); // Immediate release, W=6
 
 // 3. Ultra-low-latency 1 ms Opus Custom / 24-bit PCM audio
 let audio = MediaLane::AudioOpus1ms.session_config(30); // Zero-quantum, W=32 RLNC, 0% clean tax
+
+// 4. A viewer of a server with many viewers: it reports when it has something to say, not every
+//    10 ms, which spares the server up to 58% of its cycles. Listener and MeshRelay do so by themselves.
+let viewer = SessionConfig { feedback: FeedbackMode::OnChange, ..MediaLane::Video4k.session_config(80) };
 ```
 
 ---
