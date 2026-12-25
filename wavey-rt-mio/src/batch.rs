@@ -2676,10 +2676,10 @@ mod tests {
                 assert!(k <= BATCH);
                 let ids: Vec<_> = (0..k).map(|i| rx.conn_id(i).unwrap()).collect();
                 assert_eq!(rx.conn_id(k), None);
-                for i in 0..k {
+                for (i, &ahead) in ids.iter().enumerate() {
                     let (from, d) = rx.item_mut(i).unwrap();
                     let id = d.get(4..8).map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
-                    assert_eq!(ids[i], id, "datagram {i} of {} bytes", d.len());
+                    assert_eq!(ahead, id, "datagram {i} of {} bytes", d.len());
                     got.push((from, d.to_vec()));
                     // The slice is the caller's: writing it over must not
                     // show in any other datagram.

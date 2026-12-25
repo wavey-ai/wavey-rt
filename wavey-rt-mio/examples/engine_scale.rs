@@ -12,6 +12,7 @@
 //! SESSIONS=2048 cargo run --release -p wavey-rt-mio --example engine_scale
 //!   SIDE=rx|tx   measure the receiving engine or the sending one (rx)
 //!   SESSIONS=n   sessions (512)
+//!   ACTIVE=n     how many of them have media, the others are silent (all)
 //!   PAY=n        payload bytes per datagram (100)
 //!   RUN=n        datagrams of one session in a row, one frame (1)
 //!   GROUP=n      sessions that send before the receiver gets its turn (64)
@@ -358,7 +359,10 @@ fn main() {
         order.swap(i, below(i as u64 + 1) as usize);
     }
 
-    let groups = n.div_ceil(group);
+    let active = env("ACTIVE", n).clamp(1, n);
+    order.truncate(active);
+    let group = group.min(active);
+    let groups = active.div_ceil(group);
     let plan = Plan {
         order: Arc::new(order),
         group,
@@ -441,7 +445,7 @@ fn main() {
                 }
                 let _ = a.shutdown();
                 if !rx_side {
-                    let per = (meas * n * plan.run as usize) as f64;
+                    let per = (meas * plan.order.len() * plan.run as usize) as f64;
                     meter.print("queue", 0, per);
                     meter.print("service", 1, per);
                 }
@@ -522,7 +526,7 @@ fn main() {
     let (refused, io) = sender.join().unwrap();
     receiver.join().unwrap();
     println!(
-        "side={} sessions={n} pay={} run={run} group={group} enc={} | sent={} refused={refused} {}",
+        "side={} sessions={n} active={active} pay={} run={run} group={group} enc={} | sent={} refused={refused} {}",
         if rx_side { "rx" } else { "tx" },
         plan.pay,
         u8::from(enc),

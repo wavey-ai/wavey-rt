@@ -818,7 +818,9 @@ impl Engine {
                 ring, tx, woken, ..
             } = &mut *io;
             let mut cq = ring.0.completions();
-            let mut ahead = (self.spread_out() && cq.waiting() >= DISTANCE)
+            let n = if self.crowded() { cq.waiting() } else { 0 };
+            let mut ahead = self
+                .spread_out(n, |k| cq.conn_id(k))
                 .then(|| self.look_ahead(|k| cq.conn_id(k)));
             loop {
                 if let Some(next) = ahead.as_mut() {

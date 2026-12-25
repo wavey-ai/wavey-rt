@@ -405,6 +405,8 @@ pub struct Engine {
     /// Slots in `due_now` whose `due` is still `Some(0)`.
     due_now_live: usize,
     work: VecDeque<usize>,
+    /// How many sessions the datagrams that arrive are for.
+    mix: ahead::Mix,
     outbox: batch::Outbox,
     sender: Box<batch::Sender>,
     /// The poll the socket is registered with: the caller's, or the
@@ -2008,6 +2010,7 @@ impl Engine {
             due_now: VecDeque::new(),
             due_now_live: 0,
             work: VecDeque::new(),
+            mix: ahead::Mix::default(),
             outbox: batch::Outbox::new(),
             sender,
             registry,
@@ -3812,7 +3815,7 @@ impl Engine {
     /// Handles the `n` datagrams of the last `fill`.
     #[inline(always)]
     fn take_batch(&mut self, rx: &mut batch::RecvBatch, n: usize, now_us: u64) {
-        if n >= DISTANCE && self.spread_out() {
+        if self.spread_out(n, |k| rx.conn_id(k)) {
             return self.take_batch_ahead(rx, n, now_us);
         }
         for i in 0..n {
