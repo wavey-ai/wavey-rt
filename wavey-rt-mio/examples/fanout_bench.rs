@@ -1046,10 +1046,12 @@ fn run_aud_rx(args: &[String]) -> String {
         pkts_dup: u64,
         feedback_sent: u64,
         churn_joins: u64,
+        churn_asks: u64,
         steady_jits: Vec<u64>,
         heavy_jits: Vec<u64>,
         all_jits: Vec<u64>,
         join_lats_us: Vec<u64>,
+        first_frame_us: Vec<u64>,
         dones: Vec<FrameDone>,
         rows: Vec<DumpRow>,
     }
@@ -1090,7 +1092,12 @@ fn run_aud_rx(args: &[String]) -> String {
                 // again answers a repeated WVJN, not the next one.
                 let mut used_srv_x = vec![[0u8; 32]; n];
                 let mut churn_joins = 0u64;
+                let mut churn_asks = 0u64;
                 let mut join_lats_us = Vec::new();
+                // When a viewer asked that has the new session but no whole
+                // frame from it yet, and how long those took that have one.
+                let mut waiting_since: Vec<Option<u64>> = vec![None; n];
+                let mut first_frame_us = Vec::new();
 
                 for (k, &li) in locals.iter().enumerate() {
                     let vid = viewer_offset + li;
@@ -1169,6 +1176,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                                 );
                                                 churn_joins += 1;
                                                 join_lats_us.push(cur_us.saturating_sub(start_us));
+                                                waiting_since[k] = Some(start_us);
                                             }
                                         }
                                         continue;
@@ -1185,6 +1193,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                                 frame_sts[k][fidx] = sts;
                                                 if frame_got[k][fidx] == fcnt {
                                                     frame_done[k][fidx] = cur_us;
+                                                    first_frame_us.extend(waiting_since[k].take().map(|since| cur_us - since));
                                                 }
                                             }
                                         } else {
@@ -1222,6 +1231,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                         jpkt[8..40].copy_from_slice(&kp.x25519_public_bytes());
                                         jpkt[40..40 + MLKEM768_EK_LEN].copy_from_slice(&kp.mlkem_ek_bytes());
                                         let _ = socks[k].send_to(&jpkt, peer);
+                                        churn_asks += 1;
                                         pending_kp[k] = Some((kp, cur_us, cur_us + 80_000));
                                         next_churn_us[k] = cur_us + churn_ms * 1_000;
                                     } else if let Some((ref kp, _st, ref mut retry_us)) = pending_kp[k] {
@@ -1256,6 +1266,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                             frame_sts[k][fidx] = sts;
                                             if frame_got[k][fidx] == fcnt {
                                                 frame_done[k][fidx] = cur_us;
+                                                first_frame_us.extend(waiting_since[k].take().map(|since| cur_us - since));
                                             }
                                         }
                                     } else {
@@ -1280,10 +1291,12 @@ fn run_aud_rx(args: &[String]) -> String {
                     pkts_dup: 0,
                     feedback_sent: 0,
                     churn_joins,
+                    churn_asks,
                     steady_jits: Vec::new(),
                     heavy_jits: Vec::new(),
                     all_jits: Vec::new(),
                     join_lats_us,
+                    first_frame_us,
                     dones: Vec::new(),
                     rows: Vec::new(),
                 };
@@ -1360,6 +1373,8 @@ fn run_aud_rx(args: &[String]) -> String {
     let mut pkts_dup = 0u64;
     let mut feedback_sent = 0u64;
     let mut churn_joins = 0u64;
+    let mut churn_asks = 0u64;
+    let mut first_frames = Vec::new();
     let mut all_jits = Vec::new();
     let mut steady_jits = Vec::new();
     let mut heavy_jits = Vec::new();
@@ -1379,6 +1394,8 @@ fn run_aud_rx(args: &[String]) -> String {
         pkts_dup += w.pkts_dup;
         feedback_sent += w.feedback_sent;
         churn_joins += w.churn_joins;
+        churn_asks += w.churn_asks;
+        first_frames.extend(w.first_frame_us);
         all_jits.extend(w.all_jits);
         steady_jits.extend(w.steady_jits);
         heavy_jits.extend(w.heavy_jits);
@@ -1403,11 +1420,13 @@ fn run_aud_rx(args: &[String]) -> String {
     let steady_p99 = pct(&mut steady_jits, 99);
     let heavy_p99 = pct(&mut heavy_jits, 99);
     let join_p99 = pct(&mut join_lats, 99);
+    let (join_p50, first_p50, first_p99) = (pct(&mut join_lats, 50), pct(&mut first_frames, 50), pct(&mut first_frames, 99));
     let delay_json = if delay_stats { format!(",{}", delay_stats_json(dones, arg_u64(args, "--delay-stats", 0) > 1)) } else { String::new() };
     format!(
-        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"pkts_dup\":{pkts_dup},\"feedback_sent\":{feedback_sent},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
+        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"pkts_dup\":{pkts_dup},\"feedback_sent\":{feedback_sent},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"churn_asks\":{churn_asks},\"churn_join_p50_ms\":{join_p50:.3},\"churn_first_frames\":{},\"churn_first_frame_p50_ms\":{first_p50:.3},\"churn_first_frame_p99_ms\":{first_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
         all_tot.saturating_sub(all_ok),
         steady_tot.saturating_sub(steady_ok),
+        first_frames.len(),
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
         u1.rss_mb
     )
