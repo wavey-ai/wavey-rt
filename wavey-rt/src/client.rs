@@ -1634,6 +1634,44 @@ mod tests {
         assert!(matches!(poll(&mut send, &task), Ready(Ok(_))));
     }
 
+    /// The buffers of frames that were read go back to the I/O thread, which
+    /// frees them: many more than fit on the way leave nothing behind, nor
+    /// do those that a dropped receiver never read.
+    #[test]
+    fn the_io_thread_gets_its_buffers_back() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 5);
+        let listener = Listener::bind(any, cfg.clone()).unwrap();
+        let sender = Sender::connect(listener.local_addr(), cfg).unwrap();
+        let receiver = listener.accept().unwrap();
+        for burst in 0..60 {
+            for f in burst * 50..(burst + 1) * 50 {
+                sender.send_frame_with_id(f, Priority::Ref, vec![f as u8; 100]).unwrap();
+            }
+            for _ in 0..50 {
+                let frame = receiver.recv_frame().unwrap();
+                assert_eq!(frame.payload, vec![frame.frame_id as u8; 100]);
+            }
+        }
+        assert_eq!(listener.shared.returns.left(), 0);
+
+        let stream = Arc::clone(&receiver.stream);
+        for f in 0..5u32 {
+            sender.send_frame_with_id(3_000 + f, Priority::Ref, vec![1; 100]).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while stream.frames.len() != 5 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(receiver);
+        assert_eq!(stream.frames.len(), 0);
+        assert_eq!(listener.shared.returns.left(), 0);
+        // This handle is all that keeps the I/O thread from freeing the
+        // stream, which is its own.
+        assert_eq!(Arc::strong_count(&stream), 2);
+    }
+
     /// A reader stopped while it holds a queue's lock (here: the test, for
     /// as long as it likes) must not keep the I/O thread from ending.
     #[test]

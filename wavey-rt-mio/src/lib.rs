@@ -4511,4 +4511,149 @@ mod forward_tests {
         assert_eq!(back, FORWARD_SPENT);
         assert_eq!(a.dropped + b.dropped, 0);
     }
+
+    /// Two engines of a group, with the polls their wakers belong to.
+    fn engines() -> [(mio::Poll, Engine); 2] {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let group = ShardGroup::bind(any, 2, &EngineConfig::default()).unwrap();
+        [0, 1].map(|i| {
+            let poll = mio::Poll::new().unwrap();
+            let waker = Arc::new(mio::Waker::new(poll.registry(), Token(9)).unwrap());
+            let engine = group.engine(i, poll.registry(), Token(i), waker);
+            (poll, engine.unwrap())
+        })
+    }
+
+    /// The engine itself sends the memory home, it does not free it.
+    #[test]
+    fn an_engine_returns_what_it_was_forwarded() {
+        let [(_p, mut a), (_q, mut b)] = engines();
+        let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for round in 1..=20 {
+            let link = a.shard.as_mut().unwrap();
+            link.forward(1, from, &[0; 100]);
+            let memory = link.out[1].data.as_ptr();
+            link.post_all();
+            b.drain_shard_inbox(0);
+            assert_eq!(b.shard.as_ref().unwrap().received, round);
+            let back = a.shard.as_mut().unwrap().spent.try_recv();
+            let back = back.expect("freed by the wrong shard");
+            assert_eq!((back.data.as_ptr(), back.items.len()), (memory, 0));
+        }
+    }
+
+    /// More was forwarded than is taken in one pass, and then nothing: no
+    /// further ring says that the rest is there.
+    #[test]
+    fn what_one_pass_leaves_in_the_inbox_the_next_one_finds() {
+        const BATCHES: usize = 2 * MAX_READ_PER_PASS / FORWARD_BATCH + 1;
+        let [(_p, mut a), (_q, mut b)] = engines();
+        let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for _ in 0..BATCHES * FORWARD_BATCH {
+            a.shard.as_mut().unwrap().forward(1, from, &[0; 20]);
+        }
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            b.drain_shard_inbox(0);
+            received.push((b.shard.as_ref().unwrap().received as usize, b.shard_again));
+        }
+        let all = (BATCHES * FORWARD_BATCH, false);
+        let want = [
+            (MAX_READ_PER_PASS, true),
+            (2 * MAX_READ_PER_PASS, true),
+            all,
+            all,
+        ];
+        assert_eq!(received, want);
+    }
+}
+
+#[cfg(test)]
+mod hello_desk_tests {
+    use super::*;
+
+    const QUEUE: usize = 4;
+
+    /// An engine with a handshake worker, and its poll.
+    fn engine() -> (mio::Poll, Engine) {
+        let poll = mio::Poll::new().unwrap();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut engine = Engine::bind(poll.registry(), Token(0), any, true).unwrap();
+        let worker = HandshakeWorker::spawn(1, QUEUE).unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), Token(1)).unwrap());
+        engine.set_handshake_worker(&worker, waker);
+        (poll, engine)
+    }
+
+    /// The hello of caller `n`. Its key material is nonsense: the worker
+    /// has as much to do, and the engine rejects it.
+    fn park(engine: &mut Engine, n: usize) {
+        let hs = HandshakePayload {
+            pubkey: [9; 32],
+            cookie: [0; 32],
+            latency_us: 1,
+            max_payload: 1_000,
+            fec_enabled: false,
+            encrypted: true,
+            peer_conn_id: 1 + n as u32,
+        };
+        let from = SocketAddr::from(([127, 0, 0, 1], 1_000 + n as u16));
+        let ek = [0xFF; MLKEM768_EK_LEN];
+        engine.park_hello(0, (from, hs.peer_conn_id), &hs, 0, Some(&ek));
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Every result that is taken makes room for another job: the worker is
+    /// in use for as long as the engine lives.
+    #[test]
+    fn the_worker_never_stops_being_used() {
+        let (_poll, mut engine) = engine();
+        let all = 5 * engine.hello_worker.as_ref().unwrap().inbox.done.capacity();
+        for n in 0..all {
+            park(&mut engine, n);
+            assert_eq!(engine.hello_stats.offloaded, n as u64 + 1);
+            wait_for("no answer from the worker", || {
+                engine.run_handshakes(0);
+                engine.hello_pending.is_empty()
+            });
+            assert_eq!(engine.hello_worker.as_ref().unwrap().out, 0);
+        }
+        assert_eq!(engine.hello_stats.rejected, all as u64);
+    }
+
+    /// An engine that does not look for its results lends the worker no
+    /// more jobs than there is room for results, so the worker goes on
+    /// serving other engines.
+    #[test]
+    fn an_engine_that_stands_still_does_not_hold_up_the_worker() {
+        let (_poll, mut engine) = engine();
+        let desk = engine.hello_worker.as_ref().unwrap();
+        let (worker, room) = (desk.worker.clone(), desk.inbox.done.capacity());
+        for n in 0..room + 3 {
+            park(&mut engine, n);
+            // (Each job has a handle to the inbox until it is finished.)
+            wait_for("the worker stands still", || {
+                Arc::strong_count(&engine.hello_worker.as_ref().unwrap().inbox) == 1
+            });
+        }
+        assert_eq!(engine.hello_worker.as_ref().unwrap().out, room);
+        assert_eq!(engine.hello_stats.offloaded, room as u64);
+        assert_eq!(engine.hello_fifo.len(), 3, "for this thread to do");
+
+        let (_other_poll, mut other) = self::engine();
+        let waker = other.hello_worker.take().unwrap().inbox.waker.clone();
+        other.set_handshake_worker_with(&worker, waker);
+        park(&mut other, 0);
+        wait_for("the worker serves nobody else", || {
+            other.run_handshakes(0);
+            other.hello_pending.is_empty()
+        });
+    }
 }

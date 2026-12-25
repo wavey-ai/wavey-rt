@@ -57,6 +57,12 @@ impl Returns {
         self.send_left(refused)
     }
 
+    /// Buffers that wait with the readers.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> usize {
+        self.left_len.load(Ordering::Relaxed)
+    }
+
     #[cold]
     fn send_left(&self, refused: Option<Vec<u8>>) -> bool {
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);

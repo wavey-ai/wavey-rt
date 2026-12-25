@@ -606,17 +606,18 @@ impl ShardHandle {
     /// now, or with one of the next questions. (Of those left behind two are
     /// looked at, so they get fewer however many tasks ask.)
     fn settle(&self, asking: Asking) {
-        if asking.settled() {
-            return;
-        }
+        let asking = Some(asking).filter(|a| !a.settled());
         let mut unsettled = self.unsettled.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..2 {
-            match unsettled.pop_front() {
-                Some(old) if !old.settled() => unsettled.push_back(old),
-                _ => {}
+        let mut old = [const { None }; 2];
+        for old in &mut old {
+            *old = unsettled.pop_front();
+            if old.as_ref().is_some_and(|a| !a.settled()) {
+                unsettled.extend(old.take());
             }
         }
-        unsettled.push_back(asking);
+        unsettled.extend(asking);
+        // `old` is freed after the lock.
+        drop(unsettled);
     }
 }
 
@@ -2222,6 +2223,45 @@ mod tests {
         let (cmd, question) = handle.ask_for_session(rig._sink.local_addr().unwrap(), cfg, conn_id);
         handle.control(cmd).unwrap();
         question
+    }
+
+    /// Whoever asked frees what he allocated for the question, the answer
+    /// that he did not wait for included; if he is earlier than the shard,
+    /// with a later question.
+    #[test]
+    fn the_memory_of_a_question_is_freed_by_who_asked() {
+        let mut rig = rig(RuntimeConfig::default(), 1);
+        let handle = Arc::clone(&rig.handle);
+        let left = || handle.unsettled.lock().unwrap().len();
+        for peer in 1..=5 {
+            drop(ask(&handle, &rig, None, peer));
+            assert_eq!(left(), peer as usize, "the shard has a hand on it");
+        }
+        rig.shard.run_commands();
+        assert_eq!(left(), 5);
+        for want in [3, 1, 0, 0] {
+            let (reply, question) = handle.question(None);
+            let what = Query::Engine;
+            handle.control(ShardCmd::Query { what, reply }).unwrap();
+            rig.shard.run_commands();
+            assert!(question.wait().is_some());
+            drop(question);
+            assert_eq!(left(), want);
+        }
+
+        // The configuration's box makes the round trip.
+        let to = rig._sink.local_addr().unwrap();
+        let (cmd, question) = handle.ask_for_session(to, SessionConfig::default(), None);
+        let ShardCmd::AddSession { cfg, .. } = &cmd else {
+            unreachable!()
+        };
+        let memory: *const SessionConfig = &**cfg;
+        handle.control(cmd).unwrap();
+        rig.shard.run_commands();
+        let Some(Answer::Added(Ok(_), cfg)) = question.wait() else {
+            panic!("no session")
+        };
+        assert!(std::ptr::eq(&*cfg, memory));
     }
 
     fn told(question: &Question) -> io::Result<u32> {

@@ -340,6 +340,27 @@ fn broadcast_shares_one_buffer_and_keeps_frame_order() {
     assert_eq!(Arc::strong_count(&small), 1);
 }
 
+/// The application can have the buffer of a broadcast back, to fill it again,
+/// as soon as every shard has finished with it.
+#[test]
+fn a_broadcast_buffer_can_be_used_again() {
+    let rt = Runtime::bind(local(), 3).unwrap();
+    let mut buffer: Arc<[u8]> = vec![0; 20_000].into();
+    for f in 0..10u32 {
+        Arc::get_mut(&mut buffer).expect("nobody else has it")[0] = f as u8;
+        assert_eq!(rt.try_broadcast_frame(f, Priority::Audio, buffer.clone()), 3);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut freed = 0;
+        while Arc::strong_count(&buffer) != 1 {
+            assert!(Instant::now() < deadline, "{freed} of 3 handles freed");
+            freed += rt.free_sent_payloads();
+            thread::yield_now();
+        }
+        assert_eq!(freed, 3);
+    }
+    assert_eq!(rt.stats().unkept_payloads, 0);
+}
+
 /// A sink that notes when the first datagram of each frame arrived.
 fn frame_sink(frames: usize) -> (SocketAddr, Arc<Vec<AtomicU64>>, Arc<AtomicBool>, thread::JoinHandle<()>, Instant) {
     let sock = socket2::Socket::new(
