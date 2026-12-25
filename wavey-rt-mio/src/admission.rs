@@ -393,17 +393,20 @@ impl Opening {
 }
 
 impl Engine {
-    /// A ServerHello for slot `idx`. `common` and `hs` are its decoded
-    /// header and body.
+    /// A ServerHello for slot `idx`; `hs` is its decoded body.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn server_hello(
         &mut self,
         idx: usize,
         now_us: u64,
         from: SocketAddr,
-        common: CommonHeader,
         hs: &HandshakePayload,
         data: &[u8],
     ) {
+        let Some(common) = CommonHeader::decode(data) else {
+            return;
+        };
         let e = &mut self.slots[idx];
         if e.peer != from || !e.is_caller {
             return;
@@ -732,14 +735,18 @@ impl Engine {
     /// [`handle_local_dgram`](Self::handle_local_dgram) for the media,
     /// feedback and probes of an unsettled slot.
     #[cold]
+    #[inline(never)]
     pub(crate) fn unsettled_dgram(
         &mut self,
         idx: usize,
         now_us: u64,
         from: SocketAddr,
-        common: CommonHeader,
         data: &mut [u8],
     ) {
+        // Decoded once more, so that the data path need not keep it.
+        let Some(common) = CommonHeader::decode(data) else {
+            return;
+        };
         let e = &mut self.slots[idx];
         if !e.connected {
             return;
@@ -781,6 +788,7 @@ impl Engine {
 
     /// The turn of an unsettled slot in a pass.
     #[cold]
+    #[inline(never)]
     pub(crate) fn serve_unsettled(&mut self, idx: usize, now_us: u64) -> io::Result<()> {
         let e = &self.slots[idx];
         if !e.connected {
@@ -799,17 +807,6 @@ impl Engine {
         self.media_ticks += u64::from(s.has_buffered_media());
         if self.blocked {
             return Ok(());
-        }
-        if is_caller {
-            let staged = self.stage(idx, now_us);
-            let e = &mut self.slots[idx];
-            let sent = e.session.as_ref().unwrap().stats().pkts_sent;
-            if let Some(op) = e.opening.as_mut() {
-                if op.trial_since_us.is_none() && sent != op.sent_before {
-                    op.trial_since_us = Some(now_us);
-                }
-            }
-            return staged;
         }
         for _ in 0..MAX_SEND_PER_SESSION {
             if self.media_room(idx) == 0 {
@@ -830,6 +827,15 @@ impl Engine {
             }
             if e.standing == Standing::Silent {
                 self.adm.pool_used += n as u64;
+            }
+        }
+        if is_caller {
+            let e = &mut self.slots[idx];
+            let sent = e.session.as_ref().unwrap().stats().pkts_sent;
+            if let Some(op) = e.opening.as_mut() {
+                if op.trial_since_us.is_none() && sent != op.sent_before {
+                    op.trial_since_us = Some(now_us);
+                }
             }
         }
         Ok(())
@@ -864,6 +870,8 @@ impl Engine {
     }
 
     /// The next deadline of an unsettled slot.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn unsettled_due(&self, idx: usize, now_us: u64) -> Option<u64> {
         let e = &self.slots[idx];
         if !e.connected {
@@ -889,6 +897,7 @@ impl Engine {
 
     /// Whether media for an unsettled slot is still queued.
     #[cold]
+    #[inline(never)]
     pub(crate) fn queue_open(&self, idx: usize, now_us: u64) -> bool {
         let since = self.slots[idx].closed_since_us;
         since == 0 || now_us.saturating_sub(since) <= CLOSED_QUEUE_US

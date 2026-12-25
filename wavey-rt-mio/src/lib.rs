@@ -2281,6 +2281,7 @@ impl Engine {
         }
     }
 
+    #[inline(always)]
     fn refresh(&mut self, idx: usize, now: u64) {
         let e = &mut self.slots[idx];
         let Some(s) = e.session.as_ref() else {
@@ -3129,7 +3130,7 @@ impl Engine {
                     let Some(idx) = self.slot_of(common.conn_id) else {
                         return;
                     };
-                    self.server_hello(idx, now_us, from, common, &hs, data);
+                    self.server_hello(idx, now_us, from, &hs, data);
                 }
                 _ => {}
             }
@@ -3139,7 +3140,7 @@ impl Engine {
         if let Some(idx) = self.slot_of(common.conn_id) {
             let e = &mut self.slots[idx];
             if e.unsettled {
-                return self.unsettled_dgram(idx, now_us, from, common, data);
+                return self.unsettled_dgram(idx, now_us, from, data);
             }
             let s = e.session.as_mut().unwrap();
             // `e.peer` is path 0's address (kept equal to the path table's
@@ -3199,6 +3200,17 @@ impl Engine {
     #[inline]
     fn seen(&self) -> (u64, u64) {
         (self.media_ticks, self.hello_stats.accepted + self.adm.events)
+    }
+
+    /// A send failed for good during the turn of `idx`: it and the sessions
+    /// that still waited for theirs get one in the next pass.
+    #[cold]
+    fn end_pass(&mut self, idx: usize, e: io::Error) -> io::Result<()> {
+        self.schedule(idx, Some(0));
+        while let Some(i) = self.work.pop_front() {
+            self.schedule(i, Some(0));
+        }
+        Err(e)
     }
 
     /// Drains incoming UDP datagrams (via `recvmmsg(64)` on Linux), runs due
@@ -3407,24 +3419,19 @@ impl Engine {
         }
         self.collect_due(now_us);
         while let Some(idx) = self.work.pop_front() {
-            let staged = if self.slots[idx].unsettled {
-                self.serve_unsettled(idx, now_us)
+            if self.slots[idx].unsettled {
+                if let Err(e) = self.serve_unsettled(idx, now_us) {
+                    return self.end_pass(idx, e);
+                }
             } else {
                 let s = self.slots[idx].session.as_mut().unwrap();
                 s.on_timer(now_us);
                 self.media_ticks += u64::from(s.has_buffered_media());
-                if self.blocked {
-                    Ok(())
-                } else {
-                    self.stage(idx, now_us)
+                if !self.blocked {
+                    if let Err(e) = self.stage(idx, now_us) {
+                        return self.end_pass(idx, e);
+                    }
                 }
-            };
-            if let Err(e) = staged {
-                self.schedule(idx, Some(0));
-                while let Some(i) = self.work.pop_front() {
-                    self.schedule(i, Some(0));
-                }
-                return Err(e);
             }
             self.refresh(idx, now_us);
         }
