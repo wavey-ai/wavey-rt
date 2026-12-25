@@ -9,10 +9,13 @@
 //!   grid:    full (default, 8,640 cases: RTT 1-250 ms, loss 1-25 %, reorder, outages)
 //!            tight (6,912 cases: RTT 1-12 ms with latency 6-24 ms)
 //!            ext   (Immediate / Auto delivery, AES-GCM, small rings)
+//!            thin  (6,400 cases of 20 s: audio and video of 0.1 to 4 Mbit/s)
 //!   options: quick        every 7th case of the full grid
 //!            shard=K/N    only cases with n % N == K (run N processes in parallel)
 //!            only=a,b,c   only these case numbers
 //!            batch=N      drain with recv_batch_with(N) instead of recv_packet_with
+//!            seed=N       other losses (thin grid only)
+//!            feedback=on-change  the receiver reports on change only
 //! ```
 
 #[path = "../tests/support/wiresim.rs"]
