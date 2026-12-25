@@ -404,9 +404,10 @@ pub struct Config {
     /// Falls back to duplicate descriptors if registration fails.
     pub fixed_files: bool,
     /// Register the ring fd with the issuer thread (no fd lookup per
-    /// `io_uring_enter`). Off by default: three series of
-    /// `uring_udp_bench micro` and the fan-out scenario showed no
-    /// difference outside the noise (nor did a Zen 5 on Linux 7.3), and the
+    /// `io_uring_enter`). It saves a thread that wakes up for every datagram
+    /// 1.6% of its CPU time (1.0 to 3.2%, 84 pairs of runs on a Zen 5 with
+    /// Linux 7.3), and nothing that could be measured where a wake-up brings
+    /// more to do. Off by default, because the
     /// registration belongs to the thread, which can only give it up
     /// itself: a ring with it that is dropped on another thread stays
     /// alive in the kernel, sockets and all, until its own thread exits,
@@ -863,6 +864,8 @@ struct MsgSlot {
     cmsg: [u64; 3],
 }
 
+// (In this order: see `RxState`.)
+#[repr(C, align(64))]
 struct TxState {
     sqes: *mut Sqe,
     sq_mask: u32,
@@ -877,18 +880,19 @@ struct TxState {
     slots: *mut MsgSlot,
     slots_cap: u32,
     slots_used: u32,
+    // The second line.
     socks: Box<[TxSock]>,
+    /// Tag of the train in each send slot of the current batch.
+    slot_tags: Box<[u16]>,
+    sends: u64,
+    /// Caller's tag for the sends queued from now on (`Ring::set_send_tag`).
+    tag: u16,
     /// `IOSQE_FIXED_FILE` or 0.
     file_flag: u8,
     /// A `SENDMSG` train was queued since the last `Ring::gso_scan`.
     gso_queued: bool,
     /// Sockets with a probe train in the current batch.
     probing: Vec<u16>,
-    sends: u64,
-    /// Caller's tag for the sends queued from now on (`Ring::set_send_tag`).
-    tag: u16,
-    /// Tag of the train in each send slot of the current batch.
-    slot_tags: Box<[u16]>,
 }
 
 impl TxState {
@@ -1308,53 +1312,58 @@ struct RxSock {
     arm: u8,
 }
 
+// What every wake-up reads comes first and fills two cache lines: a thread that
+// wakes up finds it out of the nearest caches.
+#[repr(C, align(64))]
 struct RxState {
     cqes: *mut Cqe,
-    cq_mask: u32,
-    cq_entries: u32,
-    /// Local head; published to the kernel at the end of each batch.
-    cq_head: u32,
-    cq_tail: u32,
     cq_khead: *const AtomicU32,
     cq_ktail: *const AtomicU32,
     pool: *mut u8,
-    buf_len: u32,
-    buf_count: u32,
     /// Provided-buffer ring (null in legacy mode).
     bring: *mut sys::BufEntry,
+    cq_mask: u32,
+    /// Local head; published to the kernel at the end of each batch.
+    cq_head: u32,
+    cq_tail: u32,
+    buf_len: u32,
+    buf_count: u32,
     bmask: u16,
     btail: u16,
+    // The second line.
+    socks: Box<[RxSock]>,
+    cqes_reaped: u64,
+    datagrams: u64,
+    wakes: u64,
+    /// The timer of `kept`, whether its poll is armed, and whether it has
+    /// gone off.
+    alarm: Option<RawFd>,
+    alarm_armed: bool,
+    alarm_rang: bool,
+    /// There has been one: its completions may still be in the queue.
+    has_alarm: bool,
+    /// Something for `Ring::housekeeping` to do before the next enter.
+    hk: bool,
     bdirty: bool,
-    /// Legacy mode: buffers waiting for a `PROVIDE_BUFFERS` SQE.
-    legacy_pending: Vec<u16>,
+    wake_armed: bool,
+    /// A watched socket became readable ([`Ring::take_readable`]).
+    readable: bool,
     /// Buffer lent out by the last `Event::Recv`.
     held: u32,
-    socks: Box<[RxSock]>,
+    // The rest.
+    cq_entries: u32,
+    /// Multishot requests the kernel holds (receives + wake and timer polls).
+    multishots: u32,
+    wake: Option<Arc<WakeShared>>,
+    /// Legacy mode: buffers waiting for a `PROVIDE_BUFFERS` SQE.
+    legacy_pending: Vec<u16>,
     /// Sockets whose multishot receive must be (re-)armed.
     rearm: Vec<u16>,
     /// Destinations of the refused trains in the queue, oldest first (one
     /// per `K_GSO_RESENT` completion flagged `RESENT_HAS_ADDR`).
     refused_addrs: VecDeque<SocketAddr>,
-    wake: Option<Arc<WakeShared>>,
-    wake_armed: bool,
-    /// The timer of `kept`, whether its poll is armed, and whether it has
-    /// gone off.
-    alarm: Option<RawFd>,
-    /// There has been one: its completions may still be in the queue.
-    has_alarm: bool,
-    alarm_armed: bool,
-    alarm_rang: bool,
-    /// Multishot requests the kernel holds (receives + wake and timer polls).
-    multishots: u32,
-    /// A watched socket became readable ([`Ring::take_readable`]).
-    readable: bool,
-    /// Something for `Ring::housekeeping` to do before the next enter.
-    hk: bool,
-    cqes_reaped: u64,
-    datagrams: u64,
     send_errors: u64,
     enobufs: u64,
-    wakes: u64,
 }
 
 impl RxState {
@@ -1451,6 +1460,12 @@ impl RxState {
     }
 }
 
+/// Called where hardly any completion leads, so that what it leads to lies
+/// out of the way of what they all run.
+#[cold]
+#[inline]
+fn rare() {}
+
 /// Iterator over the completions currently in the ring, from
 /// [`Ring::completions`] or [`Ring::split`].
 ///
@@ -1536,9 +1551,11 @@ impl Completions<'_> {
                     let stale = s.gen as u8 != gen;
                     let mut rearmed = false;
                     if flags & sys::CQE_F_MORE == 0 && !stale {
+                        rare();
                         rearmed = rx.recv_ended(idx, if res < 0 { -res } else { 0 });
                     }
                     if stale || s.state != RX_ACTIVE {
+                        rare();
                         if bid < rx.buf_count {
                             rx.recycle(bid as u16);
                         }
@@ -1546,6 +1563,7 @@ impl Completions<'_> {
                     }
                     let sock = SockId::new(idx, s.gen);
                     if res < 0 {
+                        rare();
                         // A failed receive never carries a buffer.
                         match -res {
                             libc::ENOBUFS => rx.enobufs += 1,
@@ -1562,6 +1580,7 @@ impl Completions<'_> {
                         continue;
                     }
                     if bid >= rx.buf_count {
+                        rare();
                         if kind == K_RECV && res == 0 {
                             // An empty datagram on a connected socket: the
                             // kernel reports it without a buffer (and has
@@ -1589,6 +1608,7 @@ impl Completions<'_> {
                         (0, total, None, res as usize > buf_len)
                     } else {
                         if total < RECVMSG_OVERHEAD {
+                            rare();
                             rx.recycle(bid as u16);
                             continue;
                         }
@@ -1630,6 +1650,7 @@ impl Completions<'_> {
                     });
                 }
                 K_SEND | K_SEND_GSO | K_GSO_RESENT => {
+                    rare();
                     // Taken even when the event is not delivered, to keep
                     // the addresses in step with their completions.
                     let addr = if kind == K_GSO_RESENT && flags & RESENT_HAS_ADDR != 0 {
@@ -1689,6 +1710,7 @@ impl Completions<'_> {
                     });
                 }
                 K_POLL => {
+                    rare();
                     let Some((errno, rearmed)) = rx.watch_fired(idx, gen, res, flags) else {
                         continue;
                     };
@@ -1701,6 +1723,7 @@ impl Completions<'_> {
                     });
                 }
                 K_WAKE => {
+                    rare();
                     if flags & sys::CQE_F_MORE == 0 {
                         rx.multishots = rx.multishots.saturating_sub(1);
                         rx.wake_armed = false;
@@ -1721,7 +1744,10 @@ impl Completions<'_> {
                     }
                     return Some(Event::Wake);
                 }
-                K_ALARM => rx.alarm_fired(res, flags),
+                K_ALARM => {
+                    rare();
+                    rx.alarm_fired(res, flags);
+                }
                 _ => continue,
             }
         }
@@ -1795,7 +1821,7 @@ unsafe fn encode_addr(addr: &SocketAddr, out: *mut u8) -> u32 {
 ///
 /// # Safety
 /// `p` must be valid for 28 bytes of reads.
-#[inline]
+#[inline(always)]
 unsafe fn decode_addr(p: *const u8, namelen: u32) -> Option<SocketAddr> {
     let family = p.cast::<libc::sa_family_t>().read_unaligned() as i32;
     if family == libc::AF_INET && namelen >= 16 {
@@ -1924,61 +1950,65 @@ pub(crate) fn thread_sleeps() -> u64 {
 
 /// A single-threaded `io_uring` instance for UDP sockets. See the module
 /// docs for the model.
+#[repr(C)]
 pub struct Ring {
     // Declaration order is drop order: the ring fd closes before any memory
-    // the kernel could still reference is unmapped (see `Drop`).
+    // the kernel could still reference is unmapped (see `Drop`). And it is the
+    // order in memory: what every wait reads comes first.
     fd: OwnedFd,
     /// The ring fd, or its registered index (`ENTER_REGISTERED_RING`).
     enter_fd: u32,
     enter_flags: u32,
-    setup_flags: u32,
-    features: u32,
-    defer_taskrun: bool,
-    fixed_files: bool,
-    want_registered_fd: bool,
+    /// CQ tail before the first enter of the batch that `scan_armed` is
+    /// about: its completions start here.
+    scan_from: u32,
+    /// [`thread_mark`] of the thread that enabled the ring.
+    issuer: u64,
+    sq_khead: *const AtomicU32,
+    sq_ktail: *const AtomicU32,
+    sq_kflags: *const AtomicU32,
+    enters: u64,
     /// Enabled and bound to `issuer`.
     live: bool,
     /// [`Ring::shutdown`] has run: nothing is in flight and nothing can be
     /// started (`live` is false again, and `enable` refuses).
     shut: bool,
-    /// [`thread_mark`] of the thread that enabled the ring.
-    issuer: u64,
-    /// Set where the kernel can wait until a point in time
-    /// (`ENTER_ABS_TIMER`): how to name that point.
-    abs_clock: Option<AbsClock>,
-    buffer_kind: BufferKind,
-    sq_khead: *const AtomicU32,
-    sq_ktail: *const AtomicU32,
-    sq_kflags: *const AtomicU32,
-    tx: TxState,
-    rx: RxState,
-    /// Closing sockets whose receive must be cancelled.
-    cancels: Vec<u16>,
-    /// Deregistered sockets the ring still holds (see `release_closed`).
-    closing: Vec<Closing>,
-    free_socks: Vec<u16>,
-    next_sock: u32,
     /// A batch with GSO trains is being submitted: `gso_scan` runs when
     /// the kernel has taken all of it.
     scan_armed: bool,
     /// The kernel held overflowed completions while that batch was being
     /// submitted: completions of older batches may be among the new ones.
     scan_tainted: bool,
-    /// CQ tail before the first enter of that batch: its completions start
-    /// here.
-    scan_from: u32,
-    #[cfg(test)]
-    pub(crate) waits: Waits,
-    enters: u64,
-    /// See [`Ring::set_send_batches`].
-    many: Box<many::Many>,
+    defer_taskrun: bool,
+    fixed_files: bool,
+    want_registered_fd: bool,
+    // The second line.
     /// See [`Ring::submit_and_wait_until`].
     kept: kept::Kept,
+    /// Deregistered sockets the ring still holds (see `release_closed`).
+    closing: Vec<Closing>,
+    sqes_consumed: u64,
+    tx: TxState,
+    rx: RxState,
+    // The rest.
+    /// Set where the kernel can wait until a point in time
+    /// (`ENTER_ABS_TIMER`): how to name that point.
+    abs_clock: Option<AbsClock>,
+    setup_flags: u32,
+    features: u32,
+    buffer_kind: BufferKind,
+    /// Closing sockets whose receive must be cancelled.
+    cancels: Vec<u16>,
+    free_socks: Vec<u16>,
+    next_sock: u32,
+    #[cfg(test)]
+    pub(crate) waits: Waits,
+    /// See [`Ring::set_send_batches`].
+    many: Box<many::Many>,
     /// See [`Ring::submit_and_wait_quiet`].
     quiet: quiet::Quiet,
     quiet_waits: u64,
     other_syscalls: u64,
-    sqes_consumed: u64,
     arms: u64,
     gso_fallbacks: u64,
     gso_refused: u64,
@@ -2290,11 +2320,7 @@ impl Ring {
         Ok(Ring {
             fd,
             enter_fd: raw as u32,
-            enter_flags: if p.features & sys::FEAT_NO_IOWAIT != 0 {
-                sys::ENTER_NO_IOWAIT
-            } else {
-                0
-            },
+            enter_flags: 0,
             setup_flags: p.flags,
             features: p.features,
             defer_taskrun: p.flags & sys::SETUP_DEFER_TASKRUN != 0,
@@ -2802,11 +2828,11 @@ impl Ring {
     fn wait_timed(&mut self, min: u32, now: Instant, deadline: Instant) -> io::Result<usize> {
         let left = deadline.saturating_duration_since(now);
         if self.tx.sq_pending() == 0 || left.is_zero() {
-            return self.submit_wait(min, Some(left), 0);
+            return self.submit_wait_apart(min, Some(left), 0);
         }
         if let Some(clock) = self.abs_clock {
             let at = Some(clock.mono(deadline));
-            match self.submit_wait(min, at, sys::ENTER_ABS_TIMER) {
+            match self.submit_wait_apart(min, at, sys::ENTER_ABS_TIMER) {
                 // An unknown flag is refused before anything is submitted.
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) && self.live => {
                     self.abs_clock = None;
@@ -2815,11 +2841,11 @@ impl Ring {
             }
         }
         if self.tx.sq_pending() <= LATE_TIMER_SENDS && self.tx.arena_pos <= LATE_TIMER_BYTES {
-            return self.submit_wait(min, Some(left), 0);
+            return self.submit_wait_apart(min, Some(left), 0);
         }
         self.submit()?;
         let left = deadline.saturating_duration_since(Instant::now());
-        self.submit_wait(min, Some(left), 0)
+        self.submit_wait_apart(min, Some(left), 0)
     }
 
     /// Submits everything queued (sends, receive arms, recycled buffers) and
@@ -2851,9 +2877,23 @@ impl Ring {
         self.submit_wait(min_complete, timeout, 0)
     }
 
+    /// [`Ring::submit_wait`] for those who do not wait with every call.
+    #[inline(never)]
+    fn submit_wait_apart(
+        &mut self,
+        min_complete: u32,
+        timeout: Option<Duration>,
+        timer: u32,
+    ) -> io::Result<usize> {
+        self.submit_wait(min_complete, timeout, timer)
+    }
+
     /// [`Ring::submit_and_wait`]; with `ENTER_ABS_TIMER` as `timer`,
     /// `timeout` is a point on `CLOCK_MONOTONIC`.
-    #[inline]
+    // (A thread that wakes up finds its code out of the nearest caches. So
+    // what every wait runs is one piece, and what few of them run is apart:
+    // with one datagram a wake-up that is a tenth of the time spent here.)
+    #[inline(always)]
     fn submit_wait(
         &mut self,
         min_complete: u32,
@@ -2899,6 +2939,7 @@ impl Ring {
         Ok(self.rx.refresh_tail() as usize)
     }
 
+    #[inline(never)]
     fn enter(&mut self, to_submit: u32, min: u32, timeout: Option<Duration>) -> i32 {
         self.enter_timed(to_submit, min, timeout, 0)
     }
@@ -2906,6 +2947,7 @@ impl Ring {
     /// One `io_uring_enter`: publishes the SQ tail, submits `to_submit`
     /// entries and waits for `min` completions. `timer` is 0 (`timeout`
     /// counts from the end of the submission) or `ENTER_ABS_TIMER`.
+    #[inline(always)]
     fn enter_timed(
         &mut self,
         to_submit: u32,
@@ -2978,7 +3020,20 @@ impl Ring {
         rc
     }
 
+    #[inline(always)]
     fn after_enter(&mut self, rc: i32) -> io::Result<()> {
+        if rc < 0 || self.scan_armed {
+            return self.after_enter_with(rc);
+        }
+        if self.tx.sq_pending() == 0 {
+            self.sends_done();
+        }
+        Ok(())
+    }
+
+    /// ... where the enter failed or timed out, or its batch held a train.
+    #[inline(never)]
+    fn after_enter_with(&mut self, rc: i32) -> io::Result<()> {
         if rc < 0 {
             match -rc {
                 // Timeout; signal; CQ backlog must be reaped first; out of
@@ -3233,7 +3288,7 @@ impl Ring {
             };
             if rc == 1 {
                 self.enter_fd = up.offset;
-                self.enter_flags |= sys::ENTER_REGISTERED_RING;
+                self.enter_flags = sys::ENTER_REGISTERED_RING;
             }
         }
         Ok(())

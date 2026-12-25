@@ -289,7 +289,10 @@ mod tests {
         got.sort();
         assert_eq!(got, [vec![0], vec![1], vec![2], vec![7; 50], vec![8; 50]]);
         let mut cq = ring.completions();
-        assert!(matches!(cq.next(), Some(Event::GsoRefused { resent: true, .. })));
+        assert!(matches!(
+            cq.next(),
+            Some(Event::GsoRefused { resent: true, .. })
+        ));
         assert!(cq.next().is_none());
     }
 

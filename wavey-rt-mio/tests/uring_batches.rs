@@ -437,7 +437,11 @@ fn an_error_that_comes_late_is_reported() {
             ring.submit().unwrap();
             let seen = reports(&mut ring);
             let what = format!("{case}, batches {on}: {seen:?}");
-            assert_eq!(seen.first(), Some(&(10, libc::ECONNREFUSED, None, false)), "{what}");
+            assert_eq!(
+                seen.first(),
+                Some(&(10, libc::ECONNREFUSED, None, false)),
+                "{what}"
+            );
             assert_eq!(ring.send_batches(), 0, "{what}");
             if matches!(case, "IP_RECVERR" | "connected, named") {
                 // Those behind it reach somebody.

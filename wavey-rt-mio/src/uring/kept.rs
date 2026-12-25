@@ -106,9 +106,12 @@ impl Ring {
 
     /// Takes the timer's completions from the head of the queue: they are
     /// nothing to report. (One behind others is skipped when it is reached.)
-    #[inline]
+    #[inline(always)]
     pub(super) fn skip_alarm(&mut self) {
-        if self.rx.has_alarm {
+        if self.rx.has_alarm
+            && self.rx.refresh_tail() != 0
+            && self.rx.head().user_data >> 56 == K_ALARM
+        {
             self.skip_alarm_now();
         }
     }
@@ -116,18 +119,11 @@ impl Ring {
     #[inline(never)]
     fn skip_alarm_now(&mut self) {
         while self.rx.refresh_tail() != 0 {
-            // SAFETY: the queue is not empty, so its head is an entry that the
-            // kernel has published.
             let Cqe {
                 user_data,
                 res,
                 flags,
-            } = unsafe {
-                *self
-                    .rx
-                    .cqes
-                    .add((self.rx.cq_head & self.rx.cq_mask) as usize)
-            };
+            } = self.rx.head();
             if user_data >> 56 != K_ALARM {
                 return;
             }
@@ -144,6 +140,8 @@ impl Ring {
         self.rx.has_alarm && self.kept.relied_on && (self.rx.alarm_rang || self.rx.alarm.is_none())
     }
 
+    /// Waits for one completion, or for the timer.
+    #[inline(always)]
     fn wait_kept(&mut self) -> io::Result<usize> {
         self.kept.relied_on = true;
         let ready = self.submit_wait(1, None, 0);
@@ -152,6 +150,40 @@ impl Ring {
     }
 
     pub(super) fn wait_until(&mut self, min: u32, deadline: Instant) -> io::Result<usize> {
+        // Most waits of a deadline that is kept: nothing to set and nothing to
+        // learn, so there is no need to know the time.
+        if min == 1
+            && !self.rx.alarm_rang
+            && self.rx.alarm.is_some()
+            && (self.kept.alarm.as_mut()).is_some_and(|a| a.keeps(deadline))
+        {
+            let ready = self.wait_kept()?;
+            if ready != 0 || !(self.rx.alarm_rang || self.rx.alarm.is_none()) {
+                return Ok(ready);
+            }
+            return self.rang_early(deadline);
+        }
+        self.wait_until_known(min, deadline)
+    }
+
+    /// The timer ended a wait for `deadline` with nothing to report. It may
+    /// have rung for the deadline before this one, and rings a moment ahead of
+    /// its own.
+    fn rang_early(&mut self, deadline: Instant) -> io::Result<usize> {
+        if let Some(alarm) = self.kept.alarm.as_mut() {
+            if std::mem::take(&mut self.rx.alarm_rang) {
+                alarm.fired();
+            }
+        }
+        let now = Instant::now();
+        if now < deadline {
+            return self.wait_timed(1, now, deadline);
+        }
+        Ok(0)
+    }
+
+    #[inline(never)]
+    fn wait_until_known(&mut self, min: u32, deadline: Instant) -> io::Result<usize> {
         let now = Instant::now();
         if min != 1 {
             if min != 0 {
@@ -167,12 +199,7 @@ impl Ring {
         let over = self.rx.alarm_rang || self.rx.alarm.is_none();
         let ready = self.kept(now, ready);
         if ready == 0 && over {
-            // It may have rung for the deadline before this one, and rings a
-            // moment ahead of its own.
-            let now = Instant::now();
-            if now < deadline {
-                return self.wait_timed(1, now, deadline);
-            }
+            return self.rang_early(deadline);
         }
         Ok(ready)
     }
@@ -188,7 +215,7 @@ impl Ring {
         let ready = if self.keep(now, wait.and_then(|w| now.checked_add(w))) {
             self.wait_kept()?
         } else {
-            self.submit_wait(1, wait, 0)?
+            self.submit_wait_apart(1, wait, 0)?
         };
         Ok(self.kept(now, ready))
     }
@@ -219,6 +246,15 @@ impl Ring {
 }
 
 impl RxState {
+    /// The first completion of a queue that is not empty.
+    #[inline(always)]
+    fn head(&self) -> Cqe {
+        debug_assert!(self.cq_tail != self.cq_head);
+        // SAFETY: the index is masked into the array. (And the kernel has
+        // published the entry, as the queue is not empty.)
+        unsafe { *self.cqes.add((self.cq_head & self.cq_mask) as usize) }
+    }
+
     /// A completion of the timer's poll.
     pub(super) fn alarm_fired(&mut self, res: i32, flags: u32) {
         if flags & sys::CQE_F_MORE == 0 {
@@ -262,6 +298,9 @@ mod none {
             (deadline.map(|d| d.saturating_duration_since(now)), 0)
         }
         pub fn is_set(&self) -> bool {
+            false
+        }
+        pub fn keeps(&mut self, _: Instant) -> bool {
             false
         }
         pub fn fired(&mut self) {}

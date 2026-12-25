@@ -169,9 +169,7 @@ impl Rule {
             self.counts = false;
             return Step::Timeout(Some(left));
         }
-        let at = deadline.saturating_duration_since(self.base);
-        let at = u64::try_from(at.as_nanos()).unwrap_or(u64::MAX);
-        let at = at.saturating_add(START);
+        let at = self.at(deadline);
         let again = self.last.abs_diff(at) < SAME_NS;
         let enough = self.sleeps >= ENOUGH;
         self.several = if again { self.several } else { enough };
@@ -182,6 +180,26 @@ impl Rule {
             return self.shared(at, left);
         }
         Step::Timeout(Some(left))
+    }
+
+    /// How a deadline is noted down.
+    #[inline]
+    fn at(&self, deadline: Instant) -> u64 {
+        let at = deadline.saturating_duration_since(self.base);
+        let at = u64::try_from(at.as_nanos()).unwrap_or(u64::MAX);
+        at.saturating_add(START)
+    }
+
+    /// The timer is set for `deadline`, which has had enough sleeps: a step
+    /// would be [`Step::Keep`] and leave all as it is.
+    #[inline]
+    fn keeps(&mut self, deadline: Instant) -> bool {
+        let at = self.at(deadline);
+        let kept = self.sleeps >= ENOUGH
+            && self.set_for.abs_diff(at) < SAME_NS
+            && self.last.abs_diff(at) < SAME_NS;
+        self.counts &= !kept;
+        kept
     }
 
     /// The timer is set, or may be worth setting.
@@ -341,6 +359,13 @@ impl Alarm {
             )
         };
         rc == 0
+    }
+
+    /// Whether the timer is set for `deadline`, and enough is known about it:
+    /// [`prepare`](Self::prepare) would do nothing for one more wait.
+    #[inline]
+    pub fn keeps(&mut self, deadline: Instant) -> bool {
+        self.rule.keeps(deadline)
     }
 
     /// Whether the timer is set. If not, no wait reports it.
