@@ -1085,10 +1085,13 @@ impl Engine {
             // This turn's one system call: the staged sends leave and the
             // thread sleeps until a datagram, a wake or the deadline.
             self.ring_enter(now_us, wait)?;
-            // Whatever the wait was: the loop must never go round on a
-            // clock that stands still.
-            now = Instant::now();
-            now_us = self.now_us(now);
+            // What a submit without a wait brings belongs to the pass, and is
+            // handled at its time. (With the time after the pass, the slowest
+            // frames of 512 sessions came some 10 ms later.)
+            if wait != Some(Duration::ZERO) {
+                now = Instant::now();
+                now_us = self.now_us(now);
+            }
             let got = self.ring_harvest(now_us, &mut failed);
             self.ring_settle(now_us)?;
             // The rest of a long burst, before anything is answered.
@@ -1114,7 +1117,9 @@ impl Engine {
                 break;
             }
             // Only an engine timer ran out: the next pass stages what it
-            // calls for and the next enter submits it and waits again.
+            // calls for and the next enter submits it and waits again. The
+            // loop must never go round on a clock that stands still.
+            now = Instant::now();
         }
         let datagrams = (self.ring_read() - read0) as usize;
         let ready = !self.ready.is_empty() || !self.accepted.is_empty();
