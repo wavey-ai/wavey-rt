@@ -1337,6 +1337,8 @@ struct RxState {
     /// The timer of `kept`, whether its poll is armed, and whether it has
     /// gone off.
     alarm: Option<RawFd>,
+    /// There has been one: its completions may still be in the queue.
+    has_alarm: bool,
     alarm_armed: bool,
     alarm_rang: bool,
     /// Multishot requests the kernel holds (receives + wake and timer polls).
@@ -2263,6 +2265,7 @@ impl Ring {
             wake: None,
             wake_armed: false,
             alarm: None,
+            has_alarm: false,
             alarm_armed: false,
             alarm_rang: false,
             multishots: 0,

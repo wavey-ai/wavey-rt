@@ -115,6 +115,7 @@ impl Ring {
         }
     }
 
+    #[inline(never)]
     fn send_many_now(&mut self, from: usize) {
         let tx = &mut self.tx;
         let pending = tx.sq_pending();

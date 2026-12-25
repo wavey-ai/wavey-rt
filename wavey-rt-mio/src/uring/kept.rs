@@ -70,6 +70,7 @@ impl Ring {
         self.other_syscalls += 1;
         if let Ok(alarm) = Alarm::new(RING, |_| Ok(())) {
             self.rx.alarm = Some(alarm.timer());
+            self.rx.has_alarm = true;
             self.rx.hk = true;
             self.kept.alarm = Some(Box::new(alarm.sharper(SLACK)));
         }
@@ -92,6 +93,15 @@ impl Ring {
     /// must not end it.
     #[inline]
     pub(super) fn forget_deadline(&mut self) {
+        // (A thread that wakes up finds its caches cold: this flag lies next
+        // to one that every wait reads, and all else is out of the way.)
+        if self.rx.has_alarm {
+            self.forget_deadline_now();
+        }
+    }
+
+    #[inline(never)]
+    fn forget_deadline_now(&mut self) {
         if let Some(alarm) = self.kept.alarm.as_mut().filter(|a| a.is_set()) {
             let (_, calls) = alarm.prepare(RING, Instant::now(), None);
             self.other_syscalls += calls;
@@ -102,9 +112,13 @@ impl Ring {
     /// nothing to report. (One behind others is skipped when it is reached.)
     #[inline]
     pub(super) fn skip_alarm(&mut self) {
-        if self.rx.alarm.is_none() {
-            return;
+        if self.rx.has_alarm {
+            self.skip_alarm_now();
         }
+    }
+
+    #[inline(never)]
+    fn skip_alarm_now(&mut self) {
         while self.rx.refresh_tail() != 0 {
             // SAFETY: the queue is not empty, so its head is an entry that the
             // kernel has published.
@@ -131,7 +145,7 @@ impl Ring {
     /// relies on it was prepared: such a wait must not sleep.
     #[inline]
     pub(super) fn alarm_is_over(&self) -> bool {
-        self.kept.relied_on && (self.rx.alarm_rang || self.rx.alarm.is_none())
+        self.rx.has_alarm && self.kept.relied_on && (self.rx.alarm_rang || self.rx.alarm.is_none())
     }
 
     fn wait_kept(&mut self) -> io::Result<usize> {
