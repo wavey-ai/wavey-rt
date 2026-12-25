@@ -423,6 +423,7 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 | Directory | Language | Role |
 |---|---|---|
 | [`wavey-rt-core/`](wavey-rt-core/) | **Rust** | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD, sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + AES-GCM session crypto, `SlabRing::prealloc(4)`, and `netsim_bench`. |
+| [`third_party/gf256-simd/`](third_party/gf256-simd/) | **Rust** | The GF(256) SIMD kernels of `wavey-rt-core`: an exact copy of one commit of the `gf256-simd` repository. Change them there, then run `scripts/gf256_simd_copy.sh`, which also checks the copy. |
 | [`wavey-rt-mio/`](wavey-rt-mio/) | **Rust** | Non-blocking Mio UDP `Engine` with Feistel-masked O(1) connection slab, 1-RTT handshake, Linux `recvmmsg(64)`/`sendmmsg(64)`/`UDP_SEGMENT` GSO batching, and `wan_bench` multi-core WAN harness. |
 | [`wavey-rt/`](wavey-rt/) | **Rust** | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
 | [`tools/fanout-tokio/`](tools/fanout-tokio/) | **Rust** | The tokio comparison servers of the fan-out lab: `server-tokio` (`rust-tokio`, one task per viewer) and `server-tokio-local` (`server-mio`'s own shards, with only their wait on tokio). Not a workspace member, not published: no crate of the workspace depends on tokio, not even for its tests. |

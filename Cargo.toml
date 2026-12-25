@@ -25,6 +25,8 @@ lto = "thin"
 # Debug assertions and overflow checks stay on.
 [profile.dev.package.wavey-rt-core]
 opt-level = 2
+[profile.dev.package.gf256-simd]
+opt-level = 2
 [profile.dev.package.aes]
 opt-level = 3
 [profile.dev.package.aes-gcm]

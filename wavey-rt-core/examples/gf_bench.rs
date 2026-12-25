@@ -82,6 +82,8 @@ fn main() {
     let filter = args.next().filter(|s| s != "all");
     let reps = args.next().and_then(|s| s.parse().ok()).unwrap_or(15);
     let b = Bench { filter, reps };
+    // Applies `WAVEY_RT_GF256`, which the kernels do not read.
+    let _ = FecDecoder::new();
 
     let mut chunk = vec![0u8; MAX_W * STRIDE];
     let mut x = 0x1234_5678_9abc_def0u64;
