@@ -26,7 +26,7 @@ const _: () = assert!(HOLD_US <= FEEDBACK_INTERVAL_US);
 ///
 /// In every mode a loss is reported at once, new packets are acknowledged
 /// within 10 ms, and reports leave every 10 ms while packets are missing.
-/// The modes differ in what follows when there is nothing to add.
+/// The modes differ in when a report leaves that asks for nothing.
 ///
 /// The mode is the receiver's own matter: it is not negotiated, and a sender
 /// of any release works with either.
@@ -40,18 +40,23 @@ pub enum FeedbackMode {
     /// frames.
     #[default]
     Steady,
-    /// The last report again after 50 ms and after another 100 ms, and only
-    /// if nothing new arrived by then. That makes one report per frame: 24 a
-    /// second for film, 50 for audio in 20 ms packets.
+    /// A report 5 ms after the first packet it acknowledges, and 10 ms after
+    /// the last report at the earliest, or as soon as 64 packets are in. With
+    /// nothing new it is repeated after 50 ms and after another 100 ms, then
+    /// no more. That makes one report per frame: 24 a second for film, 50 for
+    /// audio in 20 ms packets. A frame that takes longer than those 5 ms to
+    /// arrive, as behind a slow link, can need two. While packets are missing
+    /// nothing waits.
     ///
     /// Meant for the viewers of a server that sends to many. There, taking
-    /// in reports costs more than sending media: between two 8-core virtual
-    /// machines a server with 512 viewers of 2 Mbit/s video needed 18 % of
-    /// one processor instead of 53 %, and one with 1,280 viewers of audio
-    /// 113 % instead of 170 %. The viewers saved 30 to 55 %. They all
-    /// answered at the same moment there, just behind the frame; probably for
-    /// that, the last viewer of a frame had it 0.1 to 0.4 ms later (95th
-    /// percentile).
+    /// in reports costs more than sending media. With server and viewers on
+    /// one 8-core machine, joined by virtual links, a server with 512 viewers
+    /// of 2 Mbit/s video needed 15 % of one processor instead of 41 %, and
+    /// one with 1,280 viewers of audio 68 % instead of 102 %. The viewers
+    /// saved 28 to 56 %. Their frames also came sooner, since few reports
+    /// arrive while the server still sends: with 1,280 viewers of audio 99 of
+    /// 100 within 1.3 ms instead of 4.4 ms. A single viewer changes nothing
+    /// that can be measured.
     ///
     /// A lost report is not made up for 10 ms later. The next frame's does
     /// that, or the sender repeats its newest packet after a round trip and
