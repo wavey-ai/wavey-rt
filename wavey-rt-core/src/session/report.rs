@@ -251,7 +251,17 @@ mod tests {
                 rx.on_datagram(now, d);
                 rx.on_timer(now);
             }
-            rx.on_timer(sent + 5_000 + HOLD_US);
+            // Then whenever it asks to be woken, until the next frame.
+            let mut now = sent + 8_000;
+            while let Some(due) = rx.next_timeout_us(now) {
+                now = due.max(now + 1);
+                if now >= sent + 33_000 {
+                    break;
+                }
+                rx.on_timer(now);
+                while rx.poll_transmit(now, &mut buf).is_some() {}
+                while rx.recv_packet_with(now, |_, _| ()).is_some() {}
+            }
             if f == 20 {
                 before = rx.feedback_sent; // it knows the link by now
             }
