@@ -38,6 +38,14 @@
 //!   misses the same frame, none gets it late. A broadcast that has
 //!   started is finished.
 //!
+//! # Async
+//!
+//! Sending is a queue push and never blocks. The methods that wait have an
+//! `_async` twin for tasks of any executor (see [`client`] for what they
+//! promise): [`Runtime::accept_async`], [`Runtime::send_frame_async`],
+//! [`Runtime::add_session_async`], [`Runtime::session_stats_async`] and
+//! their variants. Dropping the [`Runtime`] joins its threads.
+//!
 //! With more than one shard all shards share one UDP port
 //! ([`wavey_rt_mio::ShardGroup`]): every datagram a peer sends back reaches
 //! the shard that owns its session, steered by the kernel on Linux and
@@ -48,6 +56,8 @@ pub mod client;
 mod mailbox;
 pub mod mesh;
 mod stats_cell;
+mod sync;
+mod tasks;
 mod wake;
 
 pub use client::{ClientConfig, Listener, Receiver, Sender};
@@ -60,18 +70,20 @@ pub use wavey_rt_mio::{
     poll_deadline, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
 };
 
-use mailbox::{Mailbox, Refused};
+use client::CloseGate;
+use mailbox::{answer, Asked, Mailbox, Refused};
 use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
-    mpsc::{sync_channel, Receiver as MpscReceiver, SyncSender},
+    mpsc::{channel, sync_channel, Receiver as MpscReceiver, Sender as MpscSender, SyncSender, TrySendError},
     Arc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tasks::{Admission, TaskGate};
 use wake::{CachePadded, WakeGate};
 use wavey_rt_mio::{HandshakeWorker, ShardGroup, Waiter, MAX_SHARDS};
 
@@ -306,7 +318,12 @@ impl IoCounters {
 /// the shard's words and the sleep flag each have cache lines of their own.
 struct ShardShared {
     gate: WakeGate,
+    /// Tasks waiting for a place in the command queue or in the budget.
+    room: Arc<TaskGate>,
     stop: AtomicBool,
+    /// Sessions were given up before anybody learned their id
+    /// (`NewSession`). Next to `stop`, which the shard reads every pass.
+    orphans: AtomicBool,
     counters: CachePadded<Counters>,
     io: CachePadded<IoCounters>,
 }
@@ -316,9 +333,39 @@ enum Query {
     Engine,
 }
 
-enum QueryReply {
+enum Answer {
+    Added(Result<NewSession, ShardMismatch>),
     Session(Option<SessionStats>),
     Engine(Box<EngineStats>),
+}
+
+/// A session just created, on its way to whoever asked for it. If it gets
+/// lost on the way (the future that asked was dropped) nobody would know the
+/// session's id: it is then removed again.
+struct NewSession {
+    conn_id: u32,
+    shared: Arc<ShardShared>,
+    /// `None` once claimed. An unbounded queue, so that the drop blocks
+    /// neither a task nor, if it happens there, the shard.
+    orphans: Option<MpscSender<u32>>,
+}
+
+impl NewSession {
+    fn claim(mut self) -> u32 {
+        self.orphans = None;
+        self.conn_id
+    }
+}
+
+impl Drop for NewSession {
+    fn drop(&mut self) {
+        if let Some(orphans) = self.orphans.take() {
+            if orphans.send(self.conn_id).is_ok() {
+                self.shared.orphans.store(true, Ordering::SeqCst);
+                self.shared.gate.notify();
+            }
+        }
+    }
 }
 
 enum ShardCmd {
@@ -326,7 +373,7 @@ enum ShardCmd {
         peer: SocketAddr,
         cfg: Box<SessionConfig>,
         conn_id: Option<u32>,
-        reply: SyncSender<Result<u32, ShardMismatch>>,
+        reply: Asked<Answer>,
     },
     SendFrame {
         conn_id: u32,
@@ -343,7 +390,7 @@ enum ShardCmd {
     },
     Query {
         what: Query,
-        reply: SyncSender<QueryReply>,
+        reply: Asked<Answer>,
     },
 }
 
@@ -376,23 +423,57 @@ impl ShardHandle {
     /// broadcast stays in the budget and in the backlog until it is on
     /// every session or dropped: the shard holds it all that time.
     fn enqueue(&self, cmd: ShardCmd) -> bool {
-        let n = cmd.bytes();
-        let c = &self.shared.counters;
-        let broadcast = matches!(cmd, ShardCmd::BroadcastFrame { .. });
-        if !broadcast || c.admit_broadcast(self.broadcast_backlog) {
-            if c.reserve(n) {
-                if self.cmds.try_send(cmd).is_ok() {
-                    self.shared.gate.notify();
-                    return true;
-                }
-                c.queued_bytes.fetch_sub(n, Ordering::Relaxed);
-            }
-            if broadcast {
-                c.pending_broadcasts.fetch_sub(1, Ordering::Relaxed);
-            }
+        let queued = matches!(self.offer(&mut Some(cmd)), Some(Ok(())));
+        if !queued {
+            self.shared
+                .counters
+                .rejected_commands
+                .fetch_add(1, Ordering::Relaxed);
         }
-        c.rejected_commands.fetch_add(1, Ordering::Relaxed);
-        false
+        queued
+    }
+
+    /// Moves the command into the queue if there is room for it. `None`:
+    /// there is none, and the command is still in `cmd`.
+    fn offer(&self, cmd: &mut Option<ShardCmd>) -> Option<io::Result<()>> {
+        let taken = cmd.take().expect("one command");
+        let n = taken.bytes();
+        let c = &self.shared.counters;
+        let broadcast = matches!(taken, ShardCmd::BroadcastFrame { .. });
+        if broadcast && !c.admit_broadcast(self.broadcast_backlog) {
+            *cmd = Some(taken);
+            return None;
+        }
+        let refused = if !c.reserve(n) {
+            TrySendError::Full(taken)
+        } else {
+            match self.cmds.try_send(taken) {
+                Ok(()) => {
+                    self.shared.gate.notify();
+                    return Some(Ok(()));
+                }
+                Err(refused) => {
+                    c.queued_bytes.fetch_sub(n, Ordering::Relaxed);
+                    refused
+                }
+            }
+        };
+        if broadcast {
+            c.pending_broadcasts.fetch_sub(1, Ordering::Relaxed);
+        }
+        match refused {
+            TrySendError::Full(back) => {
+                *cmd = Some(back);
+                None
+            }
+            TrySendError::Disconnected(_) => Some(Err(stopped())),
+        }
+    }
+
+    /// Queues a command as soon as there is room for it.
+    async fn admit(&self, cmd: ShardCmd) -> io::Result<()> {
+        let mut cmd = Some(cmd);
+        Admission::new(&self.shared.room, || self.offer(&mut cmd)).await
     }
 
     /// Queues a control command behind everything already queued, waiting
@@ -549,10 +630,14 @@ impl Runtime {
         peer: SocketAddr,
         cfg: SessionConfig,
     ) -> io::Result<(usize, u32)> {
-        let shard = (0..self.shards.len())
-            .min_by_key(|&i| self.shards[i].shared.io.sessions.load(Ordering::Relaxed))
-            .unwrap_or(0);
+        let shard = self.least_loaded();
         Ok((shard, self.add_on(shard, peer, cfg, None)?))
+    }
+
+    fn least_loaded(&self) -> usize {
+        (0..self.shards.len())
+            .min_by_key(|&i| self.shards[i].shared.io.sessions.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// Adds a session whose local connection id the caller chose (a static
@@ -577,17 +662,70 @@ impl Runtime {
         cfg: SessionConfig,
         conn_id: Option<u32>,
     ) -> io::Result<u32> {
-        let (reply, answer) = sync_channel(1);
+        let (reply, asker) = answer();
         self.shards[shard].control(ShardCmd::AddSession {
             peer,
             cfg: Box::new(cfg),
             conn_id,
             reply,
         })?;
-        answer
-            .recv()
-            .map_err(|_| stopped())?
-            .map_err(|mismatch| io::Error::new(io::ErrorKind::InvalidInput, mismatch))
+        added(asker.wait(None).ok())
+    }
+
+    async fn add_on_async(
+        &self,
+        shard: usize,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+        conn_id: Option<u32>,
+    ) -> io::Result<u32> {
+        let (reply, asker) = answer();
+        self.shards[shard]
+            .admit(ShardCmd::AddSession {
+                peer,
+                cfg: Box::new(cfg),
+                conn_id,
+                reply,
+            })
+            .await?;
+        added(asker.answer().await)
+    }
+
+    /// [`try_add_session`](Self::try_add_session) for a task to await.
+    /// Dropped before it is ready, no session is left behind: one the shard
+    /// had already created is removed again.
+    pub async fn add_session_async(
+        &self,
+        shard_idx: usize,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+    ) -> io::Result<u32> {
+        let shard_idx = shard_idx % self.shards.len();
+        self.add_on_async(shard_idx, peer, cfg, None).await
+    }
+
+    /// [`add_session_balanced`](Self::add_session_balanced) for a task to
+    /// await; dropped early, as [`add_session_async`](Self::add_session_async).
+    pub async fn add_session_balanced_async(
+        &self,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+    ) -> io::Result<(usize, u32)> {
+        let shard = self.least_loaded();
+        Ok((shard, self.add_on_async(shard, peer, cfg, None).await?))
+    }
+
+    /// [`add_session_with_id`](Self::add_session_with_id) for a task to
+    /// await; dropped early, as [`add_session_async`](Self::add_session_async).
+    pub async fn add_session_with_id_async(
+        &self,
+        conn_id: u32,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+    ) -> io::Result<usize> {
+        let shard = self.shard_of(conn_id);
+        self.add_on_async(shard, peer, cfg, Some(conn_id)).await?;
+        Ok(shard)
     }
 
     /// Submit a frame. Use try_send_frame to check for immediate rejection.
@@ -621,6 +759,40 @@ impl Runtime {
             priority,
             payload,
         })
+    }
+
+    /// [`try_send_frame`](Self::try_send_frame) that waits for room in the
+    /// shard's queue and byte budget instead of being refused. With room it
+    /// completes on the first poll, at the cost of `try_send_frame`. Dropped
+    /// before it is ready, the frame has not been submitted. An error means
+    /// that the shard has stopped, or that the frame is larger than the
+    /// whole budget (`InvalidInput`) and could never be sent.
+    ///
+    /// There is no such twin for broadcasts: one that a shard has no room
+    /// for is late already, and [`try_broadcast_frame`](Self::try_broadcast_frame)
+    /// says so without waiting.
+    pub async fn send_frame_async(
+        &self,
+        shard_idx: usize,
+        conn_id: u32,
+        frame_id: u32,
+        priority: Priority,
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
+        if payload.capacity() > MAX_QUEUED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame larger than the shard's command budget",
+            ));
+        }
+        self.shards[shard_idx % self.shards.len()]
+            .admit(ShardCmd::SendFrame {
+                conn_id,
+                frame_id,
+                priority,
+                payload,
+            })
+            .await
     }
 
     /// Broadcast to all shards. Use try_broadcast_frame to check admission.
@@ -675,6 +847,14 @@ impl Runtime {
         self.accepted.as_ref()?.pop_wait(Some(timeout)).ok()
     }
 
+    /// The next connection a listening runtime accepts, as
+    /// `(shard, conn_id)`, for a task to await. `None` at once when the
+    /// runtime does not listen ([`RuntimeConfig::listen`]). Cancel-safe: a
+    /// connection leaves the queue only when the future returns it.
+    pub async fn accept_async(&self) -> Option<(usize, u32)> {
+        self.accepted.as_ref()?.pop().await
+    }
+
     /// Requests refused before fan-out, counted once per affected shard.
     pub fn rejected_commands(&self) -> u64 {
         self.shards
@@ -719,8 +899,23 @@ impl Runtime {
     /// Waits for the shard to answer (behind the commands already queued).
     pub fn session_stats(&self, shard_idx: usize, conn_id: u32) -> Option<SessionStats> {
         match self.query(shard_idx, Query::Session(conn_id))? {
-            QueryReply::Session(stats) => stats,
-            QueryReply::Engine(_) => None,
+            Answer::Session(stats) => stats,
+            _ => None,
+        }
+    }
+
+    /// [`session_stats`](Self::session_stats) for a task to await.
+    pub async fn session_stats_async(
+        &self,
+        shard_idx: usize,
+        conn_id: u32,
+    ) -> Option<SessionStats> {
+        match self
+            .query_async(shard_idx, Query::Session(conn_id))
+            .await?
+        {
+            Answer::Session(stats) => stats,
+            _ => None,
         }
     }
 
@@ -728,23 +923,52 @@ impl Runtime {
     /// datagrams forwarded between shards). Waits for the shard to answer.
     pub fn engine_stats(&self, shard_idx: usize) -> Option<EngineStats> {
         match self.query(shard_idx, Query::Engine)? {
-            QueryReply::Engine(stats) => Some(*stats),
-            QueryReply::Session(_) => None,
+            Answer::Engine(stats) => Some(*stats),
+            _ => None,
         }
     }
 
-    fn query(&self, shard_idx: usize, what: Query) -> Option<QueryReply> {
-        let (reply, answer) = sync_channel(1);
+    /// [`engine_stats`](Self::engine_stats) for a task to await.
+    pub async fn engine_stats_async(&self, shard_idx: usize) -> Option<EngineStats> {
+        match self.query_async(shard_idx, Query::Engine).await? {
+            Answer::Engine(stats) => Some(*stats),
+            _ => None,
+        }
+    }
+
+    fn query(&self, shard_idx: usize, what: Query) -> Option<Answer> {
+        let (reply, asker) = answer();
         self.shards
             .get(shard_idx)?
             .control(ShardCmd::Query { what, reply })
             .ok()?;
-        answer.recv().ok()
+        asker.wait(None).ok()
+    }
+
+    async fn query_async(&self, shard_idx: usize, what: Query) -> Option<Answer> {
+        let (reply, asker) = answer();
+        self.shards
+            .get(shard_idx)?
+            .admit(ShardCmd::Query { what, reply })
+            .await
+            .ok()?;
+        asker.answer().await
     }
 
     /// Stop all shards and join their threads.
     pub fn shutdown(self) {
         drop(self);
+    }
+}
+
+/// The answer to `AddSession` (`None`: the shard stopped).
+fn added(answer: Option<Answer>) -> io::Result<u32> {
+    match answer {
+        Some(Answer::Added(Ok(session))) => Ok(session.claim()),
+        Some(Answer::Added(Err(mismatch))) => {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, mismatch))
+        }
+        _ => Err(stopped()),
     }
 }
 
@@ -834,6 +1058,16 @@ struct Shard {
     accepted: Option<Arc<Mailbox<(usize, u32)>>>,
     /// Accepted connections not yet in the application's queue.
     unreported: VecDeque<u32>,
+    /// Places made in the command queue and broadcasts retired that waiting
+    /// tasks have yet to hear of.
+    places: usize,
+    /// Answers whose asker was inside the lock when they were ready.
+    unanswered: Vec<(Asked<Answer>, Answer)>,
+    /// Sessions nobody learned the id of (see `NewSession`).
+    orphans: MpscReceiver<u32>,
+    orphans_tx: MpscSender<u32>,
+    /// Positions in `sessions` left by removed ones.
+    vacant: Vec<u32>,
     /// Test seam: answers for the next calls of `send_blocked`, in place
     /// of the engine's (a loopback socket never refuses a datagram).
     #[cfg(test)]
@@ -848,7 +1082,13 @@ struct Shard {
 /// ([`Shard::wait`], the only place that blocks). These two calls are all
 /// there is to the loop: an engine with its own wait (io_uring) replaces
 /// `service` in `turn` and the poll in `wait`.
-fn shard_loop(mut shard: Shard) {
+fn shard_loop(shard: Shard) {
+    // Dropped last, when the shard's end of the command queue has gone.
+    let _closing = CloseGate(Arc::clone(&shard.shared.room));
+    run_shard(shard);
+}
+
+fn run_shard(mut shard: Shard) {
     while !shard.shared.stop.load(Ordering::Acquire) {
         let timeout = shard.turn();
         shard.wait(timeout);
@@ -883,9 +1123,12 @@ impl Shard {
         check_socket_tuning("runtime shard", &tuning);
 
         let (cmds, rx) = sync_channel(MAX_COMMANDS);
+        let (orphans_tx, orphans) = channel();
         let shared = Arc::new(ShardShared {
             gate: WakeGate::new(waker),
+            room: Arc::new(TaskGate::new()),
             stop: AtomicBool::new(false),
+            orphans: AtomicBool::new(false),
             counters: CachePadded(Counters::default()),
             io: CachePadded(IoCounters::default()),
         });
@@ -905,6 +1148,11 @@ impl Shard {
             broadcast_max_wait: config.broadcast_max_wait,
             accepted,
             unreported: VecDeque::new(),
+            places: 0,
+            unanswered: Vec::new(),
+            orphans,
+            orphans_tx,
+            vacant: Vec::new(),
             #[cfg(test)]
             blocked_script: VecDeque::new(),
             #[cfg(test)]
@@ -947,6 +1195,10 @@ impl Shard {
         if !held {
             self.run_broadcast_slice(now);
         }
+        self.places = self.shared.room.made_room(self.places);
+        if self.shared.orphans.load(Ordering::Relaxed) {
+            self.remove_orphans();
+        }
         if self.engine.service(now).is_err() {
             IoCounters::bump(&self.shared.io.service_errors, 1);
         }
@@ -969,7 +1221,12 @@ impl Shard {
             return Some(Duration::ZERO);
         }
         let now = Instant::now();
-        let wait = self.engine.next_timeout(now);
+        let mut wait = self.engine.next_timeout(now);
+        if self.places != 0 || !self.unanswered.is_empty() {
+            // A task held a lock for longer than a few spins.
+            let soon = Duration::from_micros(200);
+            wait = Some(wait.map_or(soon, |w| w.min(soon)));
+        }
         // Blocked with broadcasts waiting: be back when the first of them
         // has waited long enough to be dropped, so the application's next
         // frame finds room in the backlog.
@@ -993,7 +1250,7 @@ impl Shard {
             if self.stash.is_none() {
                 self.stash = self.cmds.try_recv().ok();
             }
-            if self.stash.is_none() {
+            if self.stash.is_none() && !self.shared.orphans.load(Ordering::SeqCst) {
                 let _ = self.waiter.wait(&mut self.poll, timeout);
                 self.shared.gate.disarm();
                 self.engine.observe(&self.waiter);
@@ -1008,6 +1265,11 @@ impl Shard {
     /// Takes up to `COMMANDS_PER_TURN` commands. True when the batch was
     /// full, so more may be waiting.
     fn run_commands(&mut self) -> bool {
+        for (mut asked, value) in std::mem::take(&mut self.unanswered) {
+            if let Err(value) = asked.answer(value) {
+                self.unanswered.push((asked, value));
+            }
+        }
         let mut taken = 0;
         while taken < COMMANDS_PER_TURN {
             let Some(cmd) = self.stash.take().or_else(|| self.cmds.try_recv().ok()) else {
@@ -1029,6 +1291,7 @@ impl Shard {
         }
         if taken != 0 {
             IoCounters::bump(&self.shared.io.commands, taken as u64);
+            self.places += taken;
         }
         taken == COMMANDS_PER_TURN
     }
@@ -1042,11 +1305,19 @@ impl Shard {
                 conn_id,
                 reply,
             } => {
+                if reply.is_abandoned() {
+                    return;
+                }
                 let added = self.engine.try_add_session(peer, *cfg, conn_id);
                 if let Ok(cid) = added {
                     self.adopt(cid);
                 }
-                let _ = reply.send(added);
+                let added = added.map(|conn_id| NewSession {
+                    conn_id,
+                    shared: Arc::clone(&self.shared),
+                    orphans: Some(self.orphans_tx.clone()),
+                });
+                self.answer(reply, Answer::Added(added));
             }
             ShardCmd::SendFrame {
                 conn_id,
@@ -1094,19 +1365,52 @@ impl Shard {
                 }
             }
             ShardCmd::Query { what, reply } => {
-                let _ = reply.send(match what {
-                    Query::Session(conn_id) => QueryReply::Session(self.engine.stats(conn_id)),
-                    Query::Engine => QueryReply::Engine(Box::new(self.engine.io_stats())),
-                });
+                let value = match what {
+                    Query::Session(conn_id) => Answer::Session(self.engine.stats(conn_id)),
+                    Query::Engine => Answer::Engine(Box::new(self.engine.io_stats())),
+                };
+                self.answer(reply, value);
+            }
+        }
+    }
+
+    fn answer(&mut self, mut asked: Asked<Answer>, value: Answer) {
+        if let Err(value) = asked.answer(value) {
+            self.unanswered.push((asked, value));
+        }
+    }
+
+    /// Removes the sessions that were created for a future dropped before
+    /// it could return their ids.
+    #[cold]
+    fn remove_orphans(&mut self) {
+        // Cleared first: an id sent after the last look sets it again.
+        self.shared.orphans.swap(false, Ordering::SeqCst);
+        while let Ok(conn_id) = self.orphans.try_recv() {
+            self.engine.remove_session(conn_id);
+            if let Some(pos) = self.positions.remove(&conn_id) {
+                // The broadcasts step over the position as over a session
+                // that has every frame already, until `adopt` reuses it.
+                self.given[pos as usize] = u64::MAX;
+                self.vacant.push(pos);
+                let io = &self.shared.io.sessions;
+                io.store(io.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
             }
         }
     }
 
     /// A session joins the broadcast set.
     fn adopt(&mut self, conn_id: u32) {
-        self.positions.insert(conn_id, self.sessions.len() as u32);
-        self.sessions.push(conn_id);
-        self.given.push(0);
+        if let Some(pos) = self.vacant.pop() {
+            // Not for the broadcasts in progress: they were taken before.
+            self.positions.insert(conn_id, pos);
+            self.sessions[pos as usize] = conn_id;
+            self.given[pos as usize] = self.next_seq;
+        } else {
+            self.positions.insert(conn_id, self.sessions.len() as u32);
+            self.sessions.push(conn_id);
+            self.given.push(0);
+        }
         IoCounters::bump(&self.shared.io.sessions, 1);
     }
 
@@ -1176,6 +1480,7 @@ impl Shard {
                 break;
             }
             self.shared.counters.retire_broadcast(b.bytes);
+            self.places += 1;
             self.broadcasts.pop_front();
         }
         if slice.rejected != 0 {
@@ -1209,6 +1514,7 @@ impl Shard {
             false
         });
         if dropped != 0 {
+            self.places += dropped as usize;
             IoCounters::bump(&self.shared.io.dropped_broadcasts, dropped);
         }
     }

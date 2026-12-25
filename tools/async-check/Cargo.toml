@@ -1,0 +1,31 @@
+# Checks of wavey-rt's `_async` methods that need crates wavey-rt itself must
+# not depend on. Not a member of the wavey-rt workspace.
+#
+#   cargo test --release
+#
+# runs the scenarios of wavey-rt/tests/async_api.rs under tokio and smol
+# (tests/executors.rs) and explores the interleavings of the wake-up code with
+# loom (tests/loom.rs; LOOM_MAX_PREEMPTIONS=n bounds the search, default 3).
+[workspace]
+
+[package]
+name = "async-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+loom = { version = "0.7", features = ["futures"] }
+
+[dev-dependencies]
+smol = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+wavey-rt = { path = "../../wavey-rt", default-features = false }
+
+[profile.release]
+debug = 1
+debug-assertions = true

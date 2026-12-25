@@ -426,6 +426,7 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 | [`wavey-rt-mio/`](wavey-rt-mio/) | **Rust** | Non-blocking Mio UDP `Engine` with Feistel-masked O(1) connection slab, 1-RTT handshake, Linux `recvmmsg(64)`/`sendmmsg(64)`/`UDP_SEGMENT` GSO batching, and `wan_bench` multi-core WAN harness. |
 | [`wavey-rt/`](wavey-rt/) | **Rust** | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
 | [`tools/fanout-tokio/`](tools/fanout-tokio/) | **Rust** | The `rust-tokio` comparison server of the fan-out lab. Not a workspace member, not published: no crate of the workspace depends on tokio, not even for its tests. |
+| [`tools/async-check/`](tools/async-check/) | **Rust** | Tests of the `_async` methods of `wavey-rt` that need other crates: under tokio and smol, and loom models of the wake-up code. Not a workspace member, not published. |
 | [`wavey-rt-blood/`](wavey-rt-blood/) | **Blood** | Complete parallel **100% safe, zero-dependency** port (`wire`, `gf256` 4-way AVX2/NEON safe SIMD, `fec`, `rtt`, `pacer`, `path`, `crypto`, `session`, `engine`, `netsim_lab`, `wan_lab` pure `io_uring` datapath) + all decision logs (`LAB-LOG.md`, `BEAT-RUST-REPORT.md`) and verbatim raw lab artifacts. |
 
 ```rust

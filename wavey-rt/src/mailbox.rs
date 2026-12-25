@@ -16,27 +16,65 @@
 //! * [`push_or_refuse`](Mailbox::push_or_refuse) keeps what is queued and
 //!   hands the new item back (accepted connections).
 //!
-//! Consumers block on a condition variable. The producer signals it only
-//! when a consumer is actually waiting, so a frame delivered to a busy or
-//! polling consumer costs no system call.
+//! Consumers are threads, blocked on a condition variable
+//! ([`pop_wait`](Mailbox::pop_wait)), or tasks of some executor, waiting in
+//! a [`WaitList`] ([`pop`](Mailbox::pop)), or both at once. The producer
+//! wakes one consumer per item, and only when one is actually waiting, so a
+//! frame delivered to a busy or polling consumer costs no system call.
+//!
+//! # Why no wake-up is lost
+//!
+//! Queue, wait list and the count of blocked threads are under one lock, so
+//! a consumer is either registered before a push (and woken by it) or finds
+//! the item. Beyond that one rule keeps every item covered: **while items
+//! are queued and a task is waiting, some consumer has been woken and has
+//! not acted yet**. A push establishes it (it wakes a thread or takes a
+//! waker); a woken consumer that takes an item and leaves others behind
+//! wakes the next task; a task that is dropped after it was woken does the
+//! same. (Threads need no such chain among themselves: a push signals the
+//! condition variable once per item while any thread is counted as blocked.)
 
+use crate::sync::{
+    spin_loop, Arc, AtomicBool, AtomicU64, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering,
+    TryLockError, TRY_LOCK_SPINS,
+};
+use crate::tasks::{Left, Ticket, WaitList};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
-
-/// `try_lock` attempts before the producer gives up for this pass. A
-/// consumer holds the lock for a pop (tens of nanoseconds), so a few dozen
-/// spins outlast every holder that is actually running.
-const PRODUCER_SPINS: u32 = 64;
 
 struct Inner<T> {
     queue: VecDeque<(T, usize)>,
     bytes: usize,
     /// Consumers blocked in `pop_wait` right now.
     waiting: u32,
+    /// Tasks waiting in [`Pop`] futures.
+    tasks: WaitList,
     /// The producer is gone: consumers drain what is queued, then stop.
     closed: bool,
+}
+
+impl<T> Inner<T> {
+    /// After a push: whom to wake. A blocked thread, or else a task.
+    #[inline]
+    fn after_push(&mut self) -> (bool, Option<Waker>) {
+        match self.waiting {
+            0 => (false, self.tasks.next()),
+            _ => (true, None),
+        }
+    }
+
+    /// After a consumer took an item, or gave up although it was woken: the
+    /// task to wake for the items it leaves behind.
+    #[inline]
+    fn pass_on(&mut self) -> Option<Waker> {
+        match self.queue.is_empty() {
+            true => None,
+            false => self.tasks.next(),
+        }
+    }
 }
 
 pub(crate) struct Mailbox<T> {
@@ -77,6 +115,7 @@ impl<T> Mailbox<T> {
                 queue: VecDeque::new(),
                 bytes: 0,
                 waiting: 0,
+                tasks: WaitList::new(),
                 closed: false,
             }),
             ready: Condvar::new(),
@@ -94,11 +133,11 @@ impl<T> Mailbox<T> {
     /// section here leaves it so.
     #[inline]
     fn producer_lock(&self) -> Option<MutexGuard<'_, Inner<T>>> {
-        for _ in 0..PRODUCER_SPINS {
+        for _ in 0..TRY_LOCK_SPINS {
             match self.inner.try_lock() {
                 Ok(guard) => return Some(guard),
                 Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
-                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+                Err(TryLockError::WouldBlock) => spin_loop(),
             }
         }
         None
@@ -133,15 +172,13 @@ impl<T> Mailbox<T> {
         inner.queue.push_back((item, weight));
         inner.bytes += weight;
         self.queued.store(inner.queue.len(), Ordering::SeqCst);
-        let wake = inner.waiting != 0;
+        let wake = inner.after_push();
         drop(inner);
         let n = (evicted.len() - before) as u64;
         if n != 0 {
             self.dropped.fetch_add(n, Ordering::Relaxed);
         }
-        if wake {
-            self.ready.notify_one();
-        }
+        self.wake(wake);
         Ok(())
     }
 
@@ -155,12 +192,20 @@ impl<T> Mailbox<T> {
         }
         inner.queue.push_back((item, 0));
         self.queued.store(inner.queue.len(), Ordering::SeqCst);
-        let wake = inner.waiting != 0;
+        let wake = inner.after_push();
         drop(inner);
-        if wake {
+        self.wake(wake);
+        Ok(())
+    }
+
+    #[inline]
+    fn wake(&self, (thread, task): (bool, Option<Waker>)) {
+        if thread {
             self.ready.notify_one();
         }
-        Ok(())
+        if let Some(waker) = task {
+            waker.wake();
+        }
     }
 
     /// Producer: count items it dropped itself on this mailbox's behalf.
@@ -170,8 +215,14 @@ impl<T> Mailbox<T> {
 
     /// Producer, at shutdown (may block briefly): no more items will come.
     pub(crate) fn close(&self) {
-        self.consumer_lock().closed = true;
+        let mut inner = self.consumer_lock();
+        inner.closed = true;
+        let tasks = inner.tasks.take_all();
+        drop(inner);
         self.ready.notify_all();
+        for (_, waker) in tasks {
+            waker.wake();
+        }
     }
 
     /// Consumer side went away (set by the handle's `Drop`).
@@ -200,13 +251,26 @@ impl<T> Mailbox<T> {
         self.queued.load(Ordering::SeqCst) < self.max_items
     }
 
-    /// Consumer: the next item, if one is queued.
-    pub(crate) fn try_pop(&self) -> Option<T> {
-        let mut inner = self.consumer_lock();
+    #[inline]
+    fn take(&self, inner: &mut Inner<T>) -> Option<T> {
         let (item, w) = inner.queue.pop_front()?;
         inner.bytes -= w;
         self.queued.store(inner.queue.len(), Ordering::SeqCst);
         Some(item)
+    }
+
+    /// Consumer: the next item, if one is queued.
+    pub(crate) fn try_pop(&self) -> Option<T> {
+        self.take(&mut self.consumer_lock())
+    }
+
+    /// Consumer: the next item, for a task to await; `None` when the
+    /// producer is gone and the queue is drained.
+    pub(crate) fn pop(&self) -> Pop<'_, T> {
+        Pop {
+            mailbox: self,
+            ticket: None,
+        }
     }
 
     /// Consumer: the next item, waiting up to `timeout` (`None`: without
@@ -215,9 +279,10 @@ impl<T> Mailbox<T> {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut inner = self.consumer_lock();
         loop {
-            if let Some((item, w)) = inner.queue.pop_front() {
-                inner.bytes -= w;
-                self.queued.store(inner.queue.len(), Ordering::SeqCst);
+            if let Some(item) = self.take(&mut inner) {
+                let next = inner.pass_on();
+                drop(inner);
+                self.wake((false, next));
                 return Ok(item);
             }
             if inner.closed {
@@ -240,6 +305,124 @@ impl<T> Mailbox<T> {
             };
             inner.waiting -= 1;
         }
+    }
+}
+
+/// The next item of a [`Mailbox`]. An item leaves the queue only in the poll
+/// that returns it: dropping the future at any time loses nothing.
+pub(crate) struct Pop<'a, T> {
+    mailbox: &'a Mailbox<T>,
+    ticket: Ticket,
+}
+
+impl<T> Future for Pop<'_, T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        let this = &mut *self;
+        // Wakers are cloned and dropped outside the lock (see `tasks`).
+        let mut clone = None;
+        loop {
+            let mut inner = this.mailbox.consumer_lock();
+            let item = this.mailbox.take(&mut inner);
+            if item.is_some() || inner.closed {
+                let left = inner.tasks.leave(&mut this.ticket);
+                let next = inner.pass_on();
+                drop(inner);
+                drop(left);
+                this.mailbox.wake((false, next));
+                return Poll::Ready(item);
+            }
+            if inner.tasks.is_waiting(this.ticket, cx.waker()) {
+                return Poll::Pending;
+            }
+            if let Some(waker) = clone.take() {
+                let old = inner.tasks.enter(&mut this.ticket, waker);
+                drop(inner);
+                drop(old);
+                return Poll::Pending;
+            }
+            drop(inner);
+            clone = Some(cx.waker().clone());
+        }
+    }
+}
+
+impl<T> Drop for Pop<'_, T> {
+    fn drop(&mut self) {
+        if self.ticket.is_none() {
+            return;
+        }
+        let mut inner = self.mailbox.consumer_lock();
+        let left = inner.tasks.leave(&mut self.ticket);
+        let next = match left {
+            Left::WithToken => inner.pass_on(),
+            Left::Quietly(_) => None,
+        };
+        drop(inner);
+        drop(left);
+        self.mailbox.wake((false, next));
+    }
+}
+
+/// One answer from an I/O thread to whoever asked, a thread or a task: a
+/// mailbox for a single item that closes when the asked side is dropped
+/// without having answered.
+pub(crate) fn answer<T>() -> (Asked<T>, Asker<T>) {
+    let mailbox = Arc::new(Mailbox::new(1, usize::MAX));
+    (Asked(Some(Arc::clone(&mailbox))), Asker(mailbox))
+}
+
+/// The I/O thread's side of [`answer`].
+pub(crate) struct Asked<T>(Option<Arc<Mailbox<T>>>);
+
+impl<T> Asked<T> {
+    /// Answers without blocking. `Err`: the asker is inside the lock; try
+    /// again shortly.
+    pub(crate) fn answer(&mut self, value: T) -> Result<(), T> {
+        let Some(mailbox) = &self.0 else {
+            return Ok(());
+        };
+        match mailbox.push_or_refuse(value) {
+            Err(Refused::Busy(value)) => Err(value),
+            // Full: answered before; there is one answer.
+            Ok(()) | Err(Refused::Full(_)) => {
+                self.0 = None;
+                Ok(())
+            }
+        }
+    }
+
+    /// Nobody waits for the answer any more.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.0.as_ref().is_none_or(|m| m.is_abandoned())
+    }
+}
+
+impl<T> Drop for Asked<T> {
+    fn drop(&mut self) {
+        if let Some(mailbox) = &self.0 {
+            mailbox.close();
+        }
+    }
+}
+
+/// The asking side of [`answer`].
+pub(crate) struct Asker<T>(Arc<Mailbox<T>>);
+
+impl<T> Asker<T> {
+    pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<T, Empty> {
+        self.0.pop_wait(timeout)
+    }
+
+    pub(crate) async fn answer(&self) -> Option<T> {
+        self.0.pop().await
+    }
+}
+
+impl<T> Drop for Asker<T> {
+    fn drop(&mut self) {
+        self.0.abandon();
     }
 }
 
@@ -345,5 +528,111 @@ mod tests {
         assert!(!m.is_abandoned());
         m.abandon();
         assert!(m.is_abandoned());
+    }
+
+    /// Counts its wake-ups.
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+
+    impl std::task::Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn poll<T>(pop: &mut Pop<'_, T>, task: &Arc<Task>) -> Poll<Option<T>> {
+        let waker = Waker::from(Arc::clone(task));
+        Pin::new(pop).poll(&mut Context::from_waker(&waker))
+    }
+
+    fn woken(tasks: &[Arc<Task>]) -> Vec<usize> {
+        tasks.iter().map(|t| t.0.load(Ordering::SeqCst)).collect()
+    }
+
+    #[test]
+    fn an_item_wakes_one_task_and_a_dropped_task_passes_it_on() {
+        let m = Mailbox::new(8, usize::MAX);
+        let tasks: Vec<Arc<Task>> = (0..3).map(|_| Arc::default()).collect();
+        let mut pops: Vec<_> = (0..3).map(|_| m.pop()).collect();
+        for (p, t) in pops.iter_mut().zip(&tasks) {
+            assert!(poll(p, t).is_pending());
+        }
+        m.push_or_refuse(1).ok().unwrap();
+        assert_eq!(woken(&tasks), [1, 0, 0], "one item, one task, the oldest");
+        // It gives up instead of taking the item.
+        drop(pops.remove(0));
+        assert_eq!(woken(&tasks), [1, 1, 0]);
+        // One that gives up while it waits passes nothing on.
+        drop(pops.remove(1));
+        assert_eq!(woken(&tasks), [1, 1, 0]);
+        assert_eq!(poll(&mut pops[0], &tasks[1]), Poll::Ready(Some(1)));
+        assert_eq!(m.len(), 0);
+    }
+
+    #[test]
+    fn a_task_that_finds_its_item_gone_waits_again() {
+        let m = Mailbox::new(8, usize::MAX);
+        let task: Arc<Task> = Arc::default();
+        let mut pop = m.pop();
+        assert!(poll(&mut pop, &task).is_pending());
+        m.push_or_refuse(1).ok().unwrap();
+        assert_eq!(m.try_pop(), Some(1));
+        assert!(poll(&mut pop, &task).is_pending());
+        m.push_or_refuse(2).ok().unwrap();
+        assert_eq!(woken(std::slice::from_ref(&task)), [2]);
+        assert_eq!(poll(&mut pop, &task), Poll::Ready(Some(2)));
+        // Polled through another waker: the latest one counts.
+        let (other, mut pop) = (Arc::<Task>::default(), m.pop());
+        assert!(poll(&mut pop, &task).is_pending());
+        assert!(poll(&mut pop, &other).is_pending());
+        m.close();
+        assert_eq!(woken(&[task, other.clone()]), [2, 1]);
+        assert_eq!(poll(&mut pop, &other), Poll::Ready(None));
+    }
+
+    /// A thread and a task wait on one mailbox and two items arrive before
+    /// the thread runs: both signals go to the thread, which takes one item
+    /// and wakes the task for the other.
+    #[test]
+    fn a_thread_that_leaves_items_behind_wakes_a_task() {
+        let m = Arc::new(Mailbox::new(8, usize::MAX));
+        let task: Arc<Task> = Arc::default();
+        let mut pop = m.pop();
+        assert!(poll(&mut pop, &task).is_pending());
+        let thread = {
+            let m = m.clone();
+            std::thread::spawn(move || m.pop_wait(Some(Duration::from_secs(20))))
+        };
+        while m.consumer_lock().waiting == 0 {
+            std::thread::yield_now();
+        }
+        {
+            let mut inner = m.consumer_lock();
+            inner.queue.extend([(1, 0), (2, 0)]);
+        }
+        m.ready.notify_one();
+        assert_eq!(thread.join().unwrap(), Ok(1));
+        assert_eq!(woken(std::slice::from_ref(&task)), [1]);
+        assert_eq!(poll(&mut pop, &task), Poll::Ready(Some(2)));
+    }
+
+    #[test]
+    fn an_answer_reaches_its_asker_or_says_there_will_be_none() {
+        let (mut asked, asker) = answer();
+        assert!(!asked.is_abandoned());
+        assert_eq!(asker.wait(Some(Duration::ZERO)), Err(Empty::Timeout));
+        assert_eq!(asked.answer(7), Ok(()));
+        assert_eq!(asker.wait(None), Ok(7));
+
+        let (asked, asker) = answer::<u8>();
+        drop(asked);
+        assert_eq!(asker.wait(None), Err(Empty::Closed));
+
+        let (mut asked, asker) = answer::<u8>();
+        let guard = asker.0.inner.lock().unwrap();
+        assert_eq!(asked.answer(7), Err(7), "never blocks on the asker");
+        drop(guard);
+        drop(asker);
+        assert!(asked.is_abandoned());
     }
 }
