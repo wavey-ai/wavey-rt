@@ -42,15 +42,23 @@ fn an_engine_moves_between_threads_and_sits_behind_a_lock() {
     )
     .unwrap();
     let addr = engine.local_addr();
+    // An engine on io_uring (`WAVEY_RT_ENGINE_IO=uring`; never chosen by
+    // itself for an engine bound to a caller's poll) belongs to the first
+    // thread that serves it: the others only reach it.
+    let ring = engine.io_backend() == wavey_rt_mio::IoBackend::Uring;
     let shared = Arc::new(Mutex::new(engine));
     let threads: Vec<_> = (0..3)
-        .map(|_| {
+        .map(|i| {
             let shared = Arc::clone(&shared);
-            std::thread::spawn(move || {
+            let t = std::thread::spawn(move || {
                 let mut engine = shared.lock().unwrap();
-                engine.service(Instant::now()).unwrap();
-                engine.local_addr()
-            })
+                let served = engine.service(Instant::now());
+                (engine.local_addr(), served.is_ok())
+            });
+            // One at a time, so "the first thread" is thread 0.
+            let (at, served) = t.join().unwrap();
+            assert_eq!(served, !ring || i == 0, "thread {i}");
+            std::thread::spawn(move || at)
         })
         .collect();
     for t in threads {

@@ -213,6 +213,10 @@ pub const MAX_UDP_PAYLOAD: usize = 65_507;
 /// Most segments the kernel accepts in one `UDP_SEGMENT` send
 /// (`UDP_MAX_SEGMENTS` is 64 up to Linux 6.8).
 pub const MAX_GSO_SEGMENTS: usize = 64;
+/// The tag of a failed send whose tag could not be recovered (a GSO train
+/// that failed while the kernel was holding completions back, see
+/// [`Ring::set_send_tag`]). Not usable as a tag of one's own.
+pub const NO_TAG: u16 = u16::MAX;
 /// Bytes a multishot `RECVMSG` puts ahead of the payload in a buffer:
 /// `io_uring_recvmsg_out` (16) plus the 28-byte address slot.
 pub const RECVMSG_OVERHEAD: usize = RECVMSG_OUT_LEN + NAME_CAP;
@@ -522,6 +526,9 @@ pub enum Event<'a> {
         errno: i32,
         /// Bytes of the datagram or train that failed.
         bytes: u32,
+        /// The send tag in force when it was queued
+        /// ([`Ring::set_send_tag`]); [`NO_TAG`] when it is not known.
+        tag: u16,
     },
     /// The kernel refused a GSO train for a reason that holds for the whole
     /// socket: any refusal on a connected socket (a segment larger than
@@ -542,6 +549,8 @@ pub enum Event<'a> {
         token: u64,
         errno: i32,
         resent: bool,
+        /// The train's send tag ([`Ring::set_send_tag`]).
+        tag: u16,
     },
     /// The kernel refused one GSO train to `addr` on an unconnected socket
     /// for a reason that belongs to that destination: `EMSGSIZE` (a
@@ -563,6 +572,8 @@ pub enum Event<'a> {
         resent: bool,
         /// Bytes of the train.
         bytes: u32,
+        /// The train's send tag ([`Ring::set_send_tag`]).
+        tag: u16,
     },
     /// Receiving on this socket stopped with an error other than buffer
     /// exhaustion. `rearmed` is true when the ring re-arms it by itself
@@ -852,6 +863,10 @@ struct TxState {
     /// Sockets with a probe train in the current batch.
     probing: Vec<u16>,
     sends: u64,
+    /// Caller's tag for the sends queued from now on (`Ring::set_send_tag`).
+    tag: u16,
+    /// Tag of the train in each send slot of the current batch.
+    slot_tags: Box<[u16]>,
 }
 
 impl TxState {
@@ -929,7 +944,9 @@ impl TxState {
             addr: data,
             len: len as u32,
             op_flags: (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as u32,
-            user_data: ud(K_SEND, idx, s.gen, len as u32),
+            // A datagram is at most 65,507 bytes: its length in the low
+            // half, the caller's tag in the high half.
+            user_data: ud(K_SEND, idx, s.gen, len as u32 | (self.tag as u32) << 16),
             buf_group: 0,
             personality: 0,
             addr_len: alen,
@@ -968,6 +985,7 @@ impl TxState {
         }
         let slot_idx = self.slots_used;
         self.slots_used += 1;
+        self.slot_tags[slot_idx as usize] = self.tag;
         // SAFETY: `slot_idx < slots_cap` (checked by the caller), the slot
         // array lives as long as the ring, and all-zero is a valid `msghdr`.
         // The slot and the arena bytes it points to stay untouched until the
@@ -1247,6 +1265,11 @@ impl Tx<'_> {
     #[inline]
     pub fn sq_free(&self) -> usize {
         self.tx.sq_free() as usize
+    }
+    /// See [`Ring::set_send_tag`].
+    #[inline]
+    pub fn set_send_tag(&mut self, tag: u16) {
+        self.tx.tag = tag;
     }
 }
 
@@ -1558,8 +1581,15 @@ impl Completions<'_> {
                         continue;
                     }
                     let sock = SockId::new(idx, s.gen);
+                    // A train's tag is stamped into `flags` by
+                    // `Ring::gso_scan` (which also rewrites them for
+                    // `K_GSO_RESENT`); a datagram's is in its user data.
+                    let train_tag = if flags & TAG_STAMPED != 0 {
+                        (flags >> 16) as u16
+                    } else {
+                        NO_TAG
+                    };
                     if kind == K_GSO_RESENT {
-                        // `flags` was rewritten by `Ring::gso_scan`.
                         let resent = flags & RESENT_OK != 0;
                         return Some(if flags & RESENT_SOCKET_OFF != 0 {
                             Event::GsoDisabled {
@@ -1567,6 +1597,7 @@ impl Completions<'_> {
                                 token: s.token,
                                 errno: -res,
                                 resent,
+                                tag: train_tag,
                             }
                         } else {
                             Event::GsoRefused {
@@ -1576,16 +1607,22 @@ impl Completions<'_> {
                                 errno: -res,
                                 resent,
                                 bytes: aux >> 16,
+                                tag: train_tag,
                             }
                         });
                     }
                     rx.send_errors += 1;
-                    let bytes = if kind == K_SEND_GSO { aux >> 16 } else { aux };
+                    let (bytes, tag) = if kind == K_SEND_GSO {
+                        (aux >> 16, train_tag)
+                    } else {
+                        (aux & 0xffff, (aux >> 16) as u16)
+                    };
                     return Some(Event::SendError {
                         sock,
                         token: s.token,
                         errno: -res,
                         bytes,
+                        tag,
                     });
                 }
                 K_WAKE => {
@@ -1624,6 +1661,10 @@ const RESENT_OK: u32 = 1 << 0;
 const RESENT_SOCKET_OFF: u32 = 1 << 1;
 /// The train's destination is in `RxState::refused_addrs`.
 const RESENT_HAS_ADDR: u32 = 1 << 2;
+/// `cqe.flags` of any failed train (`K_SEND_GSO` or `K_GSO_RESENT`) that
+/// `Ring::gso_scan` has seen: bits 16..32 hold the train's send tag. (The
+/// kernel leaves the flags of a failed send at zero.)
+const TAG_STAMPED: u32 = 1 << 3;
 
 /// What the errno of a failed GSO train says, if it can be about GSO at
 /// all. Anything else (`EAGAIN`, `ECONNREFUSED`, ...) fails plain datagrams
@@ -2090,6 +2131,8 @@ impl Ring {
             gso_queued: false,
             probing: Vec::with_capacity(PROBING_CAP),
             sends: 0,
+            tag: 0,
+            slot_tags: vec![0; slots_cap as usize].into_boxed_slice(),
         };
         let mut rx = RxState {
             cqes,
@@ -2585,6 +2628,23 @@ impl Ring {
         self.tx.reserve(sock, addr, cap, false)
     }
 
+    /// Sets the tag carried by every send queued from now on (initially
+    /// 0). A send that fails reports it in [`Event::SendError`],
+    /// [`Event::GsoRefused`] or [`Event::GsoDisabled`], so a caller that
+    /// numbers its sends can tell which one failed (and whose datagram it
+    /// was) without keeping the bytes. The plain datagrams a refused train
+    /// is re-sent as carry the train's tag. Free: the tag travels in the
+    /// request's user data.
+    ///
+    /// One case reports [`NO_TAG`] instead: a GSO train that failed in a
+    /// batch during which the kernel was holding completions back (the
+    /// completion queue had overflowed), where the ring cannot tell the
+    /// train's completion from an older one.
+    #[inline]
+    pub fn set_send_tag(&mut self, tag: u16) {
+        self.tx.tag = tag;
+    }
+
     // ---- submit / wait ----------------------------------------------------
 
     /// Submits everything queued without waiting. Equivalent to
@@ -2848,6 +2908,20 @@ impl Ring {
             if s.gen as u8 != gen || s.fd < 0 {
                 continue;
             }
+            // The slot is this batch's (the scan only covers completions
+            // of the batch just submitted), so its tag is the train's.
+            let tag = match self.tx.slot_tags.get(slot_idx as usize) {
+                Some(&tag) if slot_idx < self.tx.slots_used => {
+                    // SAFETY: as for the read above; we are the queue's
+                    // only reader, so the entry is ours to rewrite until
+                    // our head passes it.
+                    unsafe {
+                        (*self.rx.cqes.add(at)).flags = TAG_STAMPED | (tag as u32) << 16;
+                    }
+                    Some(tag)
+                }
+                _ => None,
+            };
             let refusal = gso_refusal(-res);
             let probe = s.flags & TX_PROBE != 0;
             if probe && refusal.is_none() {
@@ -2909,12 +2983,15 @@ impl Ring {
             if resent {
                 let off = base - arena;
                 let addr = if named { name - arena } else { NO_ADDR };
+                // The plain datagrams carry the train's tag.
+                let callers = std::mem::replace(&mut self.tx.tag, tag.unwrap_or(NO_TAG));
                 let mut o = 0;
                 while o < len {
                     let n = seg.min(len - o);
                     self.tx.queue_send(idx, s, off + o, n, addr, namelen);
                     o += n;
                 }
+                self.tx.tag = callers;
             }
             // SAFETY: as above; we are the queue's only reader, so the
             // entry is ours to rewrite until our head passes it.
@@ -2938,6 +3015,9 @@ impl Ring {
                         self.rx.refused_addrs.push_back(a);
                         flags |= RESENT_HAS_ADDR;
                     }
+                }
+                if let Some(tag) = tag {
+                    flags |= TAG_STAMPED | (tag as u32) << 16;
                 }
                 cqe.user_data = (user_data & !(0xff << 56)) | (K_GSO_RESENT << 56);
                 cqe.flags = flags;
@@ -3208,11 +3288,30 @@ impl Ring {
     /// True when the kernel has work that only an `io_uring_enter` will
     /// turn into completions (deferred task work, CQ overflow). One atomic
     /// load; lets a busy loop skip a syscall that would find nothing.
+    ///
+    /// It can be true with nothing pending: Linux 7.3 leaves the flag set
+    /// after an enter in which a multishot receive yielded (it does after
+    /// every 33rd datagram) and carried on, until it next runs deferred
+    /// work. So do not loop on it alone: an enter that brought no
+    /// completion has run everything there was.
     #[inline]
     pub fn kernel_has_work(&self) -> bool {
         // SAFETY: `sq_kflags` points into the ring mapping.
         let kflags = unsafe { (*self.sq_kflags).load(Ordering::Relaxed) };
         kflags & (sys::SQ_TASKRUN | sys::SQ_CQ_OVERFLOW) != 0
+    }
+
+    /// True when the ring has something of its own to hand to the kernel
+    /// at the next submit: a multishot receive to arm again (the kernel
+    /// ended it: buffers ran out, an empty datagram, a socket error), a
+    /// waker to arm, a socket to let go, or submissions the kernel did not
+    /// take. Until then the affected socket receives nothing, so a loop
+    /// that does not wait inside [`Ring::submit_and_wait`] (it sleeps in
+    /// its own poller and only submits when it has sends) must come back
+    /// and submit when this is true.
+    #[inline]
+    pub fn wants_submit(&self) -> bool {
+        self.rx.hk || !self.closing.is_empty() || self.tx.sq_pending() != 0
     }
 
     // ---- introspection ----------------------------------------------------

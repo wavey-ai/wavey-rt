@@ -4,7 +4,7 @@ use mio::{Events, Poll, Token};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, EngineStats, Waiter};
+use wavey_rt_mio::{Engine, EngineConfig, EngineStats, IoBackend, Waiter};
 
 const ANY: &str = "127.0.0.1:0";
 
@@ -139,6 +139,13 @@ const TX_TOKEN: Token = Token(2);
 /// Linux batches with recvmmsg/sendmmsg; elsewhere it is one call per datagram.
 const BATCHED: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
+/// True when `eng` runs on io_uring (`WAVEY_RT_ENGINE_IO=uring`): it then
+/// makes no receive or send calls, and its system calls are counted in
+/// `uring_enters` (one enter submits the sends and reads the datagrams).
+fn on_ring(eng: &Engine) -> bool {
+    eng.io_backend() == IoBackend::Uring
+}
+
 fn delta(after: EngineStats, before: EngineStats) -> (u64, u64, u64, u64) {
     (
         after.recv_syscalls - before.recv_syscalls,
@@ -193,6 +200,11 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
         assert_eq!(recv_calls, 0, "no receive call when the socket is not readable");
         assert_eq!(recv_pkts, 0);
         assert_eq!((send_calls, send_pkts), (0, 0), "nothing due, nothing sent");
+        assert_eq!(
+            eng.io_stats().uring_enters - before.uring_enters,
+            0,
+            "an idle turn makes no system call on the ring either"
+        );
     }
 
     // Send-only turn: one frame of a dozen fragments leaves in one sendmmsg.
@@ -206,7 +218,12 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
     let (recv_calls, _, send_calls, send_pkts) = delta(p.tx.io_stats(), before);
     assert_eq!(recv_calls, 0, "send-only turn must not touch the receive path");
     assert_eq!(send_pkts, frags);
-    assert_eq!(send_calls, if BATCHED { 1 } else { frags });
+    if on_ring(&p.tx) {
+        let enters = p.tx.io_stats().uring_enters - before.uring_enters;
+        assert_eq!((send_calls, enters), (0, 1), "one enter for the frame");
+    } else {
+        assert_eq!(send_calls, if BATCHED { 1 } else { frags });
+    }
 
     // Receive-only turn: one wait, one receive call for the whole burst.
     let w0 = waiter.stats();
@@ -228,10 +245,18 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
     p.rx.service(Instant::now()).unwrap();
     let (recv_calls, recv_pkts, send_calls, send_pkts) = delta(p.rx.io_stats(), before);
     assert_eq!(recv_pkts, frags);
-    assert_eq!(recv_calls, if BATCHED { 1 } else { frags + 1 });
-    // Feedback, if any is due in this turn, costs at most one more call.
-    assert!(send_calls <= 1, "{send_calls} send calls for {send_pkts} packets");
-    assert_eq!(send_calls == 0, send_pkts == 0);
+    if on_ring(&p.rx) {
+        // One enter reads the burst; feedback, if any is due in this turn,
+        // costs one more.
+        let enters = p.rx.io_stats().uring_enters - before.uring_enters;
+        assert_eq!((recv_calls, send_calls), (0, 0));
+        assert_eq!(enters, 1 + u64::from(send_pkts != 0), "{send_pkts} packets sent");
+    } else {
+        assert_eq!(recv_calls, if BATCHED { 1 } else { frags + 1 });
+        // Feedback, if any is due in this turn, costs at most one more call.
+        assert!(send_calls <= 1, "{send_calls} send calls for {send_pkts} packets");
+        assert_eq!(send_calls == 0, send_pkts == 0);
+    }
 
     // With nothing new the next turn makes no receive call at all.
     assert_eq!(waiter.wait(&mut p.poll, Some(Duration::ZERO)).unwrap_or(0) * 0, 0);
@@ -242,6 +267,7 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
     let (recv_calls, recv_pkts, _, _) = delta(p.rx.io_stats(), before);
     assert_eq!(recv_pkts, 0);
     assert!(recv_calls <= u64::from(fired));
+    assert_eq!(p.rx.io_stats().uring_enters, before.uring_enters);
 }
 
 #[test]
@@ -265,7 +291,16 @@ fn receive_repeats_only_while_batches_come_back_full() {
         eng.service(Instant::now()).unwrap();
         let (recv_calls, recv_pkts, send_calls, _) = delta(eng.io_stats(), before);
         assert_eq!(recv_pkts, burst);
-        assert_eq!(recv_calls, if BATCHED { calls } else { burst + 1 });
+        if on_ring(&eng) {
+            // The kernel hands a burst over in portions of up to 33
+            // datagrams, one enter each (Linux 6.8) or all in one enter
+            // (7.3), and the last enter finds nothing.
+            let enters = eng.io_stats().uring_enters - before.uring_enters;
+            assert_eq!(recv_calls, 0);
+            assert!((1..=burst / 32 + 2).contains(&enters), "{enters} enters for {burst}");
+        } else {
+            assert_eq!(recv_calls, if BATCHED { calls } else { burst + 1 });
+        }
         assert_eq!(send_calls, 0);
         assert!(eng.next_timeout(Instant::now()).is_none());
     }
@@ -273,7 +308,14 @@ fn receive_repeats_only_while_batches_come_back_full() {
     eng.set_rx_gating(false);
     let before = eng.io_stats();
     eng.service(Instant::now()).unwrap();
-    assert_eq!(eng.io_stats().recv_syscalls - before.recv_syscalls, 1);
+    // (The ring is never gated: a flag in shared memory tells it whether the
+    // kernel holds anything. Linux 7.3 leaves that flag set after a long
+    // burst, which costs one enter that finds nothing.)
+    let ring = u64::from(on_ring(&eng));
+    assert_eq!(eng.io_stats().recv_syscalls - before.recv_syscalls, 1 - ring);
+    assert!(eng.io_stats().uring_enters - before.uring_enters <= ring);
+    // Either way the caller is not told to come straight back.
+    assert!(eng.next_timeout(Instant::now()).is_none());
 }
 
 #[test]
@@ -360,9 +402,11 @@ fn gated_loop_reads_every_datagram() {
     let (tx, rx) = (p.tx.io_stats(), p.rx.io_stats());
     assert_eq!(rx.recv_packets, tx.send_packets, "media left unread");
     assert_eq!(tx.recv_packets, rx.send_packets, "feedback left unread");
-    // Gating: a receive call needs a readable event; a burst costs at most
-    // one call that reads it and one that finds the queue empty.
-    assert!(tx.recv_syscalls <= 2 * tx.recv_packets + 2, "{tx:?}");
+    // Gating: a receive call needs a readable event. Where one call reads
+    // one datagram, a datagram costs the call that reads it, the call that
+    // finds the queue empty after it, and at most one more empty call for
+    // an edge that fired while the datagram was already being read.
+    assert!(tx.recv_syscalls <= 3 * tx.recv_packets + 2, "{tx:?}");
     if BATCHED {
         assert!(tx.recv_syscalls < tx.turns / 2, "{tx:?}");
     }
@@ -514,11 +558,36 @@ fn single_listener_accepts_one_upstream_until_it_is_removed() {
 /// The listener's view of a caller moves to a new source address (NAT
 /// rebinding). A hello retransmitted from the new address must find the
 /// existing session, not create a second one.
+///
+/// What it is answered with depends on the handshake. A pre-shared-key
+/// session rebuilds its signed ServerHello whenever asked. A post-quantum
+/// session keeps its ServerHello (with the ML-KEM ciphertext) only until
+/// the caller has sent a packet that verified under the session keys; the
+/// media that moved the path is such a packet, so the stale hello finds the
+/// session and is owed nothing.
 #[test]
 fn hello_after_path_migration_finds_the_session() {
+    hello_after_path_migration(false);
+}
+
+#[test]
+fn hello_after_path_migration_is_answered_on_a_pre_shared_key_session() {
+    hello_after_path_migration(true);
+}
+
+fn hello_after_path_migration(pre_shared: bool) {
     let mut poll = Poll::new().unwrap();
     let mut events = Events::with_capacity(16);
-    let mut lst = listener(&poll);
+    let (k1, k2) = ([0x11u8; 32], [0x22u8; 32]);
+    let side = |tx, rx| {
+        let mut cfg = session_cfg();
+        if pre_shared {
+            cfg.crypto = Some(wavey_rt_core::SessionCrypto::from_keys(tx, rx));
+        }
+        cfg
+    };
+    let mut lst = Engine::bind(poll.registry(), RX_TOKEN, ANY.parse().unwrap(), false).unwrap();
+    lst.set_listen_config(side(k2, k1));
     let mut caller = Engine::bind(poll.registry(), TX_TOKEN, ANY.parse().unwrap(), false).unwrap();
     // The caller talks to `near`; a relay re-sends its datagrams to the
     // listener from `far_a`, later from `far_b`, and carries replies back.
@@ -546,7 +615,7 @@ fn hello_after_path_migration_finds_the_session() {
             }
         }
     };
-    let id = caller.connect(Instant::now(), near.local_addr().unwrap(), session_cfg());
+    let id = caller.connect(Instant::now(), near.local_addr().unwrap(), side(k1, k2));
     let mut accepted = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !(caller.is_connected(id) && accepted.is_some()) {
@@ -588,10 +657,24 @@ fn hello_after_path_migration_finds_the_session() {
     service_for(&mut lst, 10);
     assert!(lst.pop_accepted().is_none(), "no duplicate session after rebinding");
     let replies = recv_all(&far_b);
-    assert!(
-        replies.iter().any(|r| r.len() > 1_000),
-        "the existing session's ServerHello is resent to the new address"
-    );
+    // Version and packet type sit in the top five bits of the first byte.
+    let hellos = replies
+        .iter()
+        .filter(|r| r.first().is_some_and(|b| b >> 3 == hello[0] >> 3))
+        .count();
+    if pre_shared {
+        assert_eq!(
+            lst.io_stats().hello_reanswered,
+            1,
+            "the existing session's ServerHello is resent to the new address"
+        );
+        assert!(hellos >= 1, "{} datagrams, none a ServerHello", replies.len());
+    } else {
+        // The caller proved it holds the keys: nothing is owed, and the
+        // 1,088-byte ciphertext is no longer kept to answer with.
+        assert_eq!(lst.io_stats().hello_reanswered, 0);
+        assert!(!replies.iter().any(|r| r.len() > 1_000));
+    }
     assert!(lst.is_connected(accepted));
 }
 
@@ -683,7 +766,7 @@ fn refused_client_hello_keeps_service_ok() {
     assert!(!a.is_connected(id));
     // The retries were attempted (and refused): nothing left, nothing sent.
     let st = a.io_stats();
-    assert!(st.send_syscalls >= 4, "{st:?}");
+    assert!(st.send_syscalls + st.uring_enters >= 4, "{st:?}");
     assert_eq!(st.send_packets, 0, "{st:?}");
     // The engine still works for a session whose destination is fine, and
     // a refused media datagram is still an error (see the test above).
