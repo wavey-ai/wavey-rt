@@ -7,7 +7,8 @@
 //! the host. So the ring keeps such a deadline in a timer that it watches
 //! itself, as the epoll backend does in one that its poll watches: see
 //! [`alarm`](crate::alarm), whose rule decides here too which deadlines are
-//! worth it.
+//! worth it. The ring's own timeouts have no slack, so this timer has none:
+//! a deadline must not come later because it is kept.
 
 use super::*;
 
@@ -18,11 +19,6 @@ use none::Alarm;
 
 /// The alarm's name for the ring, the only poll it is used with.
 const RING: RawFd = -1;
-
-/// More slack than this is not what a caller of the ring has asked for but
-/// what every thread starts with. The ring's own timeouts have none, and a
-/// deadline must not come later because it is kept.
-const SLACK: Duration = Duration::from_micros(5);
 
 #[derive(Default)]
 pub(super) struct Kept {
@@ -72,7 +68,7 @@ impl Ring {
             self.rx.alarm = Some(alarm.timer());
             self.rx.has_alarm = true;
             self.rx.hk = true;
-            self.kept.alarm = Some(Box::new(alarm.sharper(SLACK)));
+            self.kept.alarm = Some(Box::new(alarm.punctual()));
         }
     }
 
@@ -171,7 +167,8 @@ impl Ring {
         let over = self.rx.alarm_rang || self.rx.alarm.is_none();
         let ready = self.kept(now, ready);
         if ready == 0 && over {
-            // It may have rung for the deadline before this one.
+            // It may have rung for the deadline before this one, and rings a
+            // moment ahead of its own.
             let now = Instant::now();
             if now < deadline {
                 return self.wait_timed(1, now, deadline);
@@ -250,7 +247,7 @@ mod none {
         pub fn new(_: RawFd, _: impl FnOnce(&OwnedFd) -> io::Result<()>) -> io::Result<Self> {
             Err(io::ErrorKind::Unsupported.into())
         }
-        pub fn sharper(self, _: Duration) -> Self {
+        pub fn punctual(self) -> Self {
             self
         }
         pub fn timer(&self) -> RawFd {
@@ -275,6 +272,7 @@ mod none {
 #[cfg(all(test, target_pointer_width = "64", not(wavey_rt_scan)))]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -461,5 +459,168 @@ mod tests {
             }
         }
         panic!("the timer ended every quiet wait");
+    }
+
+    /// Wakes the ring in so long, from another thread.
+    fn wake_in(waker: &Waker, after: Duration) -> std::thread::JoinHandle<()> {
+        let waker = waker.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            waker.wake();
+        })
+    }
+
+    /// How many events the ring has to report.
+    fn events(ring: &mut Ring) -> usize {
+        let mut n = 0;
+        let mut cq = ring.completions();
+        while cq.next().is_some() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Waits that name no deadline, or one and more than one completion, have
+    /// nothing to do with the timer: it does not end them, not even with
+    /// nothing to report. (Each is one wait: a caller need not ask twice.)
+    #[test]
+    fn a_timer_left_set_ends_no_other_wait() {
+        for timed in [false, true] {
+            let Some((mut ring, waker)) = ring() else {
+                return;
+            };
+            let end = Instant::now() + 60 * MS;
+            if !set_for(&mut ring, &waker, end) {
+                return;
+            }
+            events(&mut ring);
+            assert_eq!(ring.ready(), 0);
+            let t = wake_in(&waker, 120 * MS);
+            let from = Instant::now();
+            if timed {
+                // One wake is not two completions, nor is it with the timer.
+                let until = from + 200 * MS;
+                ring.submit_and_wait_until(2, until).unwrap();
+                assert!(Instant::now() >= until, "after {:?}", from.elapsed());
+            } else {
+                let ready = ring.submit_and_wait(1, None).unwrap();
+                assert!(from.elapsed() >= 100 * MS, "after {:?}", from.elapsed());
+                assert_eq!(ready, 1);
+            }
+            assert_eq!(events(&mut ring), 1);
+            t.join().unwrap();
+        }
+    }
+
+    /// The timer rang for a deadline that nobody waited for, and the ring
+    /// comes upon that as it starts to wait for the next one.
+    #[test]
+    fn a_ring_for_an_older_deadline_does_not_end_the_wait_for_the_next() {
+        let Some((mut ring, waker)) = ring() else {
+            return;
+        };
+        let old = Instant::now() + 40 * MS;
+        if !set_for(&mut ring, &waker, old) {
+            return;
+        }
+        std::thread::sleep(60 * MS);
+        // (An enter of the ring's own, which looks at no completions.)
+        assert_eq!(ring.enter(0, 0, None), 0);
+        assert!(!ring.rx.alarm_rang);
+        let next = Instant::now() + 80 * MS;
+        assert_eq!(ring.submit_and_wait_until(1, next).unwrap(), 0);
+        assert!(Instant::now() >= next, "the old one ended it");
+    }
+
+    /// The timer has no slack, however much the thread has: the ring's own
+    /// timeouts have none either.
+    #[test]
+    fn a_kept_deadline_has_no_slack() {
+        // SAFETY: the call takes a number.
+        let slack = |ns: libc::c_ulong| unsafe { libc::prctl(29, ns) }; // PR_SET_TIMERSLACK
+        let Some((mut ring, waker)) = ring() else {
+            return;
+        };
+        // (The test has this thread to itself, and the other one starts with
+        // the slack of this one.)
+        let done = Arc::new(AtomicBool::new(false));
+        let ticker = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(MS);
+                    waker.wake();
+                }
+            }
+        });
+        assert_eq!(slack(2_000_000_000), 0);
+        let end = Instant::now() + 300 * MS;
+        let mut set = false;
+        while !set && Instant::now() < end {
+            one(&mut ring, Some(end));
+            set = ring.kept.alarm.as_ref().is_some_and(|a| a.is_set());
+        }
+        done.store(true, Ordering::Relaxed);
+        ticker.join().unwrap();
+        if !set {
+            return eprintln!("SKIP: too busy a machine");
+        }
+        while one(&mut ring, Some(end)) {}
+        let now = Instant::now();
+        assert!(now >= end, "ended early with nothing");
+        assert!(now < end + 1000 * MS, "{:?} late", now - end);
+    }
+
+    /// The kernel may end the timer's poll. If the timer was ready, the poll is
+    /// armed again and the next deadline is met; if it failed, every wait has
+    /// its own timeout from then on.
+    #[test]
+    fn the_timer_outlives_its_poll() {
+        for failed in [false, true] {
+            let Some((mut ring, waker)) = ring() else {
+                return;
+            };
+            let end = Instant::now() + 60 * MS;
+            if !set_for(&mut ring, &waker, end) {
+                return;
+            }
+            events(&mut ring);
+            ring.tx.push_sqe(Sqe {
+                opcode: sys::OP_ASYNC_CANCEL,
+                flags: sys::IOSQE_CQE_SKIP_SUCCESS,
+                ioprio: 0,
+                fd: -1,
+                off: 0,
+                addr: ud(K_ALARM, 0, 0, 0),
+                len: 0,
+                op_flags: 0,
+                user_data: ud(K_INTERNAL, 0, 0, 1),
+                buf_group: 0,
+                personality: 0,
+                addr_len: 0,
+                addr3: 0,
+                pad2: 0,
+            });
+            assert_eq!(ring.enter(1, 0, None), 1);
+            ring.enter(0, 1, Some(100 * MS));
+            assert_eq!(ring.rx.refresh_tail(), 1, "the poll was cancelled");
+            if !failed {
+                // In place of that: it ended with the timer ready.
+                ring.rx.cq_head = ring.rx.cq_head.wrapping_add(1);
+                ring.rx.alarm_fired(libc::POLLIN.into(), 0);
+            }
+            // (Ends the test where a wait relies on a poll that is not there.)
+            let late = wake_in(&waker, 1500 * MS);
+            for k in 1..=3 {
+                let end = Instant::now() + 60 * MS;
+                assert_eq!(ring.submit_and_wait_until(1, end).unwrap(), 0);
+                let now = Instant::now();
+                assert!(now >= end, "deadline {k} ended early");
+                assert!(now < end + 500 * MS, "deadline {k} was missed");
+            }
+            assert_eq!(ring.kept.alarm.is_none(), failed);
+            assert_eq!(ring.rx.alarm_armed, !failed);
+            late.join().unwrap();
+        }
     }
 }

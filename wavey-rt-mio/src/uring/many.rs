@@ -14,9 +14,10 @@
 //! its own.
 
 use std::mem;
+use std::os::fd::RawFd;
 use std::ptr;
 
-use super::{sys, Ring, Sqe};
+use super::{sys, Ring, Sqe, TX_ERRS_LATE};
 use crate::os::libc;
 
 /// From so many messages on, before a wait.
@@ -42,9 +43,35 @@ impl Many {
     }
 }
 
+/// Whether the error that an earlier datagram met with can end a later send on
+/// `fd`: it does on a connected socket, and on one that has asked for such
+/// errors (`IP_RECVERR`). The ring reports it with the send it ended. A
+/// `sendmmsg` that has sent something before says no word of it, and the error
+/// is gone from the socket. So such a socket's sends are requests, always.
+pub(super) fn errs_late(fd: RawFd) -> bool {
+    let on = |level, name| {
+        let mut value: libc::c_int = 0;
+        let mut len = mem::size_of_val(&value) as libc::socklen_t;
+        // SAFETY: `value` and `len` are live, and `len` is `value`'s size.
+        let rc =
+            unsafe { libc::getsockopt(fd, level, name, (&raw mut value).cast(), &raw mut len) };
+        rc == 0 && value != 0
+    };
+    // SAFETY: all-zero is a valid value of this plain struct.
+    let mut peer: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut len = mem::size_of_val(&peer) as libc::socklen_t;
+    // SAFETY: `peer` and `len` are live, and `len` is `peer`'s size.
+    let connected = unsafe { libc::getpeername(fd, (&raw mut peer).cast(), &raw mut len) } == 0;
+    let v4 = on(libc::IPPROTO_IP, libc::IP_RECVERR);
+    let v6 = on(libc::IPPROTO_IPV6, libc::IPV6_RECVERR);
+    connected | v4 | v6
+}
+
+/// System calls that [`errs_late`] takes.
+pub(super) const ERRS_LATE_CALLS: u64 = 3;
+
 /// Fills `h` for the send that `sqe` asks for, if it is one to a named
-/// address. (On a connected socket the report of an earlier datagram's fate
-/// ends the call, and would be lost where the ring gives it to the next send.)
+/// address.
 ///
 /// # Safety
 /// `sqe` was written by `TxState::queue_send` or `queue_gso`, or it is not a
@@ -86,6 +113,12 @@ impl Ring {
     /// the same order and before anything else that is queued, and one that
     /// fails is reported in the same [`Event`](super::Event). To switch it off
     /// is for measuring, and for a process that may not call `sendmmsg`.
+    ///
+    /// A socket that is connected or has `IP_RECVERR` (`IPV6_RECVERR`) set
+    /// when it is registered never has batches: there the error that an
+    /// earlier datagram met with ends a later send, and a batch would lose it.
+    /// Connect the socket or set the option before
+    /// [`Ring::register_socket`], or switch the batches off.
     pub fn set_send_batches(&mut self, on: bool) {
         self.many.on = on;
     }
@@ -127,6 +160,11 @@ impl Ring {
             unsafe { &*sqes.add((head.wrapping_add(k) & mask) as usize) }
         };
         let fd = entry(0).fd;
+        let sock = (entry(0).user_data >> 32) as usize & 0xffff;
+        // (An entry of the ring's own names some slot or none, and is no send.)
+        if (tx.socks.get(sock)).is_some_and(|s| s.flags & TX_ERRS_LATE != 0) {
+            return;
+        }
         let mut done = 0u32;
         while done < pending {
             let many = &mut *self.many;
@@ -184,5 +222,186 @@ impl Ring {
             self.tx.gso_queued = false;
             self.sends_done();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{probe, Config, Event, SockId, TX_GSO_OFF};
+    use super::*;
+    use std::net::{SocketAddr, UdpSocket};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    fn udp() -> (UdpSocket, SocketAddr) {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = s.local_addr().unwrap();
+        (s, addr)
+    }
+
+    /// A ring, and a socket of it that refuses trains.
+    fn without_trains() -> Option<(Ring, UdpSocket, SockId)> {
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return None;
+        }
+        let (sock, _) = udp();
+        let on: libc::c_int = 1;
+        const SO_NO_CHECK: libc::c_int = 11;
+        // SAFETY: plain setsockopt with a live int.
+        let rc = unsafe {
+            let value = (&raw const on).cast();
+            libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, SO_NO_CHECK, value, 4)
+        };
+        assert_eq!(rc, 0);
+        let mut ring = Ring::new(&Config::default()).unwrap();
+        let id = ring.register_socket(&sock, 0).unwrap();
+        ring.submit().unwrap();
+        Some((ring, sock, id))
+    }
+
+    /// The kernel took the first part of a batch, a train that it refused, and
+    /// left the rest (as it does when it is short of memory for requests). The
+    /// rest must not leave as a batch and free the memory: the train is still
+    /// to be sent again from it.
+    #[test]
+    fn no_batch_before_refused_trains_are_seen_to() {
+        let Some((mut ring, _sock, id)) = without_trains() else {
+            return;
+        };
+        let (peer, to) = udp();
+        ring.push_send_gso(id, Some(to), &[[7; 50], [8; 50]].concat(), 50)
+            .unwrap();
+        for k in 0..3 {
+            ring.push_send_to(id, to, &[k]).unwrap();
+        }
+        assert_eq!(ring.enter(1, 0, None), 1);
+        assert_eq!((ring.scan_armed, ring.tx.sq_pending()), (true, 3));
+        ring.submit().unwrap();
+        assert_eq!(ring.send_batches(), 0);
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..5 {
+            let mut buf = [0; 100];
+            let n = peer.recv(&mut buf).expect("the train was not sent again");
+            got.push(buf[..n].to_vec());
+        }
+        got.sort();
+        assert_eq!(got, [vec![0], vec![1], vec![2], vec![7; 50], vec![8; 50]]);
+        let mut cq = ring.completions();
+        assert!(matches!(cq.next(), Some(Event::GsoRefused { resent: true, .. })));
+        assert!(cq.next().is_none());
+    }
+
+    /// Trains that left as a batch leave no search for refused ones behind,
+    /// and what refuses them is found all the same.
+    #[test]
+    fn a_batch_of_trains_leaves_nothing_to_look_for() {
+        let Some((mut ring, sock, _)) = without_trains() else {
+            return;
+        };
+        drop(sock);
+        let ((sock, _), (peer, to)) = (udp(), udp());
+        let id = ring.register_socket(&sock, 0).unwrap();
+        for _ in 0..3 {
+            ring.push_send_gso(id, Some(to), &[1; 100], 50).unwrap();
+        }
+        assert!(ring.tx.gso_queued);
+        ring.submit().unwrap();
+        assert_eq!(ring.send_batches(), 1);
+        assert!(!ring.tx.gso_queued && !ring.scan_armed);
+        for _ in 0..6 {
+            assert_eq!(peer.recv(&mut [0; 100]).unwrap(), 50);
+        }
+    }
+
+    /// A socket whose trains the kernel refused tries one again after a while:
+    /// that batch is the ring's, which is told what became of the train.
+    #[test]
+    fn a_train_that_asks_whether_trains_work_again_is_a_request() {
+        for on in [false, true] {
+            if let Err(e) = probe() {
+                return eprintln!("SKIP: {e}");
+            }
+            let mut ring = Ring::new(&Config::default()).unwrap();
+            ring.set_send_batches(on);
+            let ((sock, _), (peer, to)) = (udp(), udp());
+            let id = ring.register_socket(&sock, 0).unwrap();
+            // As after `EOPNOTSUPP`, which no kernel here answers.
+            let s = &mut ring.tx.socks[id.index()];
+            s.flags |= TX_GSO_OFF;
+            s.countdown = 5;
+            let mut calls = Vec::new();
+            for _ in 0..4 {
+                let before = ring.send_batches();
+                for _ in 0..2 {
+                    ring.push_send_gso(id, Some(to), &[1; 100], 50).unwrap();
+                }
+                assert_eq!(ring.submit().unwrap(), 0);
+                calls.push(ring.send_batches() - before);
+                for _ in 0..4 {
+                    assert_eq!(peer.recv(&mut [0; 100]).unwrap(), 50);
+                }
+            }
+            // Five are split, the sixth asks, and from then on they are trains.
+            assert_eq!(calls, if on { [1, 1, 0, 1] } else { [0; 4] });
+            assert_eq!(ring.stats().gso_restored, 1);
+            assert!(ring.gso_enabled(id));
+            assert!(ring.tx.probing.is_empty());
+        }
+    }
+
+    /// Which sockets are left to the ring, and that they stay so for what is
+    /// still queued when they are given up.
+    #[test]
+    fn sockets_whose_errors_come_late_are_known() {
+        let ((plain, _), (connected, _), (peer, to)) = (udp(), udp(), udp());
+        assert!(!errs_late(plain.as_raw_fd()));
+        connected.connect(to).unwrap();
+        assert!(errs_late(connected.as_raw_fd()));
+        let option = |s: &UdpSocket, level, name| {
+            let on: libc::c_int = 1;
+            // SAFETY: plain setsockopt with a live int.
+            unsafe { libc::setsockopt(s.as_raw_fd(), level, name, (&raw const on).cast(), 4) }
+        };
+        assert_eq!(option(&plain, libc::IPPROTO_IP, libc::IP_RECVERR), 0);
+        assert!(errs_late(plain.as_raw_fd()));
+        if let Ok(six) = UdpSocket::bind("[::1]:0") {
+            assert!(!errs_late(six.as_raw_fd()));
+            assert_eq!(option(&six, libc::IPPROTO_IPV6, libc::IPV6_RECVERR), 0);
+            assert!(errs_late(six.as_raw_fd()));
+        }
+        if let Err(e) = probe() {
+            return eprintln!("SKIP: {e}");
+        }
+        let mut ring = Ring::new(&Config::default()).unwrap();
+        let id = ring.register_socket(&plain, 0).unwrap();
+        // (Without a receive to cancel the ring sends them before all else.)
+        ring.arm_recv_from(id).unwrap();
+        ring.submit().unwrap();
+        for k in 0..3 {
+            ring.push_send_to(id, to, &[k]).unwrap();
+        }
+        ring.deregister_socket(id).unwrap();
+        ring.submit().unwrap();
+        assert_eq!(ring.send_batches(), 0);
+        for k in 0..3 {
+            let mut buf = [0; 4];
+            assert_eq!((peer.recv(&mut buf).unwrap(), buf[0]), (1, k));
+        }
+        // The slot's next socket has nothing of it.
+        while !ring.closing.is_empty() {
+            ring.submit_and_wait(1, Some(Duration::from_millis(1)))
+                .unwrap();
+            assert!(ring.completions().next().is_none());
+        }
+        let (other, _) = udp();
+        let next = ring.register_socket(&other, 0).unwrap();
+        assert_eq!(next.index(), id.index());
+        for k in 0..3 {
+            ring.push_send_to(next, to, &[k]).unwrap();
+        }
+        ring.submit().unwrap();
+        assert_eq!(ring.send_batches(), 1);
     }
 }

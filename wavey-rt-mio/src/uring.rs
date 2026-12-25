@@ -269,6 +269,9 @@ const TX_PROBE: u8 = 1 << 3;
 const TX_PROBE_REFUSED: u8 = 1 << 4;
 /// ... or it failed for another reason, which says nothing about GSO.
 const TX_PROBE_UNSURE: u8 = 1 << 5;
+/// An error of an earlier datagram can end a later send: no batches (see
+/// `many::errs_late`). Holds until the slot is given to another socket.
+const TX_ERRS_LATE: u8 = 1 << 6;
 
 /// Trains a socket splits after the kernel refused GSO on it before it
 /// tries one as GSO again; doubles with every refused probe.
@@ -2287,7 +2290,11 @@ impl Ring {
         Ok(Ring {
             fd,
             enter_fd: raw as u32,
-            enter_flags: 0,
+            enter_flags: if p.features & sys::FEAT_NO_IOWAIT != 0 {
+                sys::ENTER_NO_IOWAIT
+            } else {
+                0
+            },
             setup_flags: p.flags,
             features: p.features,
             defer_taskrun: p.flags & sys::SETUP_DEFER_TASKRUN != 0,
@@ -2444,7 +2451,14 @@ impl Ring {
             }
         };
         let gen = self.tx.socks[idx].gen;
-        self.tx.socks[idx] = TxSock::new(fd, gen, TX_ACTIVE);
+        let mut flags = TX_ACTIVE;
+        if !self.fixed_files {
+            self.other_syscalls += many::ERRS_LATE_CALLS;
+            if many::errs_late(raw) {
+                flags |= TX_ERRS_LATE;
+            }
+        }
+        self.tx.socks[idx] = TxSock::new(fd, gen, flags);
         self.rx.socks[idx] = RxSock {
             token,
             gen,
@@ -2506,7 +2520,8 @@ impl Ring {
     pub fn deregister_socket(&mut self, sock: SockId) -> io::Result<()> {
         let idx = sock.index();
         self.check(sock)?;
-        self.tx.socks[idx].flags = 0;
+        // (What is still queued leaves as it would have.)
+        self.tx.socks[idx].flags &= TX_ERRS_LATE;
         let s = &mut self.rx.socks[idx];
         s.state = RX_CLOSING;
         match s.arm {
@@ -3218,7 +3233,7 @@ impl Ring {
             };
             if rc == 1 {
                 self.enter_fd = up.offset;
-                self.enter_flags = sys::ENTER_REGISTERED_RING;
+                self.enter_flags |= sys::ENTER_REGISTERED_RING;
             }
         }
         Ok(())

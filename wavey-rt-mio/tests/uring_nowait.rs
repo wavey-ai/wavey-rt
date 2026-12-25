@@ -104,6 +104,16 @@ fn unanswered(host: Ipv4Addr) -> bool {
     })
 }
 
+/// How often this thread has given its core away itself.
+fn sleeps() -> i64 {
+    // SAFETY: plain data, for which zeros are valid; the call fills it in.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage), 0);
+        usage.ru_nvcsw as i64
+    }
+}
+
 #[test]
 fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     full_send_buffer(true);
@@ -167,7 +177,9 @@ fn full_send_buffer(batches: bool) {
         }
     }
     assert_eq!(held(&sock), 0);
+    let before = sleeps();
     let ready = ring.submit().unwrap();
+    let slept = sleeps() - before;
     let sent = held(&sock);
     number_sends(&sock);
 
@@ -188,6 +200,8 @@ fn full_send_buffer(batches: bool) {
         }
     }
     assert!(other.is_empty(), "unexpected completions: {other:?}");
+    // (A send that waits for room gives the core away, however short it is.)
+    assert_eq!(slept, 0, "the submit waited for room");
     if eagain == 0 {
         // The buffer cannot hold them all. So either somebody answers there
         // and they were soon gone, or most are parked: neither made nor

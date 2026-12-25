@@ -1525,6 +1525,8 @@ pub(crate) struct ShardOut {
     turns: u64,
     /// Datapath syscalls the shard thread issued (waits, receives, sends).
     syscalls: u64,
+    /// Those of them that entered the io_uring or slept for it.
+    ring_enters: u64,
     /// Fragments a viewer's full send ring refused.
     enq_full: u64,
     /// Sends the kernel refused.
@@ -2523,6 +2525,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     let n = st.specs.len();
     let shared = o.uring_shared_sock;
     let mut socks = UringSocks::open(&mut ring, &st.specs, shared).expect("server-uring: sockets");
+    let setup_calls = ring.stats().other_syscalls;
     let mut rf = RingFlusher::new(o.ring_hold, cx.w, t0);
     let mut next_sweep_us = SWEEP_US;
     let mut fw = FeedbackWait::new(o.feedback_wait_us);
@@ -2708,7 +2711,8 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     }
     let rs = ring.stats();
     let mut out = st.out;
-    out.syscalls = rs.enters + ring.quiet_waits();
+    out.ring_enters = rs.enters + ring.quiet_waits();
+    out.syscalls = out.ring_enters + ring.send_batches() + rs.other_syscalls - setup_calls;
     out.send_errors = rs.send_errors + rf.no_room;
     out.ring_errors = rf.health.errors;
     out.mid_submits = rf.mid_submits;
@@ -3335,6 +3339,7 @@ pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option
         tot.handshakes += so.handshakes;
         tot.turns += so.turns;
         tot.syscalls += so.syscalls;
+        tot.ring_enters += so.ring_enters;
         tot.enq_full += so.enq_full;
         tot.send_errors += so.send_errors;
         tot.joins_refused += so.joins_refused;
@@ -3383,7 +3388,7 @@ pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option
     // The first fields are the line the lab has always parsed; the counters
     // after `per_worker_cpu_ms` are additions.
     format!(
-        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"joins_repeated\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{},\"ring_errors\":{}{more}}}",
+        "{{\"impl\":\"{name}\",\"role\":\"fanout-server\",\"shard_mode\":\"{}\",\"contribs\":{},\"viewers\":{total_viewers},\"workers\":{},\"gso\":{},\"in_pkts\":{in_pkts},\"in_fec_rec\":{in_fec_rec},\"out_wire_pkts\":{},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}],\"turns\":{},\"syscalls\":{},\"ring_enters\":{},\"enq_full\":{},\"send_errors\":{},\"dropped_batches\":{dropped_batches},\"ingest_turns\":{ingest_turns},\"shard_wakes\":{wakes},\"join_workers\":{},\"joins_refused\":{},\"joins_repeated\":{},\"datapath\":\"{datapath}\",\"uring_sock\":\"{uring_sock}\",\"mid_submits\":{},\"full_submits\":{},\"rx_unknown\":{},\"ring_errors\":{}{more}}}",
         o.shard_mode,
         o.contribs,
         o.workers,
@@ -3399,6 +3404,7 @@ pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option
         wcpus_json.join(","),
         tot.turns,
         tot.syscalls,
+        tot.ring_enters,
         tot.enq_full,
         tot.send_errors,
         o.join_workers,
@@ -4467,8 +4473,13 @@ pub(crate) mod tests {
                 assert_eq!(jnum(&out.server, "ring_errors"), 0.0, "{}", out.server);
                 assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
                 // One io_uring_enter per turn and one per train sent.
-                let (calls, turns, mid) = (jnum(&out.server, "syscalls"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
-                assert!(calls <= turns + mid + 2.0 * lab.shards as f64, "{calls} enters in {turns} turns: {}", out.server);
+                let (enters, turns, mid) = (jnum(&out.server, "ring_enters"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
+                assert!(enters <= turns + mid + 2.0 * lab.shards as f64, "{enters} enters in {turns} turns: {}", out.server);
+                // Whichever call a submit makes, it is counted; and the wait
+                // of a turn may send before it enters.
+                let calls = jnum(&out.server, "syscalls");
+                assert!(calls >= turns.max(mid) && calls >= enters, "{calls} calls: {}", out.server);
+                assert!(calls <= 2.0 * turns + mid + 8.0 * lab.shards as f64, "{calls} calls in {turns} turns: {}", out.server);
                 assert!(mid > 0.0, "trains are submitted as they are built: {}", out.server);
                 assert_eq!(jnum(&out.server, "full_submits"), 0.0, "{}", out.server);
             }
@@ -4477,9 +4488,10 @@ pub(crate) mod tests {
 
     /// Trains that wait for each other leave together: with few viewers a
     /// turn costs one io_uring_enter in all, and one more when its timers
-    /// are due, which what is queued does not wait for.
+    /// are due, which what is queued does not wait for. (Two trains or more
+    /// leave in a `sendmmsg` before it.)
     #[test]
-    fn server_uring_that_holds_trains_makes_one_syscall_per_turn() {
+    fn server_uring_that_holds_trains_enters_the_ring_once_per_turn() {
         let lab = Lab { viewers: 16, shards: 2, ..Lab::default() };
         for hold in ["--hold-trains 64 --hold-kb 256 --hold-pkts 64", "--uring-batch-kb 256"] {
             let out = run_lab(&lab, run_server_uring, hold);
@@ -4487,10 +4499,13 @@ pub(crate) mod tests {
             if uring_datapath() == "io_uring" {
                 assert_eq!(jstr(&out.server, "uring_sock"), "shared", "the default socket model");
                 assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
-                let (calls, turns, mid) = (jnum(&out.server, "syscalls"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
+                let (enters, turns, mid) = (jnum(&out.server, "ring_enters"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
                 let sweeps = ((lab.secs + 2) * 1_000_000 / SWEEP_US * lab.shards as u64) as f64;
                 assert!(mid <= sweeps, "{mid} submits within turns, {sweeps} sweeps: {}", out.server);
-                assert!(calls <= turns + mid + 2.0 * lab.shards as f64, "{calls} enters in {turns} turns: {}", out.server);
+                assert!(enters <= turns + mid + 2.0 * lab.shards as f64, "{enters} enters in {turns} turns: {}", out.server);
+                // What a turn holds for its wait leaves in one call before it.
+                let calls = jnum(&out.server, "syscalls");
+                assert!(calls >= enters && calls <= 2.0 * turns + mid + 8.0 * lab.shards as f64, "{calls} calls in {turns} turns: {}", out.server);
             }
         }
     }

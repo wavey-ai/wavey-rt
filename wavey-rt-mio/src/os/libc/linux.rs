@@ -155,6 +155,8 @@ pub const SOL_UDP: c_int = 17;
 pub const UDP_SEGMENT: c_int = 103;
 pub const IP_TOS: c_int = 1;
 pub const IPV6_TCLASS: c_int = 67;
+pub const IP_RECVERR: c_int = 11;
+pub const IPV6_RECVERR: c_int = 25;
 
 pub const MSG_PEEK: c_int = 0x2;
 pub const MSG_CTRUNC: c_int = 0x8;
@@ -296,6 +298,7 @@ extern "C" {
     pub fn bind(socket: c_int, addr: *const c_void, len: socklen_t) -> c_int;
     pub fn recv(socket: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
     pub fn close(fd: c_int) -> c_int;
+    pub fn getpeername(socket: c_int, addr: *mut c_void, len: *mut socklen_t) -> c_int;
     pub fn write(fd: c_int, buf: *const c_void, len: usize) -> isize;
     pub fn eventfd(value: c_uint, flags: c_int) -> c_int;
 

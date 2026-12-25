@@ -347,3 +347,104 @@ fn what_is_queued_behind_a_batch_is_submitted_too() {
     assert_eq!(got, [0, 1, 2, 3, 4, 5]);
     assert_eq!(ring.send_batches(), 1);
 }
+
+/// More bytes than the ring has memory for, by a loop that only sends and
+/// never waits: what has left makes room.
+#[test]
+fn a_loop_that_never_waits_gets_its_memory_back() {
+    let cfg = Config {
+        send_arena_bytes: 64 << 10,
+        send_slots: 16,
+        ..Config::default()
+    };
+    for on in [false, true] {
+        let Some(mut ring) = ring_with(&cfg) else {
+            return;
+        };
+        ring.set_send_batches(on);
+        let (sock, peer) = (udp(), udp());
+        let id = ring.register_socket(&sock, 0).unwrap();
+        for round in 0..200u8 {
+            for k in 0..3 {
+                ring.push_send_to(id, to(&peer).unwrap(), &[k; 1200])
+                    .unwrap_or_else(|e| panic!("round {round}, batches {on}: {e:?}"));
+            }
+            ring.push_send_gso(id, to(&peer), &[round; 1200], 600)
+                .unwrap_or_else(|e| panic!("round {round}, batches {on}: {e:?}"));
+            assert_eq!(ring.submit().unwrap(), 0);
+            for k in 0..3 {
+                expect(&peer, &[k; 1200], "a datagram");
+            }
+            expect(&peer, &[round; 600], "half a train");
+            expect(&peer, &[round; 600], "the other half");
+        }
+        assert_eq!(ring.send_batches(), if on { 200 } else { 0 });
+    }
+}
+
+/// The error that an earlier datagram met with ends the next send of a socket
+/// that is connected or has asked for such errors, and is reported with it:
+/// with batches as without them.
+#[test]
+fn an_error_that_comes_late_is_reported() {
+    for on in [false, true] {
+        for case in [
+            "IP_RECVERR",
+            "connected",
+            "connected, named",
+            "connected, trains",
+            "connected late, trains",
+        ] {
+            let Some(mut ring) = ring_with(&Config::default()) else {
+                return;
+            };
+            ring.set_send_batches(on);
+            let (sock, peer) = (udp(), udp());
+            let gone = to(&udp()).unwrap();
+            if case == "IP_RECVERR" {
+                let on: libc::c_int = 1;
+                // SAFETY: plain setsockopt with a live int.
+                let rc = unsafe {
+                    let value = (&raw const on).cast();
+                    libc::setsockopt(sock.as_raw_fd(), libc::SOL_IP, libc::IP_RECVERR, value, 4)
+                };
+                assert_eq!(rc, 0);
+            } else if !case.contains("late") {
+                sock.connect(gone).unwrap();
+            }
+            let id = ring.register_socket(&sock, 0).unwrap();
+            // (Whoever connects it later has the reports of what goes to the
+            // connected peer: a send without a name is never in a batch.)
+            sock.connect(gone).ok().filter(|()| case != "IP_RECVERR");
+            sock.send(b"gone").unwrap();
+            let mut poll = libc::pollfd {
+                fd: sock.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `poll` is one live entry.
+            let rc = unsafe { libc::poll(&raw mut poll, 1, 5000) };
+            assert_eq!((rc, poll.revents), (1, libc::POLLERR), "{case}");
+            for k in 0..4u8 {
+                ring.set_send_tag(10 + u16::from(k));
+                match case {
+                    "connected" => ring.push_send(id, &[k]),
+                    c if c.ends_with("trains") => ring.push_send_gso(id, None, &[k; 300], 100),
+                    _ => ring.push_send_to(id, to(&peer).unwrap(), &[k]),
+                }
+                .unwrap();
+            }
+            ring.submit().unwrap();
+            let seen = reports(&mut ring);
+            let what = format!("{case}, batches {on}: {seen:?}");
+            assert_eq!(seen.first(), Some(&(10, libc::ECONNREFUSED, None, false)), "{what}");
+            assert_eq!(ring.send_batches(), 0, "{what}");
+            if matches!(case, "IP_RECVERR" | "connected, named") {
+                // Those behind it reach somebody.
+                assert_eq!(seen.len(), 1, "{what}");
+                (1..4u8).for_each(|k| expect(&peer, &[k], &what));
+                expect_nothing(&peer);
+            }
+        }
+    }
+}

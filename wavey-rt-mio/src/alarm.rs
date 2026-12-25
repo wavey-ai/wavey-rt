@@ -140,6 +140,12 @@ const SAME_NS: u64 = 2_000;
 /// more will share it.
 const SHORT: Duration = Duration::from_micros(50);
 
+/// A timer that a poll reports ends a sleep about this much later than the
+/// sleep's own timeout does. Where nothing may come later it is set so much
+/// earlier, and a wait that it ends before its deadline goes on. (Less than
+/// [`SHORT`], which is the least that the timer is set for.)
+const AHEAD: Duration = Duration::from_micros(1);
+
 impl Rule {
     fn new(base: Instant) -> Self {
         Self {
@@ -227,8 +233,8 @@ pub(crate) struct Alarm {
     /// for when the thread first sets the timer, and again after an engine has
     /// changed it, which it does once it holds media for a playout time.
     slack: Option<(u32, Duration)>,
-    /// More slack than this counts as none.
-    most: Duration,
+    /// See [`punctual`](Self::punctual).
+    punctual: bool,
 }
 
 impl Alarm {
@@ -254,15 +260,14 @@ impl Alarm {
             poll,
             rule: Rule::new(Instant::now()),
             slack: None,
-            most: Duration::MAX,
+            punctual: false,
         })
     }
 
-    /// For a wait whose own timeouts have no slack: a thread with more than
-    /// `most`, as every thread has that has not asked for less, gets none here
-    /// either.
-    pub fn sharper(mut self, most: Duration) -> Self {
-        self.most = most;
+    /// For a wait whose own timeouts have no slack: the timer has none either,
+    /// whatever the thread's is, and it is set [`AHEAD`] of the deadline.
+    pub fn punctual(mut self) -> Self {
+        self.punctual = true;
         self
     }
 
@@ -290,9 +295,12 @@ impl Alarm {
             Step::Timeout(t) => (t, 0),
             Step::Keep => (None, 0),
             Step::Set(left) => {
-                let slack = Some(self.slack()).filter(|s| *s <= self.most);
-                let slack = slack.unwrap_or_default();
-                if self.set(left.saturating_add(slack)) {
+                let left = if self.punctual {
+                    left - AHEAD
+                } else {
+                    left.saturating_add(self.slack())
+                };
+                if self.set(left) {
                     return (None, 1);
                 }
                 self.rule.set_for = 0;
@@ -559,7 +567,7 @@ mod tests {
             poll: 7,
             rule: Rule::new(t),
             slack: None,
-            most: Duration::MAX,
+            punctual: false,
         };
         for calls in [0, 0, 0, 0, 1, 1] {
             let wait = alarm.prepare(7, t, Some(t + MS));
