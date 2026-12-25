@@ -6,12 +6,24 @@
 //! kernel timer of its own for every one of those sleeps, started before the
 //! sleep and cancelled after it. Either may have to set the processor's timer
 //! anew, and in a virtual machine that is an exit to the host (about 4 µs
-//! each on the lab's Linodes, one in three sleeps). With 64 viewers a shard
-//! that was a sixth of a fan-out server's CPU time.
+//! each on the lab's Linodes, one in three sleeps).
 //!
 //! An [`Alarm`] is one timer (a `timerfd`) that is registered with the poll
 //! like a socket. It is set when the deadline changes and left alone while it
 //! does not; the sleeps in between have no timeout.
+//!
+//! What it saves, with 64 viewers a shard on the lab's 8 processors: 12 to
+//! 15% of the time that the kernel charges to the server's threads. That is
+//! not 15% of the machine: interrupts are not in that figure, and part of the
+//! work only moves out of the thread. Of what the server takes from a machine
+//! with other work to do it is about 10%, of the cycles of an idle one 2%.
+//! What it costs: about 0.1 µs for a wait that it does nothing for, 1% of
+//! the thread's time in a server with two viewers.
+//!
+//! The timer has the slack that the timeout had ([`slack`]). A sharper one
+//! ends sleeps 50 µs earlier, and the thread that wakes so early finds fewer
+//! datagrams and sleeps once more for the rest: 1% more CPU for an engine
+//! with 256 sessions, and nothing delivered sooner.
 
 use std::ffi::{c_int, c_long};
 use std::io;
@@ -23,6 +35,11 @@ const CLOCK_MONOTONIC: c_int = 1;
 /// (SPARC has another number: there the kernel refuses this one, and the
 /// waits go on without an alarm.)
 const TFD_CLOEXEC: c_int = 0o2_000_000;
+const PR_GET_TIMERSLACK: c_int = 30;
+/// `SCHED_FIFO`, `SCHED_RR` and `SCHED_DEADLINE`.
+const REAL_TIME: [c_int; 3] = [1, 2, 6];
+/// May be added to the number of a policy.
+const SCHED_RESET_ON_FORK: c_int = 0x4000_0000;
 
 /// `struct itimerspec` on 64-bit systems.
 #[repr(C)]
@@ -41,6 +58,22 @@ extern "C" {
         new: *const TimerSpec,
         old: *mut TimerSpec,
     ) -> c_int;
+    fn prctl(option: c_int, ...) -> c_int;
+    fn sched_getscheduler(pid: c_int) -> c_int;
+}
+
+/// How much later than asked the kernel may end the timeouts of this thread,
+/// so that one interrupt can end several: its timer slack, 50 µs unless
+/// somebody changed it (`PR_SET_TIMERSLACK`), and none for a real-time
+/// thread. A `timerfd` has no slack of its own.
+fn slack() -> Duration {
+    // SAFETY: neither call is given or returns memory.
+    let (policy, ns) = unsafe { (sched_getscheduler(0), prctl(PR_GET_TIMERSLACK)) };
+    if policy >= 0 && REAL_TIME.contains(&(policy & !SCHED_RESET_ON_FORK)) {
+        return Duration::ZERO;
+    }
+    // (It cannot fail. If it did: the slack that threads start with.)
+    Duration::from_nanos(u64::try_from(ns).unwrap_or(50_000))
 }
 
 /// What a wait has to do about its deadline.
@@ -57,12 +90,18 @@ enum Step {
     Stop(Option<Duration>),
 }
 
-/// Decides which waits use the timer. Setting it is a system call, so it
-/// takes a second wait for the same deadline to make it worth while. A
-/// deadline that is new gets the timer at once if the one before it had
-/// several waits, and an ordinary timeout if it had one: a paced sender,
-/// whose every sleep ends at a deadline of its own, waits as it did without
-/// an alarm.
+/// Decides which waits use the timer. That is worth while for a deadline that
+/// several sleeps share: setting the timer is a system call, it brings an
+/// interrupt of its own, and both have the processor's timer set anew. One
+/// sleep without a timeout does not save that much. And a wait that finds
+/// events ready saves nothing, because the kernel starts no timer for it: in
+/// an engine that receives for 256 sessions that is nine waits in ten.
+///
+/// So the rule counts the waits that slept and were woken, from the second
+/// one of a deadline on, and wants [`ENOUGH`] of them. A new deadline gets
+/// the timer at once if the one before it had enough, and ordinary timeouts
+/// if not: a paced sender, whose every sleep ends at a deadline of its own,
+/// waits as it did without an alarm.
 ///
 /// (A thread that wakes up finds the processor's caches and its memory of
 /// branches cold. So this is small, and a wait with a deadline of its own
@@ -73,12 +112,21 @@ struct Rule {
     base: Instant,
     /// The deadline the timer is set for, until it is seen to fire.
     set_for: u64,
-    /// The deadline of the last wait, and how many waits it has had.
+    /// The deadline of the last wait, and how many sleeps it has had.
     last: u64,
-    waits: u32,
-    /// The deadline before `last` had several.
+    sleeps: u32,
+    /// The deadline before `last` had enough.
     several: bool,
+    /// The wait that was just prepared counts if it sleeps.
+    counts: bool,
 }
+
+/// So many sleeps after the first wait make a deadline worth the timer.
+const ENOUGH: u32 = 3;
+
+/// A wait that took this long has slept: one that finds events ready is over
+/// sooner, and a sleep with the way in and out takes longer.
+const SLEEP: Duration = Duration::from_micros(5);
 
 const START: u64 = 1 << 20;
 
@@ -97,8 +145,9 @@ impl Rule {
             base,
             set_for: 0,
             last: 0,
-            waits: 0,
+            sleeps: 0,
             several: false,
+            counts: false,
         }
     }
 
@@ -110,16 +159,19 @@ impl Rule {
         let left = deadline.saturating_duration_since(now);
         if left.is_zero() {
             // A look, not a sleep: it needs no timer.
+            self.counts = false;
             return Step::Timeout(Some(left));
         }
         let at = deadline.saturating_duration_since(self.base);
         let at = u64::try_from(at.as_nanos()).unwrap_or(u64::MAX);
         let at = at.saturating_add(START);
         let again = self.last.abs_diff(at) < SAME_NS;
-        self.several = if again { self.several } else { self.waits > 1 };
+        let enough = self.sleeps >= ENOUGH;
+        self.several = if again { self.several } else { enough };
         self.last = if again { self.last } else { at };
-        self.waits = if again { self.waits } else { 0 }.saturating_add(1);
-        if self.several | (self.waits > 1) | (self.set_for != 0) {
+        self.sleeps = if again { self.sleeps } else { 0 };
+        self.counts = again & !enough;
+        if self.several | enough | (self.set_for != 0) {
             return self.shared(at, left);
         }
         Step::Timeout(Some(left))
@@ -130,7 +182,7 @@ impl Rule {
         if self.set_for.abs_diff(at) < SAME_NS {
             return Step::Keep;
         }
-        if left >= SHORT && (self.waits > 1 || self.several) {
+        if left >= SHORT && (self.sleeps >= ENOUGH || self.several) {
             self.set_for = at;
             return Step::Set(left);
         }
@@ -142,19 +194,24 @@ impl Rule {
     }
 
     fn without(&mut self) -> Step {
+        self.counts = false;
         match std::mem::take(&mut self.set_for) {
             0 => Step::Timeout(None),
             _ => Step::Stop(None),
         }
     }
 
-    /// The wait reported nothing: it was over, or a moment early by the clock
-    /// of [`Instant`] (as they are now and then in a virtual machine), or
-    /// interrupted by a signal or the work of an `io_uring`. That is no sign
-    /// that events will share the deadline.
+    /// An event ended the wait, which was prepared at `since`. (One that
+    /// reported nothing does not count. It was over, or a moment early by the
+    /// clock of [`Instant`], as they are now and then in a virtual machine,
+    /// or interrupted by a signal or the work of an `io_uring`: no sign that
+    /// events will share the deadline.)
     #[inline]
-    fn uncount(&mut self) {
-        self.waits = self.waits.saturating_sub(1);
+    fn woken(&mut self, since: Instant) {
+        // (The clock is read only while the answer matters.)
+        if self.counts && since.elapsed() >= SLEEP {
+            self.sleeps += 1;
+        }
     }
 }
 
@@ -165,6 +222,8 @@ pub(crate) struct Alarm {
     /// The poll it is registered with.
     poll: RawFd,
     rule: Rule,
+    /// Of the thread that waits: asked for when it first sets the timer.
+    slack: Option<Duration>,
 }
 
 impl Alarm {
@@ -189,6 +248,7 @@ impl Alarm {
             timer,
             poll,
             rule: Rule::new(Instant::now()),
+            slack: None,
         })
     }
 
@@ -204,13 +264,15 @@ impl Alarm {
     ) -> (Option<Duration>, u64) {
         let timeout = || deadline.map(|d| d.saturating_duration_since(now));
         if poll != self.poll {
+            self.rule.counts = false;
             return (timeout(), 0);
         }
         match self.rule.step(now, deadline) {
             Step::Timeout(t) => (t, 0),
             Step::Keep => (None, 0),
             Step::Set(left) => {
-                if self.set(left) {
+                let slack = *self.slack.get_or_insert_with(slack);
+                if self.set(left.saturating_add(slack)) {
                     return (None, 1);
                 }
                 self.rule.set_for = 0;
@@ -257,10 +319,10 @@ impl Alarm {
         self.rule.set_for = 0;
     }
 
-    /// The wait, one with a timeout or without limit, reported nothing.
+    /// The wait, prepared at `since`, reported events and not the timer.
     #[inline]
-    pub fn nothing(&mut self) {
-        self.rule.uncount();
+    pub fn woken(&mut self, since: Instant) {
+        self.rule.woken(since);
     }
 }
 
@@ -281,22 +343,35 @@ mod tests {
         START + deadline.duration_since(rule.base).as_nanos() as u64
     }
 
-    /// The waits of one deadline: which of them did what.
+    /// The wait slept for a millisecond and an event ended it.
+    fn slept(rule: &mut Rule) {
+        rule.woken(Instant::now() - MS);
+    }
+
+    /// The waits of one deadline, all of them sleeps that an event ended:
+    /// which of them did what.
     fn steps(rule: &mut Rule, from: Instant, deadline: Instant, waits: u32) -> Vec<Step> {
         (0..waits)
-            .map(|i| rule.step(from + i * 100 * US, Some(deadline)))
+            .map(|i| {
+                let step = rule.step(from + i * 100 * US, Some(deadline));
+                slept(rule);
+                step
+            })
             .collect()
     }
 
     #[test]
     fn a_deadline_with_several_waits_is_set_once() {
         let (mut rule, t) = rule();
-        // Nothing is known yet: the second wait shows that it is worth while.
+        // Nothing is known yet: the first sleeps show that it is worth while.
         assert_eq!(
-            steps(&mut rule, t, t + 2 * MS, 4),
+            steps(&mut rule, t, t + 2 * MS, 7),
             [
                 Step::Timeout(Some(2 * MS)),
-                Step::Set(1_900 * US),
+                Step::Timeout(Some(1_900 * US)),
+                Step::Timeout(Some(1_800 * US)),
+                Step::Timeout(Some(1_700 * US)),
+                Step::Set(1_600 * US),
                 Step::Keep,
                 Step::Keep
             ]
@@ -315,7 +390,33 @@ mod tests {
         for i in 1..50 {
             let next = t + i * 10 * US;
             assert_eq!(rule.step(t, Some(next)), Step::Timeout(Some(next - t)));
+            slept(&mut rule);
             t = next;
+        }
+    }
+
+    /// Nor do deadlines with a few sleeps each, however many there are.
+    #[test]
+    fn a_few_sleeps_are_not_worth_a_timer() {
+        let (mut rule, mut t) = rule();
+        for waits in [2, 1, 3, 3, 1, 3, 2].repeat(5) {
+            for step in steps(&mut rule, t, t + 2 * MS, waits) {
+                assert!(matches!(step, Step::Timeout(_)), "{waits}: {step:?}");
+            }
+            t += 2 * MS;
+        }
+    }
+
+    /// A wait that finds events ready starts no timer in the kernel: there is
+    /// nothing to save, and it does not count.
+    #[test]
+    fn waits_that_do_not_sleep_never_touch_the_timer() {
+        let (mut rule, t) = rule();
+        for i in 0..50 {
+            let step = rule.step(t + i * 10 * US, Some(t + 9 * MS));
+            assert!(matches!(step, Step::Timeout(_)), "{i}: {step:?}");
+            // (On its way: no time has passed.)
+            rule.woken(Instant::now() + MS);
         }
     }
 
@@ -356,7 +457,7 @@ mod tests {
     fn without_a_deadline_the_timer_is_stopped_once() {
         let (mut rule, t) = rule();
         assert_eq!(rule.step(t, None), Step::Timeout(None));
-        steps(&mut rule, t, t + MS, 2);
+        steps(&mut rule, t, t + MS, 5);
         assert_eq!(rule.step(t, None), Step::Stop(None));
         assert_eq!(rule.step(t, None), Step::Timeout(None));
     }
@@ -366,7 +467,7 @@ mod tests {
     #[test]
     fn a_deadline_that_has_passed_is_no_sleep() {
         let (mut rule, t) = rule();
-        steps(&mut rule, t, t + MS, 2);
+        steps(&mut rule, t, t + MS, 5);
         assert_eq!(
             rule.step(t + MS, Some(t + MS)),
             Step::Timeout(Some(Duration::ZERO))
@@ -385,17 +486,18 @@ mod tests {
         let (_, t) = rule();
         let mut rule = Rule::new(t + 9 * MS);
         assert_eq!(
-            steps(&mut rule, t, t + MS, 3)[1..],
-            [Step::Set(900 * US), Step::Keep]
+            steps(&mut rule, t, t + MS, 6)[4..],
+            [Step::Set(600 * US), Step::Keep]
         );
         assert!(rule.set_for != 0);
         let far = Duration::from_secs(1 << 40);
-        let steps = steps(&mut rule, t, t + far, 3);
-        assert_eq!(steps[2], Step::Keep, "{steps:?}");
+        let steps = steps(&mut rule, t, t + far, 6);
+        assert_eq!(steps[5], Step::Keep, "{steps:?}");
     }
 
     /// A wait that ended a moment early or was interrupted is repeated as it
-    /// was: only waits that end with an event make a timer worth while.
+    /// was, without `woken`: only waits that end with an event make a timer
+    /// worth while.
     #[test]
     fn waits_that_bring_nothing_do_not_count() {
         let (mut rule, t) = rule();
@@ -404,7 +506,6 @@ mod tests {
             for left in [MS, 600 * US, 5 * US] {
                 let step = rule.step(deadline - left, Some(deadline));
                 assert_eq!(step, Step::Timeout(Some(left)));
-                rule.uncount();
             }
         }
     }
@@ -412,7 +513,7 @@ mod tests {
     #[test]
     fn the_last_microseconds_are_not_worth_a_timer() {
         let (mut rule, t) = rule();
-        rule.step(t, Some(t + MS));
+        steps(&mut rule, t, t + MS, 4);
         let late = rule.step(t + 960 * US, Some(t + MS));
         assert_eq!(late, Step::Timeout(Some(40 * US)));
         // Set for an earlier deadline the timer is in the way all the same.
@@ -421,13 +522,46 @@ mod tests {
         assert_eq!(late, Step::Stop(Some(30 * US)));
     }
 
+    /// If the timer cannot be set, the wait has its timeout as before.
+    #[test]
+    fn a_timer_that_is_refused_leaves_the_timeout() {
+        let t = Instant::now();
+        let mut alarm = Alarm {
+            timer: std::fs::File::open("/dev/null").unwrap().into(),
+            poll: 7,
+            rule: Rule::new(t),
+            slack: None,
+        };
+        for calls in [0, 0, 0, 0, 1, 1] {
+            let wait = alarm.prepare(7, t, Some(t + MS));
+            alarm.woken(t - MS);
+            assert_eq!(wait, (Some(MS), calls));
+            assert!(!alarm.is_set());
+        }
+    }
+
+    #[test]
+    fn the_slack_is_that_of_the_thread() {
+        const PR_SET_TIMERSLACK: c_int = 29;
+        std::thread::spawn(|| {
+            for ns in [1, 123_456, 7_000_000] {
+                // SAFETY: the call takes a number and changes this thread.
+                let rc = unsafe { prctl(PR_SET_TIMERSLACK, ns as std::ffi::c_ulong) };
+                assert_eq!(rc, 0);
+                assert_eq!(slack(), Duration::from_nanos(ns));
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Counted in whole microseconds from another clock reading, the same
     /// deadline comes out up to a microsecond later or earlier.
     #[test]
     fn a_deadline_named_a_little_differently_is_the_same() {
         let (mut rule, t) = rule();
         let d = t + 2 * MS;
-        rule.step(t, Some(d));
+        steps(&mut rule, t, d, 4);
         assert_eq!(rule.step(t + MS, Some(d + US)), Step::Set(MS + US));
         for off in [0, 300, 999, 1_700] {
             assert_eq!(

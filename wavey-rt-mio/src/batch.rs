@@ -1690,14 +1690,26 @@ impl Waiter {
     /// A waiter for a loop that waits on `poll` and no other, and is mostly
     /// woken by events before its deadline comes. The waits are those of a
     /// waiter from [`new`](Self::new), and cost less on Linux: a deadline
-    /// that several waits have in common is a timer in the poll, set once,
-    /// where it would be started and cancelled with every wait. Deadlines
-    /// that are new each time are waited for as `new` does.
+    /// that several sleeps have in common is a timer in the poll, set once,
+    /// where it would be started and cancelled with every sleep. Deadlines
+    /// that are new each time, or have few sleeps, are waited for as `new`
+    /// does.
+    ///
+    /// Nothing else may wait on `poll` while this waiter lives: not another
+    /// waiter, not [`Poll::poll`](crate::Poll::poll), not a poll that `poll`
+    /// is registered with. It would be told of the timer, as an event that
+    /// nobody registered, with the token `0x616c_6172_6d5f_9e37`. That token
+    /// is taken: register nothing under it.
     ///
     /// Do not use it once `poll` is dropped: a poll made after that may pass
     /// for the old one, and a deadline be missed. The timer takes a file
     /// descriptor; if there is none left, or the system has no such timer,
     /// this is `new`.
+    ///
+    /// The timer ends a wait as late as a timeout may: by the timer slack of
+    /// the thread, which is 50 µs unless `PR_SET_TIMERSLACK` changed it (a
+    /// loop that wants to be more punctual sets it before its first wait) and
+    /// nothing for a real-time thread.
     pub fn for_poll(poll: &(impl AsPoll + ?Sized), capacity: usize) -> Self {
         #[allow(unused_mut)]
         let mut waiter = Self::new(capacity);
@@ -1747,7 +1759,7 @@ impl Waiter {
         if let Some(alarm) = self.alarm.as_mut() {
             let (timeout, calls) = alarm.prepare(poll.as_raw_fd(), now, deadline);
             self.stats.syscalls += calls;
-            let (set, look) = (alarm.is_set(), timeout == Some(std::time::Duration::ZERO));
+            let set = alarm.is_set();
             let n = self.wait_on(poll, timeout)?;
             if set && self.events.take(ALARM) {
                 self.stats.timeouts += u64::from(n == 1);
@@ -1756,8 +1768,8 @@ impl Waiter {
                 }
                 return Ok(n - 1);
             }
-            if let (0, false, Some(alarm)) = (n, look, self.alarm.as_mut()) {
-                alarm.nothing();
+            if let (1.., Some(alarm)) = (n, self.alarm.as_mut()) {
+                alarm.woken(now);
             }
             return Ok(n);
         }
