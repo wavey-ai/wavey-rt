@@ -1,0 +1,34 @@
+# The allocator of the C library keeps its lists in memory that has been freed. If
+# there was a secret in it, and nobody wiped it, it takes that for its own data.
+# Valgrind puts an allocator of its own there, but not in a program that is linked
+# statically, as those of tools/memcheck.sh are.
+{
+   free
+   Memcheck:Cond
+   fun:free
+}
+{
+   int-free
+   Memcheck:Cond
+   fun:_int_free*
+}
+{
+   malloc
+   Memcheck:Cond
+   fun:malloc
+}
+{
+   int-malloc
+   Memcheck:Cond
+   fun:_int_malloc
+}
+{
+   calloc
+   Memcheck:Cond
+   fun:calloc
+}
+{
+   realloc
+   Memcheck:Cond
+   fun:realloc
+}

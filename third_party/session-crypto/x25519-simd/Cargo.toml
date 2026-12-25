@@ -1,0 +1,23 @@
+[package]
+name = "x25519-simd"
+description = "X25519 (RFC 7748)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+secret-bytes.workspace = true
+
+[dev-dependencies]
+test-support.workspace = true
+
+# It starts itself again as the program that it looks at.
+[[test]]
+name = "trace"
+harness = false

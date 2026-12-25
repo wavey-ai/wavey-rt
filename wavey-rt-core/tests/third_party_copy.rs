@@ -1,5 +1,6 @@
-//! `scripts/gf256_simd_copy.sh`: the kernels in third_party are the commit that
-//! their list names, and the script notices when they are not.
+//! `scripts/third_party_copy.sh`: the folders in third_party, our FEC kernels and our
+//! cryptography, are the commits that their lists name, and the script notices when
+//! they are not.
 #![cfg(unix)]
 
 use std::fs;
@@ -10,7 +11,7 @@ use std::process::Command;
 /// Runs the script of the tree at `root`: its output, as an error if it failed.
 fn check(root: &Path) -> Result<String, String> {
     let out = Command::new("sh")
-        .arg(root.join("scripts/gf256_simd_copy.sh"))
+        .arg(root.join("scripts/third_party_copy.sh"))
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
@@ -24,7 +25,7 @@ fn check(root: &Path) -> Result<String, String> {
 /// The tree this test is part of, or `None` where the script cannot run.
 fn tree() -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    if !root.join("scripts/gf256_simd_copy.sh").exists() {
+    if !root.join("scripts/third_party_copy.sh").exists() {
         eprintln!("skipped: this is the packaged crate, without the copy");
         return None;
     }
@@ -36,10 +37,10 @@ fn tree() -> Option<PathBuf> {
 }
 
 #[test]
-fn the_copy_is_exact() {
+fn the_copies_are_exact() {
     let Some(root) = tree() else { return };
     if let Err(said) = check(&root) {
-        panic!("change the kernels in their own repository, not here:\n{said}");
+        panic!("change the code in its own repository, not here:\n{said}");
     }
 }
 
@@ -48,7 +49,7 @@ fn a_changed_copy_is_noticed() {
     let Some(root) = tree() else { return };
     // What is done to the copy, given its folder and a path outside it.
     type Change = fn(&Path, &Path);
-    let changes: [(&str, Change); 7] = [
+    let changes: [(&str, Change); 11] = [
         ("nothing", |_, _| ()),
         ("a file changed", |copy, _| {
             let file = copy.join("src/lib.rs");
@@ -72,10 +73,25 @@ fn a_changed_copy_is_noticed() {
             fs::rename(copy, outside).unwrap();
             symlink(outside, copy).unwrap();
         }),
+        ("a file changed in the other copy", |copy, _| {
+            let file = copy.join("../session-crypto/secret-bytes/src/ct.rs");
+            fs::write(&file, fs::read_to_string(&file).unwrap() + "\n").unwrap();
+        }),
+        ("a file that was left out", |copy, _| {
+            let folder = copy.join("../session-crypto/ml-kem-simd/tests/data");
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("SOURCES.md"), "").unwrap();
+        }),
+        ("a copy without a list", |copy, _| {
+            fs::create_dir(copy.join("../more")).unwrap();
+        }),
+        ("a list without its copy", |copy, _| {
+            fs::write(copy.join("../more.files"), "commit 0\n").unwrap();
+        }),
     ];
     // Its own directory: two test runs may share a target directory.
     let trees = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("gf256_simd_copy-{}", std::process::id()));
+        .join(format!("third_party_copy-{}", std::process::id()));
     let _ = fs::remove_dir_all(&trees);
     // Side by side: the script starts a dozen processes, and where starting one
     // is slow (some Macs) that would take half a minute.

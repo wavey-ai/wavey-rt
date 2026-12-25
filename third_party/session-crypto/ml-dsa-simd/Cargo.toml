@@ -1,0 +1,19 @@
+[package]
+name = "ml-dsa-simd"
+description = "ML-DSA (FIPS 204)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+secret-bytes.workspace = true
+keccak-simd.workspace = true
+
+[dev-dependencies]
+test-support.workspace = true

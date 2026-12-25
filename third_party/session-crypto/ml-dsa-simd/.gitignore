@@ -1,0 +1,2 @@
+# All tests of a file of which only some are in the repository: see tests/data/SOURCES.md.
+/tests/data/*-all.json

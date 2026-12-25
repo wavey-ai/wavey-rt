@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "secret-bytes",
+    "keccak-simd",
+    "ml-kem-simd",
+    "x25519-simd",
+    "aes-gcm-simd",
+    "ml-dsa-simd",
+    "slh-dsa-simd",
+    "test-support",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+authors = ["Wavey AI <engineering@wavey.ai>"]
+publish = false
+
+# Nothing from outside this workspace, not for tests and not for builds either.
+[workspace.dependencies]
+secret-bytes = { path = "secret-bytes" }
+keccak-simd = { path = "keccak-simd" }
+test-support = { path = "test-support" }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+# The first: see secret-bytes/src/memcheck.rs. The second is for the same with
+# MemorySanitizer, which nobody has written: valgrind has no AVX-512.
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(secret_bytes_memcheck)',
+    'cfg(secret_bytes_msan)',
+] }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+
+# As in wavey-rt.
+[profile.release]
+debug = 1
+lto = "thin"
+
+# Unoptimised, these crates take many times as long. Debug assertions and
+# overflow checks stay on.
+[profile.dev]
+opt-level = 2

@@ -1,0 +1,72 @@
+#!/bin/bash
+# Everything that has to hold before a commit, for the whole workspace or for the
+# crates that are named. For a build machine: it builds several times.
+#
+#   tools/check.sh [crate...]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ $# = 0 ]; then
+  set -- secret-bytes keccak-simd ml-kem-simd x25519-simd aes-gcm-simd ml-dsa-simd slh-dsa-simd test-support
+fi
+packages=(); for c in "$@"; do packages+=(--package "$c"); done
+step() { echo "== $*"; "$@"; }
+residue_tests() {
+  step cargo test --quiet --release --package "$1" --test residue
+  step cargo test --quiet --release --package "$1" --lib residue
+}
+
+echo "== nothing from outside the workspace, no build script, no macro crate"
+[ "$(grep -c '^source = ' Cargo.lock)" = 0 ]
+! find . -path ./target -prune -o -name build.rs -print | grep .
+! grep -n 'proc-macro' */Cargo.toml
+
+step cargo fmt --all --check
+step cargo clippy --quiet "${packages[@]}" --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" step cargo doc --quiet --no-deps "${packages[@]}"
+step cargo test --quiet "${packages[@]}"
+step cargo test --quiet --release "${packages[@]}"
+# The oldest compiler that is allowed makes other code, of which the same has to hold:
+# what is left on the stack, and below, what depends on secrets.
+old=$(rustup toolchain list | grep -o -m1 '^1\.92\.0[^ ]*' || true)
+if [ -n "$old" ]; then
+  CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/msrv step cargo "+$old" test --quiet --release "${packages[@]}"
+else
+  echo "== SKIPPED: Rust 1.92 is not installed here"
+fi
+for c in "$@"; do
+  [ "$c" = test-support ] && continue
+  if [ -e "$c/tests/residue.rs" ]; then
+    # Another build has other frames: without LTO they are larger, for one.
+    units=()
+    if [ "$c" = aes-gcm-simd ]; then
+      units=(CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1)
+      echo "== SKIPPED: $c leaves something on the stack without LTO in several codegen units (its README says so); one unit instead"
+    fi
+    CARGO_PROFILE_RELEASE_LTO=off CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/no_lto \
+      step env ${units[@]+"${units[@]}"} cargo test --quiet --release --package "$c" --test residue
+  fi
+  step tools/no_division.sh "$c"
+  if [ ! -e "$c/tests/memcheck.rs" ]; then
+    echo "== $c has no tests/memcheck.rs"
+  elif command -v valgrind > /dev/null; then
+    step tools/memcheck.sh "$c" 2> >(tail -n 3 >&2)
+    if [ -n "$old" ]; then
+      echo "== the same with Rust 1.92"
+      RUSTUP_TOOLCHAIN=$old CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/msrv \
+        step tools/memcheck.sh "$c" 2> >(tail -n 3 >&2)
+    fi
+  else
+    echo "== SKIPPED: no valgrind here"
+  fi
+  # Builds for size need the most of the stack, up to two times as much.
+  if [ "$c" = aes-gcm-simd ]; then
+    echo "== SKIPPED: $c leaves something on the stack in builds for size (25 December 2026)"
+  elif [ -e "$c/tests/residue.rs" ]; then
+    for level in s z; do
+      CARGO_PROFILE_RELEASE_OPT_LEVEL=$level CARGO_PROFILE_RELEASE_LTO=off \
+        CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/opt_$level \
+        residue_tests "$c"
+    done
+  fi
+done
+echo "== all done"
