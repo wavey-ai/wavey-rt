@@ -1840,6 +1840,30 @@ fn monotonic_is_shifted() -> bool {
     })
 }
 
+/// The waits a [`Ring`] was asked for with a relative timeout: a test can
+/// tell a thread that chose to sleep from one that was kept waiting.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Waits {
+    pub(crate) last: Duration,
+    /// The longest of those before the last.
+    pub(crate) earlier: Duration,
+    pub(crate) total: Duration,
+    /// [`thread_sleeps`] while they lasted.
+    pub(crate) sleeps: u64,
+}
+
+/// How often the calling thread has given its core away itself.
+#[cfg(test)]
+pub(crate) fn thread_sleeps() -> u64 {
+    // SAFETY: plain data, for which zeros are valid; the call fills it in.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage), 0);
+        usage.ru_nvcsw as u64
+    }
+}
+
 /// A single-threaded `io_uring` instance for UDP sockets. See the module
 /// docs for the model.
 pub struct Ring {
@@ -1885,10 +1909,8 @@ pub struct Ring {
     /// CQ tail before the first enter of that batch: its completions start
     /// here.
     scan_from: u32,
-    /// The longest wait asked for with a relative timeout: a test can tell a
-    /// thread that chose to sleep from one that a busy machine kept waiting.
     #[cfg(test)]
-    pub(crate) longest_wait: Duration,
+    pub(crate) waits: Waits,
     enters: u64,
     other_syscalls: u64,
     sqes_consumed: u64,
@@ -2226,7 +2248,7 @@ impl Ring {
             scan_tainted: false,
             scan_from: 0,
             #[cfg(test)]
-            longest_wait: Duration::ZERO,
+            waits: Waits::default(),
             enters: 0,
             other_syscalls,
             sqes_consumed: 0,
@@ -2808,9 +2830,7 @@ impl Ring {
         }
         self.enters += 1;
         #[cfg(test)]
-        if min != 0 && timer == 0 {
-            self.longest_wait = self.longest_wait.max(timeout.unwrap_or(Duration::MAX));
-        }
+        let sleeps = (min != 0 && timer == 0).then(thread_sleeps);
         let mut flags = self.enter_flags | sys::ENTER_GETEVENTS;
         let ts;
         let arg;
@@ -2841,6 +2861,14 @@ impl Ring {
         // not reused before this call returns, and by then every send has
         // completed (`MSG_DONTWAIT` forbids the kernel to park it).
         let rc = unsafe { sys::enter(self.enter_fd, to_submit, min, flags, argp, argsz) };
+        #[cfg(test)]
+        if let Some(before) = sleeps {
+            let asked = timeout.unwrap_or(Duration::MAX);
+            self.waits.earlier = self.waits.earlier.max(self.waits.last);
+            self.waits.last = asked;
+            self.waits.total = self.waits.total.saturating_add(asked);
+            self.waits.sleeps += thread_sleeps() - before;
+        }
         // SAFETY: `sq_khead` points into the ring mapping; the kernel wrote
         // it during the call.
         let head = unsafe { (*self.sq_khead).load(Ordering::Acquire) };

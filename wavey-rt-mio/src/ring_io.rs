@@ -1380,18 +1380,38 @@ mod tests {
         st.sends - st.send_errors
     }
 
-    /// One turn of 20 ms on a full socket. Everything kept for it is to be
+    /// CPU time of the calling thread, and how long it was ready to run and
+    /// had no core (zero from a kernel that does not count it).
+    fn thread_times() -> (Duration, Duration) {
+        let mut ran = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the clock is the caller's own, `ran` a live timespec.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ran) };
+        assert_eq!(rc, 0);
+        let queued = std::fs::read_to_string("/proc/thread-self/schedstat")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse().ok());
+        (
+            Duration::new(ran.tv_sec as u64, ran.tv_nsec as u32),
+            Duration::from_nanos(queued.unwrap_or(0)),
+        )
+    }
+
+    /// One turn of 200 ms on a full socket. Everything kept for it is to be
     /// dropped `due` after the turn began, by its first offer after that.
     /// True when it was.
     ///
-    /// On a busy machine the thread can be kept waiting until the turn is
-    /// over, which is no fault. So what is held against the engine is what it
-    /// did, not how long that took: how often it passed, and how long it
-    /// asked to sleep. False when it did right and the turn still shows
-    /// nothing: it was cut short, or the kernel gave up on the neighbour and
-    /// made room in the socket.
+    /// A busy machine can keep the thread from its core for most of a turn,
+    /// which is no fault. So the engine is held to what it did, not to how
+    /// long that took: how often it passed, how long it asked the ring to
+    /// sleep, and how long it computed, or slept anywhere else. False when it
+    /// did right and the turn still shows nothing, for one of two reasons:
+    /// the thread was without a core for half of it, or the kernel gave up on
+    /// the neighbour and made room in the socket.
     fn blocked_turn_drops_all(eng: &mut Engine, due: Duration, what: &str) -> bool {
-        let limit = Duration::from_millis(20);
+        let limit = Duration::from_millis(200);
         let retry = Duration::from_micros(RETRY_US);
         // The engine's clock moves on by a retry period from one offer to the
         // next, so this many offers are enough. Two passes for each: one that
@@ -1408,30 +1428,60 @@ mod tests {
             }
             hung
         });
-        eng.ring.as_mut().unwrap().ring.0.longest_wait = Duration::ZERO;
+        eng.ring.as_mut().unwrap().ring.0.waits = Default::default();
         let (passes, sent) = (eng.turns, taken(eng));
+        let (ran, queued) = thread_times();
+        let sleeps = uring::thread_sleeps();
         let now = Instant::now();
         let turn = eng.turn(now, Some(now + limit)).unwrap();
         let (took, passes) = (now.elapsed(), eng.turns - passes);
+        let sleeps = uring::thread_sleeps() - sleeps;
+        let times = thread_times();
         let _ = done.send(());
         let hung = watchdog.join().unwrap();
-        let slept = eng.ring.as_ref().unwrap().ring.0.longest_wait;
+
+        let (ran, queued) = (times.0 - ran, times.1 - queued);
+        let waits = eng.ring.as_ref().unwrap().ring.0.waits;
+        let elsewhere = sleeps - waits.sleeps;
+        // Off its core for longer than it had asked the ring for, and the
+        // part of that in which it was not ready to run either.
+        let away = took.saturating_sub(ran).saturating_sub(waits.total);
+        let asleep = away.saturating_sub(queued);
         let kept = eng.blocked || eng.ring_unpushed();
+        let room = taken(eng) != sent;
         let did = format!(
             "{what}: {passes} passes in {took:?} ({budget} are enough), \
-             longest wait {slept:?}, still kept: {kept}, {turn:?}"
+             computed {ran:?}, waited {queued:?} for a core, {waits:?}, \
+             slept {elsewhere} times elsewhere, still kept: {kept}, {turn:?}"
         );
         assert!(passes <= budget, "{did}");
-        assert!(slept <= if kept { retry } else { limit }, "{did}");
+        // Only when nothing is kept any more may it sleep until the deadline.
+        assert!(room || waits.earlier <= retry, "{did}");
+        assert!(waits.last <= if kept { retry } else { limit }, "{did}");
+        // A turn takes less than 1 ms of CPU time, also in a debug build. An
+        // engine that computes on a busy machine gets little more than that:
+        // the limit is close.
+        assert!(ran < Duration::from_millis(2), "computes: {did}");
+        // (The kernel does not count a thread as ready that lost its core just
+        // as it went to sleep. So time that is missing counts only if the
+        // thread did sleep elsewhere, or hung.)
+        assert!(
+            asleep < Duration::from_millis(10) || !hung && elsewhere == 0,
+            "slept {asleep:?} of its own accord: {did}"
+        );
         assert!(hung || turn.timed_out && took >= limit, "{did}");
-        !hung && !kept && taken(eng) == sent
+        assert!(!kept || away >= limit / 2, "had time to drop all: {did}");
+        !hung && !kept && !room
     }
 
     /// Runs `turn` until it says that the machine let it show something.
     fn until_shown(mut turn: impl FnMut() -> bool) {
         let t0 = Instant::now();
         while !turn() {
-            assert!(t0.elapsed() < Duration::from_secs(60), "every turn is cut short");
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the machine lets no turn show anything"
+            );
         }
     }
 
