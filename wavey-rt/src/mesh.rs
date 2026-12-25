@@ -454,6 +454,13 @@ impl MeshRelay {
         let now = Instant::now();
         self.rx_engine.service(now)?;
         self.tx_engine.service(now)?;
+        while let Some(id) = self.rx_engine.pop_expired() {
+            // A caller that said hello and was never heard from; or it was
+            // heard from and stopped answering.
+            if self.upstream == Some(id) {
+                self.upstream = None;
+            }
+        }
         if let Some(id) = self.rx_engine.pop_accepted() {
             self.upstream = Some(id);
         }

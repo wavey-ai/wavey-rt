@@ -635,6 +635,7 @@ struct Pair {
     caller: Engine,
     listener: Engine,
     clock: Clock,
+    id: u32,
     peer: u32,
 }
 
@@ -660,6 +661,7 @@ impl Pair {
             caller,
             listener,
             clock,
+            id,
             peer: peer.expect("accepted"),
         };
         p.run(20);
@@ -715,6 +717,31 @@ fn an_established_session_outlives_a_quiet_link() {
         p.idle(Duration::from_secs(3_600));
         assert!(p.listener.is_connected(p.peer), "{what}: gone between two frames");
         assert!(p.viewer_gets_a_unit(2), "{what}: the frame after the pause");
+    }
+}
+
+/// The same for an uploader: the listener has nothing to send but feedback.
+#[test]
+fn a_quiet_uploader_stays() {
+    let (caller_cfg, listener_cfg) = keyed();
+    for (what, caller_cfg, listener_cfg) in [
+        ("key exchange", cfg(), cfg()),
+        ("pre-shared key", caller_cfg, listener_cfg),
+    ] {
+        let mut p = Pair::new(caller_cfg, listener_cfg);
+        for f in 0..3u32 {
+            p.idle(Duration::from_secs(1_800));
+            assert!(p.listener.is_connected(p.peer), "{what}: gone before unit {f}");
+            p.caller
+                .send_unit(p.clock.0, p.id, f, 0, 1, Priority::Ref, &[3; 700])
+                .expect("queued");
+            let mut got = false;
+            for _ in 0..400 {
+                p.run(1);
+                got |= p.listener.recv_any_with(p.clock.0, |_, _, _| ()).is_some();
+            }
+            assert!(got, "{what}: unit {f}");
+        }
     }
 }
 

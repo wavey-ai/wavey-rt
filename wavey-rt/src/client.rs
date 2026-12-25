@@ -24,7 +24,9 @@
 //!   [`ClientConfig::accept_backlog`] places. A connection that finds it
 //!   full is **not** closed (its caller's `connect` has already returned):
 //!   it stays connected and waits in line for a place, counted in
-//!   [`Listener::backlogged_connections`].
+//!   [`Listener::backlogged_connections`]. The line is bounded too: while
+//!   [`ListenerLimits::max_waiting`] connections stand in it, new callers
+//!   are not answered.
 //! * Statistics are published through a lock-free snapshot; reading them
 //!   never waits for an I/O thread.
 //!
@@ -69,7 +71,9 @@ use std::time::{Duration, Instant};
 use wavey_rt_core::{
     FecMode, OptimizeFor, Priority, SessionConfig, SessionStats, SharedPayload,
 };
-use wavey_rt_mio::{Engine, HandshakeWorker, SocketTuning, Waiter};
+use wavey_rt_mio::{
+    AdmissionLimits, Engine, EngineConfig, HandshakeWorker, SocketTuning, Waiter,
+};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -114,10 +118,12 @@ pub struct ClientConfig {
     /// them). For the caller nothing differs: its frames are received and
     /// held under [`max_queued_frames`](Self::max_queued_frames) /
     /// [`max_queued_bytes`](Self::max_queued_bytes) until the application
-    /// accepts and reads, as for any slow reader. The number of
-    /// connections a listener carries is not bounded here; an application
-    /// that must bound it accepts and drops the receivers it does not
-    /// want (dropping a [`Receiver`] closes its session).
+    /// accepts and reads, as for any slow reader. How many may stand in
+    /// that line is [`ListenerLimits::max_waiting`]; how many connections
+    /// the listener carries in all is
+    /// [`AdmissionLimits::max_sessions`]. An application that wants fewer
+    /// accepts and drops the receivers it does not want (dropping a
+    /// [`Receiver`] closes its session).
     pub accept_backlog: usize,
     /// [`Listener`]: run the key exchange of incoming connections on a
     /// worker thread instead of the I/O thread, so a burst of new
@@ -125,6 +131,35 @@ pub struct ClientConfig {
     pub handshake_worker: bool,
     /// Pin the I/O thread to this CPU (Linux only; default `None`).
     pub pin_core: Option<usize>,
+}
+
+/// Limits of a [`Listener`] ([`Listener::bind_with`]).
+///
+/// Build one with `ListenerLimits::default()` and change the fields you
+/// need; new limits are added here without breaking callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ListenerLimits {
+    /// Most connections that wait in line behind a full accept queue
+    /// ([`ClientConfig::accept_backlog`]). While the line is this long,
+    /// new callers are not answered: they repeat their hello until there is
+    /// room again, or until their
+    /// [`handshake_timeout`](ClientConfig::handshake_timeout). Connections
+    /// whose handshake was under way when the line filled up still join it.
+    /// Default 4,096.
+    pub max_waiting: usize,
+    /// What callers can make the listener do before they have shown that
+    /// they are there, and how many connections it carries.
+    pub admission: AdmissionLimits,
+}
+
+impl Default for ListenerLimits {
+    fn default() -> Self {
+        Self {
+            max_waiting: 4_096,
+            admission: AdmissionLimits::default(),
+        }
+    }
 }
 
 impl Default for ClientConfig {
@@ -812,9 +847,25 @@ pub struct Listener {
 impl Listener {
     /// Binds a `wavey-rt` listener on `bind_addr` using `cfg`.
     pub fn bind(bind_addr: SocketAddr, cfg: ClientConfig) -> io::Result<Self> {
+        Self::bind_with(bind_addr, cfg, ListenerLimits::default())
+    }
+
+    /// [`bind`](Self::bind) with explicit limits.
+    pub fn bind_with(
+        bind_addr: SocketAddr,
+        cfg: ClientConfig,
+        bounds: ListenerLimits,
+    ) -> io::Result<Self> {
         let poll = Poll::new()?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
-        let mut engine = Engine::bind(poll.registry(), SOCK_TOKEN, bind_addr, cfg.reuse_port)?;
+        let mut config = EngineConfig::default();
+        config.reuse_port = cfg.reuse_port;
+        config.admission = bounds.admission;
+        let mut engine = Engine::bind_with(poll.registry(), SOCK_TOKEN, bind_addr, &config)?;
+        // Contributors send first: one is reported when it has been heard
+        // from (every caller sends a datagram as it connects), so hellos
+        // with false addresses never reach `accept`.
+        engine.set_report_unproven(false);
         let local_addr = engine.local_addr();
         let tuning = engine.socket_tuning();
         crate::check_socket_tuning("listener", &tuning);
@@ -842,6 +893,7 @@ impl Listener {
             reassembly: cfg.max_reassembly_frames,
             frames: cfg.max_queued_frames.max(1),
             bytes: cfg.max_queued_bytes,
+            waiting: bounds.max_waiting.max(1),
         };
         let (t_accepted, t_shared) = (Arc::clone(&accepted), Arc::clone(&shared));
         let pin = cfg.pin_core;
@@ -874,7 +926,9 @@ impl Listener {
         self.tuning
     }
 
-    /// Blocks until a new contributor connects and completes its 1-RTT handshake.
+    /// Blocks until a new contributor connects: until its 1-RTT handshake
+    /// is complete and its first datagram has arrived, which every caller
+    /// sends as it connects.
     pub fn accept(&self) -> io::Result<Receiver> {
         let receiver = self
             .accepted
@@ -947,6 +1001,7 @@ struct QueueLimits {
     reassembly: usize,
     frames: usize,
     bytes: usize,
+    waiting: usize,
 }
 
 struct PeerState {
@@ -1076,6 +1131,18 @@ fn listener_loop(
         let now = Instant::now();
         let _ = engine.service(now);
 
+        while let Some(cid) = engine.pop_expired() {
+            // The caller is gone. Its reader gets what is queued, then the
+            // end; nobody has to accept a connection that never said
+            // anything.
+            if let Some(&at) = peers.by_id.get(&cid) {
+                if let Some(peer) = peers.remove(at) {
+                    peer.frames.close();
+                }
+                late.retain(|&l| l != at);
+                unaccepted.retain(|(r, _)| r.conn_id != cid || r.frames.len() != 0);
+            }
+        }
         while let Some(cid) = engine.pop_accepted() {
             let frames = Arc::new(Mailbox::new(limits.frames, limits.bytes));
             let stats = Arc::new(StatsCell::with(engine.stats(cid)));
@@ -1126,6 +1193,7 @@ fn listener_loop(
                 }
             }
         }
+        engine.set_accepting(unaccepted.len() < limits.waiting);
         if shared.accept_line.load(Ordering::Relaxed) == unaccepted.is_empty() {
             shared
                 .accept_line

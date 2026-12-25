@@ -176,7 +176,9 @@ pub(crate) struct Admission {
     unproven_us: u64,
     look_us: u64,
     /// [`Engine::set_accepting`].
-    pub(crate) accepting: bool,
+    accepting: bool,
+    /// [`Engine::set_report_unproven`].
+    report_unproven: bool,
     /// Live sessions accepted from hellos, and those of them that are
     /// `Silent` and `Heard`.
     sessions: usize,
@@ -228,6 +230,7 @@ impl Admission {
             unproven_us: micros(limits.unproven_timeout).max(1),
             look_us: (micros(limits.peer_timeout) / u64::from(STRIKES)).max(1),
             accepting: true,
+            report_unproven: true,
             sessions: 0,
             silent: 0,
             heard: 0,
@@ -915,6 +918,16 @@ impl Engine {
         self.adm.accepting = on;
     }
 
+    /// Whether [`pop_accepted`](Self::pop_accepted) returns a session as
+    /// soon as its ServerHello is on its way (`true`, the default: an
+    /// application that sends to its callers then loses no time), or only
+    /// when its caller has been heard from, one round trip later (`false`:
+    /// what an application that receives from its callers wants, as hellos
+    /// with false addresses then never reach it).
+    pub fn set_report_unproven(&mut self, on: bool) {
+        self.adm.report_unproven = on;
+    }
+
     /// Bytes slot `idx` may be sent now, in view of what its peer has shown.
     fn media_room(&self, idx: usize) -> u64 {
         let e = &self.slots[idx];
@@ -989,17 +1002,26 @@ impl Engine {
         if self.single_listener && self.single_taken() {
             return false;
         }
-        let room = self.make_room(now_us, 0);
+        let room = self.adm.accepting && self.make_room(now_us, 0);
         self.adm.stats.no_room += u64::from(!room);
         room
     }
 
-    /// Slot `idx` holds a session just made from a hello. True when the
-    /// application is to be told now.
-    pub(crate) fn admitted(&mut self, idx: usize, now_us: u64) -> bool {
+    /// Tells the application of accepted session `idx`, once.
+    fn tell(&mut self, idx: usize) {
+        let e = &mut self.slots[idx];
+        if !std::mem::replace(&mut e.told, true) {
+            self.accepted.push_back(e.local_id);
+            self.adm.events += 1;
+        }
+    }
+
+    /// Slot `idx` holds a session just made from a hello.
+    pub(crate) fn admitted(&mut self, idx: usize, now_us: u64) {
         let e = &mut self.slots[idx];
         e.standing = Standing::Silent;
         e.unsettled = true;
+        e.told = false;
         // For a listener's session: when it was accepted.
         e.last_hs_us = now_us;
         let id = e.local_id;
@@ -1008,16 +1030,15 @@ impl Engine {
         let due = now_us.saturating_add(self.adm.unproven_us);
         self.adm.silent_q.push_back((due, idx as u32, id));
         self.adm.rearm();
-        if !self.single_listener {
-            return true;
-        }
         // One place: the application hears of the first candidate, as it
         // always did, and of another only if that one wins the place.
-        let first = self.adm.single_reported == 0;
-        if first {
-            self.adm.single_reported = id;
+        let first = !self.single_listener || self.adm.single_reported == 0;
+        if self.adm.report_unproven && first {
+            if self.single_listener {
+                self.adm.single_reported = id;
+            }
+            self.tell(idx);
         }
-        first
     }
 
     /// The caller of `idx` reads what is sent to its address.
@@ -1037,7 +1058,9 @@ impl Engine {
         }
         self.adm.heard_q.push_back((idx as u32, id));
         self.watch(idx, now_us);
-        if self.single_listener && by_exchange {
+        if !self.single_listener {
+            self.tell(idx);
+        } else if by_exchange {
             self.claim_place(idx);
         }
     }
@@ -1061,6 +1084,7 @@ impl Engine {
         if self.single_listener {
             self.claim_place(idx);
         }
+        self.tell(idx);
     }
 
     /// From here on the session goes when media stays unanswered.
@@ -1092,12 +1116,8 @@ impl Engine {
                 self.expire(i);
             }
         }
-        let id = self.slots[idx].local_id;
-        if self.adm.single_reported != id {
-            self.adm.single_reported = id;
-            self.accepted.push_back(id);
-            self.adm.events += 1;
-        }
+        self.adm.single_reported = self.slots[idx].local_id;
+        self.tell(idx);
     }
 
     fn evict_silent(&mut self, now_us: u64) -> bool {
@@ -1134,9 +1154,9 @@ impl Engine {
 
     /// Removes an accepted session on the engine's own account.
     fn expire(&mut self, idx: usize) {
-        let id = self.slots[idx].local_id;
-        let told = (!self.single_listener || self.adm.single_reported == id)
-            && !self.accepted.contains(&id);
+        let e = &self.slots[idx];
+        let id = e.local_id;
+        let told = e.told && !self.accepted.contains(&id);
         self.remove_session(id);
         self.adm.stats.expired += 1;
         if told {

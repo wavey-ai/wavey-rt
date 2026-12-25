@@ -160,6 +160,8 @@ struct SlotEntry {
     /// connected and confirmed.
     unsettled: bool,
     standing: Standing,
+    /// [`Engine::pop_accepted`] has returned this session or will.
+    told: bool,
     /// A caller's last ClientHello left; a listener's session was accepted.
     last_hs_us: u64,
     hs_sent_ts32: u32,
@@ -238,6 +240,7 @@ impl SlotEntry {
             is_caller: false,
             unsettled: false,
             standing: Standing::Own,
+            told: false,
             last_hs_us: 0,
             hs_sent_ts32: 0,
             hs_reply_ts32: 0,
@@ -2205,7 +2208,9 @@ impl Engine {
             .is_some_and(|s| s.is_encrypted())
     }
 
-    /// Pops newly accepted listener session IDs.
+    /// Pops newly accepted listener session IDs: at once, before their
+    /// callers have shown that they are there, unless
+    /// [`set_report_unproven`](Self::set_report_unproven) says otherwise.
     pub fn pop_accepted(&mut self) -> Option<u32> {
         self.accepted.pop_front()
     }
@@ -2855,9 +2860,7 @@ impl Engine {
         e.pqc_confirmed = false;
         e.session = Some(sess);
         self.index_listener(idx);
-        if self.admitted(idx, now_us) {
-            self.accepted.push_back(id);
-        }
+        self.admitted(idx, now_us);
         self.hello_stats.accepted += 1;
     }
 
