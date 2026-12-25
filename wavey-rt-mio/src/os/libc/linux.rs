@@ -185,6 +185,10 @@ pub const MADV_NOHUGEPAGE: c_int = 15;
 
 pub const CLOCK_MONOTONIC: c_int = 1;
 pub const SCHED_OTHER: c_int = 0;
+#[cfg(target_os = "linux")]
+pub const PR_SET_TIMERSLACK: c_int = 29;
+#[cfg(target_os = "linux")]
+pub const PR_GET_TIMERSLACK: c_int = 30;
 
 // ---- constants that some architectures number differently -----------------
 #[cfg(not(any(target_arch = "mips64", target_arch = "mips64r6")))]
@@ -334,6 +338,9 @@ extern "C" {
 
     #[cfg(target_os = "linux")]
     pub fn syscall(number: c_long, ...) -> c_long;
+    /// The kernel reads four `unsigned long`s after `option`.
+    #[cfg(target_os = "linux")]
+    pub fn prctl(option: c_int, ...) -> c_int;
 }
 
 #[cfg(not(any(target_env = "musl", target_env = "ohos")))]

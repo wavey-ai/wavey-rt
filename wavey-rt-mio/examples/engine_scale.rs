@@ -24,6 +24,13 @@
 //!   IO=epoll|uring   back end of both engines (else WAVEY_RT_ENGINE_IO)
 //!   WARM=n MEAS=n    frames per session before and while measuring (200, 200)
 //!   SHARED=1     the frames of a round are one shared buffer, as in a relay
+//!   BY=run|one   the receiver takes media with `drain_ready` or, packet by
+//!                packet, with `recv_any_with` (run)
+//!   MOST=n       packets that one call of `drain_ready` may return (no limit)
+//!   LAG=us       it does so this much later than its `service` (0)
+//!   ANSWER=1     after each such call it sends a datagram of `PAY` bytes on
+//!                the session of every packet it got (GROUP=n for sessions
+//!                that are all due at once)
 //!   CPUS=a,b     CPUs of the measured thread and the other one
 //!   EVENTS=l|p|k|0   count, next to cycles and instructions, loads that the
 //!                L2, the L3 and memory answered (l); page table walks and
@@ -34,13 +41,17 @@
 //! Counters need Linux and an AMD Zen 3 or later (`perf_event_paranoid` of 2
 //! or less); elsewhere, and where the kernel refuses them, only the check
 //! line is printed. That line (`check=`) depends on what was delivered, in
-//! which order: two builds that behave alike print the same one.
+//! which order: two builds that behave alike print the same one. `turns=`
+//! depends on what was delivered in which turn of the receiver, but not on the
+//! order of the sessions within a turn.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig, SessionCrypto, SharedPayload};
+use wavey_rt_core::{
+    DeliveredPacket, DeliveryMode, FecMode, Priority, SessionConfig, SessionCrypto, SharedPayload,
+};
 use wavey_rt_mio::{Engine, EngineConfig, IoBackend, UdpGro};
 
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -401,6 +412,7 @@ fn main() {
                 perf::pin(cpu, usize::from(rx_side));
                 let (mut a, ids) = side_a.open();
                 let mut meter = Meter::new(!rx_side);
+                let answers = env("ANSWER", 0) == 1;
                 let body: Vec<u8> = (0..plan.pay).map(|i| (i * 37 % 251) as u8).collect();
                 let (mut step, mut refused) = (0usize, 0u64);
                 for round in 0..plan.rounds {
@@ -434,6 +446,7 @@ fn main() {
                         meter.part(0);
                         a.service(now).unwrap();
                         meter.part(1);
+                        while answers && a.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
                         baton
                             .sent
                             .store(a.io_stats().send_packets, Ordering::Relaxed);
@@ -466,6 +479,14 @@ fn main() {
                 let mut log: Vec<(u32, u32, u16)> = Vec::with_capacity(4096);
                 let (mut step, mut delivered, mut check) = (0usize, 0u64, 0u64);
                 let (mut late, mut lost, mut counted) = (0u64, 0u64, 0u64);
+                let mut turns = 0u64;
+                let mix = |x: u64| {
+                    let x = (x ^ x >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    x ^ x >> 29
+                };
+                let (one, lag) = (env("BY", String::new()) == "one", env("LAG", 0u64));
+                let (answer, most) = (env("ANSWER", 0) == 1, env("MOST", usize::MAX));
+                let body = vec![7u8; plan.pay];
                 for round in 0..plan.rounds {
                     meter.on = round >= plan.warm;
                     for _ in plan.order.chunks(plan.group) {
@@ -485,24 +506,40 @@ fn main() {
                         late += u64::from(tries != 0);
                         lost += want.saturating_sub(b.io_stats().recv_packets);
                         meter.part(0);
-                        let mut n = 0;
-                        while b.drain_ready(now, 64, usize::MAX, |id, m, d| {
-                            // First and last byte: a consumer that reads it.
-                            let sum = u16::from(d[0]) + u16::from(d[d.len() - 1]);
-                            log.push((id, m.seq, sum));
-                            n += 1;
-                        }) != 0
-                        {}
+                        let now = now + Duration::from_micros(lag);
+                        loop {
+                            let from = log.len();
+                            let mut take = |id, m: DeliveredPacket, d: &[u8]| {
+                                // First and last byte: a consumer that reads it.
+                                let sum = u16::from(d[0]) + u16::from(d[d.len() - 1]);
+                                log.push((id, m.seq, sum));
+                            };
+                            let more = if one {
+                                b.recv_any_with(now, &mut take).is_some()
+                            } else {
+                                b.drain_ready(now, 64, most, &mut take) != 0
+                            };
+                            if !more {
+                                break;
+                            }
+                            for &(id, seq, _) in log[from..].iter().filter(|_| answer) {
+                                b.send_unit(now, id, seq, 0, 1, Priority::Ref, &body);
+                            }
+                        }
+                        let n = log.len() as u64;
                         meter.part(1);
                         delivered += n;
                         if meter.on {
                             counted += n;
                         }
+                        let mut turn = 0u64;
                         for (id, seq, sum) in log.drain(..) {
                             let x = u64::from(index[&id]) << 32 | u64::from(seq);
+                            turn = turn.wrapping_add(mix(x));
                             check = (check.rotate_left(5) ^ x ^ u64::from(sum) << 20)
                                 .wrapping_mul(0x9e37_79b9_7f4a_7c15);
                         }
+                        turns = mix(turns.rotate_left(7) ^ turn);
                         baton.pass(2 * step as u64 + 1);
                         step += 1;
                     }
@@ -514,7 +551,7 @@ fn main() {
                 }
                 let io = b.io_stats();
                 *out.lock().unwrap() = format!(
-                    "delivered={delivered} check={check:016x} late={late} lost={lost} fed_back={} trains={}",
+                    "delivered={delivered} check={check:016x} turns={turns:016x} late={late} lost={lost} fed_back={} trains={}",
                     io.send_packets, io.gro_trains,
                 );
                 let _ = b.shutdown();

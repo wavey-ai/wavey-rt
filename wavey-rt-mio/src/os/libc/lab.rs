@@ -205,7 +205,6 @@ mod linux {
     };
 
     pub const PR_SET_SECCOMP: c_int = 22;
-    pub const PR_SET_TIMERSLACK: c_int = 29;
     pub const PR_SET_NO_NEW_PRIVS: c_int = 38;
     pub const SECCOMP_MODE_FILTER: c_uint = 2;
     pub const SECCOMP_RET_ERRNO: c_uint = 0x0005_0000;
@@ -259,7 +258,6 @@ mod linux {
         pub fn sendmsg(socket: c_int, msg: *const msghdr, flags: c_int) -> isize;
         pub fn recvmsg(socket: c_int, msg: *mut msghdr, flags: c_int) -> isize;
         pub fn ioctl(fd: c_int, request: ioctl_t, ...) -> c_int;
-        pub fn prctl(option: c_int, ...) -> c_int;
         pub fn unshare(flags: c_int) -> c_int;
         pub fn sysconf(name: c_int) -> c_long;
         pub fn mincore(addr: *mut c_void, len: usize, resident: *mut u8) -> c_int;

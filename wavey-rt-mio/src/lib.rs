@@ -41,11 +41,13 @@ mod admission;
 mod ahead;
 mod batch;
 mod feedback_wait;
+mod held;
 mod jobs;
 /// Shared with `wavey-rt`, the tests and the lab programs; not part of the
 /// public interface.
 #[doc(hidden)]
 pub mod os;
+mod punctual;
 /// Shared with `wavey-rt`; not part of the public interface.
 #[doc(hidden)]
 pub mod queue;
@@ -67,8 +69,10 @@ pub use os::{AsPoll, Event, Events, Interest, Poll, Registry, Token, Waker};
 
 use admission::{Admission, Opening, Standing};
 use ahead::DISTANCE;
+use held::{Held, Media};
 use jobs::Jobs;
 use os::udp::{self, Buffer};
+use punctual::Punctual;
 use queue::{bounded, Doorbell, Receiver, Sender};
 use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
@@ -184,7 +188,8 @@ struct SlotEntry {
     unsettled: bool,
     /// An entry for this slot is in `Engine::due_now` (at most one).
     in_now: bool,
-    queued: bool,
+    /// Where the session's received media is listed.
+    media: Media,
     is_caller: bool,
     /// The application has queued media on this session: its turns send, and
     /// not feedback only.
@@ -294,7 +299,7 @@ impl SlotEntry {
             due: None,
             in_tree: None,
             in_now: false,
-            queued: false,
+            media: Media::None,
             sent: 0,
             dropped: 0,
             rejected: 0,
@@ -405,7 +410,11 @@ pub struct Engine {
     /// Sessions whose peer has yet to prove itself, and the limits on them.
     adm: Admission,
     accepted: VecDeque<u32>,
+    /// Sessions to visit for media.
     ready: VecDeque<usize>,
+    /// The others that have some.
+    held: Held,
+    punctual: Punctual,
     /// Future deadlines, `(due, slot)`: one entry per slot at most.
     deadlines: BTreeSet<(u64, usize)>,
     /// Slots that asked for a turn on the next pass, in arrival order.
@@ -731,7 +740,8 @@ struct ShardShared {
 ///         let mut waiter = Waiter::new(64);
 ///         loop {
 ///             let now = std::time::Instant::now();
-///             waiter.wait(&mut poll, engine.next_timeout(now))?;
+///             let wait = engine.next_timeout(now);
+///             waiter.wait(&mut poll, engine.prepare_wait(wait))?;
 ///             engine.observe(&waiter);
 ///             // An error is reported after the whole pass has run (a
 ///             // session's destination was refused, a receive error): the
@@ -2059,6 +2069,8 @@ impl Engine {
             adm: Admission::new(&config.admission),
             accepted: VecDeque::new(),
             ready: VecDeque::new(),
+            held: Held::default(),
+            punctual: Punctual::default(),
             deadlines: BTreeSet::new(),
             due_now: VecDeque::new(),
             due_now_live: 0,
@@ -2587,7 +2599,26 @@ impl Engine {
         self.accepted.pop_front()
     }
 
+    /// Session `idx` is to have its next turn at `due`. (`Some(0)`: on the
+    /// next pass, as something has happened to it. If all that has happened is
+    /// that the application sends, see [`schedule_send`](Self::schedule_send).)
+    #[inline(always)]
     fn schedule(&mut self, idx: usize, due: Option<u64>) {
+        if due == Some(0) {
+            self.held.stir(&mut self.slots[idx], idx);
+        }
+        self.set_due(idx, due);
+    }
+
+    /// Session `idx` has something to send, and gets a turn on the next pass.
+    /// That brings no media forward: if it holds some, it waits as before.
+    #[inline(always)]
+    fn schedule_send(&mut self, idx: usize) {
+        self.slots[idx].sends = true;
+        self.set_due(idx, Some(0));
+    }
+
+    fn set_due(&mut self, idx: usize, due: Option<u64>) {
         let e = &mut self.slots[idx];
         if e.due == due && (due.is_some() || e.in_tree.is_none()) {
             return;
@@ -2628,12 +2659,14 @@ impl Engine {
     /// then those whose deadline has passed. A session that asks again
     /// while it is being served waits for the next pass.
     fn collect_due(&mut self, now: u64) {
+        self.held.pass_begins(now);
         while let Some(idx) = self.due_now.pop_front() {
             let e = &mut self.slots[idx];
             e.in_now = false;
             // Otherwise it was rescheduled or removed in the meantime.
             if e.due == Some(0) {
                 e.due = None;
+                e.media = e.media.in_a_pass();
                 self.due_now_live -= 1;
                 self.work.push_back(idx);
             }
@@ -2653,27 +2686,57 @@ impl Engine {
         }
     }
 
+    /// Brings session `idx` up to date after a visit: where its media is
+    /// listed, and its deadline.
     #[inline(always)]
     fn refresh(&mut self, idx: usize, now: u64) {
+        if self.slots[idx].unsettled {
+            self.refresh_unsettled(idx, now);
+        } else {
+            self.refresh_settled(idx, now);
+        }
+    }
+
+    #[inline(always)]
+    fn refresh_settled(&mut self, idx: usize, now: u64) {
         let e = &mut self.slots[idx];
-        let Some(s) = e.session.as_ref() else {
+        let Some(s) = e.session.as_deref() else {
             return;
         };
-        if s.has_buffered_media() && !e.queued {
-            e.queued = true;
-            self.ready.push_back(idx);
+        let next = s.next_wake_us(now);
+        let has_media = s.has_buffered_media() & (e.media != Media::Queued);
+        if next.is_some_and(|d| d <= now) {
+            if has_media {
+                self.held.queue(e, idx, &mut self.ready);
+            }
+            return self.set_due(idx, Some(0));
         }
-        let due = if e.unsettled {
-            self.unsettled_due(idx, now)
-        } else {
-            let due = match s.next_wake_us(now) {
-                // Any timer frees receive memory as well once that is due:
-                // it needs one of its own only when no other is near.
-                Some(d) if d.wrapping_sub(now) < RECLAIM_WAITS_US || d <= now => Some(d),
-                d => d.into_iter().chain(s.next_receive_reclaim_us()).min(),
-            };
-            due.map(|d| if d <= now { 0 } else { d })
+        let due = match next {
+            // Any timer frees receive memory as well once that is due: it
+            // needs one of its own only when no other is near.
+            Some(d) if d - now < RECLAIM_WAITS_US => next,
+            _ => next.into_iter().chain(s.next_receive_reclaim_us()).min(),
         };
+        let due = due.map(|d| if d <= now { 0 } else { d });
+        if has_media {
+            self.held.place(e, idx, due, &mut self.ready);
+        }
+        // (Not `schedule`: whoever is due at once does not wait.)
+        self.set_due(idx, due);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_unsettled(&mut self, idx: usize, now: u64) {
+        let e = &mut self.slots[idx];
+        let Some(s) = e.session.as_deref() else {
+            return;
+        };
+        if s.has_buffered_media() & (e.media != Media::Queued) {
+            // Visited in any case: this deadline may leave its media out.
+            self.held.queue(e, idx, &mut self.ready);
+        }
+        let due = self.unsettled_due(idx, now);
         self.schedule(idx, due);
     }
 
@@ -2715,7 +2778,7 @@ impl Engine {
         if let Some(idx) = self.slot_of(conn_id) {
             self.schedule(idx, None);
             self.accepted.retain(|&c| c != conn_id);
-            self.ready.retain(|&i| i != idx);
+            self.forget_media(idx);
             self.work.retain(|&i| i != idx);
             self.outbox.cancel(idx);
             #[cfg(target_os = "linux")]
@@ -2728,7 +2791,6 @@ impl Engine {
                 self.unindex_listener(idx, peer, peer_id);
             }
             self.unadmit(idx);
-            self.slots[idx].queued = false;
             if std::mem::take(&mut self.slots[idx].hs_reply_due) {
                 // Only when a pass ended early with an answer still owed.
                 self.hello_replies.retain(|&(i, _)| i as usize != idx);
@@ -2777,8 +2839,7 @@ impl Engine {
         if res.is_none() {
             self.slots[idx].rejected += 1;
         } else {
-            self.slots[idx].sends = true;
-            self.schedule(idx, Some(0));
+            self.schedule_send(idx);
         }
         res
     }
@@ -2826,8 +2887,7 @@ impl Engine {
         if res.is_err() {
             self.slots[idx].rejected += 1;
         } else {
-            self.slots[idx].sends = true;
-            self.schedule(idx, Some(0));
+            self.schedule_send(idx);
         }
         res
     }
@@ -2857,8 +2917,7 @@ impl Engine {
         if res.is_none() {
             self.slots[idx].rejected += 1;
         } else {
-            self.slots[idx].sends = true;
-            self.schedule(idx, Some(0));
+            self.schedule_send(idx);
         }
         res
     }
@@ -2914,8 +2973,7 @@ impl Engine {
         if res.is_err() {
             self.slots[idx].rejected += 1;
         } else {
-            self.slots[idx].sends = true;
-            self.schedule(idx, Some(0));
+            self.schedule_send(idx);
         }
         res
     }
@@ -2939,6 +2997,7 @@ impl Engine {
     ) -> Option<R> {
         let now_us = self.now_us(now);
         let idx = self.slot_of(conn_id)?;
+        self.unhold_media(idx);
         let result = self.slots[idx]
             .session
             .as_mut()?
@@ -2954,10 +3013,11 @@ impl Engine {
         mut f: impl FnMut(u32, DeliveredPacket, &[u8]) -> R,
     ) -> Option<R> {
         let now_us = self.now_us(now);
+        self.queue_due_media(now_us);
         for _ in 0..self.ready.len() {
             let i = self.ready.pop_front()?;
             let e = &mut self.slots[i];
-            e.queued = false;
+            e.media = Media::None;
             let cid = e.local_id;
             let result = e
                 .session
@@ -2982,6 +3042,11 @@ impl Engine {
     /// interleaves other work, such as a relay's send pass, does it between
     /// calls). Packets of one session keep their order; across sessions the
     /// order is per-session runs instead of one packet per session in turn.
+    ///
+    /// A session whose next packet is not due by `now` is not visited and
+    /// costs nothing, however many there are. (`now` should not go back from
+    /// one call to the next, here and in the other calls for media: after a
+    /// later time than `now` every session with media is visited once.)
     pub fn drain_ready(
         &mut self,
         now: Instant,
@@ -2992,6 +3057,7 @@ impl Engine {
         let now_us = self.now_us(now);
         let per_session = max_per_session.max(1);
         let mut total = 0usize;
+        self.queue_due_media(now_us);
         let hints = self.hint_first_ready();
         for _ in 0..self.ready.len() {
             if total >= max_total {
@@ -3004,7 +3070,7 @@ impl Engine {
                 self.hint_next_ready();
             }
             let e = &mut self.slots[i];
-            e.queued = false;
+            e.media = Media::None;
             let cid = e.local_id;
             if let Some(s) = e.session.as_mut() {
                 // One call for the whole run: the session walks its ring
@@ -3633,6 +3699,10 @@ impl Engine {
     /// may have come): the turn then returns with [`Turn::ready`] so the
     /// caller can take what is due.
     ///
+    /// On Linux the first turn that holds such media sets the timer slack of
+    /// the calling thread, or its media would be late: see
+    /// [`prepare_wait`](Self::prepare_wait).
+    ///
     /// On the io_uring backend the sleep, the sends and the receives are
     /// one `io_uring_enter`; a second one follows only when datagrams
     /// arrived that had to be answered at once. On the epoll backend a
@@ -3738,6 +3808,7 @@ impl Engine {
                     (a, b) => a.or(b),
                 }
             };
+            let wait = self.prepare_wait(wait);
             if let Some(gate) = own.gate.as_mut() {
                 if self.sleep_quiet(gate, wait)? {
                     now = Instant::now();
@@ -3758,7 +3829,7 @@ impl Engine {
             now = Instant::now();
         }
         let datagrams = (read(self) - read0) as usize;
-        let ready = !self.ready.is_empty() || !self.accepted.is_empty();
+        let ready = self.holds_media() || !self.accepted.is_empty();
         failed.map_or(
             Ok(Turn {
                 datagrams,
@@ -3821,6 +3892,7 @@ impl Engine {
                 if let Err(e) = self.serve_unsettled(idx, now_us) {
                     return self.end_pass(idx, e);
                 }
+                self.refresh(idx, now_us);
             } else {
                 let s = self.slots[idx].session.as_mut().unwrap();
                 s.on_timer(now_us);
@@ -3830,8 +3902,8 @@ impl Engine {
                         return self.end_pass(idx, e);
                     }
                 }
+                self.refresh_settled(idx, now_us);
             }
-            self.refresh(idx, now_us);
         }
         if !self.blocked && !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
@@ -4050,7 +4122,8 @@ impl Engine {
         Ok(())
     }
 
-    /// The earliest actionable deadline across the socket.
+    /// The earliest actionable deadline across the socket. (A thread that is
+    /// about to sleep for it asks [`prepare_wait`](Self::prepare_wait) first.)
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
         if self.read_again
             || self.shard_again
