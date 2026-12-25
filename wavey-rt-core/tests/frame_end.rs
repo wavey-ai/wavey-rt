@@ -56,7 +56,11 @@ fn report_loss(tx: &mut Session, loss_ppm: u32) {
 
 fn sent(s: &mut Session, now: u64) -> Vec<Vec<u8>> {
     let mut buf = [0; MAX_DATAGRAM_LEN];
-    std::iter::from_fn(|| s.poll_transmit(now, &mut buf).map(|(_, n)| buf[..n].to_vec())).collect()
+    std::iter::from_fn(|| {
+        s.poll_transmit(now, &mut buf)
+            .map(|(_, n)| buf[..n].to_vec())
+    })
+    .collect()
 }
 
 /// The datagrams of frame `id`, `packets` long.
@@ -87,9 +91,8 @@ fn asked(rx: &mut Session, mut now: u64, until: u64) -> Vec<(u64, (u32, u32))> {
 
 /// A sender that knows of 10% loss, and a receiver that has the first frame.
 fn pair(timing: RepairTiming, packets: usize) -> (Session, Session) {
-    let mut max_payload = session(timing);
-    report_loss(&mut max_payload, 100_000);
-    let (mut tx, mut rx) = (max_payload, session(timing));
+    let (mut tx, mut rx) = (session(timing), session(timing));
+    report_loss(&mut tx, 100_000);
     for mut d in frame(&mut tx, 0, 0, packets) {
         assert!(rx.on_datagram(0, &mut d));
     }
@@ -144,7 +147,10 @@ fn the_repairs_leave_behind_the_frame_and_are_as_many() {
         }
         let [spread, frame_end] = count;
         assert!(frame_end <= spread + 1, "{packets} packets: {count:?}");
-        assert!(frame_end * 20 >= spread * 19, "{packets} packets: {count:?}");
+        assert!(
+            frame_end * 20 >= spread * 19,
+            "{packets} packets: {count:?}"
+        );
     }
 }
 
@@ -198,11 +204,20 @@ fn the_receiver_asks_once_the_repairs_have_stopped_coming() {
         assert_eq!(seqs, lost, "{timing:?}");
         let last_first_asked = lost
             .iter()
-            .map(|s| asked.iter().find(|a| (a.1 .0..=a.1 .1).contains(s)).unwrap().0)
+            .map(|s| {
+                asked
+                    .iter()
+                    .find(|a| (a.1 .0..=a.1 .1).contains(s))
+                    .unwrap()
+                    .0
+            })
             .max()
             .unwrap();
         let after = last_first_asked - 50_000;
-        assert!((soonest..=latest).contains(&after), "{timing:?}: {after} us");
+        assert!(
+            (soonest..=latest).contains(&after),
+            "{timing:?}: {after} us"
+        );
     }
 }
 
@@ -235,7 +250,11 @@ fn slow_repairs_are_waited_for() {
             while rx.recv_packet_with(now, |_, _| ()).is_some() {}
         }
         let done = at + 10_000 + 17 * 1_500;
-        requests += if id > 1 { asked(&mut rx, done, at + 58_000).len() } else { 0 };
+        requests += if id > 1 {
+            asked(&mut rx, done, at + 58_000).len()
+        } else {
+            0
+        };
         assert!(!rx.has_buffered_media());
     }
     assert_eq!(requests, 0);
@@ -256,7 +275,10 @@ fn total(timing: [RepairTiming; 2], rtt_ms: u64, burst_len: f64) -> [u64; 4] {
         let o: SimOutcome = simulate(&c, 0xF4A3 + seed);
         assert!(o.delay_mean_us > 0);
         let extra = o.pkts_rexmit + o.repairs_pro + o.repairs_arq;
-        for (s, v) in sum.iter_mut().zip([o.delay_mean_us, extra, o.frames_bad, o.feedback]) {
+        for (s, v) in sum
+            .iter_mut()
+            .zip([o.delay_mean_us, extra, o.frames_bad, o.feedback])
+        {
             *s += v;
         }
     }
@@ -268,13 +290,21 @@ fn total(timing: [RepairTiming; 2], rtt_ms: u64, burst_len: f64) -> [u64; 4] {
 fn frames_come_sooner_with_any_peer() {
     for (rtt_ms, burst_len) in [(13, 1.0), (90, 1.0), (90, 2.0)] {
         let owd = rtt_ms * 500;
-        let all = [[Spread; 2], [FrameEnd, Spread], [Spread, FrameEnd], [FrameEnd; 2]]
-            .map(|t| total(t, rtt_ms, burst_len));
+        let all = [
+            [Spread; 2],
+            [FrameEnd, Spread],
+            [Spread, FrameEnd],
+            [FrameEnd; 2],
+        ]
+        .map(|t| total(t, rtt_ms, burst_len));
         // What a frame waits on average, beyond the way there.
         let wait = all.map(|t| t[0] / 24 - owd);
         println!("rtt {rtt_ms} burst {burst_len}: wait {wait:?} us, {all:?}");
         // (The first frames are late with both: no repairs before a report.)
-        assert!(wait[1] * 3 < wait[0] * 2 && wait[3] * 3 < wait[0] * 2, "{wait:?}");
+        assert!(
+            wait[1] * 3 < wait[0] * 2 && wait[3] * 3 < wait[0] * 2,
+            "{wait:?}"
+        );
         assert!(wait[2] <= wait[0] * 21 / 20, "{wait:?}");
         // Of 11,520 packets in ten seconds.
         let packets = 24 * 240 * 16;

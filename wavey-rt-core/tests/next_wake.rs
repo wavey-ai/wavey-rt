@@ -5,7 +5,7 @@
 
 use wavey_rt_core::path::PathPolicy;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
-use wavey_rt_core::{DeliveryMode, FecMode, Priority, Session, SessionConfig};
+use wavey_rt_core::{DeliveryMode, FecMode, Priority, RepairTiming, Session, SessionConfig};
 
 #[derive(Default)]
 struct Sent {
@@ -126,8 +126,14 @@ fn repairs_are_part_of_the_last_batch() {
         ] {
             for ppm in [20_000, 50_000, 100_000, 250_000, 400_000] {
                 // With 1 ms of latency every tail is closed in any mode.
-                for latency_us in [1_000, 120_000] {
+                for (latency_us, repair_timing) in [
+                    (1_000, RepairTiming::Spread),
+                    (120_000, RepairTiming::Spread),
+                    (1_000, RepairTiming::FrameEnd),
+                    (120_000, RepairTiming::FrameEnd),
+                ] {
                     let cfg = SessionConfig {
+                        repair_timing,
                         max_bw_bps,
                         pacer_quantum_us,
                         delivery_mode,

@@ -208,7 +208,9 @@ impl Session {
         }
         let again = self.frame_repair_end == end;
         if again {
-            let gap = now_us.saturating_sub(self.frame_repair_us).min(QUIET_MAX_US);
+            let gap = now_us
+                .saturating_sub(self.frame_repair_us)
+                .min(QUIET_MAX_US);
             self.frame_repair_gap_us = gap.max(self.frame_repair_gap_us * 7 / 8);
         }
         self.frame_repair_end = end;

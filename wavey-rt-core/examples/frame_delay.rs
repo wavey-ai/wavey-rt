@@ -29,7 +29,9 @@ use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{
     CommonHeader, FeedbackView, PacketType, RepairHeader, SourceHeader, COMMON_HDR_LEN,
 };
-use wavey_rt_core::{DeliveryMode, FecMode, FeedbackMode, Priority, RepairTiming, Session, SessionConfig};
+use wavey_rt_core::{
+    DeliveryMode, FecMode, FeedbackMode, Priority, RepairTiming, Session, SessionConfig,
+};
 
 const PAYLOAD: usize = 1_200;
 
@@ -176,8 +178,17 @@ fn run(c: &Case, seed: u64) -> Sum {
     cfg.fec_mode = c.fec;
     cfg.ring_slots = 4_096;
     cfg.feedback = c.feedback;
-    let prio = if c.mode == 2 { Priority::Audio } else { Priority::Ref };
-    let end = |repair_timing| Session::new(SessionConfig { repair_timing, ..cfg.clone() });
+    let prio = if c.mode == 2 {
+        Priority::Audio
+    } else {
+        Priority::Ref
+    };
+    let end = |repair_timing| {
+        Session::new(SessionConfig {
+            repair_timing,
+            ..cfg.clone()
+        })
+    };
     let (mut tx, mut rx) = (end(c.plan[0]), end(c.plan[1]));
     let mut link_free_us = 0.0f64;
     tx.seed_rtt_us(c.rtt_us);
@@ -186,8 +197,18 @@ fn run(c: &Case, seed: u64) -> Sum {
     let frame_us = 1_000_000 / c.fps;
     let total = (c.secs * c.fps) as usize;
     let end = total as u64 * frame_us + c.lat_us + 2 * c.rtt_us + 100_000;
-    let mut fwd = Loss { rng: Rng(seed ^ 0x1111), p: c.loss, burst: c.burst, bad: false };
-    let mut rev = Loss { rng: Rng(seed ^ 0x2222), p: c.loss, burst: c.burst, bad: false };
+    let mut fwd = Loss {
+        rng: Rng(seed ^ 0x1111),
+        p: c.loss,
+        burst: c.burst,
+        bad: false,
+    };
+    let mut rev = Loss {
+        rng: Rng(seed ^ 0x2222),
+        p: c.loss,
+        burst: c.burst,
+        bad: false,
+    };
     let mut wire: BinaryHeap<InFlight> = BinaryHeap::new();
     let mut order = 0u64;
     let mut frames = vec![Frame::default(); total];
@@ -204,7 +225,8 @@ fn run(c: &Case, seed: u64) -> Sum {
         while next < total && start + next as u64 * frame_us <= now {
             let units = bytes.chunks(PAYLOAD).enumerate();
             for (i, p) in units {
-                tx.send_unit(now, next as u32, i as u16, c.pkts as u16, prio, p).expect("room");
+                tx.send_unit(now, next as u32, i as u16, c.pkts as u16, prio, p)
+                    .expect("room");
             }
             frames[next].sent_us = now;
             next += 1;
@@ -220,11 +242,19 @@ fn run(c: &Case, seed: u64) -> Sum {
             by = match h.pkt_type {
                 PacketType::SourceData => {
                     let s = SourceHeader::decode_with_common(h, &p.data).unwrap();
-                    if s.is_retransmitted() { By::Resent } else { By::Original }
+                    if s.is_retransmitted() {
+                        By::Resent
+                    } else {
+                        By::Original
+                    }
                 }
                 PacketType::CodedRepair => {
                     let r = RepairHeader::decode_with_common(h, &p.data).unwrap();
-                    if r.is_reactive() { By::Reactive } else { By::OwnRepair }
+                    if r.is_reactive() {
+                        By::Reactive
+                    } else {
+                        By::OwnRepair
+                    }
                 }
                 _ => By::Timer,
             };
@@ -251,7 +281,9 @@ fn run(c: &Case, seed: u64) -> Sum {
                     let r = RepairHeader::decode_with_common(h, &buf[..n]).unwrap();
                     if !r.is_reactive() {
                         let last = r.win_base + u32::from(r.win_len) - 1;
-                        frames[(last / pkts) as usize].repairs.push(((last % pkts) as u16, lost));
+                        frames[(last / pkts) as usize]
+                            .repairs
+                            .push(((last % pkts) as u16, lost));
                     }
                 }
                 _ => {}
@@ -264,7 +296,12 @@ fn run(c: &Case, seed: u64) -> Sum {
             }
             if !lost {
                 order += 1;
-                wire.push(InFlight { at_us, order, to_rx: true, data: buf[..n].to_vec() });
+                wire.push(InFlight {
+                    at_us,
+                    order,
+                    to_rx: true,
+                    data: buf[..n].to_vec(),
+                });
             }
         }
         while let Some((_, n)) = rx.poll_transmit(now, &mut buf) {
@@ -280,7 +317,12 @@ fn run(c: &Case, seed: u64) -> Sum {
             }
             if !rev.lost() {
                 order += 1;
-                wire.push(InFlight { at_us: now + owd, order, to_rx: false, data: buf[..n].to_vec() });
+                wire.push(InFlight {
+                    at_us: now + owd,
+                    order,
+                    to_rx: false,
+                    data: buf[..n].to_vec(),
+                });
             }
         }
         let mut at = end + 1;
@@ -319,7 +361,11 @@ fn run(c: &Case, seed: u64) -> Sum {
         }
         sum.late += 1;
         let next_at = frames.get(i + 1).map_or(u64::MAX, |n| n.sent_us + owd);
-        let by = if f.by == By::OwnRepair && f.done_us >= next_at { By::NextFrame } else { f.by };
+        let by = if f.by == By::OwnRepair && f.done_us >= next_at {
+            By::NextFrame
+        } else {
+            f.by
+        };
         sum.by[by as usize] += 1;
         let here = f.repairs.iter().filter(|r| !r.1);
         if here.clone().count() >= f.lost.len() {
@@ -350,17 +396,25 @@ fn drain(rx: &mut Session, now: u64, by: By, c: &Case, frames: &mut [Frame]) {
 
 fn pct(v: &[u64], p: f64) -> f64 {
     let at = (v.len() as f64 * p) as usize;
-    v.get(at.min(v.len().saturating_sub(1))).copied().unwrap_or(0) as f64 / 1_000.0
+    v.get(at.min(v.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0) as f64
+        / 1_000.0
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |name: &str, def: &str| -> Vec<String> {
-        let hit = args.iter().find_map(|a| a.strip_prefix(name)?.strip_prefix('='));
+        let hit = args
+            .iter()
+            .find_map(|a| a.strip_prefix(name)?.strip_prefix('='));
         hit.unwrap_or(def).split(',').map(str::to_owned).collect()
     };
     let num = |name: &str, def: &str| -> Vec<f64> {
-        get(name, def).iter().map(|x| x.parse().unwrap_or_else(|_| panic!("{name}={x}"))).collect()
+        get(name, def)
+            .iter()
+            .map(|x| x.parse().unwrap_or_else(|_| panic!("{name}={x}")))
+            .collect()
     };
     let one = |name: &str, def: &str| num(name, def)[0] as u64;
     let (streams, why) = (one("streams", "64"), one("why", "0") != 0);
@@ -378,37 +432,37 @@ fn main() {
                         for &burst in &num("burst", "1") {
                             for &loss in &num("loss", "0,1,5,10") {
                                 for plan in get("plan", "spread") {
-                                let (a, b) = plan.split_once('/').unwrap_or((&plan, &plan));
-                                let c = Case {
-                                    plan: [timing(a), timing(b)],
-                                    link_mbps: num("link", "0")[0],
-                                    rtt_us: (rtt * 1_000.0) as u64,
-                                    loss: loss / 100.0,
-                                    burst,
-                                    pkts: pkts as usize,
-                                    fps: fps as u64,
-                                    lat_us: (lat * 1_000.0) as u64,
-                                    mode: match mode.as_str() {
-                                        "immediate" => 0,
-                                        "tsbpd" => 1,
-                                        "audio" => 2,
-                                        m => panic!("mode={m}"),
-                                    },
-                                    fec: match get("fec", "adaptive")[0].as_str() {
-                                        "off" => FecMode::Off,
-                                        _ => FecMode::Adaptive,
-                                    },
-                                    window: one("window", "48") as u16,
-                                    tick_us: one("tick", "0"),
-                                    secs: one("secs", "20"),
-                                    skip: (num("skip", "1")[0] * fps) as usize,
-                                    feedback: match get("feedback", "steady")[0].as_str() {
-                                        "on-change" => FeedbackMode::OnChange,
-                                        _ => FeedbackMode::Steady,
-                                    },
-                                };
-                                let label = format!("{mode} {fps}fps lat={lat} rtt={rtt} pkts={pkts} burst={burst} loss={loss} {plan}");
-                                line(&label, &c, streams, threads, why);
+                                    let (a, b) = plan.split_once('/').unwrap_or((&plan, &plan));
+                                    let c = Case {
+                                        plan: [timing(a), timing(b)],
+                                        link_mbps: num("link", "0")[0],
+                                        rtt_us: (rtt * 1_000.0) as u64,
+                                        loss: loss / 100.0,
+                                        burst,
+                                        pkts: pkts as usize,
+                                        fps: fps as u64,
+                                        lat_us: (lat * 1_000.0) as u64,
+                                        mode: match mode.as_str() {
+                                            "immediate" => 0,
+                                            "tsbpd" => 1,
+                                            "audio" => 2,
+                                            m => panic!("mode={m}"),
+                                        },
+                                        fec: match get("fec", "adaptive")[0].as_str() {
+                                            "off" => FecMode::Off,
+                                            _ => FecMode::Adaptive,
+                                        },
+                                        window: one("window", "48") as u16,
+                                        tick_us: one("tick", "0"),
+                                        secs: one("secs", "20"),
+                                        skip: (num("skip", "1")[0] * fps) as usize,
+                                        feedback: match get("feedback", "steady")[0].as_str() {
+                                            "on-change" => FeedbackMode::OnChange,
+                                            _ => FeedbackMode::Steady,
+                                        },
+                                    };
+                                    let label = format!("{mode} {fps}fps lat={lat} rtt={rtt} pkts={pkts} burst={burst} loss={loss} {plan}");
+                                    line(&label, &c, streams, threads, why);
                                 }
                             }
                         }
@@ -472,11 +526,18 @@ fn line(label: &str, c: &Case, streams: u64, threads: usize, why: bool) {
     );
     if why && t.late > 0 {
         let p = |n: usize| 100.0 * n as f64 / t.late as f64;
-        let by: Vec<String> = [By::OwnRepair, By::NextFrame, By::Resent, By::Reactive, By::Original, By::Timer]
-            .iter()
-            .filter(|b| t.by[**b as usize] > 0)
-            .map(|b| format!("{b:?} {:.1}%", p(t.by[*b as usize])))
-            .collect();
+        let by: Vec<String> = [
+            By::OwnRepair,
+            By::NextFrame,
+            By::Resent,
+            By::Reactive,
+            By::Original,
+            By::Timer,
+        ]
+        .iter()
+        .filter(|b| t.by[**b as usize] > 0)
+        .map(|b| format!("{b:?} {:.1}%", p(t.by[*b as usize])))
+        .collect();
         println!(
             "    late frames: {:.2} packets lost of each; enough repairs arrived but too early in {:.1}%; all lost behind the last repair that arrived in {:.1}%; asked for in {:.1}%, after p50={:.2} p95={:.2} ms; completed by {}",
             t.lost_in_late as f64 / t.late as f64, p(t.misplaced), p(t.behind),
