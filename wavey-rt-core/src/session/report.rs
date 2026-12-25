@@ -52,24 +52,41 @@ pub enum FeedbackMode {
     /// in reports costs more than sending media. Over a real network card
     /// between two machines, a server with 1,280 viewers of video needed 58 %
     /// fewer processor cycles, and one with 1,280 viewers of audio 23 to 29 %
-    /// fewer. A single viewer saves its sender 5 % at most.
+    /// fewer. With a single viewer there is little to save: some 0.1 % of a
+    /// processor, at most a third of what the process that sends needs.
     ///
     /// It is not a way to lower delay. On a server with processor time to
-    /// spare the median video frame came 0.02 to 0.04 ms later. It was 0.1
-    /// to 0.35 ms where one machine played both ends, for frames of two
-    /// packets to 32 to 512 viewers: with no reports in between, the server
-    /// falls idle after each frame and starts the next one slower. 16 steady
-    /// viewers among the others were enough to undo that. Where the server
-    /// is short of processor time, frames do come sooner, since few reports
-    /// arrive while it still sends: with 1,280 viewers of video on one
-    /// processor the last viewer had 95 of 100 frames within 4.7 ms instead
-    /// of 7.6 ms. The same goes for one machine that plays many viewers.
+    /// spare frames come a little later. Over that card the median video
+    /// frame came 0.02 to 0.04 ms later, and with 128 viewers the last
+    /// viewer's 95th percentile moved no more than that. Where one machine
+    /// played both ends, for frames of two packets to 32 to 512 viewers, the
+    /// median came 0.1 to 0.35 ms later and the last viewer's 95th percentile
+    /// 0.2 to 0.9 ms (with 128 viewers from 0.8 to 1.5 ms): with no reports
+    /// in between, the server falls idle after each frame and starts the next
+    /// one slower. 16 steady viewers among the others were enough to undo
+    /// both. Where the server is short of processor time, frames do come
+    /// sooner, since few reports arrive while it still sends: with 1,280
+    /// viewers of video on one processor the last viewer had 95 of 100 frames
+    /// within 4.7 ms instead of 7.6 ms. The same goes for one machine that
+    /// plays many viewers.
     ///
     /// A lost report is not made up for 10 ms later. The next frame's does
     /// that, or the sender repeats its newest packet after a round trip and
-    /// some 14 ms, which is answered with a report: one datagram more for
-    /// each lost report, at worst. The sender measures the round trip once a
-    /// frame.
+    /// some 14 ms, which is answered at once: one datagram more for a report
+    /// lost, or two if the latency is less than some three round trips. Slow
+    /// streams with a lossy way back feel it most. At 10 frames a second and
+    /// 20 % of the reports lost, a server sent 4 % of its packets again
+    /// instead of 0.7 %, and the mode saved it next to nothing; with 5 % lost
+    /// it was 0.8 % instead of none, and a fifth of the processor time saved.
+    /// The sender measures the round trip once a frame.
+    ///
+    /// A sender that is held up by its window gets less through if its ring
+    /// ([`SessionConfig::ring_slots`]) is small, as the report that opens the
+    /// window leaves up to 5 ms later: a fifth less with 64 slots and round
+    /// trips of 8 to 20 ms, 2 % with 1,024. The presets have 4,096 or more
+    /// and lose nothing.
+    ///
+    /// [`SessionConfig::ring_slots`]: super::SessionConfig::ring_slots
     OnChange,
 }
 
