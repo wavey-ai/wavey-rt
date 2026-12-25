@@ -1,0 +1,20 @@
+# Not a member of the main workspace: `loom` and what it needs stay out of its
+# lock file and its builds.
+[package]
+name = "wavey-rt-model-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Runs wavey-rt's hand-off code through every interleaving (loom)"
+
+[workspace]
+
+[dependencies]
+loom = "0.7.3"
+
+[features]
+# See `sync::atomic` in src/lib.rs.
+every-order = []
+
+[profile.dev]
+opt-level = 3

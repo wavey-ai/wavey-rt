@@ -37,10 +37,12 @@
 //!   matter; or
 //! * the I/O thread's second look finds the item and it does not block.
 //!
-//! The queue only has to be linearizable: an item whose push has returned is
-//! found by a later look. A push that is still in progress when the I/O
-//! thread looks belongs to a producer that has not reached its fence yet; it
-//! will run `notify` afterwards and falls under the first case.
+//! A push that is still in progress when the I/O thread looks belongs to a
+//! producer that has not reached its fence yet; it will run `notify`
+//! afterwards and falls under the first case. That covers the items such a
+//! push hides as well ([`wavey_rt_mio::queue`]: finished ones behind an
+//! unfinished one are not found by a look): they come into view with the
+//! push that hid them, and the thread is told of that one.
 //!
 //! Only one producer per sleep can turn `sleeping` from true to false (it is
 //! a swap), so a sleep costs at most one waker write. A producer that finds
@@ -54,7 +56,9 @@
 
 use mio::Waker;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::sync::Arc;
+use wavey_rt_mio::queue;
 
 /// Keeps a value on cache lines of its own (two lines: adjacent-line
 /// prefetchers pull the neighbour in as well).
@@ -101,6 +105,22 @@ impl WakeGate {
         }
     }
 
+    /// Producer side: puts `item` into the I/O thread's queue and tells the
+    /// thread. `Ok(false)`: the thread ended just now. It may not have seen
+    /// the item, which then lies in the queue for good, so nobody must wait
+    /// for an answer to it. An `item` that was refused comes back.
+    #[inline]
+    pub(crate) fn send<T>(
+        &self,
+        queue: &queue::Sender<T>,
+        item: T,
+    ) -> Result<bool, TrySendError<T>> {
+        queue.try_send(item)?;
+        // (With the fence that `is_closed` asks for.)
+        self.notify();
+        Ok(!queue.is_closed())
+    }
+
     /// Wakes the I/O thread whatever its state (shutdown).
     pub(crate) fn wake_now(&self) {
         let _ = self.waker.wake();
@@ -130,7 +150,7 @@ impl WakeGate {
 mod tests {
     use super::*;
     use mio::{Events, Poll, Token};
-    use std::sync::mpsc::sync_channel;
+    use std::sync::mpsc::TrySendError;
     use std::time::{Duration, Instant};
 
     /// Eight producers, 10,000 items, a consumer that parks with no timeout
@@ -141,12 +161,12 @@ mod tests {
     #[test]
     fn no_wake_up_is_lost_under_contention_and_sleeps_cost_one_wake_each() {
         const PRODUCERS: u64 = 8;
-        const PER: u64 = 1_250;
+        const PER: u64 = if cfg!(miri) { 40 } else { 1_250 };
         let mut poll = Poll::new().unwrap();
         let gate = Arc::new(WakeGate::new(Arc::new(
             Waker::new(poll.registry(), Token(0)).unwrap(),
         )));
-        let (tx, rx) = sync_channel::<(u64, Instant)>(64);
+        let (tx, mut rx) = wavey_rt_mio::queue::bounded::<(u64, Instant)>(64);
         let mut handles = Vec::new();
         for p in 0..PRODUCERS {
             let (tx, gate) = (tx.clone(), gate.clone());
@@ -157,7 +177,7 @@ mod tests {
                     loop {
                         match tx.try_send(item) {
                             Ok(()) => break,
-                            Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                            Err(TrySendError::Full(back)) => {
                                 item = back;
                                 std::thread::yield_now();
                             }
@@ -192,12 +212,12 @@ mod tests {
                 worst = worst.max(at.elapsed());
                 got += 1;
             };
-            while let Ok(item) = rx.try_recv() {
+            while let Some(item) = rx.try_recv() {
                 take(item);
             }
             gate.arm();
             arms += 1;
-            if let Ok(item) = rx.try_recv() {
+            if let Some(item) = rx.try_recv() {
                 gate.disarm();
                 take(item);
                 continue;
@@ -225,7 +245,10 @@ mod tests {
             "{} waker writes for {arms} sleeps",
             gate.wakes()
         );
-        assert!(parks > 0, "the consumer never slept: the test did not test");
+        assert!(
+            parks > 0 || cfg!(miri),
+            "the consumer never slept: the test did not test"
+        );
         assert!(
             worst < Duration::from_secs(5),
             "an item waited {worst:?}"

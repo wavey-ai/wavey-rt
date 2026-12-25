@@ -7,6 +7,15 @@
 //! a shard through a bounded command queue and never share session state
 //! with it:
 //!
+//! * a shard never waits for an application thread: a command whose sender
+//!   was stopped half-way through handing it over is not there yet, and it
+//!   and those behind it are taken when the sender has finished. Nor does
+//!   it free the application's payloads (with many allocators that is to
+//!   wait for a thread stopped inside its own `malloc`), whatever their
+//!   size and however many are under way: the application side does, in a
+//!   later send or in [`Runtime::free_sent_payloads`]. The exception, more
+//!   than 128 threads inside a send to one shard at the same instant, is
+//!   counted in [`RuntimeStats::unkept_payloads`];
 //! * a send costs one queue push; the shard's poll waker is written only
 //!   when the shard is actually asleep (at most one system call per sleep,
 //!   however many threads send);
@@ -56,8 +65,10 @@
 pub mod affinity;
 mod budget;
 pub mod client;
+mod lent;
 mod mailbox;
 pub mod mesh;
+mod returns;
 mod stats_cell;
 mod sync;
 mod tasks;
@@ -75,25 +86,24 @@ pub use wavey_rt_mio::{
 
 use budget::{Budget, MAX_BROADCASTS, MAX_QUEUED_BYTES};
 use client::CloseGate;
-use mailbox::{answer, Asked, Mailbox, Refused};
+use lent::Lent;
+use mailbox::{answer, Asked, Asker, Mailbox, Refused};
 use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{
-    mpsc::{channel, sync_channel, Receiver as MpscReceiver, Sender as MpscSender, SyncSender},
-    Arc,
-};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::TrySendError;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{self, Context, Wake, Waker as TaskWaker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use sync::MAX_COMMANDS;
 use tasks::{Admission, TaskGate};
 use wake::{CachePadded, WakeGate};
-use wavey_rt_mio::{HandshakeWorker, ShardGroup, Waiter, MAX_SHARDS};
+use wavey_rt_mio::{queue, HandshakeWorker, ShardGroup, Waiter, MAX_SHARDS};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -251,6 +261,11 @@ pub struct RuntimeStats {
     /// Broadcasts dropped whole because they waited longer than
     /// [`RuntimeConfig::broadcast_max_wait`] to start, once per shard.
     pub dropped_broadcasts: u64,
+    /// Payloads that the shard has to free, because more than 128 threads
+    /// were inside a send to it at the same instant. With many allocators
+    /// it may then wait for the thread that allocated the payload; all
+    /// others are freed by the application side.
+    pub unkept_payloads: u64,
 }
 
 /// Written by application threads; the shard gives back what it has
@@ -296,7 +311,7 @@ struct ShardShared {
     room: Arc<TaskGate>,
     stop: AtomicBool,
     /// Sessions were given up before anybody learned their id
-    /// (`NewSession`). Next to `stop`, which the shard reads every pass.
+    /// ([`Claim`]). Next to `stop`, which the shard reads every pass.
     orphans: AtomicBool,
     counters: CachePadded<Counters>,
     io: CachePadded<IoCounters>,
@@ -307,40 +322,120 @@ enum Query {
     Engine,
 }
 
+/// Everything in it is plain memory, or goes back to where it came from: what
+/// one side allocated the other never frees (see [`lent`]).
 enum Answer {
-    Added(io::Result<NewSession>),
+    /// With the box that the configuration came in, only to be dropped.
+    Added(Result<u32, NotAdded>, #[allow(dead_code)] Box<SessionConfig>),
     Session(Option<SessionStats>),
-    Engine(Box<EngineStats>),
+    Engine(EngineStats),
 }
 
-/// A session just created, on its way to whoever asked for it. If it gets
-/// lost on the way (the future that asked was dropped) it is removed again:
-/// nobody would know its id, or, if the caller chose the id, nobody was told
-/// that the session exists. An id names one session of a shard
-/// ([`Shard::add`]), so removing by id removes this one.
-struct NewSession {
-    conn_id: u32,
-    shared: Arc<ShardShared>,
-    /// `None` once claimed. An unbounded queue, so that the drop blocks
-    /// neither a task nor, if it happens there, the shard.
-    orphans: Option<MpscSender<u32>>,
+enum NotAdded {
+    InUse(u32),
+    WrongShard(ShardMismatch),
+    /// Whoever asked has gone.
+    GivenUp,
 }
 
-impl NewSession {
-    fn claim(mut self) -> u32 {
-        self.orphans = None;
-        self.conn_id
+impl From<NotAdded> for io::Error {
+    fn from(why: NotAdded) -> Self {
+        match why {
+            NotAdded::InUse(id) => Self::new(
+                io::ErrorKind::AlreadyExists,
+                format!("connection id {id} is in use"),
+            ),
+            NotAdded::WrongShard(mismatch) => Self::new(io::ErrorKind::InvalidInput, mismatch),
+            NotAdded::GivenUp => Self::new(io::ErrorKind::Interrupted, "given up"),
+        }
     }
 }
 
-impl Drop for NewSession {
-    fn drop(&mut self) {
-        if let Some(orphans) = self.orphans.take() {
-            if orphans.send(self.conn_id).is_ok() {
-                self.shared.orphans.store(true, Ordering::SeqCst);
-                self.shared.gate.notify();
-            }
+/// Whether whoever asked for a session has learned its id. If the future that
+/// asked is dropped before that, the session is removed again: nobody would
+/// know its id, or, if the caller chose the id, nobody was told that the
+/// session exists. An id names one session of a shard ([`Shard::add`]), so
+/// removing by id removes this one.
+#[derive(Default)]
+struct Claim(AtomicU8);
+
+impl Claim {
+    const OPEN: u8 = 0;
+    const MADE: u8 = 1;
+    const GIVEN_UP: u8 = 2;
+
+    /// For the asking side: `to` unless settled already. True if it changed.
+    fn settle(&self, to: u8) -> bool {
+        self.0
+            .compare_exchange(Self::OPEN, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn state(&self) -> u8 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The memory of a question that the shard also has a hand on.
+struct Asking {
+    asker: Asker<Answer>,
+    /// For a question for a new session.
+    claim: Option<Arc<Claim>>,
+}
+
+impl Asking {
+    /// The shard's hand is gone.
+    fn settled(&self) -> bool {
+        self.asker.settled() && self.claim.as_ref().is_none_or(|c| Arc::strong_count(c) == 1)
+    }
+}
+
+/// A question to a shard, as long as somebody waits for the answer.
+struct Question<'a> {
+    shard: &'a ShardHandle,
+    /// Taken out when it is dropped.
+    asking: Option<Asking>,
+}
+
+impl Question<'_> {
+    fn asking(&self) -> &Asking {
+        self.asking.as_ref().expect("taken only by drop")
+    }
+
+    /// Blocks for the answer; `None`: the shard stopped.
+    fn wait(&self) -> Option<Answer> {
+        self.asking().asker.wait(None).ok()
+    }
+
+    async fn answer(&self) -> Option<Answer> {
+        self.asking().asker.answer().await
+    }
+
+    /// The answer to `AddSession` (`None`: the shard stopped).
+    fn added(&self, answer: Option<Answer>) -> io::Result<u32> {
+        let Some(Answer::Added(added, _)) = answer else {
+            return Err(stopped());
+        };
+        let id = added?;
+        if let Some(claim) = &self.asking().claim {
+            claim.settle(Claim::MADE);
         }
+        Ok(id)
+    }
+}
+
+impl Drop for Question<'_> {
+    fn drop(&mut self) {
+        let Some(asking) = self.asking.take() else {
+            return;
+        };
+        asking.asker.abandon();
+        if asking.claim.as_ref().is_some_and(|c| c.settle(Claim::GIVEN_UP)) {
+            let shared = &self.shard.shared;
+            shared.orphans.store(true, Ordering::SeqCst);
+            shared.gate.notify();
+        }
+        self.shard.settle(asking);
     }
 }
 
@@ -349,18 +444,21 @@ enum ShardCmd {
         peer: SocketAddr,
         cfg: Box<SessionConfig>,
         conn_id: Option<u32>,
+        claim: Arc<Claim>,
         reply: Asked<Answer>,
     },
     SendFrame {
         conn_id: u32,
         frame_id: u32,
         priority: Priority,
-        payload: Vec<u8>,
+        payload: SharedPayload,
+        /// Memory the payload occupies, for the byte budget.
+        bytes: usize,
     },
     BroadcastFrame {
         frame_id: u32,
         priority: Priority,
-        payload: Arc<[u8]>,
+        payload: SharedPayload,
         /// When the application handed the frame over.
         submitted: Instant,
     },
@@ -371,22 +469,46 @@ enum ShardCmd {
 }
 
 impl ShardCmd {
+    /// `lent` is that of the shard the frame is for.
+    fn frame(
+        lent: &Lent,
+        conn_id: u32,
+        frame_id: u32,
+        priority: Priority,
+        payload: Vec<u8>,
+    ) -> Self {
+        Self::SendFrame {
+            conn_id,
+            frame_id,
+            priority,
+            bytes: payload.capacity(),
+            payload: lent.share(payload),
+        }
+    }
+
     fn bytes(&self) -> usize {
         match self {
             Self::AddSession { .. } | Self::Query { .. } => 0,
-            Self::SendFrame { payload, .. } => payload.capacity(),
+            Self::SendFrame { bytes, .. } => *bytes,
             Self::BroadcastFrame { payload, .. } => payload.len(),
         }
     }
 }
 
 struct ShardHandle {
-    cmds: SyncSender<ShardCmd>,
+    cmds: queue::Sender<ShardCmd>,
     shared: Arc<ShardShared>,
+    /// Payloads that the shard may still be using.
+    lent: Lent,
+    /// The same for questions: those nobody waits for any more. For
+    /// application threads only.
+    unsettled: Mutex<VecDeque<Asking>>,
     broadcast_backlog: usize,
     local_addr: SocketAddr,
     tuning: SocketTuning,
-    thread: Option<JoinHandle<()>>,
+    /// Returns everything the thread owned, for whoever joins it to drop:
+    /// that takes locks and frees memory of application threads.
+    thread: Option<JoinHandle<Shard>>,
 }
 
 impl ShardHandle {
@@ -417,13 +539,18 @@ impl ShardHandle {
         self.shared.counters.budget.reserve(cmd.bytes(), broadcasts)
     }
 
-    /// Puts a command into the queue. The reservation came with a slot
-    /// there, so `send` does not wait; it fails when the shard has ended.
+    /// Puts a command into the queue; fails when the shard has ended.
     #[inline]
-    fn push(&self, cmd: ShardCmd) -> io::Result<()> {
-        self.cmds.send(cmd).map_err(|_| stopped())?;
-        self.shared.gate.notify();
-        Ok(())
+    fn push(&self, mut cmd: ShardCmd) -> io::Result<()> {
+        loop {
+            cmd = match self.shared.gate.send(&self.cmds, cmd) {
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(TrySendError::Disconnected(_)) => return Err(stopped()),
+                // Not expected: the reservation came with a slot.
+                Err(TrySendError::Full(cmd)) => cmd,
+            };
+            thread::yield_now();
+        }
     }
 
     /// Moves the command into the queue if there is room for it. `None`:
@@ -452,10 +579,58 @@ impl ShardHandle {
             None => block_on(Admission::new(&self.shared.room, || self.offer(&mut cmd))),
         }
     }
+
+    /// A question, and the end of it that goes to the shard.
+    fn question(&self, claim: Option<Arc<Claim>>) -> (Asked<Answer>, Question<'_>) {
+        let (reply, asker) = answer();
+        let asking = Some(Asking { asker, claim });
+        let question = Question {
+            shard: self,
+            asking,
+        };
+        (reply, question)
+    }
+
+    fn ask_for_session(
+        &self,
+        peer: SocketAddr,
+        cfg: SessionConfig,
+        conn_id: Option<u32>,
+    ) -> (ShardCmd, Question<'_>) {
+        let claim = Arc::<Claim>::default();
+        let (reply, question) = self.question(Some(Arc::clone(&claim)));
+        let cmd = ShardCmd::AddSession {
+            peer,
+            cfg: Box::new(cfg),
+            conn_id,
+            claim,
+            reply,
+        };
+        (cmd, question)
+    }
+
+    /// Frees the memory of a question, once the shard's hand on it is gone:
+    /// now, or with one of the next questions. (Of those left behind two are
+    /// looked at, so they get fewer however many tasks ask.)
+    fn settle(&self, asking: Asking) {
+        let asking = Some(asking).filter(|a| !a.settled());
+        let mut unsettled = self.unsettled.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut old = [const { None }; 2];
+        for old in &mut old {
+            *old = unsettled.pop_front();
+            if old.as_ref().is_some_and(|a| !a.settled()) {
+                unsettled.extend(old.take());
+            }
+        }
+        unsettled.extend(asking);
+        // `old` is freed after the lock.
+        drop(unsettled);
+    }
 }
 
 /// Runs `fut` on this thread, which is parked while it waits (as the
-/// standard library's channels park it).
+/// standard library's channels park it). `fut` must take its waker with it
+/// when it goes.
 fn block_on<F: Future>(fut: F) -> F::Output {
     struct Unpark(thread::Thread);
     impl Wake for Unpark {
@@ -464,14 +639,22 @@ fn block_on<F: Future>(fut: F) -> F::Output {
         }
     }
     let mut fut = pin!(fut);
-    let waker = TaskWaker::from(Arc::new(Unpark(thread::current())));
+    let unpark = Arc::new(Unpark(thread::current()));
+    let waker = TaskWaker::from(Arc::clone(&unpark));
     let mut cx = Context::from_waker(&waker);
-    loop {
+    let out = loop {
         if let task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return out;
+            break out;
         }
         thread::park();
+    };
+    drop(waker);
+    // The I/O thread that woke this one is about to let go of its handle.
+    // The last one out frees the memory, and that is to be this thread.
+    while Arc::strong_count(&unpark) != 1 {
+        thread::yield_now();
     }
+    out
 }
 
 fn stopped() -> io::Error {
@@ -550,7 +733,7 @@ impl Runtime {
                             let pinned = affinity::pin_current_thread(core).unwrap_or(false);
                             shard.shared.io.pinned.store(pinned, Ordering::Relaxed);
                         }
-                        shard_loop(shard);
+                        shard_loop(shard)
                     })?,
             );
             rt.shards.push(handle);
@@ -654,14 +837,9 @@ impl Runtime {
         cfg: SessionConfig,
         conn_id: Option<u32>,
     ) -> io::Result<u32> {
-        let (reply, asker) = answer();
-        self.shards[shard].control(ShardCmd::AddSession {
-            peer,
-            cfg: Box::new(cfg),
-            conn_id,
-            reply,
-        })?;
-        added(asker.wait(None).ok())
+        let (cmd, question) = self.shards[shard].ask_for_session(peer, cfg, conn_id);
+        self.shards[shard].control(cmd)?;
+        question.added(question.wait())
     }
 
     async fn add_on_async(
@@ -671,16 +849,9 @@ impl Runtime {
         cfg: SessionConfig,
         conn_id: Option<u32>,
     ) -> io::Result<u32> {
-        let (reply, asker) = answer();
-        self.shards[shard]
-            .admit(ShardCmd::AddSession {
-                peer,
-                cfg: Box::new(cfg),
-                conn_id,
-                reply,
-            })
-            .await?;
-        added(asker.answer().await)
+        let (cmd, question) = self.shards[shard].ask_for_session(peer, cfg, conn_id);
+        self.shards[shard].admit(cmd).await?;
+        question.added(question.answer().await)
     }
 
     /// [`try_add_session`](Self::try_add_session) for a task to await.
@@ -737,8 +908,10 @@ impl Runtime {
     /// Returns false if the shard queue rejected this request. The session
     /// can still reject an accepted frame later. See rejected_frames().
     ///
-    /// Never blocks and copies nothing: the `Vec` moves to the shard, whose
-    /// session sends from it in place.
+    /// Never blocks and copies nothing: the `Vec` goes to the shard, whose
+    /// session sends from it in place. A later send to the same shard frees
+    /// it, [`free_sent_payloads`](Self::free_sent_payloads) or the end of
+    /// the runtime.
     pub fn try_send_frame(
         &self,
         shard_idx: usize,
@@ -747,12 +920,14 @@ impl Runtime {
         priority: Priority,
         payload: Vec<u8>,
     ) -> bool {
-        self.shards[shard_idx % self.shards.len()].enqueue(ShardCmd::SendFrame {
+        let shard = &self.shards[shard_idx % self.shards.len()];
+        shard.enqueue(ShardCmd::frame(
+            &shard.lent,
             conn_id,
             frame_id,
             priority,
             payload,
-        })
+        ))
     }
 
     /// Hands a frame to its shard, waiting while the shard's queue or byte
@@ -790,17 +965,15 @@ impl Runtime {
                 "frame larger than the shard's command budget",
             ));
         }
-        self.shards[shard_idx % self.shards.len()]
-            .admit(ShardCmd::SendFrame {
-                conn_id,
-                frame_id,
-                priority,
-                payload,
-            })
+        let shard = &self.shards[shard_idx % self.shards.len()];
+        let lent = &shard.lent;
+        shard
+            .admit(ShardCmd::frame(lent, conn_id, frame_id, priority, payload))
             .await
     }
 
-    /// Broadcast to all shards. Use try_broadcast_frame to check admission.
+    /// Broadcast to all shards. Use try_broadcast_frame to check admission,
+    /// and for how long `payload` stays shared.
     pub fn broadcast_frame(&self, frame_id: u32, priority: Priority, payload: Arc<[u8]>) {
         self.try_broadcast_frame(frame_id, priority, payload);
     }
@@ -821,6 +994,11 @@ impl Runtime {
     /// by a shard that could not start it in time
     /// ([`RuntimeConfig::broadcast_max_wait`],
     /// [`RuntimeStats::dropped_broadcasts`]).
+    ///
+    /// The runtime holds on to `payload` for longer than it needs it: until
+    /// a later send to each shard. To use the buffer again when all have
+    /// finished with it (`Arc::get_mut`, or a strong count of 1), call
+    /// [`free_sent_payloads`](Self::free_sent_payloads) before looking.
     pub fn try_broadcast_frame(
         &self,
         frame_id: u32,
@@ -834,11 +1012,22 @@ impl Runtime {
                 s.enqueue(ShardCmd::BroadcastFrame {
                     frame_id,
                     priority,
-                    payload: Arc::clone(&payload),
+                    payload: s.lent.share_arc(Arc::clone(&payload)),
                     submitted,
                 })
             })
             .count()
+    }
+
+    /// Lets go of all payloads that the shards have finished with, and
+    /// returns how many handles that were (a broadcast has one per shard).
+    ///
+    /// A send does this for two or a few of them, so an application that
+    /// goes on sending has no need of it. One that pauses can free with it
+    /// what was still under way at its last send. Never blocks; it looks at
+    /// every payload under way, so it is not for every send.
+    pub fn free_sent_payloads(&self) -> usize {
+        self.shards.iter().map(|s| s.lent.collect()).sum()
     }
 
     /// The next connection a listening runtime accepted, as
@@ -897,6 +1086,7 @@ impl Runtime {
             out.expired_sessions += io.expired_sessions.load(Ordering::Relaxed);
             out.pinned_shards += u64::from(io.pinned.load(Ordering::Relaxed));
             out.rejected_commands += s.shared.counters.rejected_commands.load(Ordering::Relaxed);
+            out.unkept_payloads += s.lent.unkept();
         }
         out
     }
@@ -929,7 +1119,7 @@ impl Runtime {
     /// datagrams forwarded between shards). Waits for the shard to answer.
     pub fn engine_stats(&self, shard_idx: usize) -> Option<EngineStats> {
         match self.query(shard_idx, Query::Engine)? {
-            Answer::Engine(stats) => Some(*stats),
+            Answer::Engine(stats) => Some(stats),
             _ => None,
         }
     }
@@ -937,41 +1127,28 @@ impl Runtime {
     /// [`engine_stats`](Self::engine_stats) for a task to await.
     pub async fn engine_stats_async(&self, shard_idx: usize) -> Option<EngineStats> {
         match self.query_async(shard_idx, Query::Engine).await? {
-            Answer::Engine(stats) => Some(*stats),
+            Answer::Engine(stats) => Some(stats),
             _ => None,
         }
     }
 
     fn query(&self, shard_idx: usize, what: Query) -> Option<Answer> {
-        let (reply, asker) = answer();
-        self.shards
-            .get(shard_idx)?
-            .control(ShardCmd::Query { what, reply })
-            .ok()?;
-        asker.wait(None).ok()
+        let shard = self.shards.get(shard_idx)?;
+        let (reply, question) = shard.question(None);
+        shard.control(ShardCmd::Query { what, reply }).ok()?;
+        question.wait()
     }
 
     async fn query_async(&self, shard_idx: usize, what: Query) -> Option<Answer> {
-        let (reply, asker) = answer();
-        self.shards
-            .get(shard_idx)?
-            .admit(ShardCmd::Query { what, reply })
-            .await
-            .ok()?;
-        asker.answer().await
+        let shard = self.shards.get(shard_idx)?;
+        let (reply, question) = shard.question(None);
+        shard.admit(ShardCmd::Query { what, reply }).await.ok()?;
+        question.answer().await
     }
 
     /// Stop all shards and join their threads.
     pub fn shutdown(self) {
         drop(self);
-    }
-}
-
-/// The answer to `AddSession` (`None`: the shard stopped).
-fn added(answer: Option<Answer>) -> io::Result<u32> {
-    match answer {
-        Some(Answer::Added(added)) => added.map(NewSession::claim),
-        _ => Err(stopped()),
     }
 }
 
@@ -1035,7 +1212,7 @@ struct Shard {
     poll: Poll,
     waiter: Waiter,
     engine: Engine,
-    cmds: MpscReceiver<ShardCmd>,
+    cmds: queue::Receiver<ShardCmd>,
     /// A command taken by the look at the queue that precedes a sleep.
     stash: Option<ShardCmd>,
     shared: Arc<ShardShared>,
@@ -1068,9 +1245,8 @@ struct Shard {
     places: usize,
     /// Answers whose asker was inside the lock when they were ready.
     unanswered: Vec<(Asked<Answer>, Answer)>,
-    /// Sessions nobody learned the id of (see `NewSession`).
-    orphans: MpscReceiver<u32>,
-    orphans_tx: MpscSender<u32>,
+    /// New sessions whose id is on its way to whoever asked (see [`Claim`]).
+    unclaimed: VecDeque<(u32, Arc<Claim>)>,
     /// Test seam: answers for the next calls of `send_blocked`, in place
     /// of the engine's (a loopback socket never refuses a datagram).
     #[cfg(test)]
@@ -1087,12 +1263,14 @@ struct Shard {
 /// The loop of a shard thread: a pass ([`Shard::turn`]), then a sleep
 /// ([`Shard::wait`], the only place that blocks). These two calls are all
 /// there is to the loop: an engine with its own wait (io_uring) replaces
-/// `service` in `turn` and the poll in `wait`.
-fn shard_loop(mut shard: Shard) {
+/// `service` in `turn` and the poll in `wait`. What the thread owned is for
+/// the thread that joins it to drop.
+fn shard_loop(mut shard: Shard) -> Shard {
     while !shard.shared.stop.load(Ordering::Acquire) {
         let timeout = shard.turn();
         shard.wait(timeout);
     }
+    shard
 }
 
 impl Shard {
@@ -1122,8 +1300,7 @@ impl Shard {
         let tuning = engine.socket_tuning();
         check_socket_tuning("runtime shard", &tuning);
 
-        let (cmds, rx) = sync_channel(MAX_COMMANDS);
-        let (orphans_tx, orphans) = channel();
+        let (cmds, rx) = queue::bounded(MAX_COMMANDS);
         let shared = Arc::new(ShardShared {
             gate: WakeGate::new(waker),
             room: Arc::new(TaskGate::new()),
@@ -1151,8 +1328,7 @@ impl Shard {
             unreported: VecDeque::new(),
             places: 0,
             unanswered: Vec::new(),
-            orphans,
-            orphans_tx,
+            unclaimed: VecDeque::new(),
             #[cfg(test)]
             blocked_script: VecDeque::new(),
             #[cfg(test)]
@@ -1162,6 +1338,8 @@ impl Shard {
         let handle = ShardHandle {
             cmds,
             shared,
+            lent: Lent::default(),
+            unsettled: Mutex::default(),
             broadcast_backlog: config.broadcast_backlog.clamp(1, MAX_BROADCASTS),
             local_addr,
             tuning,
@@ -1246,7 +1424,7 @@ impl Shard {
             self.shared.gate.arm();
             IoCounters::bump(&self.shared.io.parks, 1);
             if self.stash.is_none() {
-                self.stash = self.cmds.try_recv().ok();
+                self.stash = self.cmds.try_recv();
             }
             if self.stash.is_none() && !self.shared.orphans.load(Ordering::SeqCst) {
                 let _ = self.waiter.wait(&mut self.poll, timeout);
@@ -1266,7 +1444,7 @@ impl Shard {
         self.answer_again();
         let mut taken = 0;
         while taken < COMMANDS_PER_TURN {
-            let Some(cmd) = self.stash.take().or_else(|| self.cmds.try_recv().ok()) else {
+            let Some(cmd) = self.stash.take().or_else(|| self.cmds.try_recv()) else {
                 break;
             };
             taken += 1;
@@ -1291,31 +1469,32 @@ impl Shard {
                 peer,
                 cfg,
                 conn_id,
+                claim,
                 reply,
             } => {
-                if reply.is_abandoned() {
-                    return;
-                }
-                let added = self.add(peer, *cfg, conn_id);
-                self.answer(reply, Answer::Added(added));
+                let added = match claim.state() {
+                    Claim::GIVEN_UP => Err(NotAdded::GivenUp),
+                    _ => self.add(peer, &cfg, conn_id, claim),
+                };
+                self.answer(reply, Answer::Added(added, cfg));
             }
             ShardCmd::SendFrame {
                 conn_id,
                 frame_id,
                 priority,
                 payload,
+                bytes: _,
             } => {
                 if !self.broadcasts.is_empty() {
                     self.catch_up(conn_id, now);
                 }
                 let queued = if payload.len() >= SHARE_MIN_BYTES {
-                    // The Vec moves into the handle: no copy here either.
-                    let shared = SharedPayload::from_vec(payload);
+                    // The application's own buffer: no copy here either.
                     self.engine
-                        .send_frame_shared(now, conn_id, frame_id, priority, &shared)
+                        .send_frame_shared(now, conn_id, frame_id, priority, &payload)
                 } else {
                     self.engine
-                        .send_frame(now, conn_id, frame_id, priority, &payload)
+                        .send_frame(now, conn_id, frame_id, priority, payload.as_slice())
                 };
                 if queued.is_none() {
                     IoCounters::bump(&self.shared.io.rejected_frames, 1);
@@ -1335,7 +1514,7 @@ impl Shard {
                         seq: self.next_seq,
                         frame_id,
                         priority,
-                        payload: SharedPayload::from_arc(payload),
+                        payload,
                         cursor: 0,
                         end: self.sessions.len(),
                         bytes,
@@ -1347,7 +1526,7 @@ impl Shard {
             ShardCmd::Query { what, reply } => {
                 let value = match what {
                     Query::Session(conn_id) => Answer::Session(self.engine.stats(conn_id)),
-                    Query::Engine => Answer::Engine(Box::new(self.engine.io_stats())),
+                    Query::Engine => Answer::Engine(self.engine.io_stats()),
                 };
                 self.answer(reply, value);
             }
@@ -1374,32 +1553,33 @@ impl Shard {
     fn add(
         &mut self,
         peer: SocketAddr,
-        cfg: SessionConfig,
+        cfg: &SessionConfig,
         conn_id: Option<u32>,
-    ) -> io::Result<NewSession> {
+        claim: Arc<Claim>,
+    ) -> Result<u32, NotAdded> {
         if let Some(id) = conn_id {
             // A retry after a timeout: the session made for the future that
-            // was dropped has this id and goes first. It may still be on its
-            // way back, or in an answer nobody waits for any more.
-            self.answer_again();
+            // was dropped has this id and goes first.
             self.remove_orphans();
             if self.engine.latency_us(id).is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("connection id {id} is in use"),
-                ));
+                return Err(NotAdded::InUse(id));
             }
         }
         let conn_id = self
             .engine
-            .try_add_session(peer, cfg, conn_id)
-            .map_err(|mismatch| io::Error::new(io::ErrorKind::InvalidInput, mismatch))?;
+            .try_add_session(peer, cfg.clone(), conn_id)
+            .map_err(NotAdded::WrongShard)?;
         self.adopt(conn_id);
-        Ok(NewSession {
-            conn_id,
-            shared: Arc::clone(&self.shared),
-            orphans: Some(self.orphans_tx.clone()),
-        })
+        // Forgets those that have been claimed: two looks for each new one,
+        // so the list is as long as there are sessions on their way.
+        for _ in 0..2 {
+            match self.unclaimed.pop_front() {
+                Some(old) if old.1.state() != Claim::MADE => self.unclaimed.push_back(old),
+                _ => {}
+            }
+        }
+        self.unclaimed.push_back((conn_id, claim));
+        Ok(conn_id)
     }
 
     /// Removes the sessions that were created for a future dropped before
@@ -1413,9 +1593,20 @@ impl Shard {
 
     #[cold]
     fn remove_orphans_now(&mut self) {
-        // Cleared first: an id sent after the last look sets it again.
+        // Cleared first: one given up after the look at it sets it again.
         self.shared.orphans.swap(false, Ordering::SeqCst);
-        while let Ok(conn_id) = self.orphans.try_recv() {
+        for _ in 0..self.unclaimed.len() {
+            let Some((conn_id, claim)) = self.unclaimed.pop_front() else {
+                return;
+            };
+            match claim.state() {
+                Claim::GIVEN_UP => {}
+                Claim::MADE => continue,
+                _ => {
+                    self.unclaimed.push_back((conn_id, claim));
+                    continue;
+                }
+            }
             self.engine.remove_session(conn_id);
             self.leave(conn_id);
         }
@@ -1578,7 +1769,8 @@ impl Shard {
         let waiting = self.broadcasts.iter().find(|b| b.cursor == 0)?;
         let waited = now.saturating_duration_since(waiting.submitted);
         // A little past the limit, so the pass that follows drops it.
-        Some(self.broadcast_max_wait.saturating_sub(waited) + Duration::from_micros(50))
+        let left = self.broadcast_max_wait.saturating_sub(waited);
+        Some(left.saturating_add(Duration::from_micros(50)))
     }
 
     /// Advances every broadcast behind the oldest as far as the one ahead
@@ -1695,7 +1887,7 @@ mod tests {
 
     struct Rig {
         shard: Shard,
-        handle: ShardHandle,
+        handle: Arc<ShardHandle>,
         ids: Vec<u32>,
         /// Never read: loopback drops what does not fit, it never blocks.
         _sink: UdpSocket,
@@ -1727,7 +1919,7 @@ mod tests {
         }
         Rig {
             shard,
-            handle,
+            handle: Arc::new(handle),
             ids,
             _sink: sink,
         }
@@ -1879,12 +2071,8 @@ mod tests {
     }
 
     fn send(rig: &mut Rig, conn_id: u32, frame_id: u32) {
-        rig.shard.run(ShardCmd::SendFrame {
-            conn_id,
-            frame_id,
-            priority: Priority::Audio,
-            payload: vec![1u8; 80],
-        });
+        rig.shard
+            .run(ShardCmd::frame(&rig.handle.lent, conn_id, frame_id, Priority::Audio, vec![1u8; 80]));
     }
 
     /// The application sends a frame of its own to every session while a
@@ -2094,6 +2282,16 @@ mod tests {
         assert_eq!(patient.shard.next_broadcast_expiry(Instant::now()), None);
         patient.finish();
         assert_eq!(patient.shard.queued_log.len(), 5 * 40);
+
+        // Nor does a limit next to it overflow what the shard computes.
+        let mut config = RuntimeConfig::default();
+        config.broadcast_max_wait = Duration::MAX - Duration::from_nanos(1);
+        let mut patient = super::tests::rig(config, 40);
+        assert!(patient.broadcast(0, 200));
+        patient.shard.run_commands();
+        let submitted = patient.shard.broadcasts[0].submitted;
+        assert_eq!(patient.shard.next_broadcast_expiry(submitted), Some(Duration::MAX));
+        patient.finish();
     }
 
     // ---- Tasks and threads that wait for the shard.
@@ -2104,26 +2302,67 @@ mod tests {
     const MIB: usize = 1 << 20;
 
     fn frame(conn_id: u32, len: usize) -> ShardCmd {
-        ShardCmd::SendFrame { conn_id, frame_id: 1, priority: Priority::Audio, payload: vec![1; len] }
+        ShardCmd::frame(&Lent::default(), conn_id, 1, Priority::Audio, vec![1; len])
     }
 
     /// Asks for a session, as `add_on_async` does; it exists after the next
     /// pass.
-    fn ask(rig: &Rig, conn_id: Option<u32>, peer_conn_id: u32) -> mailbox::Asker<Answer> {
-        let (reply, asker) = answer();
+    fn ask<'a>(
+        handle: &'a ShardHandle,
+        rig: &Rig,
+        conn_id: Option<u32>,
+        peer_conn_id: u32,
+    ) -> Question<'a> {
         let mut cfg = SessionConfig::broadcast_video(80_000);
         cfg.ring_slots = 1_024;
         cfg.peer_conn_id = peer_conn_id;
-        let peer = rig._sink.local_addr().unwrap();
-        rig.handle
-            .control(ShardCmd::AddSession { peer, cfg: Box::new(cfg), conn_id, reply })
-            .unwrap();
-        asker
+        let (cmd, question) = handle.ask_for_session(rig._sink.local_addr().unwrap(), cfg, conn_id);
+        handle.control(cmd).unwrap();
+        question
     }
 
-    fn told(asker: &mailbox::Asker<Answer>) -> io::Result<u32> {
-        let answer = asker.wait(Some(Duration::ZERO));
-        added(Some(answer.expect("an answer by now")))
+    /// Whoever asked frees what he allocated for the question, the answer
+    /// that he did not wait for included; if he is earlier than the shard,
+    /// with a later question.
+    #[test]
+    fn the_memory_of_a_question_is_freed_by_who_asked() {
+        let mut rig = rig(RuntimeConfig::default(), 1);
+        let handle = Arc::clone(&rig.handle);
+        let left = || handle.unsettled.lock().unwrap().len();
+        for peer in 1..=5 {
+            drop(ask(&handle, &rig, None, peer));
+            assert_eq!(left(), peer as usize, "the shard has a hand on it");
+        }
+        rig.shard.run_commands();
+        assert_eq!(left(), 5);
+        for want in [3, 1, 0, 0] {
+            let (reply, question) = handle.question(None);
+            let what = Query::Engine;
+            handle.control(ShardCmd::Query { what, reply }).unwrap();
+            rig.shard.run_commands();
+            assert!(question.wait().is_some());
+            drop(question);
+            assert_eq!(left(), want);
+        }
+
+        // The configuration's box makes the round trip.
+        let to = rig._sink.local_addr().unwrap();
+        let (cmd, question) = handle.ask_for_session(to, SessionConfig::default(), None);
+        let ShardCmd::AddSession { cfg, .. } = &cmd else {
+            unreachable!()
+        };
+        let memory: *const SessionConfig = &**cfg;
+        handle.control(cmd).unwrap();
+        rig.shard.run_commands();
+        let Some(Answer::Added(Ok(_), cfg)) = question.wait() else {
+            panic!("no session")
+        };
+        assert!(std::ptr::eq(&*cfg, memory));
+    }
+
+    fn told(question: &Question) -> io::Result<u32> {
+        let answer = question.asking().asker.wait(Some(Duration::ZERO));
+        question.added(Some(answer.expect("an answer by now")))
     }
 
     /// The queue is full, and what a thread wanted in vain besides is as
@@ -2244,7 +2483,7 @@ mod tests {
         let mut wait = Box::pin(handle.admit(frame(ids[0], 10 * MIB)));
         assert!(poll(&mut wait, &task).is_pending());
         shard.shared.stop.store(true, Ordering::SeqCst);
-        shard_loop(shard);
+        drop(shard_loop(shard));
         assert_eq!(task.count(), 1);
         let ended = |r: task::Poll<io::Result<()>>| match r {
             Ready(r) => r.unwrap_err().kind() == io::ErrorKind::BrokenPipe,
@@ -2286,10 +2525,11 @@ mod tests {
     #[test]
     fn a_session_nobody_claimed_is_removed_at_once() {
         let mut rig = rig(RuntimeConfig::default(), 0);
+        let handle = Arc::clone(&rig.handle);
         let sessions = |rig: &Rig| rig.io().sessions.load(Ordering::Relaxed);
 
         // Given up while the shard sleeps.
-        let asker = ask(&rig, None, 1);
+        let asker = ask(&handle, &rig, None, 1);
         rig.shard.turn();
         assert_eq!(sessions(&rig), 1);
         rig.shard.shared.gate.arm();
@@ -2300,7 +2540,7 @@ mod tests {
         assert_eq!(sessions(&rig), 0);
 
         // Given up between a pass and the sleep.
-        let asker = ask(&rig, None, 2);
+        let asker = ask(&handle, &rig, None, 2);
         rig.shard.turn();
         drop(asker);
         let began = Instant::now();
@@ -2318,7 +2558,8 @@ mod tests {
     #[test]
     fn a_reused_position_is_stepped_over_by_the_broadcast_in_progress() {
         let mut rig = rig(RuntimeConfig::default(), 40);
-        let asker = ask(&rig, None, 900);
+        let handle = Arc::clone(&rig.handle);
+        let asker = ask(&handle, &rig, None, 900);
         rig.shard.turn();
         assert!(rig.broadcast(1, 30_000));
         rig.shard.turn();
@@ -2326,7 +2567,7 @@ mod tests {
         drop(asker);
         rig.shard.remove_orphans();
         assert_eq!(rig.shard.vacant, [40]);
-        let asker = ask(&rig, None, 901);
+        let asker = ask(&handle, &rig, None, 901);
         rig.shard.run_commands();
         let id = told(&asker).unwrap();
         assert_eq!((rig.shard.sessions[40], rig.shard.sessions.len()), (id, 41));
@@ -2345,7 +2586,8 @@ mod tests {
     fn an_id_in_use_is_refused_and_its_session_stays() {
         const ID: u32 = 4_242;
         let mut rig = rig(RuntimeConfig::default(), 0);
-        let first = ask(&rig, Some(ID), 1);
+        let handle = Arc::clone(&rig.handle);
+        let first = ask(&handle, &rig, Some(ID), 1);
         rig.shard.turn();
         assert_eq!(told(&first).unwrap(), ID);
         send(&mut rig, ID, 1);
@@ -2353,10 +2595,10 @@ mod tests {
         let sent = rig.shard.engine.stats(ID).unwrap().pkts_sent;
         assert!(sent > 0);
 
-        let given_up = ask(&rig, Some(ID), 2);
+        let given_up = ask(&handle, &rig, Some(ID), 2);
         rig.shard.turn();
         drop(given_up);
-        let refused = ask(&rig, Some(ID), 3);
+        let refused = ask(&handle, &rig, Some(ID), 3);
         rig.shard.turn();
         assert_eq!(told(&refused).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         rig.shard.turn();
@@ -2372,15 +2614,16 @@ mod tests {
         const ID: u32 = 77_777;
         for busy in [false, true] {
             let mut rig = rig(RuntimeConfig::default(), 0);
-            let first = ask(&rig, Some(ID), 1);
+            let handle = Arc::clone(&rig.handle);
+            let first = ask(&handle, &rig, Some(ID), 1);
             // Busy: the answer is still with the shard when its asker goes.
-            let held = busy.then(|| first.hold());
+            let held = busy.then(|| first.asking().asker.hold());
             rig.shard.turn();
             assert!(rig.shard.engine.stats(ID).is_some());
             assert_eq!(rig.shard.unanswered.len(), busy as usize);
             drop(held);
             drop(first);
-            let second = ask(&rig, Some(ID), 2);
+            let second = ask(&handle, &rig, Some(ID), 2);
             rig.shard.turn();
             assert_eq!(told(&second).unwrap(), ID, "busy: {busy}");
             for _ in 0..3 {

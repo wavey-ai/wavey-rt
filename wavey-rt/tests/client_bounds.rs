@@ -405,7 +405,7 @@ fn accept_from_several_threads_and_close_releases_blocked_readers() {
     drop((s1, s2));
 }
 
-/// A buffer handed back with `recycle` carries a later frame. The buffer
+/// A buffer handed back with `recycle` carries the next frame. The buffer
 /// is told apart by a capacity no frame of this size is given otherwise.
 #[test]
 fn recycled_buffers_are_reused_for_later_frames() {
@@ -428,19 +428,17 @@ fn recycled_buffers_are_reused_for_later_frames() {
     receiver.recycle(marked);
     // An empty Vec is nothing to reuse and is ignored.
     receiver.recycle(Vec::new());
-    // The I/O thread collects a returned buffer when it next delivers a
-    // frame, and assembles a following frame in it.
-    let deadline = Instant::now() + GENEROUS;
-    let mut f = 1;
-    loop {
-        assert!(Instant::now() < deadline, "the returned buffer never came back");
-        let payload = next(f);
-        if payload.capacity() == MARK {
-            break;
-        }
-        f += 1;
+    assert_eq!(next(1).capacity(), MARK);
+    assert_ne!(next(2).capacity(), MARK, "it is used once");
+
+    // One that is far too large for the frame is not wasted on it, and
+    // eight of them do not keep others out for good.
+    for _ in 0..8 {
+        receiver.recycle(Vec::with_capacity(10_000_000));
     }
-    assert!(f <= 40, "took {f} frames to reuse one buffer");
+    assert!(next(3).capacity() < 100_000);
+    receiver.recycle(Vec::with_capacity(MARK));
+    assert_eq!(next(4).capacity(), MARK);
 }
 
 /// The handles can be shared between threads: checked by the compiler.
@@ -451,4 +449,62 @@ fn handles_are_send_and_sync() {
     send_sync::<Listener>();
     send_sync::<Receiver>();
     send_sync::<ClientConfig>();
+}
+
+/// `Duration::MAX` is how one says "no limit"; it used to panic (the
+/// deadline overflowed the clock).
+#[test]
+fn an_endless_timeout_waits_instead_of_panicking() {
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 60)
+        .with_handshake_timeout(Duration::MAX);
+    let listener = Arc::new(Listener::bind("127.0.0.1:0".parse().unwrap(), cfg.clone()).unwrap());
+    let accepting = thread::spawn({
+        let listener = Arc::clone(&listener);
+        move || listener.accept_timeout(Duration::MAX).unwrap().expect("no limit")
+    });
+    thread::sleep(Duration::from_millis(20));
+    let sender = Sender::connect(listener.local_addr(), cfg).unwrap();
+    let receiver = accepting.join().expect("accept_timeout panicked");
+    let reading = thread::spawn(move || {
+        receiver.recv_frame_timeout(Duration::MAX).unwrap().expect("no limit")
+    });
+    thread::sleep(Duration::from_millis(20));
+    sender.send_audio(vec![7; 90]).unwrap();
+    assert_eq!(reading.join().expect("recv_frame_timeout panicked").payload, [7; 90]);
+
+    let mut config = wavey_rt::RuntimeConfig::default();
+    config.listen = Some(ClientConfig::default().to_session_config());
+    // Almost no limit: the shard computes a sleep from it.
+    config.broadcast_max_wait = Duration::MAX - Duration::from_nanos(1);
+    let rt = Arc::new(wavey_rt::Runtime::bind_with("127.0.0.1:0".parse().unwrap(), config).unwrap());
+    let accepting = thread::spawn({
+        let rt = Arc::clone(&rt);
+        move || rt.accept_timeout(Duration::MAX)
+    });
+    thread::sleep(Duration::from_millis(20));
+    let _sender = Sender::connect(rt.local_addr(), ClientConfig::default()).unwrap();
+    assert!(accepting.join().expect("Runtime::accept_timeout panicked").is_some());
+}
+
+/// An application that has stopped sending gets the memory of its last
+/// frames back when it asks for it. Every frame is counted once, whether it
+/// was long or short, taken with or without waiting: the sending side frees
+/// them all.
+#[test]
+fn the_sending_side_frees_what_it_sent() {
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 60);
+    let (_listener, sender, receiver) = connect(&cfg);
+    for (f, len) in [80, 1_000, 5_000, 40_000].into_iter().enumerate() {
+        sender.send_video(body(f as u32, len), false).unwrap();
+        // Acknowledged or not, it is freed once and not before.
+        let mut freed = 0;
+        wait_for("the I/O thread to finish with a frame", || {
+            freed += sender.free_sent_payloads();
+            freed != 0
+        });
+        assert_eq!(freed, 1, "{len} B");
+        assert_eq!(sender.free_sent_payloads(), 0);
+        assert_eq!(receiver.recv_frame().unwrap().payload.len(), len);
+    }
+    assert_eq!(sender.unkept_payloads(), 0);
 }
