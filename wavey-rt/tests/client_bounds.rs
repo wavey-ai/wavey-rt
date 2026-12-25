@@ -349,3 +349,38 @@ fn handles_are_send_and_sync() {
     send_sync::<Receiver>();
     send_sync::<ClientConfig>();
 }
+
+/// `Duration::MAX` is how one says "no limit"; it used to panic (the
+/// deadline overflowed the clock).
+#[test]
+fn an_endless_timeout_waits_instead_of_panicking() {
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 60)
+        .with_handshake_timeout(Duration::MAX);
+    let listener = Arc::new(Listener::bind("127.0.0.1:0".parse().unwrap(), cfg.clone()).unwrap());
+    let accepting = thread::spawn({
+        let listener = Arc::clone(&listener);
+        move || listener.accept_timeout(Duration::MAX).unwrap().expect("no limit")
+    });
+    thread::sleep(Duration::from_millis(20));
+    let sender = Sender::connect(listener.local_addr(), cfg).unwrap();
+    let receiver = accepting.join().expect("accept_timeout panicked");
+    let reading = thread::spawn(move || {
+        receiver.recv_frame_timeout(Duration::MAX).unwrap().expect("no limit")
+    });
+    thread::sleep(Duration::from_millis(20));
+    sender.send_audio(vec![7; 90]).unwrap();
+    assert_eq!(reading.join().expect("recv_frame_timeout panicked").payload, [7; 90]);
+
+    let mut config = wavey_rt::RuntimeConfig::default();
+    config.listen = Some(ClientConfig::default().to_session_config());
+    // Almost no limit: the shard computes a sleep from it.
+    config.broadcast_max_wait = Duration::MAX - Duration::from_nanos(1);
+    let rt = Arc::new(wavey_rt::Runtime::bind_with("127.0.0.1:0".parse().unwrap(), config).unwrap());
+    let accepting = thread::spawn({
+        let rt = Arc::clone(&rt);
+        move || rt.accept_timeout(Duration::MAX)
+    });
+    thread::sleep(Duration::from_millis(20));
+    let _sender = Sender::connect(rt.local_addr(), ClientConfig::default()).unwrap();
+    assert!(accepting.join().expect("Runtime::accept_timeout panicked").is_some());
+}

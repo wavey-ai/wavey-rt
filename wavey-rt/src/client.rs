@@ -55,6 +55,7 @@
 
 use crate::mailbox::{Empty, Mailbox, Refused};
 use crate::mesh::{FrameReassembler, MediaLane, ReassembledObject};
+use crate::reply::{reply, Reply};
 use crate::stats_cell::StatsCell;
 use crate::wake::WakeGate;
 use mio::{Poll, Token, Waker};
@@ -62,14 +63,14 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{
     FecMode, OptimizeFor, Priority, SessionConfig, SessionStats, SharedPayload,
 };
-use wavey_rt_mio::{Engine, HandshakeWorker, SocketTuning, Waiter};
+use wavey_rt_mio::{queue, Engine, HandshakeWorker, SocketTuning, Waiter};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -89,7 +90,8 @@ pub struct ClientConfig {
     pub fec_mode: Option<FecMode>,
     /// Optional high-level optimization target (`Latency`, `Stability`, or `Auto`).
     pub optimize_for: Option<OptimizeFor>,
-    /// Maximum time [`Sender::connect`] waits for the 1-RTT handshake.
+    /// Maximum time [`Sender::connect`] waits for the 1-RTT handshake
+    /// (`Duration::MAX`: no limit).
     pub handshake_timeout: Duration,
     /// Maximum in-flight frames held by each [`Receiver`]'s [`FrameReassembler`].
     pub max_reassembly_frames: usize,
@@ -315,7 +317,7 @@ pub struct Sender {
     conn_id: u32,
     lane: MediaLane,
     next_frame_id: AtomicU32,
-    tx: mpsc::SyncSender<SendMsg>,
+    tx: queue::Sender<SendMsg>,
     gate: Arc<WakeGate>,
     stop: Arc<AtomicBool>,
     stats: Arc<StatsCell>,
@@ -348,15 +350,16 @@ impl Sender {
         crate::check_socket_tuning("sender", &tuning);
         let conn_id = engine.connect(Instant::now(), peer, cfg.to_session_config());
 
-        let (tx, rx) = mpsc::sync_channel::<SendMsg>(256);
+        let (tx, rx) = queue::bounded::<SendMsg>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(StatsCell::new());
-        let (hs_tx, hs_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let (hs_tx, hs_rx) = reply::<io::Result<()>>();
 
         let t_stop = Arc::clone(&stop);
         let t_stats = Arc::clone(&stats);
         let t_gate = Arc::clone(&gate);
-        let hs_deadline = Instant::now() + cfg.handshake_timeout;
+        // `None`: a time-out the clock cannot count to is no limit.
+        let hs_deadline = Instant::now().checked_add(cfg.handshake_timeout);
         let pin = cfg.pin_core;
 
         let thread = thread::Builder::new()
@@ -384,7 +387,8 @@ impl Sender {
             let _ = thread.join();
             Err(err)
         };
-        match hs_rx.recv_timeout(cfg.handshake_timeout + Duration::from_millis(200)) {
+        let patience = cfg.handshake_timeout.checked_add(Duration::from_millis(200));
+        match hs_rx.wait(patience) {
             Ok(Ok(())) => Ok(Self {
                 local_addr,
                 peer_addr: peer,
@@ -459,10 +463,10 @@ impl Sender {
                 payload,
             })
             .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => {
+                TrySendError::Full(_) => {
                     io::Error::new(io::ErrorKind::WouldBlock, "wavey-rt sender queue full")
                 }
-                mpsc::TrySendError::Disconnected(_) => {
+                TrySendError::Disconnected(_) => {
                     io::Error::new(io::ErrorKind::NotConnected, "wavey-rt sender is closed")
                 }
             })?;
@@ -525,15 +529,15 @@ fn sender_loop(
     mut poll: Poll,
     mut engine: Engine,
     conn_id: u32,
-    rx: mpsc::Receiver<SendMsg>,
+    mut rx: queue::Receiver<SendMsg>,
     gate: Arc<WakeGate>,
     stop: Arc<AtomicBool>,
     stats: Arc<StatsCell>,
-    hs_tx: mpsc::SyncSender<io::Result<()>>,
-    hs_deadline: Instant,
+    hs_tx: Reply<io::Result<()>>,
+    hs_deadline: Option<Instant>,
 ) {
     let mut waiter = Waiter::new(64);
-    let mut hs_notified = false;
+    let mut hs_tx = Some(hs_tx);
     let mut last_stats_at = Instant::now();
     // The frame at the head of the line: refused by the session (window
     // full), or taken by the look at the queue that precedes a sleep.
@@ -550,13 +554,13 @@ fn sender_loop(
         // The handle exists only once the handshake is done, so there is
         // nothing to take from the queue before that.
         let mut refused = false;
-        if hs_notified {
+        if hs_tx.is_none() {
             loop {
                 let frame = match pending.take() {
                     Some(frame) => frame,
                     None => match rx.try_recv() {
-                        Ok(msg) => Outgoing::new(msg),
-                        Err(_) => break,
+                        Some(msg) => Outgoing::new(msg),
+                        None => break,
                     },
                 };
                 if !frame.queue(&mut engine, now, conn_id) {
@@ -570,16 +574,17 @@ fn sender_loop(
         let _ = engine.service(now);
         while engine.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
 
-        if !hs_notified {
+        if let Some(reply) = hs_tx.take() {
             if engine.is_connected(conn_id) {
-                hs_notified = true;
-                let _ = hs_tx.try_send(Ok(()));
-            } else if now >= hs_deadline {
-                let _ = hs_tx.try_send(Err(io::Error::new(
+                reply.send(Ok(()));
+            } else if hs_deadline.is_some_and(|d| now >= d) {
+                reply.send(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "wavey-rt 1-RTT handshake timed out",
                 )));
                 break;
+            } else {
+                hs_tx = Some(reply);
             }
         }
 
@@ -588,8 +593,8 @@ fn sender_loop(
         if refused {
             wait = at_most(wait, Duration::from_millis(1));
         }
-        if !hs_notified {
-            wait = at_most(wait, hs_deadline.saturating_duration_since(after));
+        if let (Some(_), Some(deadline)) = (&hs_tx, hs_deadline) {
+            wait = at_most(wait, deadline.saturating_duration_since(after));
         }
 
         let mut armed = false;
@@ -599,15 +604,15 @@ fn sender_loop(
             last_stats_at = after;
             // With a refused frame at the head nothing new can be queued:
             // the 1 ms retry above is the wake-up, not the senders.
-            if hs_notified && !refused {
+            if hs_tx.is_none() && !refused {
                 gate.arm();
                 match rx.try_recv() {
-                    Ok(msg) => {
+                    Some(msg) => {
                         gate.disarm();
                         pending = Some(Outgoing::new(msg));
                         wait = Some(Duration::ZERO);
                     }
-                    Err(_) => armed = true,
+                    None => armed = true,
                 }
             }
         } else if after.saturating_duration_since(last_stats_at) >= STATS_PERIOD {
@@ -806,7 +811,9 @@ pub struct Listener {
     accepted: Arc<Mailbox<Receiver>>,
     shared: Arc<ListenerShared>,
     tuning: SocketTuning,
-    thread: Option<JoinHandle<()>>,
+    /// Returns the frame queues of the sessions it still had, for this
+    /// side to close.
+    thread: Option<JoinHandle<Vec<Arc<Mailbox<ReassembledObject>>>>>,
 }
 
 impl Listener {
@@ -931,7 +938,13 @@ impl Listener {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.gate.wake_now();
         if let Some(h) = self.thread.take() {
-            let _ = h.join();
+            // Closing takes the queues' locks, which readers may hold: that
+            // wait is for this thread, not for the I/O thread. Readers
+            // drain what is queued, then see the end.
+            for frames in h.join().unwrap_or_default() {
+                frames.close();
+            }
+            self.accepted.close();
         }
     }
 }
@@ -1061,7 +1074,7 @@ fn listener_loop(
     limits: QueueLimits,
     accepted: Arc<Mailbox<Receiver>>,
     shared: Arc<ListenerShared>,
-) {
+) -> Vec<Arc<Mailbox<ReassembledObject>>> {
     let mut waiter = Waiter::new(128);
     let mut peers = Peers::default();
     // Connections not yet in the accept queue, oldest first: its lock was
@@ -1226,13 +1239,45 @@ fn listener_loop(
         engine.observe(&waiter);
     }
 
-    // Readers drain what is queued, then see the end.
     for peer in peers.slots.iter().flatten() {
         if let Some(s) = engine.stats(peer.conn_id) {
             peer.stats.publish(&s);
         }
-        peer.frames.close();
     }
     shared.stats_at_us.store(shared.now_us(), Ordering::Release);
-    accepted.close();
+    let peers = peers.slots.into_iter().flatten();
+    peers.map(|peer| peer.frames).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader stopped while it holds a queue's lock (here: the test, for
+    /// as long as it likes) must not keep the I/O thread from ending.
+    #[test]
+    fn the_io_thread_ends_whoever_holds_a_queues_lock() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let mut listener = Listener::bind(any, ClientConfig::default()).unwrap();
+        let sender = Sender::connect(listener.local_addr(), ClientConfig::default()).unwrap();
+        let receiver = listener.accept().unwrap();
+        let accepted = Arc::clone(&listener.accepted);
+        let held = (accepted.hold(), receiver.frames.hold());
+        listener.shared.stop.store(true, Ordering::SeqCst);
+        listener.shared.gate.wake_now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !listener.thread.as_ref().unwrap().is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the I/O thread waits for a reader's lock"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(held);
+        // The readers see the end once the handle has closed the queues.
+        listener.shutdown_inner();
+        assert!(receiver.recv_frame().is_err());
+        assert!(listener.accept().is_err());
+        drop(sender);
+    }
 }

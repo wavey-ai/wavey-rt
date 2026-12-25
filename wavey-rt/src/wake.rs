@@ -37,10 +37,12 @@
 //!   matter; or
 //! * the I/O thread's second look finds the item and it does not block.
 //!
-//! The queue only has to be linearizable: an item whose push has returned is
-//! found by a later look. A push that is still in progress when the I/O
-//! thread looks belongs to a producer that has not reached its fence yet; it
-//! will run `notify` afterwards and falls under the first case.
+//! A push that is still in progress when the I/O thread looks belongs to a
+//! producer that has not reached its fence yet; it will run `notify`
+//! afterwards and falls under the first case. That covers the items such a
+//! push hides as well ([`wavey_rt_mio::queue`]: finished ones behind an
+//! unfinished one are not found by a look): they come into view with the
+//! push that hid them, and the thread is told of that one.
 //!
 //! Only one producer per sleep can turn `sleeping` from true to false (it is
 //! a swap), so a sleep costs at most one waker write. A producer that finds
@@ -130,7 +132,7 @@ impl WakeGate {
 mod tests {
     use super::*;
     use mio::{Events, Poll, Token};
-    use std::sync::mpsc::sync_channel;
+    use std::sync::mpsc::TrySendError;
     use std::time::{Duration, Instant};
 
     /// Eight producers, 10,000 items, a consumer that parks with no timeout
@@ -146,7 +148,7 @@ mod tests {
         let gate = Arc::new(WakeGate::new(Arc::new(
             Waker::new(poll.registry(), Token(0)).unwrap(),
         )));
-        let (tx, rx) = sync_channel::<(u64, Instant)>(64);
+        let (tx, mut rx) = wavey_rt_mio::queue::bounded::<(u64, Instant)>(64);
         let mut handles = Vec::new();
         for p in 0..PRODUCERS {
             let (tx, gate) = (tx.clone(), gate.clone());
@@ -157,7 +159,7 @@ mod tests {
                     loop {
                         match tx.try_send(item) {
                             Ok(()) => break,
-                            Err(std::sync::mpsc::TrySendError::Full(back)) => {
+                            Err(TrySendError::Full(back)) => {
                                 item = back;
                                 std::thread::yield_now();
                             }
@@ -192,12 +194,12 @@ mod tests {
                 worst = worst.max(at.elapsed());
                 got += 1;
             };
-            while let Ok(item) = rx.try_recv() {
+            while let Some(item) = rx.try_recv() {
                 take(item);
             }
             gate.arm();
             arms += 1;
-            if let Ok(item) = rx.try_recv() {
+            if let Some(item) = rx.try_recv() {
                 gate.disarm();
                 take(item);
                 continue;

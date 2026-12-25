@@ -1,16 +1,20 @@
 //! A published [`SessionStats`] snapshot that the I/O thread writes and
 //! any thread reads, without a lock on either side.
 //!
-//! It is a sequence lock whose storage is itself atomic words, so there is
-//! no data race to reason about and no `unsafe`: the writer (one thread)
-//! makes the sequence odd, stores the fields, makes it even; a reader
-//! retries until it has read the fields between two equal even sequence
-//! values. Every access is `SeqCst`, which gives all of them one total
-//! order: a reader that saw sequence `s` (even) before and after its loads
-//! read no word written by a later publication, because that publication's
-//! first step, `s + 1`, would have come between them. The writer never
-//! waits; a reader retries only while a publication (some twenty stores,
-//! every 20 ms at most) is in flight.
+//! There are two places for a snapshot, used in turn, and a sequence number
+//! whose lowest bit says which of them holds the latest: the writer (one
+//! thread) fills the other one and then counts the sequence up. A reader
+//! takes the latest and looks at the sequence again; if it has not moved,
+//! the writer has not begun to use that place again. So neither side waits
+//! for the other: a writer stopped half-way through a publication leaves
+//! the previous snapshot to be read, and a reader has to try again only if
+//! a whole publication (one every 20 ms at most) was completed meanwhile.
+//!
+//! The places are atomic words, so there is no data race to reason about
+//! and no `unsafe`. Every access is `SeqCst`, which gives all of them one
+//! total order: a word written by the publication after next comes after
+//! the next publication's sequence number, so a reader that reads such a
+//! word finds the sequence changed.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use wavey_rt_core::SessionStats;
@@ -18,16 +22,17 @@ use wavey_rt_core::SessionStats;
 const WORDS: usize = 20;
 
 pub(crate) struct StatsCell {
-    /// 0: nothing published yet. Odd: a publication is in flight.
+    /// Publications so far; 0: none yet. The latest is in
+    /// `places[seq & 1]`.
     seq: AtomicU32,
-    words: [AtomicU64; WORDS],
+    places: [[AtomicU64; WORDS]; 2],
 }
 
 impl StatsCell {
     pub(crate) fn new() -> Self {
         Self {
             seq: AtomicU32::new(0),
-            words: [const { AtomicU64::new(0) }; WORDS],
+            places: [const { [const { AtomicU64::new(0) }; WORDS] }; 2],
         }
     }
 
@@ -41,37 +46,35 @@ impl StatsCell {
 
     /// Single writer.
     pub(crate) fn publish(&self, stats: &SessionStats) {
-        let words = pack(stats);
-        let seq = self.seq.load(SeqCst);
-        self.seq.store(seq.wrapping_add(1), SeqCst);
-        for (cell, w) in self.words.iter().zip(words) {
-            cell.store(w, SeqCst);
-        }
         // Skip 0 on wrap-around: 0 means "never published".
-        let next = match seq.wrapping_add(2) {
+        let next = match self.seq.load(SeqCst).wrapping_add(1) {
             0 => 2,
             n => n,
         };
+        self.write(next, &pack(stats));
         self.seq.store(next, SeqCst);
+    }
+
+    /// Fills the place of publication `seq`.
+    fn write(&self, seq: u32, words: &[u64]) {
+        for (cell, w) in self.places[seq as usize & 1].iter().zip(words) {
+            cell.store(*w, SeqCst);
+        }
     }
 
     /// Any thread. `None` until the first publication.
     pub(crate) fn read(&self) -> Option<SessionStats> {
+        let mut seq = self.seq.load(SeqCst);
         loop {
-            let before = self.seq.load(SeqCst);
-            if before == 0 {
+            if seq == 0 {
                 return None;
             }
-            if before & 1 == 0 {
-                let mut words = [0u64; WORDS];
-                for (w, cell) in words.iter_mut().zip(&self.words) {
-                    *w = cell.load(SeqCst);
-                }
-                if self.seq.load(SeqCst) == before {
-                    return Some(unpack(&words));
-                }
+            let place = &self.places[seq as usize & 1];
+            let words = std::array::from_fn(|i| place[i].load(SeqCst));
+            match self.seq.load(SeqCst) {
+                now if now == seq => return Some(unpack(&words)),
+                now => seq = now,
             }
-            std::hint::spin_loop();
         }
     }
 }
@@ -234,12 +237,34 @@ mod tests {
         assert_eq!(cell.read().unwrap().wire_sent, n);
     }
 
+    /// The writer is stopped half-way through a publication: readers get
+    /// the one before, at once.
+    #[test]
+    fn a_reader_does_not_wait_for_a_writer_stopped_half_way() {
+        let cell = Arc::new(StatsCell::new());
+        for n in 1..=3 {
+            cell.publish(&stats(n));
+            cell.write(n as u32 + 1, &pack(&stats(n + 1))[..WORDS / 2]);
+            let (tell, told) = std::sync::mpsc::channel();
+            let reader = cell.clone();
+            std::thread::spawn(move || {
+                let _ = tell.send(reader.read().map(|s| pack(&s)));
+            });
+            let got = told
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the reader waits for the writer");
+            assert_eq!(got, Some(pack(&stats(n))));
+        }
+    }
+
     #[test]
     fn the_sequence_skips_the_unpublished_value_on_wrap_around() {
         let cell = StatsCell::new();
         cell.seq.store(u32::MAX - 1, SeqCst);
-        cell.publish(&stats(5));
-        assert_eq!(cell.seq.load(SeqCst), 2);
-        assert_eq!(cell.read().unwrap().wire_sent, 5);
+        for n in 5..9 {
+            cell.publish(&stats(n));
+            assert_eq!(cell.read().unwrap().wire_sent, n);
+        }
+        assert_eq!(cell.seq.load(SeqCst), 4);
     }
 }

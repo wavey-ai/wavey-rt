@@ -7,6 +7,9 @@
 //! a shard through a bounded command queue and never share session state
 //! with it:
 //!
+//! * a shard never waits for an application thread: a command whose sender
+//!   was stopped half-way through handing it over is not there yet, and it
+//!   and those behind it are taken when the sender has finished;
 //! * a send costs one queue push; the shard's poll waker is written only
 //!   when the shard is actually asleep (at most one system call per sleep,
 //!   however many threads send);
@@ -47,6 +50,7 @@ pub mod affinity;
 pub mod client;
 mod mailbox;
 pub mod mesh;
+mod reply;
 mod stats_cell;
 mod wake;
 
@@ -62,18 +66,16 @@ pub use wavey_rt_mio::{
 
 use mailbox::{Mailbox, Refused};
 use mio::{Poll, Token, Waker};
+use reply::{reply, Reply};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{
-    mpsc::{sync_channel, Receiver as MpscReceiver, SyncSender},
-    Arc,
-};
+use std::sync::{mpsc::TrySendError, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wake::{CachePadded, WakeGate};
-use wavey_rt_mio::{HandshakeWorker, ShardGroup, Waiter, MAX_SHARDS};
+use wavey_rt_mio::{queue, HandshakeWorker, ShardGroup, Waiter, MAX_SHARDS};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -81,6 +83,10 @@ const SOCK_TOKEN: Token = Token(1);
 const MAX_COMMANDS: usize = 256;
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const COMMANDS_PER_TURN: usize = 64;
+/// How a control call waits for room in a full command queue: it yields its
+/// core this often, then sleeps this long between tries.
+const CONTROL_YIELDS: u32 = 1_000;
+const CONTROL_RETRY: Duration = Duration::from_micros(50);
 /// Datagrams' worth of sessions a broadcast queues per loop pass (four
 /// `sendmmsg` batches): the pass then sends them, serves timers, feedback
 /// and new commands, and only then takes the next slice.
@@ -326,7 +332,7 @@ enum ShardCmd {
         peer: SocketAddr,
         cfg: Box<SessionConfig>,
         conn_id: Option<u32>,
-        reply: SyncSender<Result<u32, ShardMismatch>>,
+        reply: Reply<Result<u32, ShardMismatch>>,
     },
     SendFrame {
         conn_id: u32,
@@ -343,7 +349,7 @@ enum ShardCmd {
     },
     Query {
         what: Query,
-        reply: SyncSender<QueryReply>,
+        reply: Reply<QueryReply>,
     },
 }
 
@@ -358,7 +364,7 @@ impl ShardCmd {
 }
 
 struct ShardHandle {
-    cmds: SyncSender<ShardCmd>,
+    cmds: queue::Sender<ShardCmd>,
     shared: Arc<ShardShared>,
     broadcast_backlog: usize,
     local_addr: SocketAddr,
@@ -397,9 +403,31 @@ impl ShardHandle {
 
     /// Queues a control command behind everything already queued, waiting
     /// for room if the queue is full. Fails when the shard has stopped.
-    fn control(&self, cmd: ShardCmd) -> io::Result<()> {
-        self.cmds.send(cmd).map_err(|_| stopped())?;
+    fn control(&self, mut cmd: ShardCmd) -> io::Result<()> {
+        let mut tries = 0;
+        while let Err(refused) = self.cmds.try_send(cmd) {
+            cmd = match refused {
+                TrySendError::Full(cmd) => cmd,
+                TrySendError::Disconnected(_) => return Err(stopped()),
+            };
+            // The shard is hundreds of commands behind and empties the
+            // queue in microseconds: it is asked again rather than made to
+            // keep a list of who waits. Persistently at first, because
+            // `enqueue` on other threads competes for the same room.
+            tries += 1;
+            if tries < CONTROL_YIELDS {
+                thread::yield_now();
+            } else {
+                thread::sleep(CONTROL_RETRY);
+            }
+        }
+        // (The fence that `is_closed` asks for is in `notify`.)
         self.shared.gate.notify();
+        if self.cmds.is_closed() {
+            // The shard's thread ended just now and may not have seen the
+            // command, so nobody would answer it.
+            return Err(stopped());
+        }
         Ok(())
     }
 }
@@ -577,7 +605,7 @@ impl Runtime {
         cfg: SessionConfig,
         conn_id: Option<u32>,
     ) -> io::Result<u32> {
-        let (reply, answer) = sync_channel(1);
+        let (reply, answer) = reply();
         self.shards[shard].control(ShardCmd::AddSession {
             peer,
             cfg: Box::new(cfg),
@@ -585,7 +613,7 @@ impl Runtime {
             reply,
         })?;
         answer
-            .recv()
+            .wait(None)
             .map_err(|_| stopped())?
             .map_err(|mismatch| io::Error::new(io::ErrorKind::InvalidInput, mismatch))
     }
@@ -734,12 +762,12 @@ impl Runtime {
     }
 
     fn query(&self, shard_idx: usize, what: Query) -> Option<QueryReply> {
-        let (reply, answer) = sync_channel(1);
+        let (reply, answer) = reply();
         self.shards
             .get(shard_idx)?
             .control(ShardCmd::Query { what, reply })
             .ok()?;
-        answer.recv().ok()
+        answer.wait(None).ok()
     }
 
     /// Stop all shards and join their threads.
@@ -808,7 +836,7 @@ struct Shard {
     poll: Poll,
     waiter: Waiter,
     engine: Engine,
-    cmds: MpscReceiver<ShardCmd>,
+    cmds: queue::Receiver<ShardCmd>,
     /// A command taken by the look at the queue that precedes a sleep.
     stash: Option<ShardCmd>,
     shared: Arc<ShardShared>,
@@ -882,7 +910,7 @@ impl Shard {
         let tuning = engine.socket_tuning();
         check_socket_tuning("runtime shard", &tuning);
 
-        let (cmds, rx) = sync_channel(MAX_COMMANDS);
+        let (cmds, rx) = queue::bounded(MAX_COMMANDS);
         let shared = Arc::new(ShardShared {
             gate: WakeGate::new(waker),
             stop: AtomicBool::new(false),
@@ -991,7 +1019,7 @@ impl Shard {
             self.shared.gate.arm();
             IoCounters::bump(&self.shared.io.parks, 1);
             if self.stash.is_none() {
-                self.stash = self.cmds.try_recv().ok();
+                self.stash = self.cmds.try_recv();
             }
             if self.stash.is_none() {
                 let _ = self.waiter.wait(&mut self.poll, timeout);
@@ -1010,7 +1038,7 @@ impl Shard {
     fn run_commands(&mut self) -> bool {
         let mut taken = 0;
         while taken < COMMANDS_PER_TURN {
-            let Some(cmd) = self.stash.take().or_else(|| self.cmds.try_recv().ok()) else {
+            let Some(cmd) = self.stash.take().or_else(|| self.cmds.try_recv()) else {
                 break;
             };
             taken += 1;
@@ -1046,7 +1074,7 @@ impl Shard {
                 if let Ok(cid) = added {
                     self.adopt(cid);
                 }
-                let _ = reply.send(added);
+                reply.send(added);
             }
             ShardCmd::SendFrame {
                 conn_id,
@@ -1094,7 +1122,7 @@ impl Shard {
                 }
             }
             ShardCmd::Query { what, reply } => {
-                let _ = reply.send(match what {
+                reply.send(match what {
                     Query::Session(conn_id) => QueryReply::Session(self.engine.stats(conn_id)),
                     Query::Engine => QueryReply::Engine(Box::new(self.engine.io_stats())),
                 });
@@ -1221,7 +1249,8 @@ impl Shard {
         let waiting = self.broadcasts.iter().find(|b| b.cursor == 0)?;
         let waited = now.saturating_duration_since(waiting.submitted);
         // A little past the limit, so the pass that follows drops it.
-        Some(self.broadcast_max_wait.saturating_sub(waited) + Duration::from_micros(50))
+        let left = self.broadcast_max_wait.saturating_sub(waited);
+        Some(left.saturating_add(Duration::from_micros(50)))
     }
 
     /// Advances every broadcast behind the oldest as far as the one ahead
@@ -1644,5 +1673,15 @@ mod tests {
         assert_eq!(patient.shard.next_broadcast_expiry(Instant::now()), None);
         patient.finish();
         assert_eq!(patient.shard.queued_log.len(), 5 * 40);
+
+        // Nor does a limit next to it overflow what the shard computes.
+        let mut config = RuntimeConfig::default();
+        config.broadcast_max_wait = Duration::MAX - Duration::from_nanos(1);
+        let mut patient = super::tests::rig(config, 40);
+        assert!(patient.broadcast(0, 200));
+        patient.shard.run_commands();
+        let submitted = patient.shard.broadcasts[0].submitted;
+        assert_eq!(patient.shard.next_broadcast_expiry(submitted), Some(Duration::MAX));
+        patient.finish();
     }
 }

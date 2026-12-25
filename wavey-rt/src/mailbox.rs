@@ -168,7 +168,8 @@ impl<T> Mailbox<T> {
         self.dropped.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Producer, at shutdown (may block briefly): no more items will come.
+    /// No more items will come. For the thread that has seen the producer
+    /// end, not for the producer: it waits for the lock.
     pub(crate) fn close(&self) {
         self.consumer_lock().closed = true;
         self.ready.notify_all();
@@ -186,6 +187,12 @@ impl<T> Mailbox<T> {
 
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Keeps everybody else out, as a consumer stopped inside does.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop + '_ {
+        self.consumer_lock()
     }
 
     /// Items queued right now.
@@ -209,10 +216,10 @@ impl<T> Mailbox<T> {
         Some(item)
     }
 
-    /// Consumer: the next item, waiting up to `timeout` (`None`: without
-    /// limit) for one to arrive.
+    /// Consumer: the next item, waiting up to `timeout` (`None`, or longer
+    /// than the clock can count: without limit) for one to arrive.
     pub(crate) fn pop_wait(&self, timeout: Option<Duration>) -> Result<T, Empty> {
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut inner = self.consumer_lock();
         loop {
             if let Some((item, w)) = inner.queue.pop_front() {
