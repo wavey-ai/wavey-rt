@@ -153,6 +153,33 @@ impl Pacer {
         }
     }
 
+    /// Next wake time (µs) for normal source traffic of which at most
+    /// `wire_bytes` are left: as [`next_send_us`](Self::next_send_us), but no
+    /// later than the moment all of it may leave in one batch.
+    ///
+    /// The wait for `ideal` is worth its delay because the next batch is then
+    /// a full one. The last batch of a frame does not get fuller by waiting:
+    /// it would leave up to a whole quantum after the pacer allowed it, and
+    /// the frame is complete only with it. The number of wakes is the same.
+    #[inline]
+    pub fn next_send_all_us(&self, now_us: u64, wire_bytes: usize) -> u64 {
+        let at = self.next_send_us(now_us);
+        let Some(ideal) = self.ideal_ns else {
+            return at;
+        };
+        if at <= now_us || self.rate_bps == 0 {
+            return at;
+        }
+        let spare = self
+            .max_lead_ns()
+            .saturating_sub(Self::step_ns(self.rate_bps, wire_bytes));
+        ideal
+            .saturating_sub(spare)
+            .div_ceil(1_000)
+            .max(self.earliest_send_us(now_us))
+            .min(at)
+    }
+
     /// Earliest wake time (µs) for urgent repairs / coded ARQ (never waits
     /// for a full pacing quantum).
     #[inline]
@@ -188,6 +215,48 @@ mod tests {
         // Queue runs dry at t=0: ideal must NOT be reset!
         p.on_idle(0);
         assert!(p.next_send_us(0) > 300);
+    }
+
+    /// Sends `n` packets of `len` bytes, woken by `wake` and `late` µs after
+    /// it every time: when the last one left, and the number of wakes.
+    fn frame(
+        n: usize,
+        len: usize,
+        late: u64,
+        wake: impl Fn(&Pacer, u64, usize) -> u64,
+    ) -> (u64, u32) {
+        let mut p = Pacer::new(125_000_000, 350);
+        let (mut now, mut left, mut wakes) = (1_000, n, 1);
+        loop {
+            while left > 0 && p.can_send(now) {
+                p.on_sent(now, len);
+                left -= 1;
+            }
+            if left == 0 {
+                return (now, wakes);
+            }
+            let at = wake(&p, now, left * len);
+            assert!(at > now);
+            now = at + late;
+            wakes += 1;
+        }
+    }
+
+    #[test]
+    fn the_last_batch_of_a_frame_leaves_when_all_of_it_may() {
+        let mut saved = 0;
+        for late in [0, 20, 70, 200] {
+            for n in 1..1_300 {
+                let before = frame(n, 1_360, late, |p, now, _| p.next_send_us(now));
+                let after = frame(n, 1_360, late, |p, now, left| p.next_send_all_us(now, left));
+                let what = format!("{n} packets, {late} us late: {after:?} {before:?}");
+                assert!(after.0 <= before.0 && after.1 <= before.1, "{what}");
+                saved += before.0 - after.0;
+            }
+        }
+        // Half a quantum of 350 us on average.
+        let mean = saved / (4 * 1_299);
+        assert!((120..230).contains(&mean), "{mean}");
     }
 
     /// The pacer as it was before the lead was cached and the step narrowed

@@ -2607,7 +2607,7 @@ impl Engine {
         let due = if e.unsettled {
             self.unsettled_due(idx, now)
         } else {
-            let due = match s.next_timeout_us(now) {
+            let due = match s.next_wake_us(now) {
                 // Any timer frees receive memory as well once that is due:
                 // it needs one of its own only when no other is near.
                 Some(d) if d.wrapping_sub(now) < RECLAIM_WAITS_US || d <= now => Some(d),

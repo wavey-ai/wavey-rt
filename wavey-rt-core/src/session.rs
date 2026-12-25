@@ -4882,6 +4882,26 @@ impl Session {
         }
         t
     }
+
+    /// When to call again, for a caller that sleeps until then:
+    /// [`next_timeout_us`](Self::next_timeout_us), or earlier if the rest of
+    /// the queued frames may leave before it.
+    ///
+    /// While a frame waits for the pacer, `next_timeout_us` is the moment a
+    /// whole pacing quantum may leave. The last batch of a frame gains
+    /// nothing by that wait and the frame is complete only with it, so this
+    /// names the moment all of it may leave: half a quantum (0.17 ms at the
+    /// default 350 us) earlier on average, with the same number of wakes and
+    /// never more ahead of the pacer than any other batch.
+    pub fn next_wake_us(&self, now_us: u64) -> Option<u64> {
+        let at = self.next_timeout_us(now_us)?;
+        let left = self.snd_next_seq.wrapping_sub(self.snd_next_new) as usize;
+        if at <= now_us || left == 0 || !self.tx_used {
+            return Some(at);
+        }
+        let each = MEDIA_HDR_LEN + self.cfg.max_payload + AEAD_TAG_LEN + 28;
+        Some(at.min(self.pacer.next_send_all_us(now_us, left * each)))
+    }
 }
 
 #[cfg(test)]
