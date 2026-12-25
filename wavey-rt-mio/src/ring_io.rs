@@ -30,6 +30,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 
 mod direct;
+mod sleep;
 #[cfg(test)]
 mod watch_tests;
 
@@ -594,6 +595,8 @@ pub(crate) struct RingIo {
     /// datagrams still in the socket. Sampled as the enter returns, before
     /// anything that arrives later can set the same flag.
     yielded: bool,
+    /// (Behind the ring, which polls its timer: fields are dropped in order.)
+    sleep: sleep::Sleep,
 }
 
 impl RingIo {
@@ -613,6 +616,8 @@ impl RingIo {
             max_sockets: 2,
             ..base
         })?;
+        // The engine has a rule of its own for that (`direct`).
+        ring.set_send_batches(false);
         let id = ring.register_socket(sock, 0)?;
         if own_wait {
             ring.watch(id)?;
@@ -624,6 +629,11 @@ impl RingIo {
             Some(ring.waker()?)
         } else {
             None
+        };
+        let sleep = if own_wait {
+            sleep::Sleep::new(&mut ring)
+        } else {
+            sleep::Sleep::default()
         };
         let mut tx = RingTx::new(sock.as_raw_fd(), gso, if own_wait { RETRY_US } else { 0 });
         tx.may_go_direct = own_wait;
@@ -637,6 +647,7 @@ impl RingIo {
             datagrams: 0,
             watches: own_wait,
             yielded: false,
+            sleep,
         })
     }
 }
@@ -819,7 +830,7 @@ impl Engine {
         let res = match wait {
             _ if io.tx.direct_refused => io.ring.0.submit_and_wait(0, None),
             Some(d) if d.is_zero() => io.ring.0.submit_and_wait(0, None),
-            wait => io.ring.0.submit_and_wait(1, wait),
+            wait => io.sleep.sleep(&mut io.ring.0, wait),
         };
         io.enters = io.ring.0.stats().enters;
         io.yielded = io.ring.0.kernel_has_work();
@@ -1153,6 +1164,7 @@ impl Engine {
                     (a, b) => a.or(b),
                 }
             };
+            let wait = self.prepare_wait(wait);
             // This turn's one system call: the staged sends leave and the
             // thread sleeps until a datagram, a wake or the deadline. (With
             // `feedback_wait_us`, while many datagrams arrive: they leave,
@@ -1173,6 +1185,9 @@ impl Engine {
                     self.read_most = MAX_READ_PER_PASS;
                 }
             } else {
+                if let Some(io) = self.ring.as_mut() {
+                    io.sleep.from(now);
+                }
                 self.ring_enter(now_us, wait)?;
             }
             // What a submit without a wait brings belongs to the pass, and is
@@ -1192,6 +1207,9 @@ impl Engine {
             self.note_look(now, self.ring_read());
             woken |= self.ring_take_woken();
             let arrived = self.ring_read() != read0;
+            if let Some(io) = self.ring.as_mut() {
+                io.sleep.woke(&mut io.ring.0, arrived || woken);
+            }
             if arrived || woken {
                 // What the datagrams call for (feedback, NAKs, repairs,
                 // handshake answers) leaves before the caller gets the

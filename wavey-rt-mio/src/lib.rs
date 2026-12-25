@@ -1808,7 +1808,9 @@ pub struct EngineStats {
     /// datagrams, and `recv_syscalls` stays 0).
     pub uring_enters: u64,
     /// System calls [`Engine::turn`] spent waiting on the engine's own
-    /// poll (epoll backend; the io_uring backend waits in its enters).
+    /// poll (epoll backend; the io_uring backend waits in its enters. It
+    /// counts nowhere the few calls that set the timer of a deadline which
+    /// several of its sleeps share).
     pub wait_syscalls: u64,
     /// Sleeps of the engine's thread that arriving datagrams could not end
     /// ([`EngineConfig::feedback_wait_us`]).

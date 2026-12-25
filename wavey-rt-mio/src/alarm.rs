@@ -227,6 +227,8 @@ pub(crate) struct Alarm {
     /// for when the thread first sets the timer, and again after an engine has
     /// changed it, which it does once it holds media for a playout time.
     slack: Option<(u32, Duration)>,
+    /// The slack counts up to this.
+    most: Duration,
 }
 
 impl Alarm {
@@ -252,7 +254,19 @@ impl Alarm {
             poll,
             rule: Rule::new(Instant::now()),
             slack: None,
+            most: Duration::MAX,
         })
+    }
+
+    /// For a wait whose own timeouts have no slack: at most `most` of it.
+    pub fn sharper(mut self, most: Duration) -> Self {
+        self.most = most;
+        self
+    }
+
+    /// The timer, for whoever watches it by other means than the poll.
+    pub fn timer(&self) -> RawFd {
+        self.timer.as_raw_fd()
     }
 
     /// Prepares a wait on `poll` that is to end at `deadline` (`None`: has no
@@ -274,7 +288,7 @@ impl Alarm {
             Step::Timeout(t) => (t, 0),
             Step::Keep => (None, 0),
             Step::Set(left) => {
-                let slack = self.slack();
+                let slack = self.slack().min(self.most);
                 if self.set(left.saturating_add(slack)) {
                     return (None, 1);
                 }
@@ -542,6 +556,7 @@ mod tests {
             poll: 7,
             rule: Rule::new(t),
             slack: None,
+            most: Duration::MAX,
         };
         for calls in [0, 0, 0, 0, 1, 1] {
             let wait = alarm.prepare(7, t, Some(t + MS));

@@ -44,10 +44,64 @@ impl Ring {
     }
 }
 
+/// A deadline that several waits share, kept in a `timerfd` (see `alarm`).
+impl Ring {
+    /// Watches `timer`, which stays open for as long as the ring lives. From
+    /// the next submit on it ends a wait when it goes off, and
+    /// [`take_alarm`](Self::take_alarm) says so.
+    pub(crate) fn watch_alarm(&mut self, timer: RawFd) {
+        self.rx.alarm = Some(timer);
+        self.rx.hk = true;
+    }
+
+    /// Whether the timer has gone off since the last call, as far as the
+    /// completions taken so far tell.
+    #[inline]
+    pub(crate) fn take_alarm(&mut self) -> bool {
+        std::mem::take(&mut self.rx.alarm_rang)
+    }
+
+    /// Queues the poll of the timer; there is room in the queue. (It reports
+    /// each time the timer goes off. Nobody has to read the timer: to set it
+    /// anew takes back that it has.)
+    pub(super) fn push_alarm(&mut self, timer: RawFd) {
+        self.tx.push_sqe(Sqe {
+            opcode: sys::OP_POLL_ADD,
+            flags: 0,
+            ioprio: 0,
+            fd: timer,
+            off: 0,
+            addr: 0,
+            len: sys::POLL_ADD_MULTI,
+            op_flags: POLL_READABLE,
+            user_data: ud(K_ALARM, 0, 0, 0),
+            buf_group: 0,
+            personality: 0,
+            addr_len: 0,
+            addr3: 0,
+            pad2: 0,
+        });
+        self.rx.alarm_armed = true;
+        self.rx.multishots += 1;
+    }
+}
+
 /// `POLLIN`.
 const POLL_READABLE: u32 = 1;
 
 impl RxState {
+    /// A completion of the timer's poll.
+    pub(super) fn alarm_fired(&mut self, res: i32, flags: u32) {
+        if flags & sys::CQE_F_MORE == 0 {
+            // (Armed again by the next submit, and if the timer has gone off
+            // by then the new poll reports it at once.)
+            self.multishots = self.multishots.saturating_sub(1);
+            self.alarm_armed = false;
+            self.hk = true;
+        }
+        self.alarm_rang |= res >= 0;
+    }
+
     /// A completion of a watch. Returns the error that ended it, and
     /// whether it is armed again all the same.
     pub(super) fn watch_fired(&mut self, idx: usize, gen: u8, res: i32, flags: u32) -> Option<(i32, bool)> {

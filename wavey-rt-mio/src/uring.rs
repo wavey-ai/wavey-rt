@@ -244,6 +244,7 @@ const K_GSO_RESENT: u64 = 5;
 const K_WAKE: u64 = 6;
 const K_INTERNAL: u64 = 7;
 const K_POLL: u64 = 8;
+const K_ALARM: u64 = 9;
 
 #[inline]
 fn ud(kind: u64, idx: usize, gen: u32, aux: u32) -> u64 {
@@ -1325,7 +1326,12 @@ struct RxState {
     refused_addrs: VecDeque<SocketAddr>,
     wake: Option<Arc<WakeShared>>,
     wake_armed: bool,
-    /// Multishot requests the kernel holds (receives + wake poll).
+    /// A timer the ring watches ([`Ring::watch_alarm`]), whether its poll is
+    /// armed, and whether it has gone off since the owner last asked.
+    alarm: Option<RawFd>,
+    alarm_armed: bool,
+    alarm_rang: bool,
+    /// Multishot requests the kernel holds (receives + wake and timer polls).
     multishots: u32,
     /// A watched socket became readable ([`Ring::take_readable`]).
     readable: bool,
@@ -1702,6 +1708,7 @@ impl Completions<'_> {
                     }
                     return Some(Event::Wake);
                 }
+                K_ALARM => rx.alarm_fired(res, flags),
                 _ => continue,
             }
         }
@@ -2245,6 +2252,9 @@ impl Ring {
             refused_addrs: VecDeque::with_capacity(REFUSED_ADDR_CAP),
             wake: None,
             wake_armed: false,
+            alarm: None,
+            alarm_armed: false,
+            alarm_rang: false,
             multishots: 0,
             readable: false,
             hk: false,
@@ -3318,6 +3328,12 @@ impl Ring {
             self.rx.wake_armed = true;
             self.rx.multishots += 1;
         }
+        if let (Some(timer), false) = (self.rx.alarm, self.rx.alarm_armed) {
+            if self.tx.sq_free() == 0 {
+                return Ok(false);
+            }
+            self.push_alarm(timer);
+        }
         while let Some(&idx) = self.rx.rearm.last() {
             let idx = idx as usize;
             let s = self.rx.socks[idx];
@@ -3573,7 +3589,7 @@ impl Ring {
             let sqe = unsafe { &*self.tx.sqes.add((pos & self.tx.sq_mask) as usize) };
             if matches!(
                 sqe.user_data >> 56,
-                K_RECV | K_RECVMSG | K_WAKE | K_POLL
+                K_RECV | K_RECVMSG | K_WAKE | K_POLL | K_ALARM
             ) {
                 self.rx.multishots = self.rx.multishots.saturating_sub(1);
             }
