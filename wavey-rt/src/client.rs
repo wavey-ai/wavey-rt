@@ -149,7 +149,10 @@ pub struct ListenerLimits {
     /// Default 4,096.
     pub max_waiting: usize,
     /// What callers can make the listener do before they have shown that
-    /// they are there, and how many connections it carries.
+    /// they are there, and how many connections it carries. A connection
+    /// whose contributor never sends anything stays open like any quiet
+    /// one; where all of them send soon after they connect,
+    /// [`AdmissionLimits::heard_timeout`] ends it.
     pub admission: AdmissionLimits,
 }
 

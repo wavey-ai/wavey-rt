@@ -28,10 +28,21 @@
 //!   every release send one 16-byte path probe with it in the very pass
 //!   that handles the ServerHello, one round trip after the ServerHello
 //!   left (not when they measured a round trip under 50 us; and it is not
-//!   repeated by releases that lack this file). The session is `Heard`.
+//!   repeated by releases that lack this file). The session is `Heard`:
+//!   somebody is at that address, and no more. Whoever says hello from an
+//!   address of his own can send this probe, also with a recorded hello.
 //! * Media, a repair or feedback that verifies under the session's keys.
 //!   A viewer of any release sends feedback within 10 ms of the first
 //!   media it receives. The session is `Proven`.
+//!
+//! A peer that has nothing to send or to acknowledge says nothing after its
+//! probe: a viewer whose stream has not begun, and an uploader that waits
+//! for its source, stay `Heard` for as long as that lasts, and no message
+//! makes them say more. They look exactly like a caller that has left, and
+//! releases that lack this file never notice that a session of theirs has
+//! gone. So time alone does not remove a `Heard` session unless the
+//! application asks for it ([`AdmissionLimits::heard_timeout`]); it gives
+//! way when its place is needed.
 
 use super::*;
 use wavey_rt_core::SessionCrypto;
@@ -64,6 +75,18 @@ pub struct AdmissionLimits {
     /// that nothing has been sent to has asked nothing of its caller and
     /// waits ten times as long. Default 30 s. `Duration::MAX`: for ever.
     pub unproven_timeout: Duration,
+    /// How long a session may wait, once its caller has been heard from,
+    /// for the first datagram that verifies under its keys, before the
+    /// engine removes it ([`Engine::pop_expired`]). Default
+    /// `Duration::MAX`, for ever: a caller that has connected and waits for
+    /// a stream to begin sends nothing, so it cannot be told from one that
+    /// has left, and it would not learn that its session is gone. (Such a
+    /// session takes about 6 KiB, and the oldest gives way when
+    /// [`max_sessions`](Self::max_sessions) is reached.) Where every caller
+    /// sends media soon after it connects, set it to a little more than the
+    /// longest pause before that: callers that connect and stay silent then
+    /// go by themselves.
+    pub heard_timeout: Duration,
     /// Bytes of datagrams a session may be sent before its caller has been
     /// heard from. It exists so that a viewer's first frame is on its way
     /// at once and not a round trip later, so it should hold the largest
@@ -102,6 +125,7 @@ impl Default for AdmissionLimits {
             max_sessions: 65_536,
             max_unproven: 1_024,
             unproven_timeout: Duration::from_secs(30),
+            heard_timeout: Duration::MAX,
             unproven_media: 1 << 20,
             unproven_media_total: 64 << 20,
             peer_timeout: Duration::from_secs(120),
@@ -130,7 +154,7 @@ const STARVED_RETRY_US: u64 = 100_000;
 /// A single-place listener answers no other caller for this long after a
 /// first one appeared.
 const SINGLE_HEAD_START_US: u64 = 100_000;
-/// Callers that may compete for that place at once.
+/// Callers that may compete for that place at once, silent or heard.
 const SINGLE_CANDIDATES: usize = 256;
 /// A peer is gone after this many looks, a quarter of
 /// [`AdmissionLimits::peer_timeout`] apart, that each found media sent and
@@ -150,9 +174,11 @@ const HELLOS_KEPT: usize = 128;
 /// Answers a caller keeps the keys of until one of them is confirmed.
 const ANSWERS: usize = 16;
 /// Answers after a caller's first that wait for their key exchange, and
-/// how many a pass completes (about a quarter of a millisecond each).
+/// the least time between two of these. One takes about a quarter of a
+/// millisecond, so whatever arrives they take an eighth of the thread's time
+/// at most, and never delay the engine's other sessions by more than one.
 const ANSWERS_WAITING: usize = 32;
-const ANSWERS_PER_PASS: usize = 2;
+const ANSWERS_GAP_US: u64 = 2_000;
 /// Answers a caller remembers having seen without keeping their keys.
 const TAGS: usize = 256;
 /// Longest time between two hellos of a caller that is in doubt.
@@ -180,6 +206,7 @@ type Watch = (u64, u32, u32);
 pub(crate) struct Admission {
     limits: AdmissionLimits,
     unproven_us: u64,
+    heard_us: u64,
     look_us: u64,
     /// [`Engine::set_accepting`].
     accepting: bool,
@@ -191,7 +218,7 @@ pub(crate) struct Admission {
     silent: usize,
     heard: usize,
     silent_q: VecDeque<Watch>,
-    heard_q: VecDeque<(u32, u32)>,
+    heard_q: VecDeque<Watch>,
     patrol_q: VecDeque<Watch>,
     /// Of `unproven_media_total`: in use, and when shares of sessions that
     /// never answered come back.
@@ -206,13 +233,15 @@ pub(crate) struct Admission {
     /// sessions removed.
     pub(crate) events: u64,
     /// Single-place listener: since when somebody wants the place, and the
-    /// candidate the application was told about (0: none).
+    /// caller the application goes by, the last it was told about (0: none).
     single_since_us: u64,
     single_reported: u32,
     /// Answers after a caller's first, waiting for their key exchange, and
-    /// how many have come since the list was last empty.
+    /// how many have come since the list was last empty. The next is done
+    /// at `answers_at`.
     answers: Vec<RawAnswer>,
     answers_seen: u64,
+    answers_at: u64,
     pub(crate) stats: AdmissionStats,
 }
 
@@ -234,6 +263,7 @@ impl Admission {
         Self {
             limits: *limits,
             unproven_us: micros(limits.unproven_timeout).max(1),
+            heard_us: micros(limits.heard_timeout).max(1),
             look_us: (micros(limits.peer_timeout) / u64::from(STRIKES)).max(1),
             accepting: true,
             report_unproven: true,
@@ -253,6 +283,7 @@ impl Admission {
             single_reported: 0,
             answers: Vec::new(),
             answers_seen: 0,
+            answers_at: 0,
             stats: AdmissionStats::default(),
         }
     }
@@ -265,9 +296,13 @@ impl Admission {
         self.sessions
     }
 
-    #[inline]
-    pub(crate) fn has_answers(&self) -> bool {
-        !self.answers.is_empty()
+    /// When [`Engine::complete_answers`] has something to do.
+    fn answers_due(&self) -> u64 {
+        if self.answers.is_empty() {
+            u64::MAX
+        } else {
+            self.answers_at
+        }
     }
 
     /// The longest latency a peer may ask for where this side wants `own`.
@@ -277,7 +312,9 @@ impl Admission {
 
     fn rearm(&mut self) {
         let front = |q: &VecDeque<Watch>| q.front().map_or(u64::MAX, |w| w.0);
-        self.wake_at = front(&self.silent_q);
+        self.wake_at = front(&self.silent_q)
+            .min(front(&self.heard_q))
+            .min(self.answers_due());
         self.check_at = self
             .wake_at
             .min(front(&self.patrol_q))
@@ -305,8 +342,9 @@ pub(crate) struct Opening {
     /// listener's shows when a datagram verifies.
     answers: Vec<Answer>,
     active: usize,
-    /// Answers seen, with how often, without their keys.
-    tags: Vec<(u64, u8)>,
+    /// Answers seen, with how often, and how far they got, without their
+    /// keys.
+    tags: Vec<(u64, u8, Turn)>,
     /// A key exchange has been completed or has failed.
     tried: bool,
     probes: u8,
@@ -343,11 +381,24 @@ impl Answer {
     }
 }
 
+/// How far an answer got. The least go first, so that the same forged
+/// answers over and over cannot keep the listener's from having its turn.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Turn {
+    None,
+    /// Its key exchange was done, but it gave way to others before media
+    /// had been sent under its keys for long enough.
+    Opened,
+    /// Media under its keys stayed unanswered.
+    Failed,
+}
+
 struct RawAnswer {
     slot: u32,
     id: u32,
     tag: u64,
     seen: u8,
+    turn: Turn,
     echoed: bool,
     rtt_us: u64,
     hs: HandshakePayload,
@@ -355,8 +406,8 @@ struct RawAnswer {
 }
 
 impl RawAnswer {
-    fn rank(&self) -> Rank {
-        (self.echoed, self.seen > 1)
+    fn rank(&self) -> (Rank, std::cmp::Reverse<Turn>) {
+        ((self.echoed, self.seen > 1), std::cmp::Reverse(self.turn))
     }
 }
 
@@ -383,6 +434,14 @@ impl Opening {
     /// The latency to ask for, whatever a taken answer has made of it.
     pub(crate) fn asked_us(&self) -> u64 {
         self.asked_us
+    }
+
+    fn note_turn(&mut self, tag: u64, turn: Turn) {
+        if let Some(t) = self.tags.iter_mut().find(|t| t.0 == tag) {
+            t.2 = turn;
+        } else if self.tags.len() < TAGS {
+            self.tags.push((tag, 1, turn));
+        }
     }
 
     pub(crate) fn note_hello(&mut self, ts: u32) {
@@ -500,6 +559,7 @@ impl Engine {
             id: common.conn_id,
             tag,
             seen: 1,
+            turn: Turn::None,
             echoed,
             rtt_us,
             hs: hs.clone(),
@@ -512,19 +572,20 @@ impl Engine {
             return;
         }
         // Another one. Which is the listener's cannot be told from the
-        // message, so none is refused; but each costs a key exchange, so a
-        // pass completes few and few wait, picked at random from all that
-        // came (an attacker that puts any number in front of the
-        // listener's does not keep that out), those seen before first (the
-        // listener's comes again with every hello).
+        // message, so none is refused; but each costs a key exchange, so
+        // these are done one at a time, spread out, and few wait: picked at
+        // random from all that came (an attacker that puts any number in
+        // front of the listener's does not keep that out), those seen
+        // before first (the listener's comes again with every hello), and
+        // of these the ones that have not had their turn.
         if let Some(t) = op.tags.iter_mut().find(|t| t.0 == tag) {
             t.1 = t.1.saturating_add(1);
-            raw.seen = t.1;
+            (raw.seen, raw.turn) = (t.1, t.2);
         } else if op.tags.len() < TAGS {
-            op.tags.push((tag, 1));
+            op.tags.push((tag, 1, Turn::None));
         } else {
             let at = self.hello_index.hasher().hash_one((tag, now_us)) as usize % TAGS;
-            op.tags[at] = (tag, 1);
+            op.tags[at] = (tag, 1, Turn::None);
         }
         self.adm.answers_seen += 1;
         let waiting = &mut self.adm.answers;
@@ -536,13 +597,14 @@ impl Engine {
         }
         if waiting.len() < ANSWERS_WAITING {
             waiting.push(raw);
+            self.adm.rearm();
             return;
         }
         self.adm.stats.answers_ignored += 1;
         let pick = self
             .hello_index
             .hasher()
-            .hash_one((tag, self.adm.answers_seen))
+            .hash_one((tag, now_us, self.adm.answers_seen))
             % self.adm.answers_seen;
         let least = (0..waiting.len()).min_by_key(|&i| waiting[i].rank()).unwrap();
         if waiting[least].rank() < raw.rank() {
@@ -552,20 +614,23 @@ impl Engine {
         }
     }
 
-    /// Completes `ANSWERS_PER_PASS` of the key exchanges left by
-    /// [`server_hello`](Self::server_hello). While any are left the engine
-    /// has another pass to make.
-    #[cold]
-    pub(crate) fn complete_answers(&mut self, now_us: u64) {
-        for _ in 0..ANSWERS_PER_PASS {
+    /// Completes one of the key exchanges left by
+    /// [`server_hello`](Self::server_hello). The next has to wait for
+    /// `ANSWERS_GAP_US`: the engine sleeps in between, however fast forged
+    /// answers come in.
+    fn complete_answers(&mut self, now_us: u64) {
+        loop {
             let waiting = &mut self.adm.answers;
             let Some(next) = (0..waiting.len()).max_by_key(|&i| waiting[i].rank()) else {
                 break;
             };
             let raw = waiting.swap_remove(next);
             let e = &self.slots[raw.slot as usize];
+            // (Those of a caller that is confirmed or gone cost nothing.)
             if e.local_id == raw.id && e.opening.is_some() {
                 self.complete_answer(now_us, &raw);
+                self.adm.answers_at = now_us.saturating_add(ANSWERS_GAP_US);
+                break;
             }
         }
         if self.adm.answers.is_empty() {
@@ -579,6 +644,7 @@ impl Engine {
         let Some(op) = e.opening.as_mut() else {
             return;
         };
+        op.note_turn(raw.tag, raw.turn.max(Turn::Opened));
         let Some(crypto) = op
             .kp
             .as_ref()
@@ -605,7 +671,9 @@ impl Engine {
             rtt_us: raw.rtt_us,
             seen: raw.seen,
             echoed: raw.echoed,
-            failed: false,
+            // (One that is back must not push out those still waiting for
+            // their turn.)
+            failed: raw.turn == Turn::Failed,
         });
         // The one in use stays until it has had its chance, unless this
         // one has come again and that one has not.
@@ -694,6 +762,7 @@ impl Engine {
             // A listener with these keys would have sent feedback.
             let active = op.active;
             op.answers[active].failed = true;
+            op.note_turn(op.answers[active].tag, Turn::Failed);
             op.doubt = true;
             op.trial_since_us = Some(now_us);
             let fresh = |op: &Opening| {
@@ -958,7 +1027,9 @@ impl Engine {
     /// Pops the id of a session the engine removed by itself: an accepted
     /// one whose caller was never heard from
     /// ([`AdmissionLimits::unproven_timeout`]), had to make room for
-    /// another, or stopped answering ([`AdmissionLimits::peer_timeout`]).
+    /// another, said nothing more
+    /// ([`AdmissionLimits::heard_timeout`]), or stopped answering
+    /// ([`AdmissionLimits::peer_timeout`]).
     /// Such an id is unknown to the engine from then on, as after
     /// [`remove_session`](Self::remove_session). A session that goes before
     /// [`pop_accepted`](Self::pop_accepted) has returned it is not reported
@@ -1024,23 +1095,27 @@ impl Engine {
         room
     }
 
-    /// The place of a single-place listener is held by a peer that has
-    /// shown that it is there. With pre-shared keys that takes the keys (a
-    /// recorded hello can be replayed); in a key exchange anybody has them.
+    /// The place of a single-place listener is held by a peer that has sent
+    /// a datagram only it can write. A caller that has merely been heard is
+    /// a candidate like any other: a stranger gets that far with two
+    /// datagrams, and stays there without another word.
     fn single_taken(&self) -> bool {
-        let claimed = self.listener_sessions - self.adm.silent - self.adm.heard;
-        let by_exchange = self.listen_cfg.as_ref().is_some_and(|c| c.crypto.is_none());
-        claimed != 0 || (by_exchange && self.adm.heard != 0)
+        self.listener_sessions != self.adm.silent + self.adm.heard
     }
 
     /// Makes room for one more session beside `pending` that are on their
     /// way.
     fn make_room(&mut self, now_us: u64, pending: usize) -> bool {
-        let mut most = self.adm.limits.max_unproven;
         if self.single_listener {
-            most = most.min(SINGLE_CANDIDATES);
+            // Two at least: the one the application goes by, and another.
+            let most = self.adm.limits.max_unproven.clamp(2, SINGLE_CANDIDATES);
+            while self.adm.silent + self.adm.heard + pending >= most {
+                if !self.evict_silent(now_us) && !self.evict_heard(now_us) {
+                    return false;
+                }
+            }
         }
-        while self.adm.silent + pending >= most {
+        while self.adm.silent + pending >= self.adm.limits.max_unproven {
             if !self.evict_silent(now_us) {
                 return false;
             }
@@ -1073,12 +1148,47 @@ impl Engine {
         }
     }
 
+    /// Single-place listener: the application goes by `idx` from here on.
+    /// If it was told of another since it was told of `idx`, it is told of
+    /// `idx` again.
+    fn go_by(&mut self, idx: usize) {
+        let e = &mut self.slots[idx];
+        let id = e.local_id;
+        let was = std::mem::replace(&mut self.adm.single_reported, id);
+        if was != id && e.told && !self.accepted.contains(&id) {
+            e.told_again = true;
+            self.accepted.push_back(id);
+            self.adm.events += 1;
+        } else {
+            self.tell(idx);
+        }
+    }
+
+    /// Single-place listener: the caller the application went by has gone.
+    /// The oldest of the others takes over, one that was heard before any
+    /// that was not.
+    fn go_by_another(&mut self) {
+        let heard = self
+            .adm
+            .heard_q
+            .iter()
+            .find(|&&(_, i, id)| self.slots[i as usize].is_now(id, Standing::Heard));
+        let next = heard.or_else(|| {
+            self.adm.silent_q.iter().find(|&&(_, i, id)| {
+                self.adm.report_unproven && self.slots[i as usize].is_now(id, Standing::Silent)
+            })
+        });
+        if let Some(&(_, i, _)) = next {
+            self.go_by(i as usize);
+        }
+    }
+
     /// Slot `idx` holds a session just made from a hello.
     pub(crate) fn admitted(&mut self, idx: usize, now_us: u64) {
         let e = &mut self.slots[idx];
         e.standing = Standing::Silent;
         e.unsettled = true;
-        e.told = false;
+        (e.told, e.told_again) = (false, false);
         // For a listener's session: when it was accepted.
         e.last_hs_us = now_us;
         let id = e.local_id;
@@ -1088,13 +1198,12 @@ impl Engine {
         self.adm.silent_q.push_back((due, idx as u32, id));
         self.adm.rearm();
         // One place: the application hears of the first candidate, as it
-        // always did, and of another only if that one wins the place.
-        let first = !self.single_listener || self.adm.single_reported == 0;
-        if self.adm.report_unproven && first {
-            if self.single_listener {
-                self.adm.single_reported = id;
-            }
+        // always did, and of another only if that one shows more.
+        if !self.adm.report_unproven {
+        } else if !self.single_listener {
             self.tell(idx);
+        } else if self.adm.single_reported == 0 {
+            self.go_by(idx);
         }
     }
 
@@ -1103,7 +1212,7 @@ impl Engine {
         let e = &mut self.slots[idx];
         e.standing = Standing::Heard;
         e.closed_since_us = 0;
-        let (id, by_exchange) = (e.local_id, e.pqc_reply.is_some());
+        let id = e.local_id;
         self.adm.pool_used -= e.spent;
         self.adm.silent -= 1;
         self.adm.heard += 1;
@@ -1111,14 +1220,20 @@ impl Engine {
             let slots = &self.slots;
             self.adm
                 .heard_q
-                .retain(|&(i, id)| slots[i as usize].is_now(id, Standing::Heard));
+                .retain(|&(_, i, id)| slots[i as usize].is_now(id, Standing::Heard));
         }
-        self.adm.heard_q.push_back((idx as u32, id));
+        let due = now_us.saturating_add(self.adm.heard_us);
+        self.adm.heard_q.push_back((due, idx as u32, id));
         self.watch(idx, now_us);
         if !self.single_listener {
             self.tell(idx);
-        } else if by_exchange {
-            self.claim_place(idx);
+            return;
+        }
+        // An application that sends to the caller it goes by should not go
+        // on with one that is silent when there is one that is not.
+        let by = self.slot_of(self.adm.single_reported);
+        if by.is_none_or(|i| self.slots[i].standing == Standing::Silent) {
+            self.go_by(idx);
         }
     }
 
@@ -1164,6 +1279,7 @@ impl Engine {
 
     /// `idx` wins the place of a single-place listener.
     fn claim_place(&mut self, idx: usize) {
+        self.go_by(idx);
         for i in 0..self.slots.len() {
             let e = &self.slots[i];
             if i != idx
@@ -1173,8 +1289,6 @@ impl Engine {
                 self.expire(i);
             }
         }
-        self.adm.single_reported = self.slots[idx].local_id;
-        self.tell(idx);
     }
 
     fn evict_silent(&mut self, now_us: u64) -> bool {
@@ -1194,26 +1308,36 @@ impl Engine {
     }
 
     fn evict_heard(&mut self, now_us: u64) -> bool {
-        while let Some(&(i, id)) = self.adm.heard_q.front() {
-            let e = &self.slots[i as usize];
-            if e.is_now(id, Standing::Heard) {
-                if now_us.saturating_sub(e.last_hs_us) < EVICT_AGE_US {
-                    return false;
-                }
-                self.adm.stats.evicted += 1;
-                self.expire(i as usize);
-                return true;
+        // The oldest; the one a single-place listener goes by last of all.
+        let mut oldest = None;
+        let mut at = 0;
+        while let Some(&(_, i, id)) = self.adm.heard_q.get(at) {
+            if !self.slots[i as usize].is_now(id, Standing::Heard) {
+                self.adm.heard_q.remove(at);
+                continue;
             }
-            self.adm.heard_q.pop_front();
+            oldest = Some(i as usize);
+            if id != self.adm.single_reported {
+                break;
+            }
+            at += 1;
         }
-        false
+        let Some(i) = oldest else {
+            return false;
+        };
+        if now_us.saturating_sub(self.slots[i].last_hs_us) < EVICT_AGE_US {
+            return false;
+        }
+        self.adm.stats.evicted += 1;
+        self.expire(i);
+        true
     }
 
     /// Removes an accepted session on the engine's own account.
     fn expire(&mut self, idx: usize) {
         let e = &self.slots[idx];
         let id = e.local_id;
-        let told = e.told && !self.accepted.contains(&id);
+        let told = e.told && (e.told_again || !self.accepted.contains(&id));
         self.remove_session(id);
         self.adm.stats.expired += 1;
         if told {
@@ -1250,15 +1374,23 @@ impl Engine {
             Standing::Proven => {}
         }
         self.adm.sessions -= 1;
-        if self.adm.single_reported == e.local_id {
-            self.adm.single_reported = 0;
-        }
+        let id = e.local_id;
         self.adm.rearm();
+        if self.adm.single_reported == id {
+            self.adm.single_reported = 0;
+            if self.single_listener {
+                self.go_by_another();
+            }
+        }
     }
 
-    /// Timeouts, at most `PER_PASS` of each kind.
+    /// A caller's further answers, and timeouts, at most `PER_PASS` of each
+    /// kind.
     #[cold]
     pub(crate) fn run_admission(&mut self, now_us: u64) {
+        if self.adm.answers_due() <= now_us {
+            self.complete_answers(now_us);
+        }
         while let Some(&(_, bytes)) = self.adm.debts.front().filter(|d| d.0 <= now_us) {
             self.adm.debts.pop_front();
             self.adm.pool_used -= bytes;
@@ -1284,6 +1416,15 @@ impl Engine {
                 self.expire(i as usize);
             } else {
                 self.adm.silent_q.push_back((now_us.saturating_add(wait), i, id));
+            }
+        }
+        for _ in 0..PER_PASS {
+            let Some(&(_, i, id)) = self.adm.heard_q.front().filter(|w| w.0 <= now_us) else {
+                break;
+            };
+            self.adm.heard_q.pop_front();
+            if self.slots[i as usize].is_now(id, Standing::Heard) {
+                self.expire(i as usize);
             }
         }
         let look = self.adm.look_us;

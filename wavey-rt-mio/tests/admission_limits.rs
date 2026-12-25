@@ -12,7 +12,7 @@ use wavey_rt_core::wire::{
     CommonHeader, HandshakeKind, HandshakePayload, PacketType, COMMON_HDR_LEN,
     HANDSHAKE_PAYLOAD_LEN,
 };
-use wavey_rt_core::{HybridKeypair, Priority, SessionConfig};
+use wavey_rt_core::{HybridKeypair, Priority, SessionConfig, MLKEM768_CT_LEN};
 use wavey_rt_mio::{AdmissionLimits, Engine, EngineConfig, HandshakeWorker, IoBackend, ShardGroup};
 
 fn any() -> SocketAddr {
@@ -208,6 +208,7 @@ fn the_defaults_are_the_documented_ones() {
     assert_eq!(l.max_sessions, 65_536);
     assert_eq!(l.max_unproven, 1_024);
     assert_eq!(l.unproven_timeout, Duration::from_secs(30));
+    assert_eq!(l.heard_timeout, Duration::MAX);
     assert_eq!(l.unproven_media, 1 << 20);
     assert_eq!(l.unproven_media_total, 64 << 20);
     assert_eq!(l.peer_timeout, Duration::from_secs(120));
@@ -281,6 +282,232 @@ fn the_engine_asks_to_be_woken_for_the_removal() {
         let after = (lst.now - start).as_secs_f64();
         assert!((19.0..=23.0).contains(&after), "{after} s, {wakes} wakes");
         assert_eq!(lst.eng.next_timeout(lst.now), None);
+    });
+}
+
+/// `heard_timeout`: a caller that connected and never sent anything of its
+/// own goes, the engine wakes for that by itself, and one that has sent
+/// media stays. Without it (the default) both stay.
+#[test]
+fn a_caller_that_says_nothing_more_goes_if_the_application_wants_it() {
+    on_each_backend(|config| {
+        for limit in [Duration::from_secs(20), Duration::MAX] {
+            let mut l = AdmissionLimits::default();
+            l.heard_timeout = limit;
+            let mut lst = Node::listener(&config(l));
+            let to = lst.eng.local_addr();
+            let mut callers = Node::caller(&config(AdmissionLimits::default()));
+            let c = callers.eng.connect(callers.now, to, cfg());
+            callers
+                .eng
+                .send_unit(callers.now, c, 1, 0, 1, Priority::Ref, b"media")
+                .unwrap();
+            let sender = lst.until("accepted", |e| {
+                callers.step(Duration::from_micros(100));
+                e.pop_accepted()
+            });
+            lst.until("its media arrives", |e| {
+                callers.step(Duration::from_micros(100));
+                e.recv_any_with(Instant::now(), |_, _, _| ())
+            });
+            for _ in 0..200 {
+                callers.step(ms(1));
+                lst.step(ms(1));
+            }
+            let raw = Raw::new(5);
+            raw.hello(to);
+            let ghost = lst.accepted();
+            assert_eq!(lst.until("answered", |_| raw.answer()), ghost);
+            raw.probe(to, ghost);
+            lst.until("the probe is taken", |e| {
+                (e.io_stats().sessions_unproven == 0).then_some(())
+            });
+            let start = lst.now;
+            let mut wakes = 0;
+            while lst.eng.is_connected(ghost) {
+                let Some(wait) = lst.eng.next_timeout(lst.now) else {
+                    break;
+                };
+                wakes += 1;
+                assert!(wakes < 200, "woken again and again");
+                lst.step(wait.max(Duration::from_micros(1)));
+            }
+            let after = (lst.now - start).as_secs_f64();
+            if limit == Duration::MAX {
+                for _ in 0..360 {
+                    lst.step(Duration::from_secs(10));
+                }
+                assert!(lst.eng.is_connected(ghost));
+                assert_eq!(lst.eng.pop_expired(), None);
+            } else {
+                assert!((19.0..=21.0).contains(&after), "{after} s, {wakes} wakes");
+                assert_eq!(lst.eng.pop_expired(), Some(ghost));
+            }
+            for _ in 0..10 {
+                lst.step(Duration::from_secs(10));
+            }
+            assert!(lst.eng.is_connected(sender), "the sender went");
+            assert_eq!(lst.eng.pop_expired(), None);
+        }
+    });
+}
+
+/// A single-place listener: which caller the application goes by, from the
+/// first hello to the one that takes the place, and after it has let that
+/// one go.
+#[test]
+fn a_single_place_listener_names_the_caller_to_go_by() {
+    on_each_backend(|config| {
+        let mut lst = Node::listener(&config(AdmissionLimits::default()));
+        lst.eng.set_single_listener(cfg());
+        let to = lst.eng.local_addr();
+        // A real caller whose probe takes its time: it is silent so far.
+        let mut slow = Node::caller(&config(AdmissionLimits::default()));
+        let s = slow.eng.connect(slow.now, to, cfg());
+        slow.step(ms(0));
+        let first = lst.accepted();
+        lst.step(ms(150));
+        // A stranger who is there is the better guess.
+        let strangers = [Raw::new(1), Raw::new(2)];
+        let mut ids = Vec::new();
+        for r in &strangers {
+            r.hello(to);
+            let id = lst.until("answered", |_| r.answer());
+            assert_eq!(lst.eng.pop_accepted(), None, "a hello alone changes nothing");
+            r.probe(to, id);
+            lst.take_in();
+            // One that is there is enough: the second is not named.
+            let named = ids.is_empty().then_some(id);
+            assert_eq!(lst.eng.pop_accepted(), named);
+            ids.push(id);
+        }
+        assert_eq!(lst.eng.pop_accepted(), None);
+        assert_eq!(lst.eng.pop_expired(), None);
+        assert!(lst.eng.is_connected(first));
+        // The first one's media: it has the place, and is named again.
+        slow.eng
+            .send_unit(slow.now, s, 1, 0, 1, Priority::Ref, b"media")
+            .unwrap();
+        lst.until("the media arrives", |e| {
+            slow.step(Duration::from_micros(100));
+            e.recv_any_with(Instant::now(), |cid, _, _| assert_eq!(cid, first))
+        });
+        assert_eq!(lst.eng.pop_accepted(), Some(first));
+        assert_eq!(lst.eng.pop_accepted(), None);
+        assert_eq!(lst.eng.pop_expired(), Some(ids[0]));
+        assert_eq!(lst.eng.pop_expired(), None, "nobody was told of the other");
+        assert_eq!(lst.eng.io_stats().sessions_accepted, 1);
+        // It keeps the place until the application lets it go.
+        let late = [Raw::new(3), Raw::new(4)];
+        late[0].hello(to);
+        lst.take_in();
+        assert_eq!(late[0].answer(), None);
+        assert!(lst.eng.remove_session(first));
+        late[0].hello(to);
+        let a = lst.accepted();
+        lst.step(ms(150));
+        late[1].hello(to);
+        let b = lst.until("answered", |_| late[1].answer());
+        assert_eq!(lst.eng.pop_accepted(), None);
+        // Of two candidates one is let go: the other is named.
+        assert!(lst.eng.remove_session(a));
+        assert_eq!(lst.eng.pop_accepted(), Some(b));
+        assert_eq!(lst.eng.pop_expired(), None);
+    });
+}
+
+/// The smallest limits there are do not make a stranger's session the only
+/// one a single-place listener has room for.
+#[test]
+fn small_limits_leave_room_for_the_upstream() {
+    on_each_backend(|config| {
+        for (max_sessions, max_unproven) in [(1, 1_024), (65_536, 1), (1, 1)] {
+            let mut l = AdmissionLimits::default();
+            (l.max_sessions, l.max_unproven) = (max_sessions, max_unproven);
+            let mut lst = Node::listener(&config(l));
+            lst.eng.set_single_listener(cfg());
+            let to = lst.eng.local_addr();
+            let stranger = Raw::new(1);
+            stranger.hello(to);
+            let id = lst.until("answered", |_| stranger.answer());
+            stranger.probe(to, id);
+            lst.take_in();
+            lst.step(ms(2_000));
+            let mut up = Node::caller(&config(AdmissionLimits::default()));
+            let c = up.eng.connect(up.now, to, cfg());
+            up.eng
+                .send_unit(up.now, c, 1, 0, 1, Priority::Ref, b"media")
+                .unwrap();
+            let heard = lst.until("the upstream is heard", |e| {
+                up.step(Duration::from_micros(100));
+                e.recv_any_with(Instant::now(), |cid, _, _| cid)
+            });
+            assert_ne!(heard, id);
+            assert!(!lst.eng.is_connected(id));
+        }
+    });
+}
+
+/// Forged answers to a caller cost a key exchange each. They are spread
+/// out, one every two milliseconds, and the engine sleeps in between, so
+/// that the other sessions of its thread are not held up.
+#[test]
+fn a_flood_of_forged_answers_does_not_keep_the_engine_busy() {
+    on_each_backend(|config| {
+        let mut n = Node::caller(&config(AdmissionLimits::default()));
+        let net = socket();
+        let id = n.eng.connect(n.now, net.local_addr().unwrap(), cfg());
+        let mut buf = [0u8; 2048];
+        let len = n.until("the hello leaves", |_| net.recv(&mut buf).ok());
+        let hello = CommonHeader::decode(&buf[..len]).unwrap();
+        let body = HandshakePayload::decode(&buf[COMMON_HDR_LEN..len]).unwrap();
+        // The all-zero X25519 key gives no shared secret, so that each
+        // key exchange counts as an answer ignored.
+        for k in 1..=30u8 {
+            let mut d = vec![0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN];
+            CommonHeader {
+                pkt_type: PacketType::Handshake,
+                flags: HandshakeKind::ServerHello as u8,
+                path_id: 0,
+                payload_len: (HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN) as u16,
+                conn_id: body.peer_conn_id,
+                seq: 0,
+                timestamp_us: hello.timestamp_us,
+            }
+            .encode(&mut d);
+            HandshakePayload {
+                pubkey: [0; 32],
+                peer_conn_id: k.into(),
+                ..body.clone()
+            }
+            .encode(&mut d[COMMON_HDR_LEN..]);
+            d.extend_from_slice(&[k; MLKEM768_CT_LEN]);
+            net.send_to(&d, n.eng.local_addr()).unwrap();
+        }
+        // The first is tried at once.
+        n.until("the answers arrive", |e| {
+            (e.io_stats().answers_ignored != 0).then_some(())
+        });
+        std::thread::sleep(ms(20));
+        n.step(Duration::from_micros(1));
+        let done = |n: &Node| n.eng.io_stats().answers_ignored;
+        let (start, before) = (n.now, done(&n));
+        let (mut passes, mut asleep) = (0, 0);
+        while done(&n) < 30 {
+            let wait = n.eng.next_timeout(n.now).expect("a deadline");
+            asleep += u32::from(!wait.is_zero());
+            passes += 1;
+            // It may be woken earlier, by other traffic.
+            n.step(wait.clamp(Duration::from_micros(1), Duration::from_micros(100)));
+            let ms = (n.now - start).as_micros() as u64 / 1_000;
+            assert!(done(&n) <= before + 1 + ms / 2, "{} after {ms} ms", done(&n));
+            assert!(passes < 5_000, "{} done", done(&n));
+        }
+        let took = n.now - start;
+        println!("{} key exchanges in {took:?}, {passes} passes", 30 - before);
+        assert!(took <= ms(100), "{took:?}");
+        assert!(asleep * 10 >= passes * 9, "awake for {} of {passes}", passes - asleep);
+        assert!(!n.eng.is_connected(id));
     });
 }
 

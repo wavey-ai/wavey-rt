@@ -416,8 +416,9 @@ fn a_forged_answer_does_not_keep_the_genuine_one_out() {
     ] {
         for listener_first in [false, true] {
             if distinct == 80 && !listener_first {
-                // An uploader has to try them one after another: it gets
-                // there, but not within this test's five seconds.
+                // An uploader has to try them one after another, which can
+                // take longer than this test's five seconds: see
+                // `an_uploader_finds_the_genuine_answer_among_many`.
                 continue;
             }
             let mut j = Joined::new();
@@ -434,6 +435,109 @@ fn a_forged_answer_does_not_keep_the_genuine_one_out() {
             assert!(media.iter().all(Option::is_some), "{media:?}");
         }
     }
+}
+
+/// An attacker that repeats the same eighty answers with every hello, in
+/// the same order, gains nothing by it: the listener's has its turn after a
+/// few hellos, wherever in the burst it falls. (Which answers were tried
+/// used to be the same each time.)
+#[test]
+fn the_same_forged_answers_again_do_not_shut_the_genuine_one_out() {
+    const FORGED: u64 = 80;
+    let mut most = 0;
+    for pair in 0..24u32 {
+        let poll = Poll::new().unwrap();
+        let (mut caller, mut listener) = (engine(&poll, 0), engine(&poll, 1));
+        listener.set_listen_config(cfg());
+        let mut net = Observer::new(&cfg(), listener.local_addr());
+        let mut clock = Clock::new();
+        let id = caller.connect(clock.0, net.addr(), cfg());
+        let mut buf = [0u8; 2048];
+        // What comes from `from`, once it has come.
+        let mut next = |net: &Observer, eng: &mut Engine, clock: &mut Clock| -> Vec<u8> {
+            let from = eng.local_addr();
+            for _ in 0..5_000 {
+                clock.step(eng, Duration::from_micros(10));
+                while let Ok((n, at)) = net.sock.recv_from(&mut buf) {
+                    if at == from {
+                        return buf[..n].to_vec();
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            panic!("nothing came");
+        };
+        let ch = next(&net, &mut caller, &mut clock);
+        net.hello = parse_client_hello(&ch);
+        net.caller = caller.local_addr();
+        net.sock.send_to(&ch, net.listener).unwrap();
+        let genuine = next(&net, &mut listener, &mut clock);
+        assert!(is_server_hello(&genuine));
+        let peer = listener.pop_accepted().expect("accepted");
+        listener
+            .send_unit(clock.0, peer, 1, 0, 1, Priority::Ref, &[4; 300])
+            .expect("queued");
+        let media = next(&net, &mut listener, &mut clock);
+
+        net.distinct = FORGED;
+        let at = (pair as usize * 7) % (FORGED as usize + 1);
+        let mut bursts = 0;
+        while caller.stats(id).unwrap().pkts_recv == 0 {
+            bursts += 1;
+            assert!(bursts <= 4, "the listener's answer, number {at}, was never tried");
+            net.inject(at);
+            net.sock.send_to(&genuine, net.caller).unwrap();
+            net.inject(FORGED as usize - at);
+            // The listener's media goes on meanwhile.
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_micros(100));
+                clock.step(&mut caller, Duration::from_millis(2));
+                net.sock.send_to(&media, net.caller).unwrap();
+            }
+            drain(&net.sock);
+        }
+        most = most.max(bursts);
+    }
+    println!("found after {most} bursts at most");
+}
+
+/// An uploader hears nothing from its listener until it sends under the
+/// right keys, so it has to try the answers one after another. Those that
+/// have failed are not tried again before the rest: with eighty forged ones
+/// repeated around the genuine one it takes seconds, not a minute.
+#[test]
+fn an_uploader_finds_the_genuine_answer_among_many() {
+    const PAIRS: u32 = 8;
+    let limit = Duration::from_secs(5) * PAIRS;
+    let mut sum = Duration::ZERO;
+    for _ in 0..PAIRS {
+        let mut j = Joined::new();
+        (j.net.before, j.net.after, j.net.distinct) = (40, 40, 80);
+        let start = Instant::now();
+        let mut clock = Clock(start);
+        let mut f = 0;
+        while j
+            .peer
+            .and_then(|p| j.listener.stats(p))
+            .is_none_or(|s| s.pkts_recv == 0)
+        {
+            f += 1;
+            let _ = j
+                .caller
+                .send_unit(clock.0, j.id, f, 0, 1, Priority::Ref, &[5; 300]);
+            clock.step(&mut j.caller, Duration::from_micros(500));
+            std::thread::sleep(Duration::from_micros(50));
+            j.net.pump();
+            clock.step(&mut j.listener, Duration::from_micros(500));
+            j.peer = j.peer.or_else(|| j.listener.pop_accepted());
+            std::thread::sleep(Duration::from_micros(50));
+            j.net.pump();
+            let so_far = sum + (clock.0 - start);
+            assert!(so_far <= limit, "{so_far:?} for {PAIRS} uploaders and not done");
+        }
+        sum += clock.0 - start;
+    }
+    println!("{PAIRS} uploaders took {:?} each on average", sum / PAIRS);
 }
 
 /// The same with the first genuine answers lost: only forgeries arrive, and
@@ -664,9 +768,17 @@ struct Pair {
 
 impl Pair {
     fn new(caller_cfg: SessionConfig, listener_cfg: SessionConfig) -> Self {
+        Self::with(caller_cfg, listener_cfg, false)
+    }
+
+    fn with(caller_cfg: SessionConfig, listener_cfg: SessionConfig, single: bool) -> Self {
         let poll = Poll::new().unwrap();
         let (mut caller, mut listener) = (engine(&poll, 0), engine(&poll, 1));
-        listener.set_listen_config(listener_cfg);
+        if single {
+            listener.set_single_listener(listener_cfg);
+        } else {
+            listener.set_listen_config(listener_cfg);
+        }
         let mut clock = Clock::new();
         let id = caller.connect(clock.0, listener.local_addr(), caller_cfg);
         let mut peer = None;
@@ -825,8 +937,42 @@ fn the_first_frame_does_not_wait_for_a_proof() {
     }
 }
 
+/// The path probe every caller sends when it is connected, for the session
+/// a ServerHello in `answer` names. Its sender needs no keys.
+fn probe_for(answer: &[u8]) -> Option<[u8; COMMON_HDR_LEN]> {
+    if !is_server_hello(answer) {
+        return None;
+    }
+    let mut probe = [0u8; COMMON_HDR_LEN];
+    CommonHeader {
+        pkt_type: PacketType::PathProbe,
+        flags: 0,
+        path_id: 0,
+        payload_len: 0,
+        conn_id: HandshakePayload::decode(&answer[COMMON_HDR_LEN..])?.peer_conn_id,
+        seq: 1_000,
+        timestamp_us: 100,
+    }
+    .encode(&mut probe);
+    Some(probe)
+}
+
+/// Sends the probe for every ServerHello that waits at `s`; their ids.
+fn probe_back(s: &UdpSocket, to: SocketAddr) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut buf = [0u8; 2048];
+    while let Ok(n) = s.recv(&mut buf) {
+        if let Some(probe) = probe_for(&buf[..n]) {
+            ids.push(CommonHeader::decode(&probe).unwrap().conn_id);
+            s.send_to(&probe, to).unwrap();
+        }
+    }
+    ids
+}
+
 /// One stray hello must not hold the place of a listener that takes one
-/// upstream; nor must many, or a recorded one played back.
+/// upstream; nor must many, or a recorded one played back; nor when their
+/// sender reads the ServerHello and answers it with a path probe.
 #[test]
 fn stray_hellos_do_not_lock_out_the_upstream() {
     let (caller_cfg, listener_cfg) = keyed();
@@ -840,10 +986,13 @@ fn stray_hellos_do_not_lock_out_the_upstream() {
         assert_eq!(trap.recv(&mut recorded).unwrap(), HELLO);
     }
     let kp = HybridKeypair::generate();
-    for (what, each_turn, turns, by_key) in [
-        ("one", 1, 1, false),
-        ("ten a millisecond", 10, u32::MAX, false),
-        ("one recorded hello, repeated", 1, u32::MAX, true),
+    for (what, each_turn, turns, by_key, probes) in [
+        ("one", 1, 1, false, false),
+        ("one, with a probe", 1, 1, false, true),
+        ("ten a millisecond", 10, u32::MAX, false, false),
+        ("ten a millisecond, with probes", 10, u32::MAX, false, true),
+        ("one recorded hello, repeated", 1, u32::MAX, true, false),
+        ("the same with probes", 1, u32::MAX, true, true),
     ] {
         let poll = Poll::new().unwrap();
         let (mut relay, mut upstream) = (engine(&poll, 0), engine(&poll, 1));
@@ -867,29 +1016,15 @@ fn stray_hellos_do_not_lock_out_the_upstream() {
                     own += 1;
                     let from = &strays[(turn as usize * each_turn + k) % strays.len()];
                     from.send_to(&d, relay.local_addr()).unwrap();
-                    // In the pre-shared-key case the attacker also answers
-                    // from an address of its own: it reads its connection
-                    // id in the ServerHello and names it in a probe.
-                    let mut buf = [0u8; 2048];
-                    while let Ok(n) = from.recv(&mut buf) {
-                        if by_key && is_server_hello(&buf[..n]) {
-                            let sh = HandshakePayload::decode(&buf[COMMON_HDR_LEN..n]).unwrap();
-                            let mut probe = [0u8; COMMON_HDR_LEN];
-                            CommonHeader {
-                                pkt_type: PacketType::PathProbe,
-                                flags: 0,
-                                path_id: 0,
-                                payload_len: 0,
-                                conn_id: sh.peer_conn_id,
-                                seq: 1_000,
-                                timestamp_us: 100,
-                            }
-                            .encode(&mut probe);
-                            from.send_to(&probe, relay.local_addr()).unwrap();
-                        }
-                    }
                 }
                 turn += 1;
+            }
+            for s in &strays {
+                if probes {
+                    probe_back(s, relay.local_addr());
+                } else {
+                    drain(s);
+                }
             }
             relay.service(Instant::now()).unwrap();
             std::thread::sleep(Duration::from_millis(1));
@@ -937,6 +1072,89 @@ fn stray_hellos_do_not_lock_out_the_upstream() {
         assert!(relay.is_connected(heard), "{what}: the upstream was dropped");
         assert!(relay.pop_accepted().is_none());
     }
+}
+
+/// Two datagrams from an address of the stranger's own (a hello, and the
+/// probe for its answer) and then silence: the place is still free, however
+/// many do it and however long ago.
+#[test]
+fn a_stranger_that_was_heard_does_not_hold_the_place() {
+    for strangers in [1u32, 300] {
+        let poll = Poll::new().unwrap();
+        let (mut relay, mut upstream) = (engine(&poll, 0), engine(&poll, 1));
+        relay.set_single_listener(cfg());
+        let kp = HybridKeypair::generate();
+        let s = socket();
+        let mut clock = Clock::new();
+        let mut ids = Vec::new();
+        for own in 1..=strangers {
+            s.send_to(&client_hello(&cfg(), &kp, own), relay.local_addr())
+                .unwrap();
+            let wait = if own == 1 { 200 } else { 1 };
+            for _ in 0..wait {
+                clock.step(&mut relay, Duration::from_millis(1));
+                std::thread::sleep(Duration::from_micros(100));
+                ids.extend(probe_back(&s, relay.local_addr()));
+            }
+        }
+        assert!(!ids.is_empty());
+        for _ in 0..300 {
+            clock.step(&mut relay, Duration::from_secs(1));
+        }
+        let held = ids.iter().filter(|&&id| relay.is_connected(id)).count();
+        assert!(held <= 256, "{held} sessions for one place");
+
+        let id = upstream.connect(clock.0, relay.local_addr(), cfg());
+        let t = Instant::now();
+        let (mut f, mut heard) = (0, None);
+        while heard.is_none() && t.elapsed() < Duration::from_secs(5) {
+            f += 1;
+            let _ = upstream.send_unit(clock.0, id, f, 0, 1, Priority::Ref, b"upstream");
+            upstream.service(clock.0).unwrap();
+            clock.step(&mut relay, Duration::from_millis(1));
+            std::thread::sleep(Duration::from_micros(100));
+            heard = relay.recv_any_with(clock.0, |cid, _, d| (d == b"upstream").then_some(cid));
+        }
+        println!("{strangers} strangers, {held} sessions: the upstream's unit {f} was heard");
+        let heard = heard.flatten().expect("the upstream was locked out");
+        assert!(!ids.contains(&heard));
+        assert_eq!(ids.iter().filter(|&&id| relay.is_connected(id)).count(), 0);
+        assert_eq!(std::iter::from_fn(|| relay.pop_accepted()).last(), Some(heard));
+    }
+}
+
+/// An upstream that has connected and has nothing to send for an hour is
+/// still there when it has, whatever number of strangers said hello and
+/// sent their probes meanwhile. (Nothing tells an old caller that its
+/// session has gone.)
+#[test]
+fn strangers_do_not_push_out_an_upstream_that_waits() {
+    let mut p = Pair::with(cfg(), cfg(), true);
+    let to = p.listener.local_addr();
+    let kp = HybridKeypair::generate();
+    let s = socket();
+    let mut there = 0;
+    for own in 1..=600 {
+        s.send_to(&client_hello(&cfg(), &kp, own), to).unwrap();
+        for _ in 0..2 {
+            p.run(1);
+            there += probe_back(&s, to).len();
+        }
+        if own % 100 == 0 {
+            p.idle(Duration::from_secs(600));
+        }
+    }
+    println!("{there} strangers were answered");
+    assert!(p.listener.is_connected(p.peer), "the upstream's session has gone");
+    p.caller
+        .send_unit(p.clock.0, p.id, 1, 0, 1, Priority::Ref, &[3; 700])
+        .expect("queued");
+    let mut from = None;
+    for _ in 0..400 {
+        p.run(1);
+        from = from.or_else(|| p.listener.recv_any_with(p.clock.0, |cid, _, _| cid));
+    }
+    assert_eq!(from, Some(p.peer), "the upstream's first unit");
 }
 
 /// The hello's latency has a limit: the caller chooses it, and the

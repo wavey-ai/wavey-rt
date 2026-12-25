@@ -160,8 +160,10 @@ struct SlotEntry {
     /// connected and confirmed.
     unsettled: bool,
     standing: Standing,
-    /// [`Engine::pop_accepted`] has returned this session or will.
+    /// [`Engine::pop_accepted`] has returned this session or will; and it
+    /// has, and will or did once more (a single-place listener).
     told: bool,
+    told_again: bool,
     /// A caller's last ClientHello left; a listener's session was accepted.
     last_hs_us: u64,
     hs_sent_ts32: u32,
@@ -241,6 +243,7 @@ impl SlotEntry {
             unsettled: false,
             standing: Standing::Own,
             told: false,
+            told_again: false,
             last_hs_us: 0,
             hs_sent_ts32: 0,
             hs_reply_ts32: 0,
@@ -1764,15 +1767,25 @@ impl Engine {
     /// Accept one upstream. Repeated hellos from it are idempotent.
     /// Call remove_session to permit a replacement.
     ///
-    /// The place belongs to the first caller that proves that it is there:
-    /// with pre-shared keys by a datagram that verifies under them, in a
-    /// key exchange by the first datagram that names its session's id
-    /// (every caller sends one as it connects). Until then the first caller
-    /// to say hello is reported by [`pop_accepted`](Self::pop_accepted), and
-    /// from a tenth of a second later others are answered as well. If one
-    /// of those proves itself first, the reported session is removed
-    /// ([`pop_expired`](Self::pop_expired)) and `pop_accepted` returns the
-    /// winner: the last id it returned is the upstream.
+    /// The place belongs to the first caller to send a datagram that
+    /// verifies under its session's keys, normally its first media. It keeps
+    /// it, however quiet it is, until `remove_session` (or
+    /// [`AdmissionLimits::peer_timeout`]). Before that the first caller to
+    /// say hello is reported by [`pop_accepted`](Self::pop_accepted), and
+    /// from a tenth of a second later others are answered as well; when one
+    /// of them shows more than the caller reported last (it is there, or it
+    /// has the keys), `pop_accepted` returns that one, if need be a second
+    /// time. **The last id it returned is the upstream.** When the place is
+    /// taken the other sessions are removed
+    /// ([`pop_expired`](Self::pop_expired) names those that were reported).
+    ///
+    /// Use pre-shared keys where strangers can reach the port. A template
+    /// without keys accepts any caller that completes a key exchange, so a
+    /// stranger that connects and sends media before the upstream does is
+    /// the upstream; no limit can tell the two apart. With pre-shared keys
+    /// nobody takes the place without them. An upstream that connects and
+    /// then waits with its media can lose the place to another that does
+    /// not; callers of earlier releases do not notice that.
     pub fn set_single_listener(&mut self, template: SessionConfig) {
         self.listen_cfg = Some(template);
         self.single_listener = true;
@@ -3405,9 +3418,6 @@ impl Engine {
         if self.shard.is_some() {
             self.drain_shard_inbox(now_us);
         }
-        if self.adm.has_answers() {
-            self.complete_answers(now_us);
-        }
         if self.adm.check_at <= now_us {
             self.run_admission(now_us);
         }
@@ -3577,7 +3587,6 @@ impl Engine {
             || !self.hello_fifo.is_empty()
             || !self.hello_done.is_empty()
             || !self.hello_replies.is_empty()
-            || self.adm.has_answers()
         {
             return Some(Duration::ZERO);
         }
