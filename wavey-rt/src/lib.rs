@@ -9,7 +9,10 @@
 //!
 //! * a shard never waits for an application thread: a command whose sender
 //!   was stopped half-way through handing it over is not there yet, and it
-//!   and those behind it are taken when the sender has finished;
+//!   and those behind it are taken when the sender has finished. Nor does
+//!   it free the application's payloads (with many allocators that is to
+//!   wait for a thread stopped inside its own `malloc`): the application
+//!   side does, in a later send;
 //! * a send costs one queue push; the shard's poll waker is written only
 //!   when the shard is actually asleep (at most one system call per sleep,
 //!   however many threads send);
@@ -48,6 +51,7 @@
 
 pub mod affinity;
 pub mod client;
+mod lent;
 mod mailbox;
 pub mod mesh;
 mod reply;
@@ -64,6 +68,7 @@ pub use wavey_rt_mio::{
     poll_deadline, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
 };
 
+use lent::Lent;
 use mailbox::{Mailbox, Refused};
 use mio::{Poll, Token, Waker};
 use reply::{reply, Reply};
@@ -332,18 +337,21 @@ enum ShardCmd {
         peer: SocketAddr,
         cfg: Box<SessionConfig>,
         conn_id: Option<u32>,
-        reply: Reply<Result<u32, ShardMismatch>>,
+        /// Brings the configuration's box back, to be freed where it was made.
+        reply: Reply<(Result<u32, ShardMismatch>, Box<SessionConfig>)>,
     },
     SendFrame {
         conn_id: u32,
         frame_id: u32,
         priority: Priority,
-        payload: Vec<u8>,
+        payload: SharedPayload,
+        /// Memory the payload occupies, for the byte budget.
+        bytes: usize,
     },
     BroadcastFrame {
         frame_id: u32,
         priority: Priority,
-        payload: Arc<[u8]>,
+        payload: SharedPayload,
         /// When the application handed the frame over.
         submitted: Instant,
     },
@@ -357,8 +365,17 @@ impl ShardCmd {
     fn bytes(&self) -> usize {
         match self {
             Self::AddSession { .. } | Self::Query { .. } => 0,
-            Self::SendFrame { payload, .. } => payload.capacity(),
+            Self::SendFrame { bytes, .. } => *bytes,
             Self::BroadcastFrame { payload, .. } => payload.len(),
+        }
+    }
+
+    fn payload(&self) -> Option<&SharedPayload> {
+        match self {
+            Self::AddSession { .. } | Self::Query { .. } => None,
+            Self::SendFrame { payload, .. } | Self::BroadcastFrame { payload, .. } => {
+                Some(payload)
+            }
         }
     }
 }
@@ -366,6 +383,8 @@ impl ShardCmd {
 struct ShardHandle {
     cmds: queue::Sender<ShardCmd>,
     shared: Arc<ShardShared>,
+    /// Payloads that the shard may still be using.
+    lent: Lent,
     broadcast_backlog: usize,
     local_addr: SocketAddr,
     tuning: SocketTuning,
@@ -387,6 +406,9 @@ impl ShardHandle {
         let broadcast = matches!(cmd, ShardCmd::BroadcastFrame { .. });
         if !broadcast || c.admit_broadcast(self.broadcast_backlog) {
             if c.reserve(n) {
+                if let Some(payload) = cmd.payload() {
+                    self.lent.keep(payload);
+                }
                 if self.cmds.try_send(cmd).is_ok() {
                     self.shared.gate.notify();
                     return true;
@@ -615,6 +637,7 @@ impl Runtime {
         answer
             .wait(None)
             .map_err(|_| stopped())?
+            .0
             .map_err(|mismatch| io::Error::new(io::ErrorKind::InvalidInput, mismatch))
     }
 
@@ -633,8 +656,10 @@ impl Runtime {
     /// Returns false if the shard queue rejected this request. The session
     /// can still reject an accepted frame later. See rejected_frames().
     ///
-    /// Never blocks and copies nothing: the `Vec` moves to the shard, whose
-    /// session sends from it in place.
+    /// Never blocks and copies nothing: the `Vec` goes to the shard, whose
+    /// session sends from it in place. A later send to the same shard frees
+    /// it, or the end of the runtime: up to 1,024 payloads or 8 MiB per
+    /// shard can wait for that. (What exceeds this the shard frees.)
     pub fn try_send_frame(
         &self,
         shard_idx: usize,
@@ -647,7 +672,8 @@ impl Runtime {
             conn_id,
             frame_id,
             priority,
-            payload,
+            bytes: payload.capacity(),
+            payload: SharedPayload::from_vec(payload),
         })
     }
 
@@ -685,7 +711,7 @@ impl Runtime {
                 s.enqueue(ShardCmd::BroadcastFrame {
                     frame_id,
                     priority,
-                    payload: Arc::clone(&payload),
+                    payload: SharedPayload::from_arc(Arc::clone(&payload)),
                     submitted,
                 })
             })
@@ -941,6 +967,7 @@ impl Shard {
         let handle = ShardHandle {
             cmds,
             shared,
+            lent: Lent::default(),
             broadcast_backlog: config.broadcast_backlog.max(1),
             local_addr,
             tuning,
@@ -1070,29 +1097,28 @@ impl Shard {
                 conn_id,
                 reply,
             } => {
-                let added = self.engine.try_add_session(peer, *cfg, conn_id);
+                let added = self.engine.try_add_session(peer, (*cfg).clone(), conn_id);
                 if let Ok(cid) = added {
                     self.adopt(cid);
                 }
-                reply.send(added);
+                reply.send((added, cfg));
             }
             ShardCmd::SendFrame {
                 conn_id,
                 frame_id,
                 priority,
                 payload,
+                bytes: _,
             } => {
                 if !self.broadcasts.is_empty() {
                     self.catch_up(conn_id, now);
                 }
                 let queued = if payload.len() >= SHARE_MIN_BYTES {
-                    // The Vec moves into the handle: no copy here either.
-                    let shared = SharedPayload::from_vec(payload);
                     self.engine
-                        .send_frame_shared(now, conn_id, frame_id, priority, &shared)
+                        .send_frame_shared(now, conn_id, frame_id, priority, &payload)
                 } else {
                     self.engine
-                        .send_frame(now, conn_id, frame_id, priority, &payload)
+                        .send_frame(now, conn_id, frame_id, priority, payload.as_slice())
                 };
                 if queued.is_none() {
                     IoCounters::bump(&self.shared.io.rejected_frames, 1);
@@ -1112,7 +1138,7 @@ impl Shard {
                         seq: self.next_seq,
                         frame_id,
                         priority,
-                        payload: SharedPayload::from_arc(payload),
+                        payload,
                         cursor: 0,
                         end: self.sessions.len(),
                         bytes,
@@ -1376,7 +1402,7 @@ mod tests {
             self.handle.enqueue(ShardCmd::BroadcastFrame {
                 frame_id,
                 priority,
-                payload: vec![frame_id as u8; len].into(),
+                payload: SharedPayload::from_vec(vec![frame_id as u8; len]),
                 submitted: Instant::now(),
             })
         }
@@ -1462,7 +1488,8 @@ mod tests {
             conn_id,
             frame_id,
             priority: Priority::Audio,
-            payload: vec![1u8; 80],
+            bytes: 80,
+            payload: vec![1u8; 80].into(),
         });
     }
 

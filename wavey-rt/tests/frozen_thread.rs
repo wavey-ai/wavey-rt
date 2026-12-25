@@ -132,6 +132,25 @@ fn a_shard_does_not_wait_for_a_sender_stopped_half_way() {
     );
 }
 
+/// As above with payloads: their memory goes back to the heap of the
+/// thread that allocated it, which a stopped thread may have locked.
+#[test]
+fn a_shard_does_not_wait_for_the_heap_a_payload_came_from() {
+    for len in [200, 3_000] {
+        let stalled = rounds_that_stall_the_shard(1_000, move |rt| {
+            rt.try_send_frame(0, 1, 0, Priority::Audio, vec![0; len]);
+            for _ in 0..10 {
+                std::hint::spin_loop();
+            }
+        });
+        assert!(
+            stalled.is_empty(),
+            "the I/O thread stood still for a second behind a stopped sender of {len} B, \
+             first in rounds {stalled:?}"
+        );
+    }
+}
+
 /// A thread stopped anywhere in a call that waits for the shard's answer:
 /// handing over the question, going to sleep, waking up.
 #[test]

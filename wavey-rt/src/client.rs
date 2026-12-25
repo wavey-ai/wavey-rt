@@ -53,6 +53,7 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use crate::lent::Lent;
 use crate::mailbox::{Empty, Mailbox, Refused};
 use crate::mesh::{FrameReassembler, MediaLane, ReassembledObject};
 use crate::reply::{reply, Reply};
@@ -244,51 +245,25 @@ impl ClientConfig {
     }
 }
 
+/// A frame. The I/O thread holds it until the session has room for it.
 struct SendMsg {
     frame_id: u32,
     priority: Priority,
-    payload: Vec<u8>,
+    payload: SharedPayload,
 }
 
-/// A frame the I/O thread holds until the session has room for it.
-enum Outgoing {
-    /// Short: copied into the session's slab when queued.
-    Copied(SendMsg),
-    /// Long: the application's buffer itself, sent in place.
-    Shared {
-        frame_id: u32,
-        priority: Priority,
-        payload: SharedPayload,
-    },
-}
-
-impl Outgoing {
-    fn new(msg: SendMsg) -> Self {
-        if msg.payload.len() >= crate::SHARE_MIN_BYTES {
-            Self::Shared {
-                frame_id: msg.frame_id,
-                priority: msg.priority,
-                payload: SharedPayload::from_vec(msg.payload),
-            }
-        } else {
-            Self::Copied(msg)
-        }
-    }
-
+impl SendMsg {
     /// False when the session refused the frame (its window is full).
     fn queue(&self, engine: &mut Engine, now: Instant, conn_id: u32) -> bool {
-        match self {
-            Self::Copied(m) => engine
-                .send_frame(now, conn_id, m.frame_id, m.priority, &m.payload)
-                .is_some(),
-            Self::Shared {
-                frame_id,
-                priority,
-                payload,
-            } => engine
-                .send_frame_shared(now, conn_id, *frame_id, *priority, payload)
-                .is_some(),
+        let (id, priority, payload) = (self.frame_id, self.priority, &self.payload);
+        if payload.len() >= crate::SHARE_MIN_BYTES {
+            // The application's buffer itself, sent in place.
+            engine.send_frame_shared(now, conn_id, id, priority, payload)
+        } else {
+            // Copied into the session's slab.
+            engine.send_frame(now, conn_id, id, priority, payload.as_slice())
         }
+        .is_some()
     }
 }
 
@@ -318,6 +293,8 @@ pub struct Sender {
     lane: MediaLane,
     next_frame_id: AtomicU32,
     tx: queue::Sender<SendMsg>,
+    /// Payloads that the I/O thread may still be using.
+    lent: Lent,
     gate: Arc<WakeGate>,
     stop: Arc<AtomicBool>,
     stats: Arc<StatsCell>,
@@ -396,6 +373,7 @@ impl Sender {
                 lane: cfg.lane,
                 next_frame_id: AtomicU32::new(0),
                 tx,
+                lent: Lent::default(),
                 gate,
                 stop,
                 stats,
@@ -443,7 +421,9 @@ impl Sender {
     /// Enqueues a frame with an caller-chosen `frame_id` and `priority`.
     ///
     /// Never blocks: a full queue is `WouldBlock`. The `Vec` is handed to
-    /// the I/O thread as it is and sent in place, without a copy.
+    /// the I/O thread as it is and sent in place, without a copy. A later
+    /// send frees it, or the end of the sender: up to 1,024 payloads or
+    /// 8 MiB can wait for that. (What exceeds this the I/O thread frees.)
     pub fn send_frame_with_id(
         &self,
         frame_id: u32,
@@ -456,6 +436,8 @@ impl Sender {
                 "wavey-rt sender is closed",
             ));
         }
+        let payload = SharedPayload::from_vec(payload);
+        self.lent.keep(&payload);
         self.tx
             .try_send(SendMsg {
                 frame_id,
@@ -541,7 +523,7 @@ fn sender_loop(
     let mut last_stats_at = Instant::now();
     // The frame at the head of the line: refused by the session (window
     // full), or taken by the look at the queue that precedes a sleep.
-    let mut pending: Option<Outgoing> = None;
+    let mut pending: Option<SendMsg> = None;
     let publish = |engine: &Engine| {
         if let Some(s) = engine.stats(conn_id) {
             stats.publish(&s);
@@ -559,7 +541,7 @@ fn sender_loop(
                 let frame = match pending.take() {
                     Some(frame) => frame,
                     None => match rx.try_recv() {
-                        Some(msg) => Outgoing::new(msg),
+                        Some(frame) => frame,
                         None => break,
                     },
                 };
@@ -607,9 +589,9 @@ fn sender_loop(
             if hs_tx.is_none() && !refused {
                 gate.arm();
                 match rx.try_recv() {
-                    Some(msg) => {
+                    Some(frame) => {
                         gate.disarm();
-                        pending = Some(Outgoing::new(msg));
+                        pending = Some(frame);
                         wait = Some(Duration::ZERO);
                     }
                     None => armed = true,
