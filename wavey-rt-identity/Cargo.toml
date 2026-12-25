@@ -23,6 +23,12 @@ ml-dsa-simd = { version = "0.0.0", path = "../third_party/session-crypto/ml-dsa-
 slh-dsa-simd = { version = "0.0.0", path = "../third_party/session-crypto/slh-dsa-simd" }
 wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
 
+[dev-dependencies]
+# What a call leaves behind, and threads without random bytes.
+keccak-simd = { path = "../third_party/session-crypto/keccak-simd" }
+secret-bytes = { path = "../third_party/session-crypto/secret-bytes" }
+test-support = { path = "../third_party/session-crypto/test-support" }
+
 # Unoptimised, these leave secrets on the stack: ../docs/crypto-dependencies.md.
 [profile.dev.package.wavey-rt-core]
 opt-level = 2

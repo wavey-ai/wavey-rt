@@ -47,6 +47,10 @@ impl std::fmt::Debug for IdentityPublicKey {
 }
 
 impl IdentityPublicKey {
+    /// Expands the key, which verifying does not have to do any more then: keep the result
+    /// if there is more than one signature to verify. This takes longer than it did with
+    /// `fips204` (31 instead of 19 microseconds on a Zen 5), and verifying so much less
+    /// that both together take a third of the time (45 instead of 147).
     pub fn from_bytes(bytes: [u8; MLDSA65_PK_LEN]) -> Option<Self> {
         // Every string of this length is a public key: FIPS 204, Algorithm 23.
         let pk = ml_dsa_simd::VerifyingKey::from_bytes(&bytes);

@@ -48,6 +48,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-support"
+version = "0.0.0"
+
+[[package]]
 name = "wavey-rt-core"
 version = "0.1.1"
 dependencies = [
@@ -62,8 +66,11 @@ dependencies = [
 name = "wavey-rt-identity"
 version = "0.1.0"
 dependencies = [
+ "keccak-simd",
  "ml-dsa-simd",
+ "secret-bytes",
  "slh-dsa-simd",
+ "test-support",
  "wavey-rt-core",
 ]
 
