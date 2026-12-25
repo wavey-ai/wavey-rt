@@ -171,7 +171,10 @@ impl Bell {
     /// Makes it ready to be rung again. What was done before a ring that
     /// found it rung is visible after this.
     fn reset(&self) {
-        while self.socket.recv(&mut [0; 8]).is_ok() {}
+        // One datagram, for there is one to a ring. If it is still under way
+        // it makes a later wait look once more for nothing; they do not add
+        // up, since each reset reads one if any has arrived.
+        let _ = self.socket.recv(&mut [0; 8]);
         self.rung.swap(false, Ordering::AcqRel);
         // A ring that came between the two lines has sent nothing: whoever
         // calls this looks at the wakers and the version afterwards.
@@ -406,33 +409,36 @@ pub fn wait(poll: Ref<'_>, list: &mut List, timeout: Option<Duration>) -> io::Re
 
 fn wait_for_event(poll: Ref<'_>, list: &mut List, timeout: Option<Duration>) -> io::Result<()> {
     let end = timeout.and_then(|t| Instant::now().checked_add(t));
-    let mut left = timeout;
+    let mut left = timeout.unwrap_or(Duration::MAX);
     loop {
         list.follow(poll);
         // Rung already: do not count on its datagram.
         let early = poll.bell.rung.load(Ordering::Acquire);
-        let limit = match left {
-            _ if early => Duration::ZERO,
-            Some(left) => left.min(LONGEST),
-            None => LONGEST,
+        let limit = if early {
+            Duration::ZERO
+        } else {
+            left.min(LONGEST)
         };
         let ready = sys::poll(&mut list.entries, limit);
         if ready < 0 {
             return Err(io::Error::last_os_error());
         }
-        let rung = early || list.entries[0].revents != 0;
-        if rung {
-            poll.bell.reset();
-        }
-        let time_is_up = ready == 0 && !early && left == Some(limit);
-        if list.gather(poll, rung) || time_is_up {
+        if ready > 0 || early {
+            let rung = early || list.entries[0].revents != 0;
+            if rung {
+                poll.bell.reset();
+            }
+            if list.gather(poll, rung) {
+                return Ok(());
+            }
+        } else if limit == left {
             return Ok(());
         }
         // `LONGEST` is over, or the sockets are others now: wait on for the
         // rest of the time.
-        left = end
-            .map(|end| end.saturating_duration_since(Instant::now()))
-            .or(left);
+        if let Some(end) = end {
+            left = end.saturating_duration_since(Instant::now());
+        }
     }
 }
 
