@@ -104,7 +104,7 @@ It keeps sending between video frames for up to 50 ms after the most recent inse
 Outstanding gaps or new data can extend that period.
 A retransmission can restart feedback after an idle interval.
 With `FeedbackMode::OnChange` a receiver acknowledges new packets within 10 ms and reports losses as above, but repeats an unchanged report only after 50 ms and after another 100 ms.
-It holds a report back until 5 ms after the first packet that report acknowledges, so that a frame spread over up to 5 ms takes one report, also when its packets arrive out of order. Requests for missing packets do not wait for that.
+It holds a report back until 5 ms after the first packet that report acknowledges, so that a frame spread over up to 5 ms takes one report, also when its packets arrive out of order. Requests for missing packets do not wait for that, nor does the answer to a packet that an earlier report has already acknowledged: the sender repeats such a packet when it has missed that report.
 `SessionConfig` starts with `Steady`, as a session does not know which end it is. The roles that receive start with `OnChange`: the connections a `Listener` accepts (`ClientConfig`) and a `MeshRelay` towards its upstream. The viewers of a `Runtime` or an `Engine` connect with a `SessionConfig` of their own and should set it.
 The mode is not negotiated. A sender must not rely on a report every 10 ms: it can rely on one within 10 ms of a new packet or a repeated one.
 

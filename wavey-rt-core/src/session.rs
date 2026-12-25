@@ -3065,7 +3065,7 @@ impl Session {
         }
         self.pkts_recv += 1;
         self.bytes_recv += plen as u64;
-        self.note_arrival(now_us);
+        self.note_arrival(now_us, seq);
         self.fb_pkts_since += 1;
 
         let meta = sh.to_source_meta();

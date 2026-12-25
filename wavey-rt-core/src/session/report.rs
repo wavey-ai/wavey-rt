@@ -4,7 +4,7 @@
 //! once and has timers of its own. This module is about the plain ones, which
 //! say what has arrived.
 
-use super::{Session, FEEDBACK_INTERVAL_US};
+use super::{seq_lt, Session, FEEDBACK_INTERVAL_US};
 
 /// The first repeat of a report that has nothing to add, counted from that
 /// report (µs). The next one leaves twice that later. No shorter than the
@@ -108,11 +108,19 @@ impl Session {
         }
     }
 
-    /// Notes that a source packet arrived. Called before `fb_pkts_since`
-    /// counts it.
+    /// Notes that the source packet `seq` arrived. Called before
+    /// `fb_pkts_since` counts it.
     #[inline]
-    pub(super) fn note_arrival(&mut self, now_us: u64) {
-        if self.fb_pkts_since == 0 && self.cfg.feedback != FeedbackMode::Steady {
+    pub(super) fn note_arrival(&mut self, now_us: u64, seq: u32) {
+        if self.cfg.feedback == FeedbackMode::Steady {
+            return;
+        }
+        if seq_lt(seq, self.reported.contig) {
+            // Acknowledged, and here again: that report was lost, and the
+            // sender asks for another. It repeats the packet once more if
+            // the answer takes much longer than a round trip, so no hold.
+            self.reported.first_us = now_us.saturating_sub(HOLD_US);
+        } else if self.fb_pkts_since == 0 {
             self.reported.first_us = now_us;
         }
     }
@@ -189,7 +197,7 @@ mod tests {
         ] {
             let mut s = reported();
             for later_us in [0, 100, 4_000] {
-                s.note_arrival(first_us + later_us);
+                s.note_arrival(first_us + later_us, s.rcv_contig);
                 s.fb_pkts_since += 1;
                 assert_eq!(s.report_due_us(), Some(due_us), "first at {first_us}");
             }
@@ -268,6 +276,31 @@ mod tests {
         }
         assert_eq!(rx.feedback_sent - before, 19);
         assert!(!rx.has_holes());
+    }
+
+    /// A packet that comes again after a report acknowledged it is the
+    /// sender's question where that report went: answered at once, or as
+    /// soon as the 10 ms are over. One that comes before is no question.
+    #[test]
+    fn a_packet_acknowledged_before_is_answered_at_once() {
+        for (again_us, due_us) in [(24_000, 30_000), (60_000, 60_000)] {
+            let mut s = reported();
+            let acked = s.rcv_contig.wrapping_sub(1);
+            s.note_arrival(again_us, acked);
+            s.fb_pkts_since += 1;
+            assert_eq!(s.report_due_us(), Some(due_us));
+        }
+        // Also when it comes in the hold of a new frame.
+        let mut s = reported();
+        s.note_arrival(60_000, s.rcv_contig);
+        s.fb_pkts_since += 1;
+        assert_eq!(s.report_due_us(), Some(60_000 + HOLD_US));
+        let new = s.rcv_contig;
+        s.rcv_contig = new.wrapping_add(1);
+        s.note_arrival(61_000, new); // twice, not reported yet
+        assert_eq!(s.report_due_us(), Some(60_000 + HOLD_US));
+        s.note_arrival(62_000, new.wrapping_sub(1));
+        assert_eq!(s.report_due_us(), Some(62_000));
     }
 
     #[test]

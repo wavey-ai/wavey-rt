@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 mod wiresim;
 
+use std::collections::VecDeque;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{CommonHeader, FeedbackView, PacketType, COMMON_HDR_LEN};
 use wavey_rt_core::{DeliveryMode, FecMode, FeedbackMode, Priority, Session, SessionConfig};
@@ -496,4 +497,61 @@ fn jitter_does_not_make_the_sender_repeat_more() {
     println!("late, beside the media, reports, mean delay: {a:?} {b:?}");
     assert!(no_worse(a[0], b[0]), "{a:?} {b:?}");
     assert!(b[1] * 100 <= a[1] * 102, "{a:?} {b:?}");
+}
+
+/// A frame's report that gets lost costs one packet more, on a link the
+/// sender knows: it repeats its newest packet, and the answer is back before
+/// it would repeat that again. (With a latency below some three round trips
+/// it repeats sooner, to be in time.)
+#[test]
+fn a_lost_report_costs_one_repeat() {
+    const FRAMES: u32 = 200;
+    for one_way_us in [500u64, 2_000, 5_000, 10_000] {
+        let mut tx = session(FeedbackMode::Steady);
+        let mut rx = session(FeedbackMode::OnChange);
+        for s in [&mut tx, &mut rx] {
+            s.seed_rtt_us(2 * one_way_us); // as the handshake does
+        }
+        let mut ways: [VecDeque<(u64, Vec<u8>)>; 2] = Default::default();
+        let (mut frame, mut reports, mut lost) = (0, 0, 0);
+        // 10 frames a second. Every fifth is reported in vain at first.
+        let mut spoken_for = 0;
+        let mut now = 0;
+        while now < u64::from(FRAMES) * 100_000 {
+            while ways[0].front().is_some_and(|d| d.0 <= now) {
+                let mut d = ways[0].pop_front().unwrap().1;
+                rx.on_datagram(now, &mut d);
+            }
+            while ways[1].front().is_some_and(|d| d.0 <= now) {
+                let mut d = ways[1].pop_front().unwrap().1;
+                tx.on_datagram(now, &mut d);
+            }
+            if now == u64::from(frame) * 100_000 {
+                tx.send_frame(now, frame, Priority::Ref, &[1; 5_000])
+                    .unwrap();
+                frame += 1;
+            }
+            tx.on_timer(now);
+            for d in sent(&mut tx, now) {
+                ways[0].push_back((now + one_way_us, d));
+            }
+            rx.on_timer(now);
+            while rx.recv_packet_with(now, |_, _| ()).is_some() {}
+            for d in sent(&mut rx, now) {
+                reports += 1;
+                let first = spoken_for != frame;
+                spoken_for = frame;
+                if first && frame > 20 && frame.is_multiple_of(5) {
+                    lost += 1;
+                } else {
+                    ways[1].push_back((now + one_way_us, d));
+                }
+            }
+            now += 100;
+        }
+        let repeats = tx.stats().pkts_rexmit;
+        assert_eq!((lost, repeats), (36, 36), "one way {one_way_us} us");
+        // One for the frame, one after 50 ms, and the answer.
+        assert!(reports <= FRAMES * 2 + 2 * 36, "{reports} reports");
+    }
 }
