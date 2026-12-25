@@ -6,7 +6,6 @@ use mio::{Poll, Token};
 use std::cell::RefCell;
 use std::net::UdpSocket;
 use std::rc::Rc;
-use std::time::Duration;
 use support::*;
 use wavey_rt_core::CloseReason;
 use wavey_rt_mio::{ConnectError, Engine, Event, Lifecycle, RawDatagram};
@@ -150,6 +149,14 @@ fn two_dials_at_the_same_time_give_one_session() {
             };
             let mut rng = Rng(seed * 0x1_0001 + 5);
             let loss = [0, 0, 20, 40][seed as usize % 4];
+            // A dial of 3 s has seven hellos, and a large loss can stop all of them.
+            let limit = if loss == 0 { MS * 500 } else { SEC * 30 };
+            for n in [&mut a, &mut b] {
+                n.set_lifecycle(Lifecycle {
+                    connect_timeout: Some(limit),
+                    ..Lifecycle::default()
+                });
+            }
             let lead = rng.below(12);
             let mut relay = Relay::new(Some(a.local_addr()), Some(b.local_addr()));
             relay.filter = Box::new(move |_, _| rng.below(100) >= loss);
@@ -161,7 +168,7 @@ fn two_dials_at_the_same_time_give_one_session() {
             let start = net.now;
             while !(a.is_connected(ia) && b.is_connected(ib)) {
                 assert!(
-                    net.now < start + Duration::from_millis(2_500),
+                    net.now < start + limit,
                     "seed {seed}, listen {listen}: {:?} {:?}",
                     a.events,
                     b.events
@@ -302,6 +309,15 @@ fn a_dial_that_answered_a_peer_with_other_keys_fails() {
 
 #[test]
 fn dials_through_a_nat_hole_give_one_session() {
+    // The connection IDs are random, and each order has its own exchange.
+    let mut seen = [false; 2];
+    while seen.contains(&false) {
+        seen[usize::from(dials_through_a_nat_hole())] = true;
+    }
+}
+
+/// Returns true when the first dial has the smaller connection ID.
+fn dials_through_a_nat_hole() -> bool {
     // The NAT of B drops packets until B sends, and the other way round.
     let mut net = Net::new();
     let (mut a, mut b) = (Node::in_room(1), Node::in_room(1));
@@ -335,4 +351,5 @@ fn dials_through_a_nat_hole_give_one_session() {
         net.step_with(&mut [&mut a, &mut b], MS * 5, &mut |n| relay.pump(n));
     }
     assert!(b.has(Event::ClosedByPeer(ib, CloseReason::NORMAL)));
+    ia < ib
 }

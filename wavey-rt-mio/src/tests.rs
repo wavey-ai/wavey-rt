@@ -64,6 +64,34 @@ fn a_caller_with_another_version_gets_a_reason() {
 }
 
 #[test]
+fn a_hello_without_an_answer_comes_less_often() {
+    let ((_pa, mut a), (_pb, mut b)) = (engine(true), engine(true));
+    let start = Instant::now();
+    let id = a.connect(start, b.local_addr(), RoomKeys::session_config(40_000));
+    let idx = a.slot_of(id).unwrap();
+    let first = a.slots[idx].last_hs_us;
+    // The times of the hellos in milliseconds after the dial
+    let hellos = |a: &mut Engine, ms: std::ops::Range<u64>| {
+        let mut times = Vec::new();
+        for at in ms {
+            a.service(start + Duration::from_millis(at)).unwrap();
+            let last = (a.slots[idx].last_hs_us - first) / 1_000;
+            if times.last() != Some(&last) {
+                times.push(last);
+            }
+        }
+        times
+    };
+    let expected = [0, 50, 150, 350, 750, 1_550, 2_350];
+    assert_eq!(hellos(&mut a, 0..2_500), expected);
+
+    // The proof of the keys can be lost, so the copies after an answer start again with the first interval.
+    b.service(start + Duration::from_millis(2_500)).unwrap();
+    assert_eq!(hellos(&mut a, 2_500..2_660), [2_500, 2_550, 2_650]);
+    assert_eq!(a.slots[idx].phase, Phase::Confirming);
+}
+
+#[test]
 fn a_false_refusal_does_not_stop_a_dial() {
     let ((_pa, mut a), (_pb, b)) = (engine(true), engine(true));
     let from = b.local_addr();

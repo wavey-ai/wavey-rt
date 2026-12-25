@@ -104,7 +104,9 @@ fn a_node_does_not_connect_to_itself() {
                 n.settle();
             });
         }
-        assert!(log.len() > 20 && log.iter().all(|d| is_client_hello(d)));
+        // A dial sends hellos after 0, 50, 150, 350, 750, 1,550 and 2,350 ms.
+        assert_eq!(log.len(), 7 * dials);
+        assert!(log.iter().all(|d| is_client_hello(d)));
         assert!(a.connected_ids().is_empty() && a.accepted_ids().is_empty());
         for id in ids {
             assert!(a.has(Event::ConnectFailed(id, ConnectError::NoAnswer)));

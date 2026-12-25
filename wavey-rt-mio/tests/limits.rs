@@ -46,8 +46,8 @@ fn a_source_address_has_a_limit_for_new_sessions() {
     assert_eq!(open(&a), 5);
     assert!(b.has(Event::HelloRefused(a.local_addr(), HelloError::TooMany)));
     assert_eq!(b.hello_stats().accepted, 5);
-    // The other callers get a session in the next seconds.
-    net.run(&mut [&mut a, &mut b], SEC * 2);
+    // The other callers get a session in the next seconds. They repeat their hellos each 800 ms.
+    net.run(&mut [&mut a, &mut b], SEC * 3);
     assert_eq!(open(&a), 12);
 }
 
@@ -74,11 +74,12 @@ fn a_send_error_is_an_event_of_its_peer() {
         }
         net.run(&mut [&mut a, &mut b], MS * 100);
         let kind = io::ErrorKind::HostUnreachable;
-        for id in [bad, dial] {
+        // A dial sends six hellos in 1.6 s.
+        for (id, least) in [(bad, 25), (dial, 6)] {
             let events = a.count(|&e| e == Event::SendFailed(id, kind));
             assert!((1..=2).contains(&events), "{events} events in 1.6 s");
             let (n, k) = a.take_send_errors(id).unwrap();
-            assert!(n >= 25 && k == kind, "{n} errors");
+            assert!(n >= least && k == kind, "{n} errors");
             assert_eq!(a.take_send_errors(id), None);
         }
         assert_eq!(a.take_send_errors(good), None);

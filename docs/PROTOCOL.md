@@ -189,7 +189,7 @@ A retransmission can restart feedback after an idle interval.
 `Engine::connect` sends a client hello. The listener replies with a server hello.
 Both ends check the maximum payload, delivery mode, FEC enablement and encryption setting.
 Both use the larger requested latency in microseconds.
-The caller retries every 50 ms. `Lifecycle::connect_timeout` ends a dial that gets no reply. See section 8.1.
+The caller repeats its hello after 50, 100, 200 and 400 ms, and then every 800 ms. `Lifecycle::connect_timeout` ends a dial that gets no reply. See section 8.1.
 The caller ignores a server hello with a wrong length, wrong settings or a wrong connection ID, and keeps its key pair.
 Outside a room, the hybrid handshake has no authentication. The first complete server hello gives the keys, also when an attacker sent it.
 In a room, the caller also examines the proof of section 7.1.
@@ -378,9 +378,18 @@ The listener has no place in check 9 when the limit is reached and all of them a
 It also has no place after 8 new sessions in 5 ms. The calculation of the keys delays the media of the other sessions.
 `Engine::hello_stats` counts the result of each hello.
 
-An attacker can delay a new session with recorded hellos. The caller repeats its hello every 50 ms and takes the next free place.
-With 16 places, a flood uses 80 recorded hellos each second, and each hello is valid once.
+An attacker can delay a new session with recorded hellos. Each hello of the caller can take a free place.
+A dial of 3 s sends its hello at 0, 50, 150, 350, 750, 1,550 and 2,350 ms.
+With 16 places of 200 ms, 80 recorded hellos each second keep all places in use, and each recorded hello is valid once.
 On a path with a round trip of more than 200 ms, such a flood can end a dial.
+
+This table is a test on loopback with 40 dials for each rate. The longest dial in the first row had 351 ms.
+
+| Recorded hellos each second | Dials that opened |
+|---|---|
+| 160 | 40 |
+| 320 | 31 |
+| 640 | 13 |
 
 The listener does check 7 again when the first authenticated packet of a caller arrives.
 If the node is full, the listener sends REJECT with reason 2 and removes the session.
@@ -390,7 +399,7 @@ If the node is full, the listener sends REJECT with reason 2 and removes the ses
 A session opens when an authenticated packet of the peer arrives. That packet proves that the peer has the transport key.
 A `Feedback` packet without NAK ranges serves this purpose.
 
-1. The caller sends one when it has the keys. It repeats the packet and its ClientHello every 50 ms until the session opens.
+1. The caller sends one when it has the keys. It repeats the packet and its ClientHello after 50, 100, 200 and 400 ms, and then every 800 ms, until the session opens.
 2. The session of the listener opens when that packet arrives.
 3. The listener then sends four copies at intervals of 50 ms, and one more for each repeated ClientHello.
 4. The session of the caller opens when the first of them arrives.
@@ -415,6 +424,7 @@ The dial with the larger connection ID gives its keys.
 - The node with the smaller connection ID answers the hello of the peer with the keys of its own dial.
 - The node with the larger connection ID ignores the hello of the peer.
 
+The hello of the peer shows that the path is open. The node with the larger connection ID then repeats its own hello 50 ms after its last one, and its intervals start again.
 The node that answers has the part of the listener in section 7.4, so its end opens first.
 
 Both applications keep the connection ID that `connect` returned. Both nodes can do this without a listener.

@@ -92,8 +92,10 @@ const MAX_SEND_PER_SESSION: usize = if cfg!(any(target_os = "linux", target_os =
 } else {
     64
 };
-/// Handshake retry cadence (50 ms).
+/// First handshake retry interval (50 ms). Each interval is twice the one
+/// before it, up to the longest one.
 const HS_RETRY_US: u64 = 50_000;
+const HS_LONGEST_RETRY_US: u64 = 800_000;
 /// Keepalives that tell the caller in a room that the session is open.
 const PROOF_COPIES: u8 = 4;
 /// Time for a close, in addition to twice the recovery budget.
@@ -258,7 +260,10 @@ struct SlotEntry {
     /// The hello of this accepted session came from two addresses. The first
     /// encrypted packet shows which one is correct.
     is_address_open: bool,
+    /// Last hello, or the answer to it.
     last_hs_us: u64,
+    /// Time from the last hello to the next one.
+    hs_retry_us: u64,
     hs_sent_ts32: u32,
     /// Ephemeral caller hybrid X25519 + ML-KEM-768 keypair (dropped once handshake finishes).
     hybrid_kp: Option<Box<HybridKeypair>>,
@@ -312,6 +317,7 @@ impl SlotEntry {
             answered_us: 0,
             is_address_open: false,
             last_hs_us: 0,
+            hs_retry_us: HS_RETRY_US,
             hs_sent_ts32: 0,
             hybrid_kp: None,
             server_pqc: None,
@@ -1058,7 +1064,7 @@ impl Engine {
                 });
             }
         } else if e.role == Role::Caller {
-            min(e.last_hs_us.saturating_add(HS_RETRY_US));
+            min(e.last_hs_us.saturating_add(e.hs_retry_us));
         }
         let due = due.map(|d| if d <= now { 0 } else { d });
         let due = if held {
@@ -1686,6 +1692,12 @@ impl Engine {
         });
         if crossed || own.is_some_and(|i| self.slots[i].local_id >= hs.peer_conn_id) {
             self.hellos.crossed += 1;
+            if let Some(idx) = own {
+                // The peer waits for the hello of this dial, and its own hello
+                // shows that the path is open.
+                self.slots[idx].hs_retry_us = HS_RETRY_US;
+                self.refresh(idx, now);
+            }
             return;
         }
         // 7: links. The caller can lose a REJECT, so its next hello gets one.
@@ -1914,8 +1926,13 @@ impl Engine {
         e.server_pqc = None;
         if e.room.is_some() {
             // The session opens when the peer proves that it has the keys.
+            // The proof of this end can be lost, so the copies start again
+            // with the first interval.
             e.phase = Phase::Confirming;
+            e.last_hs_us = now;
+            e.hs_retry_us = HS_RETRY_US;
             self.send_proof(idx, now);
+            self.refresh(idx, now);
         } else {
             self.open(idx, now);
         }
@@ -2144,7 +2161,8 @@ impl Engine {
                 self.stage(idx, now);
                 self.keep_alive(idx, now);
             }
-        } else if e.role == Role::Caller && now >= e.last_hs_us.saturating_add(HS_RETRY_US) {
+        } else if e.role == Role::Caller && now >= e.last_hs_us.saturating_add(e.hs_retry_us) {
+            e.hs_retry_us = (2 * e.hs_retry_us).min(HS_LONGEST_RETRY_US);
             self.send_client_hello(idx, now);
             let e = &self.slots[idx];
             if e.phase == Phase::Confirming && !e.answers {
