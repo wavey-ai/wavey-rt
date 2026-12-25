@@ -10,31 +10,25 @@
 //! handshake carries no signature. A program that wants it sends the signature and
 //! the certificate itself.
 //!
-//! Neither `fips204` nor `fips205` has been audited, and no other pure Rust
-//! implementation of the two has: see `docs/crypto-dependencies.md`.
+//! Both are code of our own, `ml-dsa-simd` and `slh-dsa-simd`, and **neither has been
+//! audited** by anybody outside: `docs/crypto-dependencies.md` says what they were tested
+//! against. In builds without optimisation they leave secrets on the stack; the same
+//! document has the lines that a program's `Cargo.toml` needs against that.
 
-use fips204::ml_dsa_65;
-use fips204::traits::{
-    KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier,
-};
-use fips205::slh_dsa_sha2_128s;
-use fips205::traits::{
-    KeyGen as SlhKeyGen, SerDes as SlhSerDes, Signer as SlhSigner, Verifier as SlhVerifier,
-};
 use wavey_rt_core::crypto::{handshake_transcript, hybrid_encapsulate};
 use wavey_rt_core::{HybridKeypair, SessionCrypto, MLKEM768_CT_LEN, MLKEM768_EK_LEN};
 
 /// FIPS 204 ML-DSA-65 verifying (public) key length in bytes.
-pub const MLDSA65_PK_LEN: usize = ml_dsa_65::PK_LEN;
+pub const MLDSA65_PK_LEN: usize = ml_dsa_simd::PUBLIC_KEY_LEN;
 
 /// FIPS 204 ML-DSA-65 signature length in bytes.
-pub const MLDSA65_SIG_LEN: usize = ml_dsa_65::SIG_LEN;
+pub const MLDSA65_SIG_LEN: usize = ml_dsa_simd::SIGNATURE_LEN;
 
 /// FIPS 205 SLH-DSA-SHA2-128s root CA public key length in bytes.
-pub const SLH128S_PK_LEN: usize = slh_dsa_sha2_128s::PK_LEN;
+pub const SLH128S_PK_LEN: usize = slh_dsa_simd::PUBLIC_KEY_LEN;
 
 /// FIPS 205 SLH-DSA-SHA2-128s signature length in bytes.
-pub const SLH128S_SIG_LEN: usize = slh_dsa_sha2_128s::SIG_LEN;
+pub const SLH128S_SIG_LEN: usize = slh_dsa_simd::SIGNATURE_LEN;
 
 const HANDSHAKE_SIG_CTX: &[u8] = b"wavey-rt-v1-handshake";
 const IDENTITY_CERT_CTX: &[u8] = b"wavey-rt-v1-identity-cert";
@@ -42,8 +36,8 @@ const IDENTITY_CERT_CTX: &[u8] = b"wavey-rt-v1-identity-cert";
 /// Public NIST FIPS 204 ML-DSA-65 peer/server identity verifying key (`1,952` bytes).
 #[derive(Clone)]
 pub struct IdentityPublicKey {
-    pk: ml_dsa_65::PublicKey,
-    bytes: [u8; MLDSA65_PK_LEN],
+    /// Expanded, 40 kB on the heap: verifying does not make the matrix again.
+    pk: ml_dsa_simd::VerifyingKey,
 }
 
 impl std::fmt::Debug for IdentityPublicKey {
@@ -54,13 +48,14 @@ impl std::fmt::Debug for IdentityPublicKey {
 
 impl IdentityPublicKey {
     pub fn from_bytes(bytes: [u8; MLDSA65_PK_LEN]) -> Option<Self> {
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(bytes).ok()?;
-        Some(Self { pk, bytes })
+        // Every string of this length is a public key: FIPS 204, Algorithm 23.
+        let pk = ml_dsa_simd::VerifyingKey::from_bytes(&bytes);
+        Some(Self { pk })
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8; MLDSA65_PK_LEN] {
-        &self.bytes
+        self.pk.as_bytes()
     }
 
     /// Verifies an ML-DSA-65 handshake signature over the canonical 1-RTT hybrid transcript.
@@ -81,9 +76,8 @@ impl IdentityPublicKey {
 /// Long-term NIST FIPS 204 ML-DSA-65 peer/server identity signing keypair.
 /// Wire-compatible with `wavey-rt-blood/crypto.blood::IdentityKeypair`.
 pub struct IdentityKeypair {
-    pk: ml_dsa_65::PublicKey,
-    pk_bytes: [u8; MLDSA65_PK_LEN],
-    sk: ml_dsa_65::PrivateKey,
+    /// With the public key in it. On the heap, and wiped when dropped.
+    sk: ml_dsa_simd::SigningKey,
 }
 
 impl std::fmt::Debug for IdentityKeypair {
@@ -94,27 +88,24 @@ impl std::fmt::Debug for IdentityKeypair {
 
 impl IdentityKeypair {
     pub fn generate() -> Self {
-        let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen");
-        let pk_bytes = pk.clone().into_bytes();
-        Self { pk, pk_bytes, sk }
+        let sk = ml_dsa_simd::SigningKey::generate().expect("ML-DSA-65 keygen");
+        Self { sk }
     }
 
     pub fn from_seed(xi: &[u8; 32]) -> Self {
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(xi);
-        let pk_bytes = pk.clone().into_bytes();
-        Self { pk, pk_bytes, sk }
+        let sk = ml_dsa_simd::SigningKey::from_seed(xi);
+        Self { sk }
     }
 
     #[inline]
     pub fn public_bytes(&self) -> [u8; MLDSA65_PK_LEN] {
-        self.pk_bytes
+        *self.sk.verifying_key().as_bytes()
     }
 
     #[inline]
     pub fn public_key(&self) -> IdentityPublicKey {
         IdentityPublicKey {
-            pk: self.pk.clone(),
-            bytes: self.pk_bytes,
+            pk: self.sk.verifying_key().clone(),
         }
     }
 
@@ -129,7 +120,7 @@ impl IdentityKeypair {
         let transcript =
             handshake_transcript(client_x25519, client_mlkem_ek, server_x25519, mlkem_ct);
         self.sk
-            .try_sign(&transcript, HANDSHAKE_SIG_CTX)
+            .sign(&transcript, HANDSHAKE_SIG_CTX)
             .expect("ML-DSA-65 sign")
     }
 
@@ -144,7 +135,7 @@ impl IdentityKeypair {
         let transcript =
             handshake_transcript(client_x25519, client_mlkem_ek, server_x25519, mlkem_ct);
         self.sk
-            .try_sign_with_seed(&[0u8; 32], &transcript, HANDSHAKE_SIG_CTX)
+            .sign_deterministic(&transcript, HANDSHAKE_SIG_CTX)
             .expect("ML-DSA-65 deterministic sign")
     }
 }
@@ -221,7 +212,7 @@ impl IdentityCert {
 /// Public NIST FIPS 205 SLH-DSA-SHA2-128s root CA verifying key (`32` bytes).
 #[derive(Clone)]
 pub struct RootCaPublicKey {
-    pk: slh_dsa_sha2_128s::PublicKey,
+    pk: slh_dsa_simd::PublicKey,
     bytes: [u8; SLH128S_PK_LEN],
 }
 
@@ -233,7 +224,8 @@ impl std::fmt::Debug for RootCaPublicKey {
 
 impl RootCaPublicKey {
     pub fn from_bytes(bytes: [u8; SLH128S_PK_LEN]) -> Option<Self> {
-        let pk = slh_dsa_sha2_128s::PublicKey::try_from_bytes(bytes).ok()?;
+        // Any 32 bytes can be a public key.
+        let pk = slh_dsa_simd::PublicKey::from_bytes(bytes);
         Some(Self { pk, bytes })
     }
 
@@ -248,16 +240,15 @@ impl RootCaPublicKey {
             return false;
         }
         let body = cert_body_encode(&cert.subject_pk, cert.not_before, cert.not_after);
-        self.pk.verify(&body, &cert.sig, IDENTITY_CERT_CTX)
+        self.pk.verify(&body, IDENTITY_CERT_CTX, &cert.sig)
     }
 }
 
 /// Offline NIST FIPS 205 SLH-DSA-SHA2-128s root CA signing keypair (`32` B pk, `64` B sk).
 /// Wire-compatible with `wavey-rt-blood/crypto.blood::RootCaKeypair`.
 pub struct RootCaKeypair {
-    pk: slh_dsa_sha2_128s::PublicKey,
-    pk_bytes: [u8; SLH128S_PK_LEN],
-    sk: slh_dsa_sha2_128s::PrivateKey,
+    /// With the public key in it. On the heap, and wiped when dropped.
+    sk: slh_dsa_simd::SigningKey,
 }
 
 impl std::fmt::Debug for RootCaKeypair {
@@ -268,27 +259,25 @@ impl std::fmt::Debug for RootCaKeypair {
 
 impl RootCaKeypair {
     pub fn generate() -> Self {
-        let (pk, sk) = slh_dsa_sha2_128s::try_keygen().expect("SLH-DSA-SHA2-128s keygen");
-        let pk_bytes = pk.clone().into_bytes();
-        Self { pk, pk_bytes, sk }
+        let sk = slh_dsa_simd::SigningKey::generate().expect("SLH-DSA-SHA2-128s keygen");
+        Self { sk }
     }
 
     pub fn from_seeds(sk_seed: &[u8; 16], sk_prf: &[u8; 16], pk_seed: &[u8; 16]) -> Self {
-        let (pk, sk) = slh_dsa_sha2_128s::KG::keygen_from_seed(sk_seed, sk_prf, pk_seed);
-        let pk_bytes = pk.clone().into_bytes();
-        Self { pk, pk_bytes, sk }
+        let sk = slh_dsa_simd::SigningKey::from_seeds(sk_seed, sk_prf, pk_seed);
+        Self { sk }
     }
 
     #[inline]
     pub fn public_bytes(&self) -> [u8; SLH128S_PK_LEN] {
-        self.pk_bytes
+        self.sk.public_key().to_bytes()
     }
 
     #[inline]
     pub fn public_key(&self) -> RootCaPublicKey {
         RootCaPublicKey {
-            pk: self.pk.clone(),
-            bytes: self.pk_bytes,
+            pk: self.sk.public_key(),
+            bytes: self.public_bytes(),
         }
     }
 
@@ -300,9 +289,9 @@ impl RootCaKeypair {
         not_after: u64,
     ) -> IdentityCert {
         let body = cert_body_encode(subject_pk.as_bytes(), not_before, not_after);
-        let sig = self
-            .sk
-            .try_sign(&body, IDENTITY_CERT_CTX, true)
+        let mut sig = [0; SLH128S_SIG_LEN];
+        self.sk
+            .sign(&body, IDENTITY_CERT_CTX, &mut sig)
             .expect("SLH-DSA-SHA2-128s sign");
         IdentityCert {
             subject_pk: *subject_pk.as_bytes(),
@@ -320,9 +309,9 @@ impl RootCaKeypair {
         not_after: u64,
     ) -> IdentityCert {
         let body = cert_body_encode(subject_pk.as_bytes(), not_before, not_after);
-        let sig = self
-            .sk
-            .try_sign(&body, IDENTITY_CERT_CTX, false)
+        let mut sig = [0; SLH128S_SIG_LEN];
+        self.sk
+            .sign_deterministic(&body, IDENTITY_CERT_CTX, &mut sig)
             .expect("SLH-DSA-SHA2-128s deterministic sign");
         IdentityCert {
             subject_pk: *subject_pk.as_bytes(),

@@ -1,9 +1,9 @@
 #!/bin/sh
-# wavey-rt has no dependencies but cryptography. Fails if anything that is not
-# written down gets into what a program builds with one of the three crates: their
-# normal and build dependencies, and all that those bring along, with every
-# feature on. That is for each of the systems below. What our own manifests name
-# is looked at for every system there is, whatever its condition.
+# wavey-rt has no dependencies from outside, on no system, not even for its tests:
+# everything a program gets with one of the three crates is in this repository. Fails
+# if that is not so, or if anything is there that is not written down: the crates'
+# normal, build and dev-dependencies, and all that those bring along, with every
+# feature on, for any system at once and for each of those below.
 #
 #   scripts/check_dependencies.sh               all of them
 #   scripts/check_dependencies.sh TARGET...     these targets only
@@ -19,18 +19,19 @@
 # scripts/allowed-crates.pending.txt, if there is one, is a second list in the same
 # form: what is on its way out. Delete the file when it is.
 #
-# Also fails for: a crate in two versions, a proc macro whose line does not say so
-# in WHY, a crate that is not from crates.io and whose line does not name its
-# directory in WHY, and a line of the first list that none of the targets needs.
+# Also fails for: a crate from crates.io or a git repository, whatever the list says;
+# a crate whose line does not name its directory in WHY; a crate in two versions; a proc
+# macro whose line does not say so in WHY; a line of the first list that none of the
+# targets needs; and a lock file of the workspace or of wavey-rt-identity with a
+# package from anywhere else.
 #
-# Not looked at: dev-dependencies, which no program that uses wavey-rt builds, and
-# what the crates of others bring along only on a system that is not below.
+# Not looked at: tools/, where crates from outside check ours, and which nothing here
+# depends on.
 set -eu
 export LC_ALL=C
 cd "$(dirname "$0")/.."
 cargo=${CARGO:-cargo}
-# The tree of a program that uses the crates, not one that these flags change
-# (`--cfg curve25519_dalek_backend` does).
+# The tree of a program that uses the crates, not one that these flags change.
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_BUILD_TARGET
 
 targets="
@@ -55,6 +56,15 @@ wasm32-wasip1
 all=1
 [ $# -eq 0 ] || { all=0; targets=$*; }
 
+# What is in a lock file without a `source` is a directory of this repository.
+for lock in Cargo.lock wavey-rt-identity/Cargo.lock; do
+    [ -e "$lock" ] || continue
+    if grep -q '^source = ' "$lock"; then
+        echo "check_dependencies: $lock has packages from outside, and none is allowed" >&2
+        exit 1
+    fi
+done
+
 list=scripts/allowed-crates.txt
 pending=scripts/allowed-crates.pending.txt
 [ -e "$pending" ] || pending=/dev/null
@@ -67,7 +77,7 @@ trap 'rm -rf "$tmp"' EXIT
 tree() { # what to call the target, then the arguments of cargo tree
     name=$1
     shift
-    if ! "$cargo" tree --locked --all-features -e normal,build --prefix depth \
+    if ! "$cargo" tree --locked --all-features -e normal,build,dev --prefix depth \
         -p wavey-rt-core -p wavey-rt-mio -p wavey-rt "$@" > "$tmp/tree" 2> "$tmp/err"
     then
         cat "$tmp/err" >&2
@@ -77,7 +87,7 @@ tree() { # what to call the target, then the arguments of cargo tree
     sed -n "s/^\([0-9][0-9]*\)\([^ ]*\) v\([^ ]*\)/$name \1 \2 \3/p" "$tmp/tree"
 }
 {
-    [ "$all" = 0 ] || tree any --target all --depth 1 --no-dedupe -p gf256-simd
+    [ "$all" = 0 ] || tree any --target all --no-dedupe
     for target in $targets; do tree "$target" --target "$target"; done
 } > "$tmp/found"
 
@@ -129,10 +139,11 @@ FILENAME == list || FILENAME == pending {
     at[depth] = name
     parent = depth && (at[depth - 1] in ours) ? ours[at[depth - 1]] : ""
     from = origin()
-    if (!(name in told_from) && (name in ours ? from != name : lines[name] && from != "" && !index(why[name], " " from " "))) {
+    if (!(name in told_from) && (name in ours ? from != name : lines[name] && (from == "" || !index(why[name], " " from " ")))) {
         told_from[name] = 1
         if (name in ours) complain(name " " version " is not the one in this repository but from " (from == "" ? "crates.io" : from))
-        else complain(name " " version " is from " from " and not from crates.io, and its line does not say so")
+        else if (from == "") complain(name " " version " is from crates.io, and nothing from outside is allowed")
+        else complain(name " " version " is from " from ", and its line does not say so")
     }
     if (name in ours) next
     if (!((name, target) in seen)) {

@@ -11,39 +11,26 @@ keywords.workspace = true
 categories.workspace = true
 documentation = "https://docs.rs/wavey-rt-core"
 readme = "../README.md"
+# It needs test-support, which Cargo leaves out of the package: see below.
+exclude = ["tests/handshake_residue.rs"]
 description = "Sans-I/O broadcast-grade real-time video transport core (frame-native, SIMD sliding-window RLNC FEC + coded ARQ, 1-RTT crypto, multipath)"
 
-# Cryptography and nothing else: what each of these is for, who has looked at it
-# and what it brings along is in docs/crypto-dependencies.md. The whole tree, on
-# the systems it names, is held to scripts/allowed-crates.txt by
-# scripts/check_dependencies.sh.
+# Our own crates and nothing else, on no system: scripts/check_dependencies.sh holds
+# the trees to scripts/allowed-crates.txt. All of them are exact copies of commits of
+# other repositories, see scripts/third_party_copy.sh. Cargo leaves out the paths when
+# it packages this crate, so these versions have to be on crates.io before the next
+# release of this crate, and of wavey-rt-mio and wavey-rt if they need that release.
 [dependencies]
-# The portable fallback, and the reference of the tests, for the kernels in
-# src/crypto/aead. Its random number support and its `alloc` stay off.
-# Not with `zeroize`: that feature volatile-wipes a clone of the GHASH state on
-# every seal and open. `crypto.rs` wipes the cached key once instead, when the
-# session's keys drop.
-aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
-# The FEC kernels: an exact copy of another repository, see
-# scripts/gf256_simd_copy.sh. Cargo leaves out the path when it packages this
-# crate, so gf256-simd has to be on crates.io before the next release of this
-# crate, and of wavey-rt-mio and wavey-rt if they need that release.
+# The FEC kernels.
 gf256-simd = { version = "0.1.0", path = "../third_party/gf256-simd" }
-# ML-KEM-768 (FIPS 203): AVX2 / NEON selected at run time; formally verified in
-# part (not its NEON code, and not audited).
-# Pinned: the crate is 0.0.x and pins its own sub-crates exactly.
-libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
-subtle = "2"
-x25519-dalek = { version = "3", features = ["static_secrets"] }
-# 1.4.1: first release with `Zeroize for [MaybeUninit<_>]` (the AEAD key wipe).
-zeroize = "1.4.1"
-
-# src/crypto/random.rs asks the system itself where that has been tested; these
-# are the other systems. The same condition is on `mod os` there.
-[target.'cfg(not(any(target_vendor = "apple", all(any(target_os = "linux", target_os = "android"), any(all(target_arch = "x86_64", target_pointer_width = "64"), target_arch = "aarch64", target_arch = "x86", target_arch = "arm", target_arch = "riscv64")))))'.dependencies]
-getrandom = "0.2"
+# The cryptography, but for BLAKE3 (src/crypto/blake3.rs). Not audited by anybody
+# outside: docs/crypto-dependencies.md.
+aes-gcm-simd = { version = "0.0.0", path = "../third_party/session-crypto/aes-gcm-simd" }
+ml-kem-simd = { version = "0.0.0", path = "../third_party/session-crypto/ml-kem-simd" }
+secret-bytes = { version = "0.0.0", path = "../third_party/session-crypto/secret-bytes" }
+x25519-simd = { version = "0.0.0", path = "../third_party/session-crypto/x25519-simd" }
 
 [dev-dependencies]
-# Independent FIPS 203 implementation (the one used before libcrux-ml-kem):
-# known-answer and interoperability cross-checks only.
-fips203 = "0.4"
+# What a call leaves on the stack and in the registers. Without a version, so that
+# Cargo leaves it out of the package.
+test-support = { path = "../third_party/session-crypto/test-support" }

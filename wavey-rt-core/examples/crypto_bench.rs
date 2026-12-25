@@ -22,6 +22,7 @@ use std::time::Instant;
 use wavey_rt_core::crypto::{
     hybrid_encapsulate, EphemeralKeypair, HybridKeypair, SessionCrypto, AEAD_TAG_LEN,
 };
+use wavey_rt_core::CookieKey;
 
 fn bench<F: FnMut(u32)>(name: &str, iters: u32, reps: u32, mut f: F) {
     let mut all = Vec::with_capacity(reps as usize);
@@ -164,16 +165,60 @@ fn handshake(iters: u32, reps: u32) {
         black_box(hybrid_encapsulate(black_box(&cx), black_box(&cek), None).unwrap());
     });
     let (sx, ct, _sc) = hybrid_encapsulate(&cx, &cek, None).unwrap();
-    bench("hs client decapsulate (per ServerHello)", iters, reps, |_| {
-        black_box(kp.decapsulate(black_box(&sx), black_box(&ct), None).unwrap());
+    bench(
+        "hs client decapsulate (per ServerHello)",
+        iters,
+        reps,
+        |_| {
+            black_box(
+                kp.decapsulate(black_box(&sx), black_box(&ct), None)
+                    .unwrap(),
+            );
+        },
+    );
+    bench(
+        "hs full 1-RTT (generate + encapsulate + decapsulate)",
+        iters,
+        reps,
+        |_| {
+            let kp = HybridKeypair::generate();
+            let (sx, ct, s) =
+                hybrid_encapsulate(&kp.x25519_public_bytes(), &kp.mlkem_ek_bytes(), None).unwrap();
+            let c = kp.decapsulate(&sx, &ct, None).unwrap();
+            black_box((s, c));
+        },
+    );
+    let key = CookieKey::from_bytes([0x33; 32]);
+    let peer = "192.0.2.1:4433".parse().unwrap();
+    bench("hs server CookieKey::compute", iters * 16, reps, |_| {
+        black_box(key.compute(black_box(peer), black_box(&cx), 77));
     });
-    bench("hs full 1-RTT (generate + encapsulate + decapsulate)", iters, reps, |_| {
-        let kp = HybridKeypair::generate();
-        let (sx, ct, s) =
-            hybrid_encapsulate(&kp.x25519_public_bytes(), &kp.mlkem_ek_bytes(), None).unwrap();
-        let c = kp.decapsulate(&sx, &ct, None).unwrap();
-        black_box((s, c));
+    let cookie = key.compute(peer, &cx, 77);
+    bench("hs server CookieKey::verify", iters * 16, reps, |_| {
+        assert!(key.verify(black_box(peer), black_box(&cx), 77, &cookie));
     });
+    let (tx, rx) = (
+        SessionCrypto::from_keys([1; 32], [2; 32]),
+        SessionCrypto::from_keys([2; 32], [1; 32]),
+    );
+    let hello = [0x5A; 1200];
+    bench(
+        "hs SessionCrypto::sign_hello (1200 B)",
+        iters * 16,
+        reps,
+        |_| {
+            black_box(tx.sign_hello(black_box(&hello)));
+        },
+    );
+    let tag = tx.sign_hello(&hello);
+    bench(
+        "hs SessionCrypto::verify_hello (1200 B)",
+        iters * 16,
+        reps,
+        |_| {
+            assert!(rx.verify_hello(black_box(&hello), &tag));
+        },
+    );
     bench("hs EphemeralKeypair::generate", iters, reps, |_| {
         black_box(EphemeralKeypair::generate());
     });

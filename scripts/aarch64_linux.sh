@@ -1,8 +1,10 @@
 #!/bin/bash
-# Tests the two NEON kernels as they are compiled for AArch64 Linux, in QEMU's
-# user mode on another machine: the quick tests, and above all what is left on
-# the stack, which depends on the target and on the build. For a generic CPU and
-# three others, and for the ways to link that `x86_64_builds.sh` also tries.
+# Tests the cryptography as it is compiled for AArch64 Linux, in QEMU's user mode on
+# another machine: the quick tests, with the known answers of all of it, and above all
+# what the two NEON kernels and a handshake leave behind, which depends on the target
+# and on the build. For a generic CPU and three others, and for the ways to link that
+# `x86_64_builds.sh` also tries. (The kernels' own tests: `scripts/aarch64_linux.sh` in
+# third_party/session-crypto/aes-gcm-simd.)
 #
 #   rustup target add aarch64-unknown-linux-musl
 #   QEMU_AARCH64=/path/to/qemu-aarch64 scripts/aarch64_linux.sh
@@ -32,7 +34,8 @@ run() { # name, compiler flags, then the arguments of cargo test
 residue() { # name, compiler flags
   # Once for each kernel: a program that starts itself does not start in QEMU.
   for k in neon-aes neon-aes-eor3; do
-    WAVEY_RT_AEAD=$k run "$1" "$2" --test residue -- --nocapture || return 1
+    WAVEY_RT_AEAD=$k run "$1" "$2" --test residue --test handshake_residue -- --nocapture ||
+      return 1
   done
 }
 profile() { # name, compiler flags, what the release profile has instead of its own
@@ -45,8 +48,8 @@ names=() ids=()
 start() { # a function and its arguments, the first of them a name
   "$@" > "$root/arm-$2.log" 2>&1 & ids+=($!); names+=("$2")
 }
-start run tests "" --lib -- --nocapture crypto::aead:: \
-  --skip every_ --skip soak --skip long_inputs --skip counter_blocks --skip single_bit
+# (QEMU has no seccomp filters.)
+start run tests "" --lib -- --nocapture crypto:: --skip sandboxed
 start residue generic ""
 start profile fat "" LTO=fat
 start profile fat-1-unit "" LTO=fat CODEGEN_UNITS=1

@@ -2,8 +2,9 @@
 # Fails if an AES-GCM kernel for x86-64 moves a 256-bit or 512-bit value to or
 # from the stack at an address that need not be a multiple of its size. Such a
 # value can lie across two pages, and at those positions of the caller's stack
-# every message then takes up to twice as long (`gcm.rs`, "What may go to the
-# stack"). No test of the results can notice it. Needs `objdump`; x86-64.
+# every message then takes up to twice as long (`gcm.rs` of
+# aes-gcm-simd, "What may go to the stack"). No test of the results can notice it.
+# Needs `objdump`; x86-64.
 #
 #   scripts/stack_moves.sh [program]
 #
@@ -15,7 +16,7 @@ bin=${1:-$(cargo build --release -p wavey-rt-core --example crypto_bench --messa
   sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')}
 objdump -d --no-show-raw-insn -M intel "$bin" | awk '
   /^[0-9a-f]+ <.*>:$/ {
-    kernel = $2 ~ /crypto4aead(3x86|10x86_avx512).*4(seal|open)/
+    kernel = $2 ~ /12aes_gcm_simd5accel(3x86|10x86_avx512).*4(seal|open)(17h[0-9a-f]+E)?(\.llvm\.[0-9]+)?>:$/
     if (kernel) { name = $2; count[name] = 0; entries++ }
     stack = "\\[rsp"
   }

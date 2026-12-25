@@ -1,80 +1,42 @@
 //! Random bytes for keys, straight from the operating system.
 //!
-//! | System | Source |
-//! | --- | --- |
-//! | Linux, Android | `getrandom(2)` with no flags: it blocks until the kernel's generator is seeded (early boot) and never gives less than that. Where the call does not exist (before 3.17) or a sandbox forbids it: `/dev/urandom`, after `/dev/random` has reported that the generator is seeded |
-//! | macOS | `getentropy(2)` |
-//! | iOS, tvOS, watchOS, visionOS | `CCRandomGenerateBytes` |
-//! | anything else | the `getrandom` crate, which only those systems depend on |
-//!
-//! These are the sources, the flags and the fallback of the `getrandom` crate
-//! (0.2), which this replaces, with one difference: `/dev/urandom` is opened for
-//! each call and not kept, so a program that closes descriptors that are not its
-//! own cannot make us read another file. There is no generator of our own, no seed
-//! kept in the process and no weaker source to fall back to: every byte is the
-//! system's, or the call fails. The cfgs below are those of `Cargo.toml`; if the two
-//! disagree, the crate does not compile.
+//! They come from `secret_bytes::fill_random`: one system call or library function for
+//! each system, no generator of our own, no seed kept in the process and no weaker source
+//! to fall back to. This module adds one thing. Where Linux has no `getrandom(2)` (before
+//! 3.17) or a sandbox forbids it, the bytes come from `/dev/urandom`, after `/dev/random`
+//! has reported that the kernel's generator is seeded: the same generator by another
+//! door. The device is opened for each call and not kept, so a program that closes
+//! descriptors that are not its own cannot make us read another file.
 
 /// Fills `buf` with random bytes from the operating system.
 ///
 /// Panics if the system has none to give: a key must not be made then.
 pub(crate) fn fill(buf: &mut [u8]) {
-    if let Err(e) = os::fill(buf) {
+    if let Err(e) = try_fill(buf) {
         panic!("the operating system gives no random bytes: {e}");
     }
 }
 
-/// Fills `buf` by as many calls of `read` as that takes. `read` returns how many
-/// bytes it wrote to the start of what it was given.
-///
-/// A call a signal interrupts is repeated. Any other error ends it, and so does a
-/// call that claims to have written nothing, or more than there was room for.
-#[allow(dead_code)] // not every system is read in parts
-fn fill_by(
-    mut buf: &mut [u8],
-    mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
-) -> std::io::Result<()> {
-    use std::io::ErrorKind;
-    while !buf.is_empty() {
-        match read(buf) {
-            Ok(n) if n > 0 && n <= buf.len() => buf = &mut buf[n..],
-            Ok(_) => return Err(ErrorKind::UnexpectedEof.into()),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
+fn try_fill(buf: &mut [u8]) -> std::io::Result<()> {
+    match secret_bytes::fill_random(buf) {
+        Ok(()) => Ok(()),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Err(e) if device::call_is_missing(e.code()) => device::fill(buf),
+        // The system's own error, where there is one.
+        Err(e) => Err(e
+            .code()
+            .map_or_else(|| e.into(), std::io::Error::from_raw_os_error)),
     }
-    Ok(())
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(
-        all(target_arch = "x86_64", target_pointer_width = "64"),
-        target_arch = "aarch64",
-        target_arch = "x86",
-        target_arch = "arm",
-        target_arch = "riscv64"
-    )
-))]
-mod os {
-    use super::fill_by;
-    use std::ffi::{c_int, c_long, c_short, c_ulong};
+/// What `getrandom(2)` does, on a system without it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod device {
+    use std::ffi::{c_int, c_short};
     use std::fs::File;
     use std::io::{Error, ErrorKind, Read, Result};
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-    /// The number of `getrandom(2)`. By number, because the C library's function
-    /// is younger than the oldest C libraries that Rust supports.
-    const SYS_GETRANDOM: c_long = if cfg!(target_arch = "x86_64") {
-        318
-    } else if cfg!(target_arch = "x86") {
-        355
-    } else if cfg!(target_arch = "arm") {
-        384
-    } else {
-        278 // aarch64, riscv64: the table every newer architecture shares
-    };
 
     #[repr(C)]
     struct PollFd {
@@ -87,38 +49,20 @@ mod os {
     #[cfg(target_os = "android")]
     type Count = std::ffi::c_uint;
     #[cfg(not(target_os = "android"))]
-    type Count = c_ulong;
+    type Count = std::ffi::c_ulong;
 
     extern "C" {
-        fn syscall(number: c_long, ...) -> c_long;
         fn poll(fds: *mut PollFd, count: Count, timeout_ms: c_int) -> c_int;
     }
 
-    pub(super) fn fill(buf: &mut [u8]) -> Result<()> {
-        match fill_by(buf, getrandom) {
-            Err(e) if call_is_missing(&e) => from_device(buf),
-            done => done,
-        }
-    }
-
-    fn getrandom(buf: &mut [u8]) -> Result<usize> {
-        let no_flags: c_ulong = 0;
-        // SAFETY: the kernel writes at most `buf.len()` bytes to `buf`, which is
-        // borrowed exclusively. All three arguments are as wide as a register.
-        let n = unsafe { syscall(SYS_GETRANDOM, buf.as_mut_ptr(), buf.len(), no_flags) };
-        usize::try_from(n).map_err(|_| Error::last_os_error())
-    }
-
     /// No such call, or a sandbox that forbids it. On Android no sandbox does.
-    fn call_is_missing(e: &Error) -> bool {
+    pub(super) fn call_is_missing(code: Option<i32>) -> bool {
         const EPERM: i32 = 1;
         const ENOSYS: i32 = 38;
-        e.raw_os_error() == Some(ENOSYS)
-            || (cfg!(target_os = "linux") && e.raw_os_error() == Some(EPERM))
+        code == Some(ENOSYS) || (cfg!(target_os = "linux") && code == Some(EPERM))
     }
 
-    /// What `getrandom(2)` does, on a system without it.
-    pub(super) fn from_device(buf: &mut [u8]) -> Result<()> {
+    pub(super) fn fill(buf: &mut [u8]) -> Result<()> {
         static SEEDED: AtomicBool = AtomicBool::new(false);
         if !SEEDED.load(Relaxed) {
             wait_until_seeded()?;
@@ -126,6 +70,26 @@ mod os {
         }
         let mut device = File::open("/dev/urandom")?;
         fill_by(buf, |rest| device.read(rest))
+    }
+
+    /// Fills `buf` by as many calls of `read` as that takes. `read` returns how many
+    /// bytes it wrote to the start of what it was given.
+    ///
+    /// A call a signal interrupts is repeated. Any other error ends it, and so does a
+    /// call that claims to have written nothing, or more than there was room for.
+    pub(super) fn fill_by(
+        mut buf: &mut [u8],
+        mut read: impl FnMut(&mut [u8]) -> Result<usize>,
+    ) -> Result<()> {
+        while !buf.is_empty() {
+            match read(buf) {
+                Ok(n) if n > 0 && n <= buf.len() => buf = &mut buf[n..],
+                Ok(_) => return Err(ErrorKind::UnexpectedEof.into()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// `/dev/urandom` never blocks, not even before the generator is seeded.
@@ -155,72 +119,9 @@ mod os {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod os {
-    use std::ffi::c_int;
-    use std::io::{Error, Result};
-
-    extern "C" {
-        fn getentropy(buf: *mut u8, len: usize) -> c_int;
-    }
-
-    /// The most that one call of `getentropy` gives.
-    const MOST: usize = 256;
-
-    pub(super) fn fill(buf: &mut [u8]) -> Result<()> {
-        for part in buf.chunks_mut(MOST) {
-            // SAFETY: `part` is `part.len()` writable bytes, borrowed exclusively.
-            // The call fills all of them or fails.
-            if unsafe { getentropy(part.as_mut_ptr(), part.len()) } != 0 {
-                return Err(Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
-mod os {
-    use std::ffi::c_int;
-    use std::io::{Error, Result};
-
-    extern "C" {
-        fn CCRandomGenerateBytes(buf: *mut u8, len: usize) -> c_int;
-    }
-
-    pub(super) fn fill(buf: &mut [u8]) -> Result<()> {
-        // SAFETY: `buf` is `buf.len()` writable bytes, borrowed exclusively. The
-        // call fills all of them or fails.
-        match unsafe { CCRandomGenerateBytes(buf.as_mut_ptr(), buf.len()) } {
-            0 => Ok(()),
-            code => Err(Error::other(format!("CCRandomGenerateBytes: {code}"))),
-        }
-    }
-}
-
-#[cfg(not(any(
-    target_vendor = "apple",
-    all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            all(target_arch = "x86_64", target_pointer_width = "64"),
-            target_arch = "aarch64",
-            target_arch = "x86",
-            target_arch = "arm",
-            target_arch = "riscv64"
-        )
-    )
-)))]
-mod os {
-    pub(super) fn fill(buf: &mut [u8]) -> Result<(), getrandom::Error> {
-        getrandom::getrandom(buf)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{fill, fill_by};
-    use std::io::{Error, ErrorKind};
+    use super::fill;
 
     /// The bytes asked for are written, all of them and no others, at every length
     /// around the most that one system call gives.
@@ -267,56 +168,62 @@ mod tests {
         assert!(ones.abs_diff(524_288) < 512 * 8, "{ones} ones");
     }
 
-    /// Short reads and interrupted calls, in any order, still fill the buffer from
-    /// front to back.
-    #[test]
-    fn short_and_interrupted_reads_are_continued() {
-        for step in [1usize, 2, 3, 31, 32, 33, 1000] {
-            let (mut next, mut calls) = (0u8, 0);
-            let mut buf = [0u8; 100];
-            fill_by(&mut buf, |rest| {
-                calls += 1;
-                if calls % 3 == 1 {
-                    return Err(ErrorKind::Interrupted.into());
-                }
-                let n = step.min(rest.len());
-                for b in &mut rest[..n] {
-                    next += 1;
-                    *b = next;
-                }
-                Ok(n)
-            })
-            .unwrap();
-            assert!(buf.iter().copied().eq(1..=100), "step {step}: {buf:?}");
-        }
-        fill_by(&mut [], |_| panic!("nothing to read")).unwrap();
-    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod in_parts {
+        use super::super::device::fill_by;
+        use std::io::{Error, ErrorKind};
 
-    /// Whatever is not success is an error: never a buffer that is partly filled
-    /// and called full, and never an endless loop.
-    #[test]
-    fn everything_else_fails() {
-        type Reply = fn(usize) -> std::io::Result<usize>;
-        let replies: [(&str, Reply); 5] = [
-            ("nothing read", |_| Ok(0)),
-            ("more than there is room for", |room| Ok(room + 1)),
-            ("EIO", |_| Err(Error::from_raw_os_error(5))),
-            ("EFAULT", |_| Err(Error::from_raw_os_error(14))),
-            ("EAGAIN", |_| Err(ErrorKind::WouldBlock.into())),
-        ];
-        for (what, reply) in replies {
-            for good_first in [0, 1, 3] {
-                let mut calls = 0;
-                let done = fill_by(&mut [0u8; 64], |rest| {
+        /// Short reads and interrupted calls, in any order, still fill the buffer from
+        /// front to back.
+        #[test]
+        fn short_and_interrupted_reads_are_continued() {
+            for step in [1usize, 2, 3, 31, 32, 33, 1000] {
+                let (mut next, mut calls) = (0u8, 0);
+                let mut buf = [0u8; 100];
+                fill_by(&mut buf, |rest| {
                     calls += 1;
-                    if calls <= good_first {
-                        Ok(16)
-                    } else {
-                        reply(rest.len())
+                    if calls % 3 == 1 {
+                        return Err(ErrorKind::Interrupted.into());
                     }
-                });
-                assert!(done.is_err(), "{what} after {good_first}");
-                assert_eq!(calls, good_first + 1, "{what}: tried again");
+                    let n = step.min(rest.len());
+                    for b in &mut rest[..n] {
+                        next += 1;
+                        *b = next;
+                    }
+                    Ok(n)
+                })
+                .unwrap();
+                assert!(buf.iter().copied().eq(1..=100), "step {step}: {buf:?}");
+            }
+            fill_by(&mut [], |_| panic!("nothing to read")).unwrap();
+        }
+
+        /// Whatever is not success is an error: never a buffer that is partly filled
+        /// and called full, and never an endless loop.
+        #[test]
+        fn everything_else_fails() {
+            type Reply = fn(usize) -> std::io::Result<usize>;
+            let replies: [(&str, Reply); 5] = [
+                ("nothing read", |_| Ok(0)),
+                ("more than there is room for", |room| Ok(room + 1)),
+                ("EIO", |_| Err(Error::from_raw_os_error(5))),
+                ("EFAULT", |_| Err(Error::from_raw_os_error(14))),
+                ("EAGAIN", |_| Err(ErrorKind::WouldBlock.into())),
+            ];
+            for (what, reply) in replies {
+                for good_first in [0, 1, 3] {
+                    let mut calls = 0;
+                    let done = fill_by(&mut [0u8; 64], |rest| {
+                        calls += 1;
+                        if calls <= good_first {
+                            Ok(16)
+                        } else {
+                            reply(rest.len())
+                        }
+                    });
+                    assert!(done.is_err(), "{what} after {good_first}");
+                    assert_eq!(calls, good_first + 1, "{what}: tried again");
+                }
             }
         }
     }
@@ -328,7 +235,7 @@ mod tests {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     mod sandboxed {
-        use super::super::os;
+        use super::super::{device, try_fill};
         use std::ffi::{c_int, c_ulong};
 
         const EPERM: u32 = 1;
@@ -414,7 +321,7 @@ mod tests {
 
         fn filled() -> std::io::Result<[u8; 64]> {
             let mut buf = [0u8; 64];
-            os::fill(&mut buf).map(|()| buf)
+            try_fill(&mut buf).map(|()| buf)
         }
 
         #[test]
@@ -455,7 +362,7 @@ mod tests {
         fn the_device_fills_every_length() {
             for len in [0usize, 1, 32, 64, 257, 100_000] {
                 let mut buf = vec![0u8; len];
-                os::from_device(&mut buf).unwrap();
+                device::fill(&mut buf).unwrap();
                 assert!(len < 32 || buf[len - 32..].iter().any(|&b| b != 0), "{len}");
             }
         }
