@@ -6,11 +6,13 @@
 //!   (1.5 KiB). A block exists only while the window (or the packets kept
 //!   behind it for FEC) reaches into it; the session holds one pointer per
 //!   block of the ring.
-//! - **Payloads.** Bytes are appended to 16 KiB pages in order of arrival,
-//!   each packet rounded up to 64 bytes, and a slot records where its payload
+//! - **Payloads.** Bytes are appended to pages in order of arrival, each
+//!   packet rounded up to 64 bytes, and a slot records where its payload
 //!   starts. A page is given back once the highest sequence stored in it has
 //!   passed out of use, so 100-byte packets take 128 bytes each and not a full
-//!   datagram's stride.
+//!   datagram's stride. A page is 16 KiB, or 4 KiB when a small packet opens
+//!   it: a page comes free as a whole, so a slow stream of small packets would
+//!   otherwise walk through twice the memory it needs, and out of the cache.
 //!
 //! Blocks and pages come from, and return to, a small pool of the current
 //! thread that all its sessions share, so a page one session has finished with
@@ -33,8 +35,12 @@ use std::collections::VecDeque;
 const BLOCK_SHIFT: u32 = 6;
 /// Slots in one block.
 pub(super) const BLOCK_SLOTS: usize = 1 << BLOCK_SHIFT;
-/// Bytes in one payload page: 12 packets of 1,316 bytes or 128 of 100.
+/// Bytes in a large payload page: 12 packets of 1,316 bytes.
 pub(super) const PAGE_BYTES: usize = 16 * 1024;
+/// Bytes in a small one: 32 packets of 100 bytes.
+const SMALL_PAGE_BYTES: usize = 4 * 1024;
+/// A payload of up to this many bytes opens a small page.
+const SMALL_PAYLOAD: usize = 256;
 /// Payload start positions within a page are multiples of this.
 const PAYLOAD_ALIGN: usize = 64;
 
@@ -43,21 +49,21 @@ const OFF_BITS: u32 = 8;
 const OFF_MASK: u32 = (1 << OFF_BITS) - 1;
 const PAGE_NO_MASK: u32 = u32::MAX >> OFF_BITS;
 const _: () = assert!(PAGE_BYTES / PAYLOAD_ALIGN == 1 << OFF_BITS);
-const _: () = assert!(MAX_PAYLOAD_LEN <= PAGE_BYTES);
+const _: () = assert!(MAX_PAYLOAD_LEN <= SMALL_PAGE_BYTES);
 
-/// Pages (4 MiB) and blocks (384 KiB) a thread's pool may always keep. Above
-/// that it keeps at most half as many as its sessions have in use: streams that
+/// Large pages (4 MiB), small pages (1 MiB) and blocks (384 KiB) a thread's
+/// pool may always keep, of each. Above that it keeps at most half as many as its sessions have in use: streams that
 /// run in step give back and take storage in step too, one piece per session.
 const POOL_MIN: usize = 256;
 
 type Block = [RcvSlot; BLOCK_SLOTS];
-type PageBuf = [u8; PAGE_BYTES];
+/// `PAGE_BYTES` or `SMALL_PAGE_BYTES`, and `PAGE_PAD` to start on a cache line.
+type PageBuf = Box<[u8]>;
+const PAGE_PAD: usize = PAYLOAD_ALIGN;
 
 /// Storage no session of the thread is using, and how much they do use.
 struct Shelf<T> {
-    // Boxed on purpose: storage moves between sessions by pointer.
-    #[allow(clippy::vec_box)]
-    parked: Vec<Box<T>>,
+    parked: Vec<T>,
     /// Taken and not yet given back. A session that moves to another thread
     /// takes its storage along, so this is an estimate there.
     in_use: usize,
@@ -72,13 +78,13 @@ impl<T> Shelf<T> {
     }
 
     #[inline]
-    fn take(&mut self) -> Option<Box<T>> {
+    fn take(&mut self) -> Option<T> {
         self.in_use += 1;
         self.parked.pop()
     }
 
     #[inline]
-    fn give(&mut self, x: Box<T>) {
+    fn give(&mut self, x: T) {
         self.in_use = self.in_use.saturating_sub(1);
         let max = POOL_MIN.max(self.in_use / 2);
         if self.parked.len() < max {
@@ -96,17 +102,15 @@ impl<T> Shelf<T> {
 
 thread_local! {
     static PAGES: RefCell<Shelf<PageBuf>> = const { RefCell::new(Shelf::new()) };
-    static BLOCKS: RefCell<Shelf<Block>> = const { RefCell::new(Shelf::new()) };
+    static SMALL_PAGES: RefCell<Shelf<PageBuf>> = const { RefCell::new(Shelf::new()) };
+    static BLOCKS: RefCell<Shelf<Box<Block>>> = const { RefCell::new(Shelf::new()) };
 }
 
 #[cold]
 #[inline(never)]
-fn new_page() -> Box<PageBuf> {
+fn new_page(bytes: usize) -> PageBuf {
     // Zeroed heap memory (never built on the stack).
-    match vec![0u8; PAGE_BYTES].into_boxed_slice().try_into() {
-        Ok(page) => page,
-        Err(_) => unreachable!("page length is PAGE_BYTES"),
-    }
+    vec![0u8; bytes + PAGE_PAD].into_boxed_slice()
 }
 
 #[cold]
@@ -116,11 +120,16 @@ fn new_block() -> Box<Block> {
 }
 
 struct Page {
-    buf: Box<PageBuf>,
+    buf: PageBuf,
     /// Highest sequence stored in the page. Kept in `RcvStore::tail_max`
     /// while the page is the one being filled.
     max_seq: u32,
+    /// Where in `buf` the first cache line starts. The allocator gives 16-byte
+    /// alignment; payload copies and AES run fewest steps from a full line.
+    pad: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<Page>() == 24);
 
 #[repr(C)]
 pub(super) struct RcvStore {
@@ -128,8 +137,9 @@ pub(super) struct RcvStore {
     blocks: Vec<Option<Box<Block>>>,
     /// Payload pages in order of arrival; the last one is being filled.
     pages: VecDeque<Page>,
-    /// Bytes used in the last page (`PAGE_BYTES` when there is none).
+    /// Bytes used in the last page, and its size (0 when there is none).
     tail_used: u32,
+    tail_size: u32,
     /// Number of the last page.
     tail_no: u32,
     /// Highest sequence stored in the last page.
@@ -144,11 +154,13 @@ pub(super) struct RcvStore {
     own: Option<Box<Own>>,
 }
 
-const _: () = assert!(std::mem::size_of::<RcvStore>() == 88);
+const _: () = assert!(std::mem::size_of::<RcvStore>() == 96);
 
 #[derive(Default)]
 struct Own {
-    pages: Vec<Box<PageBuf>>,
+    /// All of `page_bytes`.
+    pages: Vec<PageBuf>,
+    page_bytes: usize,
     #[allow(clippy::vec_box)]
     blocks: Vec<Box<Block>>,
     keep_pages: usize,
@@ -161,7 +173,8 @@ impl RcvStore {
         Self {
             blocks: Vec::new(),
             pages: VecDeque::new(),
-            tail_used: PAGE_BYTES as u32,
+            tail_used: 0,
+            tail_size: 0,
             tail_no: PAGE_NO_MASK,
             tail_max: 0,
             front_max: 0,
@@ -190,18 +203,22 @@ impl RcvStore {
     /// Takes storage for `packets` packets of up to `max_payload` bytes now
     /// and keeps that much for this session afterwards.
     pub fn prealloc(&mut self, packets: usize, max_payload: usize) {
-        let per_page = PAGE_BYTES / max_payload.max(1).next_multiple_of(PAYLOAD_ALIGN);
+        let page_bytes = page_bytes_for(max_payload);
+        let per_page = page_bytes / max_payload.max(1).next_multiple_of(PAYLOAD_ALIGN);
         let packets = packets.min(self.blocks.len() << BLOCK_SHIFT);
         // One more of each: a window need not start on a boundary.
         let pages = packets.div_ceil(per_page) + 1;
         let blocks = (packets.div_ceil(BLOCK_SLOTS) + 1).min(self.blocks.len());
         let own = self.own.get_or_insert_default();
+        if own.keep_pages == 0 {
+            own.page_bytes = page_bytes;
+        }
         own.keep_pages = own.keep_pages.max(pages);
         own.keep_blocks = own.keep_blocks.max(blocks);
         own.pages.reserve(own.keep_pages - own.pages.len());
         own.blocks.reserve(own.keep_blocks - own.blocks.len());
         while own.pages.len() + self.pages.len() < own.keep_pages {
-            own.pages.push(new_page());
+            own.pages.push(new_page(own.page_bytes));
         }
         let used = self.blocks.iter().flatten().count();
         while own.blocks.len() + used < own.keep_blocks {
@@ -232,7 +249,10 @@ impl RcvStore {
             prefetch(slot);
         }
         if let Some(last) = self.pages.back() {
-            let at = last.buf.as_ptr().wrapping_add(self.tail_used as usize);
+            let at = last
+                .buf
+                .as_ptr()
+                .wrapping_add(last.pad as usize + self.tail_used as usize);
             prefetch(at);
             prefetch(at.wrapping_add(64));
         }
@@ -316,7 +336,7 @@ impl RcvStore {
             let at = s.payload_at();
             if at >> OFF_BITS != page_no {
                 page_no = at >> OFF_BITS;
-                page = &self.page(page_no)[..];
+                page = self.page(page_no);
             }
             let off = (at & OFF_MASK) as usize * PAYLOAD_ALIGN;
             Some((s.meta(), page.get(off..off + s.payload_len())?))
@@ -325,9 +345,10 @@ impl RcvStore {
 
     /// Page number `no`, which holds a stored packet's payload.
     #[inline]
-    fn page(&self, no: u32) -> &PageBuf {
+    fn page(&self, no: u32) -> &[u8] {
         let first_no = self.tail_no.wrapping_sub(self.pages.len() as u32 - 1);
-        &self.pages[(no.wrapping_sub(first_no) & PAGE_NO_MASK) as usize].buf
+        let page = &self.pages[(no.wrapping_sub(first_no) & PAGE_NO_MASK) as usize];
+        &page.buf[page.pad as usize..]
     }
 
     /// The payload bytes of a stored packet's slot.
@@ -342,12 +363,13 @@ impl RcvStore {
     /// `store_reserved` keeps it, anything else abandons it.
     #[inline]
     pub fn reserve(&mut self, len: usize) -> &mut [u8] {
-        if self.tail_used as usize + len.max(1) > PAGE_BYTES {
-            self.open_page();
+        if self.tail_used as usize + len.max(1) > self.tail_size as usize {
+            self.open_page(len);
         }
-        let off = self.tail_used as usize;
         let last = self.pages.len() - 1;
-        &mut self.pages[last].buf[off..off + len]
+        let page = &mut self.pages[last];
+        let off = page.pad as usize + self.tail_used as usize;
+        &mut page.buf[off..off + len]
     }
 
     /// Stores packet `seq`, whose `meta.payload_len` payload bytes were
@@ -422,6 +444,7 @@ impl RcvStore {
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn release_blocks(&mut self, old: u32, highest: u32) {
         let ring = (self.blocks.len() << BLOCK_SHIFT) as u32;
@@ -449,6 +472,7 @@ impl RcvStore {
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn release_pages(&mut self) {
         while self.pages.len() > 1 && seq_lt(self.front_max, self.floor) {
@@ -461,9 +485,11 @@ impl RcvStore {
         }
     }
 
-    /// Makes the page being filled one with room for any payload.
+    /// Makes the page being filled one with room for any payload, sized for
+    /// packets like the one of `len` bytes that needs it.
+    #[cold]
     #[inline(never)]
-    fn open_page(&mut self) {
+    fn open_page(&mut self, len: usize) {
         let n = self.pages.len();
         if let Some(last) = self.pages.back_mut() {
             if seq_lt(self.tail_max, self.floor) {
@@ -480,15 +506,26 @@ impl RcvStore {
             .own
             .as_mut()
             .and_then(|own| own.pages.pop())
-            .or_else(|| PAGES.try_with(|p| p.borrow_mut().take()).ok().flatten());
+            .unwrap_or_else(|| {
+                let bytes = page_bytes_for(len);
+                shelf_for(bytes)
+                    .try_with(|p| p.borrow_mut().take())
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| new_page(bytes))
+            });
+        self.tail_size = (buf.len() - PAGE_PAD) as u32;
+        let pad = buf.as_ptr().align_offset(PAGE_PAD).min(PAGE_PAD) as u32;
         self.pages.push_back(Page {
-            buf: buf.unwrap_or_else(new_page),
+            buf,
             max_seq: 0,
+            pad,
         });
         self.tail_no = self.tail_no.wrapping_add(1) & PAGE_NO_MASK;
         self.tail_used = 0;
     }
 
+    #[cold]
     #[inline(never)]
     fn take_block(own: &mut Option<Box<Own>>) -> Box<Block> {
         let block = own
@@ -517,7 +554,7 @@ impl RcvStore {
         while let Some(page) = self.pages.pop_front() {
             give_page(&mut self.own, page.buf);
         }
-        self.tail_used = PAGE_BYTES as u32;
+        (self.tail_used, self.tail_size) = (0, 0);
         self.floor = floor;
     }
 
@@ -549,12 +586,35 @@ fn give_block(own: &mut Option<Box<Own>>, block: Box<Block>) {
 }
 
 #[inline]
-fn give_page(own: &mut Option<Box<Own>>, page: Box<PageBuf>) {
+fn give_page(own: &mut Option<Box<Own>>, page: PageBuf) {
     match own {
-        Some(own) if own.pages.len() < own.keep_pages => own.pages.push(page),
-        _ => {
-            let _ = PAGES.try_with(|p| p.borrow_mut().give(page));
+        Some(own)
+            if own.pages.len() < own.keep_pages && own.page_bytes + PAGE_PAD == page.len() =>
+        {
+            own.pages.push(page);
         }
+        _ => {
+            let _ = shelf_for(page.len() - PAGE_PAD).try_with(|p| p.borrow_mut().give(page));
+        }
+    }
+}
+
+/// The size of page that a payload of `len` bytes opens.
+#[inline]
+fn page_bytes_for(len: usize) -> usize {
+    if len <= SMALL_PAYLOAD {
+        SMALL_PAGE_BYTES
+    } else {
+        PAGE_BYTES
+    }
+}
+
+#[inline]
+fn shelf_for(page_bytes: usize) -> &'static std::thread::LocalKey<RefCell<Shelf<PageBuf>>> {
+    if page_bytes == SMALL_PAGE_BYTES {
+        &SMALL_PAGES
+    } else {
+        &PAGES
     }
 }
 
@@ -625,9 +685,11 @@ mod tests {
     #[test]
     fn small_packets_share_a_page_and_large_ones_fill_it() {
         for (len, per_page) in [
-            (1usize, 256u32),
-            (64, 256),
-            (100, 128),
+            (1usize, 64u32),
+            (64, 64),
+            (100, 32),
+            (256, 16),
+            (257, 51),
             (1_316, 12),
             (1_456, 11),
         ] {
@@ -655,7 +717,8 @@ mod tests {
         for seq in 0..40 {
             s.store(seq, meta(1_456, seq), &body(seq, 1_456), false, false);
         }
-        assert_eq!(s.in_use().1, 4);
+        // One small page (40 and two more), then four large ones.
+        assert_eq!(s.in_use().1, 5);
         s.advance(40, 40);
         assert_eq!(lookup(&s, 40), Some((meta(0, 40), &[][..])));
         assert_eq!(s.payload(s.get(40).unwrap()), &[] as &[u8]);
@@ -670,7 +733,9 @@ mod tests {
         let mut s = RcvStore::new();
         s.init(64);
         s.store(0, meta(10, 0), &body(0, 10), false, false);
-        s.reserve(1_456).fill(0xEE);
+        let to = s.reserve(1_456);
+        assert_eq!(to.as_ptr().align_offset(64), 0);
+        to.fill(0xEE);
         s.reserve(20).copy_from_slice(&body(1, 20));
         s.store_reserved(1, meta(20, 1), false, true);
         assert_eq!(lookup(&s, 0).unwrap().1, body(0, 10));
@@ -706,10 +771,23 @@ mod tests {
             assert_eq!(pooled(), (used.0 + free.0, used.1 + free.1));
             let mut t = RcvStore::new();
             t.init(64);
-            t.store(9, meta(5, 9), &body(9, 5), false, false);
+            t.store(9, meta(900, 9), &body(9, 900), false, false);
             assert_eq!(pooled(), (used.0 + free.0 - 1, used.1 + free.1 - 1));
             // A recycled block shows nothing of its last user.
             assert!((0..64).all(|q| q == 9 || t.slot(q) == Some(&EMPTY_SLOT)));
+            // Small packets take and give back small pages of their own pool.
+            let small = || SMALL_PAGES.with(|p| p.borrow().parked.len());
+            let mut a = RcvStore::new();
+            a.init(1_024);
+            for seq in 0..3_000u32 {
+                a.store(seq, meta(100, seq), &body(seq, 100), false, false);
+                a.advance(seq.wrapping_sub(150), seq);
+                assert!(a.in_use().1 <= 151 / 32 + 2 && a.in_use().1 + small() <= 7);
+            }
+            assert_eq!(pooled().1, used.1 + free.1 - 1);
+            let n = a.in_use().1 + small();
+            drop(a);
+            assert_eq!(small(), n);
             // Preallocated storage stays with its session.
             let mut own = RcvStore::new();
             own.init(1_024);

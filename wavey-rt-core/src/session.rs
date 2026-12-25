@@ -1390,10 +1390,11 @@ impl Session {
     /// pages for 256 packets of `max_payload` bytes, the FEC decoder's rows,
     /// room for 224 FEC loss credits, for 64 simultaneous holes, the NAK-copy
     /// queue and eight feedback buffers (counting any that
-    /// [`warm_up`](Self::warm_up) already made). The pages (16 KiB each) are
-    /// zeroed memory, which is untouched where the allocator hands out fresh
-    /// pages. Optional: without it the same memory is taken on first use, from
-    /// a pool that the sessions of a thread share.
+    /// [`warm_up`](Self::warm_up) already made). The pages (16 KiB, or 4 KiB
+    /// if `max_payload` is at most 256 bytes) are zeroed memory, which is
+    /// untouched where the allocator hands out fresh pages. Optional: without
+    /// it the same memory is taken on first use, from a pool that the sessions
+    /// of a thread share.
     ///
     /// What can still allocate on the receive path afterwards: a payload page
     /// or a block of 64 slots when more than 256 packets are held and the
