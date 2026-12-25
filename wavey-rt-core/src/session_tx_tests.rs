@@ -281,34 +281,6 @@ fn full_ring_refuses_then_reclaims_by_age() {
 }
 
 #[test]
-fn slab_ring_builds_its_tables_on_first_write_only() {
-    let mut slab = SlabRing::new(1024);
-    assert!(slab.chunks.is_empty() && slab.live.is_empty() && slab.pool.capacity() == 0);
-    // Releasing or clearing an untouched slab is a no-op.
-    slab.release(700);
-    slab.clear_all();
-    assert!(slab.chunks.is_empty());
-    slab.write(700, &[9, 8, 7], false);
-    assert_eq!(slab.chunks.len(), 16);
-    assert_eq!(slab.slice(700, 3), &[9, 8, 7]);
-    slab.prepare_slot_mut(701, 2).copy_from_slice(&[1, 2]);
-    slab.mark_live(701);
-    assert_eq!(slab.live[700 >> 6], 2);
-    slab.release(700);
-    assert!(!slab.chunks[700 >> 6].is_empty());
-    slab.release(701);
-    assert!(slab.chunks[700 >> 6].is_empty() && slab.pool.len() == 1);
-
-    // `prepare_slot_mut` and `prealloc` build the tables as well.
-    let mut b = SlabRing::new(64);
-    b.prepare_slot_mut(3, 4).fill(1);
-    assert_eq!(b.chunks.len(), 1);
-    let mut c = SlabRing::new(256);
-    c.prealloc(8);
-    assert_eq!((c.chunks.len(), c.pool.len()), (4, 4));
-}
-
-#[test]
 fn directions_are_built_on_first_use() {
     let mut s = Session::new(clear_cfg(1024));
     s.warm_up();
@@ -761,7 +733,7 @@ fn has_tx_work_follows_queues_unsent_data_and_the_open_tail() {
     drain(&mut s, 1_000);
     // Everything is on the wire but unacknowledged: only the tail probe is
     // left, and it must keep the session visible or the probe never fires.
-    assert!(s.ctrl_queue.is_empty() && s.snd_rexmit.is_empty());
+    assert!(!s.has_ctrl() && s.snd_rexmit.is_empty());
     assert_eq!(s.snd_next_new, s.snd_next_seq);
     assert!(s.has_tx_work(), "open tail");
     let due = s.snd_tail_probe_due_us().expect("tail probe armed");
@@ -785,7 +757,7 @@ fn has_tx_work_follows_queues_unsent_data_and_the_open_tail() {
     // A queued control packet (here the RTT sync a timer emits) counts.
     s.rtt_sync_pending = true;
     s.on_timer(due + 3_000_000);
-    assert!(!s.ctrl_queue.is_empty() && s.has_tx_work());
+    assert!(s.has_ctrl() && s.has_tx_work());
     assert!(s.poll_transmit(due + 3_000_000, &mut out).is_some());
     assert!(!s.has_tx_work());
 }
@@ -925,11 +897,13 @@ fn naks_straddling_the_floor_and_the_sequence_wrap_queue_the_same_retransmission
         (1_000_000, 1_002_047),                         // nowhere near
         (top.wrapping_add(1), top.wrapping_add(9)),     // just past the window
         (floor.wrapping_sub(2_047), floor),             // ends exactly on the floor
+        (floor, floor),                                 // the floor a third time
         (5, 4),                                         // span 2^32: ignored
         (floor, floor.wrapping_add(2_048)),             // span 2049: ignored
     ];
     // What the per-sequence rule selects, in wire order (FEC off: every
-    // eligible sequence is retransmitted directly, repeats included).
+    // eligible sequence is retransmitted directly, repeats included, but no
+    // packet more than twice).
     let mut want = Vec::new();
     for &(lo, hi) in &naks {
         let span = hi.wrapping_sub(lo).wrapping_add(1);
@@ -938,7 +912,8 @@ fn naks_straddling_the_floor_and_the_sequence_wrap_queue_the_same_retransmission
         }
         for off in 0..span {
             let seq = lo.wrapping_add(off);
-            if !seq_lt(seq, floor) && seq_lt(seq, top) {
+            let before = want.iter().filter(|&&s| s == seq).count();
+            if !seq_lt(seq, floor) && seq_lt(seq, top) && before < 2 {
                 want.push(seq);
             }
         }

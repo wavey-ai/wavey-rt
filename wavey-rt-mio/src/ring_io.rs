@@ -668,6 +668,28 @@ impl Engine {
         Ok(())
     }
 
+    /// The ring's `stage_one` (one datagram, for sessions under a limit).
+    pub(crate) fn stage_one_ring(&mut self, idx: usize, now: u64) -> io::Result<Option<usize>> {
+        if !self.ring.as_ref().is_some_and(|io| io.tx.has_room()) {
+            self.ring_flush(now)?;
+            if self.blocked || !self.ring.as_ref().is_some_and(|io| io.tx.has_room()) {
+                return Ok(None);
+            }
+        }
+        let Some(io) = self.ring.as_mut() else {
+            return Ok(None);
+        };
+        let e = &mut self.slots[idx];
+        let s = e.session.as_mut().unwrap();
+        let Some((path, n)) = s.poll_transmit(now, io.tx.slot()) else {
+            return Ok(None);
+        };
+        let dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
+        let expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+        io.tx.commit(n, dst, idx, e.local_id, expires, now);
+        Ok(Some(n))
+    }
+
     /// The ring's `queue_hello`.
     pub(crate) fn queue_hello_ring(&mut self, now: u64, dst: SocketAddr, bytes: &[u8]) {
         if self.hello_direct {
@@ -1035,7 +1057,7 @@ impl Engine {
         mut now: Instant,
         deadline: Option<Instant>,
     ) -> io::Result<Turn> {
-        let seen = (self.media_ticks, self.hello_stats.accepted);
+        let seen = self.seen();
         let read0 = self.ring_read();
         let mut failed: Option<io::Error> = None;
         let mut woken = false;
@@ -1055,7 +1077,7 @@ impl Engine {
             woken |= self.ring_take_woken();
             let visible = self.ring_read() != read0
                 || woken
-                || seen != (self.media_ticks, self.hello_stats.accepted)
+                || seen != self.seen()
                 || failed.is_some()
                 || self.send_error.is_some();
             // The pass took its time (sealing, sending, key exchanges): the
@@ -1103,7 +1125,7 @@ impl Engine {
                 || arrived
                 || woken
                 || deadline.is_some_and(|d| d <= now)
-                || seen != (self.media_ticks, self.hello_stats.accepted)
+                || seen != self.seen()
             {
                 break;
             }
@@ -1119,7 +1141,8 @@ impl Engine {
                 datagrams,
                 woken,
                 ready,
-                timed_out: datagrams == 0 && !woken && !ready,
+                timed_out: datagrams == 0 && !woken && !ready && seen.1 == self.seen().1,
+                expired: !self.adm.expired.is_empty(),
             }),
             Err(e) => Err(e),
         }

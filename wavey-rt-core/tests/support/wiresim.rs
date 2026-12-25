@@ -10,7 +10,7 @@
 use std::collections::BinaryHeap;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, Priority, Session, SessionConfig,
+    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, Priority, Session, SessionConfig, SessionLimits,
     DEFAULT_MTU_PAYLOAD as MTU,
 };
 
@@ -59,6 +59,38 @@ pub struct SimCase {
     pub mode: DeliveryMode,
     pub ring_slots: usize,
     pub drain: Drain,
+    pub limits: SessionLimits,
+    /// Paced as `SessionConfig::mesh_video` is, with its repair window, or not
+    /// at all, instead of at the default 1 Gbit/s.
+    pub pace: Pace,
+    /// The receiver takes in what has arrived every so many µs (0: at once),
+    /// as an engine does whose thread is busy.
+    pub turn_us: u64,
+}
+
+/// Nothing a peer asks for is refused. (Not `memory_hold_us`, which changes no
+/// datagram.)
+#[allow(dead_code)]
+pub fn no_limits() -> SessionLimits {
+    SessionLimits {
+        decoder_rows_per_ms: u32::MAX,
+        decoder_rows_per_packet: u32::MAX,
+        decoder_rows_burst: u32::MAX,
+        decoder_rows_per_turn: u32::MAX,
+        decoder_bytes: u32::MAX,
+        nak_lookups_per_ms: u32::MAX,
+        nak_lookups_burst: u32::MAX,
+        ..SessionLimits::default()
+    }
+}
+
+/// (Not every program that includes this file uses all of them.)
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    Default,
+    MeshVideo,
+    None,
 }
 
 impl SimCase {
@@ -78,6 +110,9 @@ impl SimCase {
             mode: DeliveryMode::Tsbpd,
             ring_slots: 32_768,
             drain: Drain::PerPacket,
+            limits: SessionLimits::default(),
+            pace: Pace::Default,
+            turn_us: 0,
         }
     }
 }
@@ -225,7 +260,7 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         (None, None)
     };
 
-    let base_cfg = SessionConfig {
+    let mut base_cfg = SessionConfig {
         local_conn_id: 1,
         peer_conn_id: 2,
         latency_us: c.latency_ms * 1_000,
@@ -237,8 +272,19 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         fec_window: 32,
         protect_critical_frames: true,
         delivery_mode: c.mode,
+        limits: c.limits,
         ..SessionConfig::default()
     };
+    match c.pace {
+        Pace::Default => {}
+        Pace::MeshVideo => {
+            let preset = SessionConfig::mesh_video(base_cfg.latency_us);
+            base_cfg.max_bw_bps = preset.max_bw_bps;
+            base_cfg.pacer_quantum_us = preset.pacer_quantum_us;
+            base_cfg.fec_window = preset.fec_window;
+        }
+        Pace::None => base_cfg.max_bw_bps = 0,
+    }
     let mut tx_cfg = base_cfg.clone();
     tx_cfg.crypto = tx_crypto;
     let mut rx_cfg = base_cfg;
@@ -359,8 +405,12 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
                 } else {
                     0
                 };
+                let mut arrive_us = now_us + owd_us + jitter;
+                if c.turn_us > 0 {
+                    arrive_us = arrive_us.next_multiple_of(c.turn_us);
+                }
                 wire.push(InFlight {
-                    arrive_us: now_us + owd_us + jitter,
+                    arrive_us,
                     order,
                     to_rx: true,
                     data: tx_buf[..n].to_vec(),

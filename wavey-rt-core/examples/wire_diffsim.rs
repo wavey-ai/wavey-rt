@@ -9,17 +9,21 @@
 //!   grid:    full (default, 8,640 cases: RTT 1-250 ms, loss 1-25 %, reorder, outages)
 //!            tight (6,912 cases: RTT 1-12 ms with latency 6-24 ms)
 //!            ext   (Immediate / Auto delivery, AES-GCM, small rings)
+//!            fast  (288 cases: 200-600 Mbit/s, not paced or as mesh video is, loss 10-25 %,
+//!                   arrivals 9-20 ms out of order, a receiver that is busy)
 //!   options: quick        every 7th case of the full grid
 //!            shard=K/N    only cases with n % N == K (run N processes in parallel)
 //!            only=a,b,c   only these case numbers
 //!            batch=N      drain with recv_batch_with(N) instead of recv_packet_with
+//!            free         no limits on what a peer may ask for (`SessionLimits`): the output
+//!                         has to be the same as with them
 //! ```
 
 #[path = "../tests/support/wiresim.rs"]
 mod wiresim;
 
-use wavey_rt_core::{DeliveryMode, FecMode};
-use wiresim::{simulate, Drain, SimCase};
+use wavey_rt_core::{DeliveryMode, FecMode, SessionLimits};
+use wiresim::{no_limits, simulate, Drain, Pace, SimCase};
 
 struct Sel {
     quick: bool,
@@ -72,6 +76,11 @@ fn main() {
         Some(max) => Drain::Batch(max.parse().expect("batch=<packets per call>")),
         None => Drain::PerPacket,
     };
+    let limits = if has("free") {
+        no_limits()
+    } else {
+        SessionLimits::default()
+    };
     // Cases that overflow the sender ring panic by design; report, don't spam.
     std::panic::set_hook(Box::new(|_| {}));
 
@@ -93,6 +102,7 @@ fn main() {
                                         fec_mode: fec,
                                         jitter_us: jitter,
                                         drain,
+                                        limits,
                                         ..SimCase::new(rtt, latency, loss, rate)
                                     };
                                     let Ok(o) = std::panic::catch_unwind(|| {
@@ -103,6 +113,52 @@ fn main() {
                                     };
                                     println!("tcase {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} fec={} jit={jitter} | bad={}/{} pro={} carq={} rxm={} fecrec={} wh={:016x} sh={:x}",
                                         fec_tag(fec), o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.wire_hash, o.rx_stats_hash);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if has("fast") {
+        let mut n = 0u64;
+        for &(rtt, latency) in &[(30u64, 60u64), (100, 170)] {
+            for &loss in &[10.0f64, 25.0] {
+                for &burst in &[1.0f64, 4.0] {
+                    for &rate in &[200.0f64, 300.0, 600.0] {
+                        for &pace in &[Pace::None, Pace::MeshVideo] {
+                            for &jitter in &[9_000u64, 20_000] {
+                                for &turn_us in &[0u64, 1_000, 10_000] {
+                                    n += 1;
+                                    if !sel.take(n) {
+                                        continue;
+                                    }
+                                    let c = SimCase {
+                                        burst_len: burst,
+                                        jitter_us: jitter,
+                                        drain,
+                                        limits,
+                                        pace,
+                                        turn_us,
+                                        mode: if pace == Pace::MeshVideo {
+                                            DeliveryMode::Immediate
+                                        } else {
+                                            DeliveryMode::Tsbpd
+                                        },
+                                        secs: 1,
+                                        ..SimCase::new(rtt, latency, loss, rate)
+                                    };
+                                    let Ok(o) = std::panic::catch_unwind(|| {
+                                        simulate(&c, 0xFA57_F00D ^ n)
+                                    }) else {
+                                        println!("fcase {n} PANIC");
+                                        continue;
+                                    };
+                                    println!("fcase {n} rtt={rtt} lat={latency} loss={loss} burst={burst} rate={rate} pace={pace:?} jit={jitter} turn={turn_us} | bad={}/{} pro={} carq={} rxm={} fecrec={} wh={:016x} sh={:x}",
+                                        o.frames_bad, o.frames_total, o.repairs_pro, o.repairs_arq, o.pkts_rexmit, o.pkts_fec_recovered, o.wire_hash, o.rx_stats_hash);
                                 }
                             }
                         }
@@ -144,6 +200,7 @@ fn main() {
                                                 outage_ms: if n % 5 == 0 { 30 } else { 0 },
                                                 outage_every_ms: if n % 5 == 0 { 1500 } else { 0 },
                                                 drain,
+                                                limits,
                                                 ..SimCase::new(rtt, latency, loss, rate)
                                             };
                                             let Ok(o) = std::panic::catch_unwind(|| {
@@ -188,6 +245,7 @@ fn main() {
                                         fec_mode: fec,
                                         jitter_us: jitter,
                                         drain,
+                                        limits,
                                         ..SimCase::new(rtt, latency, loss, rate)
                                     };
                                     let Ok(o) = std::panic::catch_unwind(|| {

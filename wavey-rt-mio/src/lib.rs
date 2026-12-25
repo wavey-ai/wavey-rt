@@ -13,27 +13,36 @@
 //!   RTT seeding from packet 1 and idempotent retransmission handling.
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
 
+mod admission;
 mod batch;
+mod jobs;
+/// Shared with `wavey-rt`; not part of the public interface.
+#[doc(hidden)]
+pub mod queue;
 #[cfg(target_os = "linux")]
 mod ring_io;
 #[cfg(target_os = "linux")]
 pub mod uring;
 
+pub use admission::AdmissionLimits;
 pub use batch::{Ready, WaitStats, Waiter};
 /// The engine's receive batch, for the lab programs in `examples/` that
 /// drive sessions without an engine. Not a stable interface.
 #[doc(hidden)]
 pub use batch::RecvBatch;
 
+use admission::{Admission, Opening, Standing};
+use jobs::Jobs;
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
+use queue::{bounded, Doorbell, Receiver, Sender};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
@@ -42,9 +51,12 @@ use wavey_rt_core::wire::{
     HANDSHAKE_PAYLOAD_LEN,
 };
 use wavey_rt_core::{
-    hybrid_encapsulate, DeliveredPacket, FecMode, HybridKeypair, Priority, SendError, Session,
-    SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+    hybrid_encapsulate, Arrival, DeliveredPacket, FecMode, HybridKeypair, Priority, SendError,
+    Session, SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
+
+/// Receive memory that could be freed may wait this long for another timer.
+const RECLAIM_WAITS_US: u64 = 1_000_000;
 
 /// Wait for readiness or a pacing deadline. Linux Mio rounds positive waits
 /// up to a millisecond. Its epoll descriptor is itself readable when events
@@ -155,6 +167,18 @@ struct SlotEntry {
     peer: SocketAddr,
     connected: bool,
     is_caller: bool,
+    /// The peer has not shown yet that it is the right one: the slot takes
+    /// the paths in `admission` instead of the ones here. False means
+    /// connected and confirmed.
+    unsettled: bool,
+    standing: Standing,
+    /// `Silent`, and counts as a new caller.
+    fresh: bool,
+    /// [`Engine::pop_accepted`] has returned this session or will; and it
+    /// has, and will or did once more (a single-place listener).
+    told: bool,
+    told_again: bool,
+    /// A caller's last ClientHello left; a listener's session was accepted.
     last_hs_us: u64,
     hs_sent_ts32: u32,
     /// Listener side: the timestamp of the newest retransmitted ClientHello
@@ -162,8 +186,9 @@ struct SlotEntry {
     hs_reply_ts32: u32,
     /// An entry for this slot is in `Engine::hello_replies`.
     hs_reply_due: bool,
-    /// Ephemeral caller hybrid X25519 + ML-KEM-768 keypair (dropped once handshake finishes).
-    hybrid_kp: Option<Box<HybridKeypair>>,
+    /// A caller's side of the handshake, with the ephemeral X25519 +
+    /// ML-KEM-768 key pair: dropped once the peer is confirmed.
+    opening: Option<Box<Opening>>,
     /// Listener side of a post-quantum handshake: the ServerHello's key
     /// share, kept while the caller may still ask for it again (see
     /// [`ServerPqc`]; read it through [`SlotEntry::pqc`]).
@@ -185,6 +210,15 @@ struct SlotEntry {
     sent: u64,
     dropped: u64,
     rejected: u64,
+    /// Bytes sent to an accepted session before it was proven, since when
+    /// (0: none), and since when it may not be sent more (0: it may).
+    spent: u64,
+    media_since_us: u64,
+    closed_since_us: u64,
+    /// For the check that the peer still answers: `sent + dropped` at the
+    /// last look, and how many looks in a row it had not.
+    watch_sent: u64,
+    strikes: u8,
 }
 
 /// `(x25519_pub, mlkem768_ct)` of a post-quantum ServerHello: one
@@ -220,11 +254,16 @@ impl SlotEntry {
             peer,
             connected: false,
             is_caller: false,
+            unsettled: false,
+            standing: Standing::Own,
+            fresh: false,
+            told: false,
+            told_again: false,
             last_hs_us: 0,
             hs_sent_ts32: 0,
             hs_reply_ts32: 0,
             hs_reply_due: false,
-            hybrid_kp: None,
+            opening: None,
             pqc_reply: None,
             pqc_confirmed: false,
             session: None,
@@ -235,19 +274,51 @@ impl SlotEntry {
             sent: 0,
             dropped: 0,
             rejected: 0,
+            spent: 0,
+            media_since_us: 0,
+            closed_since_us: 0,
+            watch_sent: 0,
+            strikes: 0,
         }
     }
 
     /// Prepares a free slot for its next session.
     fn reuse(&mut self, peer: SocketAddr) {
         self.peer = peer;
-        self.hybrid_kp = None;
+        self.opening = None;
         self.pqc_reply = None;
         self.pqc_confirmed = false;
         self.hs_reply_due = false;
         self.sent = 0;
         self.dropped = 0;
         self.rejected = 0;
+        self.spent = 0;
+        self.media_since_us = 0;
+        self.closed_since_us = 0;
+    }
+
+    /// Notes what the datagram the session has just taken shows about its
+    /// paths: it came from `from`, which is (`known`) or is not the address
+    /// of the path it names. True if path 0 is now at another address than
+    /// `peer` ([`Engine::move_peer`]).
+    ///
+    /// Only the peer's newest datagram says where it is now: a recorded one
+    /// can be sent again from anywhere. A probe carries no tag and moves
+    /// nothing, but it does show that the path it came over is up: when the
+    /// peer's feedback takes another path, probes are all that path 0
+    /// carries.
+    #[inline(always)]
+    fn follow(&mut self, common: &CommonHeader, from: SocketAddr, known: bool, now: u64) -> bool {
+        let Some(s) = self.session.as_mut() else {
+            return false;
+        };
+        let arrival = s.last_arrival();
+        let moved = arrival == Arrival::Newest;
+        let up = arrival == Arrival::Late || common.pkt_type == PacketType::PathProbe;
+        if moved || (known && up) {
+            s.paths_mut().on_rx(common.path_id, from, now);
+        }
+        moved && common.path_id == 0 && self.peer != from
     }
 
     /// The listener's post-quantum handshake state.
@@ -297,13 +368,13 @@ pub struct Engine {
     /// the address to answer: one entry per session, at most
     /// `HELLO_REPLIES_PER_TURN`. Emptied by every `service` call.
     hello_replies: Vec<(u32, SocketAddr)>,
-    hello_worker: Option<(HandshakeWorker, Arc<HelloInbox>)>,
-    /// The worker's inbox was busy this turn: come straight back.
-    hello_poll_again: bool,
+    hello_worker: Option<HelloDesk>,
     hello_per_turn: u32,
     hello_budget_us: u32,
     hello_queue_cap: usize,
     hello_stats: HelloStats,
+    /// Sessions whose peer has yet to prove itself, and the limits on them.
+    adm: Admission,
     accepted: VecDeque<u32>,
     ready: VecDeque<usize>,
     /// Future deadlines, `(due, slot)`: one entry per slot at most.
@@ -402,31 +473,51 @@ enum HelloState {
     },
 }
 
-/// Server half of the hybrid key exchange, as the worker returns it.
+/// Server half of the hybrid key exchange.
 type Encapsulated = ([u8; 32], Box<[u8; MLKEM768_CT_LEN]>, wavey_rt_core::SessionCrypto);
 
 struct HelloJob {
     key: HelloKey,
     client_x: [u8; 32],
-    ek: Box<[u8; MLKEM768_EK_LEN]>,
+    boxes: HelloBoxes,
     reply: Arc<HelloInbox>,
+}
+
+/// The engine's memory for a job. It goes to the worker and comes back:
+/// to free memory of another thread can be to wait for that thread, when it
+/// was stopped in the allocator.
+struct HelloBoxes {
+    ek: Box<[u8; MLKEM768_EK_LEN]>,
+    ct: Box<[u8; MLKEM768_CT_LEN]>,
 }
 
 struct HelloDone {
     key: HelloKey,
     /// `None`: the caller's key material was rejected.
-    result: Option<Encapsulated>,
+    result: Option<([u8; 32], wavey_rt_core::SessionCrypto)>,
+    boxes: HelloBoxes,
 }
 
 /// Where the worker leaves results for one engine. The key material in a
 /// queued result is zeroized when it is dropped (`SessionCrypto`'s `Drop`),
 /// used or not.
 struct HelloInbox {
-    done: Mutex<Vec<HelloDone>>,
-    /// Set by the worker after a push; the engine checks it once per turn
-    /// and takes the lock only when it is set.
-    ready: AtomicBool,
+    done: Sender<HelloDone>,
+    /// Rung by the worker after a push; the engine checks it once per turn
+    /// and looks at the queue only when it rang.
+    bell: Doorbell,
     waker: EngineWaker,
+}
+
+/// An engine's side of its handshake worker.
+struct HelloDesk {
+    worker: HandshakeWorker,
+    inbox: Arc<HelloInbox>,
+    done: Receiver<HelloDone>,
+    /// Jobs submitted whose results have not been taken from `done`: kept
+    /// to its capacity, so a worker always has room for its result and
+    /// one engine that stands still holds up no other.
+    out: usize,
 }
 
 /// A pool of threads that run the post-quantum key exchange of incoming
@@ -438,7 +529,7 @@ struct HelloInbox {
 /// and the last attached engine are gone.
 #[derive(Clone)]
 pub struct HandshakeWorker {
-    jobs: SyncSender<HelloJob>,
+    jobs: Arc<Jobs<HelloJob>>,
 }
 
 impl std::fmt::Debug for HandshakeWorker {
@@ -449,42 +540,37 @@ impl std::fmt::Debug for HandshakeWorker {
 
 impl HandshakeWorker {
     /// Starts `threads` worker threads (at least one) behind a bounded
-    /// queue of `queue` jobs. An engine never blocks on that queue: when it
-    /// is full the hello is handled on the I/O thread under the budget.
+    /// queue of `queue` jobs (rounded up to a power of two). An engine
+    /// never blocks on that queue, nor on a worker: when it is full the
+    /// hello is handled on the I/O thread under the budget.
     pub fn spawn(threads: usize, queue: usize) -> io::Result<Self> {
-        let (jobs, rx) = sync_channel::<HelloJob>(queue.max(1));
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..threads.max(1) {
-            let rx = Arc::clone(&rx);
-            std::thread::Builder::new()
-                .name(format!("wavey-rt-hs-{i}"))
-                .spawn(move || Self::run(&rx))?;
-        }
-        Ok(Self { jobs })
+        let jobs = Jobs::spawn("wavey-rt-hs", threads, queue, Self::run)?;
+        Ok(Self {
+            jobs: Arc::new(jobs),
+        })
     }
 
-    fn run(rx: &Mutex<Receiver<HelloJob>>) {
-        loop {
-            // The lock is held only while waiting for the next job.
-            let job = match rx.lock() {
-                Ok(guard) => guard.recv(),
-                Err(_) => return,
-            };
-            let Ok(job) = job else {
-                return;
-            };
-            let result = hybrid_encapsulate(&job.client_x, &job.ek, None)
-                .map(|(srv_x, ct, crypto)| (srv_x, Box::new(ct), crypto));
-            if let Ok(mut done) = job.reply.done.lock() {
-                done.push(HelloDone {
-                    key: job.key,
-                    result,
-                });
-            }
-            // One wake per batch of results, not one per result.
-            if !job.reply.ready.swap(true, Ordering::AcqRel) {
-                let _ = job.reply.waker.wake();
-            }
+    fn run(job: HelloJob) {
+        let mut boxes = job.boxes;
+        let result =
+            hybrid_encapsulate(&job.client_x, &boxes.ek, None).map(|(srv_x, ct, crypto)| {
+                *boxes.ct = ct;
+                (srv_x, crypto)
+            });
+        let mut done = HelloDone {
+            key: job.key,
+            result,
+            boxes,
+        };
+        // The engine sees to it that there is room (`HelloDesk::out`); if
+        // there were none it would be this thread that waits.
+        while let Err(TrySendError::Full(back)) = job.reply.done.try_send(done) {
+            done = back;
+            std::thread::yield_now();
+        }
+        // One wake per batch of results, not one per result.
+        if job.reply.bell.ring() {
+            let _ = job.reply.waker.wake();
         }
     }
 }
@@ -493,17 +579,22 @@ impl HandshakeWorker {
 const FORWARD_BATCH: usize = 64;
 /// Batches a shard's mailbox holds before further ones are dropped.
 const FORWARD_QUEUE: usize = 256;
+/// Emptied batches that wait for the shard that made them, at most.
+const FORWARD_SPENT: usize = 64;
 
 /// Datagrams one shard read from the shared port for another shard.
 struct ForwardBatch {
+    /// The shard that made it, reuses it and in the end frees it.
+    home: u32,
     data: Vec<u8>,
     /// Source address, offset into `data`, length.
     items: Vec<(SocketAddr, u32, u16)>,
 }
 
 impl ForwardBatch {
-    const fn new() -> Self {
+    const fn new(home: u32) -> Self {
         Self {
+            home,
             data: Vec::new(),
             items: Vec::new(),
         }
@@ -511,10 +602,12 @@ impl ForwardBatch {
 }
 
 struct ShardMailbox {
-    tx: SyncSender<ForwardBatch>,
-    /// Set by a sender after it queued a batch; the first to set it fires
-    /// the waker. Cleared by the owner before it empties the queue.
-    pending: AtomicBool,
+    tx: Sender<ForwardBatch>,
+    /// Where the owner's own batches come back to.
+    spent: Sender<ForwardBatch>,
+    /// Rung by a sender after it queued a batch: the first to ring fires
+    /// the waker. Answered by the owner before it empties the queue.
+    bell: Doorbell,
     /// The owner's waker, known once its engine was built.
     waker: OnceLock<EngineWaker>,
 }
@@ -524,6 +617,7 @@ struct ShardSeat {
     socket: Socket,
     tuning: SocketTuning,
     inbox: Receiver<ForwardBatch>,
+    spent: Receiver<ForwardBatch>,
 }
 
 /// States of [`ShardShared::gro`], in its lowest two bits; the rest counts
@@ -568,7 +662,8 @@ struct ShardShared {
     trains: AtomicU64,
     config: EngineConfig,
     mailboxes: Box<[ShardMailbox]>,
-    seats: Mutex<Vec<Option<ShardSeat>>>,
+    /// A lock each: engines are built side by side without waiting.
+    seats: Box<[Mutex<Option<ShardSeat>>]>,
 }
 
 /// N engines on one UDP port, one per thread.
@@ -671,22 +766,25 @@ impl ShardGroup {
             if let Some(bound) = socket.local_addr()?.as_socket() {
                 local_addr = bound;
             }
-            let (tx, inbox) = sync_channel(FORWARD_QUEUE);
-            seats.push(Some(ShardSeat {
+            let (tx, inbox) = bounded(FORWARD_QUEUE);
+            let (spent_tx, spent) = bounded(FORWARD_SPENT);
+            seats.push(ShardSeat {
                 socket,
                 tuning,
                 inbox,
-            }));
+                spent,
+            });
             mailboxes.push(ShardMailbox {
                 tx,
-                pending: AtomicBool::new(false),
+                spent: spent_tx,
+                bell: Doorbell::new(),
                 waker: OnceLock::new(),
             });
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let kernel = {
             use std::os::fd::AsRawFd;
-            let fd = seats[0].as_ref().map(|s| s.socket.as_raw_fd()).unwrap_or(-1);
+            let fd = seats[0].socket.as_raw_fd();
             // One socket gets everything anyway (and may not have a steering
             // group yet: a second socket on the port creates it).
             config.shard_kernel_steering
@@ -703,7 +801,7 @@ impl ShardGroup {
             trains: AtomicU64::new(0),
             config,
             mailboxes: mailboxes.into_boxed_slice(),
-            seats: Mutex::new(seats),
+            seats: seats.into_iter().map(|seat| Mutex::new(Some(seat))).collect(),
         })))
     }
 
@@ -738,20 +836,9 @@ impl ShardGroup {
         token: Token,
         waker: Arc<mio::Waker>,
     ) -> io::Result<Engine> {
-        let seat = self
-            .0
-            .seats
-            .lock()
-            .ok()
-            .and_then(|mut seats| seats.get_mut(index).and_then(Option::take))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "no such shard, or its engine was already built",
-                )
-            })?;
+        let seat = self.take_seat(index)?;
         let _ = self.0.mailboxes[index].waker.set(waker.into());
-        let link = self.link(index, seat.inbox);
+        let link = self.link(index, seat.inbox, seat.spent);
         Engine::from_socket(
             WaitSource::Caller(registry, token),
             seat.socket,
@@ -767,19 +854,8 @@ impl ShardGroup {
     /// shards wake it through its own [`Engine::waker`] after forwarding
     /// datagrams to it.
     pub fn open_engine(&self, index: usize) -> io::Result<Engine> {
-        let seat = self
-            .0
-            .seats
-            .lock()
-            .ok()
-            .and_then(|mut seats| seats.get_mut(index).and_then(Option::take))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "no such shard, or its engine was already built",
-                )
-            })?;
-        let link = self.link(index, seat.inbox);
+        let seat = self.take_seat(index)?;
+        let link = self.link(index, seat.inbox, seat.spent);
         let engine = Engine::from_socket(
             WaitSource::Own,
             seat.socket,
@@ -793,14 +869,34 @@ impl ShardGroup {
         Ok(engine)
     }
 
-    fn link(&self, index: usize, inbox: Receiver<ForwardBatch>) -> Box<ShardLink> {
+    /// The seat is somebody else's when its lock is taken.
+    fn take_seat(&self, index: usize) -> io::Result<ShardSeat> {
+        self.0
+            .seats
+            .get(index)
+            .and_then(|seat| seat.try_lock().ok()?.take())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no such shard, or its engine was already built",
+                )
+            })
+    }
+
+    fn link(
+        &self,
+        index: usize,
+        inbox: Receiver<ForwardBatch>,
+        spent: Receiver<ForwardBatch>,
+    ) -> Box<ShardLink> {
         let count = self.count();
         Box::new(ShardLink {
             group: Arc::clone(&self.0),
             index: index as u32,
             count: count as u32,
-            inbox: Mutex::new(inbox),
-            out: (0..count).map(|_| ForwardBatch::new()).collect(),
+            inbox,
+            spent,
+            out: (0..count).map(|_| ForwardBatch::new(index as u32)).collect(),
             dirty: false,
             forwarded: 0,
             received: 0,
@@ -819,8 +915,9 @@ struct ShardLink {
     group: Arc<ShardShared>,
     index: u32,
     count: u32,
-    /// Only this engine reads it; the lock makes the engine `Sync`.
-    inbox: Mutex<Receiver<ForwardBatch>>,
+    inbox: Receiver<ForwardBatch>,
+    /// This shard's batches that others have emptied.
+    spent: Receiver<ForwardBatch>,
     /// Datagrams for the other shards, gathered during one receive pass.
     out: Vec<ForwardBatch>,
     dirty: bool,
@@ -919,13 +1016,17 @@ impl ShardLink {
     }
 
     fn post(&mut self, to: usize) {
-        let batch = std::mem::replace(&mut self.out[to], ForwardBatch::new());
+        let next = self.spent.try_recv();
+        // One more is freed, so that they do not pile up.
+        drop(self.spent.try_recv());
+        let next = next.unwrap_or(ForwardBatch::new(self.index));
+        let batch = std::mem::replace(&mut self.out[to], next);
         let n = batch.items.len() as u64;
         let mailbox = &self.group.mailboxes[to];
         match mailbox.tx.try_send(batch) {
             Ok(()) => {
                 self.forwarded += n;
-                if !mailbox.pending.swap(true, Ordering::AcqRel) {
+                if mailbox.bell.ring() {
                     if let Some(waker) = mailbox.waker.get() {
                         let _ = waker.wake();
                     }
@@ -935,6 +1036,14 @@ impl ShardLink {
             // socket buffer would.
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => self.dropped += n,
         }
+    }
+
+    /// Sends an emptied batch back to the shard that made it.
+    fn give_back(&self, mut batch: ForwardBatch) {
+        batch.data.clear();
+        batch.items.clear();
+        // (No room: it is freed here.)
+        let _ = self.group.mailboxes[batch.home as usize].spent.try_send(batch);
     }
 
     /// Hands over everything gathered in this receive pass.
@@ -1241,6 +1350,9 @@ pub struct EngineConfig {
     /// caller's 50 ms retry takes its place later. Default 1,024 (about
     /// 1.3 KB each while queued).
     pub handshake_queue: usize,
+    /// What hellos alone can make this engine do: sessions, media to
+    /// addresses nobody has answered from, latency.
+    pub admission: AdmissionLimits,
     /// For a [`ShardGroup`] on Linux: let the kernel steer datagrams to the
     /// owning engine (`SO_ATTACH_REUSEPORT_CBPF`). Default true; false
     /// keeps the engines' own forwarding only (for tests and comparison).
@@ -1337,6 +1449,7 @@ impl Default for EngineConfig {
             handshakes_per_turn: 8,
             handshake_budget_us: 250,
             handshake_queue: 1_024,
+            admission: AdmissionLimits::default(),
             shard_kernel_steering: true,
             force_send_buffer: false,
             busy_poll_us: 0,
@@ -1493,6 +1606,9 @@ pub struct Turn {
     pub ready: bool,
     /// None of the above: the deadline passed.
     pub timed_out: bool,
+    /// The engine has removed sessions by itself: see
+    /// [`Engine::pop_expired`].
+    pub expired: bool,
 }
 
 /// Cumulative I/O counters of one [`Engine`] (see [`Engine::io_stats`]).
@@ -1549,6 +1665,26 @@ pub struct EngineStats {
     /// Such retransmitted ClientHellos left unanswered because the turn had
     /// already answered 64 sessions; the caller's next retry is answered.
     pub hello_reply_dropped: u64,
+    /// ClientHellos not answered because they asked for a latency over
+    /// [`AdmissionLimits::max_latency`].
+    pub hello_refused: u64,
+    /// ClientHellos not answered because the engine held as many sessions
+    /// as [`AdmissionLimits`] allows, or was told not to accept
+    /// ([`Engine::set_accepting`]).
+    pub hello_no_room: u64,
+    /// ServerHellos this engine's callers did not use: a failed key
+    /// exchange, a clear answer to one, an answer to no hello, a latency
+    /// over the limit, or one of too many different answers.
+    pub answers_ignored: u64,
+    /// Live sessions accepted from ClientHellos.
+    pub sessions_accepted: u64,
+    /// Those of them whose caller has not been heard from yet.
+    pub sessions_unproven: u64,
+    /// Accepted sessions the engine removed by itself
+    /// ([`Engine::pop_expired`]), and those of them that made room for a
+    /// new one.
+    pub sessions_expired: u64,
+    pub sessions_evicted: u64,
     /// Longest handshake phase of one `service` call, in microseconds of
     /// wall clock (key exchanges and session set-up; time the thread was
     /// descheduled counts). At most [`EngineConfig::handshake_budget_us`]
@@ -1842,11 +1978,11 @@ impl Engine {
             hello_done: VecDeque::new(),
             hello_replies: Vec::new(),
             hello_worker: None,
-            hello_poll_again: false,
             hello_per_turn: config.handshakes_per_turn.max(1),
             hello_budget_us: config.handshake_budget_us,
             hello_queue_cap: config.handshake_queue.max(1),
             hello_stats: HelloStats::default(),
+            adm: Admission::new(&config.admission),
             accepted: VecDeque::new(),
             ready: VecDeque::new(),
             deadlines: BTreeSet::new(),
@@ -1889,6 +2025,26 @@ impl Engine {
 
     /// Accept one upstream. Repeated hellos from it are idempotent.
     /// Call remove_session to permit a replacement.
+    ///
+    /// The place belongs to the first caller to send a datagram that
+    /// verifies under its session's keys, normally its first media. It keeps
+    /// it, however quiet it is, until `remove_session` (or
+    /// [`AdmissionLimits::peer_timeout`]). Before that the first caller to
+    /// say hello is reported by [`pop_accepted`](Self::pop_accepted), and
+    /// from a tenth of a second later others are answered as well; when one
+    /// of them shows more than the caller reported last (it is there, or it
+    /// has the keys), `pop_accepted` returns that one, if need be a second
+    /// time. **The last id it returned is the upstream.** When the place is
+    /// taken the other sessions are removed
+    /// ([`pop_expired`](Self::pop_expired) names those that were reported).
+    ///
+    /// Use pre-shared keys where strangers can reach the port. A template
+    /// without keys accepts any caller that completes a key exchange, so a
+    /// stranger that connects and sends media before the upstream does is
+    /// the upstream; no limit can tell the two apart. With pre-shared keys
+    /// nobody takes the place without them. An upstream that connects and
+    /// then waits with its media can lose the place to another that does
+    /// not; callers of earlier releases do not notice that.
     pub fn set_single_listener(&mut self, template: SessionConfig) {
         self.listen_cfg = Some(template);
         self.single_listener = true;
@@ -1997,6 +2153,13 @@ impl Engine {
             hello_pending: self.hello_pending.len() as u64,
             hello_reanswered: self.hello_stats.reanswered,
             hello_reply_dropped: self.hello_stats.reply_dropped,
+            hello_refused: self.adm.stats.refused,
+            hello_no_room: self.adm.stats.no_room,
+            answers_ignored: self.adm.stats.answers_ignored,
+            sessions_accepted: self.adm.sessions() as u64,
+            sessions_unproven: self.adm.unproven() as u64,
+            sessions_expired: self.adm.stats.expired,
+            sessions_evicted: self.adm.stats.evicted,
             hello_slice_max_us: self.hello_stats.slice_max.as_micros() as u64,
             hello_one_max_us: self.hello_stats.one_max.as_micros() as u64,
             shard_forwarded: self.shard.as_ref().map_or(0, |l| l.forwarded),
@@ -2060,12 +2223,19 @@ impl Engine {
     /// waker: for an engine that waits by itself, pass its own
     /// ([`Engine::waker`]).
     pub fn set_handshake_worker_with(&mut self, worker: &HandshakeWorker, waker: EngineWaker) {
-        let inbox = Arc::new(HelloInbox {
-            done: Mutex::new(Vec::new()),
-            ready: AtomicBool::new(false),
-            waker,
+        // Twice the worker's queue: that many more may be answered while
+        // this engine is busy with something else.
+        let (tx, done) = bounded(worker.jobs.capacity().saturating_mul(2));
+        self.hello_worker = Some(HelloDesk {
+            worker: worker.clone(),
+            inbox: Arc::new(HelloInbox {
+                done: tx,
+                bell: Doorbell::new(),
+                waker,
+            }),
+            done,
+            out: 0,
         });
-        self.hello_worker = Some((worker.clone(), inbox));
     }
 
     /// Changes the per-turn handshake budget (see [`EngineConfig`]).
@@ -2096,6 +2266,7 @@ impl Engine {
         sess.paths_mut().add_or_update(0, peer, now_us);
         sess.warm_up();
         let use_pqc = sess.config().crypto.is_none();
+        let asked_us = sess.latency_us().min(u32::MAX.into());
         let entry = &mut self.slots[slot_idx];
         entry.local_id = conn_id;
         entry.peer_id = 0;
@@ -2103,13 +2274,11 @@ impl Engine {
         entry.is_caller = true;
         entry.last_hs_us = 0;
         entry.hs_sent_ts32 = now_us as u32;
-        entry.hybrid_kp = if use_pqc {
-            Some(Box::new(HybridKeypair::generate()))
-        } else {
-            None
-        };
-        entry.pqc_reply = None;
-        entry.pqc_confirmed = false;
+        entry.unsettled = true;
+        entry.opening = Some(Box::new(Opening::new(
+            use_pqc.then(HybridKeypair::generate),
+            asked_us,
+        )));
         entry.session = Some(sess);
         // The first hello leaves now, not at the caller's next service().
         self.hello_direct = self.ring_mode;
@@ -2321,7 +2490,9 @@ impl Engine {
             .is_some_and(|s| s.is_encrypted())
     }
 
-    /// Pops newly accepted listener session IDs.
+    /// Pops newly accepted listener session IDs: at once, before their
+    /// callers have shown that they are there, unless
+    /// [`set_report_unproven`](Self::set_report_unproven) says otherwise.
     pub fn pop_accepted(&mut self) -> Option<u32> {
         self.accepted.pop_front()
     }
@@ -2392,19 +2563,26 @@ impl Engine {
         }
     }
 
+    #[inline(always)]
     fn refresh(&mut self, idx: usize, now: u64) {
         let e = &mut self.slots[idx];
         let Some(s) = e.session.as_ref() else {
             return;
         };
-        let due = if !e.connected {
-            Some(e.last_hs_us.saturating_add(HS_RETRY_US))
+        if s.has_buffered_media() && !e.queued {
+            e.queued = true;
+            self.ready.push_back(idx);
+        }
+        let due = if e.unsettled {
+            self.unsettled_due(idx, now)
         } else {
-            if s.has_buffered_media() && !e.queued {
-                e.queued = true;
-                self.ready.push_back(idx);
-            }
-            s.next_timeout_us(now).map(|d| if d <= now { 0 } else { d })
+            let due = match s.next_timeout_us(now) {
+                // Any timer frees receive memory as well once that is due:
+                // it needs one of its own only when no other is near.
+                Some(d) if d.wrapping_sub(now) < RECLAIM_WAITS_US || d <= now => Some(d),
+                d => d.into_iter().chain(s.next_receive_reclaim_us()).min(),
+            };
+            due.map(|d| if d <= now { 0 } else { d })
         };
         self.schedule(idx, due);
     }
@@ -2459,6 +2637,7 @@ impl Engine {
             if !is_caller {
                 self.unindex_listener(idx, peer, peer_id);
             }
+            self.unadmit(idx);
             self.slots[idx].queued = false;
             if std::mem::take(&mut self.slots[idx].hs_reply_due) {
                 // Only when a pass ended early with an answer still owed.
@@ -2497,13 +2676,17 @@ impl Engine {
     ) -> Option<usize> {
         let now_us = self.now_us(now);
         let idx = self.slot_of(conn_id)?;
+        if self.slots[idx].unsettled && !self.queue_open(idx, now_us) {
+            self.slots[idx].rejected += 1;
+            return None;
+        }
         let res = self.slots[idx]
             .session
             .as_mut()?
             .send_frame(now_us, frame_id, priority, payload);
         if res.is_none() {
             self.slots[idx].rejected += 1;
-        } else if self.slots[idx].connected {
+        } else {
             self.schedule(idx, Some(0));
         }
         res
@@ -2540,6 +2723,10 @@ impl Engine {
     ) -> Result<u32, SendError> {
         let now_us = self.now_us(now);
         let idx = self.slot_of(conn_id).ok_or(SendError::UnknownConnection)?;
+        if self.slots[idx].unsettled && !self.queue_open(idx, now_us) {
+            self.slots[idx].rejected += 1;
+            return Err(SendError::Full);
+        }
         let res = self.slots[idx]
             .session
             .as_mut()
@@ -2547,7 +2734,7 @@ impl Engine {
             .try_send_unit(now_us, frame_id, frag_idx, frag_count, priority, payload);
         if res.is_err() {
             self.slots[idx].rejected += 1;
-        } else if self.slots[idx].connected {
+        } else {
             self.schedule(idx, Some(0));
         }
         res
@@ -2567,13 +2754,17 @@ impl Engine {
     ) -> Option<usize> {
         let now_us = self.now_us(now);
         let idx = self.slot_of(conn_id)?;
+        if self.slots[idx].unsettled && !self.queue_open(idx, now_us) {
+            self.slots[idx].rejected += 1;
+            return None;
+        }
         let res = self.slots[idx]
             .session
             .as_mut()?
             .send_frame_shared(now_us, frame_id, priority, payload);
         if res.is_none() {
             self.slots[idx].rejected += 1;
-        } else if self.slots[idx].connected {
+        } else {
             self.schedule(idx, Some(0));
         }
         res
@@ -2616,6 +2807,10 @@ impl Engine {
     ) -> Result<u32, SendError> {
         let now_us = self.now_us(now);
         let idx = self.slot_of(conn_id).ok_or(SendError::UnknownConnection)?;
+        if self.slots[idx].unsettled && !self.queue_open(idx, now_us) {
+            self.slots[idx].rejected += 1;
+            return Err(SendError::Full);
+        }
         let res = self.slots[idx]
             .session
             .as_mut()
@@ -2625,7 +2820,7 @@ impl Engine {
             );
         if res.is_err() {
             self.slots[idx].rejected += 1;
-        } else if self.slots[idx].connected {
+        } else {
             self.schedule(idx, Some(0));
         }
         res
@@ -2760,11 +2955,19 @@ impl Engine {
         let Some(sess) = e.session.as_ref() else {
             return;
         };
+        let Some(op) = e.opening.as_mut() else {
+            return;
+        };
         e.last_hs_us = now;
         e.hs_sent_ts32 = now as u32;
+        op.note_hello(e.hs_sent_ts32);
         let cfg = sess.config();
         let peer = e.peer;
-        if let Some(kp) = e.hybrid_kp.as_ref() {
+        // (A caller that is confirmed or has pre-shared keys never gets
+        // here with an open key exchange, and one that offered a key
+        // exchange has its key pair until an answer is confirmed: it never
+        // falls back to the clear hello.)
+        if let Some(kp) = op.kp.as_ref() {
             let x25519_pub = kp.x25519_public_bytes();
             let mlkem_ek = kp.mlkem_ek_bytes();
             let total_payload = HANDSHAKE_PAYLOAD_LEN + MLKEM768_EK_LEN;
@@ -2782,7 +2985,7 @@ impl Engine {
             let body = HandshakePayload {
                 pubkey: x25519_pub,
                 cookie,
-                latency_us: cfg.latency_us.min(u32::MAX as u64) as u32,
+                latency_us: op.asked_us() as u32,
                 max_payload: cfg
                     .max_payload
                     .clamp(1, wavey_rt_core::fec::MAX_PAYLOAD_LEN)
@@ -2843,10 +3046,7 @@ impl Engine {
             }
             None => {}
         }
-        // One upstream only: the first caller to arrive holds the place
-        // while its handshake is pending.
-        if self.single_listener && (self.listener_sessions != 0 || !self.hello_pending.is_empty())
-        {
+        if !self.may_admit(now_us, key.0) {
             return;
         }
         if self.hello_pending.len() >= self.hello_queue_cap {
@@ -2858,15 +3058,23 @@ impl Engine {
             b.copy_from_slice(src);
             b
         });
-        if let (true, Some((worker, inbox))) = (offload && ek.is_some(), self.hello_worker.as_ref())
-        {
-            match worker.jobs.try_send(HelloJob {
+        if let (true, Some(desk)) = (
+            offload && ek.is_some(),
+            self.hello_worker
+                .as_mut()
+                .filter(|desk| desk.out < desk.inbox.done.capacity()),
+        ) {
+            match desk.worker.jobs.submit(HelloJob {
                 key,
                 client_x: hs.pubkey,
-                ek: ek.take().expect("checked above"),
-                reply: Arc::clone(inbox),
+                boxes: HelloBoxes {
+                    ek: ek.take().expect("checked above"),
+                    ct: Box::new([0; MLKEM768_CT_LEN]),
+                },
+                reply: Arc::clone(&desk.inbox),
             }) {
                 Ok(()) => {
+                    desk.out += 1;
                     self.hello_stats.offloaded += 1;
                     self.hello_pending.insert(
                         key,
@@ -2880,7 +3088,7 @@ impl Engine {
                 }
                 // No room (or no threads left): this thread does it.
                 Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
-                    ek = Some(job.ek);
+                    ek = Some(job.boxes.ek);
                 }
             }
         }
@@ -2913,11 +3121,13 @@ impl Engine {
         };
         if template.crypto.is_none() != pqc.is_some()
             || self.hello_index.contains_key(&key)
-            || (self.single_listener && self.listener_sessions != 0)
+            || !self.may_accept(now_us, from)
         {
             return;
         }
-        let mut cfg = template.clone();
+        let Some(mut cfg) = self.listen_cfg.clone() else {
+            return;
+        };
         let (idx, id) = self.alloc_slot(from);
         cfg.local_conn_id = id;
         cfg.peer_conn_id = peer_conn_id;
@@ -2947,7 +3157,7 @@ impl Engine {
         e.pqc_confirmed = false;
         e.session = Some(sess);
         self.index_listener(idx);
-        self.accepted.push_back(id);
+        self.admitted(idx, now_us);
         self.hello_stats.accepted += 1;
     }
 
@@ -2996,21 +3206,15 @@ impl Engine {
     /// handshake_budget_us + hello_one_max_us` therefore holds exactly,
     /// whatever the scheduler does to the thread.
     fn run_handshakes(&mut self, now_us: u64) {
-        self.hello_poll_again = false;
         if !self.hello_replies.is_empty() {
             self.send_hello_replies(now_us);
         }
-        if let Some((_, inbox)) = self.hello_worker.as_ref() {
-            if inbox.ready.swap(false, Ordering::AcqRel) {
-                // Never wait for a worker that is mid-push: look again on
-                // the next turn instead.
-                match inbox.done.try_lock() {
-                    Ok(mut done) => self.hello_done.extend(done.drain(..)),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        inbox.ready.store(true, Ordering::Release);
-                        self.hello_poll_again = true;
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {}
+        if let Some(desk) = self.hello_worker.as_mut() {
+            if desk.inbox.bell.answer() {
+                // A worker that is mid-push rings when it is done.
+                while let Some(done) = desk.done.try_recv() {
+                    desk.out -= 1;
+                    self.hello_done.push_back(done);
                 }
             }
         }
@@ -3045,8 +3249,9 @@ impl Engine {
                 let (latency_us, echo_ts32) = (*latency_us, *echo_ts32);
                 self.hello_pending.remove(&done.key);
                 match done.result {
-                    Some(pqc) => {
-                        self.accept_hello(now_us, done.key, latency_us, echo_ts32, Some(pqc));
+                    Some((srv_x, crypto)) => {
+                        let pqc = Some((srv_x, done.boxes.ct, crypto));
+                        self.accept_hello(now_us, done.key, latency_us, echo_ts32, pqc);
                     }
                     None => self.hello_stats.rejected += 1,
                 }
@@ -3103,17 +3308,12 @@ impl Engine {
         let Some(link) = self.shard.as_ref() else {
             return;
         };
-        let mailbox = &link.group.mailboxes[link.index as usize];
-        if !mailbox.pending.load(Ordering::Acquire) {
+        if !link.group.mailboxes[link.index as usize].bell.answer() {
             return;
         }
-        mailbox.pending.store(false, Ordering::Release);
         let mut taken = 0usize;
         loop {
-            let next = match self.shard.as_ref().map(|l| l.inbox.try_lock()) {
-                Some(Ok(inbox)) => inbox.try_recv().ok(),
-                _ => None,
-            };
+            let next = self.shard.as_mut().and_then(|l| l.inbox.try_recv());
             let Some(mut batch) = next else {
                 return;
             };
@@ -3124,14 +3324,14 @@ impl Engine {
             taken += batch.items.len();
             if let Some(link) = self.shard.as_mut() {
                 link.received += batch.items.len() as u64;
+                link.give_back(batch);
             }
             if taken >= MAX_READ_PER_PASS {
                 // Leave the rest for the next turn, like the socket.
                 self.shard_again = true;
                 if let Some(link) = self.shard.as_ref() {
-                    link.group.mailboxes[link.index as usize]
-                        .pending
-                        .store(true, Ordering::Release);
+                    // For itself: this thread is awake.
+                    let _ = link.group.mailboxes[link.index as usize].bell.ring();
                 }
                 return;
             }
@@ -3202,6 +3402,12 @@ impl Engine {
                         }
                         return;
                     }
+                    if u64::from(hs.latency_us) > self.adm.latency_limit(cfg.latency_us) {
+                        // Not cut down to the limit: a caller takes no
+                        // answer with less than it asked for.
+                        self.adm.stats.refused += 1;
+                        return;
+                    }
                     let key = (from, hs.peer_conn_id);
                     let ek = is_pqc.then(|| &data[HELLO_LEN..HELLO_LEN + MLKEM768_EK_LEN]);
                     self.park_hello(now_us, key, &hs, common.timestamp_us, ek);
@@ -3210,49 +3416,7 @@ impl Engine {
                     let Some(idx) = self.slot_of(common.conn_id) else {
                         return;
                     };
-                    let e = &mut self.slots[idx];
-                    let sess = e.session.as_mut().unwrap();
-                    if e.peer != from
-                        || e.connected
-                        || !e.is_caller
-                        || u64::from(hs.latency_us) < sess.latency_us()
-                    {
-                        return;
-                    }
-                    if e.hybrid_kp.is_some() {
-                        if data.len() != HELLO_LEN + MLKEM768_CT_LEN
-                            || common.payload_len as usize
-                                != HANDSHAKE_PAYLOAD_LEN + MLKEM768_CT_LEN
-                            || !matches_pqc_params(sess.config(), &hs)
-                        {
-                            return;
-                        }
-                        let ct: &[u8; MLKEM768_CT_LEN] = data
-                            [HELLO_LEN..HELLO_LEN + MLKEM768_CT_LEN]
-                            .try_into()
-                            .unwrap();
-                        let Some(kp) = e.hybrid_kp.take() else {
-                            return;
-                        };
-                        let Some(crypto) = kp.decapsulate(&hs.pubkey, ct, None) else {
-                            return;
-                        };
-                        sess.set_crypto(crypto);
-                    } else if data.len() != HELLO_LEN
-                        || common.payload_len as usize != HANDSHAKE_PAYLOAD_LEN
-                        || !matches_hello(sess.config(), &hs, data)
-                    {
-                        return;
-                    }
-                    e.peer_id = hs.peer_conn_id;
-                    e.connected = true;
-                    sess.set_peer_conn_id(hs.peer_conn_id);
-                    sess.set_latency_us(hs.latency_us.into());
-                    let rtt = (now_us as u32).wrapping_sub(common.timestamp_us) as u64;
-                    if (50..5_000_000).contains(&rtt) {
-                        sess.seed_rtt_us(rtt);
-                    }
-                    self.schedule(idx, Some(0));
+                    self.server_hello(idx, now_us, from, &hs, data);
                 }
                 _ => {}
             }
@@ -3261,8 +3425,8 @@ impl Engine {
 
         if let Some(idx) = self.slot_of(common.conn_id) {
             let e = &mut self.slots[idx];
-            if !e.connected {
-                return;
+            if e.unsettled {
+                return self.unsettled_dgram(idx, now_us, from, data);
             }
             let s = e.session.as_mut().unwrap();
             // `e.peer` is path 0's address (kept equal to the path table's
@@ -3285,35 +3449,44 @@ impl Engine {
                 return;
             }
             if s.on_datagram(now_us, data) {
-                if e.pqc_reply.is_some()
-                    && matches!(
-                        common.pkt_type,
-                        PacketType::SourceData | PacketType::CodedRepair | PacketType::Feedback
-                    )
-                {
-                    // These three types are accepted only after their AEAD
-                    // tag verified under the session keys (a post-quantum
-                    // session always has keys), so the caller decapsulated
-                    // the ServerHello: its ciphertext can go. Probes and
-                    // handshake packets are accepted unauthenticated and
-                    // prove nothing.
-                    e.pqc_reply = None;
-                    e.pqc_confirmed = true;
-                }
-                s.paths_mut().on_rx(common.path_id, from, now_us);
-                if common.path_id == 0 && e.peer != from {
-                    // Path 0 moved (NAT rebinding): re-key the hello index
-                    // so a retransmitted hello still finds this session.
-                    let (old, peer_id, listener) = (e.peer, e.peer_id, !e.is_caller);
-                    e.peer = from;
-                    if listener {
-                        self.unindex_listener(idx, old, peer_id);
-                        self.index_listener(idx);
-                    }
+                if e.follow(&common, from, known, now_us) {
+                    self.move_peer(idx, from);
                 }
                 self.schedule(idx, Some(0));
             }
         }
+    }
+
+    /// Path 0 of `idx` has moved to `from` (NAT rebinding): re-keys the
+    /// hello index, so that a retransmitted hello still finds this session.
+    #[cold]
+    #[inline(never)]
+    fn move_peer(&mut self, idx: usize, from: SocketAddr) {
+        let e = &mut self.slots[idx];
+        let (old, peer_id, listener) = (e.peer, e.peer_id, !e.is_caller);
+        e.peer = from;
+        if listener {
+            self.unindex_listener(idx, old, peer_id);
+            self.index_listener(idx);
+        }
+    }
+
+    /// What a turn returns for: media ticks, and sessions that came or
+    /// went.
+    #[inline]
+    fn seen(&self) -> (u64, u64) {
+        (self.media_ticks, self.hello_stats.accepted + self.adm.events)
+    }
+
+    /// A send failed for good during the turn of `idx`: it and the sessions
+    /// that still waited for theirs get one in the next pass.
+    #[cold]
+    fn end_pass(&mut self, idx: usize, e: io::Error) -> io::Result<()> {
+        self.schedule(idx, Some(0));
+        while let Some(i) = self.work.pop_front() {
+            self.schedule(i, Some(0));
+        }
+        Err(e)
     }
 
     /// Drains incoming UDP datagrams (via `recvmmsg(64)` on Linux), runs due
@@ -3423,7 +3596,7 @@ impl Engine {
         mut now: Instant,
         deadline: Option<Instant>,
     ) -> io::Result<Turn> {
-        let seen = (self.media_ticks, self.hello_stats.accepted);
+        let seen = self.seen();
         let read = |eng: &Self| eng.rx_batch.as_ref().map_or(0, |r| r.stats.packets);
         let read0 = read(self);
         let mut failed: Option<io::Error> = None;
@@ -3439,7 +3612,7 @@ impl Engine {
             }
             let visible = read(self) != read0
                 || woken
-                || seen != (self.media_ticks, self.hello_stats.accepted)
+                || seen != self.seen()
                 || failed.is_some();
             // The pass took its time (sealing, sending, key exchanges): the
             // deadline and the engine's timers count from here.
@@ -3479,7 +3652,8 @@ impl Engine {
                 datagrams,
                 woken,
                 ready,
-                timed_out: datagrams == 0 && !woken && !ready,
+                timed_out: datagrams == 0 && !woken && !ready && seen.1 == self.seen().1,
+                expired: !self.adm.expired.is_empty(),
             }),
             Err,
         )
@@ -3516,6 +3690,9 @@ impl Engine {
         if self.shard.is_some() {
             self.drain_shard_inbox(now_us);
         }
+        if self.adm.check_at <= now_us {
+            self.run_admission(now_us);
+        }
 
         // Retry the retained suffix first. Each session gets at most one
         // turn per pass even if its next deadline is already due.
@@ -3524,19 +3701,17 @@ impl Engine {
         }
         self.collect_due(now_us);
         while let Some(idx) = self.work.pop_front() {
-            if !self.slots[idx].connected {
-                self.send_client_hello(idx, now_us);
+            if self.slots[idx].unsettled {
+                if let Err(e) = self.serve_unsettled(idx, now_us) {
+                    return self.end_pass(idx, e);
+                }
             } else {
                 let s = self.slots[idx].session.as_mut().unwrap();
                 s.on_timer(now_us);
                 self.media_ticks += u64::from(s.has_buffered_media());
                 if !self.blocked {
                     if let Err(e) = self.stage(idx, now_us) {
-                        self.schedule(idx, Some(0));
-                        while let Some(i) = self.work.pop_front() {
-                            self.schedule(i, Some(0));
-                        }
-                        return Err(e);
+                        return self.end_pass(idx, e);
                     }
                 }
             }
@@ -3735,7 +3910,6 @@ impl Engine {
         if self.read_again
             || self.shard_again
             || self.rx_batch.as_ref().is_some_and(|rx| rx.oversized())
-            || self.hello_poll_again
             || !self.hello_fifo.is_empty()
             || !self.hello_done.is_empty()
             || !self.hello_replies.is_empty()
@@ -3763,9 +3937,11 @@ impl Engine {
         let staged = self.ring_deadline();
         #[cfg(not(target_os = "linux"))]
         let staged = None;
+        let wake_at = self.adm.wake_at;
         due.into_iter()
             .chain(self.outbox.deadline())
             .chain(staged)
+            .chain((wake_at != u64::MAX).then_some(wake_at))
             .min()
             .map(|d| Duration::from_micros(d.saturating_sub(t)))
     }
@@ -4430,5 +4606,189 @@ mod rx_cost_probe {
             per_round[per_round.len() / 10],
             per_round[per_round.len() / 2]
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod forward_tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_batch_comes_back_to_the_shard_that_made_it() {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let group = ShardGroup::bind(any, 2, &EngineConfig::default()).unwrap();
+        let link = |index| {
+            let seat = group.take_seat(index).unwrap();
+            group.link(index, seat.inbox, seat.spent)
+        };
+        let (mut a, mut b) = (link(0), link(1));
+        let mut memory = std::collections::HashSet::new();
+        for round in 0..20u8 {
+            a.forward(1, any, &[round; 100]);
+            a.post_all();
+            let batch = b.inbox.try_recv().unwrap();
+            assert_eq!((batch.home, &batch.data[..]), (0, &[round; 100][..]));
+            memory.insert(batch.data.as_ptr());
+            b.give_back(batch);
+        }
+        assert_eq!(memory.len(), 2, "one under way, one being filled");
+        // A shard that sends no more keeps a bounded number of them.
+        for _ in 0..2 {
+            for _ in 0..FORWARD_QUEUE {
+                a.forward(1, any, &[0; 100]);
+                a.post_all();
+            }
+            while let Some(batch) = b.inbox.try_recv() {
+                b.give_back(batch);
+            }
+        }
+        let back = std::iter::from_fn(|| a.spent.try_recv()).count();
+        assert_eq!(back, FORWARD_SPENT);
+        assert_eq!(a.dropped + b.dropped, 0);
+    }
+
+    /// Two engines of a group, with the polls their wakers belong to.
+    fn engines() -> [(mio::Poll, Engine); 2] {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let group = ShardGroup::bind(any, 2, &EngineConfig::default()).unwrap();
+        [0, 1].map(|i| {
+            let poll = mio::Poll::new().unwrap();
+            let waker = Arc::new(mio::Waker::new(poll.registry(), Token(9)).unwrap());
+            let engine = group.engine(i, poll.registry(), Token(i), waker);
+            (poll, engine.unwrap())
+        })
+    }
+
+    /// The engine itself sends the memory home, it does not free it.
+    #[test]
+    fn an_engine_returns_what_it_was_forwarded() {
+        let [(_p, mut a), (_q, mut b)] = engines();
+        let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for round in 1..=20 {
+            let link = a.shard.as_mut().unwrap();
+            link.forward(1, from, &[0; 100]);
+            let memory = link.out[1].data.as_ptr();
+            link.post_all();
+            b.drain_shard_inbox(0);
+            assert_eq!(b.shard.as_ref().unwrap().received, round);
+            let back = a.shard.as_mut().unwrap().spent.try_recv();
+            let back = back.expect("freed by the wrong shard");
+            assert_eq!((back.data.as_ptr(), back.items.len()), (memory, 0));
+        }
+    }
+
+    /// More was forwarded than is taken in one pass, and then nothing: no
+    /// further ring says that the rest is there.
+    #[test]
+    fn what_one_pass_leaves_in_the_inbox_the_next_one_finds() {
+        const BATCHES: usize = 2 * MAX_READ_PER_PASS / FORWARD_BATCH + 1;
+        let [(_p, mut a), (_q, mut b)] = engines();
+        let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for _ in 0..BATCHES * FORWARD_BATCH {
+            a.shard.as_mut().unwrap().forward(1, from, &[0; 20]);
+        }
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            b.drain_shard_inbox(0);
+            received.push((b.shard.as_ref().unwrap().received as usize, b.shard_again));
+        }
+        let all = (BATCHES * FORWARD_BATCH, false);
+        let want = [
+            (MAX_READ_PER_PASS, true),
+            (2 * MAX_READ_PER_PASS, true),
+            all,
+            all,
+        ];
+        assert_eq!(received, want);
+    }
+}
+
+#[cfg(test)]
+mod hello_desk_tests {
+    use super::*;
+
+    const QUEUE: usize = 4;
+
+    /// An engine with a handshake worker, and its poll.
+    fn engine() -> (mio::Poll, Engine) {
+        let poll = mio::Poll::new().unwrap();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut engine = Engine::bind(poll.registry(), Token(0), any, true).unwrap();
+        let worker = HandshakeWorker::spawn(1, QUEUE).unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), Token(1)).unwrap());
+        engine.set_handshake_worker(&worker, waker);
+        (poll, engine)
+    }
+
+    /// The hello of caller `n`. Its key material is nonsense: the worker
+    /// has as much to do, and the engine rejects it.
+    fn park(engine: &mut Engine, n: usize) {
+        let hs = HandshakePayload {
+            pubkey: [9; 32],
+            cookie: [0; 32],
+            latency_us: 1,
+            max_payload: 1_000,
+            fec_enabled: false,
+            encrypted: true,
+            peer_conn_id: 1 + n as u32,
+        };
+        let from = SocketAddr::from(([127, 0, 0, 1], 1_000 + n as u16));
+        let ek = [0xFF; MLKEM768_EK_LEN];
+        engine.park_hello(0, (from, hs.peer_conn_id), &hs, 0, Some(&ek));
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Every result that is taken makes room for another job: the worker is
+    /// in use for as long as the engine lives.
+    #[test]
+    fn the_worker_never_stops_being_used() {
+        let (_poll, mut engine) = engine();
+        let all = 5 * engine.hello_worker.as_ref().unwrap().inbox.done.capacity();
+        for n in 0..all {
+            park(&mut engine, n);
+            assert_eq!(engine.hello_stats.offloaded, n as u64 + 1);
+            wait_for("no answer from the worker", || {
+                engine.run_handshakes(0);
+                engine.hello_pending.is_empty()
+            });
+            assert_eq!(engine.hello_worker.as_ref().unwrap().out, 0);
+        }
+        assert_eq!(engine.hello_stats.rejected, all as u64);
+    }
+
+    /// An engine that does not look for its results lends the worker no
+    /// more jobs than there is room for results, so the worker goes on
+    /// serving other engines.
+    #[test]
+    fn an_engine_that_stands_still_does_not_hold_up_the_worker() {
+        let (_poll, mut engine) = engine();
+        let desk = engine.hello_worker.as_ref().unwrap();
+        let (worker, room) = (desk.worker.clone(), desk.inbox.done.capacity());
+        for n in 0..room + 3 {
+            park(&mut engine, n);
+            // (Each job has a handle to the inbox until it is finished.)
+            wait_for("the worker stands still", || {
+                Arc::strong_count(&engine.hello_worker.as_ref().unwrap().inbox) == 1
+            });
+        }
+        assert_eq!(engine.hello_worker.as_ref().unwrap().out, room);
+        assert_eq!(engine.hello_stats.offloaded, room as u64);
+        assert_eq!(engine.hello_fifo.len(), 3, "for this thread to do");
+
+        let (_other_poll, mut other) = self::engine();
+        let waker = other.hello_worker.take().unwrap().inbox.waker.clone();
+        other.set_handshake_worker_with(&worker, waker);
+        park(&mut other, 0);
+        wait_for("the worker serves nobody else", || {
+            other.run_handshakes(0);
+            other.hello_pending.is_empty()
+        });
     }
 }
