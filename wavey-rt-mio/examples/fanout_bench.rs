@@ -1,8 +1,12 @@
 //! Real-world Multi-Contributor -> Massive Audience Fanout & Work-Stealing Lab
-//! (`contrib-tx`, `aud-rx`, `server-mio`, `server-tokio`).
+//! (`contrib-tx`, `aud-rx`, `server-mio`, `server-uring`).
 //!
 //! 100% wire-compatible and AES-256-GCM / Hybrid X25519+ML-KEM-768 compatible with
 //! `wavey-rt-blood/fanout_lab.blood`.
+//!
+//! The tokio comparison server (`server-tokio`) is a crate of its own outside
+//! this workspace, `tools/fanout-tokio`, so that nothing here depends on
+//! tokio. It includes this file; what it uses is `pub(crate)`.
 
 use mio::{Events, Interest as MioInterest, Poll, Token, Waker};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -24,12 +28,12 @@ use wavey_rt_core::{
 use wavey_rt_mio::uring;
 use wavey_rt_mio::{poll_deadline, Waiter};
 
-const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
-const SOCK_BUF_VIEWER: usize = 128 * 1024;
+pub(crate) const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
+pub(crate) const SOCK_BUF_VIEWER: usize = 128 * 1024;
 const MAX_GSO_BYTES: usize = 48_000;
-const CHURN_JOIN_MAGIC: [u8; 4] = *b"WVJN";
+pub(crate) const CHURN_JOIN_MAGIC: [u8; 4] = *b"WVJN";
 const CHURN_ACK_MAGIC: [u8; 4] = *b"WVJA";
-const CHURN_JOIN_LEN: usize = 8 + 32 + MLKEM768_EK_LEN; // 1,224 B
+pub(crate) const CHURN_JOIN_LEN: usize = 8 + 32 + MLKEM768_EK_LEN; // 1,224 B
 const CHURN_ACK_LEN: usize = 8 + 32 + MLKEM768_CT_LEN; // 1,128 B
 const WAKE_TOKEN: Token = Token(0);
 
@@ -54,15 +58,13 @@ struct FanoutFrag {
 /// reclaimed it, so each viewer keeps exactly the retransmit reach it had
 /// with a private copy (a viewer whose ring was full simply never took a
 /// reference to the units it refused).
-struct FanoutBatch {
+pub(crate) struct FanoutBatch {
     contrib_id: usize,
     frags: Vec<FanoutFrag>,
-    bytes: Arc<[u8]>,
-    /// A ready handle for consumers without a thread of their own (the tokio
-    /// tasks). Shard threads make one handle each from `bytes` instead, so
-    /// the reference counting of their sessions stays on a cache line only
-    /// that thread writes.
-    shared: SharedPayload,
+    /// Shard threads make one `SharedPayload` handle each from this, so the
+    /// reference counting of their sessions stays on a cache line only that
+    /// thread writes.
+    pub(crate) bytes: Arc<[u8]>,
     /// `--serve-stats 1` only.
     serve: Option<ServeClock>,
 }
@@ -90,7 +92,7 @@ impl FanoutBatch {
     /// Queues every fragment on `sess` by reference to `payload` (a handle
     /// to this batch's bytes). Returns how many the session refused.
     #[inline]
-    fn enqueue(&self, sess: &mut Session, now_us: u64, payload: &SharedPayload) -> u64 {
+    pub(crate) fn enqueue(&self, sess: &mut Session, now_us: u64, payload: &SharedPayload) -> u64 {
         let mut refused = 0u64;
         for f in &self.frags {
             let range = f.off as usize..(f.off + f.len) as usize;
@@ -108,7 +110,7 @@ impl FanoutBatch {
 /// Collects delivered fragments into the next [`FanoutBatch`]. The byte
 /// scratch is reused, so a batch costs one allocation for its buffer and
 /// one for its fragment list.
-struct BatchBuilder {
+pub(crate) struct BatchBuilder {
     bytes: Vec<u8>,
     frags: Vec<FanoutFrag>,
     /// For the next batch: see [`ServeClock`].
@@ -116,12 +118,12 @@ struct BatchBuilder {
 }
 
 impl BatchBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { bytes: Vec::with_capacity(64 * 1024), frags: Vec::new(), serve: None }
     }
 
     #[inline]
-    fn push(&mut self, pkt: DeliveredPacket, data: &[u8]) {
+    pub(crate) fn push(&mut self, pkt: DeliveredPacket, data: &[u8]) {
         self.frags.push(FanoutFrag {
             frame_id: pkt.frame_id,
             frag_idx: pkt.frag_idx,
@@ -133,33 +135,27 @@ impl BatchBuilder {
         self.bytes.extend_from_slice(data);
     }
 
-    #[inline]
-    fn len(&self) -> usize {
-        self.frags.len()
-    }
-
     /// The batch collected so far, or `None` if there is nothing in it.
-    fn take(&mut self, contrib_id: usize) -> Option<Arc<FanoutBatch>> {
+    pub(crate) fn take(&mut self, contrib_id: usize) -> Option<Arc<FanoutBatch>> {
         if self.frags.is_empty() {
             return None;
         }
         let bytes: Arc<[u8]> = Arc::from(&self.bytes[..]);
         self.bytes.clear();
-        let shared = SharedPayload::from_arc(Arc::clone(&bytes));
-        Some(Arc::new(FanoutBatch { contrib_id, frags: std::mem::take(&mut self.frags), bytes, shared, serve: self.serve.take() }))
+        Some(Arc::new(FanoutBatch { contrib_id, frags: std::mem::take(&mut self.frags), bytes, serve: self.serve.take() }))
     }
 }
 
 #[derive(Clone)]
-struct ViewerSpec {
-    id: usize,
-    addr: SocketAddr,
-    rtt_ms: u64,
-    lat_ms: u64,
-    contrib_id: usize,
+pub(crate) struct ViewerSpec {
+    pub(crate) id: usize,
+    pub(crate) addr: SocketAddr,
+    pub(crate) rtt_ms: u64,
+    pub(crate) lat_ms: u64,
+    pub(crate) contrib_id: usize,
 }
 
-fn arg_str(args: &[String], flag: &str, def: &str) -> String {
+pub(crate) fn arg_str(args: &[String], flag: &str, def: &str) -> String {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
@@ -167,7 +163,7 @@ fn arg_str(args: &[String], flag: &str, def: &str) -> String {
         .unwrap_or_else(|| def.to_string())
 }
 
-fn arg_u64(args: &[String], flag: &str, def: u64) -> u64 {
+pub(crate) fn arg_u64(args: &[String], flag: &str, def: u64) -> u64 {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
@@ -183,7 +179,7 @@ fn arg_f64(args: &[String], flag: &str, def: f64) -> f64 {
         .unwrap_or(def)
 }
 
-fn parse_mode(s: &str) -> DeliveryMode {
+pub(crate) fn parse_mode(s: &str) -> DeliveryMode {
     match s {
         "immediate" => DeliveryMode::Immediate,
         "auto" => DeliveryMode::Auto,
@@ -191,7 +187,7 @@ fn parse_mode(s: &str) -> DeliveryMode {
     }
 }
 
-fn parse_fec(s: &str) -> FecMode {
+pub(crate) fn parse_fec(s: &str) -> FecMode {
     match s {
         "off" => FecMode::Off,
         _ => FecMode::Adaptive,
@@ -199,7 +195,7 @@ fn parse_fec(s: &str) -> FecMode {
 }
 
 #[inline]
-fn make_contrib_crypto(contrib_id: usize, is_tx: bool, enabled: bool) -> Option<SessionCrypto> {
+pub(crate) fn make_contrib_crypto(contrib_id: usize, is_tx: bool, enabled: bool) -> Option<SessionCrypto> {
     if !enabled {
         return None;
     }
@@ -217,7 +213,7 @@ fn make_contrib_crypto(contrib_id: usize, is_tx: bool, enabled: bool) -> Option<
 }
 
 #[inline]
-fn make_viewer_crypto(viewer_id: usize, is_server_tx: bool, enabled: bool) -> Option<SessionCrypto> {
+pub(crate) fn make_viewer_crypto(viewer_id: usize, is_server_tx: bool, enabled: bool) -> Option<SessionCrypto> {
     if !enabled {
         return None;
     }
@@ -350,15 +346,15 @@ fn check_frag_stamp(fid: u32, fidx: u16, fcnt: u16, expect_contrib: u32, data: &
     }
 }
 
-struct ProcUsage {
-    user_ms: f64,
-    sys_ms: f64,
-    rss_mb: f64,
-    vol_ctx: u64,
-    invol_ctx: u64,
+pub(crate) struct ProcUsage {
+    pub(crate) user_ms: f64,
+    pub(crate) sys_ms: f64,
+    pub(crate) rss_mb: f64,
+    pub(crate) vol_ctx: u64,
+    pub(crate) invol_ctx: u64,
 }
 
-fn read_proc_usage() -> ProcUsage {
+pub(crate) fn read_proc_usage() -> ProcUsage {
     #[cfg(unix)]
     let (user_ms, sys_ms, mut rss_mb, vol_ctx, invol_ctx) = unsafe {
         let mut ru: libc::rusage = std::mem::zeroed();
@@ -392,7 +388,7 @@ fn read_proc_usage() -> ProcUsage {
     }
 }
 
-fn thread_cpu_ms() -> f64 {
+pub(crate) fn thread_cpu_ms() -> f64 {
     #[cfg(target_os = "linux")]
     unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
@@ -410,7 +406,7 @@ fn thread_cpu_ms() -> f64 {
     0.0
 }
 
-fn bind_std_udp(addr: SocketAddr, buf_sz: usize) -> std::net::UdpSocket {
+pub(crate) fn bind_std_udp(addr: SocketAddr, buf_sz: usize) -> std::net::UdpSocket {
     let dom = if addr.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
     let sock = Socket::new(dom, Type::DGRAM, Some(Protocol::UDP)).expect("socket");
     let _ = sock.set_reuse_address(true);
@@ -429,7 +425,7 @@ fn bind_std_udp(addr: SocketAddr, buf_sz: usize) -> std::net::UdpSocket {
     sock.into()
 }
 
-fn bind_connected_std_udp(peer: SocketAddr, buf_sz: usize) -> std::net::UdpSocket {
+pub(crate) fn bind_connected_std_udp(peer: SocketAddr, buf_sz: usize) -> std::net::UdpSocket {
     let any: SocketAddr = if peer.is_ipv6() {
         "[::]:0".parse().unwrap()
     } else {
@@ -446,9 +442,9 @@ const SOL_UDP_LINUX: libc::c_int = 17;
 const UDP_SEGMENT_LINUX: libc::c_int = 103;
 
 /// Sends a connected UDP datagram or Linux `UDP_SEGMENT` GSO super-datagram via inline `cmsghdr`
-/// with zero `setsockopt` syscalls. Works identically on both `mio` and `tokio` sockets.
+/// with zero `setsockopt` syscalls. Works on any non-blocking UDP socket.
 #[cfg(target_os = "linux")]
-fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], seg_len: usize, n_pkts: usize) -> io::Result<usize> {
+pub(crate) fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], seg_len: usize, n_pkts: usize) -> io::Result<usize> {
     if n_pkts <= 1 || seg_len == 0 {
         let rc = unsafe {
             libc::send(
@@ -491,7 +487,7 @@ fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], seg_len: usize, n_pkts: usize
 }
 
 #[cfg(not(target_os = "linux"))]
-fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], _seg_len: usize, _n_pkts: usize) -> io::Result<usize> {
+pub(crate) fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], _seg_len: usize, _n_pkts: usize) -> io::Result<usize> {
     let rc = unsafe {
         libc::send(
             fd,
@@ -507,7 +503,7 @@ fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], _seg_len: usize, _n_pkts: usi
     }
 }
 
-struct GsoFlusher {
+pub(crate) struct GsoFlusher {
     buf: Vec<u8>,
     /// The last `flush_fd` stopped because it had sent `max_pkts`, not
     /// because the session had nothing more for this instant or a send
@@ -523,7 +519,7 @@ struct GsoFlusher {
 }
 
 impl GsoFlusher {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buf: vec![0u8; MAX_GSO_BYTES + MAX_DATAGRAM_LEN + 64],
             capped: false,
@@ -552,7 +548,7 @@ impl GsoFlusher {
         r
     }
 
-    fn flush_fd(
+    pub(crate) fn flush_fd(
         &mut self,
         sess: &mut Session,
         now_us: u64,
@@ -643,7 +639,7 @@ impl GsoFlusher {
     }
 }
 
-fn make_session(
+pub(crate) fn make_session(
     conn_id: u32,
     rtt_ms: u64,
     lat_ms: u64,
@@ -681,7 +677,7 @@ fn make_session(
 /// (368 KiB): harmless in a session built at the start, whose chunks are
 /// fresh pages nobody touches, but one built at a re-key gets memory a
 /// replaced session has used, has to clear it, and keeps it resident.
-fn make_viewer_session(
+pub(crate) fn make_viewer_session(
     v: &ViewerSpec,
     ring_slots: usize,
     fec_win: u16,
@@ -694,7 +690,7 @@ fn make_viewer_session(
     s
 }
 
-fn parse_aud_groups(
+pub(crate) fn parse_aud_groups(
     spec: &str,
     contribs: usize,
     heavy_viewers: usize,
@@ -735,13 +731,13 @@ fn parse_aud_groups(
 /// may have been lost): a second key exchange would give the server keys the
 /// viewer never takes, because it has used the first WVJA and ignores the
 /// next, and it could read nothing until its next re-key.
-struct JoinAnswer {
+pub(crate) struct JoinAnswer {
     client_x: [u8; 32],
-    wvja: [u8; CHURN_ACK_LEN],
+    pub(crate) wvja: [u8; CHURN_ACK_LEN],
 }
 
 impl JoinAnswer {
-    fn new(client_x: &[u8; 32], viewer_id: usize, srv_x: &[u8; 32], ct: &[u8; MLKEM768_CT_LEN]) -> Box<Self> {
+    pub(crate) fn new(client_x: &[u8; 32], viewer_id: usize, srv_x: &[u8; 32], ct: &[u8; MLKEM768_CT_LEN]) -> Box<Self> {
         let mut a = Box::new(Self { client_x: *client_x, wvja: [0; CHURN_ACK_LEN] });
         a.wvja[0..4].copy_from_slice(&CHURN_ACK_MAGIC);
         a.wvja[4..8].copy_from_slice(&(viewer_id as u32).to_le_bytes());
@@ -753,43 +749,9 @@ impl JoinAnswer {
     /// Whether the WVJN `d` asks for what this answers. The key names the
     /// request: a viewer makes a new pair for every re-key.
     #[inline]
-    fn answers(&self, d: &[u8]) -> bool {
+    pub(crate) fn answers(&self, d: &[u8]) -> bool {
         d[8..40] == self.client_x
     }
-}
-
-/// server-tokio's re-key, in the viewer's task. Returns whether the session
-/// was replaced (not for a repeat, which only gets its WVJA again).
-#[allow(clippy::too_many_arguments)]
-fn handle_churn_join_server(
-    dgram: &[u8],
-    v: &ViewerSpec,
-    sess: &mut Session,
-    answered: &mut Option<Box<JoinAnswer>>,
-    ring_slots: usize,
-    fec_win: u16,
-    mode: DeliveryMode,
-    fec: FecMode,
-    encrypt: bool,
-    fd: std::os::fd::RawFd,
-) -> bool {
-    if dgram.len() < CHURN_JOIN_LEN || dgram[0..4] != CHURN_JOIN_MAGIC {
-        return false;
-    }
-    if let Some(a) = answered.as_ref().filter(|a| a.answers(dgram)) {
-        let _ = send_fd_gso(fd, &a.wvja, 0, 1);
-        return false;
-    }
-    let client_x: [u8; 32] = dgram[8..40].try_into().unwrap();
-    let client_ek: [u8; MLKEM768_EK_LEN] = dgram[40..40 + MLKEM768_EK_LEN].try_into().unwrap();
-    let Some((srv_x, ct, new_crypto)) = hybrid_encapsulate(&client_x, &client_ek, None) else {
-        return false;
-    };
-    let crypto_opt = if encrypt { Some(new_crypto) } else { None };
-    *sess = make_viewer_session(v, ring_slots, fec_win, mode, fec, crypto_opt);
-    let a = answered.insert(JoinAnswer::new(&client_x, v.id, &srv_x, &ct));
-    let _ = send_fd_gso(fd, &a.wvja, 0, 1);
-    true
 }
 
 // =============================================================================
@@ -3149,277 +3111,10 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
     )
 }
 
-// =============================================================================
-// 4. RUST `tokio` MULTI-THREADED WORK-STEALING ASYNC FANOUT SERVER (`server-tokio`)
-// =============================================================================
-
-fn run_server_tokio(args: &[String]) -> String {
-    let listen_ip = arg_str(args, "--listen-ip", "0.0.0.0");
-    let contrib_base = arg_u64(args, "--contrib-base", 19000) as u16;
-    let contribs = arg_u64(args, "--contribs", 4) as usize;
-    let aud_spec = arg_str(args, "--aud-groups", "127.0.0.1:20480:128:20:80");
-    let heavy_viewers = arg_u64(args, "--heavy-viewers", 0) as usize;
-    let _churn_per_group = arg_u64(args, "--churn-per-group", 0) as usize;
-    let workers = arg_u64(args, "--workers", 8).max(1) as usize;
-    let secs = arg_u64(args, "--secs", 11);
-    let contrib_rtt = arg_u64(args, "--contrib-rtt-ms", 15);
-    let contrib_lat = arg_u64(args, "--contrib-lat-ms", 50);
-    let fec_win = arg_u64(args, "--fec-window", 48) as u16;
-    let ring_slots = arg_u64(args, "--ring-slots", 1024) as usize;
-    let mode = parse_mode(&arg_str(args, "--mode", "immediate"));
-    let fec = parse_fec(&arg_str(args, "--fec", "adaptive"));
-    let encrypt = arg_u64(args, "--encrypt", 1) != 0;
-    let use_gso = arg_u64(args, "--gso", 1) != 0;
-
-    let viewers = parse_aud_groups(&aud_spec, contribs, heavy_viewers);
-    let total_viewers = viewers.len();
-
-    let worker_cpus: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
-    let worker_cpus_stop = Arc::clone(&worker_cpus);
-    thread_local! {
-        static TOKIO_T_START: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
-    }
-
-    let u0 = read_proc_usage();
-    let t0 = Instant::now();
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .on_thread_start(|| {
-            TOKIO_T_START.with(|c| c.set(thread_cpu_ms()));
-        })
-        .on_thread_stop(move || {
-            let dt = thread_cpu_ms() - TOKIO_T_START.with(|c| c.get());
-            worker_cpus_stop.lock().unwrap().push(dt);
-        })
-        .build()
-        .expect("tokio runtime");
-
-    let in_pkts = Arc::new(AtomicU64::new(0));
-    let in_fec_rec = Arc::new(AtomicU64::new(0));
-    let out_wire_pkts = Arc::new(AtomicU64::new(0));
-    let out_wire_bytes = Arc::new(AtomicU64::new(0));
-    let churn_hs = Arc::new(AtomicU64::new(0));
-
-    let in_pkts_r = Arc::clone(&in_pkts);
-    let in_fec_r = Arc::clone(&in_fec_rec);
-    let out_wp_r = Arc::clone(&out_wire_pkts);
-    let out_wb_r = Arc::clone(&out_wire_bytes);
-    let churn_r = Arc::clone(&churn_hs);
-
-    rt.block_on(async move {
-        use std::os::fd::AsRawFd;
-        use tokio::sync::broadcast;
-
-        let end_instant = t0 + Duration::from_secs(secs);
-        let mut bcast_txs = Vec::with_capacity(contribs);
-        for _ in 0..contribs {
-            let (tx, _) = broadcast::channel::<Arc<FanoutBatch>>(512);
-            bcast_txs.push(tx);
-        }
-
-        // Spawn 1 independent Tokio async task per contributor
-        let mut contrib_handles = Vec::with_capacity(contribs);
-        for c in 0..contribs {
-            let listen_ip = listen_ip.clone();
-            let bcast_tx = bcast_txs[c].clone();
-            let in_pkts = Arc::clone(&in_pkts_r);
-            let in_fec = Arc::clone(&in_fec_r);
-            contrib_handles.push(tokio::spawn(async move {
-                let addr: SocketAddr = format!("{listen_ip}:{}", contrib_base + c as u16).parse().unwrap();
-                let std_s = bind_std_udp(addr, SOCK_BUF_CONTRIB);
-                let sock = tokio::net::UdpSocket::from_std(std_s).expect("tokio contrib sock");
-                let crypto = make_contrib_crypto(c, false, encrypt);
-                let mut sess = make_session((100 + c) as u32, contrib_rtt, contrib_lat, 2048, fec_win, mode, fec, crypto, false, true);
-                let mut rx_buf = [0u8; MAX_DATAGRAM_LEN];
-                let mut tx_buf = [0u8; MAX_DATAGRAM_LEN];
-                let mut peer: Option<SocketAddr> = None;
-                let mut local_in = 0u64;
-                let mut builder = BatchBuilder::new();
-                let mut fb_tick = tokio::time::interval(Duration::from_millis(2));
-                let deadline = tokio::time::Instant::from_std(end_instant);
-
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = tokio::time::sleep_until(deadline) => break,
-                        res = sock.recv_from(&mut rx_buf) => {
-                            let Ok((len, p)) = res else { continue };
-                            let cur_us = t0.elapsed().as_micros() as u64;
-                            peer = Some(p);
-                            sess.on_datagram(cur_us, &mut rx_buf[..len]);
-                            local_in += sess.recv_batch_with(cur_us, usize::MAX, |pkt, data| builder.push(pkt, data)) as u64;
-                            // Drain any additional queued datagrams non-blockingly in one batch!
-                            while builder.len() < 32 {
-                                match sock.try_recv_from(&mut rx_buf) {
-                                    Ok((n2, p2)) if n2 > 0 => {
-                                        peer = Some(p2);
-                                        sess.on_datagram(cur_us, &mut rx_buf[..n2]);
-                                        local_in += sess.recv_batch_with(cur_us, usize::MAX, |pkt, data| builder.push(pkt, data)) as u64;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            if let Some(batch) = builder.take(c) {
-                                let _ = bcast_tx.send(batch);
-                            }
-                            if let Some(pp) = peer {
-                                while let Some((_, wlen)) = sess.poll_transmit(cur_us, &mut tx_buf) {
-                                    let _ = sock.try_send_to(&tx_buf[..wlen], pp);
-                                }
-                            }
-                        }
-                        _ = fb_tick.tick() => {
-                            if let Some(pp) = peer {
-                                let cur_us = t0.elapsed().as_micros() as u64;
-                                sess.on_timer(cur_us);
-                                while let Some((_, wlen)) = sess.poll_transmit(cur_us, &mut tx_buf) {
-                                    let _ = sock.try_send_to(&tx_buf[..wlen], pp);
-                                }
-                            }
-                        }
-                    }
-                }
-                in_pkts.fetch_add(local_in, Ordering::Relaxed);
-                in_fec.fetch_add(sess.stats().pkts_fec_recovered, Ordering::Relaxed);
-            }));
-        }
-
-        // Spawn 1 independent Tokio async task per audience viewer (256..1,024 live tasks!)
-        let mut viewer_handles = Vec::with_capacity(total_viewers);
-        for v in viewers {
-            let mut bcast_rx = bcast_txs[v.contrib_id].subscribe();
-            let bcast_tx_clone = bcast_txs[v.contrib_id].clone();
-            let out_wp = Arc::clone(&out_wp_r);
-            let out_wb = Arc::clone(&out_wb_r);
-            let churn_hs = Arc::clone(&churn_r);
-            viewer_handles.push(tokio::spawn(async move {
-                let std_s = bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER);
-                let sock = tokio::net::UdpSocket::from_std(std_s).expect("tokio viewer sock");
-                let crypto = make_viewer_crypto(v.id, true, encrypt);
-                let mut sess = make_viewer_session(&v, ring_slots, fec_win, mode, fec, crypto);
-                let mut answered = None;
-                let mut flusher = GsoFlusher::new();
-                let mut fb_buf = [0u8; MAX_DATAGRAM_LEN];
-                let mut local_wp = 0u64;
-                let mut local_wb = 0u64;
-                let mut local_hs = 0u64;
-                let deadline = tokio::time::Instant::from_std(end_instant);
-                let sleep = tokio::time::sleep_until(deadline);
-                tokio::pin!(sleep);
-
-                loop {
-                    let now_us = t0.elapsed().as_micros() as u64;
-                    let next_due = sess
-                        .next_timeout_us(now_us)
-                        .map(|d| tokio::time::Instant::from_std(t0 + Duration::from_micros(d)).min(deadline))
-                        .unwrap_or(deadline);
-                    sleep.as_mut().reset(next_due);
-
-                    tokio::select! {
-                        biased;
-                        _ = &mut sleep => {
-                            let cur_us = t0.elapsed().as_micros() as u64;
-                            if cur_us >= secs * 1_000_000 {
-                                break;
-                            }
-                            let fd = sock.as_raw_fd();
-                            sess.on_timer(cur_us);
-                            let (wp, wb) = flusher.flush_fd(&mut sess, cur_us, fd, use_gso, 64);
-                            local_wp += wp;
-                            local_wb += wb;
-                        }
-                        res = bcast_rx.recv() => {
-                            match res {
-                                Ok(batch) => {
-                                    let cur_us = t0.elapsed().as_micros() as u64;
-                                    batch.enqueue(&mut sess, cur_us, &batch.shared);
-                                    while let Ok(b2) = bcast_rx.try_recv() {
-                                        b2.enqueue(&mut sess, cur_us, &b2.shared);
-                                    }
-                                    let fd = sock.as_raw_fd();
-                                    let (wp, wb) = flusher.flush_fd(&mut sess, cur_us, fd, use_gso, 64);
-                                    local_wp += wp;
-                                    local_wb += wb;
-                                }
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                        res = sock.recv(&mut fb_buf) => {
-                            let Ok(len) = res else { continue };
-                            let cur_us = t0.elapsed().as_micros() as u64;
-                            let fd = sock.as_raw_fd();
-                            if len >= CHURN_JOIN_LEN && fb_buf[0..4] == CHURN_JOIN_MAGIC {
-                                if handle_churn_join_server(&fb_buf[..len], &v, &mut sess, &mut answered, ring_slots, fec_win, mode, fec, encrypt, fd) {
-                                    local_hs += 1;
-                                    bcast_rx = bcast_tx_clone.subscribe();
-                                }
-                                continue;
-                            }
-                            sess.on_datagram(cur_us, &mut fb_buf[..len]);
-                            let (wp, wb) = flusher.flush_fd(&mut sess, cur_us, fd, use_gso, 64);
-                            local_wp += wp;
-                            local_wb += wb;
-                            while let Ok(n2) = sock.try_recv(&mut fb_buf) {
-                                if n2 >= CHURN_JOIN_LEN && fb_buf[0..4] == CHURN_JOIN_MAGIC {
-                                    if handle_churn_join_server(&fb_buf[..n2], &v, &mut sess, &mut answered, ring_slots, fec_win, mode, fec, encrypt, fd) {
-                                        local_hs += 1;
-                                        bcast_rx = bcast_tx_clone.subscribe();
-                                    }
-                                } else if n2 > 0 {
-                                    sess.on_datagram(cur_us, &mut fb_buf[..n2]);
-                                    let (wp, wb) = flusher.flush_fd(&mut sess, cur_us, fd, use_gso, 32);
-                                    local_wp += wp;
-                                    local_wb += wb;
-                                }
-                            }
-                        }
-                    }
-                }
-                out_wp.fetch_add(local_wp, Ordering::Relaxed);
-                out_wb.fetch_add(local_wb, Ordering::Relaxed);
-                churn_hs.fetch_add(local_hs, Ordering::Relaxed);
-            }));
-        }
-
-        for h in contrib_handles {
-            let _ = h.await;
-        }
-        for h in viewer_handles {
-            let _ = h.await;
-        }
-    });
-
-    drop(rt);
-    let wall_s = t0.elapsed().as_secs_f64();
-    let u1 = read_proc_usage();
-    let wp = out_wire_pkts.load(Ordering::Relaxed);
-    let wb = out_wire_bytes.load(Ordering::Relaxed);
-    let mbps = (wb as f64 * 8.0) / (wall_s.max(0.001) * 1_000_000.0);
-    let wcpus = worker_cpus.lock().unwrap().clone();
-    let wcpus_json: Vec<String> = wcpus.iter().map(|v| format!("{v:.1}")).collect();
-    format!(
-        "{{\"impl\":\"rust-tokio\",\"role\":\"fanout-server\",\"shard_mode\":\"work-stealing\",\"contribs\":{contribs},\"viewers\":{total_viewers},\"workers\":{workers},\"gso\":{},\"in_pkts\":{},\"in_fec_rec\":{},\"out_wire_pkts\":{wp},\"out_wire_mbps\":{mbps:.2},\"churn_handshakes\":{},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"user_ms\":{:.1},\"sys_ms\":{:.1},\"vol_ctx\":{},\"invol_ctx\":{},\"rss_mb\":{:.2},\"per_worker_cpu_ms\":[{}]}}",
-        usize::from(use_gso),
-        in_pkts.load(Ordering::Relaxed),
-        in_fec_rec.load(Ordering::Relaxed),
-        churn_hs.load(Ordering::Relaxed),
-        (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
-        u1.user_ms - u0.user_ms,
-        u1.sys_ms - u0.sys_ms,
-        u1.vol_ctx.saturating_sub(u0.vol_ctx),
-        u1.invol_ctx.saturating_sub(u0.invol_ctx),
-        u1.rss_mb,
-        wcpus_json.join(",")
-    )
-}
-
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: fanout_bench <contrib-tx|aud-rx|server-mio|server-uring|server-tokio> [flags...]");
+        eprintln!("usage: fanout_bench <contrib-tx|aud-rx|server-mio|server-uring> [flags...]");
         std::process::exit(2);
     }
     let line = match args[1].as_str() {
@@ -3427,7 +3122,6 @@ fn main() {
         "aud-rx" => run_aud_rx(&args[2..]),
         "server-mio" => run_server_mio(&args[2..]),
         "server-uring" => run_server_uring(&args[2..]),
-        "server-tokio" => run_server_tokio(&args[2..]),
         other => {
             eprintln!("unknown subcommand: {other}");
             std::process::exit(2);
@@ -3444,7 +3138,7 @@ fn main() {
 // =============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
@@ -3480,7 +3174,7 @@ mod tests {
         rest[..end].trim().parse().unwrap_or_else(|_| panic!("{key} is not a number in {line}"))
     }
 
-    fn jstr<'a>(line: &'a str, key: &str) -> &'a str {
+    pub(crate) fn jstr<'a>(line: &'a str, key: &str) -> &'a str {
         let pat = format!("\"{key}\":\"");
         let at = line.find(&pat).unwrap_or_else(|| panic!("no {key} in {line}")) + pat.len();
         let rest = &line[at..];
@@ -3491,7 +3185,7 @@ mod tests {
         s.split_whitespace().map(str::to_string).collect()
     }
 
-    struct Lab {
+    pub(crate) struct Lab {
         contribs: usize,
         viewers: usize,
         shards: usize,
@@ -3528,14 +3222,14 @@ mod tests {
         }
     }
 
-    struct LabOut {
-        server: String,
-        aud: String,
+    pub(crate) struct LabOut {
+        pub(crate) server: String,
+        pub(crate) aud: String,
     }
 
     /// contrib-tx -> the server mode under test -> aud-rx, all in this
     /// process over loopback: the three roles exactly as the lab starts them.
-    fn run_lab(lab: &Lab, server: fn(&[String]) -> String, extra: &str) -> LabOut {
+    pub(crate) fn run_lab(lab: &Lab, server: fn(&[String]) -> String, extra: &str) -> LabOut {
         run_lab_with(lab, server, extra, "")
     }
 
@@ -3575,7 +3269,7 @@ mod tests {
     /// What every server mode owes the audience on a clean loopback: the
     /// stream arrives, intact. The delivery bound is loose on purpose (the
     /// machine running the tests may be busy); a wrong byte never is.
-    fn assert_delivered(out: &LabOut, lab: &Lab) {
+    pub(crate) fn assert_delivered(out: &LabOut, lab: &Lab) {
         let total = jnum(&out.aud, "frames_total");
         let ok = jnum(&out.aud, "frames_ok");
         assert_eq!(total, (lab.viewers as u64 * lab.fps * lab.secs) as f64, "{}", out.aud);
@@ -3648,7 +3342,6 @@ mod tests {
             contrib_id: 0,
             frags: Vec::new(),
             bytes: Arc::from(&[][..]),
-            shared: SharedPayload::from_vec(Vec::new()),
             serve: Some(ServeClock { born_us: 0, left: AtomicU32::new(n) }),
         });
         let mut st = ShardState::new(parse_aud_groups("127.0.0.1:9:2:2:80", 1, 0), &parse_server_opts(&argv("--contribs 1".into()), "split").0);
@@ -3841,7 +3534,7 @@ mod tests {
         }
     }
 
-    fn join_datagram(vid: u32, kp: &HybridKeypair) -> Vec<u8> {
+    pub(crate) fn join_datagram(vid: u32, kp: &HybridKeypair) -> Vec<u8> {
         let mut d = vec![0u8; CHURN_JOIN_LEN];
         d[0..4].copy_from_slice(&CHURN_JOIN_MAGIC);
         d[4..8].copy_from_slice(&vid.to_le_bytes());
@@ -3852,7 +3545,7 @@ mod tests {
 
     /// The viewer's side of a finished re-key, as aud-rx does it: the
     /// session that uses the keys the WVJA carries.
-    fn viewer_session_from(vid: u32, kp: &HybridKeypair, ack: &[u8]) -> Session {
+    pub(crate) fn viewer_session_from(vid: u32, kp: &HybridKeypair, ack: &[u8]) -> Session {
         assert_eq!(ack.len(), CHURN_ACK_LEN);
         assert_eq!(ack[0..4], CHURN_ACK_MAGIC);
         assert_eq!(u32::from_le_bytes(ack[4..8].try_into().unwrap()), vid);
@@ -3863,7 +3556,7 @@ mod tests {
     }
 
     /// How many of `n` units sent by `server` its `viewer` can read.
-    fn units_read(server: &mut Session, viewer: &mut Session, from_us: u64, n: u32) -> u32 {
+    pub(crate) fn units_read(server: &mut Session, viewer: &mut Session, from_us: u64, n: u32) -> u32 {
         let mut buf = [0u8; MAX_DATAGRAM_LEN];
         let mut read = 0;
         for i in 0..n {
@@ -3969,35 +3662,6 @@ mod tests {
         let mut viewer = viewer_session_from(3, &kp2, wvja);
         assert_eq!(st.out.handshakes, 2);
         assert_eq!(units_read(&mut st.sessions[3], &mut viewer, 50_000, 10), 10);
-    }
-
-    /// The same in server-tokio, which answers from the viewer's task.
-    #[test]
-    fn server_tokio_answers_a_repeated_rekey_without_a_second_exchange() {
-        use std::os::fd::AsRawFd;
-        let (tx, rx) = udp_pair();
-        rx.set_nonblocking(false).unwrap();
-        rx.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let spec = ViewerSpec { id: 3, addr: rx.local_addr().unwrap(), rtt_ms: 2, lat_ms: 80, contrib_id: 0 };
-        let mut sess = make_viewer_session(&spec, 1024, 48, DeliveryMode::Immediate, FecMode::Adaptive, None);
-        let mut answered = None;
-        let mut ask = |d: &[u8], sess: &mut Session| {
-            let replaced = handle_churn_join_server(d, &spec, sess, &mut answered, 1024, 48, DeliveryMode::Immediate, FecMode::Adaptive, true, tx.as_raw_fd());
-            let mut buf = [0u8; 2048];
-            let n = rx.recv(&mut buf).expect("a WVJA");
-            (replaced, buf[..n].to_vec())
-        };
-        let kp = HybridKeypair::generate();
-        let d = join_datagram(3, &kp);
-        let (replaced, first) = ask(&d, &mut sess);
-        assert!(replaced);
-        let (replaced, again) = ask(&d, &mut sess);
-        assert!(!replaced);
-        assert_eq!(first, again);
-        let mut viewer = viewer_session_from(3, &kp, &first);
-        assert_eq!(units_read(&mut sess, &mut viewer, 1_000, 10), 10);
-        let (replaced, next) = ask(&join_datagram(3, &HybridKeypair::generate()), &mut sess);
-        assert!(replaced && next != first);
     }
 
     /// The workers and the wake-ups of `n` shards, as `run_fanout_server`
@@ -4190,7 +3854,7 @@ mod tests {
     }
 
     /// A connected pair of loopback UDP sockets: (sender, receiver).
-    fn udp_pair() -> (std::net::UdpSocket, std::net::UdpSocket) {
+    pub(crate) fn udp_pair() -> (std::net::UdpSocket, std::net::UdpSocket) {
         let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = bind_connected_std_udp(rx.local_addr().unwrap(), 1024 * 1024);
         rx.set_nonblocking(true).unwrap();
@@ -4298,7 +3962,6 @@ mod tests {
                 contrib_id: 0,
                 frags: Vec::new(),
                 bytes: Arc::from(&[][..]),
-                shared: SharedPayload::from_vec(Vec::new()),
                 serve: None,
             })
         }));
@@ -4748,13 +4411,5 @@ mod tests {
         assert_eq!(socks.viewer_of(&join_datagram(900, &HybridKeypair::generate())), None);
         assert_eq!(socks.viewer_of(&[0u8; 3]), None);
         assert_eq!(socks.viewer_of(&[0u8; 64]), None, "connection id 0 is below every viewer's");
-    }
-
-    #[test]
-    fn server_tokio_delivers_every_frame_over_loopback() {
-        let lab = Lab::default();
-        let out = run_lab(&lab, run_server_tokio, "");
-        assert_eq!(jstr(&out.server, "impl"), "rust-tokio");
-        assert_delivered(&out, &lab);
     }
 }

@@ -28,6 +28,24 @@
 //! * Statistics are published through a lock-free snapshot; reading them
 //!   never waits for an I/O thread.
 //!
+//! # Async
+//!
+//! Every method that waits has an `_async` twin: [`Sender::connect_async`],
+//! [`Sender::send_frame_async`], [`Listener::accept_async`],
+//! [`Receiver::recv_frame_async`]. They are plain [`std::future::Future`]s
+//! over the same queues and I/O threads and work on any executor; this crate
+//! depends on none and starts no thread for them. The I/O thread wakes the
+//! task directly. They hold no lock across an `.await`, are `Send`, and are
+//! **cancel-safe**: a future dropped before it is ready (the losing branch of
+//! a `select!`, an elapsed timeout) has taken no frame or connection out of a
+//! queue and has queued none, and a wake-up it had been given goes to the
+//! next waiting task. Timeouts are the executor's. Threads and tasks may wait
+//! on one handle at the same time.
+//!
+//! The other methods do not block and may be called from a task as they are,
+//! except [`Receiver::stats_now`] and dropping or closing a [`Sender`] or
+//! [`Listener`], which joins its I/O thread (one pass of its loop).
+//!
 //! # Quick Start
 //!
 //! ```no_run
@@ -53,9 +71,10 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
-use crate::mailbox::{Empty, Mailbox, Refused};
+use crate::mailbox::{answer, Asked, Asker, Empty, Mailbox, Refused};
 use crate::mesh::{FrameReassembler, MediaLane, ReassembledObject};
 use crate::stats_cell::StatsCell;
+use crate::tasks::{Admission, TaskGate};
 use crate::wake::WakeGate;
 use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
@@ -242,6 +261,9 @@ impl ClientConfig {
     }
 }
 
+/// Frames that wait for a [`Sender`]'s I/O thread at most.
+const SEND_QUEUE: usize = 256;
+
 struct SendMsg {
     frame_id: u32,
     priority: Priority,
@@ -317,96 +339,98 @@ pub struct Sender {
     next_frame_id: AtomicU32,
     tx: mpsc::SyncSender<SendMsg>,
     gate: Arc<WakeGate>,
+    /// Tasks waiting for a place in the queue behind `tx`.
+    room: Arc<TaskGate>,
     stop: Arc<AtomicBool>,
     stats: Arc<StatsCell>,
     tuning: SocketTuning,
     thread: Option<JoinHandle<()>>,
 }
 
+/// Wakes the waiting tasks when an I/O thread ends, however it ends. Must
+/// outlive the thread's end of the queue: whoever is woken tries the queue
+/// again and has to find it disconnected. The last field of what the thread
+/// owns, therefore.
+pub(crate) struct CloseGate(pub(crate) Arc<TaskGate>);
+
+impl Drop for CloseGate {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// A [`Sender`] whose I/O thread runs the handshake. Dropping it stops that
+/// thread without waiting for it.
+struct Connecting {
+    sender: Option<Sender>,
+    /// Answered when the session is connected; dropped unanswered when the
+    /// I/O thread gives up.
+    connected: Asker<()>,
+}
+
+impl Connecting {
+    fn finish(mut self, connected: bool) -> io::Result<Sender> {
+        self.sender.take_if(|_| connected).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "wavey-rt 1-RTT handshake timed out",
+            )
+        })
+    }
+}
+
+impl Drop for Connecting {
+    fn drop(&mut self) {
+        if let Some(sender) = &mut self.sender {
+            // Detached: `Sender`'s own `Drop` then has nothing to join.
+            sender.thread = None;
+        }
+    }
+}
+
 impl Sender {
     /// Connects to a `wavey-rt` [`Listener`] at `peer` via a 1-RTT handshake.
     pub fn connect(peer: SocketAddr, cfg: ClientConfig) -> io::Result<Self> {
-        let poll = Poll::new()?;
-        let gate = Arc::new(WakeGate::new(Arc::new(Waker::new(
-            poll.registry(),
-            WAKE_TOKEN,
-        )?)));
-        let bind_addr = if cfg.bind_addr.port() == 0 && cfg.bind_addr.ip().is_unspecified() {
-            match peer {
-                SocketAddr::V4(v4) if v4.ip().is_loopback() => {
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-                }
-                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                SocketAddr::V6(_) => cfg.bind_addr,
-            }
-        } else {
-            cfg.bind_addr
-        };
-        let mut engine = Engine::bind(poll.registry(), SOCK_TOKEN, bind_addr, false)?;
-        let local_addr = engine.local_addr();
-        let tuning = engine.socket_tuning();
-        crate::check_socket_tuning("sender", &tuning);
-        let conn_id = engine.connect(Instant::now(), peer, cfg.to_session_config());
+        let patience = cfg.handshake_timeout + Duration::from_millis(200);
+        let mut connecting = Self::start(peer, cfg)?;
+        let connected = connecting.connected.wait(Some(patience)).is_ok();
+        if !connected {
+            // Joins the I/O thread, so the socket is closed on return.
+            drop(connecting.sender.take());
+        }
+        connecting.finish(connected)
+    }
 
-        let (tx, rx) = mpsc::sync_channel::<SendMsg>(256);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(StatsCell::new());
-        let (hs_tx, hs_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    /// [`connect`](Self::connect) without blocking the calling thread while
+    /// the handshake is under way. It gives up after
+    /// [`ClientConfig::handshake_timeout`] by itself. Dropping the future
+    /// abandons the attempt: the I/O thread ends and closes the socket.
+    ///
+    /// The first poll binds the socket and starts the I/O thread, as
+    /// `connect` does.
+    pub async fn connect_async(peer: SocketAddr, cfg: ClientConfig) -> io::Result<Self> {
+        let connecting = Self::start(peer, cfg)?;
+        let connected = connecting.connected.answer().await.is_some();
+        connecting.finish(connected)
+    }
 
-        let t_stop = Arc::clone(&stop);
-        let t_stats = Arc::clone(&stats);
-        let t_gate = Arc::clone(&gate);
-        let hs_deadline = Instant::now() + cfg.handshake_timeout;
+    /// Binds the socket and starts the I/O thread, which begins with the
+    /// handshake.
+    fn start(peer: SocketAddr, cfg: ClientConfig) -> io::Result<Connecting> {
         let pin = cfg.pin_core;
-
+        let (io, mut connecting) = SenderIo::open(peer, cfg)?;
         let thread = thread::Builder::new()
-            .name(format!("wavey-rt-sender-{conn_id}"))
+            .name(format!("wavey-rt-sender-{}", io.conn_id))
             .spawn(move || {
                 if let Some(core) = pin {
                     let _ = crate::affinity::pin_current_thread(core);
                 }
-                sender_loop(
-                    poll,
-                    engine,
-                    conn_id,
-                    rx,
-                    t_gate,
-                    t_stop,
-                    t_stats,
-                    hs_tx,
-                    hs_deadline,
-                )
+                io.run()
             })?;
-
-        let fail = |err: io::Error, thread: JoinHandle<()>| {
-            stop.store(true, Ordering::SeqCst);
-            gate.wake_now();
-            let _ = thread.join();
-            Err(err)
-        };
-        match hs_rx.recv_timeout(cfg.handshake_timeout + Duration::from_millis(200)) {
-            Ok(Ok(())) => Ok(Self {
-                local_addr,
-                peer_addr: peer,
-                conn_id,
-                lane: cfg.lane,
-                next_frame_id: AtomicU32::new(0),
-                tx,
-                gate,
-                stop,
-                stats,
-                tuning,
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => fail(err, thread),
-            Err(_) => fail(
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "wavey-rt 1-RTT handshake timed out",
-                ),
-                thread,
-            ),
+        if let Some(sender) = &mut connecting.sender {
+            sender.thread = Some(thread);
         }
+        Ok(connecting)
     }
 
     /// Local UDP socket address bound by this sender.
@@ -446,29 +470,77 @@ impl Sender {
         priority: Priority,
         payload: Vec<u8>,
     ) -> io::Result<()> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err(io::Error::new(
+        let mut msg = Some(SendMsg {
+            frame_id,
+            priority,
+            payload,
+        });
+        self.offer(&mut msg).unwrap_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "wavey-rt sender queue full",
+            ))
+        })
+    }
+
+    /// Moves the message into the queue if there is a place. `None`: full,
+    /// and the message is still in `msg`.
+    fn offer(&self, msg: &mut Option<SendMsg>) -> Option<io::Result<()>> {
+        let closed = || {
+            Some(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "wavey-rt sender is closed",
-            ));
+            )))
+        };
+        if self.stop.load(Ordering::Acquire) {
+            return closed();
         }
-        self.tx
-            .try_send(SendMsg {
-                frame_id,
-                priority,
-                payload,
-            })
-            .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => {
-                    io::Error::new(io::ErrorKind::WouldBlock, "wavey-rt sender queue full")
-                }
-                mpsc::TrySendError::Disconnected(_) => {
-                    io::Error::new(io::ErrorKind::NotConnected, "wavey-rt sender is closed")
-                }
-            })?;
-        // A system call only when the I/O thread is asleep.
-        self.gate.notify();
-        Ok(())
+        match self.tx.try_send(msg.take().expect("one message")) {
+            Ok(()) => {
+                // A system call only when the I/O thread is asleep.
+                self.gate.notify();
+                Some(Ok(()))
+            }
+            Err(mpsc::TrySendError::Full(back)) => {
+                *msg = Some(back);
+                None
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => closed(),
+        }
+    }
+
+    /// [`send_frame`](Self::send_frame) that waits for a place in the queue
+    /// instead of failing with `WouldBlock`: the pace of the network reaches
+    /// the task that produces the frames. With a place free it completes on
+    /// the first poll, at the cost of `send_frame`.
+    ///
+    /// For live media where a late frame is worthless, prefer `send_frame`
+    /// and drop the frame when it says `WouldBlock`.
+    ///
+    /// Dropped before it is ready, the frame has not been queued; its
+    /// `frame_id` stays unused. Frames of one task are sent in the order it
+    /// awaits them; among tasks that wait, the oldest is woken first.
+    pub async fn send_frame_async(&self, priority: Priority, payload: Vec<u8>) -> io::Result<u32> {
+        let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
+        self.send_frame_with_id_async(frame_id, priority, payload)
+            .await?;
+        Ok(frame_id)
+    }
+
+    /// [`send_frame_with_id`](Self::send_frame_with_id) that waits for a
+    /// place in the queue (see [`send_frame_async`](Self::send_frame_async)).
+    pub async fn send_frame_with_id_async(
+        &self,
+        frame_id: u32,
+        priority: Priority,
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
+        let mut msg = Some(SendMsg {
+            frame_id,
+            priority,
+            payload,
+        });
+        Admission::new(&self.room, || self.offer(&mut msg)).await
     }
 
     /// Sends a video frame, tagging keyframes as [`Priority::Idr`] and others as [`Priority::Ref`].
@@ -520,114 +592,228 @@ impl Drop for Sender {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sender_loop(
-    mut poll: Poll,
-    mut engine: Engine,
+/// Everything a [`Sender`]'s I/O thread owns. Its loop is a pass
+/// ([`turn`](Self::turn)), then a sleep ([`wait`](Self::wait), the only place
+/// that blocks), as in the runtime's shards.
+struct SenderIo {
+    poll: Poll,
+    waiter: Waiter,
+    engine: Engine,
     conn_id: u32,
     rx: mpsc::Receiver<SendMsg>,
     gate: Arc<WakeGate>,
+    room: Arc<TaskGate>,
     stop: Arc<AtomicBool>,
     stats: Arc<StatsCell>,
-    hs_tx: mpsc::SyncSender<io::Result<()>>,
+    /// Told when the session is connected; `None` once it has been. Dropped
+    /// untold when the thread gives up.
+    handshake: Option<Asked<()>>,
     hs_deadline: Instant,
-) {
-    let mut waiter = Waiter::new(64);
-    let mut hs_notified = false;
-    let mut last_stats_at = Instant::now();
-    // The frame at the head of the line: refused by the session (window
-    // full), or taken by the look at the queue that precedes a sleep.
-    let mut pending: Option<Outgoing> = None;
-    let publish = |engine: &Engine| {
-        if let Some(s) = engine.stats(conn_id) {
-            stats.publish(&s);
-        }
-    };
+    last_stats_at: Instant,
+    /// The frame at the head of the line: refused by the session (window
+    /// full), or taken by the look at the queue that precedes a sleep.
+    pending: Option<Outgoing>,
+    /// Places made in the queue that waiting tasks have yet to hear of.
+    places: usize,
+    _closing: CloseGate,
+}
 
-    while !stop.load(Ordering::Acquire) {
+/// What follows a pass of a [`SenderIo`].
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// A sleep of at most so long (`None`: no limit). Zero: another pass.
+    Wait(Option<Duration>),
+    /// The handshake got no answer in time.
+    GiveUp,
+}
+
+impl SenderIo {
+    /// Binds the socket and queues the first handshake message. The handle
+    /// that comes with it has no thread yet.
+    fn open(peer: SocketAddr, cfg: ClientConfig) -> io::Result<(Self, Connecting)> {
+        let poll = Poll::new()?;
+        let gate = Arc::new(WakeGate::new(Arc::new(Waker::new(
+            poll.registry(),
+            WAKE_TOKEN,
+        )?)));
+        let bind_addr = if cfg.bind_addr.port() == 0 && cfg.bind_addr.ip().is_unspecified() {
+            match peer {
+                SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+                }
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                SocketAddr::V6(_) => cfg.bind_addr,
+            }
+        } else {
+            cfg.bind_addr
+        };
+        let mut engine = Engine::bind(poll.registry(), SOCK_TOKEN, bind_addr, false)?;
+        let local_addr = engine.local_addr();
+        let tuning = engine.socket_tuning();
+        crate::check_socket_tuning("sender", &tuning);
+        let conn_id = engine.connect(Instant::now(), peer, cfg.to_session_config());
+
+        let (tx, rx) = mpsc::sync_channel::<SendMsg>(SEND_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(StatsCell::new());
+        let room = Arc::new(TaskGate::new());
+        let (asked, connected) = answer();
+        let now = Instant::now();
+
+        let io = Self {
+            poll,
+            waiter: Waiter::new(64),
+            engine,
+            conn_id,
+            rx,
+            gate: Arc::clone(&gate),
+            room: Arc::clone(&room),
+            stop: Arc::clone(&stop),
+            stats: Arc::clone(&stats),
+            handshake: Some(asked),
+            hs_deadline: now + cfg.handshake_timeout,
+            last_stats_at: now,
+            pending: None,
+            places: 0,
+            _closing: CloseGate(Arc::clone(&room)),
+        };
+        let sender = Sender {
+            local_addr,
+            peer_addr: peer,
+            conn_id,
+            lane: cfg.lane,
+            next_frame_id: AtomicU32::new(0),
+            tx,
+            gate,
+            room,
+            stop,
+            stats,
+            tuning,
+            thread: None,
+        };
+        let connecting = Connecting {
+            sender: Some(sender),
+            connected,
+        };
+        Ok((io, connecting))
+    }
+
+    fn run(mut self) {
+        while !self.stop.load(Ordering::Acquire) {
+            match self.turn() {
+                Next::Wait(timeout) => self.wait(timeout),
+                Next::GiveUp => break,
+            }
+        }
+        self.publish();
+    }
+
+    fn publish(&self) {
+        if let Some(s) = self.engine.stats(self.conn_id) {
+            self.stats.publish(&s);
+        }
+    }
+
+    /// One pass: queue what the application sent, as far as the session has
+    /// room, let the engine receive, run timers and send.
+    fn turn(&mut self) -> Next {
         let now = Instant::now();
 
         // The handle exists only once the handshake is done, so there is
         // nothing to take from the queue before that.
-        let mut refused = false;
-        if hs_notified {
+        if self.handshake.is_none() {
             loop {
-                let frame = match pending.take() {
+                let frame = match self.pending.take() {
                     Some(frame) => frame,
-                    None => match rx.try_recv() {
-                        Ok(msg) => Outgoing::new(msg),
+                    None => match self.rx.try_recv() {
+                        Ok(msg) => {
+                            self.places += 1;
+                            Outgoing::new(msg)
+                        }
                         Err(_) => break,
                     },
                 };
-                if !frame.queue(&mut engine, now, conn_id) {
-                    pending = Some(frame);
-                    refused = true;
+                if !frame.queue(&mut self.engine, now, self.conn_id) {
+                    self.pending = Some(frame);
                     break;
                 }
             }
         }
+        self.places = self.room.made_room(self.places);
 
-        let _ = engine.service(now);
-        while engine.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
+        let _ = self.engine.service(now);
+        while self.engine.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
 
-        if !hs_notified {
-            if engine.is_connected(conn_id) {
-                hs_notified = true;
-                let _ = hs_tx.try_send(Ok(()));
-            } else if now >= hs_deadline {
-                let _ = hs_tx.try_send(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "wavey-rt 1-RTT handshake timed out",
-                )));
-                break;
+        // True when a task held a lock for longer than a few spins: come
+        // back to it shortly.
+        let mut busy = self.places != 0;
+        if let Some(asked) = &mut self.handshake {
+            if self.engine.is_connected(self.conn_id) {
+                match asked.answer(()) {
+                    Ok(()) => self.handshake = None,
+                    Err(()) => busy = true,
+                }
+            } else if now >= self.hs_deadline {
+                return Next::GiveUp;
             }
         }
 
         let after = Instant::now();
-        let mut wait = engine.next_timeout(after);
-        if refused {
+        let mut wait = self.engine.next_timeout(after);
+        if self.pending.is_some() {
             wait = at_most(wait, Duration::from_millis(1));
         }
-        if !hs_notified {
-            wait = at_most(wait, hs_deadline.saturating_duration_since(after));
+        if self.handshake.is_some() {
+            wait = at_most(wait, self.hs_deadline.saturating_duration_since(after));
         }
-
-        let mut armed = false;
-        if wait != Some(Duration::ZERO) {
-            // Going idle: whoever reads the statistics next sees this pass.
-            publish(&engine);
-            last_stats_at = after;
-            // With a refused frame at the head nothing new can be queued:
-            // the 1 ms retry above is the wake-up, not the senders.
-            if hs_notified && !refused {
-                gate.arm();
-                match rx.try_recv() {
-                    Ok(msg) => {
-                        gate.disarm();
-                        pending = Some(Outgoing::new(msg));
-                        wait = Some(Duration::ZERO);
-                    }
-                    Err(_) => armed = true,
-                }
-            }
-        } else if after.saturating_duration_since(last_stats_at) >= STATS_PERIOD {
-            publish(&engine);
-            last_stats_at = after;
+        if busy {
+            wait = at_most(wait, crate::BUSY_RETRY);
         }
-        if wait == Some(Duration::ZERO) {
-            // Coming straight back: no poll, the engine reads its socket
-            // on the next pass.
-            engine.note_readable();
-            continue;
+        // Going idle: whoever reads the statistics next sees this pass.
+        if wait != Some(Duration::ZERO)
+            || after.saturating_duration_since(self.last_stats_at) >= STATS_PERIOD
+        {
+            self.publish();
+            self.last_stats_at = after;
         }
-        let _ = waiter.wait(&mut poll, wait);
-        if armed {
-            gate.disarm();
-        }
-        engine.observe(&waiter);
+        Next::Wait(wait)
     }
 
-    publish(&engine);
+    /// Ends a pass. With a zero `timeout` there is no poll, the engine reads
+    /// its socket on the next pass. Otherwise the thread sleeps until a
+    /// datagram, a wake-up or `timeout`; before that the wake gate is armed
+    /// and the queue looked at once more (see `wake`): a frame found there
+    /// is kept for the next pass and the sleep is called off.
+    fn wait(&mut self, timeout: Option<Duration>) {
+        if timeout != Some(Duration::ZERO) {
+            // With a refused frame at the head nothing new can be queued:
+            // the 1 ms retry is the wake-up, not the senders.
+            let armed = self.handshake.is_none() && self.pending.is_none();
+            if armed {
+                self.gate.arm();
+                if let Ok(msg) = self.rx.try_recv() {
+                    self.places += 1;
+                    self.pending = Some(Outgoing::new(msg));
+                }
+            }
+            let sleep = !armed || self.pending.is_none();
+            if sleep {
+                let _ = self.waiter.wait(&mut self.poll, timeout);
+            }
+            if armed {
+                self.gate.disarm();
+            }
+            if sleep {
+                self.engine.observe(&self.waiter);
+                return;
+            }
+        }
+        self.engine.note_readable();
+    }
+}
+
+fn listener_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed")
 }
 
 /// Buffers the application handed back with [`Receiver::recycle`].
@@ -690,9 +876,7 @@ impl Receiver {
 
     /// Blocks until the next complete frame arrives, or returns an error when closed.
     pub fn recv_frame(&self) -> io::Result<ReassembledObject> {
-        self.frames
-            .pop_wait(None)
-            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed"))
+        self.frames.pop_wait(None).map_err(|_| listener_closed())
     }
 
     /// Waits up to `timeout` for the next complete frame.
@@ -700,11 +884,15 @@ impl Receiver {
         match self.frames.pop_wait(Some(timeout)) {
             Ok(obj) => Ok(Some(obj)),
             Err(Empty::Timeout) => Ok(None),
-            Err(Empty::Closed) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "wavey-rt listener closed",
-            )),
+            Err(Empty::Closed) => Err(listener_closed()),
         }
+    }
+
+    /// The next complete frame, for a task to await; an error once the
+    /// listener is closed and the queue is empty. Cancel-safe: a frame
+    /// leaves the queue only when the future returns it.
+    pub async fn recv_frame_async(&self) -> io::Result<ReassembledObject> {
+        self.frames.pop().await.ok_or_else(listener_closed)
     }
 
     /// Non-blocking poll for the next complete frame.
@@ -882,7 +1070,15 @@ impl Listener {
         let receiver = self
             .accepted
             .pop_wait(None)
-            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed"))?;
+            .map_err(|_| listener_closed())?;
+        self.made_room();
+        Ok(receiver)
+    }
+
+    /// The next contributor connection, for a task to await. Cancel-safe: a
+    /// connection leaves the queue only when the future returns it.
+    pub async fn accept_async(&self) -> io::Result<Receiver> {
+        let receiver = self.accepted.pop().await.ok_or_else(listener_closed)?;
         self.made_room();
         Ok(receiver)
     }
@@ -895,10 +1091,7 @@ impl Listener {
                 Ok(Some(r))
             }
             Err(Empty::Timeout) => Ok(None),
-            Err(Empty::Closed) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "wavey-rt listener closed",
-            )),
+            Err(Empty::Closed) => Err(listener_closed()),
         }
     }
 
@@ -1238,4 +1431,136 @@ fn listener_loop(
     }
     shared.stats_at_us.store(shared.now_us(), Ordering::Release);
     accepted.close();
+}
+
+/// A sender's I/O side driven by hand, one pass at a time, connected to a
+/// real [`Listener`]. (What needs no such control is tested through the
+/// public API, in `tests/`.)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_tasks::{poll, Woken};
+    use std::pin::pin;
+    use std::task::Poll::Ready;
+
+    struct Rig {
+        io: SenderIo,
+        connecting: Connecting,
+        _listener: Listener,
+    }
+
+    fn rig() -> Rig {
+        let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 2_000)
+            .with_handshake_timeout(Duration::from_secs(60));
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), cfg.clone()).unwrap();
+        let (io, connecting) = SenderIo::open(listener.local_addr(), cfg).unwrap();
+        Rig { io, connecting, _listener: listener }
+    }
+
+    impl Rig {
+        /// Passes and sleeps until the session is connected.
+        fn connect(&mut self) {
+            loop {
+                let Next::Wait(timeout) = self.io.turn() else {
+                    panic!("no handshake");
+                };
+                if self.io.engine.is_connected(self.io.conn_id) {
+                    return;
+                }
+                self.io.wait(timeout);
+            }
+        }
+    }
+
+    fn message(frame_id: u32) -> SendMsg {
+        SendMsg { frame_id, priority: Priority::Ref, payload: vec![1; 60] }
+    }
+
+    /// The queue is full and more tasks wait than it has places. A frame is
+    /// taken by the look that precedes a sleep, the others by the next pass:
+    /// that pass tells one task for every place there is, that one included.
+    #[test]
+    fn every_place_made_is_announced_in_the_pass_that_made_it() {
+        let mut rig = rig();
+        rig.connect();
+        while rig.io.handshake.is_some() {
+            rig.io.turn();
+        }
+        let sender = rig.connecting.sender.as_ref().unwrap();
+        for f in 0..SEND_QUEUE as u32 {
+            assert!(matches!(sender.offer(&mut Some(message(f))), Some(Ok(()))));
+        }
+        let task = Woken::new();
+        let send = |f| Box::pin(sender.send_frame_with_id_async(f, Priority::Ref, vec![2; 60]));
+        let mut waiting: Vec<_> = (0..SEND_QUEUE as u32 + 50).map(|i| send(1_000 + i)).collect();
+        for w in &mut waiting {
+            assert!(poll(w, &task).is_pending());
+        }
+
+        let began = Instant::now();
+        rig.io.wait(Some(Duration::from_secs(30)));
+        assert!(began.elapsed() < Duration::from_secs(20), "slept over a queued frame");
+        assert!(rig.io.pending.is_some());
+        assert_eq!(task.count(), 0);
+        rig.io.turn();
+        assert!(rig.io.pending.is_none(), "the session had room for all of them");
+        assert_eq!(task.count(), SEND_QUEUE as u64);
+        assert_eq!(rig.io.places, 0);
+    }
+
+    /// A task is inside a lock the thread needs, descheduled there: the
+    /// thread goes on, and is back shortly instead of at its next timer.
+    #[test]
+    fn a_busy_lock_is_come_back_to_shortly() {
+        let soon = |next: Next| matches!(next, Next::Wait(Some(t)) if t <= crate::BUSY_RETRY);
+
+        // The answer to whoever waits for the connection.
+        let mut rig = rig();
+        let held = rig.connecting.connected.hold();
+        while !rig.io.engine.is_connected(rig.io.conn_id) {
+            rig.io.turn();
+        }
+        assert!(soon(rig.io.turn()) && rig.io.handshake.is_some());
+        drop(held);
+        rig.io.turn();
+        assert!(rig.io.handshake.is_none());
+        assert!(rig.connecting.connected.wait(Some(Duration::ZERO)).is_ok());
+
+        // The news of a place in the queue.
+        let sender = rig.connecting.sender.as_ref().unwrap();
+        for f in 0..SEND_QUEUE as u32 {
+            assert!(matches!(sender.offer(&mut Some(message(f))), Some(Ok(()))));
+        }
+        let task = Woken::new();
+        let mut send = pin!(sender.send_frame_async(Priority::Ref, vec![2; 60]));
+        assert!(poll(&mut send, &task).is_pending());
+        let held = sender.room.hold();
+        assert!(soon(rig.io.turn()));
+        assert_eq!(task.count(), 0);
+        drop(held);
+        rig.io.turn();
+        assert_eq!(task.count(), 1);
+        assert!(matches!(poll(&mut send, &task), Ready(Ok(_))));
+    }
+
+    /// The I/O thread ends, for whatever reason, while a task waits for a
+    /// place: the task is woken and told.
+    #[test]
+    fn the_end_of_the_io_thread_reaches_a_waiting_task() {
+        let mut rig = rig();
+        rig.connect();
+        let sender = rig.connecting.sender.as_ref().unwrap();
+        for f in 0..SEND_QUEUE as u32 {
+            assert!(matches!(sender.offer(&mut Some(message(f))), Some(Ok(()))));
+        }
+        let task = Woken::new();
+        let mut send = pin!(sender.send_frame_async(Priority::Ref, vec![2; 60]));
+        assert!(poll(&mut send, &task).is_pending());
+        drop(rig.io);
+        assert_eq!(task.count(), 1);
+        let Ready(Err(e)) = poll(&mut send, &task) else {
+            panic!("not told");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+    }
 }

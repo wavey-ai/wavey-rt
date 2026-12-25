@@ -1,0 +1,48 @@
+# Not a member of the wavey-rt workspace: tokio is only ever in this crate's
+# lock file. That file is committed, so that a lab run months later compares
+# with the same tokio.
+[workspace]
+
+[package]
+name = "fanout-tokio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libc = "0.2"
+mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+# Without default features, as scripts/run_fanout_lab.py builds fanout_bench:
+# the engines of one run must not differ in their crypto.
+wavey-rt-core = { path = "../../wavey-rt-core", default-features = false }
+wavey-rt-mio = { path = "../../wavey-rt-mio", default-features = false }
+
+# The profiles of the workspace, so the engines are built alike.
+[profile.release]
+debug = 1
+lto = "thin"
+
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+[profile.dev.package.fips203]
+opt-level = 3
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
+[profile.dev.package.libcrux-sha3]
+opt-level = 3
+[profile.dev.package.fips204]
+opt-level = 3
+[profile.dev.package.fips205]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3

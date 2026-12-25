@@ -37,6 +37,14 @@ SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519_codex_linode")
 KNOWN_HOSTS = str(DATA_DIR / "known_hosts")
 
 RUST_BIN = "/root/wavey-rt/target/release/examples/fanout_bench"
+# The tokio comparison server is a crate of its own, outside the workspace:
+#   cargo build --release --manifest-path tools/fanout-tokio/Cargo.toml
+RUST_TOKIO_BIN = "/root/wavey-rt/tools/fanout-tokio/target/release/fanout-tokio"
+# The command lines of the lab's programs, for pgrep/pkill -f: every server
+# (to wait for its end), and everything a hung run may have left behind. The
+# brackets keep a pattern from matching the shell that carries it.
+SERVERS_RE = "[f]anout_bench server-|[f]anout-tokio server-|[w]avey-rt-blood-fanout server-"
+LEFTOVERS_RE = "[f]anout_bench|[f]anout-tokio|[w]avey-rt-blood-fanout"
 BLOOD_BIN = "/root/wavey-rt-blood-fanout"
 # The server binary of the engine rust-mio-base: an earlier build of
 # fanout_bench, to compare a change with in the same interleaved run
@@ -204,7 +212,7 @@ def server_cmd_for(
     if engine == "rust-uring-split":
         return f"{RUST_BIN} server-uring --shard-mode split {common} {RUST_URING_EXTRA}".rstrip()
     if engine == "rust-tokio":
-        return f"{RUST_BIN} server-tokio {common}"
+        return f"{RUST_TOKIO_BIN} server-tokio {common}"
     if engine == "blood-uring":
         return f"{BLOOD_BIN} server-uring --shard-mode contiguous {common}"
     if engine == "blood-uring-striped":
@@ -281,7 +289,7 @@ def run_fanout_case(
 
         # Kill any lingering binaries across all nodes
         for ip in all_ips:
-            ssh(ip, "pkill -9 -f '[f]anout_bench|[w]avey-rt-blood-fanout' 2>/dev/null || true; rm -f /tmp/fo_*.out", check=False)
+            ssh(ip, f"pkill -9 -f '{LEFTOVERS_RE}' 2>/dev/null || true; rm -f /tmp/fo_*.out", check=False)
 
         # Build --aud-groups string for server
         aud_groups_parts = []
@@ -339,7 +347,7 @@ def run_fanout_case(
 
         # Wait for fra-srv and all aud-rx processes to finish cleanly
         for _ in range(60):
-            s_chk = ssh(fra_ip, "pgrep -f '[f]anout_bench server-|[w]avey-rt-blood-fanout server-' >/dev/null && echo RUN || echo DONE", check=False).stdout.strip()
+            s_chk = ssh(fra_ip, f"pgrep -f '{SERVERS_RE}' >/dev/null && echo RUN || echo DONE", check=False).stdout.strip()
             a_done = True
             for ah in aud_hosts:
                 chk = ssh(ips[ah["node"]], "pgrep -f '[a]ud-rx' >/dev/null && echo RUN || echo DONE", check=False).stdout.strip()
@@ -529,7 +537,8 @@ def sync_and_build(ips: dict[str, str]) -> None:
     print("  rsync complete", flush=True)
 
     # Build Rust natively on all 3 nodes + Blood on fra-srv in parallel
-    rust_build = 'set -e; export PATH="$HOME/.cargo/bin:$PATH"; cd /root/wavey-rt && RUSTFLAGS="-C target-cpu=native" cargo build --release -p wavey-rt-mio --example fanout_bench'
+    # (without default features, as tools/fanout-tokio builds: one crypto for both)
+    rust_build = 'set -e; export PATH="$HOME/.cargo/bin:$PATH"; cd /root/wavey-rt && RUSTFLAGS="-C target-cpu=native" cargo build --release --no-default-features -p wavey-rt-mio --example fanout_bench && RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path tools/fanout-tokio/Cargo.toml'
     blood_build = (
         'set -e; export PATH="$HOME/.blood/bin:$PATH"; '
         'printf \'Workspace {\n    members: ["std"]\n}\n\' > /root/blood-repo/workspace.blood; '
