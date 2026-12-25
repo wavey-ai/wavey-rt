@@ -15,6 +15,7 @@
 
 mod admission;
 mod batch;
+mod feedback_wait;
 mod jobs;
 /// Shared with `wavey-rt`; not part of the public interface.
 #[doc(hidden)]
@@ -26,6 +27,7 @@ pub mod uring;
 
 pub use admission::AdmissionLimits;
 pub use batch::{Ready, WaitStats, Waiter};
+pub use feedback_wait::FeedbackWait;
 /// The engine's receive batch, for the lab programs in `examples/` that
 /// drive sessions without an engine. Not a stable interface.
 #[doc(hidden)]
@@ -421,6 +423,8 @@ pub struct Engine {
     shard: Option<Box<ShardLink>>,
     /// The shard mailbox holds more than one pass takes: come straight back.
     shard_again: bool,
+    /// See [`EngineConfig::feedback_wait_us`].
+    quiet: feedback_wait::Quiet,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1390,6 +1394,33 @@ pub struct EngineConfig {
     /// Which system interface carries the socket I/O. Default
     /// [`IoBackend::Auto`].
     pub io: IoBackend,
+    /// For an engine that serves many viewers and waits by itself
+    /// ([`Engine::turn`], Linux): how long arriving datagrams may wait before
+    /// they end its sleep (µs). Default 0: each one ends it at once.
+    ///
+    /// Viewers report about 100 times a second each. With this set the
+    /// engine reads their reports when something else has it awake (media to
+    /// send and a wake, a timer, the turn's deadline), and after this time at
+    /// the latest, instead of waking for every one. It does so only while two
+    /// or more datagrams arrive per such period ([`FeedbackWait`]); with
+    /// fewer it sleeps as without the option.
+    ///
+    /// Everything the socket receives waits like that, so set it for engines
+    /// that send. Repairs start later by half of it on average, and received
+    /// media, key exchanges and acknowledgements are seen later by the same.
+    /// Round trips are still measured without the wait. The socket's receive
+    /// buffer must hold what arrives in this time.
+    ///
+    /// 1,000 is a good value for a server of many viewers. Between two 8-CPU
+    /// machines over a real network card, the fan-out example (8 shards, 50
+    /// frames of one datagram a second to each viewer) spent 12% (+-4) fewer
+    /// processor cycles, the whole machine counted, on 512 viewers through
+    /// the poller and 10% (+-8) fewer through io_uring, with no difference in
+    /// the frames' delay beyond the noise (three pairs of runs each). With 1%
+    /// of the datagrams lost the frame's last viewer had it about half a
+    /// millisecond later (two pairs), which is why this is off unless asked
+    /// for. With 16 viewers per shard or fewer the waits stay as they are.
+    pub feedback_wait_us: u32,
 }
 
 /// The system interface an [`Engine`]'s socket I/O goes through
@@ -1452,6 +1483,7 @@ impl Default for EngineConfig {
             busy_poll_us: 0,
             tos: None,
             io: IoBackend::Auto,
+            feedback_wait_us: 0,
         }
     }
 }
@@ -1510,6 +1542,8 @@ struct OwnPoll {
     poll: mio::Poll,
     waiter: Waiter,
     waker: Arc<OwnWaker>,
+    /// For waits that datagrams do not end ([`EngineConfig::feedback_wait_us`]).
+    gate: Option<feedback_wait::Gate>,
 }
 
 /// The waker of an [`OwnPoll`]. The flag says that there is a wake to
@@ -1705,6 +1739,9 @@ pub struct EngineStats {
     /// System calls [`Engine::turn`] spent waiting on the engine's own
     /// poll (epoll backend; the io_uring backend waits in its enters).
     pub wait_syscalls: u64,
+    /// Sleeps in [`Engine::turn`] that arriving datagrams could not end
+    /// ([`EngineConfig::feedback_wait_us`]).
+    pub quiet_waits: u64,
 }
 
 const HELLO_LEN: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
@@ -1927,15 +1964,21 @@ impl Engine {
                 let poll = mio::Poll::new()?;
                 poll.registry()
                     .register(&mut sock, OWN_SOCKET, Interest::READABLE)?;
+                let mut gate = None;
+                if config.feedback_wait_us != 0 {
+                    gate = feedback_wait::Gate::new(&poll, OWN_WAKER)?;
+                }
+                let waker_poll = gate.as_ref().map_or(&poll, |g| &g.poll);
                 let waker = Arc::new(OwnWaker {
                     fired: AtomicBool::new(false),
-                    waker: mio::Waker::new(poll.registry(), OWN_WAKER)?,
+                    waker: mio::Waker::new(waker_poll.registry(), OWN_WAKER)?,
                 });
                 let registry = poll.registry().try_clone()?;
                 let own = Box::new(OwnPoll {
                     poll,
                     waiter: Waiter::new(8),
                     waker,
+                    gate,
                 });
                 (Some(registry), OWN_SOCKET, Some(own))
             }
@@ -2009,6 +2052,7 @@ impl Engine {
             send_error: None,
             tuning,
             shard,
+            quiet: feedback_wait::Quiet::new(config.feedback_wait_us),
         })
     }
 
@@ -2134,7 +2178,9 @@ impl Engine {
             gro_trains: rx.gro_trains,
             gro_segments: rx.gro_segments,
             gro_active: self.rx_batch.as_ref().is_some_and(|r| r.gro()),
-            wait_syscalls: self.own.as_ref().map_or(0, |o| o.waiter.stats().syscalls),
+            wait_syscalls: self.own.as_ref().map_or(0, |o| {
+                o.waiter.stats().syscalls + o.gate.as_ref().map_or(0, |g| g.waiter.stats().syscalls)
+            }),
             ..self.hello_and_shard_stats()
         }
     }
@@ -2162,6 +2208,7 @@ impl Engine {
             shard_forwarded: self.shard.as_ref().map_or(0, |l| l.forwarded),
             shard_received: self.shard.as_ref().map_or(0, |l| l.received),
             shard_dropped: self.shard.as_ref().map_or(0, |l| l.dropped),
+            quiet_waits: self.quiet.waits,
             ..EngineStats::default()
         }
     }
@@ -3445,7 +3492,7 @@ impl Engine {
             {
                 return;
             }
-            if s.on_datagram(now_us, data) {
+            if s.on_datagram_waited(now_us, self.quiet.waited_us, data) {
                 if e.follow(&common, from, known, now_us) {
                     self.move_peer(idx, from);
                 }
@@ -3607,6 +3654,7 @@ impl Engine {
             if let Err(e) = self.service_poll(now) {
                 failed.get_or_insert(e);
             }
+            self.note_look(now, read(self));
             let visible = read(self) != read0
                 || woken
                 || seen != self.seen()
@@ -3629,6 +3677,14 @@ impl Engine {
                     (a, b) => a.or(b),
                 }
             };
+            if let (Some(gate), Some(wait)) = (own.gate.as_mut(), self.quiet_wait(wait)) {
+                gate.wait(wait)?;
+                // Only a read tells what has arrived.
+                self.rx_ready = true;
+                self.quiet.woke(now);
+                now = Instant::now();
+                continue;
+            }
             own.waiter.wait(&mut own.poll, wait)?;
             self.observe(&own.waiter);
             if expired {

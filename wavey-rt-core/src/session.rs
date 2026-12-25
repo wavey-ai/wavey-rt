@@ -2830,6 +2830,16 @@ impl Session {
     /// [`last_arrival`](Self::last_arrival) before following the peer to the
     /// address a datagram came from.
     pub fn on_datagram(&mut self, now_us: u64, dgram: &mut [u8]) -> bool {
+        self.on_datagram_waited(now_us, 0, dgram)
+    }
+
+    /// As [`on_datagram`](Self::on_datagram), for a datagram that may have
+    /// lain in the socket for up to `waited_us` before it was read at `now_us`
+    /// because nobody looked. What it says about the round trip is then a
+    /// range `waited_us` wide, and the estimate is moved only as far as it
+    /// lies outside of it: over several such reports it settles on the
+    /// path's own value, not on that value plus the wait.
+    pub fn on_datagram_waited(&mut self, now_us: u64, waited_us: u64, dgram: &mut [u8]) -> bool {
         self.last_arrival = Arrival::Unproven;
         let Some(common) = CommonHeader::decode(dgram) else {
             return false;
@@ -2840,7 +2850,7 @@ impl Session {
         match common.pkt_type {
             PacketType::SourceData => self.on_source_data(now_us, common, dgram),
             PacketType::CodedRepair => self.on_coded_repair(now_us, common, dgram),
-            PacketType::Feedback => self.on_feedback(now_us, common, dgram),
+            PacketType::Feedback => self.on_feedback(now_us, waited_us, common, dgram),
             PacketType::PathProbe => self.on_path_probe(common),
             PacketType::Handshake | PacketType::Close => {
                 self.last_arrival = self.untagged_arrival();
@@ -3937,7 +3947,13 @@ impl Session {
         }
     }
 
-    fn on_feedback(&mut self, now_us: u64, common: CommonHeader, dgram: &mut [u8]) -> bool {
+    fn on_feedback(
+        &mut self,
+        now_us: u64,
+        waited_us: u64,
+        common: CommonHeader,
+        dgram: &mut [u8],
+    ) -> bool {
         let plen = common.payload_len as usize;
         let tag_len = if self.cfg.crypto.is_some() {
             AEAD_TAG_LEN
@@ -3990,6 +4006,7 @@ impl Session {
             let raw_rtt = now_us.saturating_sub(echo_tx_us);
             if raw_rtt < ECHO_MAX_RTT_US {
                 let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
+                let sample = self.rtt.nearest(sample.saturating_sub(waited_us), sample);
                 if sample >= 50 {
                     self.rtt.update(sample);
                     self.note_measured_rtt(sample, true);

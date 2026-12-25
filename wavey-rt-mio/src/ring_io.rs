@@ -733,6 +733,21 @@ impl Engine {
         self.ring_push_enter(now_us, most, wait)
     }
 
+    /// As [`ring_enter`](Self::ring_enter), but datagrams do not end the wait
+    /// ([`Ring::submit_and_wait_quiet`]).
+    fn ring_enter_quiet(&mut self, now_us: u64, wait: Duration) -> io::Result<()> {
+        let Some(io) = self.ring.as_mut() else {
+            return Ok(());
+        };
+        if io.tx.has_unpushed() {
+            io.tx.push(&mut io.ring.0, io.sock, now_us, usize::MAX)?;
+        }
+        let res = io.ring.0.submit_and_wait_quiet(wait);
+        io.enters = io.ring.0.stats().enters;
+        io.yielded = io.ring.0.kernel_has_work();
+        res.map(drop)
+    }
+
     fn ring_push_enter(
         &mut self,
         now_us: u64,
@@ -1096,8 +1111,15 @@ impl Engine {
                 }
             };
             // This turn's one system call: the staged sends leave and the
-            // thread sleeps until a datagram, a wake or the deadline.
-            self.ring_enter(now_us, wait)?;
+            // thread sleeps until a datagram, a wake or the deadline. (With
+            // `feedback_wait_us`, while many datagrams arrive: they leave,
+            // it sleeps, and it takes what came.)
+            if let Some(wait) = self.quiet_wait(wait) {
+                self.ring_enter_quiet(now_us, wait)?;
+                self.quiet.woke(now);
+            } else {
+                self.ring_enter(now_us, wait)?;
+            }
             // What a submit without a wait brings belongs to the pass, and is
             // handled at its time. (With the time after the pass, the slowest
             // frames of 512 sessions came some 10 ms later.)
@@ -1109,6 +1131,7 @@ impl Engine {
             self.ring_settle(now_us)?;
             // The rest of a long burst, before anything is answered.
             self.ring_take_rest(now_us, got, &mut failed)?;
+            self.note_look(now, self.ring_read());
             woken |= self.ring_take_woken();
             let arrived = self.ring_read() != read0;
             if arrived || woken {
