@@ -38,7 +38,10 @@ fn stream(io: IoBackend, feedback: FeedbackMode) -> (SessionStats, SessionStats)
     let mut viewer = engine(io);
     let to = viewer.local_addr();
     // The mode is the viewer's own: the sender does not learn of it.
-    viewer.set_listen_config(SessionConfig { feedback, ..cfg.clone() });
+    viewer.set_listen_config(SessionConfig {
+        feedback,
+        ..cfg.clone()
+    });
     let watching = std::thread::spawn(move || {
         let end = Instant::now() + Duration::from_secs(20);
         let (mut id, mut got, mut last) = (None, 0, Instant::now());
@@ -46,10 +49,15 @@ fn stream(io: IoBackend, feedback: FeedbackMode) -> (SessionStats, SessionStats)
         while got < FRAMES * FRAGS || last.elapsed() < Duration::from_millis(400) {
             let now = Instant::now();
             assert!(now < end, "{got} packets arrived");
-            viewer.turn(now, Some(now + Duration::from_millis(5))).unwrap();
+            viewer
+                .turn(now, Some(now + Duration::from_millis(5)))
+                .unwrap();
             id = id.or_else(|| viewer.pop_accepted());
             let Some(id) = id else { continue };
-            while viewer.recv_packet_with(Instant::now(), id, |_, _| ()).is_some() {
+            while viewer
+                .recv_packet_with(Instant::now(), id, |_, _| ())
+                .is_some()
+            {
                 got += 1;
                 last = Instant::now();
             }
@@ -65,11 +73,18 @@ fn stream(io: IoBackend, feedback: FeedbackMode) -> (SessionStats, SessionStats)
         let now = Instant::now();
         if frame < FRAMES && now >= next && server.is_connected(id) {
             let payload = vec![frame as u8; FRAGS as usize * 1_316];
-            server.send_frame(now, id, frame, Priority::Ref, &payload).unwrap();
+            server
+                .send_frame(now, id, frame, Priority::Ref, &payload)
+                .unwrap();
             frame += 1;
             next = now + EVERY;
         }
-        server.turn(now, Some((now + Duration::from_millis(5)).min(next.max(now)))).unwrap();
+        server
+            .turn(
+                now,
+                Some((now + Duration::from_millis(5)).min(next.max(now))),
+            )
+            .unwrap();
     }
     (server.stats(id).unwrap(), watching.join().unwrap())
 }
@@ -87,7 +102,10 @@ fn a_viewer_that_reports_on_change_gets_everything() {
         // One for each frame and two at the end. A frame that arrives in two
         // parts can take a second one.
         assert!(rx.feedback_sent >= u64::from(FRAMES) / 2, "{rx:?}");
-        assert!(rx.feedback_sent <= u64::from(FRAMES) * 2 + 2 + tx.pkts_rexmit, "{rx:?}");
+        assert!(
+            rx.feedback_sent <= u64::from(FRAMES) * 2 + 2 + tx.pkts_rexmit,
+            "{rx:?}"
+        );
         // The sender heard of every packet: nothing keeps it busy.
         assert!(tx.feedback_recv > 0, "{tx:?}");
     }

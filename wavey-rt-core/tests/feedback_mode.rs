@@ -32,7 +32,11 @@ fn session_with(feedback: FeedbackMode, fec_mode: FecMode) -> Session {
 /// Everything `s` sends at `now`.
 fn sent(s: &mut Session, now: u64) -> Vec<Vec<u8>> {
     let mut buf = [0; MAX_DATAGRAM_LEN];
-    std::iter::from_fn(|| s.poll_transmit(now, &mut buf).map(|(_, n)| buf[..n].to_vec())).collect()
+    std::iter::from_fn(|| {
+        s.poll_transmit(now, &mut buf)
+            .map(|(_, n)| buf[..n].to_vec())
+    })
+    .collect()
 }
 
 /// The acknowledged sequence and the NAK ranges of a Feedback datagram.
@@ -51,7 +55,12 @@ fn run(rx: &mut Session, mut now: u64, until: u64) -> Vec<(u64, u32, Vec<(u32, u
     loop {
         rx.on_timer(now);
         while rx.recv_packet_with(now, |_, _| ()).is_some() {}
-        out.extend(sent(rx, now).iter().filter_map(|d| report(d)).map(|(a, n)| (now, a, n)));
+        out.extend(
+            sent(rx, now)
+                .iter()
+                .filter_map(|d| report(d))
+                .map(|(a, n)| (now, a, n)),
+        );
         let next = rx.next_timeout_us(now).map_or(u64::MAX, |t| t.max(now + 1));
         if next >= until {
             return out;
@@ -64,7 +73,8 @@ fn run(rx: &mut Session, mut now: u64, until: u64) -> Vec<(u64, u32, Vec<(u32, u
 fn stream(frames: u32, frags: usize) -> Vec<Vec<u8>> {
     let mut tx = session(FeedbackMode::Steady);
     for f in 0..frames {
-        tx.send_frame(0, f, Priority::Ref, &vec![f as u8; frags * 1_316]).unwrap();
+        tx.send_frame(0, f, Priority::Ref, &vec![f as u8; frags * 1_316])
+            .unwrap();
     }
     sent(&mut tx, 0)
 }
@@ -72,8 +82,14 @@ fn stream(frames: u32, frags: usize) -> Vec<Vec<u8>> {
 #[test]
 fn steady_is_the_default() {
     assert_eq!(SessionConfig::default().feedback, FeedbackMode::Steady);
-    assert_eq!(SessionConfig::mesh_video(80_000).feedback, FeedbackMode::Steady);
-    assert_eq!(SessionConfig::mesh_audio(80_000).feedback, FeedbackMode::Steady);
+    assert_eq!(
+        SessionConfig::mesh_video(80_000).feedback,
+        FeedbackMode::Steady
+    );
+    assert_eq!(
+        SessionConfig::mesh_audio(80_000).feedback,
+        FeedbackMode::Steady
+    );
 }
 
 #[test]
@@ -98,12 +114,25 @@ fn one_report_a_frame_and_two_repeats_at_the_end() {
                 let last_frame = end - interval;
                 let times: Vec<u64> = reports.iter().map(|r| r.0).collect();
                 let tail = &times[times.len() - 3..];
-                assert_eq!(tail, [last_frame, last_frame + 50_000, last_frame + 150_000]);
-                assert!(reports[reports.len() - 3..].iter().all(|r| r.1 == FRAMES * 4));
+                assert_eq!(
+                    tail,
+                    [last_frame, last_frame + 50_000, last_frame + 150_000]
+                );
+                assert!(reports[reports.len() - 3..]
+                    .iter()
+                    .all(|r| r.1 == FRAMES * 4));
             }
         }
-        assert_eq!(counts[1], FRAMES as usize + 2, "a frame every {interval} us");
-        assert!(counts[0] >= steady_min, "{} a frame every {interval} us", counts[0]);
+        assert_eq!(
+            counts[1],
+            FRAMES as usize + 2,
+            "a frame every {interval} us"
+        );
+        assert!(
+            counts[0] >= steady_min,
+            "{} a frame every {interval} us",
+            counts[0]
+        );
     }
 }
 
@@ -146,17 +175,26 @@ fn losses_are_reported_alike_and_packets_acknowledged_in_time() {
             }
             for at in &arrived {
                 assert!(
-                    reports.iter().any(|r| (*at..=at + REPORT_US).contains(&r.0)),
+                    reports
+                        .iter()
+                        .any(|r| (*at..=at + REPORT_US).contains(&r.0)),
                     "{mode:?}, seed {seed}: nothing follows the packet of {at} us in time"
                 );
             }
             reports
         });
         let asks = |r: &[(u64, u32, Vec<(u32, u32)>)]| -> Vec<(u64, Vec<(u32, u32)>)> {
-            r.iter().filter(|r| !r.2.is_empty()).map(|r| (r.0, r.2.clone())).collect()
+            r.iter()
+                .filter(|r| !r.2.is_empty())
+                .map(|r| (r.0, r.2.clone()))
+                .collect()
         };
         assert_eq!(asks(&runs[0]), asks(&runs[1]), "seed {seed}");
-        assert_eq!(runs[0].last().unwrap().1, runs[1].last().unwrap().1, "seed {seed}");
+        assert_eq!(
+            runs[0].last().unwrap().1,
+            runs[1].last().unwrap().1,
+            "seed {seed}"
+        );
         for (sum, r) in total.iter_mut().zip(&runs) {
             *sum += r.len();
         }
@@ -164,7 +202,27 @@ fn losses_are_reported_alike_and_packets_acknowledged_in_time() {
         assert!(runs[1].len() <= runs[0].len() + 1, "seed {seed}");
         fewer += usize::from(runs[1].len() < runs[0].len());
     }
-    assert!(fewer >= 160 && total[1] * 10 < total[0] * 7, "{total:?}, fewer in {fewer}");
+    assert!(
+        fewer >= 160 && total[1] * 10 < total[0] * 7,
+        "{total:?}, fewer in {fewer}"
+    );
+}
+
+/// While packets are missing, reports come as often in either mode.
+#[test]
+fn an_open_gap_keeps_reports_coming() {
+    let runs = MODES.map(|mode| {
+        let mut rx = session(mode);
+        for (i, d) in stream(4, 1).iter().enumerate() {
+            if i != 2 {
+                assert!(rx.on_datagram(20_000, &mut d.clone()));
+            }
+        }
+        // The gap is given up 100 ms after it opened.
+        run(&mut rx, 20_000, 110_000)
+    });
+    assert!(runs[0].len() >= 9, "{:?}", runs[0]);
+    assert_eq!(runs[0], runs[1]);
 }
 
 /// A repair brings no source packet, but what it completes is news.
@@ -201,13 +259,18 @@ fn a_lost_report_costs_one_datagram() {
         let (due, later) = wire.into_iter().partition(|w| w.0 <= now);
         wire = later;
         for (_, to_rx, mut d) in due {
-            let _ = if to_rx { rx.on_datagram(now, &mut d) } else { tx.on_datagram(now, &mut d) };
+            let _ = if to_rx {
+                rx.on_datagram(now, &mut d)
+            } else {
+                tx.on_datagram(now, &mut d)
+            };
         }
         tx.on_timer(now);
         rx.on_timer(now);
         while rx.recv_packet_with(now, |_, _| ()).is_some() {}
         for d in sent(&mut tx, now) {
-            sources += usize::from(CommonHeader::decode(&d).unwrap().pkt_type == PacketType::SourceData);
+            sources +=
+                usize::from(CommonHeader::decode(&d).unwrap().pkt_type == PacketType::SourceData);
             wire.push((now + 10_000, true, d));
         }
         for d in sent(&mut rx, now) {
@@ -222,7 +285,10 @@ fn a_lost_report_costs_one_datagram() {
         now += 100;
     }
     assert_eq!(sources, 2);
-    assert_eq!(reports, 4, "the lost one, the answer to the probe, two repeats");
+    assert_eq!(
+        reports, 4,
+        "the lost one, the answer to the probe, two repeats"
+    );
     assert!(!tx.has_tx_work());
 }
 
@@ -257,7 +323,9 @@ fn recovery_is_as_good() {
         }
     }
     let [[bad, extra, reports], [bad2, extra2, reports2]] = sums;
-    println!("bad {bad} {bad2}, repairs and repeats {extra} {extra2}, reports {reports} {reports2}");
+    println!(
+        "bad {bad} {bad2}, repairs and repeats {extra} {extra2}, reports {reports} {reports2}"
+    );
     assert!(bad2 * 100 <= bad * 103, "{sums:?}");
     assert!(extra2 * 100 <= extra * 103, "{sums:?}");
     assert!(reports2 * 100 <= reports * 80, "{sums:?}");

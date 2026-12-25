@@ -4451,7 +4451,7 @@ impl Session {
     }
 
     fn emit_feedback(&mut self, now_us: u64, include_naks: bool) {
-        self.note_report(include_naks);
+        self.note_report();
         self.fb_pending_immediate = false;
         self.fb_pkts_since = 0;
         self.next_fb_us = now_us + FEEDBACK_INTERVAL_US;
