@@ -14,6 +14,10 @@
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
 
 mod batch;
+mod jobs;
+/// Shared with `wavey-rt`; not part of the public interface.
+#[doc(hidden)]
+pub mod queue;
 #[cfg(target_os = "linux")]
 mod ring_io;
 #[cfg(target_os = "linux")]
@@ -21,15 +25,17 @@ pub mod uring;
 
 pub use batch::{Ready, WaitStats, Waiter};
 
+use jobs::Jobs;
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
+use queue::{bounded, Doorbell, Receiver, Sender};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
@@ -288,14 +294,12 @@ pub struct Engine {
     /// Arrival order of the `Queued` entries of `hello_pending`.
     hello_fifo: VecDeque<HelloKey>,
     /// Worker results taken from the inbox, not yet installed.
-    hello_done: VecDeque<HelloDone>,
+    hello_done: VecDeque<Box<HelloDone>>,
     /// Sessions whose caller retransmitted its ClientHello this turn, with
     /// the address to answer: one entry per session, at most
     /// `HELLO_REPLIES_PER_TURN`. Emptied by every `service` call.
     hello_replies: Vec<(u32, SocketAddr)>,
-    hello_worker: Option<(HandshakeWorker, Arc<HelloInbox>)>,
-    /// The worker's inbox was busy this turn: come straight back.
-    hello_poll_again: bool,
+    hello_worker: Option<HelloDesk>,
     hello_per_turn: u32,
     hello_budget_us: u32,
     hello_queue_cap: usize,
@@ -418,11 +422,22 @@ struct HelloDone {
 /// queued result is zeroized when it is dropped (`SessionCrypto`'s `Drop`),
 /// used or not.
 struct HelloInbox {
-    done: Mutex<Vec<HelloDone>>,
-    /// Set by the worker after a push; the engine checks it once per turn
-    /// and takes the lock only when it is set.
-    ready: AtomicBool,
+    done: Sender<Box<HelloDone>>,
+    /// Rung by the worker after a push; the engine checks it once per turn
+    /// and looks at the queue only when it rang.
+    bell: Doorbell,
     waker: EngineWaker,
+}
+
+/// An engine's side of its handshake worker.
+struct HelloDesk {
+    worker: HandshakeWorker,
+    inbox: Arc<HelloInbox>,
+    done: Receiver<Box<HelloDone>>,
+    /// Jobs submitted whose results have not been taken from `done`: kept
+    /// to its capacity, so a worker always has room for its result and
+    /// one engine that stands still holds up no other.
+    out: usize,
 }
 
 /// A pool of threads that run the post-quantum key exchange of incoming
@@ -434,7 +449,7 @@ struct HelloInbox {
 /// and the last attached engine are gone.
 #[derive(Clone)]
 pub struct HandshakeWorker {
-    jobs: SyncSender<HelloJob>,
+    jobs: Arc<Jobs<HelloJob>>,
 }
 
 impl std::fmt::Debug for HandshakeWorker {
@@ -445,42 +460,32 @@ impl std::fmt::Debug for HandshakeWorker {
 
 impl HandshakeWorker {
     /// Starts `threads` worker threads (at least one) behind a bounded
-    /// queue of `queue` jobs. An engine never blocks on that queue: when it
-    /// is full the hello is handled on the I/O thread under the budget.
+    /// queue of `queue` jobs (rounded up to a power of two). An engine
+    /// never blocks on that queue, nor on a worker: when it is full the
+    /// hello is handled on the I/O thread under the budget.
     pub fn spawn(threads: usize, queue: usize) -> io::Result<Self> {
-        let (jobs, rx) = sync_channel::<HelloJob>(queue.max(1));
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..threads.max(1) {
-            let rx = Arc::clone(&rx);
-            std::thread::Builder::new()
-                .name(format!("wavey-rt-hs-{i}"))
-                .spawn(move || Self::run(&rx))?;
-        }
-        Ok(Self { jobs })
+        let jobs = Jobs::spawn("wavey-rt-hs", threads, queue, Self::run)?;
+        Ok(Self {
+            jobs: Arc::new(jobs),
+        })
     }
 
-    fn run(rx: &Mutex<Receiver<HelloJob>>) {
-        loop {
-            // The lock is held only while waiting for the next job.
-            let job = match rx.lock() {
-                Ok(guard) => guard.recv(),
-                Err(_) => return,
-            };
-            let Ok(job) = job else {
-                return;
-            };
-            let result = hybrid_encapsulate(&job.client_x, &job.ek, None)
-                .map(|(srv_x, ct, crypto)| (srv_x, Box::new(ct), crypto));
-            if let Ok(mut done) = job.reply.done.lock() {
-                done.push(HelloDone {
-                    key: job.key,
-                    result,
-                });
-            }
-            // One wake per batch of results, not one per result.
-            if !job.reply.ready.swap(true, Ordering::AcqRel) {
-                let _ = job.reply.waker.wake();
-            }
+    fn run(job: HelloJob) {
+        let result = hybrid_encapsulate(&job.client_x, &job.ek, None)
+            .map(|(srv_x, ct, crypto)| (srv_x, Box::new(ct), crypto));
+        let mut done = Box::new(HelloDone {
+            key: job.key,
+            result,
+        });
+        // The engine sees to it that there is room (`HelloDesk::out`); if
+        // there were none it would be this thread that waits.
+        while let Err(TrySendError::Full(back)) = job.reply.done.try_send(done) {
+            done = back;
+            std::thread::yield_now();
+        }
+        // One wake per batch of results, not one per result.
+        if job.reply.bell.ring() {
+            let _ = job.reply.waker.wake();
         }
     }
 }
@@ -507,10 +512,10 @@ impl ForwardBatch {
 }
 
 struct ShardMailbox {
-    tx: SyncSender<ForwardBatch>,
-    /// Set by a sender after it queued a batch; the first to set it fires
-    /// the waker. Cleared by the owner before it empties the queue.
-    pending: AtomicBool,
+    tx: Sender<ForwardBatch>,
+    /// Rung by a sender after it queued a batch: the first to ring fires
+    /// the waker. Answered by the owner before it empties the queue.
+    bell: Doorbell,
     /// The owner's waker, known once its engine was built.
     waker: OnceLock<EngineWaker>,
 }
@@ -529,7 +534,8 @@ struct ShardShared {
     kernel: bool,
     config: EngineConfig,
     mailboxes: Box<[ShardMailbox]>,
-    seats: Mutex<Vec<Option<ShardSeat>>>,
+    /// A lock each: engines are built side by side without waiting.
+    seats: Box<[Mutex<Option<ShardSeat>>]>,
 }
 
 /// N engines on one UDP port, one per thread.
@@ -632,22 +638,22 @@ impl ShardGroup {
             if let Some(bound) = socket.local_addr()?.as_socket() {
                 local_addr = bound;
             }
-            let (tx, inbox) = sync_channel(FORWARD_QUEUE);
-            seats.push(Some(ShardSeat {
+            let (tx, inbox) = bounded(FORWARD_QUEUE);
+            seats.push(ShardSeat {
                 socket,
                 tuning,
                 inbox,
-            }));
+            });
             mailboxes.push(ShardMailbox {
                 tx,
-                pending: AtomicBool::new(false),
+                bell: Doorbell::new(),
                 waker: OnceLock::new(),
             });
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let kernel = {
             use std::os::fd::AsRawFd;
-            let fd = seats[0].as_ref().map(|s| s.socket.as_raw_fd()).unwrap_or(-1);
+            let fd = seats[0].socket.as_raw_fd();
             config.shard_kernel_steering
                 && batch::attach_conn_id_steering(fd, count as u32, HELLO_KEY_OFFSET as u32)
                     .is_ok()
@@ -659,7 +665,7 @@ impl ShardGroup {
             kernel,
             config,
             mailboxes: mailboxes.into_boxed_slice(),
-            seats: Mutex::new(seats),
+            seats: seats.into_iter().map(|seat| Mutex::new(Some(seat))).collect(),
         })))
     }
 
@@ -694,18 +700,7 @@ impl ShardGroup {
         token: Token,
         waker: Arc<mio::Waker>,
     ) -> io::Result<Engine> {
-        let seat = self
-            .0
-            .seats
-            .lock()
-            .ok()
-            .and_then(|mut seats| seats.get_mut(index).and_then(Option::take))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "no such shard, or its engine was already built",
-                )
-            })?;
+        let seat = self.take_seat(index)?;
         let _ = self.0.mailboxes[index].waker.set(waker.into());
         let link = self.link(index, seat.inbox);
         Engine::from_socket(
@@ -723,18 +718,7 @@ impl ShardGroup {
     /// shards wake it through its own [`Engine::waker`] after forwarding
     /// datagrams to it.
     pub fn open_engine(&self, index: usize) -> io::Result<Engine> {
-        let seat = self
-            .0
-            .seats
-            .lock()
-            .ok()
-            .and_then(|mut seats| seats.get_mut(index).and_then(Option::take))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "no such shard, or its engine was already built",
-                )
-            })?;
+        let seat = self.take_seat(index)?;
         let link = self.link(index, seat.inbox);
         let engine = Engine::from_socket(
             WaitSource::Own,
@@ -749,13 +733,27 @@ impl ShardGroup {
         Ok(engine)
     }
 
+    /// The seat is somebody else's when its lock is taken.
+    fn take_seat(&self, index: usize) -> io::Result<ShardSeat> {
+        self.0
+            .seats
+            .get(index)
+            .and_then(|seat| seat.try_lock().ok()?.take())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no such shard, or its engine was already built",
+                )
+            })
+    }
+
     fn link(&self, index: usize, inbox: Receiver<ForwardBatch>) -> Box<ShardLink> {
         let count = self.count();
         Box::new(ShardLink {
             group: Arc::clone(&self.0),
             index: index as u32,
             count: count as u32,
-            inbox: Mutex::new(inbox),
+            inbox,
             out: (0..count).map(|_| ForwardBatch::new()).collect(),
             dirty: false,
             forwarded: 0,
@@ -770,8 +768,7 @@ struct ShardLink {
     group: Arc<ShardShared>,
     index: u32,
     count: u32,
-    /// Only this engine reads it; the lock makes the engine `Sync`.
-    inbox: Mutex<Receiver<ForwardBatch>>,
+    inbox: Receiver<ForwardBatch>,
     /// Datagrams for the other shards, gathered during one receive pass.
     out: Vec<ForwardBatch>,
     dirty: bool,
@@ -814,7 +811,7 @@ impl ShardLink {
         match mailbox.tx.try_send(batch) {
             Ok(()) => {
                 self.forwarded += n;
-                if !mailbox.pending.swap(true, Ordering::AcqRel) {
+                if mailbox.bell.ring() {
                     if let Some(waker) = mailbox.waker.get() {
                         let _ = waker.wake();
                     }
@@ -1652,7 +1649,6 @@ impl Engine {
             hello_done: VecDeque::new(),
             hello_replies: Vec::new(),
             hello_worker: None,
-            hello_poll_again: false,
             hello_per_turn: config.handshakes_per_turn.max(1),
             hello_budget_us: config.handshake_budget_us,
             hello_queue_cap: config.handshake_queue.max(1),
@@ -1868,12 +1864,19 @@ impl Engine {
     /// waker: for an engine that waits by itself, pass its own
     /// ([`Engine::waker`]).
     pub fn set_handshake_worker_with(&mut self, worker: &HandshakeWorker, waker: EngineWaker) {
-        let inbox = Arc::new(HelloInbox {
-            done: Mutex::new(Vec::new()),
-            ready: AtomicBool::new(false),
-            waker,
+        // Twice the worker's queue: that many more may be answered while
+        // this engine is busy with something else.
+        let (tx, done) = bounded(worker.jobs.capacity().saturating_mul(2));
+        self.hello_worker = Some(HelloDesk {
+            worker: worker.clone(),
+            inbox: Arc::new(HelloInbox {
+                done: tx,
+                bell: Doorbell::new(),
+                waker,
+            }),
+            done,
+            out: 0,
         });
-        self.hello_worker = Some((worker.clone(), inbox));
     }
 
     /// Changes the per-turn handshake budget (see [`EngineConfig`]).
@@ -2666,15 +2669,20 @@ impl Engine {
             b.copy_from_slice(src);
             b
         });
-        if let (true, Some((worker, inbox))) = (offload && ek.is_some(), self.hello_worker.as_ref())
-        {
-            match worker.jobs.try_send(HelloJob {
+        if let (true, Some(desk)) = (
+            offload && ek.is_some(),
+            self.hello_worker
+                .as_mut()
+                .filter(|desk| desk.out < desk.inbox.done.capacity()),
+        ) {
+            match desk.worker.jobs.submit(HelloJob {
                 key,
                 client_x: hs.pubkey,
                 ek: ek.take().expect("checked above"),
-                reply: Arc::clone(inbox),
+                reply: Arc::clone(&desk.inbox),
             }) {
                 Ok(()) => {
+                    desk.out += 1;
                     self.hello_stats.offloaded += 1;
                     self.hello_pending.insert(
                         key,
@@ -2804,21 +2812,15 @@ impl Engine {
     /// handshake_budget_us + hello_one_max_us` therefore holds exactly,
     /// whatever the scheduler does to the thread.
     fn run_handshakes(&mut self, now_us: u64) {
-        self.hello_poll_again = false;
         if !self.hello_replies.is_empty() {
             self.send_hello_replies(now_us);
         }
-        if let Some((_, inbox)) = self.hello_worker.as_ref() {
-            if inbox.ready.swap(false, Ordering::AcqRel) {
-                // Never wait for a worker that is mid-push: look again on
-                // the next turn instead.
-                match inbox.done.try_lock() {
-                    Ok(mut done) => self.hello_done.extend(done.drain(..)),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        inbox.ready.store(true, Ordering::Release);
-                        self.hello_poll_again = true;
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {}
+        if let Some(desk) = self.hello_worker.as_mut() {
+            if desk.inbox.bell.answer() {
+                // A worker that is mid-push rings when it is done.
+                while let Some(done) = desk.done.try_recv() {
+                    desk.out -= 1;
+                    self.hello_done.push_back(done);
                 }
             }
         }
@@ -2911,17 +2913,12 @@ impl Engine {
         let Some(link) = self.shard.as_ref() else {
             return;
         };
-        let mailbox = &link.group.mailboxes[link.index as usize];
-        if !mailbox.pending.load(Ordering::Acquire) {
+        if !link.group.mailboxes[link.index as usize].bell.answer() {
             return;
         }
-        mailbox.pending.store(false, Ordering::Release);
         let mut taken = 0usize;
         loop {
-            let next = match self.shard.as_ref().map(|l| l.inbox.try_lock()) {
-                Some(Ok(inbox)) => inbox.try_recv().ok(),
-                _ => None,
-            };
+            let next = self.shard.as_mut().and_then(|l| l.inbox.try_recv());
             let Some(mut batch) = next else {
                 return;
             };
@@ -2937,9 +2934,8 @@ impl Engine {
                 // Leave the rest for the next turn, like the socket.
                 self.shard_again = true;
                 if let Some(link) = self.shard.as_ref() {
-                    link.group.mailboxes[link.index as usize]
-                        .pending
-                        .store(true, Ordering::Release);
+                    // For itself: this thread is awake.
+                    let _ = link.group.mailboxes[link.index as usize].bell.ring();
                 }
                 return;
             }
@@ -3479,7 +3475,6 @@ impl Engine {
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
         if self.read_again
             || self.shard_again
-            || self.hello_poll_again
             || !self.hello_fifo.is_empty()
             || !self.hello_done.is_empty()
             || !self.hello_replies.is_empty()
