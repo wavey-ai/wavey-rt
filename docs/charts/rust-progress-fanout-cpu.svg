@@ -37,10 +37,10 @@
 <path d="M250 232.0h166.9a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-166.9z" fill="#ea580c"><title>512, two regions: Rust, 25 December, 8.5 s</title></path>
 <text class="n" x="427.9" y="241.5" fill="#f8fafc" font-size="12">8.5</text>
 <text class="n" x="1008" y="230.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−14%</text>
-<text x="236" y="279.5" fill="#e2e8f0" font-size="14" text-anchor="end">512, uneven, 15% loss</text>
-<path d="M250 258.0h437.6a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-437.6z" fill="#64748b"><title>512, uneven, 15% loss: Rust, 23 December, 22.1 s</title></path>
-<path d="M250 270.0h341.7a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-341.7z" fill="#0891b2"><title>512, uneven, 15% loss: Blood (io_uring), 17.3 s</title></path>
-<path d="M250 282.0h292.7a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-292.7z" fill="#ea580c"><title>512, uneven, 15% loss: Rust, 25 December, 14.8 s</title></path>
+<text x="236" y="279.5" fill="#e2e8f0" font-size="14" text-anchor="end">512, uneven, 5% loss</text>
+<path d="M250 258.0h437.6a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-437.6z" fill="#64748b"><title>512, uneven, 5% loss: Rust, 23 December, 22.1 s</title></path>
+<path d="M250 270.0h341.7a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-341.7z" fill="#0891b2"><title>512, uneven, 5% loss: Blood (io_uring), 17.3 s</title></path>
+<path d="M250 282.0h292.7a4 4 0 0 1 4 4v2a4 4 0 0 1 -4 4h-292.7z" fill="#ea580c"><title>512, uneven, 5% loss: Rust, 25 December, 14.8 s</title></path>
 <text class="n" x="553.7" y="291.5" fill="#f8fafc" font-size="12">14.8</text>
 <text class="n" x="1008" y="280.0" fill="#f8fafc" font-size="15" font-weight="600" text-anchor="end">−14%</text>
 <text x="236" y="329.5" fill="#e2e8f0" font-size="14" text-anchor="end">512, constant new keys</text>

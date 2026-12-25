@@ -14,7 +14,7 @@ OUT = REPO / "docs/charts/rust-progress-fanout-cpu.svg"
 CASES = [
     ("F1-256v-hetero", "256 viewers"),
     ("F2-512v-2region-hetero", "512, two regions"),
-    ("F4-512v-skew-15pct", "512, uneven, 15% loss"),
+    ("F4-512v-skew-15pct", "512, uneven, 5% loss"),
     ("F5-512v-pq-churn", "512, constant new keys"),
     ("F6-16c-512v-lossy-m2m", "512, 16 sources, loss"),
     ("F3a-1024v-hetero", "1,024 viewers"),

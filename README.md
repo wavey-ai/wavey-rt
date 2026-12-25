@@ -153,7 +153,7 @@ To test multi-core scheduler scalability and work-stealing far beyond 128 stream
 </p>
 
 <p align="center">
-  <img src="docs/charts/fanout-work-stealing-skew.svg" alt="6-engine F4 skewed 15%-loss work-stealing stress breakdown and voluntary context-switch comparison" width="100%" />
+  <img src="docs/charts/fanout-work-stealing-skew.svg" alt="6-engine F4 skewed work-stealing stress breakdown and voluntary context-switch comparison" width="100%" />
 </p>
 
 <p align="center">
@@ -162,9 +162,11 @@ To test multi-core scheduler scalability and work-stealing far beyond 128 stream
 
 ### Key Takeaways & Honest Trade-Offs
 
+> **Corrected on 25 December: these cases lost fewer packets than we first wrote.** The lab was told to drop 3, 5, 10 and 15% of the packets, with a correlation of 25%. Linux `netem` does not keep to the rate when it is given a correlation: it dropped about 0.03, 0.2, 1.7 and 5%. That was the same for every engine, so the comparison between them stands, but for light loss. `15pct` in the name of a case is what was asked for. The tests against SRT, RIST, WebRTC and RTMP did not use a correlation and are not affected. [Measurements](docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/README.md#how-the-lab-lost-packets-and-what-that-did-to-the-figures).
+
 - **Both Blood Engines Beat Both Rust Engines on Aggregate CPU:** Across the sum of all 8 scenario medians (`F1–F6` + `F3a–F3c`), **`blood-uring`** (`101,398 ms`) beat **`rust-mio`** (`110,828 ms`) by **`-8.51%`** and **`rust-tokio`** (`127,018 ms`) by **`-20.17%`** (winning **`8 / 8`** medians). **`blood-pool`** (`107,327 ms`) beat **`rust-tokio`** on **`8 / 8`** scenarios (**`-15.50%`** aggregate, `-2.8%` to `-23.4%`) and beat **`rust-mio`** on **`6 / 8`** scenarios (**`-3.16%`** aggregate), while cutting voluntary context switches **`3.5×–7.0×`** (`56k–74k` vs Rust `166k–397k`).
 - **2,048 Encrypted Viewers Across 2 Continents (`F3c`, `3.29 Gbps`):** **`blood-pool`** posted the lowest median CPU (**`19,754 ms`**, `-10.3%` vs `rust-mio`, `-23.4%` vs `rust-tokio`); **`blood-uring`** delivered **`100.00%` (`0 / 393,216` bad on all 3 reps)** at **`20,067 ms`** (`-8.8%` / `-22.1%`) with the **lowest Peak `VmHWM` RSS (`459.1 MB`** vs `rust-mio` `465.0 MB` and `rust-tokio` `495.6 MB`).
-- **Extreme Skew & Work-Stealing (`F4`, `2.67 Gbps`, 25% viewers @ `3×` bitrate + `15%` loss):** Both static contiguous sharders cracked (`rust-mio`: `94.6%`, `230 ms` p99, `4.39×` skew; `blood-uring`: `91.9%`, `203 ms` p99, `4.86×` skew). **`blood-uring-striped`** took `#1` overall (`12,652 ms`, `100.00%`, `42.8 ms` p99 vs `rust-mio-striped` `13,873 ms` / `56.2 ms`), while dynamic work-stealing **`blood-pool`** held **`100.00%` (`1, 6, 4` bad) across all 3 reps** (`16,872 ms`, `44.0 ms` p99) where **`rust-tokio`** collapsed on rep 2 (`70.6%`, `28,933` bad, `35.2s` CPU).
+- **Extreme Skew & Work-Stealing (`F4`, `2.67 Gbps`, 25% viewers @ `3×` bitrate + `5%` loss):** Both static contiguous sharders cracked (`rust-mio`: `94.6%`, `230 ms` p99, `4.39×` skew; `blood-uring`: `91.9%`, `203 ms` p99, `4.86×` skew). **`blood-uring-striped`** took `#1` overall (`12,652 ms`, `100.00%`, `42.8 ms` p99 vs `rust-mio-striped` `13,873 ms` / `56.2 ms`), while dynamic work-stealing **`blood-pool`** held **`100.00%` (`1, 6, 4` bad) across all 3 reps** (`16,872 ms`, `44.0 ms` p99) where **`rust-tokio`** collapsed on rep 2 (`70.6%`, `28,933` bad, `35.2s` CPU).
 - **Where Rust Still Leads:** `rust-mio` holds lower Peak `VmHWM` RSS from `256v` to `1,536v` (`78.8–409.8 MB` vs `blood-uring` `90.7–410.8 MB`; `blood-pool` trades `+19–200 MB` higher RSS for its `7×` context-switch reduction), `rust-tokio` keeps the flattest thread balance (`1.02–1.06×` skew), and on **`F5` live ML-KEM-768 churn** Rust retained more frames during the 250 ms key-rotation windows (`91.8–92.2%` overall vs Blood `87.1–89.3%`, though `blood-pool`, `rust-mio`, and `rust-tokio` all delivered `0` steady-viewer drops and `blood-pool` led steady jitter at `2.17 ms`).
 
 ### Per-Consumer Added Wait & Latency (`p50 / p95 / p99 / Peak`)
@@ -178,8 +180,8 @@ Each viewer records `(frame_done - send_ts) - min_viewer_delta` ([`fanout_bench.
 | **`blood-uring`** *(8-scenario avg, striped F4)* | `2.01 ms` | `6.22 ms` | `29.94 ms` | `173.2 ms` | `1.12 / 2.65 ms` p50 at 2,048v; lowest F4 striped p99 (`42.8 ms` vs Rust `56.2–58.9 ms`) |
 | **`rust-tokio`** *(8-scenario avg)* | `2.64 ms` | `7.72 ms` | `31.09 ms` | `150.4 ms` | `+0.6–1.4 ms` higher `p50` scheduling wait than Blood/`mio`; tightest clean F5 peak (`5.9–7.0 ms`) |
 | **Clean WAN (`S0` 256v · 0% loss)** | `0.76–1.16 ms` | `1.77–2.22 ms` | `2.25–2.83 ms` | `3.6–8.6 ms` | Pure server + pacing floor (`~51–55 ms` transatlantic E2E; rare `15 ms` spike on `uring` Iter 4) |
-| **2,048v Regional (`F3c` `lon-tx`, 5–10% loss)** | **`0.96–1.43 ms`** *(Tokio `2.32 ms`)* | `2.42–4.18 ms` | `4.45–5.32 ms` | `43.9–48.8 ms` | `~14–15 ms` typical E2E; peak set by 1–2 regional RTT (`~13 ms`) ARQ/FEC recovery |
-| **2,048v Transatlantic (`F3c` `new-aud`, 5–10% loss)** | **`2.27–2.66 ms`** *(Tokio `3.73 ms`)* | `7.05–8.33 ms` | `24.4–42.7 ms` | `195–208 ms` | `~52–56 ms` typical E2E; peak set by 1–2 Atlantic RTT (`~90 ms`) ARQ recovery across all 4 engines |
+| **2,048v Regional (`F3c` `lon-tx`, `0.2–1.7%` loss)** | **`0.96–1.43 ms`** *(Tokio `2.32 ms`)* | `2.42–4.18 ms` | `4.45–5.32 ms` | `43.9–48.8 ms` | `~14–15 ms` typical E2E; peak set by 1–2 regional RTT (`~13 ms`) ARQ/FEC recovery |
+| **2,048v Transatlantic (`F3c` `new-aud`, `0.2–1.7%` loss)** | **`2.27–2.66 ms`** *(Tokio `3.73 ms`)* | `7.05–8.33 ms` | `24.4–42.7 ms` | `195–208 ms` | `~52–56 ms` typical E2E; peak set by 1–2 Atlantic RTT (`~90 ms`) ARQ recovery across all 4 engines |
 | **Live PQ Handshake Join (`F5`, true 1-RTT clock)** | — | — | **`84.3–85.2 ms`** *(`uring` `94.1 ms`)* | `84.4–85.4 ms` *(`uring` `166.4 ms`)* | `~85 ms` Frankfurt–Newark RTT + **`<1 ms`** server `X25519 + ML-KEM-768` encap |
 
 *(Under static contiguous skew collapse on `F4`, peak wait blows up to `588–883 ms`. Isolated single-rep WAN/burst worst outliers across all 102 runs: `721 ms` `rust-mio`, `890 ms` `blood-pool`, `2,048 ms` `rust-tokio`, `2,113 ms` `blood-uring`.)*

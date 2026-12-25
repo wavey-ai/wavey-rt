@@ -251,7 +251,7 @@ def make_chart_cpu(data: dict) -> str:
     sc_meta = [
         ("F1-256v-hetero", "F1 · 256v Hetero Loss", "4c → 256v · 0/5/10% · 833 Mbps", False),
         ("F2-512v-2region-hetero", "F2 · 512v 2-Continent", "8c → 512v · EU+US · 1.64 Gbps", False),
-        ("F4-512v-skew-15pct", "F4 · 512v Skew 15%*", "25% 3× heavy+15% · 2.67 Gbps", True),
+        ("F4-512v-skew-15pct", "F4 · 512v Skew 15%*", "25% 3× heavy+5% loss · 2.67 Gbps", True),
         ("F5-512v-pq-churn", "F5 · 512v PQ Churn", "~7k live ML-KEM-768 hs · 1.56G", False),
         ("F6-16c-512v-lossy-m2m", "F6 · 16c→512v Lossy", "16c (3% in) → 512v · 1.62 Gbps", False),
         ("F3a-1024v-hetero", "F3a · 1,024v Hetero", "8c → 1,024v · EU+US · 3.30 Gbps", False),
@@ -347,7 +347,7 @@ def make_chart_work_stealing(data: dict) -> str:
     s.append(f'<text x="30" y="38" fill="{TEXT}" font-size="19.5" font-weight="800">'
              f'Work-Stealing Under Extreme Skew (F4) &amp; Voluntary Context-Switch Overhead</text>')
     s.append(f'<text x="30" y="58" fill="{SUB}" font-size="11.2">'
-             f'Left: 2.67 Gbps skewed 15%-loss stress (viewers 0..127 @ 3× bitrate + 15% loss, 6 engines) · '
+             f'Left: 2.67 Gbps skewed stress (viewers 0..127 @ 3× bitrate + 5% loss, 6 engines) · '
              f'Right: voluntary context switches across all 8 scenarios (3-rep medians)</text>')
 
     # Left Card: F4 all 6 engines
