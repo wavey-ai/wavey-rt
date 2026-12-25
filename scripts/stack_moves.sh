@@ -4,16 +4,24 @@
 # value can lie across two pages, and at those positions of the caller's stack
 # every message then takes up to twice as long (`gcm.rs`, "What may go to the
 # stack"). No test of the results can notice it. Needs `objdump`; x86-64.
+#
+#   scripts/stack_moves.sh [program]
+#
+# Looks at a program that has the kernels in it, or else at `crypto_bench`,
+# which it builds with the release profile.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-bin=$(cargo build --release -p wavey-rt-core --example crypto_bench --message-format=json 2>/dev/null |
-  sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+bin=${1:-$(cargo build --release -p wavey-rt-core --example crypto_bench --message-format=json 2>/dev/null |
+  sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')}
 objdump -d --no-show-raw-insn -M intel "$bin" | awk '
   /^[0-9a-f]+ <.*>:$/ {
     kernel = $2 ~ /crypto4aead(3x86|10x86_avx512).*4(seal|open)/
     if (kernel) { name = $2; count[name] = 0; entries++ }
+    stack = "\\[rsp"
   }
-  kernel && /(vmovdqu[0-9]*|vmovup[sd]) .*[YZ]MMWORD PTR \[r(sp|bp)/ { count[name]++ }
+  # In any other function `rbp` is a register like the rest.
+  kernel && /mov +rbp,rsp/ { stack = "\\[r(sp|bp)" }
+  kernel && /(vmovdqu[0-9]*|vmovup[sd]) .*[YZ]MMWORD PTR \[/ && $0 ~ stack { count[name]++ }
   END {
     for (name in count) if (count[name]) { bad = 1; print count[name], name }
     print entries + 0, "entry points looked at"

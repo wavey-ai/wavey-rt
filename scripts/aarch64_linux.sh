@@ -1,8 +1,8 @@
 #!/bin/bash
 # Tests the two NEON kernels as they are compiled for AArch64 Linux, in QEMU's
 # user mode on another machine: the quick tests, and above all what is left on
-# the stack, which depends on the target. For a generic CPU and three others,
-# and with full LTO.
+# the stack, which depends on the target and on the build. For a generic CPU and
+# three others, and for the ways to link that `x86_64_builds.sh` also tries.
 #
 #   rustup target add aarch64-unknown-linux-musl
 #   QEMU_AARCH64=/path/to/qemu-aarch64 scripts/aarch64_linux.sh
@@ -35,9 +35,10 @@ residue() { # name, compiler flags
     WAVEY_RT_AEAD=$k run "$1" "$2" --test residue -- --nocapture || return 1
   done
 }
-fat_lto() {
-  export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-  residue "$@"
+profile() { # name, compiler flags, what the release profile has instead of its own
+  local setting
+  for setting in "${@:3}"; do export "CARGO_PROFILE_RELEASE_$setting"; done
+  residue "$1" "$2"
 }
 
 names=() ids=()
@@ -47,7 +48,13 @@ start() { # a function and its arguments, the first of them a name
 start run tests "" --lib -- --nocapture crypto::aead:: \
   --skip every_ --skip soak --skip long_inputs --skip counter_blocks --skip single_bit
 start residue generic ""
-start fat_lto fat-lto ""
+start profile fat "" LTO=fat
+start profile fat-1-unit "" LTO=fat CODEGEN_UNITS=1
+start profile no-lto "" LTO=false
+start profile no-lto-1-unit "" LTO=false CODEGEN_UNITS=1
+start profile opt-2 "" OPT_LEVEL=2
+start profile opt-2-fat-1-unit "" OPT_LEVEL=2 LTO=fat CODEGEN_UNITS=1
+start profile opt-2-no-lto "" OPT_LEVEL=2 LTO=false
 start residue neoverse-n1 -Ctarget-cpu=neoverse-n1
 start residue neoverse-v2 -Ctarget-cpu=neoverse-v2
 start residue apple-m1 -Ctarget-cpu=apple-m1
