@@ -17,14 +17,17 @@
 
 #![cfg(target_os = "linux")]
 
+use std::mem::ManuallyDrop;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::FromRawFd;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use wavey_rt::{Priority, Runtime, SessionConfig};
+use wavey_rt_mio::os::libc;
+use wavey_rt_mio::os::udp::{self, Buffer};
 
 const SESSIONS: usize = 250;
 const LEN: usize = 60_000;
@@ -52,13 +55,13 @@ impl Drop for Qdisc {
 fn limit_send_buffer(addr: SocketAddr, bytes: usize) {
     let mut found = 0;
     for fd in 3..1_024 {
-        // SAFETY: the descriptor is only borrowed for the calls below, by
-        // the only test of this process; one that is not open or not a
-        // socket makes them fail, and nothing closes descriptors meanwhile.
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        let sock = socket2::SockRef::from(&fd);
-        if sock.local_addr().ok().and_then(|a| a.as_socket()) == Some(addr) {
-            sock.set_send_buffer_size(bytes).unwrap();
+        // SAFETY: the descriptor is only borrowed for the calls below (and
+        // not closed), by the only test of this process; one that is not
+        // open or not a socket makes them fail, and nothing closes
+        // descriptors meanwhile.
+        let sock = ManuallyDrop::new(unsafe { UdpSocket::from_raw_fd(fd) });
+        if sock.local_addr().is_ok_and(|a| a == addr) {
+            udp::set_buffer_size(&sock, Buffer::Send, bytes).unwrap();
             found += 1;
         }
     }
@@ -88,23 +91,9 @@ fn a_blocked_socket_does_not_stall_a_broadcast() {
     let _qdisc = Qdisc;
 
     // A sink that cannot drop: what it sees is what the runtime sent.
-    let sock = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )
-    .unwrap();
-    extern "C" {
-        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
-    }
-    let bytes: i32 = 256 * 1024 * 1024;
-    // SAFETY: `bytes` is a live `int` of the length passed, and the
-    // descriptor is open. SOL_SOCKET = 1, SO_RCVBUFFORCE = 33.
-    let forced = unsafe { setsockopt(sock.as_raw_fd(), 1, 33, &bytes, 4) };
-    assert_eq!(forced, 0, "SO_RCVBUFFORCE needs CAP_NET_ADMIN");
-    sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
-        .unwrap();
-    let sock: UdpSocket = sock.into();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp::set_option(&sock, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, 256 * 1024 * 1024)
+        .expect("SO_RCVBUFFORCE needs CAP_NET_ADMIN");
     sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
     let sink = sock.local_addr().unwrap();
 

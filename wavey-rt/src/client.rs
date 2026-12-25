@@ -2,7 +2,7 @@
 //!
 //! Provides ergonomic [`Sender`], [`Listener`], and [`Receiver`] handles built
 //! on [`wavey_rt_mio::Engine`] and [`crate::mesh::FrameReassembler`] with
-//! automatic 1-RTT handshakes, background non-blocking `mio` I/O threads, and
+//! automatic 1-RTT handshakes, background non-blocking I/O threads, and
 //! live [`SessionStats`] snapshots.
 //!
 //! # Threads
@@ -87,7 +87,6 @@ use crate::returns::Returns;
 use crate::stats_cell::StatsCell;
 use crate::tasks::{Admission, TaskGate};
 use crate::wake::WakeGate;
-use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -97,10 +96,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{
-    FecMode, OptimizeFor, Priority, SessionConfig, SessionLimits, SessionStats, SharedPayload,
+    FecMode, FeedbackMode, OptimizeFor, Priority, SessionConfig, SessionLimits, SessionStats,
+    SharedPayload,
 };
 use wavey_rt_mio::{
-    queue, AdmissionLimits, Engine, EngineConfig, HandshakeWorker, SocketTuning, Waiter,
+    queue, AdmissionLimits, Engine, EngineConfig, HandshakeWorker, Poll, SocketTuning, Token,
+    Waiter, Waker,
 };
 
 const WAKE_TOKEN: Token = Token(0);
@@ -133,6 +134,10 @@ pub struct ClientConfig {
     /// How much work and memory the peer may take; the defaults suit every
     /// lane.
     pub session_limits: SessionLimits,
+    /// When a [`Receiver`] reports to the sender (default
+    /// [`FeedbackMode::Steady`]). [`FeedbackMode::OnChange`] saves a sender
+    /// that serves many receivers much of its work.
+    pub feedback: FeedbackMode,
     /// Optional `SO_REUSEPORT` flag for [`Listener::bind`].
     pub reuse_port: bool,
     /// Most completed frames a [`Receiver`] holds for the application
@@ -221,6 +226,7 @@ impl ClientConfig {
             max_reassembly_frames: 128,
             reassembly_reserve_bytes: FrameReassembler::DEFAULT_RESERVE,
             session_limits: SessionLimits::default(),
+            feedback: FeedbackMode::default(),
             reuse_port: false,
             max_queued_frames: 1_024,
             max_queued_bytes: 64 * 1024 * 1024,
@@ -278,6 +284,12 @@ impl ClientConfig {
         self
     }
 
+    /// Sets when receivers report to the sender.
+    pub fn with_feedback(mut self, mode: FeedbackMode) -> Self {
+        self.feedback = mode;
+        self
+    }
+
     /// Enables or disables `SO_REUSEPORT` on [`Listener::bind`].
     pub fn with_reuse_port(mut self, reuse_port: bool) -> Self {
         self.reuse_port = reuse_port;
@@ -327,6 +339,7 @@ impl ClientConfig {
             cfg.fec_mode = mode;
         }
         cfg.limits = self.session_limits;
+        cfg.feedback = self.feedback;
         cfg
     }
 }
@@ -370,7 +383,7 @@ const STATS_INTEREST: Duration = Duration::from_secs(2);
 
 /// Outbound `wavey-rt` contributor client.
 ///
-/// Runs a dedicated non-blocking `mio` I/O thread that handles pacing,
+/// Runs a dedicated non-blocking I/O thread that handles pacing,
 /// sliding-window RLNC FEC, coded ARQ, RTT tracking, and keepalives.
 ///
 /// `Sender` is `Send + Sync`: any number of threads may send through one

@@ -11,8 +11,6 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
-socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 # Without default features, as scripts/run_fanout_lab.py builds fanout_bench:
 # the engines of one run must not differ in their crypto.
@@ -37,12 +35,6 @@ opt-level = 3
 [profile.dev.package.libcrux-ml-kem]
 opt-level = 3
 [profile.dev.package.libcrux-sha3]
-opt-level = 3
-[profile.dev.package.fips204]
-opt-level = 3
-[profile.dev.package.fips205]
-opt-level = 3
-[profile.dev.package.sha2]
 opt-level = 3
 [profile.dev.package.sha3]
 opt-level = 3

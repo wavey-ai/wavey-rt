@@ -107,8 +107,8 @@ fn pair_with(io: IoBackend, cfg: &SessionConfig) -> (Engine, u32, Engine, u32) {
 
 #[test]
 fn turn_needs_an_engine_that_waits_by_itself() {
-    let poll = mio::Poll::new().unwrap();
-    let mut bound = Engine::bind(poll.registry(), mio::Token(0), any(), false).unwrap();
+    let poll = wavey_rt_mio::Poll::new().unwrap();
+    let mut bound = Engine::bind(poll.registry(), wavey_rt_mio::Token(0), any(), false).unwrap();
     let err = bound.turn(Instant::now(), None).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     assert!(bound.waker().is_none(), "its wait belongs to the caller's poll");
@@ -122,10 +122,10 @@ fn io_uring_is_refused_where_it_does_not_exist() {
     let kind = |built: std::io::Result<Engine>| built.err().map(|e| e.kind());
     let unsupported = Some(std::io::ErrorKind::Unsupported);
     assert_eq!(kind(Engine::open(any(), &config(IoBackend::Uring))), unsupported);
-    let poll = mio::Poll::new().unwrap();
+    let poll = wavey_rt_mio::Poll::new().unwrap();
     let cfg = config(IoBackend::Uring);
     assert_eq!(
-        kind(Engine::bind_with(poll.registry(), mio::Token(0), any(), &cfg)),
+        kind(Engine::bind_with(poll.registry(), wavey_rt_mio::Token(0), any(), &cfg)),
         unsupported
     );
 }
@@ -137,8 +137,8 @@ fn auto_is_the_poller() {
         eprintln!("SKIP: WAVEY_RT_ENGINE_IO replaces Auto in this run");
         return;
     }
-    let poll = mio::Poll::new().unwrap();
-    let bound = Engine::bind(poll.registry(), mio::Token(0), any(), false).unwrap();
+    let poll = wavey_rt_mio::Poll::new().unwrap();
+    let bound = Engine::bind(poll.registry(), wavey_rt_mio::Token(0), any(), false).unwrap();
     assert_eq!(bound.io_backend(), IoBackend::Epoll);
     let own = Engine::open(any(), &EngineConfig::default()).unwrap();
     assert_eq!(own.io_backend(), IoBackend::Epoll);
@@ -314,10 +314,10 @@ fn a_ring_in_the_callers_poller_goes_quiet_after_a_long_burst() {
     if !backends().contains(&IoBackend::Uring) {
         return;
     }
-    let mut poll = mio::Poll::new().unwrap();
-    let mut events = mio::Events::with_capacity(8);
+    let mut poll = wavey_rt_mio::Poll::new().unwrap();
+    let mut events = wavey_rt_mio::Events::with_capacity(8);
     let cfg = config(IoBackend::Uring);
-    let mut eng = Engine::bind_with(poll.registry(), mio::Token(0), any(), &cfg).unwrap();
+    let mut eng = Engine::bind_with(poll.registry(), wavey_rt_mio::Token(0), any(), &cfg).unwrap();
     assert_eq!(eng.io_backend(), IoBackend::Uring);
     eng.service(Instant::now()).unwrap();
     let src = std::net::UdpSocket::bind(ANY).unwrap();

@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn this_crate_is_built_like_the_workspace() {
         let (ours, theirs) = (locked(include_str!("../Cargo.lock")), locked(include_str!("../../../Cargo.lock")));
-        assert!(ours.contains_key("wavey-rt-core") && ours.contains_key("aes-gcm") && ours.contains_key("mio"));
+        assert!(ours.contains_key("wavey-rt-core") && ours.contains_key("aes-gcm"));
         for (name, versions) in &ours {
             // (`windows-*`: tokio's own, never compiled for the lab.)
             if let Some(w) = theirs.get(name).filter(|_| !name.starts_with("windows")) {

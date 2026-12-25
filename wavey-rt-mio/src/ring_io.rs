@@ -13,6 +13,7 @@
 //!   for the next datagram, wake or deadline ([`Engine::turn`]).
 
 use super::*;
+use crate::os::libc;
 use crate::uring::{self, Event, Ring, SockId};
 use batch::refusals::{Refusals, GSO_RETRY_US};
 
@@ -987,7 +988,7 @@ impl Engine {
                 } else {
                     Interest::READABLE
                 };
-                registry.reregister(&mut self.sock, self.token, interest)?;
+                registry.reregister(&self.sock, self.token, interest)?;
             }
         }
         Ok(())
@@ -1387,6 +1388,7 @@ mod tests {
     /// CPU time of the calling thread, and how long it was ready to run and
     /// had no core (zero from a kernel that does not count it).
     fn thread_times() -> (Duration, Duration) {
+        use crate::os::libc::lab as libc;
         let mut ran = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,

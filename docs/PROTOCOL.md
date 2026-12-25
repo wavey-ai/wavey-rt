@@ -103,6 +103,9 @@ The receiver sends feedback after 64 packets or at 10 ms intervals during traffi
 It keeps sending between video frames for up to 50 ms after the most recent insertion.
 Outstanding gaps or new data can extend that period.
 A retransmission can restart feedback after an idle interval.
+With `FeedbackMode::OnChange` a receiver acknowledges new packets within 10 ms and reports losses as above, but repeats an unchanged report only after 50 ms and after another 100 ms.
+While no packet is missing, it holds a report back until 5 ms after the first packet that report acknowledges, so that a frame spread over up to 5 ms takes one report.
+The mode is not negotiated. A sender must not rely on a report every 10 ms: it can rely on one within 10 ms of a new packet or a repeated one.
 
 ## 4. Connection setup and encryption
 
@@ -121,8 +124,11 @@ The receiver verifies with the reverse ordering.
 The final fields carry latency, payload limit, capability bits and the sender's connection ID.
 
 Provision matching directional keys through `SessionConfig::crypto` before connecting, or
-establish them via the wire-compatible 3-layer NIST post-quantum `crypto` helpers (shared
-identically across Rust `wavey-rt-core` and pure Blood `wavey-rt-blood`):
+establish them via the wire-compatible 3-layer NIST post-quantum helpers (shared identically
+across Rust and pure Blood `wavey-rt-blood`). The engine's own handshake is layer 1. Layers 2 and 3
+are for programs that carry the signature and the certificate themselves; in Rust they are in
+[`wavey-rt-identity`](../wavey-rt-identity/), a crate outside the workspace, so that the three
+crates do not depend on signature code ([crypto-dependencies.md](crypto-dependencies.md)):
 
 - **Layer 1 — Ephemeral Confidentiality:** Hybrid **X25519 + NIST FIPS 203 ML-KEM-768** + optional
   PSK mixed via `BLAKE3::derive_key("wavey-rt v1 x25519+mlkem768 aes256")` (ClientHello 1,276 B,

@@ -4,10 +4,9 @@
 //! revision: `cargo test --release -p wavey-rt-mio --test hello_reply_cost
 //! -- --ignored --nocapture`.
 
-use mio::{Poll, Token};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveryMode, FecMode, SessionConfig};
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{Engine, Poll, Token};
 
 const ANY: &str = "127.0.0.1:0";
 

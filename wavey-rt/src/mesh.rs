@@ -1,15 +1,14 @@
 //! Transport profiles, frame reassembly and single-upstream packet forwarding.
 
-#[cfg(test)]
-use mio::Events;
-use mio::{Poll, Token};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveredPacket, Priority, SessionConfig, SessionStats, SharedPayload};
-use wavey_rt_mio::{Engine, Waiter};
+#[cfg(test)]
+use wavey_rt_mio::Events;
+use wavey_rt_mio::{Engine, Poll, Token, Waiter};
 
 /// Media transport lane profile for Needletail contributor and inter-mesh hops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

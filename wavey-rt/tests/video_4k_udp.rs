@@ -4,7 +4,6 @@
 //! Run with:
 //! `WAVEY_4K24_TS=/path/to/clip_4k24_150m.ts WAVEY_4K24_IDX=/path/to/clip_4k24_150m.ts.idx cargo test --release -p wavey-rt --test video_4k_udp -- --ignored --nocapture`
 
-use mio::{Events, Poll, Token};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::net::{SocketAddr, UdpSocket};
@@ -16,7 +15,8 @@ use std::time::{Duration, Instant};
 use wavey_rt::client::{ClientConfig, Listener, Sender};
 use wavey_rt::mesh::{FrameReassembler, MediaLane, MeshRelay};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{poll_deadline, Engine};
+use wavey_rt_mio::os::udp::{self, Buffer};
+use wavey_rt_mio::{poll_deadline, Engine, Events, Poll, Token};
 
 struct Rng(u64);
 impl Rng {
@@ -119,27 +119,11 @@ impl UdpProxy {
         a_sock.set_nonblocking(true).unwrap();
         b_sock.set_nonblocking(true).unwrap();
         for s in [&a_sock, &b_sock] {
-            let s2 = socket2::SockRef::from(s);
-            for sz in [
-                16 * 1024 * 1024,
-                8 * 1024 * 1024,
-                6 * 1024 * 1024,
-                4 * 1024 * 1024,
-                2 * 1024 * 1024,
-            ] {
-                if s2.set_recv_buffer_size(sz).is_ok() {
-                    break;
-                }
-            }
-            for sz in [
-                16 * 1024 * 1024,
-                8 * 1024 * 1024,
-                6 * 1024 * 1024,
-                4 * 1024 * 1024,
-                2 * 1024 * 1024,
-            ] {
-                if s2.set_send_buffer_size(sz).is_ok() {
-                    break;
+            for which in [Buffer::Receive, Buffer::Send] {
+                for mib in [16, 8, 6, 4, 2] {
+                    if udp::set_buffer_size(s, which, mib * 1024 * 1024).is_ok() {
+                        break;
+                    }
                 }
             }
         }
@@ -152,13 +136,13 @@ impl UdpProxy {
             .spawn(move || {
                 let mut poll = Poll::new().unwrap();
                 let mut events = Events::with_capacity(16);
-                let mut a_mio = mio::net::UdpSocket::from_std(a_sock);
-                let mut b_mio = mio::net::UdpSocket::from_std(b_sock);
+                let mut a_mio = a_sock;
+                let mut b_mio = b_sock;
                 poll.registry()
-                    .register(&mut a_mio, Token(1), mio::Interest::READABLE)
+                    .register(&mut a_mio, Token(1), wavey_rt_mio::Interest::READABLE)
                     .unwrap();
                 poll.registry()
-                    .register(&mut b_mio, Token(2), mio::Interest::READABLE)
+                    .register(&mut b_mio, Token(2), wavey_rt_mio::Interest::READABLE)
                     .unwrap();
 
                 let owd = Duration::from_micros(rtt_ms * 500);
@@ -174,7 +158,7 @@ impl UdpProxy {
 
                 while !t_stop.load(AtomicOrd::Relaxed) {
                     let now = Instant::now();
-                    // Drain A -> B completely to WouldBlock (mio is edge-triggered!).
+                    // Drain A -> B completely to WouldBlock (the poll is edge-triggered!).
                     while let Ok((n, src)) = a_mio.recv_from(&mut buf) {
                         client_addr = Some(src);
                         let ptype = (buf[0] >> 3) & 7;
@@ -349,7 +333,7 @@ fn run_real_udp_4k_case(
     .unwrap();
     let tx_cid = tx_eng.connect(Instant::now(), proxy_addr, cfg);
 
-    // Separate threads for TX and RX so real kernel UDP + mio scheduling runs concurrently.
+    // Separate threads for TX and RX so real kernel UDP + poll scheduling runs concurrently.
     let stop_rx = Arc::new(AtomicBool::new(false));
     let t_stop_rx = Arc::clone(&stop_rx);
     let total_frames = frames.len();

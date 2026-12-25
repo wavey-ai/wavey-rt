@@ -11,13 +11,11 @@ keywords.workspace = true
 categories.workspace = true
 documentation = "https://docs.rs/wavey-rt-mio"
 readme = "../README.md"
-description = "Non-blocking Mio UDP engine for wavey-rt (batching, multipath, Feistel slab, indexed timers)"
+description = "Non-blocking UDP engine for wavey-rt (batching, multipath, Feistel slab, indexed timers)"
 
 [dependencies]
-mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
-socket2 = { version = "0.6", features = ["all"] }
 wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
+[lints.rust]
+# `wavey_rt_scan` puts every system on the portable poller (src/os/scan.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(wavey_rt_scan)"] }

@@ -11,8 +11,9 @@
 //!   second, each arriving alone), a 2 ms sweep (the `fanout_bench`
 //!   `server-mio` shard loop).
 //!
-//! The epoll side copies the helpers those harnesses use today: `ppoll` on
-//! the epoll fd then `epoll_wait(0)` (`poll_deadline`), `recvmmsg(64)`,
+//! The epoll side copies the helpers those harnesses used at the time:
+//! `ppoll` on the epoll fd then `epoll_wait(0)` (`poll_deadline`, which is
+//! one `epoll_pwait2` since), `recvmmsg(64)`,
 //! `sendmmsg(64)`, `setsockopt(UDP_SEGMENT)` + `send` (wan_bench GSO), and
 //! per-socket `recv` until `EAGAIN` + `sendmsg` with a `UDP_SEGMENT` cmsg
 //! (fanout_bench). Both sides build identical datagrams with identical
@@ -67,6 +68,7 @@ mod linux {
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
+    use wavey_rt_mio::os::libc::lab as libc;
     use wavey_rt_mio::uring::{self, BufferMode, Config, Event, Ring};
 
     const SIZE: usize = 1316;
@@ -157,7 +159,7 @@ mod linux {
             }
         }
 
-        /// Edge-triggered read interest, as mio registers `READABLE`.
+        /// Edge-triggered read interest, as `Registry::register` asks for it.
         fn add(&self, sock: RawFd, token: u64) {
             let mut ev = libc::epoll_event {
                 events: (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32,
@@ -182,10 +184,10 @@ mod linux {
             n.max(0) as usize
         }
 
-        /// `wavey_rt_mio::poll_deadline`: mio rounds waits up to a
-        /// millisecond, so sub-millisecond waits go through `ppoll` on the
-        /// epoll fd, followed by `epoll_wait(0)` to collect the events and
-        /// clear the edge.
+        /// `wavey_rt_mio::poll_deadline` where `epoll_pwait2` is missing:
+        /// `epoll_wait` counts in milliseconds, so sub-millisecond waits go
+        /// through `ppoll` on the epoll fd, followed by `epoll_wait(0)` to
+        /// collect the events and clear the edge.
         fn wait(&mut self, wait: Duration, sc: &mut u64) -> usize {
             if wait.subsec_nanos() % 1_000_000 != 0 {
                 let mut pfd = libc::pollfd {

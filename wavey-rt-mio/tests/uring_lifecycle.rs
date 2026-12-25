@@ -7,11 +7,11 @@
 #![cfg(target_os = "linux")]
 
 use std::net::UdpSocket;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use wavey_rt_mio::os::libc::lab as libc;
 use wavey_rt_mio::uring::{self, BufferMode, Config, Event, Ring};
 
 fn ring_with(cfg: &Config) -> Option<Ring> {
@@ -142,16 +142,12 @@ fn queued_send_never_leaves_on_another_socket() {
     let stop = Arc::new(AtomicBool::new(false));
     let churn = {
         let stop = Arc::clone(&stop);
-        let vfd = v.as_raw_fd();
+        let v = v.try_clone().unwrap();
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                // SAFETY: duplicates a descriptor that outlives this thread
-                // (`v` is dropped after the join) and closes the duplicate.
-                unsafe {
-                    let fd = libc::dup(vfd);
-                    std::hint::spin_loop();
-                    libc::close(fd);
-                }
+                let fd = v.try_clone();
+                std::hint::spin_loop();
+                drop(fd);
             }
         })
     };

@@ -25,22 +25,16 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use mio::{Poll, Token, Waker};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-    use wavey_rt_mio::Waiter;
+    use wavey_rt_mio::os::{libc::lab as libc, thread::CpuSet};
+    use wavey_rt_mio::{Poll, Token, Waiter, Waker};
 
     const STEP: Duration = Duration::from_micros(100);
     const FAR: Duration = Duration::from_millis(2);
 
     fn pin(cpu: usize) {
-        // SAFETY: an all-zero `cpu_set_t` is an empty set; the call gets a
-        // valid one with its size.
-        unsafe {
-            let mut one: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(cpu % libc::CPU_SETSIZE as usize, &mut one);
-            libc::sched_setaffinity(0, std::mem::size_of_val(&one), &one);
-        }
+        let _ = CpuSet::one(cpu).map(|cpu| cpu.apply());
     }
 
     fn cpu_ns() -> u64 {

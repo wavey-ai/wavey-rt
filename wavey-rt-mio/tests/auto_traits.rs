@@ -2,14 +2,16 @@
 //! auto traits on every platform (on Linux the batched socket I/O holds raw
 //! pointers, which once made `Engine` `!Sync` there and `Sync` on macOS).
 
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use wavey_rt_mio::{
-    Engine, EngineConfig, EngineStats, HandshakeWorker, Ready, ShardGroup, ShardMismatch,
-    SocketTuning, WaitStats, Waiter,
+    Engine, EngineConfig, EngineStats, EngineWaker, HandshakeWorker, Ready, ShardGroup,
+    ShardMismatch, SocketTuning, WaitStats, Waiter,
 };
 
 fn send<T: Send>() {}
 fn sync<T: Sync>() {}
 fn send_sync_static<T: Send + Sync + 'static>() {}
+fn unwind_safe<T: UnwindSafe + RefUnwindSafe>() {}
 
 #[test]
 fn public_types_are_send_and_sync_everywhere() {
@@ -18,6 +20,7 @@ fn public_types_are_send_and_sync_everywhere() {
     send_sync_static::<Engine>();
     send_sync_static::<Waiter>();
     send_sync_static::<HandshakeWorker>();
+    send_sync_static::<EngineWaker>();
     send_sync_static::<ShardGroup>();
     send_sync_static::<EngineConfig>();
     send_sync_static::<EngineStats>();
@@ -27,16 +30,23 @@ fn public_types_are_send_and_sync_everywhere() {
     send_sync_static::<WaitStats>();
 }
 
+/// What goes through `catch_unwind` as it is.
+#[test]
+fn wakers_and_groups_are_unwind_safe() {
+    unwind_safe::<EngineWaker>();
+    unwind_safe::<ShardGroup>();
+}
+
 /// The properties in use: an engine built on one thread runs on another,
 /// and one behind a lock is reachable from several.
 #[test]
 fn an_engine_moves_between_threads_and_sits_behind_a_lock() {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
-    let poll = mio::Poll::new().unwrap();
+    let poll = wavey_rt_mio::Poll::new().unwrap();
     let engine = Engine::bind(
         poll.registry(),
-        mio::Token(0),
+        wavey_rt_mio::Token(0),
         "127.0.0.1:0".parse().unwrap(),
         false,
     )
