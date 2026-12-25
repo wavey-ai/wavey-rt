@@ -10,6 +10,7 @@ messages have the details.
 | A session is visited only when its next packet is due (`362d4c6`), and the thread wakes up in time for it (`48425a9`) | One machine, table below | Half the CPU per packet or less with 1,024 sessions, about a third to a half less with 512; packets closer to their time |
 | The first frame of a stream no longer delays the rest (`1951022`); the last batch of a frame leaves when it may (`49580eb`) | Simulator and single cases | Aimed at the later p99 of the lab's point-to-point cases. Not measured there again |
 | Our own cryptography in place of the outside crates (`1424ecc`, `7d1133b`) | One Zen 5 machine | One thread that listens answers 24,886 new sessions a second instead of 11,637. Sealing and opening a datagram takes slightly fewer instructions at every length. Signing a hello takes 0.7 to 1.5% longer |
+| A `Listener` and a `MeshRelay` report on change instead of every 10 ms (`3dc4f7a`, `8c4d93e`, `2cbb18d`) | One Zen 5 machine, virtual links | The server needs 17 to 60% less CPU in nearly every case, with no frame lost because of it. On a mostly idle server the median frame comes 0.1 to 0.35 ms later there; on a real card it was 0.02 to 0.04 ms |
 | The io_uring engine watches its socket and sends feedback in one call (`394172d`, `96fe714`) | Two machines over a network card | Against epoll, receiving: 8% more CPU with 512 sessions (95%: 2 to 15), 27% less with 64 (20 to 32), 12% more with 16 (3 to 23). epoll stays the default |
 
 ## Packets held for a playout time
