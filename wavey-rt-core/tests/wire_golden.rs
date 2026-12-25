@@ -12,6 +12,14 @@
 //! it recovers decides the feedback and everything after it. Before that they
 //! were 0xeffba1f500419869 and 0x994f964d4f24c14c.
 //!
+//! Case 5 ("5% 25M rtt30 lat75 reorder 1.5ms") was recorded again when the
+//! playout clock stopped waiting for the drift tracking to make good a late
+//! first frame (`PlayoutClock::late_start_us`, `tests/late_start.rs`): with
+//! its jitter the first frame starts some 20 us late, its frames now play that
+//! much earlier (mean delay 90,018 us, before 90,024) and the feedback moves
+//! with them. The same packets are delivered. Before that it was
+//! 0x14f7419c843405bd.
+//!
 //! To re-record after an intended protocol change:
 //! `WIRE_GOLDEN_PRINT=1 cargo test --release -p wavey-rt-core --test wire_golden -- --nocapture`
 
@@ -122,7 +130,7 @@ const EXPECTED: &[(u64, u64)] = &[
     (0x1d858bbef37a4d30, 15216), // 5% 80M rtt250 lat625 arq
     (0xa4cae17e746f007c, 30408), // 5% 320M rtt250 lat625 arq
     (0x1adda469b5b1217e, 4752), // 12% burst4 25M rtt100 lat250
-    (0x14f7419c843405bd, 4752), // 5% 25M rtt30 lat75 reorder 1.5ms
+    (0xf83bf2186469eee4, 4752), // 5% 25M rtt30 lat75 reorder 1.5ms
     (0x233100b31162cf36, 4744), // 2% 25M rtt6 lat16 reorder 9ms
     (0x3ad25589fdbaf944, 30426), // 1% 80M rtt100 lat150 outage 30ms
     (0xeeae75f706c19f09, 4741), // 25% 25M rtt30 lat120 fec off

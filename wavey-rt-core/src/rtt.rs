@@ -146,7 +146,11 @@ pub struct PlayoutClock {
     drift_us: i64,
     /// Number of initial `frag_idx == 0` warmup observations used to lock
     /// `base_offset` to the exact symmetric mean OWD (0 serialization bias).
-    warmup_samples: u32,
+    warmup_samples: u8,
+    /// What the frame starts of the warm-up so far say the first one was late
+    /// by (µs, never positive, above -50,000). Folded into `base_offset` by
+    /// the last one.
+    advance_us: i32,
     /// Current 1-second crystal drift sampling window.
     bucket_start_us: u64,
     bucket_min_delta: i64,
@@ -165,6 +169,7 @@ impl PlayoutClock {
             base_offset: 0,
             drift_us: 0,
             warmup_samples: 0,
+            advance_us: 0,
             bucket_start_us: 0,
             bucket_min_delta: i64::MAX,
             bucket_max_delta: i64::MIN,
@@ -239,6 +244,8 @@ impl PlayoutClock {
         // - Symmetric ±jitter (both min < -500 and max > 500): lock `base_offset`
         //   to the unbiased arithmetic mean of the 16 samples so -3σ outliers
         //   never steal playout recovery budget.
+        // - The first frame start was later than others, and they agree: the
+        //   minimum, without waiting for the 16th. See `late_start_us`.
         if self.warmup_samples < 16 && delta.abs() < 50_000 {
             if delta < self.bucket_min_delta {
                 self.bucket_min_delta = delta;
@@ -248,8 +255,12 @@ impl PlayoutClock {
             }
             self.bucket_sum_delta = self.bucket_sum_delta.saturating_add(delta);
             self.warmup_samples += 1;
+            let advance = self.late_start_us();
+            self.advance_us = advance as i32;
             if self.warmup_samples == 16 {
-                if self.bucket_min_delta < -500 || self.bucket_min_delta > 1_000 {
+                if advance < 0 {
+                    self.base_offset += advance;
+                } else if self.bucket_min_delta < -500 || self.bucket_min_delta > 1_000 {
                     // Either symmetric ±jitter (any sample #0 outlier, early or
                     // late) or a draining startup queue spike: the arithmetic
                     // mean of all 16 `frag_idx == 0` arrivals is unbiased under
@@ -258,6 +269,7 @@ impl PlayoutClock {
                     // (which return to `delta == 0` -> `min == 0`) stay at exact OWD.
                     self.base_offset += self.bucket_sum_delta / 16;
                 }
+                self.advance_us = 0;
                 self.bucket_start_us = local_us;
                 self.bucket_min_delta = i64::MAX;
                 self.bucket_max_delta = i64::MIN;
@@ -300,6 +312,41 @@ impl PlayoutClock {
         }
     }
 
+    /// How much earlier than the first frame start said the stream should play,
+    /// judged by the warm-up's samples so far: 0 or a negative number of µs.
+    ///
+    /// `base_offset` is the first frame start's delay, and the drift tracking
+    /// takes only an eighth of an error a second off it. That one delay is
+    /// often a long one: the first frame finds caches cold and memory
+    /// untouched, and of many streams that start together some come last. A
+    /// first frame 0.2 ms late made the first seconds of the stream play
+    /// late, by 0.2 ms at the start: that was all of the p95 and the p99 of
+    /// an 8 s stream.
+    ///
+    /// So the warm-up goes where the drift tracking is heading, at once:
+    ///
+    /// - to the smallest delay, if the later frame starts lie within
+    ///   `JITTER_US` of each other (what the drift tracking calls jitter spans
+    ///   more), but by no more than `CLEAN_US` until there are three of them;
+    /// - nowhere, if they do not: only the mean of all 16 tells then.
+    ///
+    /// Never positive: a stream is not played later on the word of a few
+    /// frames.
+    fn late_start_us(&self) -> i64 {
+        const CLEAN_US: i64 = 500;
+        const JITTER_US: i64 = 2_000;
+        let (min, max) = (self.bucket_min_delta.min(0), self.bucket_max_delta);
+        if min >= -CLEAN_US {
+            min
+        } else if max - min > JITTER_US {
+            0
+        } else if self.warmup_samples > 3 {
+            min
+        } else {
+            -CLEAN_US
+        }
+    }
+
     /// Computes local playout deadline (µs) for sender timestamp `ts32`.
     #[inline]
     pub fn delivery_time_us(&self, ts32: u32) -> i64 {
@@ -315,7 +362,8 @@ impl PlayoutClock {
                 self.wrap_high + ts32 as u64
             }
         };
-        ts64 as i64 + self.base_offset + self.drift_us + self.latency_us as i64
+        let base = self.base_offset + i64::from(self.advance_us);
+        ts64 as i64 + base + self.drift_us + self.latency_us as i64
     }
 
     /// Estimated local origin time (`local_us` when packet was sent + OWD).
