@@ -13,6 +13,14 @@ use super::{Session, FEEDBACK_INTERVAL_US};
 const FIRST_REPEAT_US: u64 = 50_000;
 /// How often a report that has nothing to add is repeated.
 const REPEATS: u8 = 2;
+/// How long after the first packet it acknowledges a report leaves at the
+/// earliest (µs), if it asks for nothing. The rest of a frame that a slower
+/// link has drawn out arrives in that time and needs no report of its own,
+/// and a server that sends to many is done with the frame before the answers
+/// come. No longer than `FEEDBACK_INTERVAL_US`, the time in which a sender
+/// counts on an answer.
+const HOLD_US: u64 = 5_000;
+const _: () = assert!(HOLD_US <= FEEDBACK_INTERVAL_US);
 
 /// When a receiver reports to the sender ([`SessionConfig::feedback`]).
 ///
@@ -56,6 +64,9 @@ pub enum FeedbackMode {
 /// What the newest report said, and how often it has been repeated.
 #[derive(Default)]
 pub(super) struct Reported {
+    /// When the first packet arrived that no report has acknowledged; 0
+    /// while there is none.
+    first_us: u64,
     contig: u32,
     loss_ppm: u32,
     burst_fp8: u16,
@@ -70,7 +81,10 @@ impl Session {
         match self.cfg.feedback {
             FeedbackMode::Steady => self.feedback_due().then_some(self.next_fb_us),
             FeedbackMode::OnChange if !self.rcv_init => None,
-            FeedbackMode::OnChange if self.has_news() => Some(self.next_fb_us),
+            FeedbackMode::OnChange if self.has_holes() => Some(self.next_fb_us),
+            FeedbackMode::OnChange if self.has_news() => {
+                Some(self.next_fb_us.max(self.reported.first_us + HOLD_US))
+            }
             FeedbackMode::OnChange => {
                 let last_us = self.next_fb_us - FEEDBACK_INTERVAL_US;
                 let repeats = self.reported.repeats;
@@ -79,15 +93,22 @@ impl Session {
         }
     }
 
-    /// A report sent now would say something the last one did not, or
-    /// packets are missing.
+    /// Notes that a source packet arrived. Called before `fb_pkts_since`
+    /// counts it.
+    #[inline]
+    pub(super) fn note_arrival(&mut self, now_us: u64) {
+        if self.fb_pkts_since == 0 && self.cfg.feedback != FeedbackMode::Steady {
+            self.reported.first_us = now_us;
+        }
+    }
+
+    /// A report sent now would say something the last one did not.
     #[inline]
     fn has_news(&self) -> bool {
         // Any source packet counts, a duplicate too: with it the sender asks
         // for a report. The rest changes without one, when a repair fills a
         // gap or a gap is given up.
         self.fb_pkts_since != 0
-            || self.has_holes()
             || self.rcv_contig != self.reported.contig
             || self.rcv_loss_ppm != self.reported.loss_ppm
             || self.rcv_burst_fp8 != self.reported.burst_fp8
@@ -106,6 +127,7 @@ impl Session {
             self.reported.repeats.saturating_add(1)
         };
         self.reported = Reported {
+            first_us: 0,
             contig: self.rcv_contig,
             loss_ppm: self.rcv_loss_ppm,
             burst_fp8: self.rcv_burst_fp8,
@@ -120,7 +142,7 @@ mod tests {
     use super::*;
     use crate::wire::Priority;
 
-    /// A receiver that got one packet at 20 ms and reported it.
+    /// A receiver that got one packet at 15 ms and reported it at 20 ms.
     fn reported() -> Session {
         let cfg = SessionConfig {
             feedback: FeedbackMode::OnChange,
@@ -130,10 +152,54 @@ mod tests {
         let mut buf = [0; MAX_DATAGRAM_LEN];
         tx.send_frame(0, 0, Priority::Ref, &[1; 500]).unwrap();
         let (_, n) = tx.poll_transmit(0, &mut buf).unwrap();
-        assert!(rx.on_datagram(20_000, &mut buf[..n]));
+        assert!(rx.on_datagram(15_000, &mut buf[..n]));
+        assert_eq!(rx.report_due_us(), Some(15_000 + HOLD_US));
+        rx.on_timer(19_999);
+        assert_eq!(rx.feedback_sent, 0);
         rx.on_timer(20_000);
         assert_eq!(rx.feedback_sent, 1);
         rx
+    }
+
+    /// The hold counts from the first packet, and never puts a report off
+    /// that is due for longer.
+    #[test]
+    fn a_hold_starts_at_the_first_packet() {
+        for (first_us, due_us) in [
+            (21_000, 30_000),
+            (25_000, 30_000),
+            (28_000, 33_000),
+            (30_000, 35_000),
+            (60_000, 65_000),
+        ] {
+            let mut s = reported();
+            for later_us in [0, 100, 4_000] {
+                s.note_arrival(first_us + later_us);
+                s.fb_pkts_since += 1;
+                assert_eq!(s.report_due_us(), Some(due_us), "first at {first_us}");
+            }
+            assert!(due_us - first_us <= FEEDBACK_INTERVAL_US);
+        }
+    }
+
+    /// While packets are missing nothing is held back.
+    #[test]
+    fn no_hold_with_a_gap() {
+        let cfg = SessionConfig {
+            feedback: FeedbackMode::OnChange,
+            ..SessionConfig::mesh_video(100_000)
+        };
+        let (mut tx, mut rx) = (Session::new(cfg.clone()), Session::new(cfg));
+        let mut buf = [0; MAX_DATAGRAM_LEN];
+        for f in 0..3 {
+            tx.send_frame(0, f, Priority::Ref, &[1; 500]).unwrap();
+            let (_, n) = tx.poll_transmit(0, &mut buf).unwrap();
+            if f != 1 {
+                rx.on_datagram(40_000, &mut buf[..n]);
+            }
+        }
+        assert!(rx.has_holes());
+        assert_eq!(rx.report_due_us(), Some(rx.next_fb_us));
     }
 
     #[test]

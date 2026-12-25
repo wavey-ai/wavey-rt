@@ -16,6 +16,9 @@ type Report = (u64, u32, Vec<(u32, u32)>);
 const MODES: [FeedbackMode; 2] = [FeedbackMode::Steady, FeedbackMode::OnChange];
 /// Every report leaves this long after what it acknowledges, at most.
 const REPORT_US: u64 = 10_000;
+/// And this long after the first packet it acknowledges, at least, when the
+/// receiver reports on change and nothing is missing.
+const HOLD_US: u64 = 5_000;
 
 fn session(feedback: FeedbackMode) -> Session {
     session_with(feedback, FecMode::Off)
@@ -114,13 +117,10 @@ fn one_report_a_frame_and_two_repeats_at_the_end() {
             reports.extend(run(&mut rx, end, end + 5_000_000));
             counts.push(reports.len());
             if mode == FeedbackMode::OnChange {
-                let last_frame = end - interval;
-                let times: Vec<u64> = reports.iter().map(|r| r.0).collect();
-                let tail = &times[times.len() - 3..];
-                assert_eq!(
-                    tail,
-                    [last_frame, last_frame + 50_000, last_frame + 150_000]
-                );
+                let frames = (0..FRAMES).map(|f| 20_000 + u64::from(f) * interval + HOLD_US);
+                let last = end - interval + HOLD_US;
+                let due: Vec<u64> = frames.chain([last + 50_000, last + 150_000]).collect();
+                assert_eq!(reports.iter().map(|r| r.0).collect::<Vec<_>>(), due);
                 assert!(reports[reports.len() - 3..]
                     .iter()
                     .all(|r| r.1 == FRAMES * 4));
@@ -139,6 +139,43 @@ fn one_report_a_frame_and_two_repeats_at_the_end() {
     }
 }
 
+/// Behind a slower link the packets of a frame arrive one by one. A frame
+/// still takes one report, or two if it is spread over more than the hold.
+#[test]
+fn a_frame_that_arrives_in_pieces_takes_one_report() {
+    const FRAMES: u32 = 48;
+    for (at, per_frame) in [
+        ([0, 20, 40, 60], 1),
+        ([0, 1_500, 3_000, 4_500], 1),
+        ([0, 2_000, 4_000, 8_000], 2),
+    ] {
+        for interval in [41_667u64, 33_333, 20_000, 16_667] {
+            let mut rx = session(FeedbackMode::OnChange);
+            let mut reports = Vec::new();
+            let mut arrivals: Vec<(u64, Vec<u8>)> = Vec::new();
+            for (f, frame) in stream(FRAMES, 4).into_iter().enumerate() {
+                let (frame_no, i) = (f as u64 / 4, f % 4);
+                arrivals.push((20_000 + frame_no * interval + at[i], frame));
+            }
+            for (i, (now, d)) in arrivals.iter().enumerate() {
+                assert!(rx.on_datagram(*now, &mut d.clone()));
+                let until = arrivals.get(i + 1).map_or(now + 5_000_000, |a| a.0);
+                reports.extend(run(&mut rx, *now, until));
+            }
+            assert!(reports.iter().all(|r| r.2.is_empty()));
+            assert_eq!(reports.last().unwrap().1, FRAMES * 4);
+            let (n, most) = (reports.len(), FRAMES as usize * per_frame + 2);
+            let what = format!("packets after {at:?} us, a frame every {interval} us");
+            if per_frame == 1 {
+                assert_eq!(n, most, "{what}");
+            } else {
+                // Two frames in quick succession can share one.
+                assert!(n <= most, "{n} reports, {what}");
+            }
+        }
+    }
+}
+
 /// The same datagrams, some lost, some late, some twice, at the same times
 /// for a receiver of each mode.
 #[test]
@@ -149,9 +186,10 @@ fn losses_are_reported_alike_and_packets_acknowledged_in_time() {
         let frames = 40;
         let frags = 1 + (seed % 9) as usize;
         let interval = [2_500, 10_000, 20_000, 41_667, 70_000][(seed % 5) as usize];
+        let spread = [900, 900, 4_000, 9_000][(seed / 5 % 4) as usize];
         let mut arrivals: Vec<(u64, Vec<u8>)> = Vec::new();
         for (i, d) in stream(frames, frags).into_iter().enumerate() {
-            let at = 15_000 + (i / frags) as u64 * interval + rng.next() % 900;
+            let at = 15_000 + (i / frags) as u64 * interval + rng.next() % spread;
             match rng.next() % 100 {
                 0..=4 => arrivals.push((at + 20_000 + rng.next() % 9_000, d)), // sent again
                 5..=6 => {}                                                    // never comes
@@ -234,18 +272,18 @@ fn a_gap_filled_by_a_repair_is_acknowledged_in_time() {
     let fec = FecMode::FixedPpm(400_000);
     let mut tx = session_with(FeedbackMode::Steady, fec);
     let mut rx = session_with(FeedbackMode::OnChange, fec);
-    // The last packet of the frame is lost. The repair comes when nothing
-    // is due any more but the first repeat.
+    // The last packet of the frame is lost. The repair comes when the first
+    // is reported and nothing is due any more but that report's repeat.
     tx.send_frame(0, 0, Priority::Ref, &[7; 2_500]).unwrap();
     let all = sent(&mut tx, 0);
     let is = |d: &Vec<u8>, t| CommonHeader::decode(d).unwrap().pkt_type == t;
     let mut kinds = [PacketType::SourceData, PacketType::CodedRepair]
         .map(|t| all.iter().find(|d| is(d, t)).expect("sent").clone());
     assert!(rx.on_datagram(10_000, &mut kinds[0]));
-    let before = run(&mut rx, 10_000, 13_000);
+    let before = run(&mut rx, 10_000, 16_000);
     assert_eq!(before.last().map(|r| r.1), Some(1));
-    assert!(rx.on_datagram(13_000, &mut kinds[1]));
-    let after = run(&mut rx, 13_000, 13_000 + REPORT_US + 1);
+    assert!(rx.on_datagram(16_000, &mut kinds[1]));
+    let after = run(&mut rx, 16_000, 16_000 + REPORT_US + 1);
     assert_eq!(after.last().map(|r| r.1), Some(2), "{after:?}");
     assert_eq!(rx.stats().pkts_fec_recovered, 1);
 }

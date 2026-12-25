@@ -99,8 +99,8 @@ fn a_viewer_that_reports_on_change_gets_everything() {
             steady_rx.feedback_sent, rx.feedback_sent, steady_tx.pkts_rexmit, tx.pkts_rexmit
         );
         assert_eq!(rx.pkts_dropped, 0);
-        // One for each frame and two at the end. A frame that arrives in two
-        // parts can take a second one.
+        // One for each frame and two at the end. A frame whose packets take
+        // more than 5 ms on a busy machine can need a second one.
         assert!(rx.feedback_sent >= u64::from(FRAMES) / 2, "{rx:?}");
         assert!(
             rx.feedback_sent <= u64::from(FRAMES) * 2 + 2 + tx.pkts_rexmit,
