@@ -62,6 +62,30 @@ mod linux {
     /// trains, and the type of the control message with their segment size.
     const UDP_GRO: libc::c_int = 104;
 
+    /// [`RecvBatch::watch_gro`]: datagrams looked at per verdict, and the
+    /// share of them (one in this many) that must come right after one of
+    /// the same sender and length for trains to pay.
+    ///
+    /// What the kernel needs for a train is exactly such a row. Trains save
+    /// 1,700 to 2,700 instructions per datagram on the way through a network
+    /// device; for datagrams nothing can be made of, `UDP_GRO` costs 300 to
+    /// 500 there (a socket lookup and a pass through the coalescing lists).
+    const WATCH_SAMPLE: usize = 64;
+    const WATCH_SHARE: usize = 4;
+    /// Most calls between two batches looked at.
+    const WATCH_PERIOD: u8 = 32;
+
+    /// True when the kernel knows `UDP_GRO`.
+    fn has_udp_gro(fd: RawFd) -> bool {
+        let mut value: libc::c_int = 0;
+        let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: a live `c_int` and a length that is its size.
+        let rc = unsafe {
+            libc::getsockopt(fd, libc::SOL_UDP, UDP_GRO, (&raw mut value).cast(), &raw mut len)
+        };
+        rc == 0
+    }
+
     /// Sets `UDP_GRO`; false when the kernel does not have it.
     fn set_udp_gro(fd: RawFd, on: bool) -> bool {
         let value = libc::c_int::from(on);
@@ -189,6 +213,15 @@ mod linux {
         /// The last call returned fewer messages than were offered.
         short: bool,
         gro: bool,
+        /// [`watch_gro`](Self::watch_gro) is in force: `watch_in` calls until
+        /// a batch is looked at again, `watch_period` between two of them,
+        /// and the datagrams looked at and found in a row since the last
+        /// verdict.
+        watching: bool,
+        watch_in: u8,
+        watch_period: u8,
+        watched: usize,
+        rows: usize,
         /// Messages offered per call: under [`BATCH`] for `train_calls`
         /// more calls.
         offer: usize,
@@ -272,6 +305,11 @@ mod linux {
                 done: 0,
                 short: false,
                 gro: false,
+                watching: false,
+                watch_in: 1,
+                watch_period: 1,
+                watched: 0,
+                rows: 0,
                 offer: BATCH,
                 train_calls: 0,
                 touched: 0,
@@ -280,23 +318,23 @@ mod linux {
         }
 
         /// Asks the kernel to deliver the trains of `socket` whole
-        /// (`UDP_GRO`, Linux 5.0+). False when it cannot (or while this
-        /// batch still holds datagrams): they then arrive one per message,
-        /// as before the call.
+        /// (`UDP_GRO`, Linux 5.0+). False when it cannot: they then arrive
+        /// one per message, as before the call. The datagrams of the last
+        /// [`fill`](Self::fill) are gone when this is called for the first
+        /// time.
         ///
         /// A socket with GRO on must be read with a batch on which this was
         /// called: elsewhere a train is cut short and lost.
         pub fn enable_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
             let fd = socket.as_raw_fd();
-            if self.wide.is_some() {
+            self.watching = false;
+            if self.plain.is_none() {
                 self.gro = set_udp_gro(fd, true);
                 return self.gro;
             }
-            if self.next < self.got {
-                return false;
-            }
             // Room first, so that no train can arrive without it.
-            let Some(wide) = Mapping::new(BATCH * TRAIN_STRIDE) else {
+            let room = self.wide.take().or_else(|| Mapping::new(BATCH * TRAIN_STRIDE));
+            let Some(wide) = room else {
                 return false;
             };
             if !set_udp_gro(fd, true) {
@@ -329,13 +367,66 @@ mod linux {
             true
         }
 
+        /// [`enable_gro`](Self::enable_gro), but once the datagrams that
+        /// arrive show that it would pay: when enough of them come in rows
+        /// of one sender and one length, which is what a train is made of.
+        /// Many small senders keep the plain receive path, with nothing to
+        /// pay in the kernel's network layer either. False when the kernel
+        /// has no `UDP_GRO`.
+        ///
+        /// For a batch that serves this one socket.
+        pub fn watch_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
+            if self.gro {
+                return true;
+            }
+            self.watching = self.plain.is_some() && has_udp_gro(socket.as_raw_fd());
+            self.watching
+        }
+
+        /// A receive call while watching: looks at the batch before it, now
+        /// and then, and turns GRO on when that is due.
+        #[cold]
+        #[inline(never)]
+        fn watch(&mut self, socket: &mio::net::UdpSocket) {
+            self.watch_in -= 1;
+            if self.watch_in != 0 {
+                return;
+            }
+            self.watch_in = self.watch_period;
+            // SAFETY: the headers and names are this value's own, and all
+            // plain data: the kernel's, or zero where it never wrote.
+            let (msgs, names) = unsafe {
+                let h = self.hdrs.as_ptr();
+                (&(&(*h).msgs)[..self.got], &(&(*h).names)[..self.got])
+            };
+            let row = |i: &usize| {
+                let (a, b) = (&names[i - 1].0, &names[*i].0);
+                msgs[i - 1].msg_len == msgs[*i].msg_len
+                    && (a.sin6_port, a.sin6_flowinfo) == (b.sin6_port, b.sin6_flowinfo)
+                    && a.sin6_addr.s6_addr == b.sin6_addr.s6_addr
+            };
+            self.rows += (1..self.got).filter(row).count();
+            self.watched += self.got;
+            if self.watched < WATCH_SAMPLE {
+                return;
+            }
+            if self.rows * WATCH_SHARE >= self.watched {
+                self.enable_gro(socket);
+            }
+            self.watch_period = (self.watch_period * 2).min(WATCH_PERIOD);
+            self.watched = 0;
+            self.rows = 0;
+        }
+
         /// Turns GRO off for `socket`, if that can be done without losing
         /// anything: a train that is already queued would arrive without
         /// its segment size. So it is done only while the queue is empty;
         /// otherwise nothing changes and the answer is false. Ask again
-        /// when a batch came back with [`drained`](Self::drained).
+        /// when a batch came back with [`drained`](Self::drained). (It
+        /// ends [`watch_gro`](Self::watch_gro) in any case.)
         pub fn try_disable_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
             let fd = socket.as_raw_fd();
+            self.watching = false;
             if !self.gro {
                 return true;
             }
@@ -375,6 +466,12 @@ mod linux {
         pub fn slots(&self) -> (*const u8, usize) {
             let wide = self.wide.as_ref().expect("GRO is on");
             (wide.base.as_ptr(), wide.len)
+        }
+
+        /// True while [`watch_gro`](Self::watch_gro) is looking for a
+        /// reason to turn GRO on.
+        pub fn watching(&self) -> bool {
+            self.watching
         }
 
         /// True while the kernel may hand over trains.
@@ -433,6 +530,9 @@ mod linux {
         /// One `recvmmsg`. The messages of the call before it are done with.
         #[inline]
         fn receive(&mut self, socket: &mio::net::UdpSocket) -> io::Result<()> {
+            if self.watching {
+                self.watch(socket);
+            }
             self.got = 0;
             self.next = 0;
             self.listed = 0;
@@ -1187,10 +1287,19 @@ impl RecvBatch {
     pub fn enable_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
         false
     }
+    pub fn watch_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
+        false
+    }
     pub fn try_disable_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
         true
     }
+    pub fn watching(&self) -> bool {
+        false
+    }
     pub fn gro(&self) -> bool {
+        false
+    }
+    pub fn holds_more(&self) -> bool {
         false
     }
     pub fn has_trains(&self) -> bool {
@@ -2434,6 +2543,8 @@ mod tests {
             // SAFETY: an owned descriptor, given up by `a`.
             let s = unsafe { mio::net::UdpSocket::from_raw_fd(a.into_raw_fd()) };
             let mut rx = Box::new(RecvBatch::new());
+            assert!(!rx.watch_gro(&s));
+            assert!(!rx.watching());
             assert!(!rx.enable_gro(&s));
             assert!(!rx.gro());
             assert!(rx.try_disable_gro(&s));
@@ -2509,6 +2620,42 @@ mod tests {
                 rx.set_control_room(64);
                 let want = train(&p, a, 10, 1000, 1000, 6);
                 check(read(&mut rx, &s, 10), want);
+            }
+        }
+
+        /// Watching: nothing changes for datagrams that stay alone, and
+        /// nothing is lost or mixed up when rows of them turn GRO on.
+        #[test]
+        fn watching_turns_gro_on_between_two_calls() {
+            for ip in ["127.0.0.1", "[::1]"] {
+                let (s, a) = socket(ip);
+                let mut rx = Box::new(RecvBatch::new());
+                assert!(rx.watch_gro(&s));
+                let peers: Vec<_> = (0..30).map(|_| socket(ip).0).collect();
+                // One length but many senders; one sender but many lengths.
+                for i in 0..100 {
+                    let want: Vec<_> = (0..30)
+                        .flat_map(|k| {
+                            let (p, len) = if i % 2 == 0 { (k, 70) } else { (0, 70 + k) };
+                            train(&peers[p], a, 1, len, len, i as u8)
+                        })
+                        .collect();
+                    check(read(&mut rx, &s, 30), want);
+                }
+                assert!(rx.watching() && !rx.gro());
+                // Rows: found within some calls, and trains from then on.
+                let mut calls = 0;
+                while !rx.gro() {
+                    let want = train(&peers[calls % 30], a, 40, 1100, 300, calls as u8);
+                    check(read(&mut rx, &s, 40), want);
+                    calls += 1;
+                    assert!(calls < 200);
+                }
+                assert!(!rx.watching());
+                let before = rx.stats.gro_trains;
+                let want = train(&peers[3], a, 40, 1100, 300, 9);
+                check(read(&mut rx, &s, 40), want);
+                assert_eq!(rx.stats.gro_trains - before, 1);
             }
         }
 

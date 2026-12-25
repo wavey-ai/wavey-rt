@@ -27,7 +27,7 @@ use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -463,14 +463,23 @@ struct ShardSeat {
     inbox: Receiver<ForwardBatch>,
 }
 
+/// Nothing yet: each engine receives as its configuration says.
+const GRO_OPEN: u8 = 0;
+/// One shard sees datagrams the kernel can make trains of. All sockets take
+/// part: the one the kernel asks whether it may build a train is picked by
+/// the sender's address, not by the connection id that steers the datagrams.
+const GRO_ON: u8 = 1;
+/// The kernel built trains across shards. For good.
+const GRO_OFF: u8 = 2;
+
 struct ShardShared {
     local_addr: SocketAddr,
     /// The kernel steers (Linux); otherwise every datagram reaches
     /// whichever socket the OS picks and the engines forward.
     kernel: bool,
-    /// Trains crossed shards: every engine turns `UDP_GRO` off (see
-    /// [`EngineConfig::gro`]).
-    gro_off: AtomicBool,
+    /// What the group decided about `UDP_GRO`: [`GRO_OPEN`], [`GRO_ON`] or
+    /// [`GRO_OFF`]. Every engine follows ([`Engine::follow_gro`]).
+    gro: AtomicU8,
     config: EngineConfig,
     mailboxes: Box<[ShardMailbox]>,
     seats: Mutex<Vec<Option<ShardSeat>>>,
@@ -601,7 +610,7 @@ impl ShardGroup {
         Ok(Self(Arc::new(ShardShared {
             local_addr,
             kernel,
-            gro_off: AtomicBool::new(false),
+            gro: AtomicU8::new(GRO_OPEN),
             config,
             mailboxes: mailboxes.into_boxed_slice(),
             seats: Mutex::new(seats),
@@ -696,16 +705,19 @@ struct ShardLink {
 impl ShardLink {
     /// After a batch with trains in it, before which `strays` was `before`:
     /// if the kernel steers datagrams and still some were for other shards,
-    /// it built trains across shards. Asks the whole group to stop taking
-    /// trains: which of its sockets the kernel consults when it builds one
-    /// is a matter of the sender's address, not of this shard. (Hellos do
-    /// not count, or one burst of joins would end it for everybody.)
+    /// it built trains across shards. Then the whole group stops taking
+    /// trains. (Hellos do not count, or one burst of joins would end it for
+    /// everybody.)
     fn check_trains(&self, before: u64) {
-        if self.strays == before || !self.group.kernel {
-            return;
+        if self.strays != before && self.group.kernel {
+            self.decide_gro(GRO_OFF);
         }
-        if !self.group.gro_off.swap(true, Ordering::Relaxed) {
-            // An idle shard's socket counts as well: wake its engine.
+    }
+
+    /// Settles `UDP_GRO` for the group, unless it is settled as firmly
+    /// already, and wakes every engine: an idle shard's socket counts too.
+    fn decide_gro(&self, state: u8) {
+        if self.group.gro.fetch_max(state, Ordering::Relaxed) < state {
             for mailbox in &self.group.mailboxes {
                 if let Some(waker) = mailbox.waker.get() {
                     let _ = waker.wake();
@@ -963,6 +975,22 @@ const HELLO_EXPIRY_US: u64 = 100_000;
 const _: () = assert!(HELLO_LEN + MLKEM768_EK_LEN <= MAX_DATAGRAM_LEN);
 const _: () = assert!(HELLO_LEN + MLKEM768_CT_LEN <= MAX_DATAGRAM_LEN);
 
+/// When an [`Engine`] sets `UDP_GRO` on its socket ([`EngineConfig::gro`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UdpGro {
+    /// Never.
+    Off,
+    /// Once datagrams arrive that the kernel can make trains of: runs of one
+    /// length from one sender, as media arrives. The option has a price
+    /// for each datagram that stays alone (in the kernel's network layer,
+    /// for traffic through a network device), so a socket that hears many
+    /// small senders keeps it off.
+    #[default]
+    Auto,
+    /// From the start.
+    On,
+}
+
 /// Socket and datapath options for [`Engine::bind_with`].
 ///
 /// Build one with `EngineConfig::default()` and change the fields you need;
@@ -981,19 +1009,20 @@ pub struct EngineConfig {
     /// socket for that minute. A destination that fails for a plain
     /// datagram as well is not counted against GSO.
     pub gso: bool,
-    /// Take trains from the kernel whole (`UDP_GRO`, Linux 5.0+): datagrams
-    /// of one sender that a GSO send or the network card's receive path put
-    /// together cross into the engine in one copy and are taken apart here.
-    /// Every datagram is then handled as if it had come alone, and the
-    /// limits on what one pass reads still count datagrams. Default true;
-    /// ignored where the kernel lacks it.
+    /// Whether to take trains from the kernel whole (`UDP_GRO`, Linux 5.0+):
+    /// datagrams of one sender that a GSO send or the network card's receive
+    /// path put together cross into the engine in one copy and are taken
+    /// apart here. Every datagram is then handled as if it had come alone,
+    /// and the limits on what one pass reads still count datagrams. Ignored
+    /// where the kernel lacks it. See [`UdpGro`].
     ///
-    /// In a [`ShardGroup`] that the kernel steers, trains the kernel builds
-    /// from datagrams for different shards (one peer socket with sessions
-    /// on several of them, through a network card) would arrive at one
-    /// shard and take the detour through its forwarding. The first such
-    /// train turns this off for the whole group, for good.
-    pub gro: bool,
+    /// In a [`ShardGroup`] one shard that turns it on turns it on for all.
+    /// Where the kernel steers the group's datagrams, trains it builds from
+    /// datagrams for different shards (one peer socket with sessions on
+    /// several of them, through a network card) arrive at one shard and
+    /// take the detour through its forwarding. The first such train turns
+    /// GRO off for the whole group, for good.
+    pub gro: UdpGro,
     /// Most new sessions a listener sets up per [`Engine::service`] call.
     /// Further ClientHellos wait in a bounded queue and are taken up on the
     /// following turns, after that turn's media. Default 8; `u32::MAX`
@@ -1059,7 +1088,7 @@ impl Default for EngineConfig {
         Self {
             reuse_port: false,
             gso: true,
-            gro: true,
+            gro: UdpGro::Auto,
             handshakes_per_turn: 8,
             handshake_budget_us: 250,
             handshake_queue: 1_024,
@@ -1301,9 +1330,11 @@ impl Engine {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         sender.set_gso(config.gso && batch::Sender::probe_gso(&sock));
         let mut rx_batch = Box::new(batch::RecvBatch::new());
-        if config.gro {
-            rx_batch.enable_gro(&sock);
-        }
+        match config.gro {
+            UdpGro::Off => false,
+            UdpGro::Auto => rx_batch.watch_gro(&sock),
+            UdpGro::On => rx_batch.enable_gro(&sock),
+        };
 
         Ok(Self {
             epoch: Instant::now(),
@@ -2688,8 +2719,12 @@ impl Engine {
         // A socket error must not cost the other sessions this pass: it is
         // returned once timers and sends are done.
         let mut failed = None;
-        if self.rx_ready || !self.rx_gated || self.gro_must_end() {
+        let shard = self.shard.is_some();
+        if (shard && self.follow_gro()) || self.rx_ready || !self.rx_gated {
             failed = self.drain_rx(now_us).err();
+            if shard {
+                self.follow_gro();
+            }
         }
         if self.shard.is_some() {
             self.drain_shard_inbox(now_us);
@@ -2730,10 +2765,22 @@ impl Engine {
         pass_result(failed, &mut self.send_error)
     }
 
-    /// The shard group gave up `UDP_GRO` and this socket still has it.
-    fn gro_must_end(&self) -> bool {
-        self.shard.as_ref().is_some_and(|l| l.group.gro_off.load(Ordering::Relaxed))
-            && self.rx_batch.as_ref().is_some_and(|rx| rx.gro())
+    /// Brings this shard's socket in line with what its group decided about
+    /// `UDP_GRO`, or tells the group what this shard found. True when the
+    /// socket must be read first: GRO goes off only while nothing is queued.
+    fn follow_gro(&mut self) -> bool {
+        let (Some(link), Some(rx)) = (self.shard.as_ref(), self.rx_batch.as_mut()) else {
+            return false;
+        };
+        match link.group.gro.load(Ordering::Relaxed) {
+            GRO_OFF => return !rx.try_disable_gro(&self.sock),
+            GRO_ON if rx.watching() => {
+                rx.enable_gro(&self.sock);
+            }
+            GRO_OPEN if rx.gro() => link.decide_gro(GRO_ON),
+            _ => {}
+        }
+        false
     }
 
     /// One receive call per readable burst: it is repeated only while the
@@ -2783,12 +2830,6 @@ impl Engine {
         self.rx_ready = !drained;
         self.read_again = !drained && res.is_ok();
         self.rx_batch = Some(rx);
-        if self.gro_must_end() {
-            // Refused while datagrams are queued: the next pass tries again.
-            if let Some(rx) = self.rx_batch.as_mut() {
-                rx.try_disable_gro(&self.sock);
-            }
-        }
         if let Some(link) = self.shard.as_mut() {
             if link.dirty {
                 link.post_all();

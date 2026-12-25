@@ -15,7 +15,7 @@ use mio::{Events, Poll, Token};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{poll_deadline, Engine, EngineConfig, Waiter};
+use wavey_rt_mio::{poll_deadline, Engine, EngineConfig, UdpGro, Waiter};
 
 #[derive(Clone, Copy, Default)]
 struct Usage {
@@ -87,7 +87,12 @@ fn session_cfg(args: &Args) -> SessionConfig {
 fn engine_cfg(args: &Args) -> EngineConfig {
     let mut cfg = EngineConfig::default();
     cfg.gso = args.get("gso", 1u8) != 0;
-    cfg.gro = args.get("gro", 1u8) != 0;
+    // 0: off, 1: when it pays (the default), 2: always.
+    cfg.gro = match args.get("gro", 1u8) {
+        0 => UdpGro::Off,
+        1 => UdpGro::Auto,
+        _ => UdpGro::On,
+    };
     cfg
 }
 

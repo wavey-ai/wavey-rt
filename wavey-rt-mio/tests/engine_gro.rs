@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, ShardGroup};
+use wavey_rt_mio::{Engine, EngineConfig, ShardGroup, UdpGro};
 
 fn session_cfg() -> SessionConfig {
     SessionConfig {
@@ -20,7 +20,7 @@ fn session_cfg() -> SessionConfig {
     }
 }
 
-fn cfg(gro: bool) -> EngineConfig {
+fn cfg(gro: UdpGro) -> EngineConfig {
     let mut c = EngineConfig::default();
     c.gro = gro;
     c
@@ -62,12 +62,12 @@ fn stray(conn_id: u32, len: usize) -> Vec<u8> {
 #[test]
 fn media_is_the_same_with_and_without_gro() {
     for ip in ["127.0.0.1", "[::1]"] {
-        for gro in [true, false] {
+        for gro in [UdpGro::On, UdpGro::Auto, UdpGro::Off] {
             let mut poll = Poll::new().unwrap();
             let mut events = Events::with_capacity(16);
             let mut a = Engine::bind_with(poll.registry(), Token(1), any(ip), &cfg(gro)).unwrap();
             let mut b = Engine::bind_with(poll.registry(), Token(2), any(ip), &cfg(gro)).unwrap();
-            assert_eq!(a.io_stats().gro_active, gro);
+            assert_eq!(a.io_stats().gro_active, gro == UdpGro::On);
             b.set_listen_config(session_cfg());
             let id_a = a.connect(Instant::now(), b.local_addr(), session_cfg());
             let mut id_b = None;
@@ -87,7 +87,7 @@ fn media_is_the_same_with_and_without_gro() {
             let mut fid = 0;
             let deadline = Instant::now() + Duration::from_secs(10);
             while got < want {
-                assert!(Instant::now() < deadline, "{got} of {want} bytes, gro {gro}");
+                assert!(Instant::now() < deadline, "{got} of {want} bytes, gro {gro:?}");
                 let now = Instant::now();
                 if fid < 20 {
                     a.send_frame(now, id_a, fid, Priority::Ref, &frame).unwrap();
@@ -110,17 +110,58 @@ fn media_is_the_same_with_and_without_gro() {
             for (e, from) in [(&a, &b), (&b, &a)] {
                 let st = e.io_stats();
                 assert!(st.recv_packets <= from.io_stats().send_packets, "{st:?}");
-                assert_eq!(st.gro_active, gro);
-                if gro {
-                    assert!(st.gro_trains > 20, "{st:?}");
+                if gro == UdpGro::Off {
+                    assert_eq!((st.gro_active, st.gro_trains, st.gro_segments), (false, 0, 0));
+                    continue;
+                }
+                // `Auto` sees the frames' fragments and turns it on too.
+                assert!(st.gro_active, "{gro:?} {st:?}");
+                assert!(st.gro_trains > 10, "{gro:?} {st:?}");
+                assert!(st.gro_segments >= 2 * st.gro_trains, "{gro:?} {st:?}");
+                if gro == UdpGro::On {
                     assert!(st.gro_segments * 2 > st.recv_packets, "{st:?}");
-                    assert!(st.gro_segments >= 2 * st.gro_trains, "{st:?}");
-                } else {
-                    assert_eq!((st.gro_trains, st.gro_segments), (0, 0));
                 }
             }
         }
     }
+}
+
+/// `Auto` leaves the option off for many senders of single datagrams, also
+/// when their datagrams have one length, and for one sender whose datagrams
+/// all differ.
+#[test]
+fn auto_does_not_pay_for_datagrams_that_stay_alone() {
+    let poll = Poll::new().unwrap();
+    let mut e = Engine::bind_with(poll.registry(), Token(1), any("127.0.0.1"), &cfg(UdpGro::Auto)).unwrap();
+    let many: Vec<_> = (0..100).map(|_| UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+    let mut sent = 0;
+    for round in 0..40 {
+        for (i, s) in many.iter().enumerate() {
+            if round % 2 == 0 {
+                s.send_to(&stray(0x1234_5678, 90), e.local_addr()).unwrap();
+            } else {
+                many[0].send_to(&stray(0x1234_5678, 90 + i), e.local_addr()).unwrap();
+            }
+            sent += 1;
+        }
+        while e.io_stats().recv_packets < sent {
+            e.service(Instant::now()).unwrap();
+        }
+    }
+    assert!(!e.io_stats().gro_active);
+    // The same senders in rows: now it pays.
+    for _ in 0..40 {
+        for s in many.iter().take(10) {
+            for _ in 0..10 {
+                s.send_to(&stray(0x1234_5678, 90), e.local_addr()).unwrap();
+                sent += 1;
+            }
+        }
+        while e.io_stats().recv_packets < sent {
+            e.service(Instant::now()).unwrap();
+        }
+    }
+    assert!(e.io_stats().gro_active);
 }
 
 /// A pass reads its 2,048 datagrams, not 2,048 trains, asks to be called
@@ -128,7 +169,7 @@ fn media_is_the_same_with_and_without_gro() {
 #[test]
 fn the_limit_of_a_pass_counts_datagrams() {
     let poll = Poll::new().unwrap();
-    let mut e = Engine::bind_with(poll.registry(), Token(1), any("127.0.0.1"), &cfg(true)).unwrap();
+    let mut e = Engine::bind_with(poll.registry(), Token(1), any("127.0.0.1"), &cfg(UdpGro::On)).unwrap();
     if e.socket_tuning().recv_buffer < 4 << 20 {
         println!("skipped: the receive buffer is too small for 6,000 datagrams");
         return;
@@ -223,7 +264,7 @@ impl Shards {
 /// it lands on that connection's shard, whole.
 #[test]
 fn a_train_reaches_the_shard_of_its_connection() {
-    let mut s = shards(4, &cfg(true));
+    let mut s = shards(4, &cfg(UdpGro::On));
     assert!(s.group.kernel_steering());
     let src = UdpSocket::bind("127.0.0.1:0").unwrap();
     for id in 40..56u32 {
@@ -246,7 +287,7 @@ fn a_train_reaches_the_shard_of_its_connection() {
 /// steers datagram by datagram again.
 #[test]
 fn a_train_across_shards_is_forwarded_once_and_ends_gro_for_the_group() {
-    let mut s = shards(4, &cfg(true));
+    let mut s = shards(4, &cfg(UdpGro::On));
     let src = UdpSocket::bind("127.0.0.1:0").unwrap();
     let dst = s.group.local_addr();
     let mixed: Vec<_> = (0..40).map(|i| stray(100 + i % 2, 200)).collect();
@@ -268,11 +309,30 @@ fn a_train_across_shards_is_forwarded_once_and_ends_gro_for_the_group() {
     assert_eq!(s.sum(|x| x.shard_forwarded), forwarded);
 }
 
+/// One shard finds that trains would pay: the group's other sockets take
+/// them too, idle ones included.
+#[test]
+fn a_shard_that_turns_gro_on_does_so_for_its_group() {
+    let mut s = shards(4, &cfg(UdpGro::Auto));
+    let src = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let train: Vec<_> = (0..40).map(|_| stray(102, 200)).collect();
+    for _ in 0..4 {
+        send_train(&src, s.group.local_addr(), &train);
+        s.run(40);
+    }
+    for (i, e) in s.engines.iter().enumerate() {
+        assert!(e.io_stats().gro_active, "shard {i}");
+    }
+    let st = s.engines[2].io_stats();
+    assert!(st.gro_trains > 0 && st.gro_trains < 4, "{st:?}");
+    assert_eq!(st.recv_packets, 160);
+}
+
 /// Without kernel steering the engines forward anyway: trains are no worse
 /// there than single datagrams, and stay.
 #[test]
 fn forwarding_groups_keep_gro() {
-    let mut c = cfg(true);
+    let mut c = cfg(UdpGro::On);
     c.shard_kernel_steering = false;
     let mut s = shards(3, &c);
     let src = UdpSocket::bind("127.0.0.1:0").unwrap();
