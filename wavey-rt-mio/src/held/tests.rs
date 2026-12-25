@@ -1155,15 +1155,18 @@ fn a_session_that_sends_waits_on() {
     let (mut side, mut peers) = rig(2, 20_000);
     for p in &mut peers {
         side.arrive(11_000, &p.packet(10_000));
-        side.arrive(11_000, &p.packet(10_500));
     }
-    side.pass(11_000);
+    for p in &mut peers {
+        side.arrive(11_500, &p.packet(10_500));
+    }
+    side.pass(11_500);
     let sent = side
         .eng
-        .send_unit(side.at(11_100), ID, 0, 0, 1, Priority::Ref, &[1; 20]);
+        .send_unit(side.at(11_600), ID, 0, 0, 1, Priority::Ref, &[1; 20]);
     assert!(sent.is_some());
-    assert_eq!(side.eng.next_timeout(side.at(11_100)), Some(Duration::ZERO));
-    side.check_waits(11_100, ID);
+    assert_eq!(side.eng.next_timeout(side.at(11_600)), Some(Duration::ZERO));
+    side.check_waits(11_600, ID);
+    assert!(side.take(30_999, 64).is_empty());
     assert_eq!(side.take(31_000, 64).len(), 2);
     side.pass(31_000);
     side.check_waits(31_000, ID);

@@ -12,6 +12,16 @@ fn any() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
+/// For the end of a test that has closed thousands of sockets. A Mac cleans
+/// up after them for some seconds, and loses datagrams on loopback meanwhile:
+/// every one for 0.3 s, also those of other programs, when others send much.
+/// The test program that runs next would fail.
+fn let_the_system_clean_up() {
+    if cfg!(target_vendor = "apple") {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+}
+
 /// Strangers' sockets on ports of their own, open to sharing.
 fn strangers(n: usize) -> (Vec<UdpSocket>, HashSet<u16>) {
     let mut sockets = Vec::new();
@@ -41,6 +51,7 @@ fn a_shard_group_on_port_0_gets_a_port_of_its_own() {
         shared += usize::from(ports.contains(&group.local_addr().port()));
     }
     assert_eq!(shared, 0, "of {BINDS} groups shared a stranger's port");
+    let_the_system_clean_up();
 }
 
 #[test]
@@ -57,6 +68,7 @@ fn an_engine_that_allows_sharing_gets_a_port_of_its_own_on_port_0() {
         assert_eq!(second.local_addr(), addr);
     }
     assert_eq!(shared, 0, "of {BINDS} engines shared a stranger's port");
+    let_the_system_clean_up();
 }
 
 /// The kernel steers, or trivially cannot missteer, whatever the count:
