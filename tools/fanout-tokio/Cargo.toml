@@ -24,7 +24,7 @@ wavey-rt-mio = { path = "../../wavey-rt-mio", default-features = false }
 # The profiles of the workspace, so the engines are built alike.
 [profile.release]
 debug = 1
-lto = "thin"
+lto = "fat"
 
 [profile.dev.package.aes]
 opt-level = 3

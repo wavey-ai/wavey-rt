@@ -17,41 +17,42 @@ oldest=$(sed -n 's/^rust-version = "\(.*\)"/\1.0/p' Cargo.toml)
 export WAVEY_RT_RESIDUE_LONG=1
 
 # Name, compiler, compiler flags, and what the release profile has instead of
-# its own `lto = "thin"` and Cargo's `opt-level` 3 and 16 codegen units. With
+# its own `lto = "fat"` and Cargo's `opt-level` 3 and 16 codegen units. With
 # `lto = false` Cargo still does thin LTO among the units of one crate, so with
 # one unit there is none at all.
 #
-# Not here, because it does leave something: `opt-level` 1 and "s", and
-# `lto = "off"` with more than one unit.
+# Not here, because it does leave something: `opt-level` 1 and "s",
+# `lto = "off"` with more than one unit, and a profile (`-Cprofile-use`) without
+# `-Cllvm-args=-disable-preinline`. `pgo.sh` looks at the build with a profile.
 #
 # On a Zen 3 `native` fails in `stack_moves.sh`: the AVX-512 open, which that CPU
 # cannot run, then has one move of 64 bytes of received ciphertext.
 builds="
-thin                $here
-thin-1-unit         $here    -                           CODEGEN_UNITS=1
+thin                $here    -                           LTO=thin
+thin-1-unit         $here    -                           LTO=thin  CODEGEN_UNITS=1
 fat                 $here    -                           LTO=fat
 fat-1-unit          $here    -                           LTO=fat   CODEGEN_UNITS=1
 no-lto              $here    -                           LTO=false
 no-lto-1-unit       $here    -                           LTO=false CODEGEN_UNITS=1
-frame-pointers      $here    -Cforce-frame-pointers=yes
+frame-pointers      $here    -Cforce-frame-pointers=yes  LTO=thin
 frame-pointers-fat  $here    -Cforce-frame-pointers=yes  LTO=fat
-v3                  $here    -Ctarget-cpu=x86-64-v3
+v3                  $here    -Ctarget-cpu=x86-64-v3      LTO=thin
 v3-fat              $here    -Ctarget-cpu=x86-64-v3      LTO=fat
-native              $here    -Ctarget-cpu=native
+native              $here    -Ctarget-cpu=native         LTO=thin
 native-fat          $here    -Ctarget-cpu=native         LTO=fat
-overflow-checks     $here    -                           OVERFLOW_CHECKS=true
-opt-2               $here    -                           OPT_LEVEL=2
+overflow-checks     $here    -                           LTO=thin  OVERFLOW_CHECKS=true
+opt-2               $here    -                           LTO=thin  OPT_LEVEL=2
 opt-2-fat-1-unit    $here    -                           OPT_LEVEL=2 LTO=fat CODEGEN_UNITS=1
 opt-2-no-lto        $here    -                           OPT_LEVEL=2 LTO=false
-oldest              $oldest
-oldest-1-unit       $oldest  -                           CODEGEN_UNITS=1
+oldest              $oldest  -                           LTO=thin
+oldest-1-unit       $oldest  -                           LTO=thin  CODEGEN_UNITS=1
 oldest-fat          $oldest  -                           LTO=fat
 oldest-fat-1-unit   $oldest  -                           LTO=fat   CODEGEN_UNITS=1
 oldest-no-lto       $oldest  -                           LTO=false
 oldest-no-lto-1     $oldest  -                           LTO=false CODEGEN_UNITS=1
 oldest-no-lto-1-v3  $oldest  -Ctarget-cpu=x86-64-v3      LTO=false CODEGEN_UNITS=1
-oldest-native       $oldest  -Ctarget-cpu=native
-oldest-opt-2        $oldest  -                           OPT_LEVEL=2
+oldest-native       $oldest  -Ctarget-cpu=native         LTO=thin
+oldest-opt-2        $oldest  -                           LTO=thin  OPT_LEVEL=2
 "
 
 look() { # name, compiler, flags or `-`, settings of the profile
