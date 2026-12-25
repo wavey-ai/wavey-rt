@@ -76,6 +76,20 @@ impl SharedPayload {
         Self::from_vec(bytes.to_vec())
     }
 
+    /// Makes this the handle to `bytes`, without another allocation for the
+    /// handle, and frees the bytes it had. Only when there are no clones of
+    /// it; `bytes` come back otherwise.
+    #[inline]
+    pub fn replace(&mut self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
+        match Arc::get_mut(&mut self.inner) {
+            Some(inner) => {
+                *inner = PayloadBytes::Owned(bytes);
+                Ok(())
+            }
+            None => Err(bytes),
+        }
+    }
+
     /// The payload bytes.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
@@ -184,6 +198,19 @@ mod tests {
         assert_eq!(SharedPayload::from(boxed).len(), 10);
         assert!(SharedPayload::from(&[][..]).is_empty());
         assert_eq!(SharedPayload::copy_from_slice(b"abc").as_ref(), b"abc");
+    }
+
+    #[test]
+    fn only_the_sole_handle_takes_other_bytes() {
+        let arc: Arc<[u8]> = Arc::from(&[9u8, 8, 7][..]);
+        let mut p = SharedPayload::from_arc(arc.clone());
+        let session = p.clone();
+        assert_eq!(p.replace(vec![1, 2]), Err(vec![1, 2]));
+        assert_eq!(session.as_slice(), [9, 8, 7]);
+        drop(session);
+        assert_eq!(p.replace(vec![1, 2]), Ok(()));
+        assert_eq!(p.as_slice(), [1, 2]);
+        assert_eq!(Arc::strong_count(&arc), 1, "the old bytes are freed");
     }
 
     #[test]

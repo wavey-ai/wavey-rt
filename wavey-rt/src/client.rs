@@ -18,7 +18,8 @@
 //!   later send frees it.
 //! * A received frame is copied once, by the thread that takes it from its
 //!   [`Receiver`], into memory of its own ([`Receiver::recycle`] saves the
-//!   allocation). The buffer it was assembled in goes back to the I/O thread.
+//!   allocation, [`Receiver::recv_frame_with`] the copy as well). The buffer
+//!   it was assembled in goes back to the I/O thread.
 //! * Completed frames wait for the application in a **bounded** queue per
 //!   [`Receiver`] ([`ClientConfig::max_queued_frames`] and
 //!   [`ClientConfig::max_queued_bytes`]). When a consumer falls that far
@@ -476,13 +477,10 @@ impl Sender {
 
     /// A frame for the queue, however many attempts it takes to get it in.
     fn message(&self, frame_id: u32, priority: Priority, payload: Vec<u8>) -> SendMsg {
-        let bytes = payload.capacity();
-        let payload = SharedPayload::from_vec(payload);
-        self.lent.keep(&payload, bytes);
         SendMsg {
             frame_id,
             priority,
-            payload,
+            payload: self.lent.share(payload),
         }
     }
 
@@ -833,6 +831,10 @@ fn listener_closed() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed")
 }
 
+/// Buffers that have come back from readers stay for this long after the
+/// last frame, then the I/O thread frees them.
+const BUFFERS_KEPT: Duration = Duration::from_millis(100);
+
 /// Most buffers a [`Receiver`] keeps for reuse.
 const SPARE_BUFFERS: usize = 8;
 
@@ -927,6 +929,31 @@ impl Receiver {
     /// Non-blocking poll for the next complete frame.
     pub fn try_recv_frame(&self) -> Option<ReassembledObject> {
         self.stream.frames.try_pop().map(|f| self.take(f))
+    }
+
+    /// Lets `read` have the next frame where it was assembled, instead of
+    /// copying it out as the other methods do: for large frames that are
+    /// only looked at, decoded or written elsewhere. Waits up to `timeout`
+    /// (`Duration::MAX`: without limit); `Ok(None)` when no frame came.
+    ///
+    /// Nobody waits for `read`, however long it takes.
+    pub fn recv_frame_with<R>(
+        &self,
+        timeout: Duration,
+        read: impl FnOnce(&ReassembledObject) -> R,
+    ) -> io::Result<Option<R>> {
+        /// Gives the buffer back, also when `read` panics.
+        struct Lease<'a>(ReassembledObject, &'a ListenerShared);
+        impl Drop for Lease<'_> {
+            fn drop(&mut self) {
+                self.1.give_back(std::mem::take(&mut self.0.payload));
+            }
+        }
+        match self.stream.frames.pop_wait(Some(timeout)) {
+            Ok(frame) => Ok(Some(read(&Lease(frame, &self.listener).0))),
+            Err(Empty::Timeout) => Ok(None),
+            Err(Empty::Closed) => Err(listener_closed()),
+        }
     }
 
     /// Moves a frame out of the memory of the I/O thread, which must stay
@@ -1339,13 +1366,12 @@ fn listener_loop(
     // Slots whose peer has frames left over from an earlier pass.
     let mut late: Vec<usize> = Vec::new();
     let mut evicted: Vec<ReassembledObject> = Vec::new();
+    let mut last_frame = Instant::now();
     // Of closed sessions, until their receivers have let go of them.
     let mut leaving: Vec<Arc<Stream>> = Vec::new();
 
     while !shared.stop.load(Ordering::Acquire) {
         let now = Instant::now();
-        // Freed before this pass allocates, so that it finds them.
-        free_returned(&mut returned);
         if !leaving.is_empty() {
             leaving.retain(|stream| Arc::strong_count(stream) != 1);
         }
@@ -1412,6 +1438,7 @@ fn listener_loop(
 
         // One map lookup per run of packets from a session, not per packet.
         let (mut run_id, mut run_at) = (0u32, usize::MAX);
+        let mut delivered = false;
         while engine.drain_ready(now, 64, usize::MAX, |cid, meta, data| {
             if cid != run_id {
                 run_id = cid;
@@ -1421,6 +1448,11 @@ fn listener_loop(
                 return;
             };
             if let Some(obj) = peer.reassembler.push(meta, data) {
+                delivered = true;
+                // One buffer goes, one that has come back takes its place.
+                if let Some(buffer) = returned.try_recv() {
+                    peer.reassembler.recycle(buffer);
+                }
                 let was_late = !peer.late.is_empty();
                 if peer.deliver(obj, limits.frames, &mut evicted) && !was_late {
                     late.push(run_at);
@@ -1428,6 +1460,16 @@ fn listener_loop(
             }
         }) != 0
         {}
+        if delivered {
+            last_frame = now;
+        } else if now.saturating_duration_since(last_frame) >= BUFFERS_KEPT {
+            // (At most as many as there are places.)
+            for _ in 0..returned.capacity() {
+                if returned.try_recv().is_none() {
+                    break;
+                }
+            }
+        }
 
         if shared.abandoned.swap(false, Ordering::SeqCst) {
             for at in 0..peers.slots.len() {
@@ -1514,15 +1556,6 @@ fn listener_loop(
     }
 }
 
-/// Frees the buffers that readers have returned, one queue's worth at most.
-/// They are this thread's own, so its next frames get the same memory.
-#[inline]
-fn free_returned(returned: &mut queue::Receiver<Vec<u8>>) {
-    let mut left = returned.capacity();
-    while left != 0 && returned.try_recv().is_some() {
-        left -= 1;
-    }
-}
 
 /// A sender's I/O side driven by hand, one pass at a time, connected to a
 /// real [`Listener`]. (What needs no such control is tested through the
@@ -1666,6 +1699,17 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
+        // Read in place, also by code that panics.
+        let forever = Duration::MAX;
+        let read = |f: &ReassembledObject| (f.frame_id, f.payload.len());
+        assert_eq!(receiver.recv_frame_with(forever, read).unwrap(), Some((3_000, 100)));
+        assert_eq!(given(), 3_001);
+        let panics = std::panic::AssertUnwindSafe(|| {
+            let _ = receiver.recv_frame_with(forever, |_| panic!("the application's fault"));
+        });
+        assert!(std::panic::catch_unwind(panics).is_err());
+        assert_eq!((given(), stream.frames.len()), (3_002, 3));
+
         drop(receiver);
         assert_eq!(stream.frames.len(), 0);
         assert_eq!((given(), returns.left()), (3_005, 0));

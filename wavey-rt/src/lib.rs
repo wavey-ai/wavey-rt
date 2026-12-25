@@ -459,13 +459,20 @@ enum ShardCmd {
 }
 
 impl ShardCmd {
-    fn frame(conn_id: u32, frame_id: u32, priority: Priority, payload: Vec<u8>) -> Self {
+    /// `lent` is that of the shard the frame is for.
+    fn frame(
+        lent: &Lent,
+        conn_id: u32,
+        frame_id: u32,
+        priority: Priority,
+        payload: Vec<u8>,
+    ) -> Self {
         Self::SendFrame {
             conn_id,
             frame_id,
             priority,
             bytes: payload.capacity(),
-            payload: SharedPayload::from_vec(payload),
+            payload: lent.share(payload),
         }
     }
 
@@ -474,13 +481,6 @@ impl ShardCmd {
             Self::AddSession { .. } | Self::Query { .. } => 0,
             Self::SendFrame { bytes, .. } => *bytes,
             Self::BroadcastFrame { payload, .. } => payload.len(),
-        }
-    }
-
-    fn payload(&self) -> Option<&SharedPayload> {
-        match self {
-            Self::AddSession { .. } | Self::Query { .. } => None,
-            Self::SendFrame { payload, .. } | Self::BroadcastFrame { payload, .. } => Some(payload),
         }
     }
 }
@@ -532,9 +532,6 @@ impl ShardHandle {
     /// Puts a command into the queue; fails when the shard has ended.
     #[inline]
     fn push(&self, mut cmd: ShardCmd) -> io::Result<()> {
-        if let Some(payload) = cmd.payload() {
-            self.lent.keep(payload, cmd.bytes());
-        }
         loop {
             cmd = match self.shared.gate.send(&self.cmds, cmd) {
                 Ok(true) => return Ok(()),
@@ -913,8 +910,14 @@ impl Runtime {
         priority: Priority,
         payload: Vec<u8>,
     ) -> bool {
-        self.shards[shard_idx % self.shards.len()]
-            .enqueue(ShardCmd::frame(conn_id, frame_id, priority, payload))
+        let shard = &self.shards[shard_idx % self.shards.len()];
+        shard.enqueue(ShardCmd::frame(
+            &shard.lent,
+            conn_id,
+            frame_id,
+            priority,
+            payload,
+        ))
     }
 
     /// Hands a frame to its shard, waiting while the shard's queue or byte
@@ -952,8 +955,10 @@ impl Runtime {
                 "frame larger than the shard's command budget",
             ));
         }
-        self.shards[shard_idx % self.shards.len()]
-            .admit(ShardCmd::frame(conn_id, frame_id, priority, payload))
+        let shard = &self.shards[shard_idx % self.shards.len()];
+        let lent = &shard.lent;
+        shard
+            .admit(ShardCmd::frame(lent, conn_id, frame_id, priority, payload))
             .await
     }
 
@@ -997,7 +1002,7 @@ impl Runtime {
                 s.enqueue(ShardCmd::BroadcastFrame {
                     frame_id,
                     priority,
-                    payload: SharedPayload::from_arc(Arc::clone(&payload)),
+                    payload: s.lent.share_arc(Arc::clone(&payload)),
                     submitted,
                 })
             })
@@ -1976,7 +1981,7 @@ mod tests {
 
     fn send(rig: &mut Rig, conn_id: u32, frame_id: u32) {
         rig.shard
-            .run(ShardCmd::frame(conn_id, frame_id, Priority::Audio, vec![1u8; 80]));
+            .run(ShardCmd::frame(&rig.handle.lent, conn_id, frame_id, Priority::Audio, vec![1u8; 80]));
     }
 
     /// The application sends a frame of its own to every session while a
@@ -2206,7 +2211,7 @@ mod tests {
     const MIB: usize = 1 << 20;
 
     fn frame(conn_id: u32, len: usize) -> ShardCmd {
-        ShardCmd::frame(conn_id, 1, Priority::Audio, vec![1; len])
+        ShardCmd::frame(&Lent::default(), conn_id, 1, Priority::Audio, vec![1; len])
     }
 
     /// Asks for a session, as `add_on_async` does; it exists after the next

@@ -31,7 +31,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use wavey_rt_core::SharedPayload;
 
 /// Shelves are taken with `try_lock`, the first free one each time. A
@@ -42,8 +42,6 @@ const CLASSES: usize = 8;
 /// Payloads looked at per send: more than one, so that a shelf empties
 /// faster than it fills.
 const LOOKS: usize = 2;
-
-type Finished = [Option<SharedPayload>; LOOKS];
 
 /// Under 4 KiB, under 16 KiB and so on, up to 16 MiB and more.
 fn class_of(bytes: usize) -> usize {
@@ -62,32 +60,37 @@ struct Shelf {
 }
 
 impl Shelf {
-    /// Looks at the next payloads of `class` and takes out the finished.
+    /// Looks at the next payloads of `class` and takes out the finished: the
+    /// last of them is returned, the others are freed. (With the shelf in
+    /// hand: whoever is stopped here has only this one.)
     #[inline]
-    fn collect(&mut self, class: usize) -> Finished {
+    fn collect(&mut self, class: usize) -> Option<SharedPayload> {
         let kept = &mut self.classes[class];
-        let finished = std::array::from_fn(|_| {
-            let oldest = kept.pop_front()?;
+        let mut finished = None;
+        for _ in 0..LOOKS {
+            let Some(oldest) = kept.pop_front() else {
+                break;
+            };
             if oldest.handle_count() > 1 {
                 // Not finished; it must not hide the ones behind it.
                 kept.push_back(oldest);
-                return None;
+            } else {
+                self.len -= 1;
+                finished = Some(oldest);
             }
-            Some(oldest)
-        });
-        self.len -= finished.iter().flatten().count();
+        }
         finished
     }
 
     /// The same in the classes that have something, in turn.
-    fn collect_next(&mut self) -> Finished {
+    fn collect_next(&mut self) {
         for class in (self.next..self.next + CLASSES).map(|c| c % CLASSES) {
             if !self.classes[class].is_empty() {
                 self.next = class + 1;
-                return self.collect(class);
+                self.collect(class);
+                return;
             }
         }
-        Finished::default()
     }
 }
 
@@ -102,46 +105,70 @@ pub(crate) struct Lent {
 }
 
 impl Lent {
-    /// Keeps a handle to `payload`, which occupies `bytes` and is about to
-    /// go to the I/O thread, and frees some of those that the I/O thread has
-    /// finished with. Once per payload: two handles kept would each take the
-    /// other for the I/O thread's.
-    pub(crate) fn keep(&self, payload: &SharedPayload, bytes: usize) {
+    /// A handle to `bytes` for the I/O thread. Another one is kept here, and
+    /// some of those that the I/O thread has finished with are freed.
+    #[inline]
+    pub(crate) fn share(&self, bytes: Vec<u8>) -> SharedPayload {
+        self.keep(bytes.capacity(), |finished| {
+            // The handle of a finished payload can be this one's: that
+            // saves an allocation.
+            let Some(mut handle) = finished else {
+                return SharedPayload::from_vec(bytes);
+            };
+            match handle.replace(bytes) {
+                Ok(()) => handle,
+                Err(bytes) => SharedPayload::from_vec(bytes),
+            }
+        })
+    }
+
+    /// The same for bytes that the application shares already.
+    pub(crate) fn share_arc(&self, bytes: Arc<[u8]>) -> SharedPayload {
+        self.keep(bytes.len(), |_| SharedPayload::from_arc(bytes))
+    }
+
+    #[inline]
+    fn keep(
+        &self,
+        bytes: usize,
+        payload: impl FnOnce(Option<SharedPayload>) -> SharedPayload,
+    ) -> SharedPayload {
         let free = |i: usize| Some((i, self.shelves[i].try_lock().ok()?));
         let Some((at, mut shelf)) = (0..SHELVES).find_map(free) else {
             self.unkept.fetch_add(1, Ordering::Relaxed);
-            return;
+            return payload(None);
         };
         let class = class_of(bytes);
         let finished = shelf.collect(class);
-        let others = match shelf.len == shelf.classes[class].len() {
-            true => Finished::default(),
-            false => shelf.collect_next(),
-        };
+        if shelf.len != shelf.classes[class].len() {
+            shelf.collect_next();
+        }
+        let payload = payload(finished);
         shelf.classes[class].push_back(payload.clone());
         shelf.len += 1;
         if at > self.last.load(Ordering::Relaxed) {
             self.last.fetch_max(at, Ordering::Relaxed);
         }
-        // Freed with the shelf open to others again.
         drop(shelf);
-        drop((finished, others));
 
-        // What several threads at once have left on later shelves.
         let last = self.last.load(Ordering::Relaxed);
         if last != 0 {
-            if let Ok(mut shelf) = self.shelves[last].try_lock() {
-                let finished = shelf.collect_next();
-                if shelf.len == 0 {
-                    let _ = self.last.compare_exchange(
-                        last,
-                        last - 1,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                }
-                drop(shelf);
-                drop(finished);
+            self.tidy(last);
+        }
+        payload
+    }
+
+    /// Frees what several threads at once have left on later shelves.
+    fn tidy(&self, last: usize) {
+        if let Ok(mut shelf) = self.shelves[last].try_lock() {
+            shelf.collect_next();
+            if shelf.len == 0 {
+                let _ = self.last.compare_exchange(
+                    last,
+                    last - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
             }
         }
     }
@@ -174,14 +201,11 @@ impl Lent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    fn payload(len: usize) -> SharedPayload {
-        SharedPayload::from_vec(vec![1; len])
-    }
-
-    fn keep(lent: &Lent, payload: &SharedPayload) {
-        lent.keep(payload, payload.len());
+    fn send(lent: &Lent, len: usize) -> SharedPayload {
+        let payload = lent.share(vec![len as u8; len]);
+        assert_eq!(payload.as_slice(), vec![len as u8; len]);
+        payload
     }
 
     /// Payloads kept, after a check of the books.
@@ -201,17 +225,16 @@ mod tests {
     fn a_payload_is_kept_until_the_io_thread_has_finished() {
         let lent = Lent::default();
         let bytes: Arc<[u8]> = vec![7u8; 100].into();
-        let io = SharedPayload::from_arc(bytes.clone());
-        keep(&lent, &io);
+        let io = lent.share_arc(bytes.clone());
         // Many more sends, each finished with at once.
         for _ in 0..100 {
-            keep(&lent, &payload(10));
+            send(&lent, 10);
         }
         assert_eq!(io.handle_count(), 2, "still kept");
         assert_eq!(kept(&lent), 2, "it and the latest");
         drop(io);
         assert_eq!(Arc::strong_count(&bytes), 2, "the I/O side was not the last");
-        keep(&lent, &payload(10));
+        send(&lent, 10);
         assert_eq!(Arc::strong_count(&bytes), 1, "freed by the next send");
         assert_eq!(kept(&lent), 1);
     }
@@ -222,16 +245,13 @@ mod tests {
     fn there_is_no_amount_from_which_payloads_are_not_kept() {
         let lent = Lent::default();
         let n = if cfg!(miri) { 40 } else { 4_000 };
-        let io: Vec<_> = (0..n).map(|i| payload(i * 50)).collect();
-        for p in &io {
-            // (100 MiB each, were it so.)
-            lent.keep(p, p.len() + 100 * (1 << 20));
-        }
+        // (Up to 200 kB each.)
+        let io: Vec<_> = (0..n).map(|i| send(&lent, i * 50)).collect();
         assert!(io.iter().all(|p| p.handle_count() == 2));
         assert_eq!((kept(&lent), lent.unkept()), (n, 0));
         drop(io);
         for _ in 0..n {
-            keep(&lent, &payload(0));
+            send(&lent, 0);
         }
         assert_eq!(kept(&lent), 1);
     }
@@ -243,14 +263,11 @@ mod tests {
     fn what_is_finished_is_bounded_by_what_is_under_way() {
         let lent = Lent::default();
         let (held, sends) = if cfg!(miri) { (50, 60) } else { (5_000, 3_000) };
-        let silent: Vec<_> = (0..held).map(|_| payload(1_300)).collect();
-        silent.iter().for_each(|p| keep(&lent, p));
+        let silent: Vec<_> = (0..held).map(|_| send(&lent, 1_300)).collect();
         const UNDER_WAY: usize = 6;
         let mut io = VecDeque::new();
         for _ in 0..sends {
-            let p = payload(100_000);
-            keep(&lent, &p);
-            io.push_back(p);
+            io.push_back(send(&lent, 100_000));
             if io.len() > UNDER_WAY {
                 io.pop_front();
             }
@@ -268,17 +285,16 @@ mod tests {
     fn a_thread_stopped_with_a_shelf_in_its_hands_holds_nobody_up() {
         let lent = Lent::default();
         let mut held: Vec<_> = lent.shelves.iter().map(|s| s.lock().unwrap()).collect();
-        let one = payload(1);
-        keep(&lent, &one);
+        let one = send(&lent, 1);
         assert_eq!((one.handle_count(), lent.unkept()), (1, 1), "none is free: not kept");
         assert_eq!(lent.collect(), 0);
         held.pop();
-        keep(&lent, &one);
+        let one = send(&lent, 1);
         assert_eq!((one.handle_count(), lent.unkept()), (2, 1), "the free shelf was found");
         drop((held, one));
         // One thread alone empties the later shelves too.
         for _ in 0..2 * SHELVES {
-            keep(&lent, &payload(1));
+            send(&lent, 1);
         }
         assert_eq!(kept(&lent), 1);
         assert_eq!(lent.last.load(Ordering::Relaxed), 0);
@@ -294,8 +310,7 @@ mod tests {
                     let mut out = VecDeque::new();
                     for i in 0..each {
                         // Of three classes.
-                        let p = payload((i % 50) * 400);
-                        keep(&lent, &p);
+                        let p = send(&lent, (i % 50) * 400);
                         assert_eq!(p.handle_count(), 2, "a free shelf was not found");
                         out.push_back(p);
                         if out.len() > 20 {
@@ -307,8 +322,26 @@ mod tests {
         });
         assert_eq!(lent.unkept(), 0);
         for _ in 0..8 * 25 * SHELVES {
-            keep(&lent, &payload(1));
+            send(&lent, 1);
         }
         assert_eq!(kept(&lent), 1);
+    }
+
+    /// A handle is used again only when nobody else has it, and its old
+    /// bytes are freed then.
+    #[test]
+    fn a_finished_handle_carries_the_next_payload() {
+        let lent = Lent::default();
+        send(&lent, 100);
+        let second = send(&lent, 100);
+        let third = send(&lent, 200);
+        assert!(!SharedPayload::ptr_eq(&second, &third));
+        assert_ne!(second.as_slice().as_ptr(), third.as_slice().as_ptr());
+        assert_eq!((second.len(), third.len(), kept(&lent)), (100, 200, 2));
+        let bytes: Arc<[u8]> = vec![7u8; 100].into();
+        drop((lent.share_arc(bytes.clone()), second, third));
+        send(&lent, 1);
+        send(&lent, 1);
+        assert_eq!(Arc::strong_count(&bytes), 1);
     }
 }

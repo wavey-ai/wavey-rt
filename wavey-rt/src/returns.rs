@@ -5,8 +5,8 @@
 //! the I/O thread's heap; stopped there by the scheduler it holds up that
 //! thread's next `malloc`, and with it every session of the listener. So a
 //! frame leaves the library in memory of the thread that takes it, and the
-//! buffer it was assembled in goes back, for the I/O thread to free or to
-//! use again. Nobody but the I/O thread is ever in its heap.
+//! buffer it was assembled in goes back, for the I/O thread to use again or
+//! to free. Nobody but the I/O thread is ever in its heap.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::TrySendError;
