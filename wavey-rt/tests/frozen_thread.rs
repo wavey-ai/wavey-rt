@@ -37,6 +37,92 @@ static A_HEAP_FOR_EACH_THREAD: extern "C" fn() = {
     set
 };
 
+/// Where an I/O thread that does not go on is waiting. macOS has heaps for
+/// each CPU instead of each thread, so a stopped thread can always hold the
+/// one the I/O thread needs, and no setting changes that. There these tests
+/// look at the I/O thread's stack: they allow it to wait for that lock and
+/// for nothing else.
+#[cfg(target_os = "macos")]
+mod place {
+    use super::*;
+    use std::ffi::{c_void, CStr};
+    use std::ptr::null_mut;
+
+    static STACK: [AtomicUsize; 48] = [const { AtomicUsize::new(0) }; 48];
+    static DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn record(_: libc::c_int) {
+        let mut at = [null_mut::<c_void>(); STACK.len()];
+        // SAFETY: walks the frames of this thread into `at`, and neither
+        // allocates nor locks.
+        let n = unsafe { libc::backtrace(at.as_mut_ptr(), at.len() as libc::c_int) };
+        for (to, pc) in STACK.iter().zip(&at[..n as usize]) {
+            to.store(*pc as usize, SeqCst);
+        }
+        DEPTH.store(n as usize, SeqCst);
+    }
+
+    /// The thread of this process whose name begins with `name`.
+    pub fn thread(name: &str) -> libc::pthread_t {
+        let handler = record as extern "C" fn(libc::c_int);
+        // SAFETY: `record` only does what a handler may. The kernel fills in
+        // the list of threads (which is not given back: a few bytes), and a
+        // name of up to 64 bytes.
+        unsafe {
+            libc::signal(libc::SIGUSR2, handler as libc::sighandler_t);
+            let (mut list, mut n) = (null_mut(), 0);
+            #[allow(deprecated)]
+            let task = libc::mach_task_self_;
+            assert_eq!(libc::task_threads(task, &mut list, &mut n), 0);
+            let mut named = (0..n as usize).filter_map(|i| {
+                let thread = libc::pthread_from_mach_thread_np(*list.add(i));
+                let mut is = [0 as libc::c_char; 64];
+                let known = thread != 0
+                    && libc::pthread_getname_np(thread, is.as_mut_ptr(), is.len()) == 0;
+                (known && CStr::from_ptr(is.as_ptr()).to_bytes().starts_with(name.as_bytes()))
+                    .then_some(thread)
+            });
+            let one = named.next().expect("the I/O thread");
+            assert!(named.next().is_none(), "more than one thread is called {name}");
+            one
+        }
+    }
+
+    /// Has `thread` record where it is. Allocates nothing.
+    pub fn look(thread: libc::pthread_t) {
+        DEPTH.store(0, SeqCst);
+        // SAFETY: the runtime that `thread` belongs to is alive.
+        unsafe { libc::pthread_kill(thread, libc::SIGUSR2) };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while DEPTH.load(SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
+
+    /// The functions on that stack, innermost first, and whether one of them
+    /// is the allocator's.
+    pub fn found() -> (bool, String) {
+        let (mut heap, mut text) = (false, String::new());
+        for pc in &STACK[..DEPTH.load(SeqCst)] {
+            // SAFETY: `dladdr` fills in `info`, whose names are C strings
+            // of libraries that stay loaded.
+            unsafe {
+                let mut info: libc::Dl_info = std::mem::zeroed();
+                if libc::dladdr(pc.load(SeqCst) as *const c_void, &mut info) == 0 {
+                    continue;
+                }
+                let name = |p: *const libc::c_char| match p.is_null() {
+                    true => "?".into(),
+                    false => CStr::from_ptr(p).to_string_lossy(),
+                };
+                heap |= name(info.dli_fname).contains("libsystem_malloc");
+                text += &format!(" < {}", name(info.dli_sname));
+            }
+        }
+        (heap, text)
+    }
+}
+
 /// Holds the thread it interrupts until the test lets it go.
 extern "C" fn freeze(_: libc::c_int) {
     FROZEN.fetch_add(1, SeqCst);
@@ -100,6 +186,8 @@ fn no_round_stalls(
         .collect();
 
     let mut bad = Vec::with_capacity(3);
+    #[cfg(target_os = "macos")]
+    let mut in_the_heap = 0;
     for round in 0..rounds {
         // Long enough to fill queues and send windows again.
         std::thread::sleep(Duration::from_micros(200 + round as u64 * 37 % 300));
@@ -111,11 +199,21 @@ fn no_round_stalls(
         wait_until("a thread never took the signal", || {
             FROZEN.load(SeqCst) == threads.len()
         });
-        if stalled() {
-            bad.push(round);
-        }
+        let waits = stalled();
         THAW.store(true, SeqCst);
         wait_until("a thread never came back", || FROZEN.load(SeqCst) == 0);
+        #[cfg(target_os = "macos")]
+        if waits {
+            let (heap, stack) = place::found();
+            println!("{what}, round {round}: the I/O thread was in{stack}");
+            if heap {
+                in_the_heap += 1;
+                continue;
+            }
+        }
+        if waits {
+            bad.push(round);
+        }
         if bad.len() == 3 {
             break; // enough to report
         }
@@ -126,6 +224,8 @@ fn no_round_stalls(
     }
     // SAFETY: puts the previous disposition back.
     unsafe { libc::signal(libc::SIGUSR1, old) };
+    #[cfg(target_os = "macos")]
+    println!("{what}: {in_the_heap} of {rounds} rounds stopped a thread that held the heap");
     assert!(
         bad.is_empty(),
         "{what}: the I/O thread waited for a stopped thread, first in rounds {bad:?}"
@@ -154,6 +254,8 @@ fn no_round_stalls_the_shard(
     assert_ne!(id, 0);
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     let theirs = rt.clone();
+    #[cfg(target_os = "macos")]
+    let shard = place::thread("wavey-rt-shard-");
     // Each datagram ends a sleep of the shard; three passes prove that it
     // got past the queue a stopped thread may be in the middle of.
     let stalled = || {
@@ -163,6 +265,8 @@ fn no_round_stalls_the_shard(
             peer.send_to(&[0], rt.local_addr()).unwrap();
             while rt.stats().turns == before {
                 if Instant::now() > deadline {
+                    #[cfg(target_os = "macos")]
+                    place::look(shard);
                     return true;
                 }
                 std::thread::yield_now();
