@@ -22,14 +22,27 @@ mod linux {
     /// Distance between two such slots: a page more, so that their starts
     /// can be staggered (`slot_offset`).
     const TRAIN_STRIDE: usize = TRAIN_BYTES + 4096;
-    /// Messages offered per call while long trains arrive. Such a train
-    /// makes up to 64 KiB of its slot resident and the kernel fills slots
-    /// from the first, so this bounds what a batch keeps resident to about
-    /// half a megabyte, plus one page for each of the other slots.
-    const TRAIN_MSGS: usize = 8;
-    /// Calls without a long train before [`BATCH`] messages are offered
-    /// again. One train saves more than this many calls of eight cost.
+    /// What long trains of one length may keep resident. A train makes the
+    /// pages it was written to resident, up to 64 KiB, and the kernel fills
+    /// slots from the first: while trains of some length arrive, only as
+    /// many messages are offered per call as make up this much
+    /// ([`offer_for`]). (Few long trains and later many short ones: up to
+    /// twice this.)
+    const TRAIN_ROOM: usize = 1 << 19;
+    /// Calls without such a train before [`BATCH`] messages are offered
+    /// again.
     const TRAIN_CALLS: u8 = 64;
+
+    /// Messages to offer while trains of `len` bytes arrive.
+    const fn offer_for(len: usize) -> usize {
+        let fit = TRAIN_ROOM / (len + 4096);
+        if fit < BATCH {
+            fit
+        } else {
+            BATCH
+        }
+    }
+    const _: () = assert!(offer_for(TRAIN_BYTES) == 7 && offer_for(SLOT_BYTES) == BATCH);
     /// Control bytes offered per message. The segment size takes
     /// `CMSG_SPACE(4)`, 24 bytes at most; the rest is for options somebody
     /// else set on the socket, which the kernel writes ahead of it.
@@ -176,10 +189,12 @@ mod linux {
         /// The last call returned fewer messages than were offered.
         short: bool,
         gro: bool,
-        /// Calls left that offer only [`TRAIN_MSGS`] messages.
+        /// Messages offered per call: under [`BATCH`] for `train_calls`
+        /// more calls.
+        offer: usize,
         train_calls: u8,
-        /// Long trains lie in slots that will not be offered for a while.
-        trim: bool,
+        /// Slots that long trains have been written to, at most.
+        touched: usize,
         pub stats: super::RxStats,
     }
 
@@ -257,8 +272,9 @@ mod linux {
                 done: 0,
                 short: false,
                 gro: false,
+                offer: BATCH,
                 train_calls: 0,
-                trim: false,
+                touched: 0,
                 stats: super::RxStats::default(),
             }
         }
@@ -421,18 +437,19 @@ mod linux {
             self.next = 0;
             self.listed = 0;
             self.marked = 0;
-            let offer = if self.train_calls == 0 {
-                BATCH
-            } else {
+            if self.train_calls != 0 {
                 self.train_calls -= 1;
-                if self.trim {
-                    self.trim = false;
+                if self.train_calls == 0 {
+                    self.offer = BATCH;
+                } else if self.touched > self.offer {
+                    // Slots that will not be used for a while.
+                    self.touched = self.offer;
                     if let Some(wide) = &mut self.wide {
-                        wide.release_from(TRAIN_MSGS * TRAIN_STRIDE);
+                        wide.release_from(self.offer * TRAIN_STRIDE);
                     }
                 }
-                TRAIN_MSGS
-            };
+            }
+            let offer = self.offer;
             // SAFETY: the block holds `BATCH` headers, each as `new` (and
             // `enable_gro`) set it up, whose pointers lead to memory this
             // value owns.
@@ -507,8 +524,12 @@ mod linux {
                         self.stats.gro_trains += 1;
                         self.stats.gro_segments += len.div_ceil(seg) as u64;
                         if len > SLOT_BYTES {
-                            self.train_calls = TRAIN_CALLS;
-                            self.trim |= i >= TRAIN_MSGS;
+                            self.touched = self.touched.max(i + 1);
+                            let fit = offer_for(len);
+                            if fit <= self.offer {
+                                self.offer = fit;
+                                self.train_calls = TRAIN_CALLS;
+                            }
                         }
                     }
                     let whole = seg.min(SLOT_BYTES) as u16;
@@ -2553,7 +2574,7 @@ mod tests {
         }
 
         /// Datagrams that come alone cost a page per slot; trains, in the
-        /// long run, eight slots.
+        /// long run, half a megabyte in all, a whole one at worst.
         #[test]
         fn resident_memory_stays_bounded() {
             let (s, a, mut rx) = gro_socket("127.0.0.1");
@@ -2578,10 +2599,10 @@ mod tests {
             settle(&s, bytes(&want));
             check(read(&mut rx, &s, want.len()), want);
             assert_eq!(rx.stats.gro_trains, 60);
-            // ...and the next call gives back all but eight.
+            // ...and the next call gives the memory back but for that of
+            // the eight slots which will be offered.
             assert_eq!(rx.fill(&s).unwrap(), 0);
-            assert!(resident(&rx) <= 8 * (64 + 4) * 1024, "{}", resident(&rx));
-            // While trains arrive only those eight are offered.
+            assert!(resident(&rx) <= 1 << 19, "{}", resident(&rx));
             for i in 0..20 {
                 let want: Vec<_> = (0..20).flat_map(|k| train(&p, a, 40, 1200, 1200, i + k)).collect();
                 settle(&s, bytes(&want));
@@ -2589,13 +2610,25 @@ mod tests {
                 check(read(&mut rx, &s, want.len()), want);
                 assert_eq!(rx.stats.syscalls - before, 3);
             }
-            assert!(resident(&rx) <= 8 * (64 + 4) * 1024, "{}", resident(&rx));
+            assert!(resident(&rx) <= 1 << 19, "{}", resident(&rx));
             // When they have stopped for a while, all 64 are again.
+            let want = train(&p, a, 48, 1200, 1200, 1);
+            check(read(&mut rx, &s, 48), want);
             assert_eq!(singles(&mut rx, 60), 8);
             for _ in 0..64 {
                 rx.fill(&s).unwrap();
             }
             assert_eq!(singles(&mut rx, 60), 1);
+            // Short trains may fill more slots with as much memory.
+            for i in 0..80 {
+                let want: Vec<_> = (0..41).flat_map(|k| train(&p, a, 7, 1200, 1200, i + k)).collect();
+                settle(&s, bytes(&want));
+                let before = rx.stats.syscalls;
+                check(read(&mut rx, &s, want.len()), want);
+                assert_eq!(rx.stats.syscalls - before, if i == 0 { 1 } else { 2 });
+            }
+            // (The first slots still hold what the long trains took.)
+            assert!(resident(&rx) <= 1 << 20, "{}", resident(&rx));
         }
     }
 }
