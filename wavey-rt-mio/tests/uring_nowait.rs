@@ -11,7 +11,8 @@
 //! socket, until neighbour resolution gives up about three seconds later.
 //!
 //! Skips (and passes) when io_uring is unavailable, when the machine has
-//! only a loopback interface, or when the chosen address does answer.
+//! only a loopback interface, or when the kernel says that the chosen
+//! address does answer.
 #![cfg(target_os = "linux")]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -20,16 +21,85 @@ use std::time::{Duration, Instant};
 
 use wavey_rt_mio::uring::{self, Config, Event, Ring};
 
-/// `Udp: OutDatagrams` of this network namespace.
-fn udp_out_datagrams() -> u64 {
-    let snmp = std::fs::read_to_string("/proc/net/snmp").unwrap();
-    let mut lines = snmp.lines().filter(|l| l.starts_with("Udp:"));
-    let (names, values) = (lines.next().unwrap(), lines.next().unwrap());
-    let col = names
-        .split_whitespace()
-        .position(|n| n == "OutDatagrams")
-        .unwrap();
-    values.split_whitespace().nth(col).unwrap().parse().unwrap()
+// The two measures below are this socket's own. (The kernel's counters of
+// datagrams are the whole machine's, and other tests send too.)
+
+/// Bytes of memory the datagrams take that `sock` has sent and the network
+/// stack still holds, as it does for a neighbour nobody has resolved yet.
+fn held(sock: &UdpSocket) -> i32 {
+    let mut bytes: libc::c_int = -1;
+    // SAFETY: `TIOCOUTQ` writes one int, to a live one.
+    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    bytes
+}
+
+/// From here on the kernel numbers the socket's sends, from 0.
+fn number_sends(sock: &UdpSocket) {
+    let flags: libc::c_uint = libc::SOF_TIMESTAMPING_TX_SOFTWARE
+        | libc::SOF_TIMESTAMPING_SOFTWARE
+        | libc::SOF_TIMESTAMPING_OPT_ID
+        | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+    // SAFETY: plain setsockopt with a live int.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPING,
+            (&raw const flags).cast(),
+            4,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// How many sends there have been since [`number_sends`]: the number of one
+/// more, to the socket's own address. (It leaves through loopback, which
+/// reports it in the error queue at once; sends to the unresolved neighbour
+/// never get as far as a device and are not reported.)
+fn sends_since(sock: &UdpSocket) -> u32 {
+    sock.send_to(&[0], sock.local_addr().unwrap()).unwrap();
+    let t0 = Instant::now();
+    loop {
+        let mut control = [0u64; 64];
+        // SAFETY: an all-zero msghdr is valid; `control` outlives the call
+        // and the walk over it.
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = std::mem::size_of_val(&control) as _;
+            if libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_ERRQUEUE) >= 0 {
+                let mut c = libc::CMSG_FIRSTHDR(&msg);
+                while !c.is_null() {
+                    if (*c).cmsg_level == libc::SOL_IP && (*c).cmsg_type == libc::IP_RECVERR {
+                        let e: libc::sock_extended_err =
+                            std::ptr::read_unaligned(libc::CMSG_DATA(c).cast());
+                        return e.ee_data;
+                    }
+                    c = libc::CMSG_NXTHDR(&msg, c);
+                }
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "no report of a send");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether the kernel's neighbour table says that nobody has answered for
+/// `host` (yet). False as well where there is nothing to resolve: a device
+/// without ARP has no such entries.
+fn unanswered(host: Ipv4Addr) -> bool {
+    let table = std::fs::read_to_string("/proc/thread-self/net/arp").unwrap();
+    let host = host.to_string();
+    // Columns: address, hardware type, flags (2: complete), ...
+    table.lines().any(|line| {
+        let mut columns = line.split_whitespace();
+        columns.next() == Some(&host)
+            && columns
+                .nth(1)
+                .and_then(|flags| u32::from_str_radix(flags.trim_start_matches("0x"), 16).ok())
+                .is_some_and(|flags| flags & 2 == 0)
+    })
 }
 
 #[test]
@@ -53,7 +123,8 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     // A neighbour in the same /24 that (we hope) does not exist.
     let o = local.octets();
     let last = if o[3] == 250 { 251 } else { 250 };
-    let hole = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], last)), 9);
+    let nobody = Ipv4Addr::new(o[0], o[1], o[2], last);
+    let hole = SocketAddr::new(IpAddr::V4(nobody), 9);
 
     let sock = UdpSocket::bind((local, 0)).unwrap();
     let tiny: libc::c_int = 1; // the kernel raises this to its minimum
@@ -81,9 +152,10 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
             ring.push_send_to(id, hole, &payload).unwrap();
         }
     }
-    let out0 = udp_out_datagrams();
+    assert_eq!(held(&sock), 0);
     let ready = ring.submit().unwrap();
-    let out1 = udp_out_datagrams();
+    let sent = held(&sock);
+    number_sends(&sock);
 
     let mut eagain = 0u64;
     let mut other = Vec::new();
@@ -103,7 +175,18 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     }
     assert!(other.is_empty(), "unexpected completions: {other:?}");
     if eagain == 0 {
-        eprintln!("SKIP: {hole} took every datagram (it exists, or the send buffer is large)");
+        // The buffer cannot hold them all. So either somebody answers there
+        // and they were soon gone, or most are parked: neither made nor
+        // refused. The kernel knows which. (How long it holds what it has
+        // does not tell: an earlier datagram to that address, from anybody,
+        // makes it give up sooner.)
+        let t0 = Instant::now();
+        while unanswered(nobody) {
+            let waited = t0.elapsed();
+            assert!(waited < Duration::from_secs(2), "sends neither made nor refused");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("SKIP: {hole} took every datagram (it exists)");
         return;
     }
     let accepted = N - eagain;
@@ -112,28 +195,31 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     // the completion queue already, and the rest were handed to the stack.
     assert_eq!(ready as u64, eagain);
     assert!((1..N).contains(&accepted));
-    // A GSO train counts once per segment in the kernel's counter.
-    assert!(out1 - out0 >= accepted, "accepted sends were transmitted now");
+    let bytes = accepted as i32 * payload.len() as i32;
+    assert!(sent >= bytes, "{sent} of {bytes} accepted bytes were sent now");
     assert_eq!(ring.stats().sqes, N);
     assert_eq!(ring.pending_sqes(), 0);
 
-    // Wait out neighbour resolution (about 3 s), entering the ring so that
-    // any parked request would get to run. Nothing may be sent late and no
-    // further completion may appear.
+    // Wait out neighbour resolution (about 3 s, then the kernel drops what
+    // it holds) and a second more, entering the ring so that any parked
+    // request would get to run. Nothing may be sent late and no further
+    // completion may appear.
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_millis(4500) {
+    let mut room = None;
+    while room.is_none_or(|t: Instant| t.elapsed() < Duration::from_secs(1)) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "still held: {}", held(&sock));
         let n = ring
             .submit_and_wait(1, Some(Duration::from_millis(100)))
             .unwrap();
         assert_eq!(n, 0, "late completion: {:?}", ring.completions().next());
+        if held(&sock) < sent {
+            room.get_or_insert_with(Instant::now);
+        }
     }
-    assert_eq!(
-        udp_out_datagrams(),
-        out1,
-        "a send was parked and transmitted late"
-    );
-    // The buffer has drained by now: the socket sends again.
+    assert_eq!(sends_since(&sock), 0, "a send was parked and transmitted late");
+    // The buffer has drained: the socket sends again.
     ring.push_send_to(id, hole, &payload).unwrap();
     assert_eq!(ring.submit().unwrap(), 0);
-    assert_eq!(udp_out_datagrams(), out1 + 1);
+    assert!(held(&sock) >= payload.len() as i32);
+    assert_eq!(sends_since(&sock), 2, "one send, and the one that counted before it");
 }

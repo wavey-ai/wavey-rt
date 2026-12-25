@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::uring::{self, Event, Ring, SockId};
-use std::net::IpAddr;
+use batch::refusals::{Refusals, GSO_RETRY_US};
 
 /// Datagrams staged before they are submitted in the middle of a pass:
 /// the epoll backend's send batch. A larger figure saves enters in a pass
@@ -55,6 +55,8 @@ const RETRY: u8 = 2;
 const REFUSED: u8 = 4;
 /// It went to the kernel as a train (not split by the ring).
 const TRAIN: u8 = 8;
+/// The refusal was `EIO`.
+const REFUSED_EIO: u8 = 16;
 
 /// One staged message: a datagram, or a run of datagrams that leaves as a
 /// GSO train.
@@ -106,13 +108,11 @@ pub(crate) struct RingTx {
     /// Until then the socket counts as one that fills: one message an enter.
     careful_until: u64,
     gso: bool,
-    /// No trains before this time (see `batch::Sender`).
-    gso_off_until: u64,
+    /// Hosts that refused a train.
+    refusals: Refusals,
     /// The ring switched this socket to plain sends: ask it for trains
-    /// again once `gso_off_until` has passed.
+    /// again once `refusals` allows them.
     gso_reenable: bool,
-    /// Hosts that refused a train, and when each entry lapses.
-    deny: Vec<(IpAddr, u64)>,
     /// The engine's clock at the last push or settle (microseconds).
     now: u64,
     first_error: Option<io::Error>,
@@ -132,9 +132,8 @@ impl RingTx {
             retry_us,
             careful_until: 0,
             gso,
-            gso_off_until: 0,
+            refusals: Refusals::new(),
             gso_reenable: false,
-            deny: Vec::new(),
             now: 0,
             first_error: None,
             stats: RingTxStats::default(),
@@ -162,20 +161,18 @@ impl RingTx {
 
     fn set_gso(&mut self, on: bool) {
         self.gso = on;
-        self.gso_off_until = 0;
         self.gso_reenable = on;
-        self.deny.clear();
+        self.refusals.clear();
     }
 
     #[inline]
     fn gso_active(&self, now: u64) -> bool {
-        self.gso && now >= self.gso_off_until
+        self.gso && !self.refusals.off(now)
     }
 
     #[inline]
     fn trains_to(&self, dst: &SocketAddr, now: u64) -> bool {
-        self.gso_active(now)
-            && (self.deny.is_empty() || !self.deny.iter().any(|&(host, _)| host == dst.ip()))
+        self.gso_active(now) && !(self.refusals.any(now) && self.refusals.contains(dst.ip(), now))
     }
 
     /// Takes in the `len` bytes just written to [`slot`](Self::slot). The
@@ -265,7 +262,7 @@ impl RingTx {
     /// up).
     fn push(&mut self, ring: &mut Ring, sock: SockId, now: u64, most: usize) -> io::Result<()> {
         self.now = now;
-        if self.gso_reenable && self.gso && now >= self.gso_off_until {
+        if self.gso_reenable && self.gso_active(now) {
             self.gso_reenable = false;
             let _ = ring.set_gso(sock, true);
         }
@@ -354,45 +351,41 @@ impl RingTx {
         }
     }
 
+    /// What the ring reports about a send (events of any other kind say
+    /// nothing about one).
+    fn note_send(&mut self, ev: Event<'_>, now: u64) {
+        match ev {
+            Event::SendError {
+                errno, bytes, tag, ..
+            } => self.note_error(tag, errno, bytes),
+            Event::GsoRefused {
+                errno, resent, tag, ..
+            } => self.note_refused(tag, errno, resent),
+            Event::GsoDisabled {
+                errno, resent, tag, ..
+            } => {
+                // The ring stopped building trains on the socket: singly
+                // for a minute, then it is asked for them again.
+                self.refusals.switch_off(now.saturating_add(GSO_RETRY_US));
+                self.gso_reenable = true;
+                self.note_refused(tag, errno, resent);
+            }
+            Event::Recv { .. } | Event::RecvError { .. } | Event::Wake => {}
+        }
+    }
+
     /// The kernel refused a message as a train. `resent`: the ring queued
     /// its datagrams again singly (their failures follow as errors).
-    /// `socket`: the ring stopped building trains on the socket.
-    fn note_refused(&mut self, tag: u16, resent: bool, socket: bool, now: u64) {
-        if socket {
-            // Singly for a minute, then trains are asked for again.
-            self.gso_off_until = now.saturating_add(batch::GSO_RETRY_US);
-            self.gso_reenable = true;
-            self.deny.clear();
-        }
+    fn note_refused(&mut self, tag: u16, errno: i32, resent: bool) {
         let Some(r) = self.rec_of(tag) else {
             return;
         };
         r.flags |= REFUSED;
+        if errno == libc::EIO {
+            r.flags |= REFUSED_EIO;
+        }
         if !resent {
             r.lost = r.count;
-        }
-    }
-
-    /// Records that `host` refused a train but took its datagrams singly.
-    /// A batch may hold many trains to one host, all refused together: they
-    /// are one entry and one rejection, as on the epoll backend, which
-    /// plans anew after the first.
-    fn deny_gso(&mut self, host: IpAddr, now: u64) {
-        let until = now.saturating_add(batch::GSO_RETRY_US);
-        if now < self.gso_off_until {
-            // Off for the whole socket already (by this very batch).
-            return;
-        }
-        if let Some(entry) = self.deny.iter_mut().find(|(h, _)| *h == host) {
-            entry.1 = until;
-            return;
-        }
-        self.stats.gso_rejects += 1;
-        if self.deny.len() < batch::GSO_DENY_MAX {
-            self.deny.push((host, until));
-        } else {
-            self.gso_off_until = until;
-            self.deny.clear();
         }
     }
 
@@ -403,9 +396,6 @@ impl RingTx {
     /// whether any did.
     fn settle(&mut self, now: u64, mut account: impl FnMut(usize, u32, u64, u64)) -> bool {
         self.now = now;
-        if !self.deny.is_empty() {
-            self.deny.retain(|&(_, until)| until > now);
-        }
         let mut blocked = false;
         let (mut keep, mut pos, mut staged) = (0usize, 0usize, 0usize);
         for i in 0..self.recs.len() {
@@ -413,8 +403,15 @@ impl RingTx {
             if i < self.pushed {
                 if r.flags & REFUSED != 0 && r.lost == 0 {
                     // The same datagrams left singly: it is the train this
-                    // path refuses, not the destination.
-                    self.deny_gso(r.dst.ip(), now);
+                    // path refuses, not the destination. (A batch may hold
+                    // many trains to one host, all refused together: they
+                    // are one refusal, as on the epoll backend, which plans
+                    // anew after the first.)
+                    let eio = r.flags & REFUSED_EIO != 0;
+                    let trains = self.stats.gso_trains;
+                    if self.refusals.insert(r.dst.ip(), eio, trains, now) {
+                        self.stats.gso_rejects += 1;
+                    }
                 }
                 if r.flags & RETRY == 0 || r.expires <= now {
                     let lost = if r.flags & RETRY != 0 { r.count } else { r.lost };
@@ -813,15 +810,9 @@ impl Engine {
                     }
                     // Longer than any datagram of ours.
                     Event::Recv { .. } => got += 1,
-                    Event::SendError {
-                        errno, bytes, tag, ..
-                    } => tx.note_error(tag, errno, bytes),
-                    Event::GsoRefused { resent, tag, .. } => {
-                        tx.note_refused(tag, resent, false, now_us);
-                    }
-                    Event::GsoDisabled { resent, tag, .. } => {
-                        tx.note_refused(tag, resent, true, now_us);
-                    }
+                    Event::SendError { .. }
+                    | Event::GsoRefused { .. }
+                    | Event::GsoDisabled { .. } => tx.note_send(ev, now_us),
                     Event::RecvError { errno, rearmed, .. } => {
                         if !rearmed && failed.is_none() {
                             *failed = Some(io::Error::from_raw_os_error(errno));
@@ -1138,6 +1129,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use batch::refusals::PLACES;
 
     fn dst(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -1190,13 +1182,13 @@ mod tests {
         assert_eq!(shape(&tx), [(46, 64_400), (4, 5600)]);
         // The bytes lie back to back, in order.
         assert_eq!(tx.recs[1].off, 64_400);
-        // GSO off, or a host on the deny list: one message per datagram.
+        // GSO off, or a host that refuses trains: one message per datagram.
         let mut tx = RingTx::new(false, 0);
         put(&mut tx, 1200, 9, dst(1), 0);
         put(&mut tx, 1200, 9, dst(1), 0);
         assert_eq!(shape(&tx), [(1, 1200), (1, 1200)]);
         let mut tx = RingTx::new(true, 0);
-        tx.deny.push((dst(1).ip(), u64::MAX));
+        assert!(tx.refusals.insert(dst(1).ip(), false, 0, 5));
         put(&mut tx, 1200, 9, dst(1), 0);
         put(&mut tx, 1200, 9, dst(1), 0);
         assert_eq!(tx.recs.len(), 2);
@@ -1208,11 +1200,12 @@ mod tests {
     #[test]
     fn settle_books_sends_drops_and_keeps_what_found_no_room() {
         let mut tx = RingTx::new(true, 250);
+        let elsewhere = SocketAddr::from(([127, 0, 0, 4], 4));
         put(&mut tx, 1000, 1, dst(1), 0); // sent
         put(&mut tx, 1000, 2, dst(2), 1); // refused for good
         put(&mut tx, 1000, 3, dst(3), 2); // no room
         for _ in 0..3 {
-            put(&mut tx, 1000, 4, dst(4), 3); // train: refused, re-sent, one lost
+            put(&mut tx, 1000, 4, elsewhere, 3); // train: refused, re-sent, one lost
         }
         for _ in 0..2 {
             put(&mut tx, 1000, 5, dst(5), 4); // train: no room
@@ -1227,10 +1220,10 @@ mod tests {
         let tags: Vec<u16> = (0..7).map(t).collect();
         tx.note_error(tags[1], libc::EINVAL, 1000);
         tx.note_error(tags[2], libc::EAGAIN, 1000);
-        tx.note_refused(tags[3], true, false, 10);
+        tx.note_refused(tags[3], libc::EMSGSIZE, true);
         tx.note_error(tags[3], libc::EMSGSIZE, 1000);
         tx.note_error(tags[4], libc::ENOBUFS, 2000);
-        tx.note_refused(tags[5], true, false, 10);
+        tx.note_refused(tags[5], libc::EMSGSIZE, true);
         tx.note_error(tags[6], libc::EPERM, 100);
         // Staged after the batch went to the ring.
         put(&mut tx, 500, 9, dst(9), 9);
@@ -1261,9 +1254,9 @@ mod tests {
         );
         assert_eq!((tx.buf[0], tx.buf[1000], tx.buf[3000]), (2, 4, 9));
         assert_eq!((tx.pushed, tx.pos, tx.retry_at), (0, 3500, 270));
-        // Only the host whose train left singly without loss is denied.
-        assert_eq!(tx.deny.len(), 1);
-        assert_eq!(tx.deny[0].0, dst(6).ip());
+        // Only the host whose train left singly without loss is remembered.
+        assert!(tx.refusals.contains(dst(6).ip(), 20));
+        assert!(!tx.refusals.contains(elsewhere.ip(), 20));
         assert_eq!(tx.stats.gso_rejects, 1);
         assert_eq!(tx.stats.packets, 5);
 
@@ -1433,13 +1426,12 @@ mod tests {
         assert!(!eng.blocked && !eng.ring_unpushed(), "nothing is kept");
     }
 
-    /// Several sessions behind one host that refuses trains are one entry
-    /// on the deny list, however many of their trains a batch held: other
-    /// hosts keep their trains.
+    /// Several sessions behind one host that refuses trains are one refusal,
+    /// however many of their trains a batch held; and however many hosts
+    /// refuse, other hosts keep their trains.
     #[test]
-    fn many_refused_trains_to_one_host_deny_that_host_only() {
-        let mut tx = RingTx::new(true, 250);
-        let refuse = |tx: &mut RingTx, trains: usize, to: &dyn Fn(usize) -> SocketAddr, now| {
+    fn many_refused_trains_cost_their_hosts_only() {
+        let refuse = |tx: &mut RingTx, trains: usize, to: &dyn Fn(usize) -> SocketAddr, errno, now| {
             for k in 0..trains {
                 put(tx, 1000, 100 + k as u32, to(k), k);
                 put(tx, 1000, 100 + k as u32, to(k), k);
@@ -1448,17 +1440,16 @@ mod tests {
             tx.pushed = trains;
             for k in 0..trains {
                 tx.recs[k].flags |= TRAIN;
-                tx.note_refused(tx.tag(k), true, false, now);
+                tx.note_refused(tx.tag(k), errno, true);
             }
             tx.settle(now, |_, _, sent, lost| assert_eq!((sent, lost), (2, 0)));
         };
+        let healthy = SocketAddr::from(([127, 0, 0, 9], 1));
         // Different ports, one address.
-        let many = batch::GSO_DENY_MAX * 3;
-        refuse(&mut tx, many, &|k| dst(1000 + k as u16), 20);
-        assert_eq!(tx.deny.len(), 1);
+        let mut tx = RingTx::new(true, 250);
+        refuse(&mut tx, 24, &|k| dst(1000 + k as u16), libc::EMSGSIZE, 20);
         assert_eq!(tx.stats.gso_rejects, 1);
         assert!(tx.gso_active(20), "one host does not cost the socket its trains");
-        let healthy = SocketAddr::from(([127, 0, 0, 9], 1));
         assert!(!tx.trains_to(&dst(1), 20) && tx.trains_to(&healthy, 20));
         // A train that was already staged when the host was listed is
         // refused as well: the entry lasts longer, nothing else changes.
@@ -1476,20 +1467,71 @@ mod tests {
             expires: 1_000_000,
         });
         tx.pushed = 1;
-        tx.note_refused(tx.tag(0), true, false, 500);
+        tx.note_refused(tx.tag(0), libc::EMSGSIZE, true);
         tx.settle(500, |_, _, _, _| {});
-        assert_eq!(tx.deny, [(dst(1).ip(), 500 + batch::GSO_RETRY_US)]);
+        assert!(!tx.trains_to(&dst(1), 499 + GSO_RETRY_US));
+        assert!(tx.trains_to(&dst(1), 500 + GSO_RETRY_US));
         assert_eq!(tx.stats.gso_rejects, 1);
-        // Hosts are what the limit counts: one more than the list holds
-        // turns trains off for the socket.
-        let mut tx = RingTx::new(true, 250);
+        // Many hosts, which ICMP can bring about: nobody else's affair.
         let host = |k: usize| SocketAddr::from(([127, 0, 1, k as u8], 1));
-        refuse(&mut tx, batch::GSO_DENY_MAX, &host, 20);
-        assert!(tx.gso_active(20));
-        refuse(&mut tx, 1, &|_| host(100), 30);
-        assert!(!tx.gso_active(30));
-        assert_eq!(tx.stats.gso_rejects, batch::GSO_DENY_MAX as u64 + 1);
-        assert_eq!(tx.stats.gso_trains, 0);
+        let mut tx = RingTx::new(true, 250);
+        for now in [20, 2_000_000, 4_000_000] {
+            let group = now as usize / 2_000_000;
+            refuse(&mut tx, 30, &|k| host(group * 30 + k), libc::EMSGSIZE, now);
+            assert!(tx.gso_active(now) && tx.trains_to(&healthy, now));
+        }
+        assert_eq!((tx.stats.gso_rejects, tx.stats.gso_trains), (90, 0));
+        // A machine that cannot segment for anybody (`EIO`) stops trying
+        // after a second with more viewers than it can remember.
+        let host = |k: usize| SocketAddr::from(([127, 1, (k >> 8) as u8, k as u8], 1));
+        for (errno, stops) in [
+            (libc::EIO, true),
+            (libc::EMSGSIZE, false),
+            (libc::EINVAL, false),
+        ] {
+            let mut tx = RingTx::new(true, 250);
+            for round in 0..PLACES / 10 {
+                refuse(&mut tx, 20, &|k| host(20 * round + k), errno, 20);
+                assert!(tx.gso_active(20), "not at the first round");
+            }
+            refuse(&mut tx, 1, &|_| host(2 * PLACES), errno, 2_000_000);
+            assert_eq!(tx.gso_active(2_000_000), !stops, "error {errno}");
+            assert!(tx.gso_active(2_000_000 + GSO_RETRY_US));
+        }
+    }
+
+    /// When the ring says that it splits this socket's trains itself from
+    /// now on, the engine builds none for a minute and then has the ring
+    /// try again. The train it says that of is booked like any other.
+    #[test]
+    fn a_ring_that_gave_up_on_trains_is_asked_again_a_minute_later() {
+        for resent in [true, false] {
+            let mut tx = RingTx::new(true, 250);
+            put(&mut tx, 1000, 1, dst(1), 0);
+            put(&mut tx, 1000, 1, dst(1), 0);
+            assert_eq!(shape(&tx), [(2, 2000)]);
+            tx.pushed = 1;
+            tx.recs[0].flags |= TRAIN;
+            let tag = tx.tag(0);
+            tx.note_send(
+                Event::GsoDisabled {
+                    sock: SockId::new(0, 1),
+                    token: 1,
+                    errno: libc::EOPNOTSUPP,
+                    resent,
+                    tag,
+                },
+                500,
+            );
+            let mut booked = Vec::new();
+            tx.settle(500, |owner, _, sent, lost| booked.push((owner, sent, lost)));
+            assert_eq!(booked, [if resent { (0, 2, 0) } else { (0, 0, 2) }]);
+            assert_eq!(tx.stats.gso_trains, 0);
+            assert!(!tx.gso_active(500) && !tx.gso_active(499 + GSO_RETRY_US));
+            assert!(!tx.trains_to(&dst(9), 500), "to nobody");
+            assert!(tx.gso_active(500 + GSO_RETRY_US));
+            assert!(tx.gso_reenable, "the ring is told then");
+        }
     }
 
     /// Trains are counted when they have left, once, however often a full

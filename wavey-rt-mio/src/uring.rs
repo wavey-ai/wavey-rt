@@ -45,12 +45,12 @@
 //!   for a path MTU below the segment size, `EINVAL`, `EIO`) is queued
 //!   again as plain datagrams before its submit returns, while its bytes
 //!   are still in the arena. A connected socket, or any socket when the
-//!   cause is the device or the kernel, then splits its trains up front
-//!   and probes GSO again after 64 trains, 128, ...
-//!   ([`Event::GsoDisabled`]); on an unconnected socket a refusal that
-//!   belongs to one destination stays with that train
-//!   ([`Event::GsoRefused`]), so one viewer behind a small MTU does not
-//!   cost a shard's other viewers their GSO.
+//!   cause is the kernel, then splits its trains up front and probes GSO
+//!   again after 64 trains, 128, ... ([`Event::GsoDisabled`]); on an
+//!   unconnected socket a refusal is about the route to one destination
+//!   and stays with that train ([`Event::GsoRefused`]), so one viewer
+//!   behind a small MTU or a tunnel does not cost a shard's other viewers
+//!   their GSO.
 //! * **Wait**: `IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG` with a
 //!   `timespec`; no timeout SQE, no timer slack. A deadline
 //!   ([`Ring::submit_and_wait_until`]) is an absolute time from Linux 6.12
@@ -438,7 +438,7 @@ impl SockId {
         (self.0 >> 32) as u32
     }
     #[inline]
-    fn new(idx: usize, gen: u32) -> SockId {
+    pub(crate) fn new(idx: usize, gen: u32) -> SockId {
         SockId(idx as u64 | ((gen as u64) << 32))
     }
 }
@@ -532,7 +532,7 @@ pub enum Event<'a> {
     },
     /// The kernel refused a GSO train for a reason that holds for the whole
     /// socket: any refusal on a connected socket (a segment larger than
-    /// the path MTU, `SO_NO_CHECK`), no checksum offload on the device, a
+    /// the path MTU, `SO_NO_CHECK`, a route that cannot segment), or a
     /// kernel without `UDP_SEGMENT`. The ring now splits this socket's
     /// trains into plain datagrams when they are queued, and tries one as
     /// GSO again after 64 trains, then 128, ... (see [`Ring::set_gso`]).
@@ -554,8 +554,10 @@ pub enum Event<'a> {
     },
     /// The kernel refused one GSO train to `addr` on an unconnected socket
     /// for a reason that belongs to that destination: `EMSGSIZE` (a
-    /// segment does not fit the path MTU) or `EINVAL` (the same on older
-    /// kernels, or no valid destination at all). The socket keeps sending
+    /// segment does not fit the path MTU), `EINVAL` (the same on older
+    /// kernels, or no valid destination at all) or `EIO` (its route cannot
+    /// segment: IPsec, or on older kernels a device without checksum
+    /// offload; that may be so for every route). The socket keeps sending
     /// GSO trains to its other destinations. `resent` as for
     /// [`Event::GsoDisabled`]; the plain datagrams are fragmented by the
     /// kernel if they must be, or fail by themselves as
@@ -1675,22 +1677,24 @@ const TAG_STAMPED: u32 = 1 << 3;
 /// the same way and is reported as a send error.
 #[derive(Clone, Copy, PartialEq)]
 enum Refusal {
-    /// About the socket or the kernel: `EIO` (the device has no checksum
-    /// offload), `EOPNOTSUPP` / `ENOPROTOOPT` (no `UDP_SEGMENT` here).
+    /// About the kernel: `EOPNOTSUPP` / `ENOPROTOOPT` (no `UDP_SEGMENT`
+    /// here).
     Socket,
     /// About this train on this path: `EMSGSIZE` (a segment does not fit
     /// the route's MTU; plain datagrams are fragmented instead) or `EINVAL`
     /// (the same from older kernels; also `SO_NO_CHECK` on the socket, or
-    /// a destination that plain datagrams cannot reach either). For a
-    /// connected socket the path is the socket.
+    /// a destination that plain datagrams cannot reach either) or `EIO`
+    /// (the route goes through IPsec or, on older kernels, a device
+    /// without checksum offload). For a connected socket the path is the
+    /// socket.
     Path,
 }
 
 #[inline]
 fn gso_refusal(errno: i32) -> Option<Refusal> {
     match errno {
-        libc::EMSGSIZE | libc::EINVAL => Some(Refusal::Path),
-        libc::EIO | libc::EOPNOTSUPP | libc::ENOPROTOOPT => Some(Refusal::Socket),
+        libc::EMSGSIZE | libc::EINVAL | libc::EIO => Some(Refusal::Path),
+        libc::EOPNOTSUPP | libc::ENOPROTOOPT => Some(Refusal::Socket),
         _ => None,
     }
 }

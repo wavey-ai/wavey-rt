@@ -3,7 +3,11 @@
 //! per-call heap allocation, zero wrapper overhead).
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod refusals;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
+    use super::refusals::Refusals;
     use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
     use std::io;
     use std::mem::{self, MaybeUninit};
@@ -1036,16 +1040,6 @@ mod linux {
         seg: u16,
     }
 
-    /// Hosts that refused a GSO train while taking the same datagrams
-    /// singly are sent singly for [`GSO_RETRY_US`]. More such hosts at once
-    /// than this turn GSO off for the whole socket for that long.
-    pub const GSO_DENY_MAX: usize = 8;
-    /// How long a GSO refusal is remembered (microseconds). After it a
-    /// train is tried again: where the path still refuses, that costs one
-    /// extra system call per host and period, and nothing is lost or late
-    /// (the datagrams leave singly in the same `submit`).
-    pub const GSO_RETRY_US: u64 = 60_000_000;
-
     /// Scratch for one system call. The shared queue owns all payloads.
     pub struct Sender {
         /// One destination per message.
@@ -1057,17 +1051,16 @@ mod linux {
         /// Packets carried by each message of the last build.
         counts: [u8; BATCH],
         gso: bool,
-        /// No trains before this time: more hosts than `deny` holds
-        /// refused them, so it is this socket's path that cannot segment.
-        gso_off_until: u64,
-        /// Hosts that refused a train, and when each entry lapses. Keyed by
-        /// address without port: segmentation is refused per route.
-        deny: Vec<(IpAddr, u64)>,
+        /// Hosts that refused a train.
+        refusals: Refusals,
         /// The caller's clock at the last `submit` (microseconds).
         now: u64,
         pub stats: super::TxStats,
         #[cfg(test)]
         pub last_plan: Vec<u8>,
+        /// What the kernel "answers" to the next trains, last one first.
+        #[cfg(test)]
+        pub train_errors: Vec<libc::c_int>,
     }
     // SAFETY: the raw pointers in `iovs` and `hdrs` are scratch. `submit`
     // rewrites every one it hands to the kernel before the synchronous
@@ -1091,12 +1084,13 @@ mod linux {
                 cmsgs: unsafe { mem::zeroed() },
                 counts: [0; BATCH],
                 gso: false,
-                gso_off_until: 0,
-                deny: Vec::new(),
+                refusals: Refusals::new(),
                 now: 0,
                 stats: super::TxStats::default(),
                 #[cfg(test)]
                 last_plan: Vec::new(),
+                #[cfg(test)]
+                train_errors: Vec::new(),
             }
         }
 
@@ -1124,26 +1118,12 @@ mod linux {
         /// refusing paths is forgotten, so `true` tries trains again now.
         pub fn set_gso(&mut self, on: bool) {
             self.gso = on;
-            self.gso_off_until = 0;
-            self.deny.clear();
+            self.refusals.clear();
         }
 
         /// True while trains are built (as of the last `submit`).
         pub fn gso(&self) -> bool {
-            self.gso && self.now >= self.gso_off_until
-        }
-
-        /// Records that `host` refused a train but took its datagrams
-        /// singly.
-        fn deny_gso(&mut self, host: IpAddr) {
-            self.stats.gso_rejects += 1;
-            let until = self.now.saturating_add(GSO_RETRY_US);
-            if self.deny.len() < GSO_DENY_MAX {
-                self.deny.push((host, until));
-            } else {
-                self.gso_off_until = until;
-                self.deny.clear();
-            }
+            self.gso && !self.refusals.off(self.now)
         }
 
         /// Lays `packets` out as messages: a run to one destination becomes
@@ -1151,19 +1131,14 @@ mod linux {
         /// is built for host `skip`.
         fn build(&mut self, packets: &[super::Packet], skip: Option<IpAddr>) -> usize {
             let now = self.now;
-            let trains = self.gso && now >= self.gso_off_until;
-            if !self.deny.is_empty() {
-                self.deny.retain(|&(_, until)| until > now);
-            }
+            let trains = self.gso();
+            let picky = skip.is_some() || self.refusals.any(now);
             let mut m = 0;
             let mut i = 0;
             while i < packets.len() {
                 let first = &packets[i];
-                let n = if trains
-                    && (skip.is_none() || skip != Some(first.dst.ip()))
-                    && (self.deny.is_empty()
-                        || !self.deny.iter().any(|&(host, _)| host == first.dst.ip()))
-                {
+                let refuses = |host| skip == Some(host) || self.refusals.contains(host, now);
+                let n = if trains && !(picky && refuses(first.dst.ip())) {
                     super::train_len(&packets[i..])
                 } else {
                     1
@@ -1223,13 +1198,18 @@ mod linux {
             let packets = &packets[..packets.len().min(BATCH)];
             self.now = now;
             // Length of a refused train at the head of `packets` that is
-            // being resent as plain datagrams.
-            let mut refused: Option<usize> = None;
+            // being resent as plain datagrams, and what the kernel said.
+            let mut refused: Option<(usize, libc::c_int)> = None;
             loop {
                 let msgs = self.build(packets, refused.map(|_| packets[0].dst.ip()));
                 #[cfg(test)]
                 {
                     self.last_plan = self.counts[..msgs].to_vec();
+                }
+                #[cfg(test)]
+                if let Some(errno) = self.train_errors.pop_if(|_| self.counts[0] > 1) {
+                    refused = Some((self.counts[0].into(), errno));
+                    continue;
                 }
                 self.stats.syscalls += 1;
                 // SAFETY: `build` pointed the first `msgs` headers at
@@ -1239,11 +1219,14 @@ mod linux {
                     libc::sendmmsg(fd, self.hdrs.as_mut_ptr(), msgs as _, libc::MSG_DONTWAIT)
                 };
                 if n >= 0 {
-                    if refused.is_some() && n > 0 {
+                    if let Some((_, errno)) = refused.filter(|_| n > 0) {
                         // The same datagrams leave singly: it is
                         // segmentation this path refuses (no checksum
                         // offload, IPsec, segment above the path MTU).
-                        self.deny_gso(packets[0].dst.ip());
+                        let (host, trains) = (packets[0].dst.ip(), self.stats.gso_trains);
+                        if self.refusals.insert(host, errno == libc::EIO, trains, now) {
+                            self.stats.gso_rejects += 1;
+                        }
                     }
                     let mut sent = 0;
                     for &c in &self.counts[..n as usize] {
@@ -1259,7 +1242,7 @@ mod linux {
                 let error = io::Error::last_os_error();
                 // sendmmsg reports an error only for its first message.
                 let failed = self.counts[0] as usize;
-                if let Some(train) = refused {
+                if let Some((train, _)) = refused {
                     // A plain datagram to this destination fails too: not
                     // a GSO matter. Every datagram of the train that has
                     // the size of the first shares its fate (a shorter
@@ -1270,19 +1253,17 @@ mod linux {
                         .count();
                     return Err(super::SubmitError { error, failed });
                 }
-                if failed > 1
-                    && matches!(
-                        error.raw_os_error(),
-                        Some(libc::EINVAL | libc::EIO | libc::EMSGSIZE | libc::EOPNOTSUPP)
-                    )
-                {
+                match error.raw_os_error() {
                     // Nothing of the train was sent. Find out whether it is
                     // segmentation or the destination that was refused:
                     // resend it datagram by datagram.
-                    refused = Some(failed);
-                    continue;
+                    Some(errno @ (libc::EINVAL | libc::EIO | libc::EMSGSIZE | libc::EOPNOTSUPP))
+                        if failed > 1 =>
+                    {
+                        refused = Some((failed, errno));
+                    }
+                    _ => return Err(super::SubmitError { error, failed }),
                 }
-                return Err(super::SubmitError { error, failed });
             }
         }
     }
@@ -1331,8 +1312,6 @@ mod linux {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{RecvBatch, Sender};
-#[cfg(target_os = "linux")]
-pub use linux::{GSO_DENY_MAX, GSO_RETRY_US};
 
 /// Sets an `int` socket option at `SOL_SOCKET`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2284,7 +2263,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     mod linux_gso {
-        use super::super::linux::GSO_DENY_MAX;
+        use super::super::refusals::{GSO_RETRY_US, PLACES};
         use super::*;
         use std::time::Duration;
 
@@ -2413,18 +2392,26 @@ mod tests {
         }
 
         /// `SO_NO_CHECK` makes the kernel refuse `UDP_SEGMENT` with a real
-        /// EINVAL while plain datagrams still go out: the path the engine
-        /// takes on a device without checksum offload or behind IPsec.
+        /// EINVAL while plain datagrams still go out, as they do where a
+        /// route takes no trains.
         fn no_checksum(sock: &mio::net::UdpSocket) {
+            set_no_check(sock, 1);
+        }
+
+        /// Undoes [`no_checksum`].
+        fn checksum(sock: &mio::net::UdpSocket) {
+            set_no_check(sock, 0);
+        }
+
+        fn set_no_check(sock: &mio::net::UdpSocket, value: libc::c_int) {
             use std::os::fd::AsRawFd;
-            let one: libc::c_int = 1;
             // SAFETY: plain setsockopt with a live int.
             let rc = unsafe {
                 libc::setsockopt(
                     sock.as_raw_fd(),
                     libc::SOL_SOCKET,
                     libc::SO_NO_CHECK,
-                    std::ptr::from_ref(&one).cast(),
+                    std::ptr::from_ref(&value).cast(),
                     std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                 )
             };
@@ -2440,11 +2427,12 @@ mod tests {
             (s, a)
         }
 
+        /// However many hosts refuse trains, that is their affair alone.
         #[test]
-        fn rejected_train_is_resent_singly_and_gso_backs_off() {
+        fn a_rejected_train_is_resent_singly_and_costs_that_host_only() {
             let (sock, mut tx) = sender(true);
             no_checksum(&sock);
-            let sinks: Vec<_> = (1..=GSO_DENY_MAX + 2).map(sink_on).collect();
+            let sinks: Vec<_> = (1..=20).map(sink_on).collect();
             for (k, (rx, a)) in sinks.iter().enumerate() {
                 let q: Vec<Packet> = (0..4).map(|i| pkt(*a, 600, (k * 4 + i) as u8)).collect();
                 // First send to this host: the train is refused, the same
@@ -2452,37 +2440,41 @@ mod tests {
                 assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 4, "destination {k}");
                 assert_eq!(tx.last_plan, [1, 1, 1, 1]);
                 expect(rx, &q.iter().collect::<Vec<_>>());
-                if k < GSO_DENY_MAX {
-                    assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
-                    assert!(tx.gso(), "one bad destination must not disable GSO");
-                    // Second send: no train is even attempted, to this
-                    // port or another one on the same host.
-                    let before = tx.stats.syscalls;
-                    assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 4);
-                    assert_eq!(tx.stats.syscalls, before + 1);
-                    assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
-                    expect(rx, &q.iter().collect::<Vec<_>>());
-                    let other = std::net::UdpSocket::bind((a.ip(), 0)).unwrap();
-                    other.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-                    let q2: Vec<Packet> = (0..3)
-                        .map(|i| pkt(other.local_addr().unwrap(), 600, i))
-                        .collect();
-                    assert_eq!(tx.submit(&sock, &q2, 0).unwrap(), 3);
-                    assert_eq!(tx.stats.syscalls, before + 2);
-                    expect(&other, &q2.iter().collect::<Vec<_>>());
-                }
+                assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
+                // Second send: no train is even attempted, to this port or
+                // another one on the same host.
+                let before = tx.stats.syscalls;
+                assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 4);
+                assert_eq!(tx.stats.syscalls, before + 1);
+                assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
+                expect(rx, &q.iter().collect::<Vec<_>>());
+                let other = std::net::UdpSocket::bind((a.ip(), 0)).unwrap();
+                other.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                let q2: Vec<Packet> = (0..3)
+                    .map(|i| pkt(other.local_addr().unwrap(), 600, i))
+                    .collect();
+                assert_eq!(tx.submit(&sock, &q2, 0).unwrap(), 3);
+                assert_eq!(tx.stats.syscalls, before + 2);
+                expect(&other, &q2.iter().collect::<Vec<_>>());
             }
-            // More refusing hosts than the deny list holds: off for all.
-            assert!(!tx.gso());
-            assert_eq!(tx.stats.gso_rejects, GSO_DENY_MAX as u64 + 1);
+            assert!(tx.gso());
             assert_eq!(tx.stats.gso_trains, 0);
+            // Next to them, in one call, a host that takes trains.
+            checksum(&sock);
+            let (rx, a) = sink_on(100);
+            let mut q: Vec<Packet> = (0..3).map(|i| pkt(sinks[0].1, 600, i)).collect();
+            q.extend((3..8).map(|i| pkt(a, 600, i)));
+            q.extend((8..10).map(|i| pkt(sinks[19].1, 600, i)));
+            let before = tx.stats.syscalls;
+            assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 10);
+            assert_eq!(tx.last_plan, [1, 1, 1, 5, 1, 1]);
+            assert_eq!(tx.stats.syscalls, before + 1);
+            expect(&rx, &q[3..8].iter().collect::<Vec<_>>());
         }
 
-        /// A refusal is remembered for `GSO_RETRY_US`, per host and for the
-        /// whole socket, then a train is tried again.
+        /// A host is tried again after `GSO_RETRY_US`.
         #[test]
-        fn gso_refusals_lapse_and_trains_are_tried_again() {
-            use super::super::linux::GSO_RETRY_US;
+        fn a_refusal_lapses_and_trains_are_tried_again() {
             let (sock, mut tx) = sender(true);
             no_checksum(&sock);
             let (rx, a) = sink_on(1);
@@ -2497,45 +2489,52 @@ mod tests {
             assert_eq!(tx.submit(&sock, &q, t0 + GSO_RETRY_US).unwrap(), 4);
             assert_eq!((tx.stats.gso_rejects, tx.stats.syscalls), (2, 5));
             expect(&rx, &q.iter().chain(&q).chain(&q).collect::<Vec<_>>());
-            // Fill the list: trains go off for the socket, then come back.
-            let t1 = t0 + GSO_RETRY_US;
-            let sinks: Vec<_> = (2..=GSO_DENY_MAX + 1).map(sink_on).collect();
-            for (_, a) in &sinks {
-                let q: Vec<Packet> = (0..2).map(|i| pkt(*a, 600, i)).collect();
-                assert_eq!(tx.submit(&sock, &q, t1).unwrap(), 2);
-            }
-            assert!(!tx.gso());
-            let before = tx.stats;
-            let (rx9, a9) = sink_on(GSO_DENY_MAX + 2);
-            let q9: Vec<Packet> = (0..4).map(|i| pkt(a9, 600, i)).collect();
-            assert_eq!(tx.submit(&sock, &q9, t1 + 5).unwrap(), 4);
-            assert_eq!(tx.stats.syscalls, before.syscalls + 1, "no train while off");
-            assert!(!tx.gso());
-            // The path is fine again when the period ends (checksums back
-            // on): trains flow.
-            use std::os::fd::AsRawFd;
-            let zero: libc::c_int = 0;
-            // SAFETY: plain setsockopt with a live int.
-            let rc = unsafe {
-                libc::setsockopt(
-                    sock.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_NO_CHECK,
-                    std::ptr::from_ref(&zero).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            assert_eq!(rc, 0);
-            assert_eq!(tx.submit(&sock, &q9, t1 + GSO_RETRY_US).unwrap(), 4);
-            assert!(tx.gso());
-            assert_eq!(tx.last_plan, [4]);
-            assert_eq!(tx.stats.gso_trains, 1);
-            assert_eq!(tx.stats.gso_rejects, before.gso_rejects);
-            expect(&rx9, &q9.iter().chain(&q9).collect::<Vec<_>>());
-            // And to the first host too: its entry went with the list.
-            assert_eq!(tx.submit(&sock, &q, t1 + GSO_RETRY_US).unwrap(), 4);
-            assert_eq!(tx.last_plan, [4]);
+            // The path is fine by the next time.
+            checksum(&sock);
+            assert_eq!(tx.submit(&sock, &q, t0 + 2 * GSO_RETRY_US).unwrap(), 4);
+            assert_eq!((tx.stats.gso_rejects, tx.stats.syscalls), (2, 6));
+            assert_eq!((tx.last_plan.as_slice(), tx.stats.gso_trains), (&[4u8][..], 1));
             expect(&rx, &q.iter().collect::<Vec<_>>());
+        }
+
+        /// A machine that cannot segment for anybody (`EIO`, which no ICMP
+        /// message leads to) stops trying after a second with more viewers
+        /// than it can remember, and tries again after `GSO_RETRY_US`. With
+        /// any other error it never stops.
+        #[test]
+        fn trains_go_off_for_all_only_when_the_machine_cannot_send_them() {
+            // (One socket is all these hosts; nobody looks at what arrives.)
+            let everywhere = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            let port = everywhere.local_addr().unwrap().port();
+            let host = |k: usize| SocketAddr::from(([127, 1, (k >> 8) as u8, k as u8], port));
+            for (errno, stops) in [
+                (libc::EIO, true),
+                (libc::EMSGSIZE, false),
+                (libc::EINVAL, false),
+                (libc::EOPNOTSUPP, false),
+            ] {
+                let (sock, mut tx) = sender(true);
+                let refused = |tx: &mut Sender, k: usize, now: u64| {
+                    tx.train_errors = vec![errno];
+                    let q: Vec<Packet> = (0..2).map(|i| pkt(host(k), 600, i)).collect();
+                    assert_eq!(tx.submit(&sock, &q, now).unwrap(), 2);
+                    assert_eq!(tx.last_plan, [1, 1]);
+                    tx.gso()
+                };
+                for k in 0..2 * PLACES {
+                    assert!(refused(&mut tx, k, 1_000), "error {errno}, host {k}");
+                }
+                let now = 1_001_000;
+                assert_eq!(refused(&mut tx, 2 * PLACES, now), !stops, "error {errno}");
+                let (_, a) = sink_on(200);
+                let q: Vec<Packet> = (0..4).map(|i| pkt(a, 600, i)).collect();
+                tx.train_errors.clear();
+                assert_eq!(tx.submit(&sock, &q, now + 1).unwrap(), 4);
+                assert_eq!(tx.last_plan.len(), if stops { 4 } else { 1 });
+                assert_eq!(tx.submit(&sock, &q, now + GSO_RETRY_US).unwrap(), 4);
+                assert_eq!(tx.last_plan, [4], "error {errno}");
+                assert!(tx.gso());
+            }
         }
 
         /// The busy-poll option sets `SO_BUSY_POLL` and nothing else.
@@ -2573,9 +2572,9 @@ mod tests {
         fn failing_destination_is_not_a_gso_rejection() {
             let (sock, mut tx) = sender(true);
             // Port 0 is not a valid destination: EINVAL for the train and
-            // for a single datagram alike. More such hosts than the deny
-            // list holds must leave GSO untouched.
-            for k in 1..=GSO_DENY_MAX + 2 {
+            // for a single datagram alike. Such hosts are not counted
+            // among those that refuse trains.
+            for k in 1..=10 {
                 let bad: SocketAddr = format!("127.0.2.{k}:0").parse().unwrap();
                 let mut q: Vec<Packet> = (0..3).map(|i| pkt(bad, 500, i)).collect();
                 q.push(pkt(bad, 200, 9));
