@@ -97,17 +97,20 @@ fn the_limits_on_hostile_work_change_no_honest_stream() {
 
 /// The same for streams that are not held to the default 1 Gbit/s, which is
 /// how `MediaLane::Video4k` sends: what is lost and arrives out of order grows
-/// with the rate, and so does what the decoder has to do. (A fixed 8,192 row
-/// operations a millisecond made half to nearly all frames of these late.)
+/// with the rate, and so does what the decoder has to do. (A limit by time
+/// alone made half to nearly all frames of these late.) A receiver that takes
+/// a turn every millisecond has the losses of a whole frame to recover in one.
 #[test]
 fn nor_does_a_stream_that_is_faster() {
     let video = SimCase {
         pace: Pace::MeshVideo,
         mode: DeliveryMode::Immediate,
+        jitter_us: 9_000,
         ..SimCase::new(30, 60, 25.0, 600.0)
     };
     let unpaced = |rate| SimCase {
         pace: Pace::None,
+        jitter_us: 9_000,
         ..SimCase::new(30, 60, 25.0, rate)
     };
     let cases = [
@@ -121,6 +124,15 @@ fn nor_does_a_stream_that_is_faster() {
                 ..unpaced(300.0)
             },
         ),
+        (
+            "mesh video, 600 Mbit/s, bursts, turns of a millisecond",
+            SimCase {
+                burst_len: 4.0,
+                jitter_us: 20_000,
+                turn_us: 1_000,
+                ..video
+            },
+        ),
     ];
     std::thread::scope(|s| {
         for (name, case) in cases {
@@ -128,7 +140,6 @@ fn nor_does_a_stream_that_is_faster() {
                 let run = |limits| {
                     let case = SimCase {
                         secs: 1,
-                        jitter_us: 9_000,
                         limits,
                         ..case
                     };
