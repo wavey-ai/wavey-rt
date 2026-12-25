@@ -1364,6 +1364,189 @@ fn a_key_is_built_over_anything() {
 }
 
 // ---------------------------------------------------------------------------
+// What stays on the stack
+// ---------------------------------------------------------------------------
+
+/// `vaes-vpclmulqdq-avx512` keeps the key in the key: neither key setup nor a
+/// seal or an open leaves a round key or a power of the hash key on the stack,
+/// where nothing would wipe it.
+///
+/// This is about the compiled code. It failed when a part of the pass was a
+/// closure without the kernel's target features that the compiler had not
+/// inlined here: every intrinsic in it was then a call with its operands in
+/// memory. It needs optimised code; the workspace's `dev` profile has that for
+/// this crate.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod stack {
+    use super::*;
+    use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::hint::black_box;
+
+    /// `pthread_attr_t`: 56 bytes in glibc and in musl.
+    #[repr(C, align(16))]
+    struct Attr([u64; 8]);
+
+    type Start = extern "C" fn(*mut c_void) -> *mut c_void;
+
+    extern "C" {
+        fn pthread_attr_init(attr: *mut Attr) -> i32;
+        fn pthread_attr_setstack(attr: *mut Attr, base: *mut c_void, size: usize) -> i32;
+        fn pthread_attr_destroy(attr: *mut Attr) -> i32;
+        fn pthread_create(id: *mut usize, attr: *const Attr, f: Start, arg: *mut c_void) -> i32;
+        fn pthread_join(id: usize, result: *mut *mut c_void) -> i32;
+    }
+
+    /// Runs `f` well below the frames that the thread uses on its way out, so
+    /// that those do not overwrite what `f` leaves.
+    #[inline(never)]
+    fn further_down(f: &mut dyn FnMut()) {
+        let mut pad = [0u8; 48 * 1024];
+        black_box(&mut pad);
+        f();
+        black_box(&mut pad);
+    }
+
+    extern "C" fn start(arg: *mut c_void) -> *mut c_void {
+        // SAFETY: `arg` is the `&mut &mut dyn FnMut()` of `Stack::after`, which
+        // waits for this thread.
+        further_down(unsafe { *arg.cast::<&mut dyn FnMut()>() });
+        std::ptr::null_mut()
+    }
+
+    /// Memory that serves as a thread's stack and can be read as plain bytes
+    /// once the thread has ended.
+    struct Stack(*mut u8);
+
+    impl Stack {
+        const LAYOUT: Layout = match Layout::from_size_align(256 * 1024, 4096) {
+            Ok(layout) => layout,
+            Err(_) => panic!(),
+        };
+
+        fn new() -> Self {
+            // SAFETY: the size is not zero.
+            let base = unsafe { alloc_zeroed(Self::LAYOUT) };
+            if base.is_null() {
+                handle_alloc_error(Self::LAYOUT);
+            }
+            Self(base)
+        }
+
+        /// The whole stack after `f` has run on it. `f` must not panic.
+        fn after(&mut self, mut f: impl FnMut()) -> &[u8] {
+            let size = Self::LAYOUT.size();
+            let mut f: &mut dyn FnMut() = &mut f;
+            let (mut attr, mut id) = (Attr([0; 8]), 0usize);
+            // SAFETY: the block is `size` bytes, aligned to a page, and has no
+            // other user until the thread has been joined; `f` outlives the
+            // thread for the same reason.
+            unsafe {
+                self.0.write_bytes(0, size);
+                assert_eq!(pthread_attr_init(&mut attr), 0);
+                assert_eq!(pthread_attr_setstack(&mut attr, self.0.cast(), size), 0);
+                assert_eq!(pthread_create(&mut id, &attr, start, (&raw mut f).cast()), 0);
+                assert_eq!(pthread_join(id, std::ptr::null_mut()), 0);
+                assert_eq!(pthread_attr_destroy(&mut attr), 0);
+                std::slice::from_raw_parts(self.0, size)
+            }
+        }
+    }
+
+    impl Drop for Stack {
+        fn drop(&mut self) {
+            // SAFETY: allocated in `new` with this layout.
+            unsafe { dealloc(self.0, Self::LAYOUT) }
+        }
+    }
+
+    /// The quadwords that no stack may hold, with their names: all of the key
+    /// tables, and the sums of the two limbs of each power of the hash key.
+    fn secrets(key: &Key) -> Vec<(u64, String)> {
+        // SAFETY: the callers' key is not `Portable`.
+        let k = unsafe { key.tables() };
+        let mut all = Vec::new();
+        for (i, [a, b]) in k.h.iter().enumerate() {
+            let p = k.h.len() - i;
+            all.push((*a, format!("H^{p}")));
+            all.push((*b, format!("H^{p}")));
+            all.push((a ^ b, format!("H^{p} sum")));
+        }
+        for (i, x) in k.hx.iter().enumerate() {
+            all.push((*x, format!("hx{i}")));
+        }
+        for (r, rk) in k.rk.iter().enumerate() {
+            for half in rk.chunks(8) {
+                all.push((u64::from_le_bytes(half.try_into().unwrap()), format!("rk{r}")));
+            }
+        }
+        all
+    }
+
+    /// The names of the secrets that are somewhere in `stack`.
+    fn found(stack: &[u8], secrets: &[(u64, String)]) -> Vec<String> {
+        let set: HashSet<u64> = secrets.iter().map(|s| s.0).collect();
+        let mut names: Vec<String> = stack
+            .windows(8)
+            .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+            .filter(|x| *x != 0 && set.contains(x))
+            .flat_map(|x| secrets.iter().filter(move |s| s.0 == x).map(|s| s.1.clone()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn no_key_material_is_left_on_the_stack() {
+        let kernel = Kernel::VaesVpclmulAvx512;
+        if !kernel.is_supported() {
+            return;
+        }
+        let mut stack = Stack::new();
+        let mut rng = Rng(0x5EED_0009);
+        let key_bytes = Box::new(rng.bytes::<32>());
+        let mut slot = Box::new(MaybeUninit::<Key>::uninit());
+
+        let mut built = false;
+        let left = stack.after(|| built = Key::init(&mut slot, kernel, &key_bytes)).to_vec();
+        assert!(built);
+        // SAFETY: `init` returned `true`. (Not dropped, so not wiped: it is no
+        // secret.)
+        let key = unsafe { slot.assume_init_ref() };
+        let secrets = secrets(key);
+        assert_eq!(found(&left, &secrets), [""; 0], "after key setup");
+
+        // The search finds what there is to find.
+        let left = stack.after(|| {
+            // SAFETY: not `Portable`.
+            black_box(unsafe { key.tables() }.rk);
+        });
+        assert_eq!(found(left, &secrets).len(), 15, "a copy of the round keys");
+
+        // One length or more for each route through the kernel.
+        for len in [0, 48, 100, 188, 208, 209, 240, 300, 357, 400, 480, 512, 560, 1200, 1316, 4000] {
+            let (nonce, aad, plain) = (rng.bytes::<12>(), rng.vec(24), rng.vec(len));
+            let mut buf = plain.clone();
+            let mut tag = [0u8; 16];
+            let left = stack.after(|| tag = key.seal_in_place(nonce, &aad, &mut buf));
+            assert_eq!(found(left, &secrets), [""; 0], "after sealing {len} bytes");
+
+            let mut bad_tag = tag;
+            bad_tag[len % 16] ^= 1;
+            let mut opened = true;
+            let left = stack.after(|| opened = key.open_in_place(nonce, &aad, &mut buf, &bad_tag));
+            assert_eq!(found(left, &secrets), [""; 0], "after refusing {len} bytes");
+            assert!(!opened);
+            let left = stack.after(|| opened = key.open_in_place(nonce, &aad, &mut buf, &tag));
+            assert_eq!(found(left, &secrets), [""; 0], "after opening {len} bytes");
+            assert!(opened && buf == plain);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // No access outside the caller's slices
 // ---------------------------------------------------------------------------
 

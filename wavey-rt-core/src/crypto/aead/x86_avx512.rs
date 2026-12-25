@@ -50,13 +50,26 @@
 //!
 //! GHASH-domain register layout: as in `x86.rs`, each 128-bit lane by itself.
 
-use super::gcm::{self, Backend, KeyData, Nonce, POLY, POWERS};
+use super::gcm::{self, fresh, Backend, KeyData, Nonce, POLY, POWERS};
 use super::x86::Vaes256;
 use core::arch::x86_64::*;
 
 /// The back end of the generic code this kernel uses: key setup and counter
 /// mode. (Not GHASH: this kernel keeps something else in `KeyData::hx`.)
 type Generic = Vaes256<true>;
+
+/// Compiles functions with this kernel's CPU features. Everything else in this
+/// file is `#[inline(always)]` and so becomes a part of one of them. A function
+/// or a closure that is neither may stay on its own and without the features:
+/// then each intrinsic in it is a call with its operands in memory, powers of
+/// the hash key included.
+macro_rules! with_features {
+    ($($function:item)*) => {$(
+        #[target_feature(enable = "sse2,ssse3,sse4.1,aes,pclmulqdq,avx,avx2,bmi2")]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes,vpclmulqdq")]
+        $function
+    )*};
+}
 
 /// Blocks per vector.
 const LANES: usize = 4;
@@ -398,15 +411,6 @@ unsafe fn ghash<const V: usize>(k: &KeyData, y: __m512i, v: &[__m512i; V]) -> __
 // AES
 // ---------------------------------------------------------------------------
 
-/// The same key behind a pointer the compiler knows nothing about, once per
-/// chunk: see `x86.rs`. Without it the round keys and the key powers become
-/// loop constants, more than there are registers for, and some of them go to
-/// the stack, where nothing wipes them.
-#[inline(always)]
-fn fresh(k: &KeyData) -> &KeyData {
-    core::hint::black_box(k)
-}
-
 /// Round key `r` in every lane.
 ///
 /// # Safety
@@ -497,67 +501,31 @@ unsafe fn crypt<const V: usize>(k: &KeyData, c: &mut __m128i, data: &[__m512i; V
 // The pass over a message
 // ---------------------------------------------------------------------------
 
-/// The end of a message, or all of it (`WHOLE`): `rem` bytes, which are
-/// `n = rem.div_ceil(16)` blocks, with the tag's counter block and, unless
-/// `WHOLE`, the block of lengths. Returns the tag.
-///
-/// The `V = n / 4 + 1` vectors hold the data from the first byte on, and the
-/// tag's counter block in the last lane of the last vector. That lane is free
-/// because the last vector has only `n % 4` data blocks.
-///
-/// `s` are the counter blocks with round key 0 added. If `WHOLE`, `sums` has
-/// the products of the associated data and of the lengths; otherwise it is
-/// empty and `y` is the GHASH state.
-///
-/// # Safety
-///
-/// All of the kernel's features; `V == n / 4 + 1 <= 9`, and `V <= 4` if
-/// `WHOLE`; `src` valid for reads and `dst` for writes of `rem` bytes,
-/// identical or disjoint.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
-    k: &KeyData,
-    mut s: [__m512i; V],
-    mut y: __m512i,
-    mut sums: Sums,
-    lengths: __m128i,
-    src: *const u8,
-    dst: *mut u8,
-    rem: usize,
-) -> __m128i {
-    let n = rem.div_ceil(16);
-    debug_assert!(V == n / LANES + 1 && V <= if WHOLE { GROUP } else { VECTORS + 1 });
-    // SAFETY: vectors before the last two are whole, because the last two hold
-    // more than 48 bytes together if `V >= 2`. The masks of the last two leave
-    // out every byte from `rem` on, and masked loads and stores do not access
-    // what is left out; the pointers are made with `wrapping_add` because the
-    // last vector may start up to 15 bytes after `rem`. All loads come before
-    // the first store.
-    //
-    // The powers: vectors before the last four are a group of their own.
-    // Vector `j` of the others starts `n + 1 - 4 * j` blocks before the end,
-    // at most 16 and at least `n % 4 + 1`. The lanes past `H^1` meet blocks
-    // after the data, which are zero.
-    unsafe {
-        let last_at = BYTES * (V - 1);
-        let last_mask = first_bytes(rem.saturating_sub(last_at));
-        // Not used if `V == 1`.
-        let prev_mask = first_bytes(rem + BYTES - last_at);
-
-        let mut data = [_mm512_setzero_si512(); V];
-        for (j, d) in data.iter_mut().enumerate() {
-            let p = src.wrapping_add(BYTES * j);
-            *d = if j + 1 == V {
-                _mm512_maskz_loadu_epi8(last_mask, p.cast())
-            } else if j + 2 == V {
-                _mm512_maskz_loadu_epi8(prev_mask, p.cast())
-            } else {
-                _mm512_loadu_si512(p.cast())
-            };
-        }
-
-        let mut hash = |hashed: &[__m512i; V]| {
+with_features! {
+    /// The GHASH half of [`last_vectors`]: takes its vectors as `hashed`, the
+    /// ciphertext with zeroes after it, and returns the hash. Not
+    /// `#[inline(always)]`: the compiler inlines it by itself, and forcing it to
+    /// made the code for 500 bytes and more longer.
+    ///
+    /// # Safety
+    ///
+    /// All of the kernel's features; `V`, `n`, `y` and `sums` as in
+    /// `last_vectors`.
+    #[inline]
+    unsafe fn last_hash<const V: usize, const WHOLE: bool>(
+        k: &KeyData,
+        hashed: &[__m512i; V],
+        mut y: __m512i,
+        mut sums: Sums,
+        lengths: __m128i,
+        n: usize,
+    ) -> __m128i {
+        // SAFETY: register-only apart from the key. Vectors before the last four
+        // are a group of their own. Vector `j` of the others starts
+        // `n + 1 - 4 * j` blocks before the end, at most 16 and at least
+        // `n % 4 + 1`. The lanes past `H^1` meet blocks after the data, which are
+        // zero.
+        unsafe {
             let first = V.saturating_sub(GROUP);
             for (j, v) in hashed.iter().enumerate() {
                 let mut x = reverse(*v);
@@ -589,11 +557,68 @@ unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
                 sums.mul(x, h);
             }
             sums.total()
-        };
+        }
+    }
+}
+
+/// The end of a message, or all of it (`WHOLE`): `rem` bytes, which are
+/// `n = rem.div_ceil(16)` blocks, with the tag's counter block and, unless
+/// `WHOLE`, the block of lengths. Returns the tag.
+///
+/// The `V = n / 4 + 1` vectors hold the data from the first byte on, and the
+/// tag's counter block in the last lane of the last vector. That lane is free
+/// because the last vector has only `n % 4` data blocks.
+///
+/// `s` are the counter blocks with round key 0 added. If `WHOLE`, `sums` has
+/// the products of the associated data and of the lengths; otherwise it is
+/// empty and `y` is the GHASH state.
+///
+/// # Safety
+///
+/// All of the kernel's features; `V == n / 4 + 1 <= 9`, and `V <= 4` if
+/// `WHOLE`; `src` valid for reads and `dst` for writes of `rem` bytes,
+/// identical or disjoint.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
+    k: &KeyData,
+    mut s: [__m512i; V],
+    y: __m512i,
+    sums: Sums,
+    lengths: __m128i,
+    src: *const u8,
+    dst: *mut u8,
+    rem: usize,
+) -> __m128i {
+    let n = rem.div_ceil(16);
+    debug_assert!(V == n / LANES + 1 && V <= if WHOLE { GROUP } else { VECTORS + 1 });
+    // SAFETY: vectors before the last two are whole, because the last two hold
+    // more than 48 bytes together if `V >= 2`. The masks of the last two leave
+    // out every byte from `rem` on, and masked loads and stores do not access
+    // what is left out; the pointers are made with `wrapping_add` because the
+    // last vector may start up to 15 bytes after `rem`. All loads come before
+    // the first store.
+    unsafe {
+        let last_at = BYTES * (V - 1);
+        let last_mask = first_bytes(rem.saturating_sub(last_at));
+        // Not used if `V == 1`.
+        let prev_mask = first_bytes(rem + BYTES - last_at);
+
+        let mut data = [_mm512_setzero_si512(); V];
+        for (j, d) in data.iter_mut().enumerate() {
+            let p = src.wrapping_add(BYTES * j);
+            *d = if j + 1 == V {
+                _mm512_maskz_loadu_epi8(last_mask, p.cast())
+            } else if j + 2 == V {
+                _mm512_maskz_loadu_epi8(prev_mask, p.cast())
+            } else {
+                _mm512_loadu_si512(p.cast())
+            };
+        }
 
         let mut tag = _mm_setzero_si128();
         if OPEN {
-            tag = hash(&data);
+            tag = last_hash::<V, WHOLE>(k, &data, y, sums, lengths, n);
         }
         rounds(k, &mut s, 1, 14);
         last_round(k, &mut s, &data);
@@ -610,7 +635,7 @@ unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
             }
         }
         if !OPEN {
-            tag = hash(&s);
+            tag = last_hash::<V, WHOLE>(k, &s, y, sums, lengths, n);
         }
         _mm_xor_si128(Generic::x_from_ghash(tag), mask)
     }
@@ -821,115 +846,104 @@ unsafe fn end_keystream<const V: usize>(
     got.append(&mut out);
 }
 
-/// The `#[target_feature]` entry points, as the `kernel!` macro makes them for
-/// the other kernels.
-macro_rules! entry_points {
-    ($features:literal) => {
-        /// # Safety
-        ///
-        /// The CPU must support this kernel's features.
-        #[target_feature(enable = $features)]
-        pub(super) unsafe fn key_setup(k: &mut KeyData, key: &[u8; 32]) {
-            // SAFETY: the features are enabled here and present per the
-            // caller's contract.
-            unsafe {
-                gcm::key_setup::<Generic>(k, key);
-                lay_out(k);
-            }
+// The entry points, as the `kernel!` macro makes them for the other kernels.
+with_features! {
+    /// # Safety
+    ///
+    /// The CPU must support this kernel's features.
+    pub(super) unsafe fn key_setup(k: &mut KeyData, key: &[u8; 32]) {
+        // SAFETY: the features are enabled here and present per the
+        // caller's contract.
+        unsafe {
+            gcm::key_setup::<Generic>(k, key);
+            lay_out(k);
         }
+    }
 
-        /// # Safety
-        ///
-        /// As `gcm::seal`, on a CPU with this kernel's features.
-        #[target_feature(enable = $features)]
-        pub(super) unsafe fn seal(
-            k: &KeyData,
-            nonce: Nonce,
-            aad: &[u8],
-            src: *const u8,
-            dst: *mut u8,
-            len: usize,
-        ) -> [u8; 16] {
-            let mut tag = [0u8; 16];
-            // SAFETY: forwarded contract; `tag` is 16 writable bytes.
-            unsafe {
-                let t = pass::<false>(k, nonce, aad, src, dst, len);
-                Generic::x_store(tag.as_mut_ptr(), t);
-            }
-            tag
+    /// # Safety
+    ///
+    /// As `gcm::seal`, on a CPU with this kernel's features.
+    pub(super) unsafe fn seal(
+        k: &KeyData,
+        nonce: Nonce,
+        aad: &[u8],
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+    ) -> [u8; 16] {
+        let mut tag = [0u8; 16];
+        // SAFETY: forwarded contract; `tag` is 16 writable bytes.
+        unsafe {
+            let t = pass::<false>(k, nonce, aad, src, dst, len);
+            Generic::x_store(tag.as_mut_ptr(), t);
         }
+        tag
+    }
 
-        /// # Safety
-        ///
-        /// As `gcm::open`, on a CPU with this kernel's features.
-        #[target_feature(enable = $features)]
-        pub(super) unsafe fn open(
-            k: &KeyData,
-            nonce: Nonce,
-            aad: &[u8],
-            src: *const u8,
-            dst: *mut u8,
-            len: usize,
-            tag: &[u8; 16],
-        ) -> bool {
-            let mut expected = [0u8; 16];
-            // SAFETY: forwarded contract; `expected` is 16 writable bytes.
-            unsafe {
-                let t = pass::<true>(k, nonce, aad, src, dst, len);
-                Generic::x_store(expected.as_mut_ptr(), t);
-                gcm::conclude_open::<Generic>(k, nonce, src, dst, len, &expected, tag)
-            }
+    /// # Safety
+    ///
+    /// As `gcm::open`, on a CPU with this kernel's features.
+    pub(super) unsafe fn open(
+        k: &KeyData,
+        nonce: Nonce,
+        aad: &[u8],
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+        tag: &[u8; 16],
+    ) -> bool {
+        let mut expected = [0u8; 16];
+        // SAFETY: forwarded contract; `expected` is 16 writable bytes.
+        unsafe {
+            let t = pass::<true>(k, nonce, aad, src, dst, len);
+            Generic::x_store(expected.as_mut_ptr(), t);
+            gcm::conclude_open::<Generic>(k, nonce, src, dst, len, &expected, tag)
         }
+    }
 
-        /// Test support, as in the `kernel!` macro: the keystream that this
-        /// kernel's own steps make from there (the end of a message in one to
-        /// nine vectors, then a chunk), and `AES_K` of the blocks in `want`.
-        ///
-        /// # Safety
-        ///
-        /// The CPU must support this kernel's features.
-        #[cfg(test)]
-        #[target_feature(enable = $features)]
-        pub(super) unsafe fn keystream(
-            k: &KeyData,
-            nonce: Nonce,
-            singles: usize,
-            eights: u64,
-            want: &mut Vec<[u8; 16]>,
-        ) -> Vec<[u8; 16]> {
-            let mut got = Vec::new();
-            // SAFETY: the features are enabled here and present per the
-            // caller's contract; `out` has room for what each step writes.
-            unsafe {
-                let mut c = Generic::ctr_init(nonce);
-                let [j0] = Generic::x_ctrs::<1>(&mut c);
-                for _ in 0..singles {
-                    let _ = Generic::x_ctrs::<1>(&mut c);
-                }
-                for _ in 0..eights {
-                    let _ = Generic::x_ctrs::<8>(&mut c);
-                }
-                end_keystream::<1>(k, &mut c, j0, &mut got);
-                end_keystream::<2>(k, &mut c, j0, &mut got);
-                end_keystream::<3>(k, &mut c, j0, &mut got);
-                end_keystream::<4>(k, &mut c, j0, &mut got);
-                end_keystream::<5>(k, &mut c, j0, &mut got);
-                end_keystream::<6>(k, &mut c, j0, &mut got);
-                end_keystream::<7>(k, &mut c, j0, &mut got);
-                end_keystream::<8>(k, &mut c, j0, &mut got);
-                end_keystream::<9>(k, &mut c, j0, &mut got);
-                let mut out = [[0u8; 16]; LANES * VECTORS];
-                let zero = [_mm512_setzero_si512(); VECTORS];
-                store(out.as_mut_ptr().cast(), &crypt(k, &mut c, &zero));
-                got.extend_from_slice(&out);
-                want.truncate(got.len());
-                gcm::encrypt_blocks::<Generic>(k, want);
+    /// Test support, as in the `kernel!` macro: the keystream that this
+    /// kernel's own steps make from there (the end of a message in one to
+    /// nine vectors, then a chunk), and `AES_K` of the blocks in `want`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support this kernel's features.
+    #[cfg(test)]
+    pub(super) unsafe fn keystream(
+        k: &KeyData,
+        nonce: Nonce,
+        singles: usize,
+        eights: u64,
+        want: &mut Vec<[u8; 16]>,
+    ) -> Vec<[u8; 16]> {
+        let mut got = Vec::new();
+        // SAFETY: the features are enabled here and present per the
+        // caller's contract; `out` has room for what each step writes.
+        unsafe {
+            let mut c = Generic::ctr_init(nonce);
+            let [j0] = Generic::x_ctrs::<1>(&mut c);
+            for _ in 0..singles {
+                let _ = Generic::x_ctrs::<1>(&mut c);
             }
-            got
+            for _ in 0..eights {
+                let _ = Generic::x_ctrs::<8>(&mut c);
+            }
+            end_keystream::<1>(k, &mut c, j0, &mut got);
+            end_keystream::<2>(k, &mut c, j0, &mut got);
+            end_keystream::<3>(k, &mut c, j0, &mut got);
+            end_keystream::<4>(k, &mut c, j0, &mut got);
+            end_keystream::<5>(k, &mut c, j0, &mut got);
+            end_keystream::<6>(k, &mut c, j0, &mut got);
+            end_keystream::<7>(k, &mut c, j0, &mut got);
+            end_keystream::<8>(k, &mut c, j0, &mut got);
+            end_keystream::<9>(k, &mut c, j0, &mut got);
+            let mut out = [[0u8; 16]; LANES * VECTORS];
+            let zero = [_mm512_setzero_si512(); VECTORS];
+            store(out.as_mut_ptr().cast(), &crypt(k, &mut c, &zero));
+            got.extend_from_slice(&out);
+            want.truncate(got.len());
+            gcm::encrypt_blocks::<Generic>(k, want);
         }
-    };
+        got
+    }
 }
-
-entry_points!(
-    "sse2,ssse3,sse4.1,aes,pclmulqdq,avx,avx2,bmi2,avx512f,avx512bw,avx512vl,vaes,vpclmulqdq"
-);
