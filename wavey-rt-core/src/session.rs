@@ -2262,6 +2262,31 @@ impl Session {
         }
     }
 
+    /// Whether the last packet of a frame is always followed by repairs,
+    /// whatever `fec_credit` says.
+    #[inline]
+    fn closes_tails(&self) -> bool {
+        let srtt = self.rtt.srtt_us() as u64;
+        let rttvar = self.rtt.rttvar_us() as u64;
+        self.cfg.delivery_mode == DeliveryMode::Immediate
+            || self.cfg.latency_us <= srtt + (srtt / 5).min(15_000) + 2 * rttvar
+    }
+
+    /// How many repairs [`closes_tails`](Self::closes_tails) means for a frame
+    /// of `frag_count` packets.
+    #[inline]
+    fn tail_repairs(&self, frag_count: u16) -> usize {
+        if frag_count < 32 {
+            1
+        } else if self.peer_burst_fp8 >= 768 {
+            4 // mean burst >= 3.0: close burst-4 tail drops without 41.7 ms inter-frame stall
+        } else if self.peer_burst_fp8 >= 448 || self.peer_loss_ppm >= 120_000 {
+            3 // burst >= 1.75 or >= 12% loss
+        } else {
+            2
+        }
+    }
+
     #[inline]
     fn maybe_schedule_proactive_fec(&mut self, now_us: u64, last_sent_seq: u32, meta: SourceMeta) {
         let (prio, _) = Priority::from_flags(meta.flags);
@@ -2272,11 +2297,7 @@ impl Session {
         }
         self.fec_credit = self.fec_credit.saturating_add(rate_ppm);
         let multi_frag_end = meta.frag_count > 1 && meta.frag_idx + 1 >= meta.frag_count;
-        let srtt = self.rtt.srtt_us() as u64;
-        let rttvar = self.rtt.rttvar_us() as u64;
-        let close_tail_always = multi_frag_end
-            && (self.cfg.delivery_mode == DeliveryMode::Immediate
-                || self.cfg.latency_us <= srtt + (srtt / 5).min(15_000) + 2 * rttvar);
+        let close_tail_always = multi_frag_end && self.closes_tails();
         let threshold = if close_tail_always {
             1
         } else if multi_frag_end {
@@ -2292,14 +2313,8 @@ impl Session {
         } else {
             u64::MAX
         };
-        let max_tail_repairs = if close_tail_always && meta.frag_count >= 32 {
-            if self.peer_burst_fp8 >= 768 {
-                4usize // mean burst >= 3.0: close burst-4 tail drops without 41.7 ms inter-frame stall
-            } else if self.peer_burst_fp8 >= 448 || self.peer_loss_ppm >= 120_000 {
-                3usize // burst >= 1.75 or >= 12% loss
-            } else {
-                2usize
-            }
+        let max_tail_repairs = if close_tail_always {
+            self.tail_repairs(meta.frag_count)
         } else {
             1usize
         };
@@ -4911,6 +4926,66 @@ impl Session {
             }
         }
         t
+    }
+
+    /// When to call again, for a caller that sleeps until then:
+    /// [`next_timeout_us`](Self::next_timeout_us), or earlier if the rest of
+    /// the queued frames may leave before it.
+    ///
+    /// While a frame waits for the pacer, `next_timeout_us` is the moment a
+    /// whole pacing quantum may leave. The last batch of a frame gains
+    /// nothing by that wait and the frame is complete only with it, so this
+    /// names the moment all of it may leave, the proactive repairs that go
+    /// with it included: half a quantum (0.17 ms at the default 350 us)
+    /// earlier on average for a frame without repairs, less with them. It is
+    /// never more ahead of the pacer than any other batch, and asks for no
+    /// more wakes than `next_timeout_us`: what is left is counted generously,
+    /// and a batch that would not be the last waits as before.
+    pub fn next_wake_us(&self, now_us: u64) -> Option<u64> {
+        let at = self.next_timeout_us(now_us)?;
+        if at <= now_us || !self.tx_used {
+            return Some(at);
+        }
+        let left = self.snd_next_seq.wrapping_sub(self.snd_next_new) as usize;
+        let repairs = self.snd_proactive_repairs.len();
+        if left + repairs == 0 {
+            return Some(at);
+        }
+        let bytes = self.unsent_wire_bytes(left, repairs);
+        Some(at.min(self.pacer.next_send_all_us(now_us, bytes)))
+    }
+
+    /// What the pacer will count, at most, until the queued frames are out:
+    /// `left` packets of them, the `repairs` that wait, those that sending
+    /// the rest will add, and the copies of all these for a second path.
+    fn unsent_wire_bytes(&self, left: usize, mut repairs: usize) -> usize {
+        let slot = |seq: u32| self.snd.get(seq as usize & self.snd_mask);
+        let next = slot(self.snd_next_new).filter(|_| left > 0);
+        let prio = match (next, self.snd_proactive_repairs.front()) {
+            (Some(s), _) => s.priority(),
+            (None, Some(r)) => r.priority,
+            (None, None) => Priority::Ref,
+        };
+        if let Some(next) = next {
+            let ppm = u64::from(self.target_proactive_fec_ppm(prio));
+            if ppm > 0 {
+                let last = slot(self.snd_next_seq.wrapping_sub(1)).unwrap_or(next);
+                let frames = last.frame_id.wrapping_sub(next.frame_id) as usize;
+                let frames = frames.min(left - 1) + 1;
+                let credit = u64::from(self.fec_credit) + left as u64 * ppm;
+                // As `maybe_schedule_proactive_fec` will: one repair for each
+                // million, and at the end of a frame those that close it, or
+                // one for 350,000.
+                repairs += if self.closes_tails() {
+                    let frags = next.frag_count.max(last.frag_count);
+                    (credit / 1_000_000) as usize + frames * self.tail_repairs(frags)
+                } else {
+                    ((credit + frames as u64 * 650_000) / 1_000_000) as usize
+                };
+            }
+        }
+        let each = MEDIA_HDR_LEN + self.cfg.max_payload + AEAD_TAG_LEN + 28;
+        ((left + repairs) * each + repairs * META_PREFIX_LEN) * self.paths.copies(prio)
     }
 }
 

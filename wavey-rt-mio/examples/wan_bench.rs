@@ -457,6 +457,9 @@ struct PollIo {
     /// Take GSO trains from the kernel whole (`--gro`).
     #[cfg(target_os = "linux")]
     gro: bool,
+    /// A socket that has `UDP_GRO` on from the start: see [`PollIo::new`].
+    #[cfg(target_os = "linux")]
+    _gro_on: Option<Box<dyn std::os::fd::AsFd + Send>>,
     #[cfg(target_os = "linux")]
     tx: LinuxBatchTx,
     /// Socket of the datagrams waiting in `tx`.
@@ -472,14 +475,28 @@ struct PollIo {
 
 impl PollIo {
     fn new() -> Self {
+        // The first socket of a machine with `UDP_GRO` changes the kernel's
+        // code and the first of a batch makes the room for trains: some
+        // tenths of a millisecond. `wan-rx` knows its socket's peer, and sets
+        // the option, only when the stream already arrives, so an idle socket
+        // has it before that.
+        #[cfg(target_os = "linux")]
+        let mut rx = Box::new(RecvBatch::new());
+        #[cfg(target_os = "linux")]
+        let gro_on = want_gro()
+            .then(|| bind_udp(SocketAddr::from(([127, 0, 0, 1], 0))))
+            .filter(|s| rx.enable_gro(s))
+            .map(|s| Box::new(s) as _);
         Self {
             poll: Poll::new().expect("poll"),
             waiter: Waiter::new(16),
             socks: Vec::new(),
             #[cfg(target_os = "linux")]
-            rx: Box::new(RecvBatch::new()),
+            rx,
             #[cfg(target_os = "linux")]
             gro: want_gro(),
+            #[cfg(target_os = "linux")]
+            _gro_on: gro_on,
             #[cfg(target_os = "linux")]
             tx: LinuxBatchTx::new(),
             #[cfg(target_os = "linux")]
@@ -1275,7 +1292,7 @@ impl Gate {
     /// Returns when it is due next.
     #[inline]
     fn close(&mut self, k: usize, s: &Session, now_us: u64) -> u64 {
-        self.due[k] = s.next_timeout_us(now_us).unwrap_or(u64::MAX);
+        self.due[k] = s.next_wake_us(now_us).unwrap_or(u64::MAX);
         self.due[k]
     }
 }
@@ -1828,7 +1845,7 @@ fn relay_loop<I: Io>(
         if let Some(t) = in_sess.next_timeout_us(cur_us) {
             earliest = earliest.min(t);
         }
-        if let Some(t) = out_sess.next_timeout_us(cur_us) {
+        if let Some(t) = out_sess.next_wake_us(cur_us) {
             earliest = earliest.min(t);
         }
         if io.blocked(tok_out) {

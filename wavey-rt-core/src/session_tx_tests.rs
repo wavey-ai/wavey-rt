@@ -686,6 +686,56 @@ fn rtt_is_still_measured_when_the_round_trip_exceeds_the_keep_floor() {
     assert!(w >= keep / 10_000 && w <= keep / 10_000 + 2, "window {w}, keep {keep}");
 }
 
+/// `next_wake_us` counts the repairs that adaptive FEC adds at the loss the
+/// peer reports, those that close a frame included (up to four after bursts):
+/// the last datagram is out no later than for a caller that sleeps by
+/// `next_timeout_us`, after no more wakes. (`tests/next_wake.rs` has the rest.)
+#[test]
+fn a_wake_counts_the_repairs_of_adaptive_fec() {
+    let (mut earlier, mut repairs) = (0, 0);
+    for mode in [DeliveryMode::Immediate, DeliveryMode::Tsbpd] {
+        for loss in [20_000, 100_000, 150_000, 300_000] {
+            for burst in [256, 512, 1_024] {
+                for bytes in (2_000..150_000).step_by(3_333) {
+                    let send = |wake: fn(&Session, u64) -> Option<u64>| {
+                        let mut s = Session::new(SessionConfig {
+                            delivery_mode: mode,
+                            latency_us: 40_000,
+                            max_bw_bps: 125_000_000,
+                            fec_mode: FecMode::Adaptive,
+                            ..SessionConfig::default()
+                        });
+                        s.seed_rtt_us(30_000);
+                        (s.peer_loss_ppm, s.peer_burst_fp8) = (loss, burst);
+                        s.send_frame(1_000, 0, Priority::Ref, &vec![5; bytes])
+                            .unwrap();
+                        let mut buf = [0; MAX_DATAGRAM_LEN];
+                        let (mut now, mut done, mut wakes) = (1_000, 0, 0);
+                        loop {
+                            while s.poll_transmit(now, &mut buf).is_some() {
+                                done = now;
+                            }
+                            if !s.next_timeout_us(now).is_some_and(|t| t < now + 1_000) {
+                                return (done, wakes, s.stats.repairs_proactive_sent);
+                            }
+                            now = wake(&s, now).unwrap();
+                            wakes += 1;
+                        }
+                    };
+                    let old = send(|s, now| s.next_timeout_us(now));
+                    let new = send(|s, now| s.next_wake_us(now));
+                    let what = format!("{mode:?} {loss} {burst} {bytes}: {new:?} {old:?}");
+                    assert!(new.0 <= old.0 && new.1 <= old.1 && new.2 == old.2, "{what}");
+                    earlier += u32::from(new.0 < old.0);
+                    repairs += new.2;
+                }
+            }
+        }
+    }
+    assert!(earlier > 500, "{earlier} of 1,080 frames");
+    assert!(repairs > 5_000, "{repairs}");
+}
+
 #[test]
 fn acknowledged_streams_never_take_the_age_path() {
     // With feedback flowing the head is always young: the floor only moves on
