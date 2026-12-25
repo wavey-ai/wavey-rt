@@ -27,7 +27,7 @@
 //! products are like-lane multiplications too. Carry-less products are plain
 //! 128-bit integers: lane 0 low, lane 1 high.
 
-use super::gcm::{self, fresh, Backend, KeyData, Nonce, POLY, POWERS};
+use super::gcm::{self, Backend, KeyData, Nonce, POLY, POWERS};
 use core::arch::aarch64::*;
 
 /// Two `u64` lanes at the alignment of a vector register.
@@ -195,10 +195,6 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
     #[inline(always)]
     unsafe fn x_mul_acc(acc: &mut [uint8x16_t; 3], x: uint8x16_t, k: &KeyData, p: usize) {
         let i = POWERS - p;
-        // Every group ends with the powers 2 and 1. Without a new pointer here
-        // the compiler loads all of a group's powers at its start, and has to
-        // put the last ones on the stack until their turn.
-        let k = if p == 2 { fresh(k) } else { k };
         // SAFETY: the two loads read one `[u64; 2]` table entry each (index
         // checked by the slice access). Every entry is 16-byte aligned:
         // `KeyData` is, and `h` and `hsw` start at multiples of 16 (checked at
@@ -215,6 +211,11 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
             acc[0] = veorq_u8(acc[0], vreinterpretq_u8_p128(ll));
             acc[1] = Self::xor3(acc[1], vreinterpretq_u8_p128(m1), vreinterpretq_u8_p128(m2));
             acc[2] = veorq_u8(acc[2], vreinterpretq_u8_p128(hh));
+            // The powers of the blocks to come are loaded behind this: all of
+            // them at once are more than there are registers for.
+            for x in acc {
+                *x = Self::x_pin(*x);
+            }
         }
     }
 
@@ -250,11 +251,22 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
     }
 
     #[inline(always)]
+    unsafe fn x_pin(mut x: uint8x16_t) -> uint8x16_t {
+        // SAFETY: there is no instruction in it: `x` goes in and comes out in
+        // the same register.
+        unsafe {
+            core::arch::asm!("/* {0:v} */", inout(vreg) x, options(nostack, preserves_flags));
+        }
+        x
+    }
+
+    #[inline(always)]
     unsafe fn x_aes_xor<const N: usize>(
         k: &KeyData,
         blocks: &[uint8x16_t; N],
         data: &[uint8x16_t; N],
         count: usize,
+        mut between: impl FnMut(usize),
     ) -> [uint8x16_t; N] {
         // SAFETY: each load reads one 16-byte round key from `k.rk`; the rest
         // is register-only. AESE xors the round key in *before* SubBytes and
@@ -262,14 +274,18 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
         // last round is AESE with key 13, and key 14 is xored in at the end,
         // together with the data.
         unsafe {
-            let k = fresh(k);
             let mut s = *blocks;
-            for rk in &k.rk[..13] {
-                let rk = vld1q_u8(rk.as_ptr());
-                for b in s.iter_mut().take(count) {
-                    *b = vaesmcq_u8(vaeseq_u8(*b, rk));
-                }
+            // Written out: the compiler does not unroll a loop with pins in it.
+            macro_rules! rounds {
+                ($($r:literal)*) => {$(
+                    let rk = vld1q_u8(k.rk[$r].as_ptr());
+                    for b in s.iter_mut().take(count) {
+                        *b = vaesmcq_u8(vaeseq_u8(*b, rk));
+                    }
+                    between($r + 1);
+                )*};
             }
+            rounds!(0 1 2 3 4 5 6 7 8 9 10 11 12);
             let k13 = vld1q_u8(k.rk[13].as_ptr());
             let k14 = vld1q_u8(k.rk[14].as_ptr());
             for (b, d) in s.iter_mut().zip(data).take(count) {
@@ -341,33 +357,18 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
         src: *const u8,
         dst: *mut u8,
     ) -> [uint8x16_t; 8] {
-        // SAFETY: the caller guarantees 128 readable and 128 writable bytes;
-        // all of the input is loaded before any output is stored.
-        unsafe {
-            let ctrs = Self::x_ctrs::<8>(c);
-            let out = Self::x_aes_xor::<8>(k, &ctrs, &Self::chunk_hold(src), 8);
-            for (i, block) in out.iter().enumerate() {
-                vst1q_u8(dst.add(16 * i), *block);
-            }
-            out
-        }
+        // SAFETY: forwarded contract.
+        unsafe { chunk_crypt::<EOR3>(k, c, src, dst, |_| ()) }
     }
 
     #[inline(always)]
     unsafe fn chunk_ghash(k: &KeyData, y: uint8x16_t, held: [uint8x16_t; 8]) -> uint8x16_t {
-        // SAFETY: register-only apart from the table loads in `x_mul_acc`
-        // (powers 8 down to 1).
-        unsafe {
-            let mut acc = [vdupq_n_u8(0); 3];
-            for (i, block) in held.iter().enumerate() {
-                let mut x = vrev64q_u8(*block);
-                if i == 0 {
-                    x = veorq_u8(x, y);
-                }
-                Self::x_mul_acc(&mut acc, x, k, 8 - i);
-            }
-            Self::x_reduce(&acc)
+        let mut hash = ChunkHash::<EOR3>::new(y, held);
+        for i in 0..9 {
+            // SAFETY: the steps in their order.
+            unsafe { hash.step(k, i) };
         }
+        hash.y
     }
 
     #[inline(always)]
@@ -379,13 +380,77 @@ unsafe impl<const EOR3: bool> Backend for Neon<EOR3> {
         src: *const u8,
         dst: *mut u8,
     ) -> (uint8x16_t, [uint8x16_t; 8]) {
+        let mut hash = ChunkHash::<EOR3>::new(y, held);
         // SAFETY: forwarded contract. `held` is in registers, so nothing the
-        // cipher writes can change what is hashed. The two calls do not depend
-        // on each other and the processor overlaps them.
+        // cipher writes can change what is hashed.
+        let out = unsafe { chunk_crypt::<EOR3>(k, c, src, dst, |r| hash.step(k, r - 1)) };
+        (hash.y, out)
+    }
+}
+
+/// GHASH of a chunk in steps, to be taken between AES rounds.
+struct ChunkHash<const EOR3: bool> {
+    held: [uint8x16_t; 8],
+    acc: [uint8x16_t; 3],
+    /// The state before the chunk, and after the last step the one after it.
+    y: uint8x16_t,
+}
+
+impl<const EOR3: bool> ChunkHash<EOR3> {
+    #[inline(always)]
+    fn new(y: uint8x16_t, held: [uint8x16_t; 8]) -> Self {
+        // SAFETY: register-only, NEON (always present on this target).
+        let acc = unsafe { [vdupq_n_u8(0); 3] };
+        Self { held, acc, y }
+    }
+
+    /// Step `i`: 0 to 7 are the products of the blocks, 8 is the reduction, and
+    /// there is nothing to do after it.
+    ///
+    /// # Safety
+    ///
+    /// `Neon<EOR3>`'s CPU features.
+    #[inline(always)]
+    unsafe fn step(&mut self, k: &KeyData, i: usize) {
+        // SAFETY: register-only apart from the table loads in `x_mul_acc`
+        // (powers 8 down to 1).
         unsafe {
-            let y = Self::chunk_ghash(k, y, held);
-            (y, Self::chunk_crypt(k, c, src, dst))
+            if i < 8 {
+                let x = vrev64q_u8(self.held[i]);
+                let x = if i == 0 { veorq_u8(x, self.y) } else { x };
+                Neon::<EOR3>::x_mul_acc(&mut self.acc, x, k, 8 - i);
+            } else if i == 8 {
+                self.y = Neon::<EOR3>::x_pin(Neon::<EOR3>::x_reduce(&self.acc));
+            }
         }
+    }
+}
+
+/// Counter mode over 128 bytes, `between` as for [`Backend::x_aes_xor`].
+/// Returns the output.
+///
+/// # Safety
+///
+/// `Neon<EOR3>`'s CPU features; `src` valid for reads and `dst` for writes of
+/// 128 bytes, identical or disjoint.
+#[inline(always)]
+unsafe fn chunk_crypt<const EOR3: bool>(
+    k: &KeyData,
+    c: &mut (uint32x4_t, u32),
+    src: *const u8,
+    dst: *mut u8,
+    between: impl FnMut(usize),
+) -> [uint8x16_t; 8] {
+    // SAFETY: all of the input is loaded before any output is stored; block `i`
+    // is at `16 * i`.
+    unsafe {
+        let ctrs = Neon::<EOR3>::x_ctrs::<8>(c);
+        let data = Neon::<EOR3>::chunk_hold(src);
+        let out = Neon::<EOR3>::x_aes_xor::<8>(k, &ctrs, &data, 8, between);
+        for (i, block) in out.iter().enumerate() {
+            vst1q_u8(dst.add(16 * i), *block);
+        }
+        out
     }
 }
 
