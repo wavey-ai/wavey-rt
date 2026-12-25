@@ -1691,6 +1691,9 @@ impl Sender {
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use crate::alarm::Alarm;
+
 /// One readiness report from [`Waiter::wait`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ready {
@@ -1706,7 +1709,8 @@ pub struct WaitStats {
     pub waits: u64,
     /// System calls those waits issued. One each on Linux 5.11+
     /// (`epoll_pwait2`); the older fallback needs two for a sub-millisecond
-    /// wait that ends in an event.
+    /// wait that ends in an event. A waiter from [`Waiter::for_poll`] adds
+    /// one whenever it sets its timer.
     pub syscalls: u64,
     /// Waits that ended with no event (deadline reached).
     pub timeouts: u64,
@@ -1729,6 +1733,9 @@ static PWAIT2_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 ///
 /// Pair it with [`Engine::observe`](crate::Engine::observe) so the engine
 /// reads its socket only after the kernel reported it readable.
+///
+/// Built with [`for_poll`](Self::for_poll) it also keeps the deadline from
+/// one wait to the next, which most loops should have.
 pub struct Waiter {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     raw: Vec<libc::epoll_event>,
@@ -1737,6 +1744,8 @@ pub struct Waiter {
     events: mio::Events,
     use_events: bool,
     stats: WaitStats,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    alarm: Option<Alarm>,
 }
 
 impl Waiter {
@@ -1752,13 +1761,111 @@ impl Waiter {
             events: mio::Events::with_capacity(capacity),
             use_events: true,
             stats: WaitStats::default(),
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            alarm: None,
         }
+    }
+
+    /// A waiter for a loop that waits on `poll` and no other, and is mostly
+    /// woken by events before its deadline comes. The waits are those of a
+    /// waiter from [`new`](Self::new), and cost less on Linux: a deadline
+    /// that several waits have in common is a timer in the poll, set once,
+    /// where it would be started and cancelled with every wait. Deadlines
+    /// that are new each time are waited for as `new` does.
+    ///
+    /// Do not use it once `poll` is dropped: a poll made after that may pass
+    /// for the old one, and a deadline be missed. The timer takes a file
+    /// descriptor; if there is none left, or the system has no such timer,
+    /// this is `new`.
+    pub fn for_poll(poll: &mio::Poll, capacity: usize) -> Self {
+        #[allow(unused_mut)]
+        let mut waiter = Self::new(capacity);
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::os::fd::AsRawFd;
+            let register = |timer: &std::os::fd::OwnedFd| {
+                poll.registry().register(
+                    &mut mio::unix::SourceFd(&timer.as_raw_fd()),
+                    mio::Token(Alarm::DATA as usize),
+                    mio::Interest::READABLE,
+                )
+            };
+            waiter.alarm = Alarm::new(poll.as_raw_fd(), register).ok();
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let _ = poll;
+        waiter
     }
 
     /// Blocks until a registered source is ready, a waker fires or
     /// `timeout` passes (`None` waits without limit). Returns the number of
     /// events; a signal interruption is reported as zero events.
+    #[inline]
     pub fn wait(
+        &mut self,
+        poll: &mut mio::Poll,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<usize> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if self.alarm.is_some() {
+            let now = std::time::Instant::now();
+            // (Out of the clock's range: no limit.)
+            return self.wait_until(poll, now, timeout.and_then(|t| now.checked_add(t)));
+        }
+        self.wait_for(poll, timeout)
+    }
+
+    /// [`wait`](Self::wait) with a deadline in place of a timeout. `now` is
+    /// the time, or a moment ago: the wait may end that much after the
+    /// deadline. (A waiter from [`for_poll`](Self::for_poll) takes deadlines
+    /// less than 2 µs apart for one, and may end a wait that much early.)
+    pub fn wait_until(
+        &mut self,
+        poll: &mut mio::Poll,
+        now: std::time::Instant,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<usize> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if let Some(alarm) = self.alarm.as_mut() {
+            use std::os::fd::AsRawFd;
+            let (timeout, calls) = alarm.prepare(poll.as_raw_fd(), now, deadline);
+            self.stats.syscalls += calls;
+            let look = timeout.is_some_and(|t| t.is_zero());
+            let n = self.wait_for(poll, timeout)?;
+            if n != 0 {
+                return Ok(self.hide_alarm(n));
+            }
+            if let (false, Some(alarm)) = (look, self.alarm.as_mut()) {
+                alarm.nothing();
+            }
+            return Ok(0);
+        }
+        self.wait_for(poll, deadline.map(|d| d.saturating_duration_since(now)))
+    }
+
+    /// Takes the timer's event out of the `n` of the last wait and returns
+    /// how many are left.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn hide_alarm(&mut self, n: usize) -> usize {
+        let at = if self.use_events {
+            // (`iter` leaves it out.)
+            self.events.iter().position(|ev| is_alarm(ev.token()))
+        } else {
+            self.raw[..n].iter().position(|ev| ev.u64 == Alarm::DATA)
+        };
+        let Some(at) = at else { return n };
+        if !self.use_events {
+            self.raw.copy_within(at + 1..n, at);
+            self.raw_len = n - 1;
+        }
+        self.stats.timeouts += u64::from(n == 1);
+        if let Some(alarm) = self.alarm.as_mut() {
+            alarm.fired();
+        }
+        n - 1
+    }
+
+    fn wait_for(
         &mut self,
         poll: &mut mio::Poll,
         timeout: Option<std::time::Duration>,
@@ -1855,7 +1962,8 @@ impl Waiter {
         } else {
             None
         };
-        raw.chain(live.into_iter().flatten().map(|ev| Ready {
+        let live = live.into_iter().flatten().filter(|ev| !is_alarm(ev.token()));
+        raw.chain(live.map(|ev| Ready {
             token: ev.token(),
             readable: ev.is_readable() || ev.is_error() || ev.is_read_closed(),
             writable: ev.is_writable(),
@@ -1869,6 +1977,18 @@ impl Waiter {
 
     pub fn stats(&self) -> WaitStats {
         self.stats
+    }
+}
+
+/// Whether an event is that of a [`Waiter::for_poll`]'s own timer.
+#[inline]
+fn is_alarm(token: mio::Token) -> bool {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    return token.0 as u64 == Alarm::DATA;
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let _ = token;
+        false
     }
 }
 

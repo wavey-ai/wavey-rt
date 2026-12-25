@@ -494,8 +494,8 @@ impl MeshRelay {
             tx_conns.push(tx_engine.connect(now, peer, cfg.clone()));
         }
         Ok(Self {
+            waiter: Waiter::for_poll(&poll, 128),
             poll,
-            waiter: Waiter::new(128),
             run: Vec::new(),
             units: Vec::with_capacity(RELAY_RUN),
             rx_engine,

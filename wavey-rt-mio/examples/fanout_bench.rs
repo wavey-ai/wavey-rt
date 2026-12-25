@@ -1966,7 +1966,7 @@ fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
         poll.registry().register(&mut mio_s, Token(k + 1), MioInterest::READABLE).unwrap();
         mio_s
     });
-    let mut waiter = Waiter::new(256);
+    let mut waiter = Waiter::for_poll(&poll, 256);
     while let Some(wait_us) = shard.next_wait_us() {
         let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
         shard.turn(waiter.iter().filter(|ev| ev.token != WAKE_TOKEN).map(|ev| ev.token.0 - 1));

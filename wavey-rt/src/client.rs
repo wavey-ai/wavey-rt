@@ -735,8 +735,8 @@ impl SenderIo {
         let now = Instant::now();
 
         let io = Self {
+            waiter: Waiter::for_poll(&poll, 64),
             poll,
-            waiter: Waiter::new(64),
             engine,
             conn_id,
             rx,
@@ -1448,7 +1448,7 @@ fn listener_loop(
     shared: Arc<ListenerShared>,
     mut returned: queue::Receiver<Vec<u8>>,
 ) -> ListenerRest {
-    let mut waiter = Waiter::new(128);
+    let mut waiter = Waiter::for_poll(&poll, 128);
     let mut peers = Peers::default();
     // Connections not yet in the accept queue, oldest first: its lock was
     // busy, or it is full and they wait in line for a place. The flag says

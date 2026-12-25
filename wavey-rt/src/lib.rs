@@ -1319,8 +1319,8 @@ impl Shard {
         });
         let shard = Self {
             index,
+            waiter: Waiter::for_poll(&poll, 256),
             poll,
-            waiter: Waiter::new(256),
             engine,
             cmds: rx,
             stash: None,

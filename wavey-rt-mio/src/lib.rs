@@ -15,6 +15,8 @@
 
 mod admission;
 mod ahead;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod alarm;
 mod batch;
 mod jobs;
 /// Shared with `wavey-rt`; not part of the public interface.
@@ -723,7 +725,7 @@ struct ShardShared {
 ///         let mut poll = Poll::new()?;
 ///         let waker = Arc::new(Waker::new(poll.registry(), Token(1))?);
 ///         let mut engine = group.engine(index, poll.registry(), Token(0), waker)?;
-///         let mut waiter = Waiter::new(64);
+///         let mut waiter = Waiter::for_poll(&poll, 64);
 ///         loop {
 ///             let now = std::time::Instant::now();
 ///             waiter.wait(&mut poll, engine.next_timeout(now))?;
@@ -1960,8 +1962,8 @@ impl Engine {
                 });
                 let registry = poll.registry().try_clone()?;
                 let own = Box::new(OwnPoll {
+                    waiter: Waiter::for_poll(&poll, 8),
                     poll,
-                    waiter: Waiter::new(8),
                     waker,
                 });
                 (Some(registry), OWN_SOCKET, Some(own))
@@ -3671,7 +3673,8 @@ impl Engine {
                     (a, b) => a.or(b),
                 }
             };
-            own.waiter.wait(&mut own.poll, wait)?;
+            let until = wait.and_then(|w| now.checked_add(w));
+            own.waiter.wait_until(&mut own.poll, now, until)?;
             self.observe(&own.waiter);
             if expired {
                 woken |= own.waker.take();
