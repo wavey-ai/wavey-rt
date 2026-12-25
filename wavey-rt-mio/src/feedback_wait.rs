@@ -98,7 +98,7 @@ impl Gate {
         if config.feedback_wait_us == 0 {
             return Ok(None);
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(wavey_rt_scan)))]
         {
             let poll = Poll::new()?;
             all.registry()
@@ -108,7 +108,7 @@ impl Gate {
                 waiter: Waiter::new(1),
             }))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(wavey_rt_scan))))]
         {
             let _ = (all, token, Interest::READABLE);
             Ok(None)

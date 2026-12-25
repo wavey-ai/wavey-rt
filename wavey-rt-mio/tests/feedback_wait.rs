@@ -8,23 +8,33 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::time::{Duration, Instant};
 
 use wavey_rt_core::{DeliveryMode, Priority, SessionConfig};
-use wavey_rt_mio::{uring, Engine, EngineConfig, IoBackend};
+use wavey_rt_mio::{uring, Engine, EngineConfig, Gate, IoBackend, Poll, Token};
 
 const ANY: &str = "127.0.0.1:0";
 
+/// Whether this system's polls can hold one another. Those of the portable
+/// poller (`scripts/portable_poller.sh`) cannot: every wait is open there.
+fn polls_nest() -> bool {
+    let asked = config(IoBackend::Epoll, 1_000);
+    Gate::new(&Poll::new().unwrap(), Token(0), &asked)
+        .unwrap()
+        .is_some()
+}
+
 /// Those whose sleep can be kept from datagrams.
 fn backends() -> Vec<IoBackend> {
-    match uring::probe() {
-        Ok(caps) if caps.defer_taskrun => vec![IoBackend::Epoll, IoBackend::Uring],
-        Ok(_) => {
-            eprintln!("SKIP: io_uring: no DEFER_TASKRUN");
-            vec![IoBackend::Epoll]
-        }
-        Err(e) => {
-            eprintln!("SKIP: io_uring: {e}");
-            vec![IoBackend::Epoll]
-        }
+    let mut all = Vec::new();
+    if polls_nest() {
+        all.push(IoBackend::Epoll);
+    } else {
+        eprintln!("SKIP: polls that do not nest");
     }
+    match uring::probe() {
+        Ok(caps) if caps.defer_taskrun => all.push(IoBackend::Uring),
+        Ok(_) => eprintln!("SKIP: io_uring: no DEFER_TASKRUN"),
+        Err(e) => eprintln!("SKIP: io_uring: {e}"),
+    }
+    all
 }
 
 fn config(io: IoBackend, feedback_wait_us: u32) -> EngineConfig {
@@ -247,6 +257,10 @@ fn a_fan_out_with_quiet_waits_delivers_everything() {
         let (quiet, waits) = fan_out(io, 2_000);
         eprintln!("{io:?}: {open} turns, with quiet waits {quiet} ({waits})");
         assert!(waits > 50, "{io:?}: {waits} quiet waits");
+    }
+    if !polls_nest() {
+        // Asked for in vain: as without it.
+        assert_eq!(fan_out(IoBackend::Epoll, 2_000).1, 0);
     }
 }
 

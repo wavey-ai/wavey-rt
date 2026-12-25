@@ -10,9 +10,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wavey_rt::{DeliveryMode, Priority, Runtime, RuntimeConfig, SessionConfig};
-use wavey_rt_mio::{uring, Engine, EngineConfig};
+use wavey_rt_mio::{uring, Engine, EngineConfig, Gate, Poll, Token};
 
 const ANY: &str = "127.0.0.1:0";
+
+/// Whether this system's polls can hold one another. Those of the portable
+/// poller (`scripts/portable_poller.sh`) cannot: every wait is open there.
+fn polls_nest() -> bool {
+    let asked = config(1, Duration::from_millis(1));
+    Gate::new(&Poll::new().unwrap(), Token(0), &asked.engine)
+        .unwrap()
+        .is_some()
+}
 
 /// Without `DEFER_TASKRUN` datagrams end every wait of a ring's thread.
 fn skip() -> bool {
@@ -62,6 +71,9 @@ fn commands_end_a_quiet_wait_and_datagrams_do_not() {
     const CAP: Duration = Duration::from_millis(400);
     if skip() {
         return;
+    }
+    if !polls_nest() {
+        return eprintln!("SKIP: polls that do not nest");
     }
     let rt = Runtime::bind_with(ANY.parse().unwrap(), config(1, CAP)).unwrap();
     let stats = || rt.engine_stats(0).expect("the shard answers");
@@ -170,5 +182,6 @@ fn a_broadcast_with_quiet_waits_reaches_everybody() {
     }
     assert_eq!(fan_out(Duration::ZERO), 0);
     let waits = fan_out(Duration::from_millis(2));
-    assert!(waits > 50, "{waits} quiet waits");
+    // (Asked for in vain where polls do not nest: as without it.)
+    assert_eq!(waits > 50, polls_nest(), "{waits} quiet waits");
 }

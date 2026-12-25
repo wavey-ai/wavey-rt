@@ -2026,7 +2026,12 @@ struct ShardPoll {
 impl ShardPoll {
     fn new(gated: bool) -> io::Result<(Self, Arc<Waker>)> {
         let all = Poll::new()?;
-        #[cfg(unix)]
+        // (The portable poller's polls do not nest: no gate there.)
+        let _ = gated;
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android", target_vendor = "apple"),
+            not(wavey_rt_scan)
+        ))]
         if gated {
             let gate = Poll::new()?;
             let waker = Arc::new(Waker::new(gate.registry(), WAKE_TOKEN)?);
@@ -3760,8 +3765,11 @@ pub(crate) mod tests {
             assert!(jnum(&out.aud, "churn_joins") > 0.0, "{}", out.aud);
             assert_eq!(jnum(&out.server, "ring_errors"), 0.0, "{}", out.server);
             // Some 36 viewers a shard, 100 reports a second each.
+            // (None without a ring where polls do not nest.)
             #[cfg(unix)]
-            assert!(jnum(&out.server, "closed_waits") > 100.0, "{}", out.server);
+            if !cfg!(wavey_rt_scan) || extra.contains("--uring") {
+                assert!(jnum(&out.server, "closed_waits") > 100.0, "{}", out.server);
+            }
         }
     }
 
