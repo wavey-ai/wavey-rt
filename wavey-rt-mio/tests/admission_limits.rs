@@ -1196,6 +1196,7 @@ fn shards_and_the_handshake_worker_apply_the_limits() {
             let group = ShardGroup::bind(any(), SHARDS, &config(l)).unwrap();
             let to = group.local_addr();
             let pool = worker.then(|| HandshakeWorker::spawn(1, 64).unwrap());
+            let mut wakers = Vec::new();
             let mut nodes: Vec<Node> = (0..SHARDS)
                 .map(|i| {
                     let poll = Poll::new().unwrap();
@@ -1205,8 +1206,9 @@ fn shards_and_the_handshake_worker_apply_the_limits() {
                         .unwrap();
                     eng.set_listen_config(cfg());
                     if let Some(pool) = &pool {
-                        eng.set_handshake_worker(pool, waker);
+                        eng.set_handshake_worker(pool, Arc::clone(&waker));
                     }
+                    wakers.push(waker);
                     Node {
                         poll,
                         eng,
@@ -1228,6 +1230,13 @@ fn shards_and_the_handshake_worker_apply_the_limits() {
             let total = |nodes: &[Node]| -> u64 {
                 nodes.iter().map(|n| n.eng.io_stats().sessions_accepted).sum()
             };
+            // The worker answers in its own time, on a busy machine long
+            // after the last hello was read.
+            let t = Instant::now();
+            while total(&nodes) < 12 && t.elapsed() < Duration::from_secs(10) {
+                nodes.iter_mut().for_each(|n| n.step(Duration::from_micros(500)));
+                std::thread::sleep(Duration::from_micros(500));
+            }
             for n in &nodes {
                 let st = n.eng.io_stats();
                 assert!(st.sessions_accepted <= 8, "{} on a shard", st.sessions_accepted);
@@ -1235,17 +1244,26 @@ fn shards_and_the_handshake_worker_apply_the_limits() {
             let at_once = total(&nodes);
             assert!((12..=32).contains(&at_once), "{at_once} at once");
             // Media nobody answers makes them go, and a real caller on any
-            // shard stays.
-            for n in &mut nodes {
-                while let Some(id) = n.eng.pop_accepted() {
-                    let sent = n.eng.send_unit(n.now, id, 1, 0, 1, Priority::Ref, b"media");
-                    assert!(sent.is_some());
+            // shard stays. One without any media would rightly stay as well,
+            // so the worker must not answer another of these hellos from
+            // here on: attached again, it has a new inbox, and what it still
+            // works on goes to the old one.
+            if let Some(pool) = &pool {
+                for (n, waker) in nodes.iter_mut().zip(wakers) {
+                    n.eng.set_handshake_worker(pool, waker);
                 }
             }
             let mut callers = Node::caller(&config(AdmissionLimits::default()));
             let mut ids = Vec::new();
             for _ in 0..40 {
-                nodes.iter_mut().for_each(|n| n.step(ms(100)));
+                for n in &mut nodes {
+                    // Also those whose answer was waiting for its turn.
+                    while let Some(id) = n.eng.pop_accepted() {
+                        let sent = n.eng.send_unit(n.now, id, 1, 0, 1, Priority::Ref, b"media");
+                        assert!(sent.is_some());
+                    }
+                    n.step(ms(100));
+                }
             }
             assert_eq!(total(&nodes), 0, "worker {worker}");
             for n in &mut nodes {
