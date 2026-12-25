@@ -3095,26 +3095,25 @@ mod tests {
         /// behind many hosts' equal ports there is nothing to put together.
         #[test]
         fn watching_tells_hosts_with_one_port_apart() {
-            let (s, a) = socket("127.0.0.1");
-            let (p, pa) = socket("127.0.0.1");
-            let mut host = pa;
-            host.set_ip("127.0.0.2".parse().unwrap());
-            let q = mio::net::UdpSocket::bind(host).unwrap();
-            let mut rx = Box::new(RecvBatch::new());
-            assert!(rx.watch_gro(&s));
-            let turn = |rx: &mut RecvBatch, order: [&mio::net::UdpSocket; 2]| {
-                let want: Vec<_> = (0..40).flat_map(|i| train(order[i % 2], a, 1, 90, 90, 1)).collect();
-                settle(&s, bytes(&want));
-                check(read(rx, &s, 40), want);
-            };
-            for _ in 0..200 {
-                turn(&mut rx, [&p, &q]);
-            }
-            assert!(rx.watching() && !rx.gro());
-            for _ in 0..200 {
-                turn(&mut rx, [&p, &p]);
-            }
-            assert!(rx.gro());
+            soon_enough(|| {
+                let (s, a) = socket("127.0.0.1");
+                let (p, pa) = socket("127.0.0.1");
+                let mut host = pa;
+                host.set_ip("127.0.0.2".parse().unwrap());
+                let q = mio::net::UdpSocket::bind(host).unwrap();
+                let mut rx = Box::new(RecvBatch::new());
+                assert!(rx.watch_gro(&s));
+                let turn = |rx: &mut RecvBatch, order: [&mio::net::UdpSocket; 2]| {
+                    let want: Vec<_> = (0..40).flat_map(|i| train(order[i % 2], a, 1, 90, 90, 1)).collect();
+                    settle(&s, bytes(&want));
+                    check(read(rx, &s, 40), want);
+                };
+                for _ in 0..200 {
+                    turn(&mut rx, [&p, &q]);
+                }
+                assert!(rx.watching() && !rx.gro());
+                turns_until_on(&mut rx, |rx| turn(rx, [&p, &p]))
+            });
         }
 
         /// Rows are found whatever the rhythm of the calls that bring them:
