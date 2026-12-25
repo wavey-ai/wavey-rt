@@ -14,8 +14,9 @@ readme = "../README.md"
 description = "Sans-I/O broadcast-grade real-time video transport core (frame-native, SIMD sliding-window RLNC FEC + coded ARQ, 1-RTT crypto, multipath)"
 
 # Cryptography and nothing else: what each of these is for, who has looked at it
-# and what it brings along is in docs/crypto-dependencies.md. The whole tree is
-# held to scripts/allowed-crates.txt by scripts/check_dependencies.sh.
+# and what it brings along is in docs/crypto-dependencies.md. The whole tree, on
+# the systems it names, is held to scripts/allowed-crates.txt by
+# scripts/check_dependencies.sh.
 [dependencies]
 # The portable fallback, and the reference of the tests, for the kernels in
 # src/crypto/aead. Its random number support and its `alloc` stay off.

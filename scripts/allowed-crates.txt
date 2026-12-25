@@ -1,4 +1,5 @@
-# The crates that wavey-rt-core, wavey-rt-mio and wavey-rt may bring into a program.
+# The crates that wavey-rt-core, wavey-rt-mio and wavey-rt may bring into a program,
+# all from crates.io but for the one that names its directory.
 # scripts/check_dependencies.sh says what the columns are and holds the trees to it;
 # docs/crypto-dependencies.md says who has examined which of them.
 #
@@ -13,7 +14,7 @@ libcrux-ml-kem           core  *         ML-KEM-768
 x25519-dalek             core  *         X25519
 subtle                   core  *         comparisons in constant time (curve25519-dalek needs it too)
 zeroize                  core  *         wiping keys (curve25519-dalek needs it too)
-gf256-simd               core  *         our own: the FEC kernels, a copy in third_party
+gf256-simd               core  *         our own: the FEC kernels, a copy in third_party/gf256-simd
 
 # With aes-gcm.
 aead                     -     *         traits
@@ -57,4 +58,5 @@ syn                      -     x86_64-*  with the proc macro
 unicode-ident            -     x86_64-*  with the proc macro
 
 # Random bytes where src/crypto/random.rs does not ask the system itself.
-getrandom                core  *-windows-*,*-freebsd  the system's random numbers
+getrandom                core  *-windows-*,*bsd,powerpc64le-*,*-wasip1  the system's random numbers
+wasi                     -     *-wasip1  with getrandom

@@ -1,6 +1,7 @@
 # Not a member of the wavey-rt workspace, on purpose: fips204, fips205 and what
 # they need stay out of the lock file, the builds and the dependency trees of the
-# three crates, none of which uses an identity key. Test it with
+# three crates, none of which uses an identity key. Its test runs with theirs all
+# the same, from wavey-rt-core/tests/identity.rs. By hand:
 #
 #   cargo test --release --manifest-path wavey-rt-identity/Cargo.toml
 [workspace]

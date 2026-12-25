@@ -77,6 +77,15 @@ fn copy_manifests(from: &Path, to: &Path) {
     }
 }
 
+/// The version of the crate `name` in the lock file of the tree at `root`.
+fn locked_version(root: &Path, name: &str) -> String {
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let (_, from_here) = lock
+        .split_once(&format!("name = \"{name}\"\nversion = \""))
+        .unwrap();
+    from_here.split_once('"').unwrap().0.to_owned()
+}
+
 /// Appends `text` to the file.
 fn append(file: PathBuf, text: &str) {
     fs::write(&file, fs::read_to_string(&file).unwrap() + text).unwrap();
@@ -102,7 +111,7 @@ fn a_change_is_noticed() {
     // What is done to a copy of the manifests, the targets to check it for, and
     // what the script then has to say; nothing if it has to be content.
     type Change = fn(&Path);
-    let changes: [(&str, Change, &[&str], Option<&str>); 9] = [
+    let changes: [(&str, Change, &[&str], Option<&str>); 12] = [
         ("nothing", |_| (), &[LINUX], None),
         (
             "a new dependency",
@@ -137,6 +146,47 @@ fn a_change_is_noticed() {
             },
             &[LINUX, FREEBSD],
             Some("stranger 1.2.3 is not on the list for x86_64-unknown-freebsd"),
+        ),
+        (
+            "a new dependency on a system the script has no target for",
+            |t| {
+                append(
+                    t.join("wavey-rt-core/Cargo.toml"),
+                    "\n[target.'cfg(target_os = \"haiku\")'.dependencies.stranger]\npath = \"../stranger\"\n",
+                )
+            },
+            &[],
+            Some("stranger 1.2.3 is not on the list for any system"),
+        ),
+        (
+            "other code under the name of a crate that is allowed",
+            |t| {
+                let version = locked_version(t, "subtle");
+                fs::create_dir_all(t.join("other/src")).unwrap();
+                fs::write(t.join("other/src/lib.rs"), "").unwrap();
+                fs::write(
+                    t.join("other/Cargo.toml"),
+                    format!("[package]\nname = \"subtle\"\nversion = \"{version}\"\nedition = \"2021\"\n\n[features]\nconst-generics = []\n"),
+                )
+                .unwrap();
+                append(
+                    t.join("Cargo.toml"),
+                    "\n[patch.crates-io]\nsubtle = { path = \"other\" }\n",
+                )
+            },
+            &[LINUX],
+            Some("is from other and not from crates.io"),
+        ),
+        (
+            "the FEC kernels from another directory",
+            |t| {
+                fs::rename(t.join("third_party"), t.join("elsewhere")).unwrap();
+                let file = t.join("wavey-rt-core/Cargo.toml");
+                let manifest = fs::read_to_string(&file).unwrap();
+                fs::write(file, manifest.replace("../third_party/", "../elsewhere/")).unwrap();
+            },
+            &[LINUX],
+            Some("is from elsewhere/gf256-simd and not from crates.io"),
         ),
         (
             "a new optional dependency",

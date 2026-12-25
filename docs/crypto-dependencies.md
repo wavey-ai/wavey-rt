@@ -2,12 +2,14 @@
 
 As of 25 December 2026, for the versions in `Cargo.lock`. The list of allowed crates is
 [`scripts/allowed-crates.txt`](../scripts/allowed-crates.txt); `scripts/check_dependencies.sh` and
-the test `wavey-rt-core/tests/dependencies.rs` hold the trees to it.
+the test `wavey-rt-core/tests/dependencies.rs` hold the trees to it. Every crate on it has to come
+from crates.io, except our own `gf256-simd`: the table below says nothing about a local or patched copy.
 
-**No part of the cryptography that wavey-rt runs has been audited at the version it runs.** Two of the
-crates have had an audit, of versions more than six years old. An audit is a review by an outside
-party with a published report. A proof ("formally verified") covers the functions it names under
-stated assumptions, and is not an audit.
+**No part of the cryptography that wavey-rt runs has been audited at the version it runs.** We found
+two outside audits, both of versions more than six years old: NCC Group's of `aes-gcm`, and
+Quarkslab's of `curve25519-dalek`, `subtle` and, in passing, `x25519-dalek`. An audit is a review by
+an outside party with a published report. A proof ("formally verified") covers the functions it names
+under stated assumptions, and is not an audit.
 
 ## Our own code, not audited
 
@@ -26,7 +28,7 @@ Its audit says nothing about our kernels.
 | Crate | For | Audit | Proof | Open advisories |
 | --- | --- | --- | --- | --- |
 | `aes-gcm` 0.11.1, with `aes` 0.9.4, `ghash` 0.6.0, `polyval` 0.7.3 | AES-256-GCM, fallback | **Old versions only.** NCC Group for MobileCoin, report of 13 Feb 2020, five person-days, commit `a15698fd` of RustCrypto/AEADs: no vulnerability found [1]. Several breaking releases ago for all four. Tags are now compared by `ctutils` 0.4.9, "never independently audited" by its own README | None | None |
-| `x25519-dalek` 3.0.0, with `curve25519-dalek` 5.1.0 | X25519 | **Old versions only.** Quarkslab for Tari Labs, report of 6 Aug 2019, 30 person-days: `curve25519-dalek` 1.2.1, `subtle` 2.1.0, and `x25519-dalek` 0.5.2 in passing; minor issues only [2] | Of the serial code, which is what X25519 runs: in Lean, released with 5.1.0, including X25519 as in RFC 7748 [3]. Earlier, in Verus, 280 functions of Signal's copy of 4.1.3 [4]. Neither covers the vector code or the wiping of memory | None (see below) |
+| `x25519-dalek` 3.0.0, with `curve25519-dalek` 5.1.0 | X25519 | **Old versions only.** Quarkslab for Tari Labs, report of 6 Aug 2019, 30 person-days: `curve25519-dalek` 1.2.1, `subtle` 2.1.0, and `x25519-dalek` 0.5.2 in passing; minor issues only [2] | Of the serial code, which is what X25519 runs: in Lean, released with 5.1.0, including X25519 as in RFC 7748 [3]. That proof is of a translation of `curve25519-dalek` made after small patches to its source, two of them to the scalar multiplications that X25519 runs (public keys, shared secrets); it assumes that `subtle` and `zeroize` do what they should, and it is about results, not about constant time. Earlier, in Verus, 280 functions of Signal's copy of 4.1.3 [4]. Neither covers the vector code or the wiping of memory | None (see below) |
 | `libcrux-ml-kem` 0.0.13, with `libcrux-sha3` 0.0.13, `-intrinsics`, `-secrets`, `-platform`, `-traits` | ML-KEM-768 | **None found.** "Still pre-release", says its security policy | In part, by its authors, in F\*: nearly all of the portable and most of the AVX2 arithmetic. **Not** the NEON code (0 of 39 functions of its arithmetic, NTT, compression and serialisation), the generic encryption layer (`ind_cpa`, 0 of 21) or sampling (0 of 5) [5] | None |
 | `subtle` 2.6.1 | Comparisons in constant time | **Old version only**: 2.1.0, by Quarkslab [2] | None | None |
 | `zeroize` 1.9.2 | Wiping keys | None found | None | None |
@@ -59,8 +61,9 @@ unproved NEON code. A program that prefers the portable code, most of which is p
 **Signatures: out of `wavey-rt-core`.** Neither the handshake, `wavey-rt-mio` nor `wavey-rt` uses
 ML-DSA-65 or SLH-DSA-SHA2-128s. The code and its tests are in
 [`wavey-rt-identity`](../wavey-rt-identity/), outside the workspace, with `fips204` 0.5.2 and `fips205`
-0.5.0. Neither is audited, nor is any other pure Rust implementation we found: RustCrypto `ml-dsa` and
-`slh-dsa` say so themselves, and `libcrux-ml-dsa` had four advisories in 2026.
+0.5.0; `wavey-rt-core/tests/identity.rs` runs its test with those of the workspace. Neither is
+audited, nor is any other pure Rust implementation we found: RustCrypto `ml-dsa` and `slh-dsa` say so
+themselves, and `libcrux-ml-dsa` had four advisories in 2026.
 
 **Random bytes: our own call** on Linux, Android and Apple systems. `random.rs` gives the reasons and
 tests short reads, interrupted calls, a missing or forbidden call, and a system that gives nothing.
@@ -94,7 +97,9 @@ than without the flag (2,387,000 to 2,368,000 on Zen 5), which is why the reposi
 1. <https://www.nccgroup.com/research/public-report-rustcrypto-aesgcm-and-chacha20pluspoly1305-implementation-review/>
    (read through web.archive.org)
 2. <https://blog.quarkslab.com/security-audit-of-dalek-libraries.html>, report 19-06-594-REP v1.2
-3. <https://github.com/dalek-cryptography/curve25519-dalek/pull/927>, merged 24 Nov 2026
+3. <https://github.com/dalek-cryptography/curve25519-dalek/pull/927>, merged 24 Nov 2026 as `511e2fb`;
+   its limits are in `curve25519-dalek/lean/README.md`, the patches in `lean/translation-patches/`,
+   the assumptions in `lean/ForHumans/AxiomCheck.lean`
 4. <https://verilib.org/cert/5132>, 15 Apr 2026
 5. `libcrux-ml-kem/proofs/verification_status.md` and `SECURITY.md` in
    <https://github.com/cryspen/libcrux>, read 25 Dec 2026
