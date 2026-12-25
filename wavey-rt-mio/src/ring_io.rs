@@ -1374,11 +1374,33 @@ mod tests {
         Some((eng, id))
     }
 
-    /// Passes one turn of `limit` takes on a full socket, under a watchdog:
-    /// an engine that hangs is woken after two seconds and fails the test.
-    fn passes_of_a_blocked_turn(eng: &mut Engine, limit: Duration, what: &str) -> u64 {
+    /// Sends the kernel has taken for good.
+    fn taken(eng: &Engine) -> u64 {
+        let st = eng.ring.as_ref().unwrap().ring.0.stats();
+        st.sends - st.send_errors
+    }
+
+    /// One turn of 20 ms on a full socket. Everything kept for it is to be
+    /// dropped `due` after the turn began, by its first offer after that.
+    /// True when it was.
+    ///
+    /// On a busy machine the thread can be kept waiting until the turn is
+    /// over, which is no fault. So what is held against the engine is what it
+    /// did, not how long that took: how often it passed, and how long it
+    /// asked to sleep. False when it did right and the turn still shows
+    /// nothing: it was cut short, or the kernel gave up on the neighbour and
+    /// made room in the socket.
+    fn blocked_turn_drops_all(eng: &mut Engine, due: Duration, what: &str) -> bool {
+        let limit = Duration::from_millis(20);
+        let retry = Duration::from_micros(RETRY_US);
+        // The engine's clock moves on by a retry period from one offer to the
+        // next, so this many offers are enough. Two passes for each: one that
+        // offers, and one if the timer was early. The rest is allowance.
+        let offers = due.as_micros() as u64 / RETRY_US + 2;
+        let budget = 2 * offers + 16;
         let waker = eng.waker().unwrap();
         let (done, hung) = std::sync::mpsc::channel::<()>();
+        // An engine that hangs is woken after two seconds.
         let watchdog = std::thread::spawn(move || {
             let hung = hung.recv_timeout(Duration::from_secs(2)).is_err();
             if hung {
@@ -1386,24 +1408,31 @@ mod tests {
             }
             hung
         });
-        let before = eng.turns;
+        eng.ring.as_mut().unwrap().ring.0.longest_wait = Duration::ZERO;
+        let (passes, sent) = (eng.turns, taken(eng));
         let now = Instant::now();
         let turn = eng.turn(now, Some(now + limit)).unwrap();
-        let (took, passes) = (now.elapsed(), eng.turns - before);
+        let (took, passes) = (now.elapsed(), eng.turns - passes);
         let _ = done.send(());
         let hung = watchdog.join().unwrap();
-        assert!(
-            !hung && turn.timed_out,
-            "{what}: a {limit:?} turn hung for {took:?}, {passes} passes, {turn:?}"
+        let slept = eng.ring.as_ref().unwrap().ring.0.longest_wait;
+        let kept = eng.blocked || eng.ring_unpushed();
+        let did = format!(
+            "{what}: {passes} passes in {took:?} ({budget} are enough), \
+             longest wait {slept:?}, still kept: {kept}, {turn:?}"
         );
-        assert!(took >= limit, "{what}: back after {took:?}");
-        passes
+        assert!(passes <= budget, "{did}");
+        assert!(slept <= if kept { retry } else { limit }, "{did}");
+        assert!(hung || turn.timed_out && took >= limit, "{did}");
+        !hung && !kept && taken(eng) == sent
     }
 
-    /// Two passes per retry period: one that finds it over and offers, one
-    /// that sleeps until the next. The rest is allowance for early timers.
-    fn blocked_turn_budget(limit: Duration) -> u64 {
-        3 * (limit.as_micros() as u64 / RETRY_US) + 16
+    /// Runs `turn` until it says that the machine let it show something.
+    fn until_shown(mut turn: impl FnMut() -> bool) {
+        let t0 = Instant::now();
+        while !turn() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "every turn is cut short");
+        }
     }
 
     /// Kept datagrams run out of latency budget at any moment between two
@@ -1411,42 +1440,54 @@ mod tests {
     /// zero" from a clock that stood still) nor spin until the next offer.
     #[test]
     fn expiries_between_two_offers_do_not_stall_a_turn() {
-        let Some((mut eng, id)) = blocked_engine(50_000) else {
-            return;
-        };
-        let now = eng.now_us(Instant::now());
-        let tx = &mut eng.ring.as_mut().unwrap().tx;
-        assert!(tx.recs.len() >= 8, "{} kept", tx.recs.len());
-        // One every 0.3 of a period: some fall into every phase of it.
-        for (k, r) in tx.recs.iter_mut().enumerate() {
-            r.expires = now + 3_000 + k as u64 * RETRY_US * 3 / 10;
-        }
-        let kept: u64 = tx.recs.iter().map(|r| u64::from(r.count)).sum();
-        let dropped = eng.stats(id).unwrap().wire_dropped;
-        let limit = Duration::from_millis(20);
-        let passes = passes_of_a_blocked_turn(&mut eng, limit, "expiry");
-        assert!(passes <= blocked_turn_budget(limit), "{passes} passes");
-        // All of them were given up in time and counted.
-        let dropped = eng.stats(id).unwrap().wire_dropped - dropped;
-        assert!(dropped >= kept, "{dropped} of {kept} dropped");
+        until_shown(|| {
+            let Some((mut eng, id)) = blocked_engine(50_000) else {
+                return true;
+            };
+            let now = eng.now_us(Instant::now());
+            let tx = &mut eng.ring.as_mut().unwrap().tx;
+            assert!(tx.recs.len() >= 8, "{} kept", tx.recs.len());
+            // One every 0.3 of a period: some fall into every phase of it.
+            let mut last = 0;
+            for (k, r) in tx.recs.iter_mut().enumerate() {
+                last = 3_000 + k as u64 * RETRY_US * 3 / 10;
+                r.expires = now + last;
+            }
+            let kept: u64 = tx.recs.iter().map(|r| u64::from(r.count)).sum();
+            let dropped = eng.stats(id).unwrap().wire_dropped;
+            if !blocked_turn_drops_all(&mut eng, Duration::from_micros(last), "expiry") {
+                return false;
+            }
+            // All of them were given up in time and counted.
+            let dropped = eng.stats(id).unwrap().wire_dropped - dropped;
+            assert!(dropped >= kept, "{dropped} of {kept} dropped");
+            true
+        });
     }
 
     /// The same for a session that is removed while its datagrams wait:
     /// they are due to be dropped at once, before the next offer.
     #[test]
     fn removing_a_session_with_kept_datagrams_does_not_stall_a_turn() {
-        let Some((mut eng, id)) = blocked_engine(50_000) else {
-            return;
-        };
-        // Begin right behind an offer: a whole period until the next.
-        std::thread::sleep(Duration::from_micros(2 * RETRY_US));
-        eng.service(Instant::now()).unwrap();
-        assert!(eng.blocked);
-        assert!(eng.remove_session(id));
-        let limit = Duration::from_millis(20);
-        let passes = passes_of_a_blocked_turn(&mut eng, limit, "remove_session");
-        assert!(passes <= blocked_turn_budget(limit), "{passes} passes");
-        assert!(!eng.blocked && !eng.ring_unpushed(), "nothing is kept");
+        until_shown(|| {
+            let Some((mut eng, id)) = blocked_engine(50_000) else {
+                return true;
+            };
+            // Nothing but the removal is to end their wait.
+            for r in &mut eng.ring.as_mut().unwrap().tx.recs {
+                r.expires = u64::MAX;
+            }
+            // Begin right behind an offer: a whole period until the next.
+            let sent = taken(&eng);
+            std::thread::sleep(Duration::from_micros(2 * RETRY_US));
+            eng.service(Instant::now()).unwrap();
+            if taken(&eng) != sent {
+                return false; // the kernel made room
+            }
+            assert!(eng.blocked);
+            assert!(eng.remove_session(id));
+            blocked_turn_drops_all(&mut eng, Duration::ZERO, "remove_session")
+        });
     }
 
     /// Several sessions behind one host that refuses trains are one refusal,

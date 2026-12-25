@@ -1885,6 +1885,10 @@ pub struct Ring {
     /// CQ tail before the first enter of that batch: its completions start
     /// here.
     scan_from: u32,
+    /// The longest wait asked for with a relative timeout: a test can tell a
+    /// thread that chose to sleep from one that a busy machine kept waiting.
+    #[cfg(test)]
+    pub(crate) longest_wait: Duration,
     enters: u64,
     other_syscalls: u64,
     sqes_consumed: u64,
@@ -2221,6 +2225,8 @@ impl Ring {
             scan_armed: false,
             scan_tainted: false,
             scan_from: 0,
+            #[cfg(test)]
+            longest_wait: Duration::ZERO,
             enters: 0,
             other_syscalls,
             sqes_consumed: 0,
@@ -2801,6 +2807,10 @@ impl Ring {
             self.scan_tainted |= kflags & sys::SQ_CQ_OVERFLOW != 0;
         }
         self.enters += 1;
+        #[cfg(test)]
+        if min != 0 && timer == 0 {
+            self.longest_wait = self.longest_wait.max(timeout.unwrap_or(Duration::MAX));
+        }
         let mut flags = self.enter_flags | sys::ENTER_GETEVENTS;
         let ts;
         let arg;
