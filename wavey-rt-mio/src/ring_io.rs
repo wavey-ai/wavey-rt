@@ -1139,7 +1139,7 @@ impl Engine {
             now = Instant::now();
         }
         let datagrams = (self.ring_read() - read0) as usize;
-        let ready = !self.ready.is_empty() || !self.accepted.is_empty();
+        let ready = self.holds_media() || !self.accepted.is_empty();
         match pass_result(failed, &mut self.send_error) {
             Ok(()) => Ok(Turn {
                 datagrams,
