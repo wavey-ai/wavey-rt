@@ -239,7 +239,9 @@ fn a_change_is_noticed() {
             Some("no target needs the line of stranger"),
         ),
     ];
-    let trees = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dependencies");
+    // Its own directory: two test runs may share a target directory.
+    let trees = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("dependencies-{}", std::process::id()));
     std::thread::scope(|scope| {
         for (n, (what, change, targets, complaint)) in changes.into_iter().enumerate() {
             let (root, copy) = (&root, trees.join(n.to_string()));
@@ -262,4 +264,5 @@ fn a_change_is_noticed() {
             });
         }
     });
+    fs::remove_dir_all(trees).unwrap();
 }
