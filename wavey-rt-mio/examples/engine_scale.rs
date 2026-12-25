@@ -26,7 +26,11 @@
 //!   SHARED=1     the frames of a round are one shared buffer, as in a relay
 //!   BY=run|one   the receiver takes media with `drain_ready` or, packet by
 //!                packet, with `recv_any_with` (run)
+//!   MOST=n       packets that one call of `drain_ready` may return (no limit)
 //!   LAG=us       it does so this much later than its `service` (0)
+//!   ANSWER=1     after each such call it sends a datagram of `PAY` bytes on
+//!                the session of every packet it got (GROUP=n for sessions
+//!                that are all due at once)
 //!   CPUS=a,b     CPUs of the measured thread and the other one
 //!   EVENTS=l|p|k|0   count, next to cycles and instructions, loads that the
 //!                L2, the L3 and memory answered (l); page table walks and
@@ -408,6 +412,7 @@ fn main() {
                 perf::pin(cpu, usize::from(rx_side));
                 let (mut a, ids) = side_a.open();
                 let mut meter = Meter::new(!rx_side);
+                let answers = env("ANSWER", 0) == 1;
                 let body: Vec<u8> = (0..plan.pay).map(|i| (i * 37 % 251) as u8).collect();
                 let (mut step, mut refused) = (0usize, 0u64);
                 for round in 0..plan.rounds {
@@ -441,6 +446,7 @@ fn main() {
                         meter.part(0);
                         a.service(now).unwrap();
                         meter.part(1);
+                        while answers && a.drain_ready(now, 64, usize::MAX, |_, _, _| ()) != 0 {}
                         baton
                             .sent
                             .store(a.io_stats().send_packets, Ordering::Relaxed);
@@ -479,6 +485,8 @@ fn main() {
                     x ^ x >> 29
                 };
                 let (one, lag) = (env("BY", String::new()) == "one", env("LAG", 0u64));
+                let (answer, most) = (env("ANSWER", 0) == 1, env("MOST", usize::MAX));
+                let body = vec![7u8; plan.pay];
                 for round in 0..plan.rounds {
                     meter.on = round >= plan.warm;
                     for _ in plan.order.chunks(plan.group) {
@@ -498,19 +506,27 @@ fn main() {
                         late += u64::from(tries != 0);
                         lost += want.saturating_sub(b.io_stats().recv_packets);
                         meter.part(0);
-                        let mut n = 0;
                         let now = now + Duration::from_micros(lag);
-                        let mut take = |id, m: DeliveredPacket, d: &[u8]| {
-                            // First and last byte: a consumer that reads it.
-                            let sum = u16::from(d[0]) + u16::from(d[d.len() - 1]);
-                            log.push((id, m.seq, sum));
-                            n += 1;
-                        };
-                        if one {
-                            while b.recv_any_with(now, &mut take).is_some() {}
-                        } else {
-                            while b.drain_ready(now, 64, usize::MAX, &mut take) != 0 {}
+                        loop {
+                            let from = log.len();
+                            let mut take = |id, m: DeliveredPacket, d: &[u8]| {
+                                // First and last byte: a consumer that reads it.
+                                let sum = u16::from(d[0]) + u16::from(d[d.len() - 1]);
+                                log.push((id, m.seq, sum));
+                            };
+                            let more = if one {
+                                b.recv_any_with(now, &mut take).is_some()
+                            } else {
+                                b.drain_ready(now, 64, most, &mut take) != 0
+                            };
+                            if !more {
+                                break;
+                            }
+                            for &(id, seq, _) in log[from..].iter().filter(|_| answer) {
+                                b.send_unit(now, id, seq, 0, 1, Priority::Ref, &body);
+                            }
                         }
+                        let n = log.len() as u64;
                         meter.part(1);
                         delivered += n;
                         if meter.on {

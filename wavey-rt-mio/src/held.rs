@@ -18,10 +18,11 @@
 //!   later than the last pass, or never makes one, [`Engine::queue_due_media`]
 //!   takes the sessions whose deadline has passed out of the index.
 //! - Something happens to the session: a datagram (one that fills a gap, comes
-//!   before the packet that was next, or moves the clock), a new latency,
-//!   media to send. All of it asks for a turn on the next pass
-//!   (`Engine::schedule`), which decides anew. If the application asks for
-//!   media before that pass, the session is visited: it is [`Stirred`].
+//!   before the packet that was next, or moves the clock) or a new latency.
+//!   All of it asks for a turn on the next pass (`Engine::schedule`), which
+//!   decides anew. If the application asks for media before that pass, the
+//!   session is visited: it is [`Stirred`]. (Not if the application sends on
+//!   it: that asks for a turn, too, but no media is due any earlier.)
 //! - The application asks for an earlier time than before. Everybody is
 //!   visited then, as the sessions it visited before have deadlines that were
 //!   worked out for the later time. (The playout times among them are right
@@ -30,7 +31,14 @@
 //! Whoever is not known to wait is visited, as every session with media once
 //! was. A peer cannot make this dearer than that: its datagrams and timers move
 //! its session between these states, each move costs the same however many
-//! sessions there are, and an entry of the index is looked at once.
+//! sessions there are, and an entry of the index is looked at once, as is one
+//! of the list of those that are stirred.
+//!
+//! One thing depends on the visits, and always did: a session takes a loss for
+//! confirmed, for its reports to the sender, when its time is up *and* it is
+//! visited or gets a datagram. Without a visit in between that can fall into
+//! the next report, whose loss is then a little higher, and that of the one
+//! before a little lower.
 //!
 //! [`Waits`]: Media::Waits
 //! [`Stirred`]: Media::Stirred
@@ -46,10 +54,11 @@ pub(crate) enum Media {
     None,
     /// In `Engine::ready`: the next `drain_ready` visits it.
     Queued,
-    /// In `Engine::deadlines`, at `SlotEntry::due`: nothing is due before.
+    /// In `Engine::deadlines`, at `SlotEntry::in_tree`: nothing is due before.
     /// (While a pass serves the session, it is only in the pass's list.)
     Waits,
-    /// In `Engine::due_now`: it waited, and something has happened since.
+    /// In `Held::stirred`, and in `Engine::due_now` for its turn: it waited,
+    /// and something has happened since.
     Stirred,
 }
 
@@ -58,6 +67,17 @@ impl Media {
     #[inline(always)]
     pub(crate) fn is_held(self) -> bool {
         matches!(self, Self::Waits | Self::Stirred)
+    }
+
+    /// A pass has taken over the session, which ends with a new deadline for
+    /// it, or (if the pass ends early) with another turn to come.
+    #[inline(always)]
+    pub(crate) fn in_a_pass(self) -> Self {
+        if self == Self::Stirred {
+            Self::Waits
+        } else {
+            self
+        }
     }
 }
 
@@ -70,10 +90,14 @@ pub(crate) struct Held {
     count: usize,
     /// No session that waits has an earlier deadline.
     from: u64,
-    /// At least as many sessions as are `Stirred` and in `Engine::due_now`.
-    stirred: usize,
+    /// The slots whose session is `Stirred`, in the order they were, and some
+    /// whose session no longer is. No slot is in it twice.
+    stirred: Vec<usize>,
     /// When the application last asked for media.
     asked: u64,
+    /// Entries of `stirred` looked at so far.
+    #[cfg(test)]
+    looks: usize,
     /// Queue every session that has media, as the engine did before there was
     /// this module.
     #[cfg(test)]
@@ -97,25 +121,30 @@ impl Held {
         let Some(d) = waits else {
             return self.queue(e, idx, ready);
         };
+        self.from = if self.count == 0 {
+            d
+        } else {
+            self.from.min(d)
+        };
         self.count += usize::from(e.media == Media::None);
         e.media = Media::Waits;
-        self.from = self.from.min(d);
     }
 
-    /// Something has happened to the session of `e`, and it gets a turn on
-    /// the next pass.
+    /// Something has happened to the session of `e`, slot `idx`, and it gets a
+    /// turn on the next pass.
     #[inline(always)]
-    pub(crate) fn stir(&mut self, e: &mut SlotEntry) {
-        let held = e.media.is_held();
-        e.media = if held { Media::Stirred } else { e.media };
-        self.stirred += usize::from(held);
+    pub(crate) fn stir(&mut self, e: &mut SlotEntry, idx: usize) {
+        if e.media == Media::Waits {
+            e.media = Media::Stirred;
+            self.stirred.push(idx);
+        }
     }
 
     /// A pass takes over whatever is in `Engine::due_now` or has a deadline
     /// up to `now`. (A session that it does not get to asks again.)
     #[inline(always)]
     pub(crate) fn pass_begins(&mut self, now: u64) {
-        self.stirred = 0;
+        self.stirred.clear();
         self.from = self.from.max(now.saturating_add(1));
     }
 
@@ -149,11 +178,11 @@ impl Engine {
     /// that may have media due by then.
     #[inline(always)]
     pub(crate) fn queue_due_media(&mut self, now: u64) {
-        let back = now < std::mem::replace(&mut self.held.asked, now);
         let held = &mut self.held;
-        let some = held.count != 0;
-        held.from = if some { held.from } else { now.saturating_add(1) };
-        if some & (back | (now >= held.from) | (held.stirred != 0)) {
+        let back = now < std::mem::replace(&mut held.asked, now);
+        // (Also if all that were stirred are gone: the list is emptied.)
+        let some = held.count | held.stirred.len();
+        if some != 0 && back | (now >= held.from) | !held.stirred.is_empty() {
             self.queue_due_media_now(now, back);
         }
     }
@@ -164,16 +193,18 @@ impl Engine {
     fn queue_due_media_now(&mut self, now: u64, back: bool) {
         let (slots, held) = (&mut self.slots, &mut self.held);
         let mut stirred = std::mem::take(&mut held.stirred);
-        for &idx in &self.due_now {
-            if stirred == 0 {
-                break;
-            }
+        #[cfg(test)]
+        {
+            held.looks += stirred.len();
+        }
+        for &idx in &stirred {
             let e = &mut slots[idx];
             if e.media == Media::Stirred {
                 held.queue(e, idx, &mut self.ready);
-                stirred -= 1;
             }
         }
+        stirred.clear();
+        held.stirred = stirred;
         let until = if back { u64::MAX } else { now };
         if until < held.from {
             return;
@@ -200,6 +231,7 @@ impl Engine {
 
     /// Session `idx` is removed.
     pub(crate) fn forget_media(&mut self, idx: usize) {
+        self.held.stirred.retain(|&i| i != idx);
         match std::mem::take(&mut self.slots[idx].media) {
             Media::None => {}
             Media::Queued => self.ready.retain(|&i| i != idx),

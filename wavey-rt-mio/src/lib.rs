@@ -2594,7 +2594,26 @@ impl Engine {
         self.accepted.pop_front()
     }
 
+    /// Session `idx` is to have its next turn at `due`. (`Some(0)`: on the
+    /// next pass, as something has happened to it. If all that has happened is
+    /// that the application sends, see [`schedule_send`](Self::schedule_send).)
+    #[inline(always)]
     fn schedule(&mut self, idx: usize, due: Option<u64>) {
+        if due == Some(0) {
+            self.held.stir(&mut self.slots[idx], idx);
+        }
+        self.set_due(idx, due);
+    }
+
+    /// Session `idx` has something to send, and gets a turn on the next pass.
+    /// That brings no media forward: if it holds some, it waits as before.
+    #[inline(always)]
+    fn schedule_send(&mut self, idx: usize) {
+        self.slots[idx].sends = true;
+        self.set_due(idx, Some(0));
+    }
+
+    fn set_due(&mut self, idx: usize, due: Option<u64>) {
         let e = &mut self.slots[idx];
         if e.due == due && (due.is_some() || e.in_tree.is_none()) {
             return;
@@ -2609,7 +2628,6 @@ impl Engine {
                 // turn it is about to get ends with a new deadline, which
                 // replaces it then (or matches it, and nothing is done).
                 self.due_now_live += 1;
-                self.held.stir(e);
                 if !e.in_now {
                     e.in_now = true;
                     self.due_now.push_back(idx);
@@ -2643,6 +2661,7 @@ impl Engine {
             // Otherwise it was rescheduled or removed in the meantime.
             if e.due == Some(0) {
                 e.due = None;
+                e.media = e.media.in_a_pass();
                 self.due_now_live -= 1;
                 self.work.push_back(idx);
             }
@@ -2685,7 +2704,7 @@ impl Engine {
             if has_media {
                 self.held.queue(e, idx, &mut self.ready);
             }
-            return self.schedule(idx, Some(0));
+            return self.set_due(idx, Some(0));
         }
         let due = match next {
             // Any timer frees receive memory as well once that is due: it
@@ -2697,7 +2716,8 @@ impl Engine {
         if has_media {
             self.held.place(e, idx, due, &mut self.ready);
         }
-        self.schedule(idx, due);
+        // (Not `schedule`: whoever is due at once does not wait.)
+        self.set_due(idx, due);
     }
 
     #[cold]
@@ -2814,8 +2834,7 @@ impl Engine {
         if res.is_none() {
             self.slots[idx].rejected += 1;
         } else {
-            self.slots[idx].sends = true;
-            self.schedule(idx, Some(0));
+            self.schedule_send(idx);
         }
         res
     }
@@ -2863,8 +2882,7 @@ impl Engine {
         if res.is_err() {
             self.slots[idx].rejected += 1;
         } else {
-            self.slots[idx].sends = true;
-            self.schedule(idx, Some(0));
+            self.schedule_send(idx);
         }
         res
     }
@@ -2894,8 +2912,7 @@ impl Engine {
         if res.is_none() {
             self.slots[idx].rejected += 1;
         } else {
-            self.slots[idx].sends = true;
-            self.schedule(idx, Some(0));
+            self.schedule_send(idx);
         }
         res
     }
@@ -2951,8 +2968,7 @@ impl Engine {
         if res.is_err() {
             self.slots[idx].rejected += 1;
         } else {
-            self.slots[idx].sends = true;
-            self.schedule(idx, Some(0));
+            self.schedule_send(idx);
         }
         res
     }
@@ -3023,7 +3039,9 @@ impl Engine {
     /// order is per-session runs instead of one packet per session in turn.
     ///
     /// A session whose next packet is not due by `now` is not visited and
-    /// costs nothing, however many there are.
+    /// costs nothing, however many there are. (`now` should not go back from
+    /// one call to the next, here and in the other calls for media: after a
+    /// later time than `now` every session with media is visited once.)
     pub fn drain_ready(
         &mut self,
         now: Instant,
