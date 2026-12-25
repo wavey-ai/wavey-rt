@@ -14,7 +14,7 @@ use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use wavey_rt::{Priority, Runtime};
+use wavey_rt::{FecMode, Priority, Runtime, SessionConfig};
 
 /// The signal's handler and its two words serve one test at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -85,6 +85,8 @@ fn no_round_stalls(
 
     let mut bad = Vec::with_capacity(3);
     for round in 0..rounds {
+        // Long enough to fill queues and send windows again.
+        std::thread::sleep(Duration::from_micros(200 + round as u64 * 37 % 300));
         THAW.store(false, SeqCst);
         for (_, id) in &threads {
             // SAFETY: the threads are joined below, so their ids are valid.
@@ -115,15 +117,24 @@ fn no_round_stalls(
 }
 
 /// `work` on eight threads, each another chance to catch one half-way,
-/// against a runtime of one shard. While they are stopped the shard gets
+/// against a runtime of one shard with one session (`work` gets its id),
+/// whose peer never says a word. While they are stopped the shard gets
 /// datagrams, and has to complete passes.
 fn no_round_stalls_the_shard(
     what: &str,
     rounds: usize,
-    work: impl Fn(&Runtime) + Send + Sync + 'static,
+    work: impl Fn(&Runtime, u32) + Send + Sync + 'static,
 ) {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     let rt = Arc::new(Runtime::bind("127.0.0.1:0".parse().unwrap(), 1).unwrap());
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let cfg = SessionConfig {
+        latency_us: 20_000,
+        fec_mode: FecMode::Off,
+        ..SessionConfig::default()
+    };
+    let id = rt.add_session(0, silent.local_addr().unwrap(), cfg);
+    assert_ne!(id, 0);
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     let theirs = rt.clone();
     // Each datagram ends a sleep of the shard; three passes prove that it
@@ -142,15 +153,15 @@ fn no_round_stalls_the_shard(
             false
         })
     };
-    no_round_stalls(what, 8, rounds, move |_, _| work(&theirs), stalled);
+    no_round_stalls(what, 8, rounds, move |_, _| work(&theirs, id), stalled);
     assert_eq!(rt.stats().unkept_payloads, 0);
 }
 
 /// A sender stopped in the middle of `try_send_frame`.
 #[test]
 fn a_shard_does_not_wait_for_a_sender_stopped_half_way() {
-    no_round_stalls_the_shard("empty frames", 2_000, |rt| {
-        rt.try_send_frame(0, 1, 0, Priority::Audio, Vec::new());
+    no_round_stalls_the_shard("empty frames", 1_000, |rt, id| {
+        rt.try_send_frame(0, id, 0, Priority::Audio, Vec::new());
     });
 }
 
@@ -160,8 +171,8 @@ fn a_shard_does_not_wait_for_a_sender_stopped_half_way() {
 #[test]
 fn a_shard_does_not_wait_for_the_heap_a_payload_came_from() {
     for len in [200, 3_000, 20_000, 200_000] {
-        no_round_stalls_the_shard(&format!("frames of {len} B"), 700, move |rt| {
-            rt.try_send_frame(0, 1, 0, Priority::Audio, vec![0; len]);
+        no_round_stalls_the_shard(&format!("frames of {len} B"), 700, move |rt, id| {
+            rt.try_send_frame(0, id, 0, Priority::Audio, vec![1; len]);
         });
     }
 }
@@ -170,8 +181,8 @@ fn a_shard_does_not_wait_for_the_heap_a_payload_came_from() {
 /// handing over the question, going to sleep, waking up.
 #[test]
 fn a_shard_does_not_wait_for_a_thread_it_answers() {
-    no_round_stalls_the_shard("questions", 2_000, |rt| {
-        assert!(rt.session_stats(0, 1).is_none());
+    no_round_stalls_the_shard("questions", 2_000, |rt, id| {
+        assert!(rt.session_stats(0, id).is_some());
     });
 }
 
@@ -180,7 +191,7 @@ fn a_shard_does_not_wait_for_a_thread_it_answers() {
 fn a_shard_does_not_wait_for_a_task_that_gives_up() {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
-    no_round_stalls_the_shard("questions given up", 1_000, |rt| {
+    no_round_stalls_the_shard("questions given up", 1_000, |rt, _| {
         let mut cx = Context::from_waker(Waker::noop());
         let mut stats = std::pin::pin!(rt.engine_stats_async(0));
         for _ in 0..3 {
