@@ -98,6 +98,15 @@ impl Node {
         }
     }
 
+    /// Time for what has been sent to arrive (a loopback datagram may take
+    /// a moment), then twenty milliseconds of the test's clock.
+    fn take_in(&mut self) {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_micros(500));
+            self.step(ms(1));
+        }
+    }
+
     fn accepted(&mut self) -> u32 {
         self.until("a session is reported", |e| e.pop_accepted())
     }
@@ -289,8 +298,7 @@ fn a_probe_gives_a_caller_eight_shares() {
         let raw = Raw::new(5);
         raw.hello(to);
         let id = lst.accepted();
-        lst.step(ms(1));
-        assert_eq!(raw.answer(), Some(id));
+        assert_eq!(lst.until("answered", |_| raw.answer()), id);
         raw.probe(to, id);
         lst.until("the probe is taken", |e| {
             (e.io_stats().sessions_unproven == 0).then_some(())
@@ -419,9 +427,7 @@ fn a_viewer_connects_while_the_budget_is_used_up() {
         lst.eng
             .send_frame(lst.now, id, 1, Priority::Ref, &[1; 15_000])
             .expect("queued");
-        for _ in 0..20 {
-            lst.step(ms(1));
-        }
+        lst.take_in();
         let bytes = late.drain();
         assert!(bytes >= 15_000, "{bytes}");
     });
@@ -462,9 +468,7 @@ fn a_full_table_gives_the_places_of_silent_sessions_away() {
         let s1 = lst.accepted();
         // Full, and nobody has been silent for long.
         silent[2].hello(to);
-        for _ in 0..20 {
-            lst.step(ms(1));
-        }
+        lst.take_in();
         assert_eq!(silent[2].answer(), None);
         assert_eq!(lst.eng.io_stats().hello_no_room, 1);
         lst.step(ms(1_100));
@@ -476,9 +480,7 @@ fn a_full_table_gives_the_places_of_silent_sessions_away() {
         // Full of real ones now.
         lst.step(ms(5_000));
         silent[2].hello(to);
-        for _ in 0..20 {
-            lst.step(ms(1));
-        }
+        lst.take_in();
         assert_eq!(silent[2].answer(), None);
         for id in [first[0], first[1], third, fourth] {
             assert!(lst.eng.is_connected(id));
@@ -516,10 +518,7 @@ fn a_listener_can_stop_accepting_and_resume() {
         // Its ServerHello was lost: it still gets it again.
         first.answer();
         first.hello(to);
-        for _ in 0..20 {
-            lst.step(ms(1));
-        }
-        assert_eq!(first.answer(), Some(id));
+        assert_eq!(lst.until("answered again", |_| first.answer()), id);
         lst.eng.set_accepting(true);
         lst.until("the caller connects", |_| {
             caller.step(Duration::from_micros(500));
@@ -542,9 +541,7 @@ fn an_application_can_hear_of_proven_callers_only() {
         ghost.hello(to);
         real.hello(to);
         let id = lst.until("answered", |_| real.answer());
-        for _ in 0..50 {
-            lst.step(ms(1));
-        }
+        lst.take_in();
         assert_eq!(lst.eng.pop_accepted(), None);
         real.probe(to, id);
         assert_eq!(lst.accepted(), id);
@@ -565,6 +562,50 @@ fn an_application_can_hear_of_proven_callers_only() {
     });
 }
 
+/// The probe that shows a listener that its caller is there can be lost: a
+/// caller with nothing else to say repeats it, twice, and no more than that.
+#[test]
+fn a_lost_probe_is_sent_again() {
+    on_each_backend(|config| {
+        let mut lst = Node::listener(&config(AdmissionLimits::default()));
+        lst.eng.set_report_unproven(false);
+        let to = lst.eng.local_addr();
+        let path = socket();
+        let mut caller = Node::caller(&config(AdmissionLimits::default()));
+        let from = caller.eng.local_addr();
+        let c = caller.eng.connect(caller.now, path.local_addr().unwrap(), cfg());
+        let mut probes = Vec::new();
+        let mut reported = None;
+        let mut connected = None;
+        for t in 0..3_000u32 {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, src)) = path.recv_from(&mut buf) {
+                let h = CommonHeader::decode(&buf[..n]).unwrap();
+                if h.pkt_type == PacketType::PathProbe && src == from {
+                    probes.push(t);
+                    if probes.len() == 1 {
+                        continue;
+                    }
+                }
+                path.send_to(&buf[..n], if src == from { to } else { from }).unwrap();
+            }
+            lst.step(ms(1));
+            caller.step(ms(1));
+            std::thread::sleep(Duration::from_micros(30));
+            if caller.eng.is_connected(c) {
+                connected.get_or_insert(t);
+            }
+            if lst.eng.pop_accepted().is_some() {
+                reported = Some(t);
+            }
+        }
+        println!("connected at {connected:?} ms, probes {probes:?}, reported {reported:?}");
+        assert_eq!(probes.len(), 3);
+        let reported = reported.expect("never heard of");
+        assert!(reported - connected.unwrap() < 400, "{reported}");
+    });
+}
+
 /// The latency limit, on both sides; an engine configured with a longer
 /// latency of its own takes that much.
 #[test]
@@ -580,10 +621,7 @@ fn the_latency_limit_follows_the_configuration() {
             });
             let raw = Raw::new(1);
             raw.hello_with(lst.eng.local_addr(), asked_ms as u32 * 1_000);
-            for _ in 0..20 {
-                lst.step(ms(1));
-                std::thread::sleep(Duration::from_micros(100));
-            }
+            lst.take_in();
             let id = lst.eng.pop_accepted();
             assert_eq!(lst.eng.io_stats().hello_refused, u64::from(id.is_none()));
             id.and_then(|id| lst.eng.latency_us(id))

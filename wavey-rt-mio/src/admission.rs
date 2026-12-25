@@ -141,9 +141,10 @@ const PER_PASS: usize = 64;
 /// Ids kept for [`Engine::pop_expired`].
 const EXPIRED_KEPT: usize = 65_536;
 
-/// Path probes a caller sends, 50, 200 and 800 ms after it connected, for
-/// as long as it has heard nothing from its peer.
-const PROBES: u8 = 3;
+/// Path probes a caller sends again, 200 ms and a second after it connected,
+/// for as long as it has heard nothing from its peer.
+const PROBES: u8 = 2;
+const PROBE_RETRY_US: u64 = 200_000;
 /// Timestamps of sent hellos a caller remembers: 6.4 s of retries.
 const HELLOS_KEPT: usize = 128;
 /// Answers a caller keeps the keys of until one of them is confirmed.
@@ -642,7 +643,7 @@ impl Engine {
             sess.seed_rtt_us(rtt_us);
         }
         op.probes = PROBES + u8::from(!measured);
-        op.next_probe_us = if measured { now_us + HS_RETRY_US } else { now_us };
+        op.next_probe_us = now_us + if measured { PROBE_RETRY_US } else { 0 };
         op.sent_before = sess.stats().pkts_sent;
         op.trial_since_us = None;
         self.schedule(idx, Some(0));
@@ -660,7 +661,7 @@ impl Engine {
             // answer arrived (the first probe can be lost, and is not sent
             // at all when no round trip was measured).
             op.probes -= 1;
-            op.next_probe_us = now_us + (HS_RETRY_US << (2 * PROBES.saturating_sub(op.probes)));
+            op.next_probe_us = now_us + (PROBE_RETRY_US << (2 * (PROBES - op.probes)));
             let last = op.probes == 0 && op.kp.is_none();
             let st = e.session.as_ref().unwrap().stats();
             let mut probe = [0u8; COMMON_HDR_LEN];
