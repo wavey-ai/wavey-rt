@@ -14,7 +14,7 @@
 //!    into kernel-filled buffers), send errors and wake-ups.
 //!
 //! The epoll datapath pays `epoll_wait` + `recvmmsg` + `sendmmsg` (+
-//! `setsockopt(UDP_SEGMENT)`, + a second `epoll_wait` to clear mio's edge)
+//! `setsockopt(UDP_SEGMENT)`, + a second `epoll_wait` to clear the edge)
 //! for the same turn.
 //!
 //! # Design
@@ -185,6 +185,7 @@
 //! is_send::<wavey_rt_mio::uring::Waker>();
 //! ```
 
+mod quiet;
 mod sys;
 
 #[cfg(target_endian = "big")]
@@ -195,6 +196,7 @@ compile_error!(
      three 64-bit words; msghdr and iovec sizes are assumed)"
 );
 
+use crate::os::libc;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io;
@@ -1737,30 +1739,13 @@ fn gso_refusal(errno: i32) -> Option<Refusal> {
 /// `out` must be valid for 28 bytes of writes.
 #[inline]
 unsafe fn encode_addr(addr: &SocketAddr, out: *mut u8) -> u32 {
-    match addr {
+    match *addr {
         SocketAddr::V4(a) => {
-            let sa = libc::sockaddr_in {
-                sin_family: libc::AF_INET as libc::sa_family_t,
-                sin_port: a.port().to_be(),
-                sin_addr: libc::in_addr {
-                    s_addr: u32::from_ne_bytes(a.ip().octets()),
-                },
-                sin_zero: [0; 8],
-            };
-            out.cast::<libc::sockaddr_in>().write_unaligned(sa);
+            out.cast::<libc::sockaddr_in>().write_unaligned(a.into());
             16
         }
         SocketAddr::V6(a) => {
-            let sa = libc::sockaddr_in6 {
-                sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                sin6_port: a.port().to_be(),
-                sin6_flowinfo: a.flowinfo(),
-                sin6_addr: libc::in6_addr {
-                    s6_addr: a.ip().octets(),
-                },
-                sin6_scope_id: a.scope_id(),
-            };
-            out.cast::<libc::sockaddr_in6>().write_unaligned(sa);
+            out.cast::<libc::sockaddr_in6>().write_unaligned(a.into());
             28
         }
     }
@@ -1888,6 +1873,7 @@ pub(crate) struct Waits {
 /// How often the calling thread has given its core away itself.
 #[cfg(test)]
 pub(crate) fn thread_sleeps() -> u64 {
+    use crate::os::libc::lab as libc;
     // SAFETY: plain data, for which zeros are valid; the call fills it in.
     unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
@@ -1944,6 +1930,9 @@ pub struct Ring {
     #[cfg(test)]
     pub(crate) waits: Waits,
     enters: u64,
+    /// See [`Ring::submit_and_wait_quiet`].
+    quiet: quiet::Quiet,
+    quiet_waits: u64,
     other_syscalls: u64,
     sqes_consumed: u64,
     arms: u64,
@@ -2282,6 +2271,8 @@ impl Ring {
             #[cfg(test)]
             waits: Waits::default(),
             enters: 0,
+            quiet: quiet::Quiet::Unused,
+            quiet_waits: 0,
             other_syscalls,
             sqes_consumed: 0,
             arms: 0,
@@ -3650,6 +3641,7 @@ impl Ring {
     /// registered ring fd (only its thread can) and the sockets'
     /// duplicates. For `shutdown` and `Drop`.
     fn release_descriptors(&mut self) {
+        self.quiet = quiet::Quiet::Unused;
         if self.live && self.issuer == thread_mark() && self.registered_ring_fd() {
             let up = sys::RsrcUpdate {
                 offset: self.enter_fd,
@@ -3754,11 +3746,8 @@ mod tests {
     fn msg_slot_layout() {
         assert_eq!(std::mem::size_of::<MsgSlot>(), 96);
         // CMSG_SPACE(2) and CMSG_LEN(2) as written by `queue_gso`.
-        // SAFETY: pure arithmetic macros.
-        unsafe {
-            assert_eq!(libc::CMSG_SPACE(2), 24);
-            assert_eq!(libc::CMSG_LEN(2), 18);
-        }
+        assert_eq!(libc::CMSG_SPACE(2), 24);
+        assert_eq!(libc::CMSG_LEN(2), 18);
         assert_eq!(std::mem::size_of::<libc::cmsghdr>(), 16);
     }
 

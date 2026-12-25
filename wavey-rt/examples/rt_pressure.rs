@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use wavey_rt::{Priority, Runtime, SessionConfig};
+use wavey_rt_mio::os::udp::{self, Buffer};
 
 fn arg(name: &str, default: u64) -> u64 {
     let key = format!("{name}=");
@@ -51,17 +52,13 @@ fn rss_kb() -> u64 {
 /// Linux: SO_RCVBUFFORCE (needs CAP_NET_ADMIN) so the sink never drops and
 /// what it reports is what the runtime sent, when it sent it.
 #[cfg(target_os = "linux")]
-fn force_rcvbuf(sock: &socket2::Socket, bytes: i32) {
-    use std::os::fd::AsRawFd;
-    extern "C" {
-        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
-    }
-    // SOL_SOCKET = 1, SO_RCVBUFFORCE = 33.
-    let _ = unsafe { setsockopt(sock.as_raw_fd(), 1, 33, &bytes, 4) };
+fn force_rcvbuf(sock: &UdpSocket, bytes: i32) {
+    use wavey_rt_mio::os::libc::{SOL_SOCKET, SO_RCVBUFFORCE};
+    let _ = udp::set_option(sock, SOL_SOCKET, SO_RCVBUFFORCE, bytes);
 }
 
 #[cfg(not(target_os = "linux"))]
-fn force_rcvbuf(_sock: &socket2::Socket, _bytes: i32) {}
+fn force_rcvbuf(_sock: &UdpSocket, _bytes: i32) {}
 
 /// `sndbuf_kb=N` (Linux): shrinks the send buffer of the runtime's socket,
 /// found by its address. Where `net.core.wmem_max` grants the 32 MiB the
@@ -73,12 +70,12 @@ fn limit_send_buffer(addr: SocketAddr) {
         return;
     }
     for fd in 3..1_024 {
-        // SAFETY: borrowed for the calls below only; they fail on a
-        // descriptor that is not an open socket.
-        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-        let sock = socket2::SockRef::from(&fd);
-        if sock.local_addr().ok().and_then(|a| a.as_socket()) == Some(addr) {
-            let _ = sock.set_send_buffer_size(kb * 1024);
+        // SAFETY: borrowed for the calls below only (and not closed); they
+        // fail on a descriptor that is not an open socket.
+        let sock = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
+        let sock = std::mem::ManuallyDrop::<UdpSocket>::new(sock);
+        if sock.local_addr().is_ok_and(|a| a == addr) {
+            let _ = udp::set_buffer_size(&sock, Buffer::Send, kb * 1024);
         }
     }
 }
@@ -101,20 +98,12 @@ struct Sink {
 
 impl Sink {
     fn start(epoch: Instant, conns: usize, frames: usize) -> Self {
-        let sock = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .unwrap();
-        let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = udp::set_buffer_size(&sock, Buffer::Receive, 8 * 1024 * 1024);
         force_rcvbuf(&sock, arg("rcvbuf_mb", 256) as i32 * 1024 * 1024);
         if std::env::args().any(|a| a == "verbose") {
-            eprintln!("sink rcvbuf={:?}", sock.recv_buffer_size());
+            eprintln!("sink rcvbuf={:?}", udp::buffer_size(&sock, Buffer::Receive));
         }
-        sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
-            .unwrap();
-        let sock: UdpSocket = sock.into();
         sock.set_nonblocking(true).unwrap();
         let addr = sock.local_addr().unwrap();
         let first: Arc<Vec<AtomicU64>> =

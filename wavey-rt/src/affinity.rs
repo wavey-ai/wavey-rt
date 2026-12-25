@@ -22,54 +22,17 @@ pub fn current_thread_cores() -> Option<Vec<usize>> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
     use std::io;
-
-    /// glibc and musl `cpu_set_t`: 1,024 bits as an array of `unsigned
-    /// long`, bit `cpu % BITS` of word `cpu / BITS`.
-    const WORDS: usize = 1024 / usize::BITS as usize;
-
-    extern "C" {
-        // int sched_setaffinity(pid_t pid, size_t cpusetsize, const cpu_set_t *mask);
-        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const usize) -> i32;
-        // int sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t *mask);
-        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut usize) -> i32;
-    }
+    use wavey_rt_mio::os::thread::CpuSet;
 
     pub(super) fn pin(core: usize) -> io::Result<bool> {
-        if core >= WORDS * usize::BITS as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "core index out of range",
-            ));
-        }
-        let mut set = [0usize; WORDS];
-        set[core / usize::BITS as usize] |= 1 << (core % usize::BITS as usize);
-        // SAFETY: `set` is a live, initialised buffer of the size passed,
-        // laid out as the C library's cpu_set_t (an array of unsigned long,
-        // which is `usize` on every Linux target); pid 0 names the calling
-        // thread; the kernel only reads the mask.
-        let rc = unsafe { sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr()) };
-        if rc == 0 {
-            Ok(true)
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        let core = CpuSet::one(core).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "core index out of range")
+        })?;
+        core.apply().map(|()| true)
     }
 
     pub(super) fn allowed() -> Option<Vec<usize>> {
-        let mut set = [0usize; WORDS];
-        // SAFETY: `set` is a live, writable buffer of the size passed; the
-        // kernel writes at most that many bytes; pid 0 names the calling
-        // thread.
-        let rc = unsafe { sched_getaffinity(0, std::mem::size_of_val(&set), set.as_mut_ptr()) };
-        if rc != 0 {
-            return None;
-        }
-        let bits = usize::BITS as usize;
-        Some(
-            (0..WORDS * bits)
-                .filter(|&cpu| set[cpu / bits] & (1 << (cpu % bits)) != 0)
-                .collect(),
-        )
+        Some(CpuSet::of(0).ok()?.iter().collect())
     }
 }
 

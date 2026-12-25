@@ -22,12 +22,10 @@
 //!   environment variable `WAN_BENCH_IO` picks (for scripts that cannot
 //!   change a command line).
 
-use mio::{Events, Interest, Poll, Token};
-use socket2::{Domain, Protocol, Socket, Type};
 use std::env;
 use std::fs;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{CommonHeader, COMMON_HDR_LEN};
@@ -35,9 +33,12 @@ use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig, SessionCrypto,
     DEFAULT_MTU_PAYLOAD as MTU,
 };
+#[cfg(unix)]
+use wavey_rt_mio::os::libc::lab as libc;
+use wavey_rt_mio::os::udp::{self, Buffer};
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::RecvBatch;
-use wavey_rt_mio::Waiter;
+use wavey_rt_mio::{Events, Interest, Poll, Token, Waiter};
 
 const BUF_BYTES: usize = 32 * 1024 * 1024;
 /// Room for one datagram in a receive or send slot.
@@ -124,28 +125,19 @@ fn rss_mb() -> f64 {
     0.0
 }
 
-fn bind_udp(addr: SocketAddr) -> mio::net::UdpSocket {
-    let dom = if addr.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
+fn bind_udp(addr: SocketAddr) -> UdpSocket {
+    let prepare = |sock: &UdpSocket| {
+        #[cfg(unix)]
+        let _ = udp::set_option(sock, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+        for which in [Buffer::Receive, Buffer::Send] {
+            for sz in [BUF_BYTES, 16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024] {
+                if udp::set_buffer_size(sock, which, sz).is_ok() {
+                    break;
+                }
+            }
+        }
     };
-    let sock = Socket::new(dom, Type::DGRAM, Some(Protocol::UDP)).expect("socket");
-    let _ = sock.set_reuse_address(true);
-    for sz in [BUF_BYTES, 16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024] {
-        if sock.set_recv_buffer_size(sz).is_ok() {
-            break;
-        }
-    }
-    for sz in [BUF_BYTES, 16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024] {
-        if sock.set_send_buffer_size(sz).is_ok() {
-            break;
-        }
-    }
-    sock.set_nonblocking(true).expect("nonblocking");
-    sock.bind(&addr.into()).expect("bind");
-    let std_sock: std::net::UdpSocket = sock.into();
-    mio::net::UdpSocket::from_std(std_sock)
+    udp::bind(addr, prepare).expect("bind")
 }
 
 #[inline]
@@ -235,7 +227,7 @@ trait Io {
 
     /// Adds a socket and returns its token (0, 1, ... in the order added).
     /// A `connected` socket receives without source addresses.
-    fn add(&mut self, sock: mio::net::UdpSocket, connected: bool) -> usize;
+    fn add(&mut self, sock: UdpSocket, connected: bool) -> usize;
 
     /// Hands every datagram that has arrived, at most `max` per socket, to
     /// `f(arrival, token, source, datagram)`. `arrival` is `now` (the
@@ -302,8 +294,7 @@ fn send_train(fd: libc::c_int, buf: &[u8], seg: usize) -> bool {
     msg.msg_iovlen = 1;
     if seg != 0 {
         msg.msg_control = ctl.0.as_mut_ptr().cast();
-        // SAFETY: `CMSG_SPACE` is arithmetic on its argument.
-        msg.msg_controllen = unsafe { libc::CMSG_SPACE(2) } as _;
+        msg.msg_controllen = libc::CMSG_SPACE(2) as _;
         // SAFETY: `ctl` is aligned for a `cmsghdr` and holds CMSG_SPACE(2)
         // bytes, so the header and its two data bytes are in bounds.
         unsafe {
@@ -437,7 +428,7 @@ impl LinuxBatchTx {
 }
 
 struct PollSock {
-    sock: mio::net::UdpSocket,
+    sock: UdpSocket,
     connected: bool,
     /// The kernel may hold datagrams for this socket: set by a readiness
     /// report (and at registration), cleared by a read that came back short
@@ -447,7 +438,7 @@ struct PollSock {
     blocked: bool,
 }
 
-/// The portable datapath: `mio` readiness plus `recvmmsg` / `sendmmsg` /
+/// The portable datapath: `Poll` readiness plus `recvmmsg` / `sendmmsg` /
 /// `sendmsg(UDP_SEGMENT)` on Linux, one `recv` / `send` per datagram
 /// elsewhere.
 ///
@@ -556,7 +547,7 @@ impl Io for PollIo {
         "poll"
     };
 
-    fn add(&mut self, mut sock: mio::net::UdpSocket, connected: bool) -> usize {
+    fn add(&mut self, mut sock: UdpSocket, connected: bool) -> usize {
         let tok = self.socks.len();
         #[cfg(target_os = "linux")]
         if self.gro {
@@ -785,7 +776,7 @@ struct UringIo {
     ring: wavey_rt_mio::uring::Ring,
     ids: Vec<wavey_rt_mio::uring::SockId>,
     /// The ring holds its own descriptors; these keep the harness's.
-    socks: Vec<mio::net::UdpSocket>,
+    socks: Vec<UdpSocket>,
     /// Datagrams queued since the last submit.
     unsub: usize,
     kicked: bool,
@@ -954,7 +945,7 @@ impl UringIo {
 impl Io for UringIo {
     const NAME: &'static str = "uring";
 
-    fn add(&mut self, sock: mio::net::UdpSocket, connected: bool) -> usize {
+    fn add(&mut self, sock: UdpSocket, connected: bool) -> usize {
         let tok = self.ids.len();
         let id = self
             .ring
@@ -1357,7 +1348,7 @@ fn percentiles_ms(jitters: &mut [u64]) -> (f64, f64, f64, f64) {
 /// Waits up to `wait` for the first datagram on an unconnected socket:
 /// `(length, sender, arrival)`.
 fn wait_first(
-    sock: &mut mio::net::UdpSocket,
+    sock: &mut UdpSocket,
     wait: Duration,
     buf: &mut [u8],
 ) -> Option<(usize, SocketAddr, Instant)> {
@@ -1397,7 +1388,7 @@ struct TxPlan {
 /// failed (as every loop here does).
 fn tx_loop<I: Io>(
     io: &mut I,
-    socks: Vec<mio::net::UdpSocket>,
+    socks: Vec<UdpSocket>,
     sessions: &mut [Session],
     frame_payload: &mut [u8],
     plan: &TxPlan,
@@ -1513,7 +1504,7 @@ fn run_tx(args: &[String]) -> Result<String, String> {
         .collect();
 
     // One connected UDP socket per destination -> kernel caches sk_dst_cache + supports GSO!
-    let socks: Vec<mio::net::UdpSocket> = dests
+    let socks: Vec<UdpSocket> = dests
         .iter()
         .map(|&dest| {
             let s = bind_udp("0.0.0.0:0".parse().unwrap());
@@ -1615,7 +1606,7 @@ struct RxRun {
 /// the sender. Returns `(delivered packets, bad stamps)`.
 fn rx_loop<I: Io>(
     io: &mut I,
-    sock: mio::net::UdpSocket,
+    sock: UdpSocket,
     rx: &mut Session,
     log: &mut FrameLog,
     run: &RxRun,
@@ -1772,8 +1763,8 @@ struct RelayRun {
 /// token 1 the egress socket. Returns the number of units forwarded.
 fn relay_loop<I: Io>(
     io: &mut I,
-    sock_in: mio::net::UdpSocket,
-    sock_out: mio::net::UdpSocket,
+    sock_in: UdpSocket,
+    sock_out: UdpSocket,
     in_sess: &mut Session,
     out_sess: &mut Session,
     run: &RelayRun,
@@ -1971,7 +1962,7 @@ struct SwarmTxRes {
 /// connected socket; everything here belongs to the calling thread.
 fn swarm_tx_loop<I: Io>(
     io: &mut I,
-    socks: Vec<mio::net::UdpSocket>,
+    socks: Vec<UdpSocket>,
     groups: &mut [TxGroup],
     frame_payload: &mut [u8],
     plan: &TxPlan,
@@ -2249,7 +2240,7 @@ struct SwarmRxRun {
 /// found by connection id. Returns the number of bad stamps.
 fn swarm_rx_loop<I: Io>(
     io: &mut I,
-    sock: mio::net::UdpSocket,
+    sock: UdpSocket,
     sessions: &mut [Session],
     logs: &mut [FrameLog],
     run: &SwarmRxRun,
@@ -2507,7 +2498,7 @@ mod tests {
 
     impl Io for MockIo {
         const NAME: &'static str = "mock";
-        fn add(&mut self, _sock: mio::net::UdpSocket, _connected: bool) -> usize {
+        fn add(&mut self, _sock: UdpSocket, _connected: bool) -> usize {
             0
         }
         fn drain<F>(&mut self, _now: Instant, _restamp: bool, _max: usize, _f: F)
@@ -2741,7 +2732,7 @@ mod tests {
     }
 
     /// A socket whose peer is gone, and that peer's address.
-    fn dead_end() -> mio::net::UdpSocket {
+    fn dead_end() -> UdpSocket {
         let (a, b) = pair();
         drop(b);
         a
@@ -3041,7 +3032,7 @@ mod tests {
         }
     }
 
-    fn pair() -> (mio::net::UdpSocket, mio::net::UdpSocket) {
+    fn pair() -> (UdpSocket, UdpSocket) {
         let a = bind_udp("127.0.0.1:0".parse().unwrap());
         let b = bind_udp("127.0.0.1:0".parse().unwrap());
         a.connect(b.local_addr().unwrap()).unwrap();
@@ -3168,7 +3159,7 @@ mod tests {
 
     /// A connected socket with a refused send to report and three datagrams
     /// queued behind that report.
-    fn socket_with_an_error_before_its_datagrams() -> mio::net::UdpSocket {
+    fn socket_with_an_error_before_its_datagrams() -> UdpSocket {
         for _ in 0..100 {
             let (a, b) = pair();
             let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
@@ -3177,7 +3168,7 @@ mod tests {
             let _ = a.send(b"anyone?");
             std::thread::sleep(Duration::from_millis(20));
             // The peer comes back on the same port (unless it was taken).
-            let Ok(b) = std::net::UdpSocket::bind(b_addr) else {
+            let Ok(b) = UdpSocket::bind(b_addr) else {
                 continue;
             };
             for i in 0..3u8 {
@@ -3397,7 +3388,7 @@ mod tests {
         for _ in 0..500 {
             let slot = NEXT.fetch_add(1, Ordering::Relaxed);
             let base = 21_000 + ((std::process::id() as usize * 13 + slot * 8) % 9_000) as u16;
-            if (0..n).all(|i| std::net::UdpSocket::bind(("127.0.0.1", base + i)).is_ok()) {
+            if (0..n).all(|i| UdpSocket::bind(("127.0.0.1", base + i)).is_ok()) {
                 return base;
             }
         }

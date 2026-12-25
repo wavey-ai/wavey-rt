@@ -19,6 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
+use wavey_rt_mio::os::libc::lab as libc;
 use wavey_rt_mio::uring::{self, Config, Event, Ring};
 
 // The two measures below are this socket's own. (The kernel's counters of

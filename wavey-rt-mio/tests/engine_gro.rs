@@ -3,14 +3,14 @@
 //! statistic, and do not get past the sharding of a port.
 #![cfg(target_os = "linux")]
 
-use mio::{Events, Poll, Token, Waker};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wavey_rt_core::wire::{COMMON_HDR_LEN, HANDSHAKE_PAYLOAD_LEN};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, IoBackend, ShardGroup, UdpGro};
+use wavey_rt_mio::os::libc::lab as libc;
+use wavey_rt_mio::{Engine, EngineConfig, Events, IoBackend, Poll, ShardGroup, Token, UdpGro, Waker};
 
 fn session_cfg() -> SessionConfig {
     SessionConfig {

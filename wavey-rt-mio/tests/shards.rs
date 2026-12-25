@@ -3,13 +3,14 @@
 //! the engines forward among themselves everywhere else.
 #![cfg(unix)] // several sockets on one port need SO_REUSEPORT
 
-use mio::{Poll, Token, Waker};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, EngineStats, ShardGroup, ShardMismatch};
+use wavey_rt_mio::{
+    Engine, EngineConfig, EngineStats, Poll, ShardGroup, ShardMismatch, Token, Waker,
+};
 
 const ANY: &str = "127.0.0.1:0";
 

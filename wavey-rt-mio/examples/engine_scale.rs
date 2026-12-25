@@ -65,6 +65,17 @@ type Counts = [u64; COUNTERS];
 #[cfg(target_os = "linux")]
 mod perf {
     use super::{Counts, COUNTERS};
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use wavey_rt_mio::os::{libc, thread::CpuSet};
+
+    /// (x86-64 has numbers of its own, arm64 and RISC-V share theirs.)
+    const SYS_PERF_EVENT_OPEN: libc::c_long = if cfg!(target_arch = "x86_64") {
+        298
+    } else {
+        241
+    };
 
     /// `perf_event_attr`, version 0 (64 bytes).
     #[repr(C)]
@@ -82,7 +93,7 @@ mod perf {
         config1: u64,
     }
 
-    pub struct Counters(Vec<i32>);
+    pub struct Counters(Vec<File>);
 
     impl Counters {
         /// Cycles, instructions, and what `EVENTS` names: loads that missed
@@ -98,7 +109,7 @@ mod perf {
                 _ => [raw(0x43, 0x01), raw(0x43, 0x16), raw(0x43, 0x48)],
             };
             let events = [(0u32, 0u64), (0, 1), more[0], more[1], more[2]];
-            let mut fds = Vec::new();
+            let mut fds: Vec<File> = Vec::new();
             for (kind, config) in events {
                 let attr = Attr {
                     kind,
@@ -110,48 +121,35 @@ mod perf {
                     flags: if kernel { 1 << 4 } else { 1 << 5 } | 1 << 6,
                     ..Attr::default()
                 };
-                let group = fds.first().copied().unwrap_or(-1);
+                let group = fds.first().map_or(-1, |f| f.as_raw_fd());
                 // SAFETY: `attr` is a valid attribute block of the size it
                 // names; the call only reads it.
                 let fd = unsafe {
-                    libc::syscall(libc::SYS_perf_event_open, &raw const attr, 0, -1, group, 0)
+                    libc::syscall(SYS_PERF_EVENT_OPEN, &raw const attr, 0, -1, group, 0usize)
                 };
                 if fd < 0 {
                     eprintln!("no counters: {}", std::io::Error::last_os_error());
                     return None;
                 }
-                fds.push(fd as i32);
+                // SAFETY: a new descriptor, which nothing else owns.
+                fds.push(unsafe { File::from_raw_fd(fd as i32) });
             }
             Some(Self(fds))
         }
 
         pub fn read(&self) -> Counts {
-            let mut buf = [0u64; COUNTERS + 1];
-            // SAFETY: the kernel writes at most the given size.
-            let n = unsafe { libc::read(self.0[0], buf.as_mut_ptr().cast(), size_of_val(&buf)) };
-            assert_eq!(
-                n as usize,
-                size_of_val(&buf),
-                "the counters do not fit the CPU"
-            );
-            buf[1..].try_into().unwrap()
+            let mut buf = [[0u8; 8]; COUNTERS + 1];
+            let n = (&self.0[0]).read(buf.as_flattened_mut()).unwrap();
+            assert_eq!(n, size_of_val(&buf), "the counters do not fit the CPU");
+            std::array::from_fn(|i| u64::from_ne_bytes(buf[i + 1]))
         }
     }
 
     pub fn pin(cpu: Option<usize>, nth: usize) {
-        // SAFETY: plain data, filled in and read by the two calls; the
-        // indices are below `CPU_SETSIZE`.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            let size = size_of_val(&set);
-            libc::sched_getaffinity(0, size, &mut set);
-            let mut allowed = (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set));
-            let Some(cpu) = cpu.or_else(|| allowed.nth(nth)) else {
-                return;
-            };
-            let mut one: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(cpu, &mut one);
-            libc::sched_setaffinity(0, size, &one);
+        let Ok(allowed) = CpuSet::of(0) else { return };
+        let cpu = cpu.or_else(|| allowed.iter().nth(nth));
+        if let Some(one) = cpu.and_then(CpuSet::one) {
+            let _ = one.apply();
         }
     }
 }

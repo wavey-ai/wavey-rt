@@ -103,6 +103,9 @@ The receiver sends feedback after 64 packets or at 10 ms intervals during traffi
 It keeps sending between video frames for up to 50 ms after the most recent insertion.
 Outstanding gaps or new data can extend that period.
 A retransmission can restart feedback after an idle interval.
+With `FeedbackMode::OnChange` a receiver acknowledges new packets within 10 ms and reports losses as above, but repeats an unchanged report only after 50 ms and after another 100 ms.
+While no packet is missing, it holds a report back until 5 ms after the first packet that report acknowledges, so that a frame spread over up to 5 ms takes one report.
+The mode is not negotiated. A sender must not rely on a report every 10 ms: it can rely on one within 10 ms of a new packet or a repeated one.
 
 ## 4. Connection setup and encryption
 
