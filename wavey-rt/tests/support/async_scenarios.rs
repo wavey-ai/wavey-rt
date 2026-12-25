@@ -384,6 +384,10 @@ pub async fn a_runtime_serves_tasks(ex: impl Exec) {
         ex.sleep(Duration::from_millis(1)).await;
     }
     assert_eq!(rt.rejected_commands(), 0, "waiting is not a refusal");
+    // Handed to the shard is not sent. Nobody acknowledges anything here, so
+    // a session has room for one such frame at a time; it dropped the rest,
+    // and that is counted.
+    assert!(rt.rejected_frames() > before, "the documentation of send_frame_async is wrong");
     let too_big = rt.send_frame_async(0, kept[0].1, 5, Priority::Ref, vec![0; 40 << 20]).await;
     assert_eq!(too_big.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
 
@@ -406,6 +410,52 @@ pub async fn a_runtime_serves_tasks(ex: impl Exec) {
     assert!(done.load(Ordering::SeqCst));
     let deaf = Runtime::bind(local(), 1).unwrap();
     assert!(deaf.accept_async().await.is_none());
+}
+
+/// Sessions under ids the caller chose. An id in use is refused, and giving
+/// up on such a request leaves the session that has it alone; after a
+/// timeout the same id can be asked for again at once.
+pub async fn a_chosen_id_names_one_session(ex: impl Exec) {
+    let rt = Runtime::bind(local(), 2).unwrap();
+    let sink = UdpSocket::bind(local()).unwrap();
+    let peer = sink.local_addr().unwrap();
+    let session = || {
+        let mut cfg = SessionConfig::broadcast_video(80_000);
+        cfg.peer_conn_id = 1;
+        cfg.ring_slots = 1_024;
+        cfg
+    };
+    let add = |id| rt.add_session_with_id_async(id, peer, session());
+    let stats = |id| rt.session_stats_async(rt.shard_of(id), id);
+
+    let shard = in_time(&ex, "add_session_with_id_async", add(4_242)).await.unwrap();
+    rt.send_frame_async(shard, 4_242, 1, Priority::Idr, vec![1; 3_000]).await.unwrap();
+    let began = Instant::now();
+    while in_time(&ex, "session_stats_async", stats(4_242)).await.unwrap().pkts_sent == 0 {
+        assert!(began.elapsed() < GENEROUS);
+        ex.sleep(Duration::from_millis(1)).await;
+    }
+    for i in 0..40u32 {
+        // Dropped before, while or after the shard looks at it.
+        if let Some(r) = timeout(&ex, Duration::from_micros(u64::from(i % 5) * 20), add(4_242)).await {
+            assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert!(stats(4_242).await.unwrap().pkts_sent > 0, "another session took its place");
+
+        let id = 10_000 + i;
+        if timeout(&ex, Duration::from_micros(u64::from(i % 5) * 20), add(id)).await.is_none() {
+            in_time(&ex, "the second attempt", add(id)).await.expect("the first left nothing");
+        }
+        assert!(stats(id).await.is_some());
+    }
+    let began = Instant::now();
+    while rt.stats().sessions != 41 {
+        assert!(began.elapsed() < GENEROUS, "{} sessions", rt.stats().sessions);
+        ex.sleep(Duration::from_millis(1)).await;
+    }
+    for i in 0..40 {
+        assert!(stats(10_000 + i).await.is_some(), "the clean-up of the first attempt took the second");
+    }
 }
 
 /// Compiles only if the futures can move between an executor's threads.

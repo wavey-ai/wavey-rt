@@ -34,9 +34,11 @@
 //! make an I/O thread wait. An I/O thread does call `wake`: that is what
 //! waking a task from another thread costs in the application's executor
 //! (as a rule a queue push, and a system call if a worker has to be woken).
+//! A `wake` that panics does not end the I/O thread (`sync::wake`); its task
+//! keeps the token and passes it on when it is dropped.
 
 use crate::sync::{
-    fence, spin_loop, AtomicUsize, Mutex, MutexGuard, Ordering, TryLockError, TRY_LOCK_SPINS,
+    self, fence, spin_loop, AtomicBool, AtomicUsize, Mutex, MutexGuard, Ordering, TryLockError, TRY_LOCK_SPINS,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -123,12 +125,6 @@ impl WaitList {
     }
 }
 
-struct GateState {
-    list: WaitList,
-    /// The I/O thread is gone: there will be no more room.
-    closed: bool,
-}
-
 /// Tasks waiting for an I/O thread to take something from a bounded queue.
 ///
 /// # Why no wake-up is lost
@@ -143,22 +139,24 @@ struct GateState {
 pub(crate) struct TaskGate {
     /// Tasks in the list; written under the lock, read without it.
     waiting: AtomicUsize,
-    state: Mutex<GateState>,
+    /// The I/O thread is gone: there will be no more room. Written under
+    /// the lock, so a task that enters the list after `close` has emptied
+    /// it is told.
+    closed: AtomicBool,
+    list: Mutex<WaitList>,
 }
 
 impl TaskGate {
     pub(crate) fn new() -> Self {
         Self {
             waiting: AtomicUsize::new(0),
-            state: Mutex::new(GateState {
-                list: WaitList::new(),
-                closed: false,
-            }),
+            closed: AtomicBool::new(false),
+            list: Mutex::new(WaitList::new()),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, GateState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> MutexGuard<'_, WaitList> {
+        self.list.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// I/O thread, after it has taken `places` items from the queue: wakes
@@ -182,23 +180,35 @@ impl TaskGate {
     #[cold]
     fn wake_tasks(&self, mut places: usize) -> usize {
         while places != 0 {
-            let Some(mut state) = self.try_lock() else {
+            let Some(mut list) = self.try_lock() else {
                 return places;
             };
-            let Some(waker) = state.list.next() else {
+            let Some(waker) = list.next() else {
                 return 0;
             };
-            self.waiting.store(state.list.len(), Ordering::SeqCst);
-            drop(state);
-            waker.wake();
+            self.waiting.store(list.len(), Ordering::SeqCst);
+            drop(list);
+            sync::wake(waker);
             places -= 1;
         }
         0
     }
 
-    fn try_lock(&self) -> Option<MutexGuard<'_, GateState>> {
+    /// Test seam: a task is inside the lock while this lives.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop + '_ {
+        self.lock()
+    }
+
+    /// Tasks waiting now.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    fn try_lock(&self) -> Option<MutexGuard<'_, WaitList>> {
         for _ in 0..TRY_LOCK_SPINS {
-            match self.state.try_lock() {
+            match self.list.try_lock() {
                 Ok(guard) => return Some(guard),
                 Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
                 Err(TryLockError::WouldBlock) => spin_loop(),
@@ -210,14 +220,20 @@ impl TaskGate {
     /// The I/O thread ends (may block briefly): everybody tries once more
     /// and finds the queue disconnected.
     pub(crate) fn close(&self) {
-        let mut state = self.lock();
-        state.closed = true;
-        let tasks = state.list.take_all();
+        let mut list = self.lock();
+        self.closed.store(true, Ordering::Release);
+        let tasks = list.take_all();
         self.waiting.store(0, Ordering::SeqCst);
-        drop(state);
+        drop(list);
         for (_, waker) in tasks {
-            waker.wake();
+            sync::wake(waker);
         }
+    }
+
+    /// The I/O thread is gone. For an attempt that finds no room: what the
+    /// thread left in the queue is never taken out, so there will be none.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Task: makes sure its waker is in the list. False when it was there
@@ -226,21 +242,21 @@ impl TaskGate {
     fn enter(&self, ticket: &mut Ticket, waker: &Waker) -> bool {
         let mut clone = None;
         loop {
-            let mut state = self.lock();
-            if state.closed {
+            let mut list = self.lock();
+            if self.is_closed() {
                 return true;
             }
-            if state.list.is_waiting(*ticket, waker) {
+            if list.is_waiting(*ticket, waker) {
                 return false;
             }
             let Some(waker) = clone.take() else {
-                drop(state);
+                drop(list);
                 clone = Some(waker.clone());
                 continue;
             };
-            let old = state.list.enter(ticket, waker);
-            self.waiting.store(state.list.len(), Ordering::SeqCst);
-            drop(state);
+            let old = list.enter(ticket, waker);
+            self.waiting.store(list.len(), Ordering::SeqCst);
+            drop(list);
             drop(old);
             fence(Ordering::SeqCst);
             return true;
@@ -249,7 +265,7 @@ impl TaskGate {
 
     /// Task: it has been woken and has not yet done anything about it.
     fn has_token(&self, ticket: Ticket) -> bool {
-        ticket.is_some() && self.lock().list.position(ticket).is_none()
+        ticket.is_some() && self.lock().position(ticket).is_none()
     }
 
     /// Task: out of the list. `spent`: a token it may have been given went
@@ -258,25 +274,27 @@ impl TaskGate {
         if ticket.is_none() {
             return;
         }
-        let mut state = self.lock();
-        let left = state.list.leave(ticket);
+        let mut list = self.lock();
+        let left = list.leave(ticket);
         let next = match left {
-            Left::WithToken if !spent => state.list.next(),
+            Left::WithToken if !spent => list.next(),
             _ => None,
         };
-        self.waiting.store(state.list.len(), Ordering::SeqCst);
-        drop(state);
+        self.waiting.store(list.len(), Ordering::SeqCst);
+        drop(list);
         drop(left);
         if let Some(waker) = next {
-            waker.wake();
+            sync::wake(waker);
         }
     }
 }
 
 /// Repeats `attempt` until it gives a value, asleep in `gate` while it gives
-/// none. `attempt` must fail only while the queue holds something the I/O
-/// thread has yet to take (so that `made_room` will be called), and must give
-/// a value (an error) once the I/O thread is gone.
+/// none. `attempt` must fail only because of something the I/O thread has yet
+/// to be done with (so that `made_room` will be called), never because of a
+/// producer that holds room for a moment and then does without (see
+/// [`budget`](crate::budget)), and must give a value (an error) once the I/O
+/// thread is gone and [`is_closed`](TaskGate::is_closed) says so.
 ///
 /// An attempt that succeeds on the first poll touches neither the gate's
 /// lock nor its counter. Dropping the future at any time leaves nothing
@@ -331,30 +349,9 @@ impl<F> Drop for Admission<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_tasks::{poll, Woken as Counter};
     use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
-    use std::task::Wake;
-
-    /// Counts its wake-ups.
-    #[derive(Default)]
-    pub(crate) struct Counter(AtomicU32);
-
-    impl Wake for Counter {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    impl Counter {
-        fn count(&self) -> u32 {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-
-    fn poll<F: Future + Unpin>(f: &mut F, task: &Arc<Counter>) -> Poll<F::Output> {
-        let waker = Waker::from(Arc::clone(task));
-        Pin::new(f).poll(&mut Context::from_waker(&waker))
-    }
 
     /// Free places, taken by the tasks and freed by "the I/O thread".
     fn attempt(free: &AtomicUsize) -> Option<()> {
@@ -374,7 +371,7 @@ mod tests {
             assert!(poll(w, t).is_pending());
             assert!(poll(w, t).is_pending(), "polled again for nothing");
         }
-        assert_eq!(gate.waiting.load(Ordering::SeqCst), 3);
+        assert_eq!(gate.waiting(), 3);
 
         free.store(1, Ordering::SeqCst);
         assert_eq!(gate.made_room(1), 0);
@@ -458,5 +455,30 @@ mod tests {
             assert_eq!(poll(w, t), Poll::Ready("gone"));
         }
         assert_eq!(poll(&mut Admission::new(&gate, gone), &tasks[0]), Poll::Ready("gone"));
+    }
+
+    /// The executor's `wake` panics: the I/O thread goes on and the next
+    /// task is served. The first keeps its token until it is dropped.
+    #[test]
+    fn a_waker_that_panics_does_not_end_the_io_thread() {
+        struct Broken;
+        impl std::task::Wake for Broken {
+            fn wake(self: Arc<Self>) {
+                panic!("a waker that panics, on purpose");
+            }
+        }
+        let gate = TaskGate::new();
+        let mut first = Admission::new(&gate, || None::<()>);
+        let broken = Waker::from(Arc::new(Broken));
+        assert!(Pin::new(&mut first).poll(&mut Context::from_waker(&broken)).is_pending());
+        let tasks: Vec<Arc<Counter>> = (0..2).map(|_| Arc::default()).collect();
+        let mut waits: Vec<_> = (0..2).map(|_| Admission::new(&gate, || None::<()>)).collect();
+        for (w, t) in waits.iter_mut().zip(&tasks) {
+            assert!(poll(w, t).is_pending());
+        }
+        assert_eq!(gate.made_room(2), 0);
+        assert_eq!((tasks[0].count(), tasks[1].count()), (1, 0));
+        drop(first);
+        assert_eq!((tasks[0].count(), tasks[1].count()), (1, 1));
     }
 }

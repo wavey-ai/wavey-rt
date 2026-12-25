@@ -77,4 +77,5 @@ scenarios! {
     a_connect_that_fails_or_is_dropped_cleans_up
     a_closed_listener_ends_the_waiting_tasks
     a_runtime_serves_tasks
+    a_chosen_id_names_one_session
 }

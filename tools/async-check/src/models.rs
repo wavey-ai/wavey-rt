@@ -1,7 +1,8 @@
 //! See the crate's documentation. Each function is one model.
 
+use crate::budget::{Budget, MAX_QUEUED_BYTES};
 use crate::mailbox::{answer, Mailbox, Refused};
-use crate::sync::{Arc, AtomicUsize, Ordering};
+use crate::sync::{Arc, AtomicUsize, Mutex, Ordering};
 use crate::tasks::{Admission, TaskGate};
 use loom::future::block_on;
 use loom::thread;
@@ -259,6 +260,114 @@ pub fn a_cancelled_admission_passes_its_wake_up_on() {
             }
         }
         stayer.join().unwrap();
+    });
+}
+
+/// A shard's queue with its real [`Budget`]: one place (`sync::MAX_COMMANDS`)
+/// and 32 MiB. The commands are their sizes.
+struct Shard {
+    budget: Budget,
+    queue: Mutex<Vec<usize>>,
+    room: TaskGate,
+}
+
+impl Shard {
+    /// With one command of `bytes` queued, so the queue is full.
+    fn full(bytes: usize) -> Arc<Self> {
+        let s = Self {
+            budget: Budget::default(),
+            queue: Mutex::new(Vec::new()),
+            room: TaskGate::new(),
+        };
+        assert!(s.offer(bytes).is_some());
+        Arc::new(s)
+    }
+
+    /// The two steps of `ShardHandle::offer`: the reservation, then the
+    /// queue, which has a slot for whoever has one.
+    fn offer(&self, bytes: usize) -> Option<()> {
+        self.budget.reserve(bytes, None).then(|| self.queue.lock().unwrap().push(bytes))
+    }
+
+    /// Takes `n` commands, one at a time, and announces each place once.
+    fn take(&self, n: usize) {
+        for _ in 0..n {
+            let bytes = loop {
+                if let Some(bytes) = self.queue.lock().unwrap().pop() {
+                    break bytes;
+                }
+                thread::yield_now();
+            };
+            self.budget.taken(bytes);
+            let mut places = 1;
+            while places != 0 {
+                places = self.room.made_room(places);
+                thread::yield_now();
+            }
+        }
+    }
+}
+
+const MIB: usize = 1 << 20;
+
+/// A thread (`try_send_frame`) with a frame nearly as large as the budget is
+/// refused, or not, while a task wants in and the shard empties the queue.
+/// Whatever the thread was doing at any moment, the task gets its place: a
+/// refused thread has never held bytes the task then misses.
+pub fn a_refused_thread_hides_no_room_from_a_task() {
+    model(|| {
+        let s = Shard::full(1);
+        let (a, b) = (s.clone(), s.clone());
+        let thread = thread::spawn(move || a.offer(31 * MIB).is_some());
+        let task = thread::spawn(move || {
+            block_on(Admission::new(&b.room, || b.offer(2 * MIB)));
+        });
+        s.take(1);
+        // What the thread queued is taken as well; nothing else happens.
+        if thread.join().unwrap() {
+            s.take(1);
+        }
+        task.join().unwrap();
+        assert!(!s.budget.reserve(MAX_QUEUED_BYTES, None), "the task's frame is in the queue");
+    });
+}
+
+/// The same with two tasks, the second attempt of each included: neither
+/// hides room from the other.
+pub fn two_tasks_with_large_frames_both_get_in() {
+    model(|| {
+        let s = Shard::full(1);
+        let tasks: Vec<_> = [31 * MIB, 2 * MIB]
+            .into_iter()
+            .map(|bytes| {
+                let s = s.clone();
+                thread::spawn(move || {
+                    block_on(Admission::new(&s.room, || s.offer(bytes)));
+                })
+            })
+            .collect();
+        s.take(2);
+        for t in tasks {
+            t.join().unwrap();
+        }
+    });
+}
+
+/// The I/O thread ends while a task goes to sleep before a full queue, and
+/// what was in the queue stays there: the task finds no room and has to
+/// learn from the gate that there will be none.
+pub fn a_full_queue_that_nobody_empties_lets_nobody_sleep() {
+    model(|| {
+        let s = Shard::full(MAX_QUEUED_BYTES);
+        let t = s.clone();
+        let task = thread::spawn(move || {
+            block_on(Admission::new(&t.room, || match t.offer(1) {
+                Some(()) => Some(true),
+                None => t.room.is_closed().then_some(false),
+            }))
+        });
+        s.room.close();
+        assert!(!task.join().unwrap());
     });
 }
 

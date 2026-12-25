@@ -18,6 +18,9 @@ models! {
     a_place_made_once_is_never_missed
     two_tasks_wait_for_one_place
     a_cancelled_admission_passes_its_wake_up_on
+    a_refused_thread_hides_no_room_from_a_task
+    two_tasks_with_large_frames_both_get_in
+    a_full_queue_that_nobody_empties_lets_nobody_sleep
     a_closed_gate_lets_nobody_sleep
     a_moved_task_is_woken_through_its_last_waker
 }

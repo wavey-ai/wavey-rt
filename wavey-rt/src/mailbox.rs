@@ -35,7 +35,7 @@
 //! condition variable once per item while any thread is counted as blocked.)
 
 use crate::sync::{
-    spin_loop, Arc, AtomicBool, AtomicU64, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering,
+    self, spin_loop, Arc, AtomicBool, AtomicU64, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering,
     TryLockError, TRY_LOCK_SPINS,
 };
 use crate::tasks::{Left, Ticket, WaitList};
@@ -204,7 +204,7 @@ impl<T> Mailbox<T> {
             self.ready.notify_one();
         }
         if let Some(waker) = task {
-            waker.wake();
+            sync::wake(waker);
         }
     }
 
@@ -221,7 +221,7 @@ impl<T> Mailbox<T> {
         drop(inner);
         self.ready.notify_all();
         for (_, waker) in tasks {
-            waker.wake();
+            sync::wake(waker);
         }
     }
 
@@ -411,6 +411,12 @@ impl<T> Drop for Asked<T> {
 pub(crate) struct Asker<T>(Arc<Mailbox<T>>);
 
 impl<T> Asker<T> {
+    /// Test seam: the asker is inside the lock while this lives.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop + '_ {
+        self.0.consumer_lock()
+    }
+
     pub(crate) fn wait(&self, timeout: Option<Duration>) -> Result<T, Empty> {
         self.0.pop_wait(timeout)
     }
