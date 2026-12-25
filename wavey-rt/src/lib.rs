@@ -329,7 +329,7 @@ enum Query {
 
 enum QueryReply {
     Session(Option<SessionStats>),
-    Engine(Box<EngineStats>),
+    Engine(EngineStats),
 }
 
 enum ShardCmd {
@@ -782,7 +782,7 @@ impl Runtime {
     /// datagrams forwarded between shards). Waits for the shard to answer.
     pub fn engine_stats(&self, shard_idx: usize) -> Option<EngineStats> {
         match self.query(shard_idx, Query::Engine)? {
-            QueryReply::Engine(stats) => Some(*stats),
+            QueryReply::Engine(stats) => Some(stats),
             QueryReply::Session(_) => None,
         }
     }
@@ -1150,7 +1150,7 @@ impl Shard {
             ShardCmd::Query { what, reply } => {
                 reply.send(match what {
                     Query::Session(conn_id) => QueryReply::Session(self.engine.stats(conn_id)),
-                    Query::Engine => QueryReply::Engine(Box::new(self.engine.io_stats())),
+                    Query::Engine => QueryReply::Engine(self.engine.io_stats()),
                 });
             }
         }
