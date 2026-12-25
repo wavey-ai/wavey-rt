@@ -3535,7 +3535,8 @@ impl Engine {
     /// sent or received any more, and [`service`](Self::service) and
     /// [`turn`](Self::turn) fail from here on. Sessions, received media and
     /// counters stay readable. Call `service` first if media was queued
-    /// since the last pass and should still leave.
+    /// since the last pass and should still leave. An engine in its caller's
+    /// poll leaves it: datagrams that still arrive end no wait there.
     ///
     /// The engine can then be moved to any thread and dropped there, and
     /// its port is free as soon as it is. Without this call that holds only
@@ -3547,6 +3548,9 @@ impl Engine {
     pub fn shutdown(&mut self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         self.ring_shutdown()?;
+        if let Some(member) = self.registry.take() {
+            member.leave(&self.sock);
+        }
         self.shut = true;
         Ok(())
     }
@@ -3925,6 +3929,35 @@ impl Engine {
         stats.wire_dropped = e.dropped;
         stats.enqueue_rejected = e.rejected;
         Some(stats)
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    /// Nobody reads the socket of an engine that was shut down. A poller that
+    /// reports it for as long as there is something to read would end every
+    /// later wait of the caller's at once.
+    #[test]
+    fn an_engine_that_was_shut_down_ends_no_more_waits() {
+        const TIME: Duration = Duration::from_millis(50);
+        let mut poll = Poll::new().unwrap();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let engine = |token| Engine::bind(poll.registry(), Token(token), any, false).unwrap();
+        let (mut shut, open) = (engine(1), engine(2));
+        shut.shutdown().unwrap();
+        let from = UdpSocket::bind(any).unwrap();
+        from.send_to(&[0; 40], shut.local_addr()).unwrap();
+        let mut events = Events::with_capacity(4);
+        let start = Instant::now();
+        poll.poll(&mut events, Some(TIME)).unwrap();
+        assert!(events.is_empty() && start.elapsed() >= TIME, "{events:?}");
+        // The other one goes on, and once more changes nothing.
+        shut.shutdown().unwrap();
+        from.send_to(&[0; 40], open.local_addr()).unwrap();
+        poll.poll(&mut events, Some(Duration::from_secs(20))).unwrap();
+        assert!(events.iter().map(|e| e.token()).eq([open.token()]));
     }
 }
 

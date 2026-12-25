@@ -391,6 +391,13 @@ impl Member {
         })
     }
 
+    /// Ends the membership of a socket that stays open. (Only the portable
+    /// poller forgets it when `self` is dropped.)
+    pub(crate) fn leave(self, socket: &UdpSocket) {
+        // (Nothing to be done about a failure: then it was not a member.)
+        let _ = imp::remove(imp::borrow(&self.poll), source(socket));
+    }
+
     /// As [`Registry::reregister`]. (A call of its own: inlined, it costs the
     /// passes that do not need it.)
     #[inline(never)]
