@@ -87,8 +87,10 @@ mod linux {
     /// other sockets' datagrams pay for it too: see [`crate::UdpGro`].
     const WATCH_SAMPLE: usize = 64;
     const WATCH_SHARE: usize = 4;
-    /// Most calls between two batches looked at.
-    const WATCH_PERIOD: u8 = 32;
+    /// Most calls from one batch looked at to the next. Traffic has a rhythm
+    /// (a frame, then sound, then a frame), and with an even number every
+    /// look could fall on the same beat of it.
+    const WATCH_PERIOD: u8 = 31;
 
     /// Sets `UDP_GRO`; false when the kernel does not have it.
     fn set_udp_gro(fd: RawFd, on: bool) -> bool {
@@ -348,10 +350,10 @@ mod linux {
         /// `enable_gro` or `watch_gro` succeeded once, the latter if `auto`.
         able: bool,
         auto: bool,
-        /// [`watch_gro`](Self::watch_gro) is in force: `watch_in` calls until
-        /// a batch is looked at again, `watch_period` between two of them,
-        /// and the datagrams looked at and found in a row since the last
-        /// verdict.
+        /// [`watch_gro`](Self::watch_gro) is in force: `watch_in` calls that
+        /// bring something until a batch is looked at again, `watch_period`
+        /// between two of them, and the datagrams looked at and found in a
+        /// row since the last verdict.
         watching: bool,
         watch_in: u8,
         watch_period: u8,
@@ -656,6 +658,12 @@ mod linux {
         /// Looks at the batch before this call, now and then, and turns GRO
         /// on when that is due.
         fn watch(&mut self, socket: &mio::net::UdpSocket) {
+            if self.got == 0 {
+                // Nothing came with that call, so it says nothing. (Counted,
+                // it hides what comes: a receiver that reads twice per burst
+                // could have every look fall on the empty read, for ever.)
+                return;
+            }
             self.watch_in -= 1;
             if self.watch_in != 0 {
                 return;
@@ -681,7 +689,8 @@ mod linux {
             if self.rows * WATCH_SHARE >= self.watched {
                 self.enable_gro_soon(socket, None);
             }
-            self.watch_period = (self.watch_period * 2).min(WATCH_PERIOD);
+            // (1, 3, 7, 15, 31: always odd.)
+            self.watch_period = (self.watch_period * 2 + 1).min(WATCH_PERIOD);
             self.watched = 0;
             self.rows = 0;
         }
@@ -3060,6 +3069,51 @@ mod tests {
                 turn(&mut rx, [&p, &p]);
             }
             assert!(rx.gro());
+        }
+
+        /// Rows are found whatever the rhythm of the calls that bring them:
+        /// between two bursts there may be calls that find nothing (a
+        /// receiver that reads when its poll says so and again for its
+        /// timers) or a datagram of somebody else.
+        #[test]
+        fn watching_finds_rows_between_other_calls() {
+            let rhythms = [(1, 0), (2, 0), (3, 0), (0, 1), (0, 3), (1, 1)];
+            // Whichever call of the rhythm a look falls on at first.
+            for ((empty, single), shift) in rhythms.iter().flat_map(|r| (0..4).map(move |s| (*r, s))) {
+                let (s, a) = socket("127.0.0.1");
+                let (p, _) = socket("127.0.0.1");
+                let (q, _) = socket("127.0.0.1");
+                let mut rx = Box::new(RecvBatch::new());
+                assert!(rx.watch_gro(&s));
+                let one = |rx: &mut RecvBatch| {
+                    let want = train(&q, a, 1, 100, 100, 2);
+                    check(read(rx, &s, 1), want);
+                };
+                let turn = |rx: &mut RecvBatch, burst: usize| {
+                    let want = train(&p, a, burst, 1100, 300, 1);
+                    check(read(rx, &s, burst), want);
+                    for _ in 0..empty {
+                        assert_eq!(rx.fill(&s).unwrap(), 0);
+                    }
+                    for _ in 0..single {
+                        one(rx);
+                    }
+                };
+                // Datagrams that come alone, until looks are far between.
+                for _ in 0..1000 {
+                    turn(&mut rx, 1);
+                }
+                for _ in 0..shift {
+                    one(&mut rx);
+                }
+                assert!(rx.watching());
+                let mut bursts = 0;
+                while rx.watching() {
+                    turn(&mut rx, 40);
+                    bursts += 1;
+                    assert!(bursts < 200, "{empty} empty calls, {single} single datagrams, {shift}");
+                }
+            }
         }
 
         /// GRO on its way, at each point of it: nothing is lost, it can be
