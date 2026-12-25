@@ -16,6 +16,14 @@ fn engine() -> Engine {
     Engine::open("127.0.0.1:0".parse().unwrap(), &cfg).unwrap()
 }
 
+/// For the tests of `alarm`.
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+pub(crate) fn engine_with_media() -> Engine {
+    let mut eng = engine();
+    give_media(&mut eng);
+    eng
+}
+
 /// Has a peer of its own send it a packet, and serves it.
 fn give_media(eng: &mut Engine) {
     let from = UdpSocket::bind("127.0.0.1:0").unwrap();

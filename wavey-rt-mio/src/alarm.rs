@@ -25,6 +25,7 @@
 //! datagrams and sleeps once more for the rest: 1% more CPU for an engine
 //! with 256 sessions, and nothing delivered sooner.
 
+use crate::punctual::slack_changes;
 use std::ffi::{c_int, c_long};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -222,8 +223,10 @@ pub(crate) struct Alarm {
     /// The poll it is registered with.
     poll: RawFd,
     rule: Rule,
-    /// Of the thread that waits: asked for when it first sets the timer.
-    slack: Option<Duration>,
+    /// Of the thread that waits, and the [`slack_changes`] it was read at. Asked
+    /// for when the thread first sets the timer, and again after an engine has
+    /// changed it, which it does once it holds media for a playout time.
+    slack: Option<(u32, Duration)>,
 }
 
 impl Alarm {
@@ -271,7 +274,7 @@ impl Alarm {
             Step::Timeout(t) => (t, 0),
             Step::Keep => (None, 0),
             Step::Set(left) => {
-                let slack = *self.slack.get_or_insert_with(slack);
+                let slack = self.slack();
                 if self.set(left.saturating_add(slack)) {
                     return (None, 1);
                 }
@@ -282,6 +285,14 @@ impl Alarm {
                 self.set(Duration::ZERO);
                 (t, 1)
             }
+        }
+    }
+
+    fn slack(&mut self) -> Duration {
+        let changes = slack_changes();
+        match self.slack {
+            Some((at, slack)) if at == changes => slack,
+            _ => self.slack.insert((changes, slack())).1,
         }
     }
 
@@ -550,6 +561,51 @@ mod tests {
                 assert_eq!(rc, 0);
                 assert_eq!(slack(), Duration::from_nanos(ns));
             }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The engine asks for more punctual sleeps when it first holds media,
+    /// long after the first wait. The timer must not go on with what it read
+    /// then: all media would come up to 50 µs late from there on.
+    #[test]
+    fn an_engine_that_changes_the_slack_changes_the_timer() {
+        use crate::{AsPoll, Poll, Waiter};
+        std::thread::spawn(|| {
+            let mut poll = Poll::new().unwrap();
+            let mut waiter = Waiter::for_poll(&poll, 8);
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let fd = OwnedFd::from(sock.try_clone().unwrap());
+            crate::os::watch(poll.handle(), &fd, crate::Token(1)).unwrap();
+            let to = sock.local_addr().unwrap();
+            // Waits that share a deadline, until the timer is set for it.
+            let mut share = |waiter: &mut Waiter| {
+                let deadline = Instant::now() + 100 * MS;
+                for _ in 0..40 {
+                    let poke = std::thread::scope(|s| {
+                        s.spawn(|| {
+                            std::thread::sleep(300 * US);
+                            peer.send_to(&[0], to).unwrap();
+                        });
+                        let now = Instant::now();
+                        waiter.wait_until(&mut poll, now, Some(deadline)).unwrap()
+                    });
+                    assert_eq!(poke, 1);
+                    sock.recv(&mut [0]).unwrap();
+                    if waiter.alarm().is_set() {
+                        break;
+                    }
+                }
+                waiter.alarm().slack.expect("the timer was set").1
+            };
+            assert_eq!(share(&mut waiter), 50 * US);
+            let mut eng = crate::punctual::tests::engine_with_media();
+            eng.prepare_wait(None);
+            assert_eq!(share(&mut waiter), 5 * US);
+            drop(eng);
+            assert_eq!(share(&mut waiter), 50 * US);
         })
         .join()
         .unwrap();

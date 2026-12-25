@@ -1710,6 +1710,8 @@ impl Waiter {
     /// the thread, which is 50 µs unless `PR_SET_TIMERSLACK` changed it (a
     /// loop that wants to be more punctual sets it before its first wait) and
     /// nothing for a real-time thread.
+    /// [`Engine::prepare_wait`](crate::Engine::prepare_wait) may be called at
+    /// any time: what it changes counts from the next deadline on.
     pub fn for_poll(poll: &(impl AsPoll + ?Sized), capacity: usize) -> Self {
         #[allow(unused_mut)]
         let mut waiter = Self::new(capacity);
@@ -1812,6 +1814,11 @@ impl Waiter {
 
     pub fn stats(&self) -> WaitStats {
         self.stats
+    }
+
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+    pub(crate) fn alarm(&self) -> &Alarm {
+        self.alarm.as_ref().expect("a waiter for one poll")
     }
 }
 

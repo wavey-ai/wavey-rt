@@ -64,6 +64,9 @@ impl Engine {
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
+pub(crate) use slack::changes as slack_changes;
+
 #[cfg(target_os = "linux")]
 mod slack {
     use super::Punctual;
@@ -78,6 +81,16 @@ mod slack {
     thread_local! {
         /// An engine has set this thread's slack, or found that it is not to.
         static SEEN_TO: Cell<bool> = const { Cell::new(false) };
+        /// How often this module has changed it.
+        static CHANGES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// A number that is another one after an engine has changed the calling
+    /// thread's slack: for whoever keeps the slack (`alarm`).
+    #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
+    #[cfg_attr(wavey_rt_scan, allow(dead_code))]
+    pub(crate) fn changes() -> u32 {
+        CHANGES.get()
     }
 
     /// The calling thread's. (Zero for one with a real-time priority, which
@@ -90,6 +103,7 @@ mod slack {
 
     pub fn set(ns: c_int) -> bool {
         const NONE: c_ulong = 0;
+        CHANGES.set(CHANGES.get().wrapping_add(1));
         // SAFETY: the call changes nothing but a number that belongs to the
         // calling thread.
         unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, ns as c_ulong, NONE, NONE, NONE) == 0 }
@@ -121,4 +135,4 @@ mod slack {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
