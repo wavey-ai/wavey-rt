@@ -14,7 +14,9 @@ use wavey_rt_mio::{Engine, EngineConfig, IoBackend, ShardGroup, UdpGro};
 
 fn session_cfg() -> SessionConfig {
     SessionConfig {
-        latency_us: 20_000,
+        // Units are delivered as they arrive. This is only how long they may
+        // take, and some tests queue frames faster than the pacer sends them.
+        latency_us: 5_000_000,
         fec_mode: FecMode::Off,
         delivery_mode: DeliveryMode::Immediate,
         ..SessionConfig::default()
