@@ -11,7 +11,8 @@
 //! socket, until neighbour resolution gives up about three seconds later.
 //!
 //! Skips (and passes) when io_uring is unavailable, when the machine has
-//! only a loopback interface, or when the chosen address does answer.
+//! only a loopback interface, or when the kernel says that the chosen
+//! address does answer.
 #![cfg(target_os = "linux")]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -84,6 +85,23 @@ fn sends_since(sock: &UdpSocket) -> u32 {
     }
 }
 
+/// Whether the kernel's neighbour table says that nobody has answered for
+/// `host` (yet). False as well where there is nothing to resolve: a device
+/// without ARP has no such entries.
+fn unanswered(host: Ipv4Addr) -> bool {
+    let table = std::fs::read_to_string("/proc/thread-self/net/arp").unwrap();
+    let host = host.to_string();
+    // Columns: address, hardware type, flags (2: complete), ...
+    table.lines().any(|line| {
+        let mut columns = line.split_whitespace();
+        columns.next() == Some(&host)
+            && columns
+                .nth(1)
+                .and_then(|flags| u32::from_str_radix(flags.trim_start_matches("0x"), 16).ok())
+                .is_some_and(|flags| flags & 2 == 0)
+    })
+}
+
 #[test]
 fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     if let Err(e) = uring::probe() {
@@ -105,7 +123,8 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     // A neighbour in the same /24 that (we hope) does not exist.
     let o = local.octets();
     let last = if o[3] == 250 { 251 } else { 250 };
-    let hole = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], last)), 9);
+    let nobody = Ipv4Addr::new(o[0], o[1], o[2], last);
+    let hole = SocketAddr::new(IpAddr::V4(nobody), 9);
 
     let sock = UdpSocket::bind((local, 0)).unwrap();
     let tiny: libc::c_int = 1; // the kernel raises this to its minimum
@@ -156,15 +175,18 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     }
     assert!(other.is_empty(), "unexpected completions: {other:?}");
     if eagain == 0 {
-        // Either all of them are in the stack, or somebody answers there and
-        // they are soon gone. Unanswered ones stay for about 3 s.
+        // The buffer cannot hold them all. So either somebody answers there
+        // and they were soon gone, or most are parked: neither made nor
+        // refused. The kernel knows which. (How long it holds what it has
+        // does not tell: an earlier datagram to that address, from anybody,
+        // makes it give up sooner.)
         let t0 = Instant::now();
-        while sent < N as i32 * payload.len() as i32 && held(&sock) > 0 {
+        while unanswered(nobody) {
             let waited = t0.elapsed();
             assert!(waited < Duration::from_secs(2), "sends neither made nor refused");
             std::thread::sleep(Duration::from_millis(1));
         }
-        eprintln!("SKIP: {hole} took every datagram (it exists, or the send buffer is large)");
+        eprintln!("SKIP: {hole} took every datagram (it exists)");
         return;
     }
     let accepted = N - eagain;
