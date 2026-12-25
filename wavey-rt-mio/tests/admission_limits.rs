@@ -923,6 +923,8 @@ fn a_stranger_who_fills_the_table_pushes_out_only_himself() {
                     honest.push(join(&mut lst, &socket_at(100 + (own / 100) as u8), 1));
                 }
             }
+            // The last probe may still be on its way.
+            lst.take_in();
             let there = |ids: &[u32]| ids.iter().filter(|&&i| lst.eng.is_connected(i)).count();
             let st = lst.eng.io_stats();
             println!("{sockets} sockets: {} of the others, {} of his", there(&honest), there(&crowd));

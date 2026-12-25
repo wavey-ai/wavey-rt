@@ -935,6 +935,16 @@ fn the_first_frame_does_not_wait_for_a_proof() {
         let (mut dgrams, mut bytes) = (0, 0);
         for _ in 0..100 {
             clock.step(&mut lst, Duration::from_micros(200));
+            // As long as that, or more comes at once than the socket holds.
+            std::thread::sleep(Duration::from_micros(200));
+            let got = drain(&viewer);
+            dgrams += got.0;
+            bytes += got.1;
+        }
+        // Those 20 ms are the engine's; what it has sent takes real time.
+        let start = Instant::now();
+        while bytes < frame && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
             let got = drain(&viewer);
             dgrams += got.0;
             bytes += got.1;
