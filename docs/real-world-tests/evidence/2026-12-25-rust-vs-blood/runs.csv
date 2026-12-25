@@ -1,0 +1,385 @@
+part,case,engine,round,functions,counts,cpu_ms,delivery_pct,p50_ms,p95_ms,p99_ms,peak_mb,system_calls
+wan,s1_loss5,final-uring,1,shuffled,yes,1073,98.438,0.097,0.210,0.212,6.6,
+wan,s1_loss5,final-epoll,1,shuffled,yes,976,98.958,0.063,0.619,0.622,6.6,
+wan,s1_loss5,blood,1,shuffled,yes,1066,96.875,0.125,0.267,0.282,6.7,
+wan,s1_loss5,orig,1,shuffled,yes,1081,95.833,0.117,0.250,0.263,6.6,
+fanout,F3d-1280v-4gbps-cliff,final-uring,1,shuffled,yes,17288,100.000,0.832,2.053,2.772,68.2,1131712
+fanout,F3d-1280v-4gbps-cliff,final-epoll,1,shuffled,yes,12783,100.000,0.654,1.697,2.343,52.0,2263568
+fanout,F3d-1280v-4gbps-cliff,final-tokio-local,1,shuffled,yes,12306,100.000,0.696,4.827,5.595,52.9,2343756
+fanout,F3d-1280v-4gbps-cliff,blood-pool,1,shuffled,yes,18326,100.000,0.815,1.590,2.473,422.6,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,1,shuffled,yes,16446,100.000,0.741,1.607,2.321,302.6,
+fanout,F3d-1280v-4gbps-cliff,orig,1,shuffled,yes,20442,100.000,0.740,1.933,2.723,293.0,
+fanout,F3d-1280v-4gbps-cliff,final-uring-b64,1,shuffled,yes,13087,100.000,0.660,1.555,2.241,69.4,666419
+fanout,F3d-1280v-4gbps-cliff,final-uring-b256,1,shuffled,yes,12076,100.000,0.685,1.442,1.969,70.3,650351
+wan,s8_128aud,blood,1,as built,yes,2096,100.000,0.097,0.564,0.877,49.6,
+wan,s8_128aud,final-uring,1,as built,yes,1755,100.000,0.083,0.403,1.042,37.8,
+wan,s8_128aud,orig,1,as built,yes,2523,100.000,0.125,0.544,0.947,84.5,
+wan,s8_128aud,final-epoll,1,as built,yes,1831,100.000,0.106,0.274,0.638,29.7,
+fanout,F6-16c-512v-lossy-m2m,final-uring-b256,1,shuffled,yes,7700,100.000,0.190,0.493,0.858,34.2,404062
+fanout,F6-16c-512v-lossy-m2m,orig,1,shuffled,yes,10818,100.000,0.209,0.703,1.161,136.4,
+fanout,F6-16c-512v-lossy-m2m,final-tokio-local,1,shuffled,yes,8221,100.000,0.195,0.683,2.955,30.4,1149795
+fanout,F6-16c-512v-lossy-m2m,final-epoll,1,shuffled,yes,8003,100.000,0.187,0.498,0.801,29.4,1062655
+fanout,F6-16c-512v-lossy-m2m,final-uring,1,shuffled,yes,9724,100.000,0.203,0.648,1.456,34.9,633035
+fanout,F6-16c-512v-lossy-m2m,blood-pool,1,shuffled,yes,9541,100.000,0.233,0.514,2.064,212.1,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,1,shuffled,yes,9389,100.000,0.206,0.529,1.001,154.8,
+fanout,F3b-1536v-hetero,blood-uring,1,as built,yes,15777,100.000,0.600,2.114,2.680,410.8,
+fanout,F3b-1536v-hetero,final-epoll,1,as built,yes,13270,100.000,0.582,2.061,2.768,58.8,2593955
+fanout,F3b-1536v-hetero,final-uring,1,as built,yes,17790,100.000,0.809,2.577,3.162,75.8,1231633
+fanout,F3b-1536v-hetero,final-uring-b256,1,as built,yes,12458,100.000,0.522,1.668,2.421,77.7,738006
+fanout,F3b-1536v-hetero,final-tokio-local,1,as built,yes,11868,100.000,0.521,1.979,2.607,60.4,2629324
+fanout,F3b-1536v-hetero,blood-pool,1,as built,yes,18138,100.000,0.842,2.237,2.971,505.3,
+fanout,F3b-1536v-hetero,orig,1,as built,yes,21017,100.000,0.742,2.089,2.777,389.6,
+wan,s1_clean,final-uring,1,as built,yes,1128,100.000,0.253,1.246,1.467,6.6,
+wan,s1_clean,orig,1,as built,yes,1247,100.000,0.308,1.046,1.312,6.7,
+wan,s1_clean,final-epoll,1,as built,yes,1204,100.000,0.393,1.235,2.028,6.6,
+wan,s1_clean,blood,1,as built,yes,883,100.000,0.579,1.150,1.456,7.1,
+wan,s4_relay,final-epoll,1,as built,yes,1897,100.000,1.114,2.419,84.677,6.6,
+wan,s4_relay,orig,1,as built,yes,1890,100.000,1.320,3.347,87.232,8.4,
+wan,s4_relay,final-uring,1,as built,yes,1812,100.000,1.106,2.380,77.312,6.6,
+wan,s4_relay,blood,1,as built,yes,2060,100.000,1.569,2.861,82.114,10.0,
+wan,s2_usuk5,orig,1,as built,yes,946,100.000,0.093,0.169,0.173,6.7,
+wan,s2_usuk5,blood,1,as built,yes,952,100.000,0.046,0.585,0.588,7.7,
+wan,s2_usuk5,final-epoll,1,as built,yes,947,100.000,0.112,0.243,0.261,6.6,
+wan,s2_usuk5,final-uring,1,as built,yes,932,99.479,0.081,0.174,0.175,6.6,
+fanout,F2-512v-2region-hetero,final-uring-conn,1,as built,yes,10362,99.999,0.353,1.600,40.120,30.1,785922
+fanout,F2-512v-2region-hetero,blood-uring,1,as built,yes,10249,100.000,0.321,1.322,35.248,149.9,
+fanout,F2-512v-2region-hetero,orig,1,as built,yes,12515,100.000,0.355,1.830,35.288,134.0,
+fanout,F2-512v-2region-hetero,blood-pool,1,as built,yes,11934,100.000,0.397,0.872,36.460,208.2,
+fanout,F2-512v-2region-hetero,final-epoll,1,as built,yes,8573,100.000,0.327,1.289,39.632,25.8,1190994
+fanout,F2-512v-2region-hetero,final-uring,1,as built,yes,11614,100.000,0.400,1.914,6.926,30.1,754935
+fanout,F2-512v-2region-hetero,final-uring-b256,1,as built,yes,7459,100.000,0.345,0.988,35.452,31.4,370790
+fanout,F2-512v-2region-hetero,final-uring-b64,1,as built,yes,8256,100.000,0.313,1.142,35.874,30.7,385252
+fanout,F2-512v-2region-hetero,final-tokio-local,1,as built,yes,8046,100.000,0.312,1.279,5.969,26.2,1246103
+wan,s6_gso160,final-uring,1,as built,yes,278,100.000,0.101,0.176,0.262,6.7,
+wan,s6_gso160,final-epoll,1,as built,yes,250,100.000,0.132,0.218,0.292,6.6,
+wan,s6_gso160,blood,1,as built,yes,374,100.000,0.219,0.277,0.314,7.3,
+wan,s6_gso160,orig,1,as built,yes,361,100.000,0.097,0.161,0.235,6.6,
+fanout,F5-512v-pq-churn,blood-uring,1,as built,yes,7019,100.000,0.369,0.765,1.014,220.3,
+fanout,F5-512v-pq-churn,blood-pool,1,as built,yes,7835,100.000,0.537,0.911,1.215,330.5,
+fanout,F5-512v-pq-churn,final-epoll-join4,1,as built,yes,6223,100.000,0.335,0.725,1.008,24.7,962875
+fanout,F5-512v-pq-churn,final-epoll,1,as built,yes,6264,100.000,0.373,0.800,1.078,24.5,968565
+fanout,F5-512v-pq-churn,final-epoll-join0,1,as built,yes,5975,100.000,0.375,0.787,1.068,24.5,957007
+fanout,F5-512v-pq-churn,final-tokio-local,1,as built,yes,6103,100.000,0.386,0.809,1.076,25.7,1004643
+fanout,F5-512v-pq-churn,final-epoll-join1,1,as built,yes,6240,100.000,0.370,0.768,4.346,24.7,965887
+fanout,F5-512v-pq-churn,final-uring-b256,1,as built,yes,6043,100.000,0.350,0.703,0.968,31.0,363036
+fanout,F5-512v-pq-churn,final-uring,1,as built,yes,7522,100.000,0.505,0.935,1.209,29.5,529790
+fanout,F5-512v-pq-churn,orig,1,as built,yes,9337,100.000,0.425,0.857,1.118,200.4,
+wan,s6_gso320,orig,1,shuffled,yes,492,100.000,0.132,0.224,0.244,7.9,
+wan,s6_gso320,final-epoll,1,shuffled,yes,338,100.000,0.233,0.323,0.357,7.3,
+wan,s6_gso320,blood,1,shuffled,yes,521,100.000,0.171,0.257,0.306,9.0,
+wan,s6_gso320,final-uring,1,shuffled,yes,375,100.000,0.169,0.235,0.320,7.6,
+wan,s8_32dc,final-epoll,1,as built,yes,2421,99.935,0.108,0.294,0.344,19.7,
+wan,s8_32dc,blood,1,as built,yes,2742,100.000,0.076,0.277,0.718,33.5,
+wan,s8_32dc,final-uring,1,as built,yes,2347,100.000,0.087,0.752,1.085,18.9,
+wan,s8_32dc,orig,1,as built,yes,2731,100.000,0.116,0.338,0.586,30.2,
+fanout,F4-512v-skew-15pct,final-uring-b256,1,shuffled,yes,11084,99.998,0.395,3.823,42.866,33.8,355714
+fanout,F4-512v-skew-15pct,orig,1,shuffled,yes,22081,99.997,2.489,12.879,47.682,158.2,
+fanout,F4-512v-skew-15pct,final-epoll-striped,1,shuffled,yes,12380,100.000,0.587,9.103,43.280,26.9,1633862
+fanout,F4-512v-skew-15pct,final-uring-contiguous,1,shuffled,yes,17003,99.893,0.735,145.027,208.541,33.6,1199692
+fanout,F4-512v-skew-15pct,final-tokio-local,1,shuffled,yes,14814,99.998,0.494,5.588,43.380,27.6,1649646
+fanout,F4-512v-skew-15pct,final-uring,1,shuffled,yes,21240,100.000,1.477,9.733,45.620,32.1,1138362
+fanout,F4-512v-skew-15pct,final-epoll-contiguous,1,shuffled,yes,11129,99.998,0.530,44.539,94.422,26.9,1645221
+fanout,F4-512v-skew-15pct,blood-pool,1,shuffled,yes,22583,100.000,3.515,11.392,43.778,214.8,
+fanout,F4-512v-skew-15pct,final-epoll,1,shuffled,yes,14166,99.999,0.420,4.957,43.151,27.1,1619288
+fanout,F4-512v-skew-15pct,blood-uring,1,shuffled,yes,17871,100.000,1.308,10.816,43.404,172.5,
+fanout,F4-512v-skew-15pct,final-uring-striped,1,shuffled,yes,19649,99.999,1.891,13.376,47.336,31.7,1147565
+wan,s6_usuk5g,orig,1,as built,yes,374,100.000,0.088,0.140,0.145,6.7,
+wan,s6_usuk5g,final-uring,1,as built,yes,247,100.000,0.069,0.144,0.148,6.6,
+wan,s6_usuk5g,final-epoll,1,as built,yes,324,98.438,0.147,0.302,0.307,6.7,
+wan,s6_usuk5g,blood,1,as built,yes,317,100.000,0.100,0.197,0.220,7.8,
+fanout,F1-256v-hetero,final-epoll,1,as built,yes,4523,100.000,0.322,1.046,36.312,15.1,639370
+fanout,F1-256v-hetero,final-uring,1,as built,yes,6055,100.000,0.381,1.501,38.594,19.6,425066
+fanout,F1-256v-hetero,final-tokio-local,1,as built,yes,4440,100.000,0.327,1.051,39.825,16.0,687527
+fanout,F1-256v-hetero,blood-uring,1,as built,yes,5401,99.998,0.335,1.049,2.409,85.8,
+fanout,F1-256v-hetero,final-uring-b256,1,as built,yes,3913,100.000,0.314,0.860,39.673,20.9,225695
+fanout,F1-256v-hetero,blood-pool,1,as built,yes,6920,100.000,0.438,1.014,35.540,107.8,
+fanout,F1-256v-hetero,orig,1,as built,yes,6847,100.000,0.347,1.366,36.025,86.2,
+wan,s7_16cg,orig,1,shuffled,yes,1225,100.000,0.105,0.298,0.496,15.6,
+wan,s7_16cg,blood,1,shuffled,yes,1308,100.000,0.072,0.254,0.858,20.9,
+wan,s7_16cg,final-uring,1,shuffled,yes,1065,100.000,0.072,0.276,0.883,11.6,
+wan,s7_16cg,final-epoll,1,shuffled,yes,963,100.000,0.095,0.240,0.383,11.7,
+fanout,F3a-1024v-hetero,final-uring-conn,1,as built,yes,19346,100.000,0.761,3.373,39.431,51.5,1383879
+fanout,F3a-1024v-hetero,final-uring-b64,1,as built,yes,13903,100.000,0.631,2.144,40.345,52.0,589421
+fanout,F3a-1024v-hetero,final-tokio-local,1,as built,yes,14655,100.000,0.631,2.652,35.374,43.4,2265522
+fanout,F3a-1024v-hetero,final-epoll,1,as built,yes,14700,99.999,0.643,2.623,4.784,42.3,2214368
+fanout,F3a-1024v-hetero,final-uring-b256,1,as built,yes,12145,99.999,0.583,1.788,37.732,52.7,551096
+fanout,F3a-1024v-hetero,final-uring,1,as built,yes,20844,100.000,0.823,3.921,39.053,51.2,1236173
+fanout,F3a-1024v-hetero,final-tokio-tasks,1,as built,yes,19277,100.000,0.924,1.696,36.922,75.2,
+fanout,F3a-1024v-hetero,orig,1,as built,yes,23193,100.000,0.749,3.784,36.411,236.6,
+fanout,F3a-1024v-hetero,blood-pool,1,as built,yes,21721,100.000,0.719,1.591,39.039,341.1,
+fanout,F3a-1024v-hetero,blood-uring,1,as built,yes,18537,100.000,0.664,2.445,5.237,246.8,
+wan,s8_64aud,orig,1,shuffled,yes,3523,100.000,0.108,0.354,0.660,50.1,
+wan,s8_64aud,final-uring,1,shuffled,yes,3019,100.000,0.115,0.311,1.006,26.8,
+wan,s8_64aud,final-epoll,1,shuffled,yes,2969,99.984,0.127,0.358,0.588,26.0,
+wan,s8_64aud,blood,1,shuffled,yes,3474,100.000,0.099,0.524,1.143,40.4,
+wan,s7_16cn,final-epoll,1,as built,yes,1578,100.000,0.100,0.313,0.834,11.6,
+wan,s7_16cn,blood,1,as built,yes,2304,100.000,0.086,0.333,0.738,17.1,
+wan,s7_16cn,orig,1,as built,yes,1650,100.000,0.129,0.294,0.339,16.2,
+wan,s7_16cn,final-uring,1,as built,yes,2064,100.000,0.092,0.382,0.671,11.5,
+fanout,F3c-2048v-hetero,blood-pool,1,as built,yes,25502,100.000,0.682,2.925,4.143,666.9,
+fanout,F3c-2048v-hetero,blood-uring,1,as built,yes,22059,100.000,0.753,2.570,4.636,474.6,
+fanout,F3c-2048v-hetero,final-epoll,1,as built,yes,17966,100.000,0.711,2.672,4.578,76.0,3394544
+fanout,F3c-2048v-hetero,final-tokio-local,1,as built,yes,17009,100.000,0.692,2.569,4.491,77.9,3430847
+fanout,F3c-2048v-hetero,final-uring,1,as built,yes,25238,100.000,1.108,6.830,17.699,93.0,1510597
+fanout,F3c-2048v-hetero,final-uring-b256,1,as built,yes,16352,100.000,0.703,2.203,4.169,94.7,799239
+fanout,F3c-2048v-hetero,orig,1,as built,yes,27124,100.000,1.000,4.718,9.519,465.7,
+fanout,F7-512v-clean-p95,final-epoll-pin,1,shuffled,yes,5278,100.000,0.301,0.658,1.340,25.5,947280
+fanout,F7-512v-clean-p95,final-tokio-local,1,shuffled,yes,5620,100.000,0.295,0.768,1.506,25.6,1003631
+fanout,F7-512v-clean-p95,final-tokio-tasks,1,shuffled,yes,7501,100.000,0.375,0.750,1.383,41.5,
+fanout,F7-512v-clean-p95,final-epoll,1,shuffled,yes,6029,100.000,0.301,0.734,1.425,25.9,961005
+wan,s8_128aud,final-epoll,2,shuffled,yes,1912,100.000,0.108,0.319,1.034,29.3,
+wan,s8_128aud,blood,2,shuffled,yes,2298,100.000,0.097,0.538,1.032,46.8,
+wan,s8_128aud,final-uring,2,shuffled,yes,1697,100.000,0.084,0.443,0.762,31.7,
+wan,s8_128aud,orig,2,shuffled,yes,2550,100.000,0.115,0.390,0.815,86.1,
+wan,s4_relay,blood,2,shuffled,yes,2019,100.000,1.779,2.929,81.981,9.7,
+wan,s4_relay,final-uring,2,shuffled,yes,1721,100.000,1.048,2.374,81.369,6.9,
+wan,s4_relay,final-epoll,2,shuffled,yes,1736,100.000,1.349,2.820,78.763,6.6,
+wan,s4_relay,orig,2,shuffled,yes,1995,100.000,1.093,2.564,63.877,7.9,
+wan,s2_usuk5,final-epoll,2,shuffled,yes,1029,100.000,0.063,0.128,0.129,6.6,
+wan,s2_usuk5,final-uring,2,shuffled,yes,984,100.000,0.086,0.189,0.192,6.7,
+wan,s2_usuk5,blood,2,shuffled,yes,1043,99.479,0.123,0.244,0.245,8.1,
+wan,s2_usuk5,orig,2,shuffled,yes,1071,100.000,0.110,0.213,0.219,6.7,
+wan,s8_32dc,blood,2,shuffled,yes,2798,100.000,0.073,0.315,0.857,31.5,
+wan,s8_32dc,orig,2,shuffled,yes,2780,99.951,0.093,0.245,0.336,30.4,
+wan,s8_32dc,final-epoll,2,shuffled,yes,2446,100.000,0.126,0.294,0.327,19.8,
+wan,s8_32dc,final-uring,2,shuffled,yes,2293,100.000,0.069,0.252,0.671,18.9,
+wan,s1_clean,blood,2,as built,yes,1110,100.000,0.798,1.469,1.695,7.2,
+wan,s1_clean,final-epoll,2,as built,yes,1294,100.000,0.444,1.183,1.647,6.7,
+wan,s1_clean,final-uring,2,as built,yes,1264,100.000,0.257,0.856,1.059,6.7,
+wan,s1_clean,orig,2,as built,yes,1119,100.000,0.317,1.619,2.119,6.7,
+wan,s8_64aud,blood,2,as built,yes,3453,99.992,0.106,0.351,0.852,35.8,
+wan,s8_64aud,final-epoll,2,as built,yes,2933,99.976,0.112,0.265,0.491,21.2,
+wan,s8_64aud,final-uring,2,as built,yes,3036,99.992,0.100,0.333,0.677,23.4,
+wan,s8_64aud,orig,2,as built,yes,3489,100.000,0.136,0.391,0.880,49.7,
+wan,s1_loss5,blood,2,as built,yes,893,98.438,0.134,0.284,0.298,6.6,
+wan,s1_loss5,final-uring,2,as built,yes,832,100.000,0.090,0.189,0.192,6.7,
+wan,s1_loss5,orig,2,as built,yes,968,98.958,0.082,0.140,0.153,6.6,
+wan,s1_loss5,final-epoll,2,as built,yes,836,99.479,0.114,0.251,0.254,6.6,
+wan,s6_gso320,final-uring,2,as built,yes,381,100.000,0.173,0.257,0.700,7.3,
+wan,s6_gso320,blood,2,as built,yes,523,100.000,0.245,0.306,0.326,9.0,
+wan,s6_gso320,final-epoll,2,as built,yes,339,100.000,0.279,0.337,0.418,7.0,
+wan,s6_gso320,orig,2,as built,yes,498,100.000,0.201,0.272,0.291,7.9,
+wan,s6_gso160,orig,2,as built,yes,374,100.000,0.061,0.140,0.189,6.6,
+wan,s6_gso160,final-uring,2,as built,yes,279,100.000,0.046,0.122,0.175,6.7,
+wan,s6_gso160,final-epoll,2,as built,yes,230,100.000,0.137,0.235,0.334,6.6,
+wan,s6_gso160,blood,2,as built,yes,361,100.000,0.189,0.269,0.283,7.4,
+fanout,F3a-1024v-hetero,orig,2,shuffled,yes,23243,100.000,0.759,3.692,36.715,237.0,
+fanout,F3a-1024v-hetero,final-epoll,2,shuffled,yes,14710,100.000,0.630,2.537,35.920,43.2,2200959
+fanout,F3a-1024v-hetero,final-uring-b256,2,shuffled,yes,12955,100.000,0.582,1.869,4.458,53.1,567865
+fanout,F3a-1024v-hetero,final-uring-conn,2,shuffled,yes,18764,100.000,0.793,4.467,43.208,51.4,1393963
+fanout,F3a-1024v-hetero,final-uring,2,shuffled,yes,21002,100.000,0.798,3.789,40.284,52.1,1269674
+fanout,F3a-1024v-hetero,final-tokio-tasks,2,shuffled,yes,19097,100.000,0.921,1.708,36.292,74.2,
+fanout,F3a-1024v-hetero,blood-pool,2,shuffled,yes,22712,100.000,0.798,1.755,40.803,341.6,
+fanout,F3a-1024v-hetero,blood-uring,2,shuffled,yes,18546,100.000,0.639,2.630,35.807,249.6,
+fanout,F3a-1024v-hetero,final-tokio-local,2,shuffled,yes,15075,100.000,0.640,2.727,4.923,43.8,2261825
+fanout,F3a-1024v-hetero,final-uring-b64,2,shuffled,yes,13300,99.999,0.578,2.043,35.914,52.5,588055
+fanout,F3b-1536v-hetero,final-tokio-local,2,shuffled,yes,12544,100.000,0.521,2.048,2.705,60.4,2624501
+fanout,F3b-1536v-hetero,orig,2,shuffled,yes,20868,100.000,0.692,2.151,2.810,410.7,
+fanout,F3b-1536v-hetero,final-uring-b256,2,shuffled,yes,12699,100.000,0.490,1.309,1.944,78.2,766199
+fanout,F3b-1536v-hetero,blood-uring,2,shuffled,yes,16219,100.000,0.596,1.788,5.335,409.2,
+fanout,F3b-1536v-hetero,final-epoll,2,shuffled,yes,12957,100.000,0.520,1.884,2.626,59.3,2605117
+fanout,F3b-1536v-hetero,final-uring,2,shuffled,yes,17197,100.000,0.757,2.123,2.813,76.6,1257858
+fanout,F3b-1536v-hetero,blood-pool,2,shuffled,yes,18151,100.000,0.836,2.106,2.922,505.1,
+wan,s7_16cg,blood,2,as built,yes,1252,100.000,0.072,0.279,0.735,22.8,
+wan,s7_16cg,orig,2,as built,yes,1190,100.000,0.086,0.269,0.567,16.7,
+wan,s7_16cg,final-epoll,2,as built,yes,903,100.000,0.103,0.270,0.695,11.5,
+wan,s7_16cg,final-uring,2,as built,yes,1061,100.000,0.076,0.291,0.550,11.6,
+fanout,F3d-1280v-4gbps-cliff,final-tokio-local,2,as built,yes,12644,100.000,0.666,1.551,2.289,51.8,2275919
+fanout,F3d-1280v-4gbps-cliff,orig,2,as built,yes,20527,100.000,0.738,1.989,2.954,291.6,
+fanout,F3d-1280v-4gbps-cliff,blood-pool,2,as built,yes,18900,100.000,0.833,4.439,24.195,430.3,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,2,as built,yes,16281,99.978,0.703,1.462,2.032,286.0,
+fanout,F3d-1280v-4gbps-cliff,final-uring,2,as built,yes,16845,100.000,0.800,2.068,2.807,67.8,1121821
+fanout,F3d-1280v-4gbps-cliff,final-uring-b64,2,as built,yes,12719,100.000,0.616,1.703,2.389,68.9,675670
+fanout,F3d-1280v-4gbps-cliff,final-uring-b256,2,as built,yes,11848,100.000,0.616,1.262,1.912,69.8,670756
+fanout,F3d-1280v-4gbps-cliff,final-epoll,2,as built,yes,12923,100.000,0.652,1.615,2.257,51.0,2263749
+fanout,F5-512v-pq-churn,final-epoll-join1,2,as built,yes,6195,100.000,0.362,0.735,0.967,24.7,971821
+fanout,F5-512v-pq-churn,final-epoll-join4,2,as built,yes,6308,100.000,0.375,0.777,1.046,24.9,962183
+fanout,F5-512v-pq-churn,blood-pool,2,as built,yes,7863,100.000,0.531,0.898,1.131,331.1,
+fanout,F5-512v-pq-churn,orig,2,as built,yes,9314,100.000,0.422,0.857,1.105,205.2,
+fanout,F5-512v-pq-churn,final-tokio-local,2,as built,yes,6150,100.000,0.373,0.777,1.052,25.4,1012384
+fanout,F5-512v-pq-churn,final-epoll-join0,2,as built,yes,5689,100.000,0.344,0.775,1.062,24.5,958755
+fanout,F5-512v-pq-churn,blood-uring,2,as built,yes,7119,100.000,0.391,0.781,1.031,224.6,
+fanout,F5-512v-pq-churn,final-uring,2,as built,yes,7326,100.000,0.465,0.900,1.159,29.8,523855
+fanout,F5-512v-pq-churn,final-uring-b256,2,as built,yes,5971,100.000,0.333,0.725,1.010,31.1,361098
+fanout,F5-512v-pq-churn,final-epoll,2,as built,yes,6011,100.000,0.322,0.757,1.036,24.8,962318
+fanout,F6-16c-512v-lossy-m2m,final-uring,2,as built,yes,10268,100.000,0.206,0.887,1.578,33.3,656174
+fanout,F6-16c-512v-lossy-m2m,final-epoll,2,as built,yes,8388,100.000,0.201,0.639,1.099,29.1,1097017
+fanout,F6-16c-512v-lossy-m2m,blood-uring,2,as built,yes,9383,100.000,0.195,0.542,1.081,145.1,
+fanout,F6-16c-512v-lossy-m2m,blood-pool,2,as built,yes,9684,100.000,0.244,0.607,12.526,212.4,
+fanout,F6-16c-512v-lossy-m2m,final-tokio-local,2,as built,yes,7957,100.000,0.196,0.767,16.796,30.0,1139308
+fanout,F6-16c-512v-lossy-m2m,final-uring-b256,2,as built,yes,8098,100.000,0.202,0.542,0.968,34.8,401556
+fanout,F6-16c-512v-lossy-m2m,orig,2,as built,yes,10539,100.000,0.209,0.652,1.270,136.9,
+fanout,F3c-2048v-hetero,orig,2,as built,yes,27542,100.000,0.999,16.416,45.540,465.6,
+fanout,F3c-2048v-hetero,final-epoll,2,as built,yes,17907,100.000,0.670,2.491,4.854,75.8,3422017
+fanout,F3c-2048v-hetero,final-uring,2,as built,yes,24571,100.000,1.077,7.327,19.073,93.3,1524175
+fanout,F3c-2048v-hetero,blood-pool,2,as built,yes,24633,100.000,0.484,2.663,4.041,665.8,
+fanout,F3c-2048v-hetero,final-uring-b256,2,as built,yes,15644,100.000,0.580,2.378,3.841,94.9,818600
+fanout,F3c-2048v-hetero,final-tokio-local,2,as built,yes,17049,100.000,0.707,2.431,4.898,77.2,3454956
+fanout,F3c-2048v-hetero,blood-uring,2,as built,yes,22573,100.000,0.807,3.771,27.788,472.3,
+fanout,F2-512v-2region-hetero,final-epoll,2,as built,yes,8543,99.999,0.341,1.326,15.068,25.6,1182111
+fanout,F2-512v-2region-hetero,final-uring-b64,2,as built,yes,8062,100.000,0.295,1.089,9.312,30.3,387507
+fanout,F2-512v-2region-hetero,final-uring-b256,2,as built,yes,7386,100.000,0.312,1.013,8.382,31.5,373719
+fanout,F2-512v-2region-hetero,final-uring-conn,2,as built,yes,10205,100.000,0.339,1.653,35.105,30.6,792739
+fanout,F2-512v-2region-hetero,final-uring,2,as built,yes,11686,100.000,0.387,1.884,39.092,29.9,754406
+fanout,F2-512v-2region-hetero,orig,2,as built,yes,12400,100.000,0.358,1.652,39.872,135.5,
+fanout,F2-512v-2region-hetero,final-tokio-local,2,as built,yes,8035,100.000,0.317,1.208,12.364,26.2,1224945
+fanout,F2-512v-2region-hetero,blood-pool,2,as built,yes,11780,99.999,0.436,0.892,36.587,207.9,
+fanout,F2-512v-2region-hetero,blood-uring,2,as built,yes,9713,100.000,0.319,1.279,35.850,150.8,
+wan,s6_usuk5g,final-epoll,2,as built,yes,376,99.479,0.094,0.208,0.225,6.7,
+wan,s6_usuk5g,blood,2,as built,yes,318,100.000,0.116,0.213,0.218,7.9,
+wan,s6_usuk5g,final-uring,2,as built,yes,246,100.000,0.095,0.210,0.213,6.6,
+wan,s6_usuk5g,orig,2,as built,yes,387,100.000,0.085,0.168,0.181,6.7,
+wan,s7_16cn,orig,2,as built,yes,1751,100.000,0.108,0.280,0.333,15.2,
+wan,s7_16cn,final-epoll,2,as built,yes,1541,100.000,0.087,0.303,0.820,11.2,
+wan,s7_16cn,final-uring,2,as built,yes,1874,100.000,0.083,0.335,0.844,11.3,
+wan,s7_16cn,blood,2,as built,yes,2131,100.000,0.113,0.343,0.785,19.8,
+fanout,F1-256v-hetero,orig,2,shuffled,yes,7018,100.000,0.383,1.510,11.334,79.2,
+fanout,F1-256v-hetero,blood-pool,2,shuffled,yes,6813,100.000,0.442,0.935,41.208,108.8,
+fanout,F1-256v-hetero,final-uring-b256,2,shuffled,yes,3935,100.000,0.310,0.839,38.995,21.7,226983
+fanout,F1-256v-hetero,final-tokio-local,2,shuffled,yes,4422,100.000,0.305,1.053,39.921,16.0,688371
+fanout,F1-256v-hetero,final-uring,2,shuffled,yes,6270,99.998,0.357,1.677,3.150,20.3,442705
+fanout,F1-256v-hetero,final-epoll,2,shuffled,yes,4566,100.000,0.317,1.116,35.741,15.4,651320
+fanout,F1-256v-hetero,blood-uring,2,shuffled,yes,5396,100.000,0.340,0.979,35.411,85.7,
+fanout,F4-512v-skew-15pct,final-tokio-local,2,as built,yes,13959,100.000,0.513,4.944,43.331,27.4,1643297
+fanout,F4-512v-skew-15pct,final-epoll-striped,2,as built,yes,12500,100.000,0.551,9.094,44.634,26.4,1619941
+fanout,F4-512v-skew-15pct,final-uring-striped,2,as built,yes,19815,99.999,1.941,12.676,47.185,31.0,1147246
+fanout,F4-512v-skew-15pct,blood-pool,2,as built,yes,23014,100.000,3.596,12.550,43.970,215.0,
+fanout,F4-512v-skew-15pct,final-epoll,2,as built,yes,14885,100.000,0.605,5.480,43.429,26.4,1601312
+fanout,F4-512v-skew-15pct,final-epoll-contiguous,2,as built,yes,10306,99.999,0.541,40.818,87.359,26.2,1643277
+fanout,F4-512v-skew-15pct,final-uring-b256,2,as built,yes,10711,100.000,0.398,3.869,42.578,32.8,356338
+fanout,F4-512v-skew-15pct,blood-uring,2,as built,yes,17286,100.000,0.942,9.503,43.323,172.7,
+fanout,F4-512v-skew-15pct,orig,2,as built,yes,22538,99.999,2.499,13.923,46.869,160.0,
+fanout,F4-512v-skew-15pct,final-uring,2,as built,yes,20614,100.000,1.323,7.686,44.296,31.3,1136519
+fanout,F4-512v-skew-15pct,final-uring-contiguous,2,as built,yes,16877,99.755,1.301,154.444,225.167,32.9,1212172
+fanout,F7-512v-clean-p95,final-tokio-tasks,2,as built,yes,7474,100.000,0.365,0.751,1.289,43.9,
+fanout,F7-512v-clean-p95,final-epoll,2,as built,yes,5995,100.000,0.292,0.668,1.399,25.2,961813
+fanout,F7-512v-clean-p95,final-epoll-pin,2,as built,yes,5343,100.000,0.310,0.736,1.551,24.5,945991
+fanout,F7-512v-clean-p95,final-tokio-local,2,as built,yes,5710,100.000,0.311,0.740,1.575,25.7,1003084
+wan,s6_gso160,blood,3,shuffled,yes,362,100.000,0.210,0.278,0.330,7.3,
+wan,s6_gso160,orig,3,shuffled,yes,362,100.000,0.239,0.334,0.374,6.7,
+wan,s6_gso160,final-uring,3,shuffled,yes,288,100.000,0.161,0.226,0.247,6.6,
+wan,s6_gso160,final-epoll,3,shuffled,yes,234,100.000,0.094,0.161,0.213,6.6,
+wan,s8_32dc,final-uring,3,as built,yes,2296,99.984,0.068,0.287,0.806,18.9,
+wan,s8_32dc,final-epoll,3,as built,yes,2275,99.967,0.102,0.287,0.678,19.6,
+wan,s8_32dc,orig,3,as built,yes,2715,100.000,0.106,0.272,0.550,30.3,
+wan,s8_32dc,blood,3,as built,yes,2764,99.984,0.079,0.304,0.689,34.5,
+fanout,F3b-1536v-hetero,blood-pool,3,as built,yes,17869,100.000,0.831,2.180,2.919,504.9,
+fanout,F3b-1536v-hetero,final-uring-b256,3,as built,yes,12459,100.000,0.527,1.778,2.466,78.1,719627
+fanout,F3b-1536v-hetero,final-epoll,3,as built,yes,12831,100.000,0.541,2.172,2.805,59.0,2527125
+fanout,F3b-1536v-hetero,orig,3,as built,yes,20797,100.000,0.675,1.941,2.748,410.4,
+fanout,F3b-1536v-hetero,final-uring,3,as built,yes,17882,100.000,0.818,2.226,2.956,76.5,1232504
+fanout,F3b-1536v-hetero,final-tokio-local,3,as built,yes,12916,100.000,0.587,1.831,2.632,60.5,2635365
+fanout,F3b-1536v-hetero,blood-uring,3,as built,yes,16465,100.000,0.622,1.588,2.425,393.9,
+fanout,F5-512v-pq-churn,final-epoll,3,shuffled,yes,6108,100.000,0.353,0.766,1.015,25.2,960389
+fanout,F5-512v-pq-churn,final-tokio-local,3,shuffled,yes,5839,100.000,0.350,0.746,0.993,25.5,1004651
+fanout,F5-512v-pq-churn,final-epoll-join0,3,shuffled,yes,5860,100.000,0.369,0.756,0.993,25.2,948301
+fanout,F5-512v-pq-churn,blood-pool,3,shuffled,yes,7859,100.000,0.533,0.908,1.216,332.4,
+fanout,F5-512v-pq-churn,final-uring-b256,3,shuffled,yes,6068,100.000,0.345,0.735,1.005,31.5,359035
+fanout,F5-512v-pq-churn,final-uring,3,shuffled,yes,7272,100.000,0.461,0.904,1.180,29.9,521796
+fanout,F5-512v-pq-churn,orig,3,shuffled,yes,9369,100.000,0.418,0.833,1.093,202.9,
+fanout,F5-512v-pq-churn,final-epoll-join1,3,shuffled,yes,6035,100.000,0.367,0.784,1.061,25.2,961075
+fanout,F5-512v-pq-churn,blood-uring,3,shuffled,yes,7015,100.000,0.385,0.765,0.983,224.7,
+fanout,F5-512v-pq-churn,final-epoll-join4,3,shuffled,yes,5993,100.000,0.353,0.779,1.044,25.2,947013
+wan,s7_16cn,blood,3,shuffled,yes,1878,100.000,0.089,0.295,0.623,20.2,
+wan,s7_16cn,final-uring,3,shuffled,yes,1601,100.000,0.084,0.314,0.670,11.4,
+wan,s7_16cn,final-epoll,3,shuffled,yes,1386,100.000,0.102,0.267,0.571,11.7,
+wan,s7_16cn,orig,3,shuffled,yes,1875,100.000,0.123,0.335,0.432,15.5,
+fanout,F1-256v-hetero,blood-pool,3,as built,yes,6634,100.000,0.433,0.905,36.425,108.7,
+fanout,F1-256v-hetero,final-uring-b256,3,as built,yes,3843,100.000,0.319,0.814,35.495,21.1,227376
+fanout,F1-256v-hetero,blood-uring,3,as built,yes,5079,100.000,0.338,0.873,37.466,91.2,
+fanout,F1-256v-hetero,orig,3,as built,yes,7404,100.000,0.367,1.605,6.804,79.8,
+fanout,F1-256v-hetero,final-tokio-local,3,as built,yes,4330,100.000,0.318,1.095,35.673,15.7,688423
+fanout,F1-256v-hetero,final-uring,3,as built,yes,6341,100.000,0.376,1.625,39.564,19.7,438494
+fanout,F1-256v-hetero,final-epoll,3,as built,yes,4296,99.998,0.296,1.034,2.440,14.8,647728
+fanout,F3a-1024v-hetero,final-uring,3,as built,yes,20961,100.000,0.823,4.218,8.061,51.3,1259623
+fanout,F3a-1024v-hetero,final-tokio-local,3,as built,yes,13568,99.999,0.613,2.425,39.417,43.5,2262314
+fanout,F3a-1024v-hetero,final-epoll,3,as built,yes,14524,100.000,0.641,2.521,12.781,42.7,2199560
+fanout,F3a-1024v-hetero,final-uring-b256,3,as built,yes,12318,100.000,0.561,1.730,4.855,52.8,555757
+fanout,F3a-1024v-hetero,final-uring-conn,3,as built,yes,18268,100.000,0.722,3.132,38.438,51.4,1361208
+fanout,F3a-1024v-hetero,orig,3,as built,yes,23202,100.000,0.735,3.867,9.638,237.2,
+fanout,F3a-1024v-hetero,blood-uring,3,as built,yes,18053,100.000,0.619,2.562,35.098,239.9,
+fanout,F3a-1024v-hetero,final-tokio-tasks,3,as built,yes,19244,100.000,0.926,1.718,2.734,79.1,
+fanout,F3a-1024v-hetero,final-uring-b64,3,as built,yes,13984,100.000,0.606,2.018,38.821,51.8,583308
+fanout,F3a-1024v-hetero,blood-pool,3,as built,yes,22023,100.000,0.738,1.606,37.797,341.5,
+wan,s6_gso320,blood,3,as built,yes,499,100.000,0.234,0.310,0.347,9.0,
+wan,s6_gso320,orig,3,as built,yes,494,100.000,0.176,0.269,0.299,7.9,
+wan,s6_gso320,final-uring,3,as built,yes,368,100.000,0.133,0.223,0.253,7.6,
+wan,s6_gso320,final-epoll,3,as built,yes,338,100.000,0.132,0.213,0.245,7.1,
+wan,s8_128aud,orig,3,as built,yes,2492,100.000,0.124,0.345,0.606,83.5,
+wan,s8_128aud,final-epoll,3,as built,yes,1744,100.000,0.119,0.299,0.782,36.3,
+wan,s8_128aud,blood,3,as built,yes,2143,100.000,0.111,0.457,0.731,48.3,
+wan,s8_128aud,final-uring,3,as built,yes,1643,100.000,0.077,0.467,1.331,30.3,
+wan,s6_usuk5g,final-uring,3,shuffled,yes,241,100.000,0.086,0.212,0.215,6.7,
+wan,s6_usuk5g,orig,3,shuffled,yes,396,100.000,0.092,0.150,0.155,6.7,
+wan,s6_usuk5g,blood,3,shuffled,yes,309,100.000,0.156,0.311,0.316,7.8,
+wan,s6_usuk5g,final-epoll,3,shuffled,yes,429,99.479,0.133,0.291,0.295,6.7,
+fanout,F3c-2048v-hetero,final-tokio-local,3,shuffled,yes,16864,100.000,0.686,2.505,4.559,77.8,3436683
+fanout,F3c-2048v-hetero,orig,3,shuffled,yes,26649,100.000,0.860,3.982,6.439,465.3,
+fanout,F3c-2048v-hetero,blood-uring,3,shuffled,yes,21953,100.000,0.725,2.741,4.931,474.6,
+fanout,F3c-2048v-hetero,final-uring-b256,3,shuffled,yes,15744,100.000,0.623,2.297,3.644,95.2,792248
+fanout,F3c-2048v-hetero,final-epoll,3,shuffled,yes,17472,100.000,0.732,2.706,4.472,76.6,3381770
+fanout,F3c-2048v-hetero,final-uring,3,shuffled,yes,25580,100.000,1.172,14.740,39.486,93.9,1509917
+fanout,F3c-2048v-hetero,blood-pool,3,shuffled,yes,24637,100.000,0.536,2.433,3.841,665.7,
+wan,s1_loss5,orig,3,as built,yes,1038,97.396,0.064,0.140,0.157,6.6,
+wan,s1_loss5,blood,3,as built,yes,1056,96.354,0.129,0.247,0.261,6.6,
+wan,s1_loss5,final-epoll,3,as built,yes,963,98.958,0.164,0.303,0.305,6.6,
+wan,s1_loss5,final-uring,3,as built,yes,962,97.917,0.089,0.188,0.190,6.7,
+wan,s2_usuk5,blood,3,as built,yes,1080,100.000,0.132,0.278,0.280,7.6,
+wan,s2_usuk5,orig,3,as built,yes,950,100.000,0.084,0.170,0.175,6.6,
+wan,s2_usuk5,final-uring,3,as built,yes,937,100.000,0.098,0.201,0.203,6.7,
+wan,s2_usuk5,final-epoll,3,as built,yes,926,100.000,0.120,0.247,0.249,6.6,
+wan,s7_16cg,final-uring,3,as built,yes,1049,100.000,0.074,0.235,0.771,11.3,
+wan,s7_16cg,final-epoll,3,as built,yes,954,100.000,0.100,0.240,0.289,11.5,
+wan,s7_16cg,blood,3,as built,yes,1280,100.000,0.116,0.330,0.881,19.9,
+wan,s7_16cg,orig,3,as built,yes,1255,100.000,0.091,0.249,0.568,16.9,
+wan,s4_relay,orig,3,as built,yes,2113,100.000,1.785,2.964,77.573,8.1,
+wan,s4_relay,final-epoll,3,as built,yes,1750,100.000,1.087,2.928,79.479,7.1,
+wan,s4_relay,blood,3,as built,yes,2044,100.000,1.414,2.780,77.011,9.7,
+wan,s4_relay,final-uring,3,as built,yes,1962,100.000,0.686,2.071,78.737,6.6,
+fanout,F4-512v-skew-15pct,blood-uring,3,as built,yes,17151,100.000,0.846,9.458,43.355,171.8,
+fanout,F4-512v-skew-15pct,final-uring-b256,3,as built,yes,10540,99.999,0.388,3.809,42.772,33.0,360569
+fanout,F4-512v-skew-15pct,final-tokio-local,3,as built,yes,14213,99.999,0.489,5.260,42.927,27.6,1662315
+fanout,F4-512v-skew-15pct,orig,3,as built,yes,22081,100.000,2.409,13.076,46.221,158.9,
+fanout,F4-512v-skew-15pct,final-uring,3,as built,yes,21196,100.000,1.348,8.917,44.805,31.2,1150603
+fanout,F4-512v-skew-15pct,final-uring-contiguous,3,as built,yes,17290,99.365,0.757,206.663,276.591,34.1,1227077
+fanout,F4-512v-skew-15pct,blood-pool,3,as built,yes,23025,100.000,3.114,10.336,42.979,214.1,
+fanout,F4-512v-skew-15pct,final-epoll-striped,3,as built,yes,11844,99.999,0.566,8.661,43.502,26.8,1617209
+fanout,F4-512v-skew-15pct,final-epoll-contiguous,3,as built,yes,10198,99.998,0.543,39.849,63.833,26.4,1634076
+fanout,F4-512v-skew-15pct,final-uring-striped,3,as built,yes,18618,100.000,1.765,12.563,43.902,31.1,1155232
+fanout,F4-512v-skew-15pct,final-epoll,3,as built,yes,14835,99.999,0.447,5.506,43.017,26.8,1624932
+wan,s1_clean,orig,3,shuffled,yes,1304,100.000,0.278,0.889,1.010,6.6,
+wan,s1_clean,final-uring,3,shuffled,yes,1224,100.000,0.519,2.177,2.515,6.6,
+wan,s1_clean,blood,3,shuffled,yes,1339,100.000,0.852,1.365,1.630,7.1,
+wan,s1_clean,final-epoll,3,shuffled,yes,1125,100.000,0.367,1.620,2.303,6.6,
+fanout,F2-512v-2region-hetero,final-uring-b256,3,shuffled,yes,7065,100.000,0.303,0.947,35.515,32.2,367799
+fanout,F2-512v-2region-hetero,final-epoll,3,shuffled,yes,8337,100.000,0.317,1.235,34.967,26.3,1186557
+fanout,F2-512v-2region-hetero,final-uring-b64,3,shuffled,yes,7878,99.999,0.314,1.059,35.382,31.3,386248
+fanout,F2-512v-2region-hetero,orig,3,shuffled,yes,13058,100.000,0.370,2.387,13.808,133.9,
+fanout,F2-512v-2region-hetero,final-tokio-local,3,shuffled,yes,8042,100.000,0.335,1.242,2.629,26.3,1247976
+fanout,F2-512v-2region-hetero,blood-uring,3,shuffled,yes,9970,100.000,0.318,1.265,2.851,149.7,
+fanout,F2-512v-2region-hetero,blood-pool,3,shuffled,yes,11748,100.000,0.401,0.855,36.663,207.9,
+fanout,F2-512v-2region-hetero,final-uring,3,shuffled,yes,11485,100.000,0.371,1.779,3.550,31.0,749148
+fanout,F2-512v-2region-hetero,final-uring-conn,3,shuffled,yes,10443,100.000,0.356,1.715,2.819,30.8,802255
+wan,s8_64aud,final-uring,3,as built,yes,3054,100.000,0.099,0.478,0.720,27.0,
+wan,s8_64aud,blood,3,as built,yes,3457,100.000,0.095,0.416,0.865,40.6,
+wan,s8_64aud,orig,3,as built,yes,3559,99.992,0.131,0.311,0.596,49.4,
+wan,s8_64aud,final-epoll,3,as built,yes,2854,99.967,0.134,0.394,0.626,25.0,
+fanout,F3d-1280v-4gbps-cliff,final-epoll,3,as built,yes,12793,100.000,0.639,1.612,3.005,51.1,2243167
+fanout,F3d-1280v-4gbps-cliff,final-tokio-local,3,as built,yes,11512,100.000,0.611,1.380,2.019,51.8,2330870
+fanout,F3d-1280v-4gbps-cliff,orig,3,as built,yes,20565,100.000,0.734,2.072,3.148,291.7,
+fanout,F3d-1280v-4gbps-cliff,final-uring-b64,3,as built,yes,12344,100.000,0.612,1.399,2.106,68.7,667700
+fanout,F3d-1280v-4gbps-cliff,final-uring-b256,3,as built,yes,11530,100.000,0.614,1.205,2.005,70.0,628324
+fanout,F3d-1280v-4gbps-cliff,blood-pool,3,as built,yes,18274,100.000,0.817,1.771,2.572,422.3,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,3,as built,yes,15471,100.000,0.657,1.521,2.318,299.3,
+fanout,F3d-1280v-4gbps-cliff,final-uring,3,as built,yes,17062,100.000,0.832,1.956,2.666,68.3,1119199
+fanout,F6-16c-512v-lossy-m2m,blood-uring,3,as built,yes,9431,100.000,0.204,0.557,1.278,153.8,
+fanout,F6-16c-512v-lossy-m2m,final-uring-b256,3,as built,yes,7641,100.000,0.199,0.547,1.129,34.9,389711
+fanout,F6-16c-512v-lossy-m2m,final-epoll,3,as built,yes,8104,100.000,0.190,0.562,1.048,29.2,1075874
+fanout,F6-16c-512v-lossy-m2m,final-uring,3,as built,yes,9940,100.000,0.211,0.743,1.333,33.8,639502
+fanout,F6-16c-512v-lossy-m2m,orig,3,as built,yes,10804,100.000,0.199,0.670,2.441,137.4,
+fanout,F6-16c-512v-lossy-m2m,final-tokio-local,3,as built,yes,7947,100.000,0.207,0.616,1.312,30.3,1142550
+fanout,F6-16c-512v-lossy-m2m,blood-pool,3,as built,yes,9305,100.000,0.241,0.528,2.382,214.2,
+fanout,F7-512v-clean-p95,final-epoll,3,as built,yes,6063,100.000,0.300,0.650,1.307,25.0,954693
+fanout,F7-512v-clean-p95,final-epoll-pin,3,as built,yes,5284,100.000,0.304,0.656,1.237,24.6,951537
+fanout,F7-512v-clean-p95,final-tokio-local,3,as built,yes,5411,100.000,0.291,0.685,1.371,25.8,1009369
+fanout,F7-512v-clean-p95,final-tokio-tasks,3,as built,yes,7475,100.000,0.359,0.730,1.456,43.0,

@@ -1,10 +1,12 @@
 <p align="center">
-  <img src="docs/charts/rust-vs-blood-hero.svg" alt="wavey-rt Parallel Rust and 100% Safe Blood Real-WAN Scorecard" width="100%" />
+  <img src="docs/charts/rust-progress-fanout-cpu.svg" alt="CPU time of the fan-out server in nine cases from 256 to 2,048 viewers: Rust on 25 December used less than Blood and less than Rust on 23 December in every one" width="100%" />
 </p>
 
 <p align="center">
-  <a href="wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md"><strong>Rust vs. Blood 12×5 Shootout</strong></a> ·
-  <a href="wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md"><strong>4-Engine 2,048-Viewer Concurrency Shootout</strong></a> ·
+  <a href="#where-things-stand-25-december-2026"><strong>Where things stand</strong></a> ·
+  <a href="docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/README.md"><strong>25 December lab run</strong></a> ·
+  <a href="wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md">Rust vs. Blood, 23 December</a> ·
+  <a href="wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md">2,048 viewers, 23 December</a> ·
   <a href="wavey-rt-blood/LAB-LOG.md"><strong>Engineering Log</strong></a> ·
   <a href="https://wavey.baby/rt-lab/"><strong>Live 4K Atlantic Lab Demo</strong></a> ·
   <a href="#protocol-benchmarks-wavey-rt-vs-webrtc-rtmp-srt-rist--raptorq">Protocol Matrix</a> ·
@@ -13,18 +15,78 @@
 
 ---
 
-**`wavey-rt`** is a real-time 4K/8K media and ultra-low-latency audio transport maintained as **two wire-compatible, parallel implementations on `main`**:
+**`wavey-rt`** is a real-time 4K/8K media and ultra-low-latency audio transport maintained as **two wire-compatible, parallel implementations on `main`**: one in Rust and one in [Blood](https://github.com/anomalyco/blood), a young programming language. Below, "Rust" and "Blood" mean these two versions.
 
 | Implementation | Directory | Safety & Dependencies | Status | Headline Strengths |
 |---|---|---|---|---|
-| **Rust (`wavey-rt`)** | [`wavey-rt-core/`](wavey-rt-core/), [`wavey-rt-mio/`](wavey-rt-mio/), [`wavey-rt/`](wavey-rt/) | `unsafe` NEON/AVX2/SSSE3 SIMD + `epoll` / `io_uring` / `sendmmsg` / `recvmmsg` / `UDP_SEGMENT` GSO, declared in the project itself: outside `wavey-rt-core` no third-party crates (no `mio`, `socket2`, `libc`, `log`) | **Production** | All cryptography in Rust, no C ([what has been audited](docs/crypto-dependencies.md)), tighter tight-loss single-stream jitter `p99` (`0.51–0.75 ms`), beats WebRTC SFU, RTMP, C `libsrt`, C `librist`, and RaptorQ from `0%` to `35%+` loss. |
-| **Pure Blood (`wavey-rt-blood`)** | [`wavey-rt-blood/`](wavey-rt-blood/) | **Zero `std.Unsafe`**, **zero third-party packages** (`std` only, pure `io_uring` datapath) | **Pre-alpha / Research** *(unaudited crypto)* | Beats Fair-Rust on **10–0–2** real-WAN workload medians (**`-4.39%`** aggregate CPU, `p = 1.24e-6`), sweeps **12/12** RX peak RSS (up to **`-60.8%`** TX RSS at 128 streams), **`2.36×`** faster ML-KEM-768, **`1.16×`** faster AES-256-GCM, **`100%`** wire & encrypted cross-interop with Rust. |
+| **Rust (`wavey-rt`)** | [`wavey-rt-core/`](wavey-rt-core/), [`wavey-rt-mio/`](wavey-rt-mio/), [`wavey-rt/`](wavey-rt/) | `unsafe` NEON/AVX2/SSSE3 SIMD + `epoll` / `io_uring` / `sendmmsg` / `recvmmsg` / `UDP_SEGMENT` GSO, declared in the project itself: outside `wavey-rt-core` no third-party crates (no `mio`, `socket2`, `libc`, `log`) | **Production** *(crypto unaudited too)* | [Less CPU than Blood](#where-things-stand-25-december-2026) since 25 December: on average 16% serving 256 to 2,048 viewers, 15% point to point. All cryptography in Rust, no C ([what has been audited](docs/crypto-dependencies.md)). Beats WebRTC SFU, RTMP, C `libsrt`, C `librist`, and RaptorQ from `0%` to `35%+` loss (measured 16 to 21 December). |
+| **Pure Blood (`wavey-rt-blood`)** | [`wavey-rt-blood/`](wavey-rt-blood/) | **Zero `std.Unsafe`**, **zero third-party packages** (`std` only, pure `io_uring` datapath) | **Pre-alpha / Research** *(unaudited crypto)* | Against the Rust of 23 December ([since overtaken in CPU and memory](#where-things-stand-25-december-2026); the cryptography alone has not been compared again): beats Fair-Rust on **10–0–2** real-WAN workload medians (**`-4.39%`** aggregate CPU, `p = 1.24e-6`), sweeps **12/12** RX peak RSS (up to **`-60.8%`** TX RSS at 128 streams), **`2.36×`** faster ML-KEM-768, **`1.16×`** faster AES-256-GCM, **`100%`** wire & encrypted cross-interop with Rust. |
 
 ---
 
-## 1. Rust vs. 100% Safe Blood: 12×5 Real-WAN Shootout (`120` Encrypted Runs)
+## Where things stand (25 December 2026)
 
-> **Bottom line on speed (222 dedicated-CPU real-WAN runs, `1 → 2,048` encrypted streams): Blood wins — `blood-uring` > `blood-pool` > `rust-mio` > `rust-tokio`.**
+On 23 December Blood served our workloads with less CPU than Rust did. We took that as a list of things to fix in the Rust version. Two days later Rust uses less CPU than Blood in every fan-out case we ran (one server sending to many viewers). The packet format is the same: new Rust still talks to old Rust and to Blood.
+
+| CPU of Rust, 25 December | Serving 256 to 2,048 viewers (9 cases) | Point to point between regions (12 cases) |
+|---|---:|---:|
+| against Rust, 23 December | **−34.2%** (−35.4 to −32.9) | **−16.1%** (−18.9 to −13.1) |
+| against Blood with `io_uring` | **−16.4%** (−17.6 to −15.1) | **−15.1%** (−19.1 to −10.8) |
+| against Blood with its work-stealing pool | **−28.4%** (−29.0 to −27.8) | not run |
+
+*Processor time of the processes under test, mean change over the cases, 95% interval in brackets. Three Linodes in London, Frankfurt and Newark; [report, all runs and method](docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/README.md). The programs are the lab's own ([`fanout_bench`](wavey-rt-mio/examples/fanout_bench.rs), [`wan_bench`](wavey-rt-mio/examples/wan_bench.rs) and the same in Blood), built with `-C target-cpu=native`. The Rust ones wait with `epoll` and use the protocol core directly; the library's `Engine` and `Runtime` were not compared with Blood.*
+
+With 2,048 viewers the server's peak memory fell from 466 to 76 MB; Blood's was 475 MB.
+
+**What is not better, or not settled:**
+
+- **One stream, point to point.** In 4 of the 12 cases, each with a single stream and three of them with 5% loss, the run shows no difference in CPU between Rust and Blood. The 15% comes from the other eight.
+- **Slowest packets, point to point.** The p99 delay is 14% lower than Blood's (4 to 24), but 19% higher than that of the Rust of 23 December (4 to 37). We have since fixed two causes of late packets, but they may not explain the 19%, and the run between regions has not been repeated.
+- **More repair packets under loss.** With `epoll`, Rust sent 9 and 10% more packets than Blood in two point-to-point cases with loss, and about 2% more in two others. With `io_uring` it did not. We do not know the reason yet.
+- **`io_uring`.** With the settings of that run, our `io_uring` server used 12% more CPU than Blood's. Sending in larger batches (`--uring-batch-kb 256`, an option of the lab's server) made it 26% less. With several threads that is not the default: in a later test, batches of 48 kB delivered video 0.06 to 0.17 ms later at the median.
+- **Newer than the lab.** What was merged after that run has only been measured [on its own](docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/after-the-lab.md), not against Blood.
+- **No audit.** No outside party has audited [the cryptography that we run](docs/crypto-dependencies.md) at the versions we run, and nobody outside has examined our own AES-GCM.
+
+### How we are re-aligning Rust
+
+Blood showed that this transport needs only a language, its standard library and the kernel. The Rust version is moving to the same shape:
+
+| Aim | Today on `main` | Still to do |
+|---|---|---|
+| **No code from others** | 38 outside crates on x86-64 Linux, from 57. All of them come with the cryptography. No C and no assembly files. `mio`, `socket2` and `log` are gone, and [a check](scripts/check_dependencies.sh) stops new ones | Get to none. Our own AES-GCM, X25519, ML-KEM and SHA-3 are in [`session-crypto`](https://github.com/wavey-ai/session-crypto), tested and unaudited; moving `wavey-rt` onto them is under review |
+| **Few calls into the kernel** | `Engine::turn` sends, sleeps and receives: usually one call for each with `epoll`; with `io_uring` one call to send and sleep, and one to receive | Compare our `io_uring` layer with the other Rust libraries |
+| **Memory only when used** | A new session allocates nothing on the heap; buffers come with the first packets | |
+| **The right instructions at run time** | One build picks AVX2, AVX-512, GFNI or NEON code on the machine it runs on, written in Rust | Faster code for processors without AES instructions |
+| **Nothing blocks the network thread** | Our code never makes it wait for a thread of the application; tests freeze those threads to check | The system's memory allocator still can, where threads share a heap, as on macOS |
+| **Nightly Rust** | Built with a pinned nightly. No unstable feature is used, so Rust 1.92 works too | Measure what nightly-only features would add |
+
+### What we have learnt
+
+**From Blood**
+
+- **Packages were a habit, not a need.** Blood uses none from others: its standard library has AES-GCM, X25519 and BLAKE3, and three packages of our own have ML-KEM and the signatures. In Rust, our own system layer makes the same system calls as `mio` did, in code we can change.
+- **Ask for memory late.** Blood allocates a direction of a session when it is first used. Doing the same is a large part of the drop from 466 to 76 MB.
+- **Touch each packet once.** Blood encrypts and authenticates in one pass, and now Rust does too. We then went a step further: all viewers of a frame share one copy of it, where Blood and the old Rust copied it for each viewer.
+
+**About Rust**
+
+- **The language was not the limit.** Same compiler, same protocol, a third less CPU. What cost us was how we laid out memory, called the kernel and slept.
+- **Reaching memory costs more than computing.** With 2,048 sessions a small packet took 1,039 cycles to receive, against 302 with one session. Keeping what a packet needs together brought that to 532, with only 5% fewer instructions.
+- **`io_uring` is not faster by itself.** It cut our system calls by 43% on average and still used a third more CPU than `epoll`, until we batched the sends.
+- **An async runtime is not slow by itself.** In the lab the same server used 4% less CPU waiting on tokio than on our loop. The reason was one kernel timer that tokio reuses, while we started a new one for every sleep. Now we reuse it too, and in a later test between two machines our loop used 7% less than tokio.
+- **One machine talking to itself misleads.** Some settings that won over loopback lost over a real network card. And where the linker happens to put a function moved one small benchmark by 13 to 14%, so we also measure with the functions shuffled.
+
+---
+
+## 1. 23 December: Rust vs. 100% Safe Blood, 12×5 Real-WAN Shootout (`120` Encrypted Runs)
+
+> **Sections 1 and 1b are the record of 23 December**, on EPYC 7713 machines, with the Rust of that day and Blood 0.0.19. Rust has overtaken these results: see [where things stand](#where-things-stand-25-december-2026). The figures here do not fit the chart at the top: for that one the Rust of 23 December (`ce92d12`) ran again on 25 December, on EPYC 9845 machines and against Blood 0.0.22, and was further behind Blood than here.
+
+<p align="center">
+  <img src="docs/charts/rust-vs-blood-hero.svg" alt="Scorecard of the 23 December comparison of Rust and Blood" width="100%" />
+</p>
+
+> **Bottom line on speed on 23 December (222 dedicated-CPU real-WAN runs, `1 → 2,048` encrypted streams): Blood wins — `blood-uring` > `blood-pool` > `rust-mio` > `rust-tokio`.**
 > - **Fastest overall (CPU, throughput, density): `blood-uring`** — won **8 / 8** fanout scenarios up to `2,048` viewers (**`-8.51%`** vs `rust-mio`, **`-20.17%`** vs `rust-tokio`, **`-24.9%` / `-26.3%`** past the `4.3+ Gbps` NIC cliff), won the 12-case transport shootout **`10–0–2`** (**`-4.39%`** CPU vs Fair-Rust, `12/12` RX RSS wins), and posted the lowest RAM at `2,048` viewers (`459 MB` vs `465 MB` `rust-mio` / `496 MB` `rust-tokio`).
 > - **Fastest per-consumer wait & work-stealing: `blood-pool`** — lowest per-consumer added wait of all 4 engines (**`1.62 ms` `p50` / `4.97 ms` `p95` / `24.46 ms` `p99`** vs `rust-mio` `1.93 / 7.37 / 29.75 ms` and `rust-tokio` `2.64 / 7.72 / 31.09 ms`), beat `rust-tokio` **8 / 8 (`-15.50%` CPU)** and beat `rust-mio` **6 / 8 (`-3.16%` CPU)** — taking **#1 overall** CPU on `16c→512v` (`F6`) and `2,048v` (`F3c`), with **`3.5–7.0×` fewer context switches** and `100%` delivery on `3/3` skewed `F4` reps where `rust-tokio` collapsed on rep 2.
 
@@ -82,7 +144,7 @@ Across **12 encrypted real-WAN workloads** (`AES-256-GCM`, up to **128 concurren
 
 ---
 
-## 1b. High-Concurrency 4-Engine Fanout & Work-Stealing Shootout (`256 → 2,048` Encrypted Viewers, `102` Runs)
+## 1b. 23 December: High-Concurrency 4-Engine Fanout & Work-Stealing Shootout (`256 → 2,048` Encrypted Viewers, `102` Runs)
 
 To test multi-core scheduler scalability and work-stealing far beyond 128 streams, we built a wire-compatible 4-engine fanout shootout on **`3× g6-dedicated-8` AMD EPYC 7713** Arch Linux `7.3.6` Linodes (**London ↔ Frankfurt ↔ Newark**, `0.0%` steal) pitting **`rust-mio`** (8 thread-per-core sharded `epoll` workers), **`rust-tokio`** (8-worker multi-threaded work-stealing async tasks + `broadcast` + exact per-viewer timers), **`blood-uring`** (8 thread-per-core pure `io_uring` shards + `Shared<FanoutBatch>`), and **`blood-pool`** (unified dual-`Poll` reactor + `std.tasks.PoolTasks` dynamic atomic chunk work-stealing) head-to-head across **8 scenarios × 3 interleaved repetitions (`102` runs, `16,515,072` `AES-256-GCM` frames, `0` bad payload stamps)**:
 
@@ -144,10 +206,11 @@ Each viewer records `(frame_done - send_ts) - min_viewer_delta` ([`fanout_bench.
 
 ### Decision Logs & Verbatim Evidence Archive (All Retained on `main`)
 
-Every experiment — including reverted regressions and raw per-run JSON/text logs (Markdown, JSON, CSV, and plain text only; zero HTML) — is preserved directly on `main`:
+Every experiment up to 23 December — including reverted regressions and raw per-run JSON/text logs (Markdown, JSON, CSV, and plain text only; zero HTML) — is preserved directly on `main`. Of the run of 25 December, the report and one line per run are:
 
 | Artifact | Scope |
 |---|---|
+| [`docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/`](docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/README.md) | **Rust and Blood, 25 December**: the report, every run as CSV, and what changed in Rust since. |
 | [`wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md`](wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md) | **4-Engine `256 → 2,048`-viewer concurrency & work-stealing shootout** (`rust-mio`, `rust-tokio`, `blood-uring`, `blood-pool`), `perf` hotspot findings, `IOU_F_TWQ_LAZY_WAKE` revert, and 13 raw JSON logs (`confirm-final-3rep.json`, `ceiling-iter4.json`, Iters 0–4). |
 | [`wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md`](wavey-rt-blood/lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) | **Final 12×5 (120-run) shootout**, Iterations 5–10 engineering decisions, reverted experiments, crypto & `netsim` tables, cross-interop verification. |
 | [`wavey-rt-blood/lab-results/beat-rust-2026-12-23/`](wavey-rt-blood/lab-results/beat-rust-2026-12-23/) | Verbatim raw JSONs for Iterations 5–10 + `shootout-final-12case-5rep-vs-fair-rust.json` + `interop-final.json` + EPYC 7713 crypto/`netsim` logs. |
@@ -213,7 +276,7 @@ As a concrete example, **Needletail** previously paired **SRT / RIST** at contri
 
 ## The 4-Continent Real Hardware Testbed
 
-Every chart and table below comes **100% from dedicated bare-CPU Linode AMD EPYC 7713 instances** (`0.0%` CPU steal, `chrony` NTP offset `< 0.33 ms`, zero simulated numbers) running real unmodified `152.1 Mbit/s` 4K (`lori4k`), `324 Mbit/s` 4K (`2160p320`), `1 ms Opus`, `2.5 ms Opus`, and `48 kHz 24-bit PCM`.
+Every chart and table below comes **100% from dedicated bare-CPU Linode AMD EPYC 7713 instances** (`0.0%` CPU steal, `chrony` NTP offset `< 0.33 ms`, zero simulated numbers) running real unmodified `152.1 Mbit/s` 4K (`lori4k`), `324 Mbit/s` 4K (`2160p320`), `1 ms Opus`, `2.5 ms Opus`, and `48 kHz 24-bit PCM`. They were measured from 16 to 21 December 2026 with the Rust version of those days, and have not been repeated since.
 
 <p align="center">
   <img src="docs/charts/global-mesh-map.svg" alt="Real 4-continent Linode intercontinental testbed map" width="100%" />
@@ -422,7 +485,7 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 
 | Directory | Language | Role |
 |---|---|---|
-| [`wavey-rt-core/`](wavey-rt-core/) | **Rust** | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD, sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + AES-GCM session crypto, `SlabRing::prealloc(4)`, and `netsim_bench`. |
+| [`wavey-rt-core/`](wavey-rt-core/) | **Rust** | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD, sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + ML-KEM-768 + AES-GCM session crypto, packet buffers allocated on first use, and `netsim_bench`. |
 | [`third_party/gf256-simd/`](third_party/gf256-simd/) | **Rust** | The GF(256) SIMD kernels of `wavey-rt-core`: an exact copy of one commit of the `gf256-simd` repository. Change them there, then run `scripts/gf256_simd_copy.sh`, which also checks the copy. |
 | [`wavey-rt-mio/`](wavey-rt-mio/) | **Rust** | Non-blocking UDP `Engine` (`epoll` or `io_uring` on Linux, `kqueue` on macOS and the BSDs, `poll` elsewhere) with Feistel-masked O(1) connection slab, 1-RTT handshake, Linux `recvmmsg(64)`/`sendmmsg(64)`/`UDP_SEGMENT` GSO batching, and `wan_bench` multi-core WAN harness. Engines also live in the event loop of a `mio` application (`mio` 1.2 or later; not on Windows, illumos and Solaris). |
 | [`wavey-rt/`](wavey-rt/) | **Rust** | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
@@ -478,6 +541,9 @@ blood build wavey_rt.netsim_main --release --opt 3 --lto thin -o /tmp/wavey-rt-b
 ### Regenerating All README Charts from Verbatim Lab Data
 
 ```bash
+# Regenerate the first chart, Rust and Blood on 25 December 2026
+python3 scripts/generate_rust_progress_chart.py
+
 # Regenerate the 4 Rust vs. Blood SVG charts from wavey-rt-blood/lab-results/beat-rust-2026-12-23/
 python3 scripts/generate_rust_vs_blood_charts.py
 

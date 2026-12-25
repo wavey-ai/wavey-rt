@@ -12,6 +12,8 @@ Zero-dependency, 100% safe [Blood](https://github.com/anomalyco/blood) (`0.0.19`
 
 ## Reports & Verbatim Evidence Logs
 
+> **These reports are of 23 December 2026 and earlier.** On 25 December the Rust version used less CPU than this one: on average 16% serving 256 to 2,048 viewers, 15% point to point. See [where things stand](../README.md#where-things-stand-25-december-2026).
+
 - **4-Engine `256 → 2,048`-Viewer Fanout & Work-Stealing Shootout (`mio` vs. `tokio` vs. `blood-uring` vs. `blood-pool`, 102 runs):** [`lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md`](lab-results/fanout-concurrency-2026-12-23/FANOUT-CONCURRENCY-REPORT.md) (`blood-uring` `-8.51%` vs `rust-mio` / `-20.17%` vs `rust-tokio`, `8/8` wins; `blood-pool` `-15.50%` vs `rust-tokio`, `8/8` wins, `3.5–7.0×` fewer vol_ctx)
 - **Final 12×5 (120-run) Real-WAN Shootout vs. Fair-Rust (Iters 5–10):** [`lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md`](lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) (10–0–2 workload medians, `-4.39%` aggregate CPU, `12/12` RX RSS wins up to `-60.8%` TX RSS, `4/4` encrypted WAN cross-interop)
 - **Earlier Iterations 0–4 Lab Analysis (Stock `0.0.19` → HW/Kernel I/O Fixes):** [`LAB-LOG.md`](LAB-LOG.md)

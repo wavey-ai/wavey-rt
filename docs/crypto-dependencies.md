@@ -71,7 +71,9 @@ tests short reads, interrupted calls, a missing or forbidden call, and a system 
 ## What is left that is not cryptography
 
 `wavey-rt-core` brings 39 crates to x86-64 Linux (54 before) and 34 to aarch64 Linux, Android, macOS
-and iOS, none in two versions. We cannot remove these without replacing a crate above:
+and iOS, none in two versions. One of them is our own `gf256-simd`, so 38 are from others, as the
+README says; its 57 is the earlier count for all three crates. We cannot remove these without
+replacing a crate above:
 
 - **`libc`**, with `libcrux-platform` everywhere, and `cpufeatures` on aarch64.
 - **`rand`, `rand_core`**, with `libcrux-traits`; traits only, no generator is built.
