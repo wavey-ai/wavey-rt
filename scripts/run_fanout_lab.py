@@ -37,6 +37,9 @@ SSH_KEY = str(Path.home() / ".ssh" / "id_ed25519_codex_linode")
 KNOWN_HOSTS = str(DATA_DIR / "known_hosts")
 
 RUST_BIN = "/root/wavey-rt/target/release/examples/fanout_bench"
+# The tokio comparison server is a crate of its own, outside the workspace:
+#   cargo build --release --manifest-path tools/fanout-tokio/Cargo.toml
+RUST_TOKIO_BIN = "/root/wavey-rt/tools/fanout-tokio/target/release/fanout-tokio"
 BLOOD_BIN = "/root/wavey-rt-blood-fanout"
 # The server binary of the engine rust-mio-base: an earlier build of
 # fanout_bench, to compare a change with in the same interleaved run
@@ -196,7 +199,7 @@ def server_cmd_for(
     if engine == "rust-uring-split":
         return f"{RUST_BIN} server-uring --shard-mode split {common} {RUST_URING_EXTRA}".rstrip()
     if engine == "rust-tokio":
-        return f"{RUST_BIN} server-tokio {common}"
+        return f"{RUST_TOKIO_BIN} server-tokio {common}"
     if engine == "blood-uring":
         return f"{BLOOD_BIN} server-uring --shard-mode contiguous {common}"
     if engine == "blood-uring-striped":
@@ -521,7 +524,7 @@ def sync_and_build(ips: dict[str, str]) -> None:
     print("  rsync complete", flush=True)
 
     # Build Rust natively on all 3 nodes + Blood on fra-srv in parallel
-    rust_build = 'set -e; export PATH="$HOME/.cargo/bin:$PATH"; cd /root/wavey-rt && RUSTFLAGS="-C target-cpu=native" cargo build --release -p wavey-rt-mio --example fanout_bench'
+    rust_build = 'set -e; export PATH="$HOME/.cargo/bin:$PATH"; cd /root/wavey-rt && RUSTFLAGS="-C target-cpu=native" cargo build --release -p wavey-rt-mio --example fanout_bench && RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path tools/fanout-tokio/Cargo.toml'
     blood_build = (
         'set -e; export PATH="$HOME/.blood/bin:$PATH"; '
         'printf \'Workspace {\n    members: ["std"]\n}\n\' > /root/blood-repo/workspace.blood; '

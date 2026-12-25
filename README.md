@@ -425,6 +425,7 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 | [`wavey-rt-core/`](wavey-rt-core/) | **Rust** | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD, sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + AES-GCM session crypto, `SlabRing::prealloc(4)`, and `netsim_bench`. |
 | [`wavey-rt-mio/`](wavey-rt-mio/) | **Rust** | Non-blocking Mio UDP `Engine` with Feistel-masked O(1) connection slab, 1-RTT handshake, Linux `recvmmsg(64)`/`sendmmsg(64)`/`UDP_SEGMENT` GSO batching, and `wan_bench` multi-core WAN harness. |
 | [`wavey-rt/`](wavey-rt/) | **Rust** | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
+| [`tools/fanout-tokio/`](tools/fanout-tokio/) | **Rust** | The `rust-tokio` comparison server of the fan-out lab. Not a workspace member, not published: no crate of the workspace depends on tokio, not even for its tests. |
 | [`wavey-rt-blood/`](wavey-rt-blood/) | **Blood** | Complete parallel **100% safe, zero-dependency** port (`wire`, `gf256` 4-way AVX2/NEON safe SIMD, `fec`, `rtt`, `pacer`, `path`, `crypto`, `session`, `engine`, `netsim_lab`, `wan_lab` pure `io_uring` datapath) + all decision logs (`LAB-LOG.md`, `BEAT-RUST-REPORT.md`) and verbatim raw lab artifacts. |
 
 ```rust
