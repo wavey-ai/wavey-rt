@@ -247,16 +247,6 @@ mod linux {
     }
 
     extern "C" {
-        /// `addr` leads to a socket address of `addr_len` bytes.
-        pub fn sendto(
-            socket: c_int,
-            buf: *const c_void,
-            len: usize,
-            flags: c_int,
-            addr: *const c_void,
-            addr_len: socklen_t,
-        ) -> isize;
-        pub fn sendmsg(socket: c_int, msg: *const msghdr, flags: c_int) -> isize;
         pub fn recvmsg(socket: c_int, msg: *mut msghdr, flags: c_int) -> isize;
         pub fn ioctl(fd: c_int, request: ioctl_t, ...) -> c_int;
         pub fn prctl(option: c_int, ...) -> c_int;

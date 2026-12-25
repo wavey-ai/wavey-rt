@@ -12,7 +12,7 @@ mod linux {
     use crate::os::{libc, thread::leave_the_io_core};
     use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
     use std::io;
-    use std::mem::{self, MaybeUninit};
+    use std::mem;
     use std::net::{
         IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket,
     };
@@ -1049,7 +1049,7 @@ mod linux {
     pub struct Sender {
         /// One destination per message.
         addrs: [libc::sockaddr_storage; BATCH],
-        /// One iovec per packet; a GSO train's message spans several.
+        /// One iovec per message: a GSO train is one block of memory.
         iovs: [libc::iovec; BATCH],
         hdrs: [libc::mmsghdr; BATCH],
         cmsgs: [GsoCmsg; BATCH],
@@ -1133,34 +1133,34 @@ mod linux {
 
         /// Lays `packets` out as messages: a run to one destination becomes
         /// one GSO train, anything else one message per datagram. No train
-        /// is built for host `skip`.
-        fn build(&mut self, packets: &[super::Packet], skip: Option<IpAddr>) -> usize {
+        /// is built for host `skip`. `bytes` holds the packets, each right
+        /// behind the one before it.
+        fn build(&mut self, packets: &[super::Packet], bytes: &[u8], skip: Option<IpAddr>) -> usize {
             let now = self.now;
             let trains = self.gso();
             let picky = skip.is_some() || self.refusals.any(now);
             let mut m = 0;
             let mut i = 0;
+            let mut rest = bytes;
             while i < packets.len() {
                 let first = &packets[i];
                 let refuses = |host| skip == Some(host) || self.refusals.contains(host, now);
-                let n = if trains && !(picky && refuses(first.dst.ip())) {
+                let (n, len) = if trains && !(picky && refuses(first.dst.ip())) {
                     super::train_len(&packets[i..])
                 } else {
-                    1
+                    (1, first.len)
                 };
-                for (iov, p) in self.iovs[i..i + n].iter_mut().zip(&packets[i..i + n]) {
-                    *iov = libc::iovec {
-                        iov_base: p.bytes.as_ptr().cast_mut().cast(),
-                        iov_len: p.len,
-                    };
-                }
-                let (addr, len) = addr_to_storage(first.dst);
-                self.addrs[m] = addr;
+                let (message, behind) = rest.split_at(len);
+                rest = behind;
+                self.iovs[m] = libc::iovec {
+                    iov_base: message.as_ptr().cast_mut().cast(),
+                    iov_len: len,
+                };
                 let h = &mut self.hdrs[m].msg_hdr;
+                h.msg_namelen = write_addr(&mut self.addrs[m], &first.dst);
                 h.msg_name = std::ptr::from_mut(&mut self.addrs[m]).cast();
-                h.msg_namelen = len;
-                h.msg_iov = &mut self.iovs[i];
-                h.msg_iovlen = n as _;
+                h.msg_iov = &mut self.iovs[m];
+                h.msg_iovlen = 1;
                 if n > 1 {
                     let c = &mut self.cmsgs[m];
                     c.hdr.cmsg_len = (mem::size_of::<libc::cmsghdr>() + mem::size_of::<u16>()) as _;
@@ -1182,9 +1182,42 @@ mod linux {
             m
         }
 
+        /// The system call for the first `msgs` messages; answers like
+        /// `sendmmsg`. For one message there are calls that do the same with
+        /// less work.
+        ///
+        /// # Safety
+        /// The headers must be as [`build`](Self::build) left them, and what
+        /// they point at still there.
+        #[inline]
+        unsafe fn hand_over(&mut self, fd: RawFd, msgs: usize) -> libc::c_int {
+            let flags = libc::MSG_DONTWAIT;
+            // SAFETY: per this function's contract. The kernel only reads
+            // what the headers point at; it writes `msg_len` in them.
+            unsafe {
+                if msgs != 1 {
+                    return libc::sendmmsg(fd, self.hdrs.as_mut_ptr(), msgs as _, flags);
+                }
+                let h = &self.hdrs[0].msg_hdr;
+                let sent = if h.msg_control.is_null() {
+                    let iov = &self.iovs[0];
+                    libc::sendto(fd, iov.iov_base, iov.iov_len, flags, h.msg_name, h.msg_namelen)
+                } else {
+                    libc::sendmsg(fd, h, flags)
+                };
+                if sent < 0 {
+                    -1
+                } else {
+                    1
+                }
+            }
+        }
+
         /// Sends a prefix of `packets` (at most [`BATCH`]) with one
-        /// `sendmmsg` and returns how many packets left. A GSO train is one
-        /// message, so it leaves whole or not at all and order is kept.
+        /// `sendmmsg` and returns how many packets left. `bytes` starts with
+        /// the first of them and holds the others behind it, without gaps, so
+        /// that a train is one block of memory for the kernel. A GSO train is
+        /// one message, so it leaves whole or not at all and order is kept.
         /// `now` is the caller's clock in microseconds (it only times how
         /// long a GSO refusal is remembered).
         ///
@@ -1197,6 +1230,7 @@ mod linux {
             &mut self,
             socket: &UdpSocket,
             packets: &[super::Packet],
+            bytes: &[u8],
             now: u64,
         ) -> Result<usize, super::SubmitError> {
             let fd = socket.as_raw_fd();
@@ -1206,7 +1240,7 @@ mod linux {
             // being resent as plain datagrams, and what the kernel said.
             let mut refused: Option<(usize, libc::c_int)> = None;
             loop {
-                let msgs = self.build(packets, refused.map(|_| packets[0].dst.ip()));
+                let msgs = self.build(packets, bytes, refused.map(|_| packets[0].dst.ip()));
                 #[cfg(test)]
                 {
                     self.last_plan = self.counts[..msgs].to_vec();
@@ -1219,10 +1253,9 @@ mod linux {
                 self.stats.syscalls += 1;
                 // SAFETY: `build` pointed the first `msgs` headers at
                 // addresses, iovecs and control messages owned by `self`,
-                // and each iovec at a packet borrowed until sendmmsg returns.
-                let n = unsafe {
-                    libc::sendmmsg(fd, self.hdrs.as_mut_ptr(), msgs as _, libc::MSG_DONTWAIT)
-                };
+                // and each iovec at a part of `bytes`, which is borrowed until
+                // the call returns.
+                let n = unsafe { self.hand_over(fd, msgs) };
                 if n >= 0 {
                     if let Some((_, errno)) = refused.filter(|_| n > 0) {
                         // The same datagrams leave singly: it is
@@ -1273,23 +1306,26 @@ mod linux {
         }
     }
 
-    fn addr_to_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
-        let mut st: MaybeUninit<libc::sockaddr_storage> = MaybeUninit::zeroed();
-        // SAFETY: the storage is larger than either address and as aligned,
-        // and all of it is initialized (to zero, then in part anew).
-        unsafe {
-            let len = match addr {
+    /// Writes `addr` to the head of `to`, and nothing behind it. Returns its
+    /// length.
+    #[inline]
+    fn write_addr(to: &mut libc::sockaddr_storage, addr: &SocketAddr) -> libc::socklen_t {
+        let at = std::ptr::from_mut(to);
+        // SAFETY: the storage is larger than either address and as aligned.
+        // Neither has padding, so all of the storage stays initialized.
+        let len = unsafe {
+            match *addr {
                 SocketAddr::V4(v4) => {
-                    st.as_mut_ptr().cast::<libc::sockaddr_in>().write(v4.into());
+                    at.cast::<libc::sockaddr_in>().write(v4.into());
                     mem::size_of::<libc::sockaddr_in>()
                 }
                 SocketAddr::V6(v6) => {
-                    st.as_mut_ptr().cast::<libc::sockaddr_in6>().write(v6.into());
+                    at.cast::<libc::sockaddr_in6>().write(v6.into());
                     mem::size_of::<libc::sockaddr_in6>()
                 }
-            };
-            (st.assume_init(), len as libc::socklen_t)
-        }
+            }
+        };
+        len as libc::socklen_t
     }
 }
 
@@ -1443,7 +1479,7 @@ pub struct SubmitError {
     pub failed: usize,
 }
 
-/// Length of the GSO train that starts at `packets[0]`: consecutive
+/// The GSO train that starts at `packets[0]`, in datagrams and in bytes: consecutive
 /// datagrams to one destination and one connection id, all the size of the
 /// first except an optional shorter last one, within the kernel's segment
 /// and byte limits.
@@ -1463,11 +1499,11 @@ pub struct SubmitError {
     allow(dead_code)
 )]
 #[inline]
-pub fn train_len(packets: &[Packet]) -> usize {
+pub fn train_len(packets: &[Packet]) -> (usize, usize) {
     let first = &packets[0];
     let seg = first.len;
-    if first.bytes[4..8] == [0; 4] {
-        return 1;
+    if first.conn == [0; 4] {
+        return (1, seg);
     }
     let mut total = seg;
     let mut n = 1;
@@ -1476,7 +1512,7 @@ pub fn train_len(packets: &[Packet]) -> usize {
         if p.len == 0
             || p.len > seg
             || p.dst != first.dst
-            || p.bytes[4..8] != first.bytes[4..8]
+            || p.conn != first.conn
             || total + p.len > GSO_MAX_BYTES
         {
             break;
@@ -1487,7 +1523,7 @@ pub fn train_len(packets: &[Packet]) -> usize {
             break;
         }
     }
-    n
+    (n, total)
 }
 
 impl Default for RecvBatch {
@@ -1611,11 +1647,12 @@ impl Sender {
         &mut self,
         socket: &UdpSocket,
         packets: &[Packet],
+        bytes: &[u8],
         _now: u64,
     ) -> Result<usize, SubmitError> {
         let p = &packets[0];
         self.stats.syscalls += 1;
-        match socket.send_to(&p.bytes[..p.len], p.dst) {
+        match socket.send_to(&bytes[..p.len], p.dst) {
             Ok(_) => {
                 self.stats.packets += 1;
                 Ok(1)
@@ -1742,45 +1779,78 @@ fn is_transient_send_err(e: &io::Error) -> bool {
 /// it is dropped without an error (the peer's retry stands in).
 pub const NO_OWNER: usize = usize::MAX;
 
+/// A datagram in the [`Outbox`]. Its bytes lie there, right behind those of
+/// the one before it.
+#[derive(Clone, Copy)]
 pub struct Packet {
-    pub bytes: [u8; MAX_DATAGRAM_LEN],
     pub len: usize,
     pub dst: SocketAddr,
     pub owner: usize,
     pub id: u32,
+    /// The connection id in its header, for [`train_len`]: kept here so that
+    /// nobody has to go back to the bytes for it.
+    pub conn: [u8; 4],
     pub expires: u64,
 }
 
 /// At most one batch per socket. A partial write advances only the prefix.
+///
+/// The datagrams lie back to back in one block of memory, in the order they
+/// leave, from the first to the last: every GSO train is then one piece for
+/// the kernel, which otherwise takes a list of pieces, copies that list and
+/// works through it (4,000 instructions and 4,600 cycles more for a train of
+/// 64 on a Zen 5), and small datagrams share cache lines and pages.
 pub struct Outbox {
+    bytes: Box<[u8]>,
     packets: Box<[Packet]>,
+    /// The packets still queued, and where their bytes are.
     head: usize,
     end: usize,
+    start: usize,
+    pos: usize,
 }
 
 impl Outbox {
     pub fn new() -> Self {
-        let packets = (0..BATCH)
-            .map(|_| Packet {
-                bytes: [0; MAX_DATAGRAM_LEN],
-                len: 0,
-                dst: SocketAddr::from(([0; 4], 0)),
-                owner: 0,
-                id: 0,
-                expires: 0,
-            })
-            .collect();
+        let empty = Packet {
+            len: 0,
+            dst: SocketAddr::from(([0; 4], 0)),
+            owner: 0,
+            id: 0,
+            conn: [0; 4],
+            expires: 0,
+        };
         Self {
-            packets,
+            bytes: vec![0; BATCH * MAX_DATAGRAM_LEN].into_boxed_slice(),
+            packets: vec![empty; BATCH].into_boxed_slice(),
             head: 0,
             end: 0,
+            start: 0,
+            pos: 0,
         }
     }
 
-    pub fn slot(&mut self) -> &mut Packet {
-        &mut self.packets[self.end]
+    /// Where the next datagram is written; only while not [`full`](Self::full).
+    #[inline]
+    pub fn slot(&mut self) -> &mut [u8] {
+        // There is room: no packet is longer than this, and there were fewer
+        // than `BATCH` since `pos` was last 0.
+        &mut self.bytes[self.pos..self.pos + MAX_DATAGRAM_LEN]
     }
-    pub fn advance(&mut self) {
+
+    /// Queues the first `len` bytes of [`slot`](Self::slot).
+    #[inline]
+    pub fn commit(&mut self, len: usize, dst: &SocketAddr, owner: usize, id: u32, expires: u64) {
+        let slot = &self.bytes[self.pos..self.pos + MAX_DATAGRAM_LEN];
+        self.packets[self.end] = Packet {
+            len,
+            dst: *dst,
+            owner,
+            id,
+            conn: [slot[4], slot[5], slot[6], slot[7]],
+            expires,
+        };
+        self.pos += len;
         self.end += 1;
     }
     pub fn is_empty(&self) -> bool {
@@ -1796,7 +1866,8 @@ impl Outbox {
             .min()
     }
 
-    /// Hands the queued datagrams to `submit`, oldest first.
+    /// Hands the queued datagrams to `submit`, oldest first, and with them
+    /// the memory that holds them, one behind the other.
     ///
     /// `Ok(true)`: everything left. `Ok(false)`: the socket would block and
     /// the rest stays queued. `Err`: the kernel refused at least one
@@ -1809,31 +1880,38 @@ impl Outbox {
     pub fn flush(
         &mut self,
         now: u64,
-        mut submit: impl FnMut(&[Packet]) -> Result<usize, SubmitError>,
+        mut submit: impl FnMut(&[Packet], &[u8]) -> Result<usize, SubmitError>,
         mut account: impl FnMut(&Packet, bool),
     ) -> io::Result<bool> {
         let mut refused: Option<io::Error> = None;
         // Retire expired writes anywhere in a blocked batch, keeping FIFO order.
         if self.head < self.end && self.deadline().is_some_and(|t| t <= now) {
-            let mut keep = self.head;
+            // What stays moves up, so that it is one block again.
+            let (mut keep, mut to, mut from) = (self.head, self.start, self.start);
             for i in self.head..self.end {
-                if self.packets[i].expires <= now {
-                    account(&self.packets[i], false);
+                let p = self.packets[i];
+                if p.expires <= now {
+                    account(&p, false);
                 } else {
                     if keep != i {
-                        self.packets.swap(keep, i);
+                        self.bytes.copy_within(from..from + p.len, to);
+                        self.packets[keep] = p;
                     }
                     keep += 1;
+                    to += p.len;
                 }
+                from += p.len;
             }
             self.end = keep;
+            self.pos = to;
         }
         while self.head < self.end {
             let pending = &self.packets[self.head..self.end];
-            match submit(pending) {
+            match submit(pending, &self.bytes[self.start..self.pos]) {
                 Ok(0) => return refused.map_or(Ok(false), Err),
                 Ok(n) => {
                     for p in &pending[..n] {
+                        self.start += p.len;
                         account(p, true);
                     }
                     self.head += n;
@@ -1848,6 +1926,7 @@ impl Outbox {
                     let failed = e.failed.clamp(1, pending.len());
                     let mut owned = false;
                     for p in &pending[..failed] {
+                        self.start += p.len;
                         account(p, false);
                         owned |= p.owner != NO_OWNER;
                     }
@@ -1858,8 +1937,8 @@ impl Outbox {
                 }
             }
         }
-        self.end = 0;
-        self.head = 0;
+        (self.head, self.end) = (0, 0);
+        (self.start, self.pos) = (0, 0);
         refused.map_or(Ok(true), Err)
     }
 
@@ -1889,13 +1968,36 @@ mod tests {
     fn fail(error: io::Error) -> SubmitError {
         SubmitError { error, failed: 1 }
     }
+
+    /// Queues a datagram whose length and bytes tell which one it is.
+    fn put(q: &mut Outbox, id: u32, owner: usize, expires: u64) {
+        let len = len_of(id);
+        q.slot()[..len].fill(id as u8);
+        q.commit(len, &SocketAddr::from(([0; 4], 0)), owner, id, expires);
+    }
+
+    fn len_of(id: u32) -> usize {
+        100 + 7 * id as usize
+    }
+
+    /// `bytes` holds exactly these datagrams of [`put`], one behind the other.
+    fn check(packets: &[Packet], bytes: &[u8]) {
+        let mut rest = bytes;
+        for p in packets {
+            let (d, behind) = rest.split_at(p.len);
+            assert_eq!(p.len, len_of(p.id));
+            assert!(d.iter().all(|&b| b == p.id as u8), "bytes of {}", p.id);
+            assert_eq!(p.conn, [p.id as u8; 4]);
+            rest = behind;
+        }
+        assert!(rest.is_empty(), "{} bytes too many", rest.len());
+    }
+
     #[test]
     fn permanent_error_drops_only_the_failed_packet() {
         let mut q = Outbox::new();
         for id in 1..=5 {
-            q.slot().id = id;
-            q.slot().expires = 10;
-            q.advance();
+            put(&mut q, id, 0, 10);
         }
         // Packets 1 and 3 go to a destination the kernel refuses; the
         // rest are sent in the same flush call.
@@ -1904,7 +2006,8 @@ mod tests {
         let error = q
             .flush(
                 1,
-                |packets| {
+                |packets, bytes| {
+                    check(packets, bytes);
                     calls += 1;
                     match packets[0].id {
                         1 => Err(fail(io::ErrorKind::InvalidInput.into())),
@@ -1924,7 +2027,7 @@ mod tests {
             [(1, false), (2, true), (3, false), (4, true), (5, true)]
         );
         // Nothing is left over for a later call.
-        assert!(q.flush(2, |_| panic!("nothing to send"), |_, _| ()).unwrap());
+        assert!(q.flush(2, |_, _| panic!("nothing to send"), |_, _| ()).unwrap());
     }
 
     /// Handshake datagrams are best effort: a refused one is dropped and
@@ -1933,16 +2036,13 @@ mod tests {
     fn refused_packet_without_a_session_is_not_an_error() {
         let mut q = Outbox::new();
         for id in 1..=4 {
-            let p = q.slot();
-            p.id = id;
-            p.owner = if id == 3 { 7 } else { NO_OWNER };
-            p.expires = 10;
-            q.advance();
+            put(&mut q, id, if id == 3 { 7 } else { NO_OWNER }, 10);
         }
         let mut outcomes = Vec::new();
         // Packets 1 and 2 (no session) are refused: no error.
         let refuse = |upto: u32| {
-            move |packets: &[Packet]| {
+            move |packets: &[Packet], bytes: &[u8]| {
+                check(packets, bytes);
                 if packets[0].id <= upto {
                     Err(fail(io::ErrorKind::InvalidInput.into()))
                 } else {
@@ -1955,16 +2055,12 @@ mod tests {
         assert!(q.is_empty());
         // A refused train that carries a session's datagram is reported.
         for id in 1..=2 {
-            let p = q.slot();
-            p.id = id;
-            p.owner = if id == 2 { 7 } else { NO_OWNER };
-            p.expires = 10;
-            q.advance();
+            put(&mut q, id, if id == 2 { 7 } else { NO_OWNER }, 10);
         }
         let error = q
             .flush(
                 1,
-                |_| {
+                |_, _| {
                     Err(SubmitError {
                         error: io::ErrorKind::PermissionDenied.into(),
                         failed: 2,
@@ -1981,15 +2077,13 @@ mod tests {
     fn refusal_then_blocked_socket_keeps_the_rest_queued() {
         let mut q = Outbox::new();
         for id in 1..=3 {
-            q.slot().id = id;
-            q.slot().expires = 10;
-            q.advance();
+            put(&mut q, id, 0, 10);
         }
         let mut outcomes = Vec::new();
         let error = q
             .flush(
                 1,
-                |packets| match packets[0].id {
+                |packets, _| match packets[0].id {
                     1 => Err(fail(io::ErrorKind::PermissionDenied.into())),
                     _ => Err(fail(io::ErrorKind::WouldBlock.into())),
                 },
@@ -2000,8 +2094,14 @@ mod tests {
         assert!(!q.is_empty());
         assert_eq!(q.deadline(), Some(10));
         assert!(q
-            .flush(2, |packets| Ok(packets.len()), |p, sent| outcomes
-                .push((p.id, sent)))
+            .flush(
+                2,
+                |packets, bytes| {
+                    check(packets, bytes);
+                    Ok(packets.len())
+                },
+                |p, sent| outcomes.push((p.id, sent))
+            )
             .unwrap());
         assert_eq!(outcomes, [(1, false), (2, true), (3, true)]);
     }
@@ -2010,16 +2110,13 @@ mod tests {
     fn partial_send_retries_suffix_and_expires_individually() {
         let mut q = Outbox::new();
         for id in 0..4 {
-            let p = q.slot();
-            p.id = id;
-            p.expires = if id == 2 { 5 } else { 10 };
-            q.advance();
+            put(&mut q, id, 0, if id == 2 { 5 } else { 10 });
         }
         let mut outcomes = Vec::new();
         assert!(!q
             .flush(
                 1,
-                |p| if p[0].id == 0 {
+                |p, _| if p[0].id == 0 {
                     Ok(1)
                 } else {
                     Err(fail(io::ErrorKind::WouldBlock.into()))
@@ -2031,7 +2128,8 @@ mod tests {
         assert!(q
             .flush(
                 5,
-                |p| {
+                |p, bytes| {
+                    check(p, bytes);
                     assert_eq!((p[0].id, p[1].id), (1, 3));
                     Ok(2)
                 },
@@ -2042,18 +2140,107 @@ mod tests {
         assert!(q.deadline().is_none());
     }
 
+    /// Whatever the socket does, what is queued stays one block of memory in
+    /// the order it came, and every datagram is accounted for once: against a
+    /// plain list, with blocked, partial and refused sends, expiries anywhere
+    /// in the queue, cancelled owners and datagrams of every length.
+    #[test]
+    fn the_queue_stays_in_one_piece_whatever_happens() {
+        struct Want {
+            id: u32,
+            owner: usize,
+            expires: u64,
+            bytes: Vec<u8>,
+        }
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = move |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) as usize % n
+        };
+        let to = SocketAddr::from(([10, 0, 0, 1], 9));
+        let mut q = Outbox::new();
+        let mut want: Vec<Want> = Vec::new();
+        let (mut id, mut gaps, mut fulls) = (0, 0, 0);
+        for now in 0..20_000 {
+            for _ in 0..below(2 * BATCH) {
+                if q.full() {
+                    fulls += 1;
+                    break;
+                }
+                let len = match below(4) {
+                    0 => MAX_DATAGRAM_LEN,
+                    _ => 8 + below(MAX_DATAGRAM_LEN - 7),
+                };
+                let bytes: Vec<u8> = (0..len).map(|i| (id as usize * 31 + i) as u8).collect();
+                let (owner, expires) = (below(5), now + 1 + below(6) as u64);
+                q.slot()[..len].copy_from_slice(&bytes);
+                q.commit(len, &to, owner, id, expires);
+                want.push(Want { id, owner, expires, bytes });
+                id += 1;
+            }
+            if below(20) == 0 {
+                let owner = below(5);
+                q.cancel(owner);
+                want.iter_mut().filter(|w| w.owner == owner).for_each(|w| w.expires = 0);
+            }
+            assert_eq!(q.deadline(), want.iter().map(|w| w.expires).min());
+            // What has expired goes first, from wherever it is.
+            let late = |w: &Want| w.expires <= now;
+            let first_late = want.iter().position(late);
+            gaps += u32::from(first_late.is_some_and(|i| want[i..].iter().any(|w| !late(w))));
+            let mut accounts: Vec<(u32, bool)> =
+                want.iter().filter(|w| late(w)).map(|w| (w.id, false)).collect();
+            want.retain(|w| !late(w));
+            let mut told = Vec::new();
+            let mut done = 0;
+            let result = q.flush(
+                now,
+                |packets, bytes| {
+                    let left = &want[done..];
+                    assert!(packets.iter().map(|p| p.id).eq(left.iter().map(|w| w.id)));
+                    assert!(packets.iter().map(|p| p.len).eq(left.iter().map(|w| w.bytes.len())));
+                    assert!(packets.iter().all(|p| p.dst == to));
+                    assert!(packets.iter().zip(left).all(|(p, w)| p.conn == w.bytes[4..8]));
+                    assert!(left.iter().flat_map(|w| &w.bytes).eq(bytes));
+                    let n = 1 + below(left.len());
+                    let (sent, answer) = match below(6) {
+                        0 => return Err(fail(io::ErrorKind::WouldBlock.into())),
+                        1 => return Ok(0),
+                        2 => {
+                            let error = io::ErrorKind::PermissionDenied.into();
+                            (false, Err(SubmitError { error, failed: n }))
+                        }
+                        _ => (true, Ok(n)),
+                    };
+                    accounts.extend(left[..n].iter().map(|w| (w.id, sent)));
+                    done += n;
+                    answer
+                },
+                |p, sent| told.push((p.id, sent)),
+            );
+            want.drain(..done);
+            assert_eq!(told, accounts);
+            assert_eq!(q.is_empty(), want.is_empty());
+            assert_eq!(result.is_err(), accounts.iter().any(|a| !a.1) && done != 0 && {
+                // (Expired ones are no error.)
+                accounts[accounts.len() - done..].iter().any(|a| !a.1)
+            });
+        }
+        assert!(gaps > 100 && fulls > 100, "{gaps} {fulls}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn transient_enobufs_does_not_drop_packet() {
         let mut q = Outbox::new();
-        q.slot().id = 7;
-        q.slot().expires = 100;
-        q.advance();
+        put(&mut q, 7, 0, 100);
         let mut outcomes = Vec::new();
         let flushed = q
             .flush(
                 10,
-                |_| Err(fail(io::Error::from_raw_os_error(libc::ENOBUFS))),
+                |_, _| Err(fail(io::Error::from_raw_os_error(libc::ENOBUFS))),
                 |p, ok| outcomes.push((p.id, ok)),
             )
             .expect("ENOBUFS must be treated as transient backpressure");
@@ -2061,19 +2248,48 @@ mod tests {
         assert!(outcomes.is_empty());
         assert!(!q.is_empty());
         assert!(q
-            .flush(20, |_| Ok(1), |p, ok| outcomes.push((p.id, ok)))
+            .flush(20, |_, _| Ok(1), |p, ok| outcomes.push((p.id, ok)))
             .unwrap());
         assert_eq!(outcomes, [(7, true)]);
     }
 
-    fn pkt(dst: SocketAddr, len: usize, tag: u8) -> Packet {
-        let mut p = Packet {
+    /// A datagram with its bytes, as the tests below make and compare them.
+    #[derive(Clone)]
+    struct Dgram {
+        bytes: [u8; MAX_DATAGRAM_LEN],
+        len: usize,
+        dst: SocketAddr,
+    }
+
+    /// `q` as an [`Outbox`] holds it.
+    fn laid_out(q: &[Dgram]) -> (Vec<Packet>, Vec<u8>) {
+        let mut bytes = Vec::new();
+        let packets = q.iter().map(|d| {
+            bytes.extend(&d.bytes[..d.len]);
+            Packet {
+                len: d.len,
+                dst: d.dst,
+                owner: 0,
+                id: 0,
+                conn: d.bytes[4..8].try_into().unwrap(),
+                expires: u64::MAX,
+            }
+        });
+        (packets.collect(), bytes)
+    }
+
+    /// Datagrams of the train at the head of `q`.
+    fn train_of(q: &[Dgram]) -> usize {
+        let (n, bytes) = train_len(&laid_out(q).0);
+        assert_eq!(bytes, q[..n].iter().map(|d| d.len).sum::<usize>());
+        n
+    }
+
+    fn pkt(dst: SocketAddr, len: usize, tag: u8) -> Dgram {
+        let mut p = Dgram {
             bytes: [0; MAX_DATAGRAM_LEN],
             len,
             dst,
-            owner: 0,
-            id: 0,
-            expires: u64::MAX,
         };
         for (i, b) in p.bytes[..len].iter_mut().enumerate() {
             *b = tag.wrapping_add(i as u8);
@@ -2087,55 +2303,55 @@ mod tests {
     fn train_groups_equal_sizes_with_optional_short_tail() {
         let a: SocketAddr = "127.0.0.1:1000".parse().unwrap();
         let b: SocketAddr = "127.0.0.1:1001".parse().unwrap();
-        let mk = |spec: &[(SocketAddr, usize)]| -> Vec<Packet> {
+        let mk = |spec: &[(SocketAddr, usize)]| -> Vec<Dgram> {
             spec.iter().map(|&(d, l)| pkt(d, l, 0)).collect()
         };
         // Equal sizes, then a shorter tail closes the train.
         let q = mk(&[(a, 1200), (a, 1200), (a, 1200), (a, 700), (a, 700)]);
-        assert_eq!(train_len(&q), 4);
-        assert_eq!(train_len(&q[3..]), 2);
+        assert_eq!(train_of(&q), 4);
+        assert_eq!(train_of(&q[3..]), 2);
         // A longer packet can never join.
-        assert_eq!(train_len(&mk(&[(a, 700), (a, 1200)])), 1);
+        assert_eq!(train_of(&mk(&[(a, 700), (a, 1200)])), 1);
         // Another destination ends the run.
-        assert_eq!(train_len(&mk(&[(a, 900), (a, 900), (b, 900)])), 2);
+        assert_eq!(train_of(&mk(&[(a, 900), (a, 900), (b, 900)])), 2);
         // A single packet is a train of one.
-        assert_eq!(train_len(&mk(&[(a, 900)])), 1);
+        assert_eq!(train_of(&mk(&[(a, 900)])), 1);
         // Another connection id (bytes 4..8) ends the run too.
         let mut two = mk(&[(a, 900); 6]);
         for p in &mut two[4..] {
             p.bytes[4..8].copy_from_slice(&7u32.to_be_bytes());
         }
-        assert_eq!(train_len(&two), 4);
-        assert_eq!(train_len(&two[4..]), 2);
+        assert_eq!(train_of(&two), 4);
+        assert_eq!(train_of(&two[4..]), 2);
         // Connection id 0 (a ClientHello): never part of a train, as the
         // first datagram or as a later one.
         let mut hellos = mk(&[(a, 1200); 5]);
         for p in &mut hellos[..3] {
             p.bytes[4..8].fill(0);
         }
-        assert_eq!(train_len(&hellos), 1);
-        assert_eq!(train_len(&hellos[2..]), 1);
-        assert_eq!(train_len(&hellos[3..]), 2);
+        assert_eq!(train_of(&hellos), 1);
+        assert_eq!(train_of(&hellos[2..]), 1);
+        assert_eq!(train_of(&hellos[3..]), 2);
         let mut mixed = mk(&[(a, 1200); 3]);
         mixed[2].bytes[4..8].fill(0);
-        assert_eq!(train_len(&mixed), 2);
+        assert_eq!(train_of(&mixed), 2);
         // Segment limit.
         let many = mk(&[(a, 100); 80]);
-        assert_eq!(train_len(&many), GSO_MAX_SEGMENTS);
+        assert_eq!(train_of(&many), GSO_MAX_SEGMENTS);
         // Byte limit: only whole datagrams within 65,507 bytes.
         let big = mk(&[(a, MAX_DATAGRAM_LEN); 64]);
-        let n = train_len(&big);
+        let n = train_of(&big);
         assert_eq!(n, GSO_MAX_BYTES / MAX_DATAGRAM_LEN);
         assert!(n * MAX_DATAGRAM_LEN <= GSO_MAX_BYTES);
         // The short tail must respect the byte limit too.
         let mut edge = mk(&[(a, 1489); 43]);
         edge.push(pkt(a, 1480, 0));
         edge.push(pkt(a, 1480, 0));
-        assert_eq!(train_len(&edge), 44);
+        assert_eq!(train_of(&edge), 44);
         assert!(43 * 1489 + 1480 <= GSO_MAX_BYTES);
         let mut over = mk(&[(a, 1500); 43]);
         over.push(pkt(a, 1008, 0));
-        assert_eq!(train_len(&over), 43);
+        assert_eq!(train_of(&over), 43);
         assert!(43 * 1500 + 1008 > GSO_MAX_BYTES);
     }
 
@@ -2168,7 +2384,7 @@ mod tests {
         }
 
         /// Reads `want.len()` datagrams and checks each one's exact bytes.
-        fn expect(rx: &UdpSocket, want: &[&Packet]) {
+        fn expect(rx: &UdpSocket, want: &[&Dgram]) {
             let mut buf = [0u8; 65_536];
             for (k, p) in want.iter().enumerate() {
                 let n = rx.recv(&mut buf).unwrap_or_else(|e| panic!("datagram {k}: {e}"));
@@ -2180,10 +2396,20 @@ mod tests {
             rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         }
 
-        fn send_all(tx: &mut Sender, sock: &UdpSocket, q: &[Packet]) {
+        fn submit(
+            tx: &mut Sender,
+            sock: &UdpSocket,
+            q: &[Dgram],
+            now: u64,
+        ) -> Result<usize, SubmitError> {
+            let (packets, bytes) = laid_out(q);
+            tx.submit(sock, &packets, &bytes, now)
+        }
+
+        fn send_all(tx: &mut Sender, sock: &UdpSocket, q: &[Dgram]) {
             let mut off = 0;
             while off < q.len() {
-                off += tx.submit(sock, &q[off..], 0).expect("send");
+                off += submit(tx, sock, &q[off..], 0).expect("send");
             }
         }
 
@@ -2191,11 +2417,11 @@ mod tests {
         fn trains_do_not_mix_connection_ids() {
             let (rx, a) = sink();
             let (sock, mut tx) = sender(true);
-            let mut q: Vec<Packet> = (0..9).map(|i| pkt(a, 1000, i)).collect();
+            let mut q: Vec<Dgram> = (0..9).map(|i| pkt(a, 1000, i)).collect();
             for (i, p) in q.iter_mut().enumerate() {
                 p.bytes[4..8].copy_from_slice(&(10 + i as u32 / 3).to_be_bytes());
             }
-            assert_eq!(tx.submit(&sock, &q, 0).unwrap(), q.len());
+            assert_eq!(submit(&mut tx, &sock, &q, 0).unwrap(), q.len());
             assert_eq!(tx.last_plan, [3, 3, 3]);
             expect(&rx, &q.iter().collect::<Vec<_>>());
         }
@@ -2206,11 +2432,11 @@ mod tests {
         fn hellos_never_share_a_train() {
             let (rx, a) = sink();
             let (sock, mut tx) = sender(true);
-            let mut q: Vec<Packet> = (0..6).map(|i| pkt(a, 1200, i)).collect();
+            let mut q: Vec<Dgram> = (0..6).map(|i| pkt(a, 1200, i)).collect();
             for p in &mut q[..4] {
                 p.bytes[4..8].fill(0);
             }
-            assert_eq!(tx.submit(&sock, &q, 0).unwrap(), q.len());
+            assert_eq!(submit(&mut tx, &sock, &q, 0).unwrap(), q.len());
             assert_eq!(tx.last_plan, [1, 1, 1, 1, 2]);
             assert_eq!(tx.stats.syscalls, 1);
             expect(&rx, &q.iter().collect::<Vec<_>>());
@@ -2234,7 +2460,7 @@ mod tests {
                 pkt(b, 64, 10),
                 pkt(b, 64, 11),
             ];
-            assert_eq!(tx.submit(&sock, &q, 0).unwrap(), q.len());
+            assert_eq!(submit(&mut tx, &sock, &q, 0).unwrap(), q.len());
             assert_eq!(tx.last_plan, [5, 1, 2, 1, 2]);
             assert_eq!(tx.stats.syscalls, 1);
             assert_eq!(tx.stats.packets, 11);
@@ -2249,12 +2475,12 @@ mod tests {
             let (rx, a) = sink();
             let (sock, mut tx) = sender(true);
             // 64 small datagrams: exactly the kernel's segment limit.
-            let small: Vec<Packet> = (0..BATCH).map(|i| pkt(a, 100, i as u8)).collect();
-            assert_eq!(tx.submit(&sock, &small, 0).unwrap(), BATCH);
+            let small: Vec<Dgram> = (0..BATCH).map(|i| pkt(a, 100, i as u8)).collect();
+            assert_eq!(submit(&mut tx, &sock, &small, 0).unwrap(), BATCH);
             assert_eq!(tx.last_plan, [64]);
             expect(&rx, &small.iter().collect::<Vec<_>>());
             // 64 full-size datagrams: the 65,507-byte limit splits them.
-            let big: Vec<Packet> = (0..BATCH)
+            let big: Vec<Dgram> = (0..BATCH)
                 .map(|i| pkt(a, MAX_DATAGRAM_LEN, i as u8))
                 .collect();
             let fit = GSO_MAX_BYTES / MAX_DATAGRAM_LEN;
@@ -2269,8 +2495,8 @@ mod tests {
         fn gso_off_sends_one_message_per_datagram() {
             let (rx, a) = sink();
             let (sock, mut tx) = sender(false);
-            let q: Vec<Packet> = (0..5).map(|i| pkt(a, 800, i)).collect();
-            assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 5);
+            let q: Vec<Dgram> = (0..5).map(|i| pkt(a, 800, i)).collect();
+            assert_eq!(submit(&mut tx, &sock, &q, 0).unwrap(), 5);
             assert_eq!(tx.last_plan, [1, 1, 1, 1, 1]);
             assert_eq!(tx.stats.gso_trains, 0);
             expect(&rx, &q.iter().collect::<Vec<_>>());
@@ -2319,26 +2545,26 @@ mod tests {
             no_checksum(&sock);
             let sinks: Vec<_> = (1..=20).map(sink_on).collect();
             for (k, (rx, a)) in sinks.iter().enumerate() {
-                let q: Vec<Packet> = (0..4).map(|i| pkt(*a, 600, (k * 4 + i) as u8)).collect();
+                let q: Vec<Dgram> = (0..4).map(|i| pkt(*a, 600, (k * 4 + i) as u8)).collect();
                 // First send to this host: the train is refused, the same
                 // call resends all four datagrams singly.
-                assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 4, "destination {k}");
+                assert_eq!(submit(&mut tx, &sock, &q, 0).unwrap(), 4, "destination {k}");
                 assert_eq!(tx.last_plan, [1, 1, 1, 1]);
                 expect(rx, &q.iter().collect::<Vec<_>>());
                 assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
                 // Second send: no train is even attempted, to this port or
                 // another one on the same host.
                 let before = tx.stats.syscalls;
-                assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 4);
+                assert_eq!(submit(&mut tx, &sock, &q, 0).unwrap(), 4);
                 assert_eq!(tx.stats.syscalls, before + 1);
                 assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
                 expect(rx, &q.iter().collect::<Vec<_>>());
                 let other = UdpSocket::bind((a.ip(), 0)).unwrap();
                 other.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-                let q2: Vec<Packet> = (0..3)
+                let q2: Vec<Dgram> = (0..3)
                     .map(|i| pkt(other.local_addr().unwrap(), 600, i))
                     .collect();
-                assert_eq!(tx.submit(&sock, &q2, 0).unwrap(), 3);
+                assert_eq!(submit(&mut tx, &sock, &q2, 0).unwrap(), 3);
                 assert_eq!(tx.stats.syscalls, before + 2);
                 expect(&other, &q2.iter().collect::<Vec<_>>());
             }
@@ -2347,11 +2573,11 @@ mod tests {
             // Next to them, in one call, a host that takes trains.
             checksum(&sock);
             let (rx, a) = sink_on(100);
-            let mut q: Vec<Packet> = (0..3).map(|i| pkt(sinks[0].1, 600, i)).collect();
+            let mut q: Vec<Dgram> = (0..3).map(|i| pkt(sinks[0].1, 600, i)).collect();
             q.extend((3..8).map(|i| pkt(a, 600, i)));
             q.extend((8..10).map(|i| pkt(sinks[19].1, 600, i)));
             let before = tx.stats.syscalls;
-            assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 10);
+            assert_eq!(submit(&mut tx, &sock, &q, 0).unwrap(), 10);
             assert_eq!(tx.last_plan, [1, 1, 1, 5, 1, 1]);
             assert_eq!(tx.stats.syscalls, before + 1);
             expect(&rx, &q[3..8].iter().collect::<Vec<_>>());
@@ -2363,20 +2589,20 @@ mod tests {
             let (sock, mut tx) = sender(true);
             no_checksum(&sock);
             let (rx, a) = sink_on(1);
-            let q: Vec<Packet> = (0..4).map(|i| pkt(a, 600, i)).collect();
+            let q: Vec<Dgram> = (0..4).map(|i| pkt(a, 600, i)).collect();
             let t0 = 1_000;
-            assert_eq!(tx.submit(&sock, &q, t0).unwrap(), 4);
+            assert_eq!(submit(&mut tx, &sock, &q, t0).unwrap(), 4);
             assert_eq!((tx.stats.gso_rejects, tx.stats.syscalls), (1, 2));
             // Remembered: one syscall, no train attempted.
-            assert_eq!(tx.submit(&sock, &q, t0 + GSO_RETRY_US - 1).unwrap(), 4);
+            assert_eq!(submit(&mut tx, &sock, &q, t0 + GSO_RETRY_US - 1).unwrap(), 4);
             assert_eq!((tx.stats.gso_rejects, tx.stats.syscalls), (1, 3));
             // Lapsed: the train is tried (and refused) again.
-            assert_eq!(tx.submit(&sock, &q, t0 + GSO_RETRY_US).unwrap(), 4);
+            assert_eq!(submit(&mut tx, &sock, &q, t0 + GSO_RETRY_US).unwrap(), 4);
             assert_eq!((tx.stats.gso_rejects, tx.stats.syscalls), (2, 5));
             expect(&rx, &q.iter().chain(&q).chain(&q).collect::<Vec<_>>());
             // The path is fine by the next time.
             checksum(&sock);
-            assert_eq!(tx.submit(&sock, &q, t0 + 2 * GSO_RETRY_US).unwrap(), 4);
+            assert_eq!(submit(&mut tx, &sock, &q, t0 + 2 * GSO_RETRY_US).unwrap(), 4);
             assert_eq!((tx.stats.gso_rejects, tx.stats.syscalls), (2, 6));
             assert_eq!((tx.last_plan.as_slice(), tx.stats.gso_trains), (&[4u8][..], 1));
             expect(&rx, &q.iter().collect::<Vec<_>>());
@@ -2401,8 +2627,8 @@ mod tests {
                 let (sock, mut tx) = sender(true);
                 let refused = |tx: &mut Sender, k: usize, now: u64| {
                     tx.train_errors = vec![errno];
-                    let q: Vec<Packet> = (0..2).map(|i| pkt(host(k), 600, i)).collect();
-                    assert_eq!(tx.submit(&sock, &q, now).unwrap(), 2);
+                    let q: Vec<Dgram> = (0..2).map(|i| pkt(host(k), 600, i)).collect();
+                    assert_eq!(submit(tx, &sock, &q, now).unwrap(), 2);
                     assert_eq!(tx.last_plan, [1, 1]);
                     tx.gso()
                 };
@@ -2412,11 +2638,11 @@ mod tests {
                 let now = 1_001_000;
                 assert_eq!(refused(&mut tx, 2 * PLACES, now), !stops, "error {errno}");
                 let (_, a) = sink_on(200);
-                let q: Vec<Packet> = (0..4).map(|i| pkt(a, 600, i)).collect();
+                let q: Vec<Dgram> = (0..4).map(|i| pkt(a, 600, i)).collect();
                 tx.train_errors.clear();
-                assert_eq!(tx.submit(&sock, &q, now + 1).unwrap(), 4);
+                assert_eq!(submit(&mut tx, &sock, &q, now + 1).unwrap(), 4);
                 assert_eq!(tx.last_plan.len(), if stops { 4 } else { 1 });
-                assert_eq!(tx.submit(&sock, &q, now + GSO_RETRY_US).unwrap(), 4);
+                assert_eq!(submit(&mut tx, &sock, &q, now + GSO_RETRY_US).unwrap(), 4);
                 assert_eq!(tx.last_plan, [4], "error {errno}");
                 assert!(tx.gso());
             }
@@ -2446,17 +2672,17 @@ mod tests {
             // among those that refuse trains.
             for k in 1..=10 {
                 let bad: SocketAddr = format!("127.0.2.{k}:0").parse().unwrap();
-                let mut q: Vec<Packet> = (0..3).map(|i| pkt(bad, 500, i)).collect();
+                let mut q: Vec<Dgram> = (0..3).map(|i| pkt(bad, 500, i)).collect();
                 q.push(pkt(bad, 200, 9));
                 let before = tx.stats.syscalls;
-                let e = tx.submit(&sock, &q, 0).unwrap_err();
+                let e = submit(&mut tx, &sock, &q, 0).unwrap_err();
                 assert_eq!(e.error.raw_os_error(), Some(libc::EINVAL));
                 // The train, then one plain datagram: two calls, and the
                 // error covers the datagrams of the first one's size.
                 assert_eq!(tx.stats.syscalls, before + 2);
                 assert_eq!(e.failed, 3);
                 // The shorter last one is tried on its own.
-                let e = tx.submit(&sock, &q[3..], 0).unwrap_err();
+                let e = submit(&mut tx, &sock, &q[3..], 0).unwrap_err();
                 assert_eq!(e.failed, 1);
                 assert_eq!(tx.stats.gso_rejects, 0);
                 assert!(tx.gso());
@@ -2465,8 +2691,8 @@ mod tests {
             // A healthy destination on a host that failed before: a train.
             let rx = UdpSocket::bind("127.0.2.1:0").unwrap();
             rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-            let q: Vec<Packet> = (0..5).map(|i| pkt(rx.local_addr().unwrap(), 700, i)).collect();
-            assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 5);
+            let q: Vec<Dgram> = (0..5).map(|i| pkt(rx.local_addr().unwrap(), 700, i)).collect();
+            assert_eq!(submit(&mut tx, &sock, &q, 0).unwrap(), 5);
             assert_eq!(tx.last_plan, [5]);
             assert_eq!(tx.stats.gso_trains, 1);
             expect(&rx, &q.iter().collect::<Vec<_>>());

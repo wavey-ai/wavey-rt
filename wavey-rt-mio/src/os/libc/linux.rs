@@ -3,8 +3,8 @@
 //! The message structs (`msghdr`, `cmsghdr`) are laid out as the kernel reads
 //! them. glibc and bionic declare them the same way; musl declares the
 //! lengths in them shorter, with padding, and copies each message to clear
-//! it. [`sendmmsg`] and [`recvmmsg`] therefore go straight to the kernel on
-//! musl, where the C library would send a batch message by message.
+//! it. [`sendmsg`], [`sendmmsg`] and [`recvmmsg`] therefore go straight to the
+//! kernel on musl, where the C library would send a batch message by message.
 
 use super::*;
 
@@ -285,12 +285,32 @@ pub const SYS_MMSG: (c_long, c_long) = if cfg!(target_arch = "x86_64") {
     (243, 269)
 };
 
+#[cfg(any(target_env = "musl", target_env = "ohos"))]
+pub const SYS_sendmsg: c_long = if cfg!(target_arch = "x86_64") {
+    46
+} else if cfg!(target_arch = "powerpc64") {
+    341
+} else if cfg!(any(target_arch = "mips64", target_arch = "mips64r6")) {
+    5045
+} else {
+    211
+};
+
 // ---- functions -----------------------------------------------------------
 extern "C" {
     pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
     /// `addr` leads to a `sockaddr_in` or `sockaddr_in6` of `len` bytes.
     pub fn bind(socket: c_int, addr: *const c_void, len: socklen_t) -> c_int;
     pub fn recv(socket: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+    /// `addr` leads to a socket address of `addr_len` bytes.
+    pub fn sendto(
+        socket: c_int,
+        buf: *const c_void,
+        len: usize,
+        flags: c_int,
+        addr: *const c_void,
+        addr_len: socklen_t,
+    ) -> isize;
     pub fn close(fd: c_int) -> c_int;
     pub fn write(fd: c_int, buf: *const c_void, len: usize) -> isize;
     pub fn eventfd(value: c_uint, flags: c_int) -> c_int;
@@ -346,6 +366,7 @@ extern "C" {
         timeout: *mut timespec,
     ) -> c_int;
     pub fn sendmmsg(socket: c_int, msgs: *mut mmsghdr, count: c_uint, flags: c_int) -> c_int;
+    pub fn sendmsg(socket: c_int, msg: *const msghdr, flags: c_int) -> isize;
 }
 
 /// # Safety
@@ -370,6 +391,15 @@ pub unsafe fn recvmmsg(
 pub unsafe fn sendmmsg(socket: c_int, msgs: *mut mmsghdr, count: c_uint, flags: c_int) -> c_int {
     // SAFETY: the caller's; the kernel reads the structs as declared here.
     unsafe { syscall(SYS_MMSG.1, socket, msgs, count, flags) as c_int }
+}
+
+/// # Safety
+/// As in C.
+#[cfg(any(target_env = "musl", target_env = "ohos"))]
+#[inline]
+pub unsafe fn sendmsg(socket: c_int, msg: *const msghdr, flags: c_int) -> isize {
+    // SAFETY: the caller's; the kernel reads the structs as declared here.
+    unsafe { syscall(SYS_sendmsg, socket, msg, flags) as isize }
 }
 
 // ---- control messages (macros in C) --------------------------------------

@@ -1030,16 +1030,12 @@ impl Engine {
         }
         let e = &mut self.slots[idx];
         let s = e.session.as_mut().unwrap();
-        let p = self.outbox.slot();
-        let Some((path, n)) = s.poll_transmit(now, &mut p.bytes) else {
+        let Some((path, n)) = s.poll_transmit(now, self.outbox.slot()) else {
             return Ok(None);
         };
-        p.len = n;
-        p.dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
-        p.owner = idx;
-        p.id = e.local_id;
-        p.expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
-        self.outbox.advance();
+        let expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+        let dst = destination(s, path, &e.peer);
+        self.outbox.commit(n, dst, idx, e.local_id, expires);
         Ok(Some(n))
     }
 
