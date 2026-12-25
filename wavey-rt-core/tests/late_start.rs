@@ -116,39 +116,110 @@ impl Before {
     }
 }
 
-/// Over a thousand streams, quiet and jittery: during the warm-up no frame is
-/// played later than before, nor more than half a millisecond before the
-/// fastest frame so far, and the warm-up ends where it did or earlier.
-#[test]
-fn nothing_plays_later_than_it_did() {
+/// A frame on both clocks: how long it took, and when it plays after its
+/// sending (less the latency) by this clock and by the one before.
+struct Frame {
+    took: i64,
+    plays: i64,
+    played: i64,
+}
+
+fn both(frames: i64, mut took: impl FnMut(i64) -> i64) -> Vec<Frame> {
+    let (mut new, mut old) = (PlayoutClock::new(LATENCY), Before::default());
+    let mut one = |i| {
+        let (ts, took) = (i * FRAME as i64, took(i));
+        new.observe((ts + took) as u64, ts as u32);
+        old.observe(ts + took, ts);
+        Frame {
+            took,
+            plays: new.delivery_time_us(ts as u32) - ts - LATENCY as i64,
+            played: old.base + old.drift,
+        }
+    };
+    (0..frames).map(&mut one).collect()
+}
+
+/// Numbers from 0 to `n`, spread evenly or as a bell.
+fn random() -> impl FnMut(i64, bool) -> i64 {
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
-    let mut rnd = move |n: i64| {
+    let mut even = move |n: i64| {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         (x >> 1) as i64 % n
     };
+    move |n, bell| match bell {
+        false => even(n),
+        true => (0..6).map(|_| even(n)).sum::<i64>() / 6,
+    }
+}
+
+/// Over a thousand streams, quiet and jittery: no frame is played later than
+/// before, nor, in the warm-up, more than half a millisecond before the
+/// fastest frame so far.
+#[test]
+fn nothing_plays_later_than_it_did() {
+    let mut rnd = random();
     let mut earlier = 0;
-    for run in 0..1_000 {
+    for run in 0..1_200 {
         let spread = [20, 200, 450, 900, 3_000, 12_000][run % 6];
         let first = [0, 300, 1_500, 9_000][run / 6 % 4];
-        let (mut new, mut old) = (PlayoutClock::new(LATENCY), Before::default());
+        let bell = run / 24 % 2 == 1;
+        let late = |i| if i == 0 { first } else { 0 };
         let mut fastest = i64::MAX;
-        for i in 0..16 {
-            let ts = i * FRAME as i64;
-            let took = OWD + rnd(spread) + if i == 0 { first } else { 0 };
-            fastest = fastest.min(took);
-            new.observe((ts + took) as u64, ts as u32);
-            old.observe(ts + took, ts);
-            let plays = new.delivery_time_us(ts as u32) - ts - LATENCY as i64;
-            let played = old.base + old.drift;
-            assert!(plays <= played, "run {run}, frame {i}: {plays} > {played}");
-            assert!(
-                plays >= fastest.min(played),
-                "run {run}, frame {i}: {plays}"
-            );
-            earlier += i32::from(plays < played);
+        for (i, f) in both(480, |i| OWD + rnd(spread, bell) + late(i))
+            .iter()
+            .enumerate()
+        {
+            let what = format!("run {run}, frame {i}: {} {}", f.plays, f.played);
+            assert!(f.plays <= f.played, "{what}");
+            fastest = fastest.min(f.took);
+            assert!(i >= 16 || f.plays >= fastest.min(f.played), "{what}");
+            earlier += u32::from(f.plays < f.played);
         }
     }
-    assert!(earlier > 1_000, "{earlier}");
+    assert!(earlier > 100_000, "{earlier}");
+}
+
+/// With 2 to 9 ms of jitter the lead of the first frames proves too long. It
+/// is given back as the drift is followed, a little every second: playout never
+/// jumps later while there is a lead. (A stream without one is played as
+/// before, and that clock did jump, once at the end of the warm-up, if the
+/// first frame was a fast one.)
+#[test]
+fn a_lead_is_given_back_slowly() {
+    const JUMP: i64 = 400;
+    let mut rnd = random();
+    for spread in [2_100, 2_500, 3_000, 4_000, 5_000, 6_000, 9_000] {
+        for bell in [false, true] {
+            let (mut before, mut now, mut both_ways) = (0, 0, 0);
+            for run in 0..500 {
+                let s = both(1_440, |_| OWD + rnd(spread, bell));
+                let (mut later, mut earlier, mut was) = (false, false, false);
+                for (a, b) in s.iter().zip(&s[1..]) {
+                    let (step, old) = (b.plays - a.plays, b.played - a.played);
+                    let what = format!("{spread} {bell} run {run}: {step} us, before {old}");
+                    if a.plays < a.played {
+                        assert!(step <= 250, "{what}");
+                    } else {
+                        assert!(step <= old.max(0), "{what}");
+                    }
+                    later |= step > JUMP;
+                    earlier |= step < -JUMP;
+                    was |= old > JUMP;
+                }
+                before += u32::from(was);
+                now += u32::from(later);
+                both_ways += u32::from(later && earlier);
+                // A minute later there is no lead left worth the name.
+                let end = s.last().unwrap();
+                assert!(end.played - end.plays < 20, "{spread} {bell} run {run}");
+            }
+            println!("{spread} us, bell {bell}: {now} of 500 streams jump, before {before}");
+            assert!(
+                now <= before && both_ways == 0,
+                "{now} {before} {both_ways}"
+            );
+        }
+    }
 }

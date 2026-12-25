@@ -147,10 +147,10 @@ pub struct PlayoutClock {
     /// Number of initial `frag_idx == 0` warmup observations used to lock
     /// `base_offset` to the exact symmetric mean OWD (0 serialization bias).
     warmup_samples: u8,
-    /// What the frame starts of the warm-up so far say the first one was late
-    /// by (µs, never positive, above -50,000). Folded into `base_offset` by
-    /// the last one.
-    advance_us: i32,
+    /// How much earlier than `base_offset + drift_us` the stream plays (µs,
+    /// never positive): the lead that `late_start_us` found in the warm-up,
+    /// less what the drift tracking has made up or taken back since.
+    ahead_us: i32,
     /// Current 1-second crystal drift sampling window.
     bucket_start_us: u64,
     bucket_min_delta: i64,
@@ -169,7 +169,7 @@ impl PlayoutClock {
             base_offset: 0,
             drift_us: 0,
             warmup_samples: 0,
-            advance_us: 0,
+            ahead_us: 0,
             bucket_start_us: 0,
             bucket_min_delta: i64::MAX,
             bucket_max_delta: i64::MIN,
@@ -255,27 +255,34 @@ impl PlayoutClock {
             }
             self.bucket_sum_delta = self.bucket_sum_delta.saturating_add(delta);
             self.warmup_samples += 1;
-            let advance = self.late_start_us();
-            self.advance_us = advance as i32;
+            // A lead once taken is kept: with jitter it proves too long, but
+            // to take it back at once would play the next frame that much
+            // later than its turn.
+            let mut ahead = i64::from(self.ahead_us).min(self.late_start_us());
             if self.warmup_samples == 16 {
-                if advance < 0 {
-                    self.base_offset += advance;
-                } else if self.bucket_min_delta < -500 || self.bucket_min_delta > 1_000 {
+                if self.bucket_min_delta < -500 || self.bucket_min_delta > 1_000 {
                     // Either symmetric ±jitter (any sample #0 outlier, early or
                     // late) or a draining startup queue spike: the arithmetic
                     // mean of all 16 `frag_idx == 0` arrivals is unbiased under
                     // jitter and removes 15/16 of any single-frame startup
                     // spike, while clean links & one-sided VBR pacer queuing
                     // (which return to `delta == 0` -> `min == 0`) stay at exact OWD.
-                    self.base_offset += self.bucket_sum_delta / 16;
+                    let shift = self.bucket_sum_delta / 16;
+                    self.base_offset += shift;
+                    // The baseline moves, not the frames: a stream with a
+                    // lead goes on from where it plays, unless the mean is
+                    // earlier still.
+                    if ahead < 0 {
+                        ahead = (ahead - shift).min(0);
+                    }
                 }
-                self.advance_us = 0;
                 self.bucket_start_us = local_us;
                 self.bucket_min_delta = i64::MAX;
                 self.bucket_max_delta = i64::MIN;
                 self.bucket_sum_delta = 0;
                 self.bucket_samples = 0;
             }
+            self.ahead_us = ahead as i32;
             return;
         }
         // Reject wild outliers (> 500 ms jump).
@@ -301,8 +308,13 @@ impl PlayoutClock {
                 } else {
                     self.bucket_min_delta
                 };
-                let step = (err / 8).clamp(-250, 250);
+                let toward = |err: i64| (err / 8).clamp(-250, 250);
+                let step = toward(err);
                 self.drift_us += step;
+                // The lead heads for the same place by the same steps, so it
+                // ends there with the baseline and never plays later.
+                let ahead = i64::from(self.ahead_us);
+                self.ahead_us = (ahead + toward(err - ahead) - step).min(0) as i32;
             }
             self.bucket_start_us = local_us;
             self.bucket_min_delta = i64::MAX;
@@ -328,10 +340,12 @@ impl PlayoutClock {
     /// - to the smallest delay, if the later frame starts lie within
     ///   `JITTER_US` of each other (what the drift tracking calls jitter spans
     ///   more), but by no more than `CLEAN_US` until there are three of them;
-    /// - nowhere, if they do not: only the mean of all 16 tells then.
+    /// - no further, if they do not: only the mean of all 16 tells then.
     ///
     /// Never positive: a stream is not played later on the word of a few
-    /// frames.
+    /// frames. Nor earlier than before and then later again: `observe` keeps
+    /// the lead a stream has taken, and gives it back by at most 250 us a
+    /// second where the drift tracking settles later than that.
     fn late_start_us(&self) -> i64 {
         const CLEAN_US: i64 = 500;
         const JITTER_US: i64 = 2_000;
@@ -362,7 +376,7 @@ impl PlayoutClock {
                 self.wrap_high + ts32 as u64
             }
         };
-        let base = self.base_offset + i64::from(self.advance_us);
+        let base = self.base_offset + i64::from(self.ahead_us);
         ts64 as i64 + base + self.drift_us + self.latency_us as i64
     }
 
