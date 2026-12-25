@@ -19,28 +19,28 @@
 //! override; [`aead_kernel`] names the one in use.
 //!
 //! No C and no assembly is compiled into this crate or any of its
-//! dependencies; BLAKE3 is in-tree.
+//! dependencies; BLAKE3 is in-tree. Neither our AES-GCM kernels nor our BLAKE3
+//! have been audited: `docs/crypto-dependencies.md` in the repository says what
+//! has been, crate by crate.
 //!
 //! # Handshake primitives
 //!
-//! - **ML-KEM-768** (FIPS 203): `libcrux-ml-kem`, formally verified, with AVX2
-//!   (x86_64) and NEON (aarch64) code selected at run time. Key generation and
-//!   encapsulation randomness comes straight from the OS CSPRNG.
+//! - **ML-KEM-768** (FIPS 203): `libcrux-ml-kem`, with AVX2 (x86_64) and NEON
+//!   (aarch64) code selected at run time. Parts of its portable and AVX2 code are
+//!   formally verified, its NEON code is not, and it has not been audited. Key
+//!   generation and encapsulation randomness comes straight from the OS CSPRNG.
 //! - **X25519**: `x25519-dalek`.
 //!
 //! Both are byte-compatible with the previous `fips203` + `x25519-dalek`
 //! implementation and with the Blood port; the tests cross-check them.
 
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
-use fips205::slh_dsa_sha2_128s;
-use fips205::traits::{KeyGen as SlhKeyGen, SerDes as SlhSerDes, Signer as SlhSigner, Verifier as SlhVerifier};
 use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 mod aead;
 mod blake3;
+mod random;
 mod wipe;
 
 use wipe::wipe;
@@ -76,21 +76,6 @@ pub const MLKEM768_EK_LEN: usize = 1184;
 /// FIPS 203 ML-KEM-768 ciphertext length in bytes.
 pub const MLKEM768_CT_LEN: usize = 1088;
 
-/// FIPS 204 ML-DSA-65 verifying (public) key length in bytes.
-pub const MLDSA65_PK_LEN: usize = ml_dsa_65::PK_LEN;
-
-/// FIPS 204 ML-DSA-65 signature length in bytes.
-pub const MLDSA65_SIG_LEN: usize = ml_dsa_65::SIG_LEN;
-
-/// FIPS 205 SLH-DSA-SHA2-128s root CA public key length in bytes.
-pub const SLH128S_PK_LEN: usize = slh_dsa_sha2_128s::PK_LEN;
-
-/// FIPS 205 SLH-DSA-SHA2-128s signature length in bytes.
-pub const SLH128S_SIG_LEN: usize = slh_dsa_sha2_128s::SIG_LEN;
-
-const HANDSHAKE_SIG_CTX: &[u8] = b"wavey-rt-v1-handshake";
-const IDENTITY_CERT_CTX: &[u8] = b"wavey-rt-v1-identity-cert";
-
 /// The program's key-derivation contexts, one per use (computed at compile time).
 const SESSION_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 aes256 session key");
 const HYBRID_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 x25519+mlkem768 aes256");
@@ -119,7 +104,7 @@ impl std::fmt::Debug for CookieKey {
 impl CookieKey {
     pub fn random() -> Self {
         let mut secret = [0u8; 32];
-        getrandom::getrandom(&mut secret).expect("OS CSPRNG getrandom failed");
+        random::fill(&mut secret);
         Self { secret }
     }
 
@@ -213,13 +198,13 @@ use xdh_dalek as xdh;
 /// Fresh X25519 secret from the OS CSPRNG, with its public key.
 fn xdh_generate() -> (xdh::Secret, [u8; 32]) {
     let mut bytes = Zeroizing::new([0u8; 32]);
-    getrandom::getrandom(&mut bytes[..]).expect("OS CSPRNG getrandom failed");
+    random::fill(&mut bytes[..]);
     xdh::Secret::from_bytes(&bytes)
 }
 
-/// ML-KEM-768 (FIPS 203) on `libcrux-ml-kem`: formally verified, AVX2 on
-/// x86_64 and NEON on aarch64 chosen at run time by the crate, portable code
-/// otherwise. All randomness is passed in, so the same functions serve the
+/// ML-KEM-768 (FIPS 203) on `libcrux-ml-kem`: AVX2 on x86_64 and NEON on
+/// aarch64 chosen at run time by the crate, portable code otherwise. All
+/// randomness is passed in, so the same functions serve the
 /// OS-CSPRNG paths and the deterministic known-answer tests.
 mod kem {
     use super::{MLKEM768_CT_LEN, MLKEM768_EK_LEN};
@@ -244,7 +229,7 @@ mod kem {
     /// Fresh key pair from the OS CSPRNG.
     pub(super) fn generate() -> (DecapKey, [u8; MLKEM768_EK_LEN]) {
         let mut seed = Zeroizing::new([0u8; 64]);
-        getrandom::getrandom(&mut seed[..]).expect("OS CSPRNG getrandom failed");
+        super::random::fill(&mut seed[..]);
         generate_from_seed(&seed)
     }
 
@@ -269,7 +254,7 @@ mod kem {
         /// Encapsulates with fresh randomness from the OS CSPRNG.
         pub(super) fn encapsulate(&self) -> ([u8; MLKEM768_CT_LEN], Zeroizing<[u8; 32]>) {
             let mut m = Zeroizing::new([0u8; 32]);
-            getrandom::getrandom(&mut m[..]).expect("OS CSPRNG getrandom failed");
+            super::random::fill(&mut m[..]);
             self.encapsulate_with(&m)
         }
     }
@@ -419,25 +404,6 @@ impl HybridKeypair {
             psk,
             true,
         ))
-    }
-
-    /// Client-side completion of an ML-DSA-65 authenticated 1-RTT hybrid handshake.
-    /// Verifies `sig` against `expected_server_pk` over the canonical transcript BEFORE decapsulating.
-    pub fn decapsulate_authenticated(
-        &self,
-        expected_server_pk: &IdentityPublicKey,
-        server_x25519: &[u8; 32],
-        mlkem_ct: &[u8; MLKEM768_CT_LEN],
-        sig: &[u8; MLDSA65_SIG_LEN],
-        psk: Option<&[u8]>,
-    ) -> Option<SessionCrypto> {
-        let client_x = self.x25519_public_bytes();
-        let client_ek = self.mlkem_ek_bytes();
-        if !expected_server_pk.verify_handshake(&client_x, &client_ek, server_x25519, mlkem_ct, sig)
-        {
-            return None;
-        }
-        self.decapsulate(server_x25519, mlkem_ct, psk)
     }
 }
 
@@ -728,11 +694,11 @@ impl SessionCrypto {
     }
 }
 
-// ============================================================================
-// Layer 2: Post-Quantum Handshake Authentication (NIST FIPS 204 ML-DSA-65)
-// ============================================================================
-
-fn handshake_transcript(
+/// Digest of everything both ends sent in the hybrid handshake (BLAKE3 with a
+/// context of its own): what a long-term identity key signs to prove which server
+/// the client is talking to. The handshake of `wavey-rt-mio` does not use it;
+/// `wavey-rt-identity`, a crate of its own, signs it with ML-DSA-65.
+pub fn handshake_transcript(
     client_x25519: &[u8; 32],
     client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
     server_x25519: &[u8; 32],
@@ -746,275 +712,6 @@ fn handshake_transcript(
     let mut out = [0u8; 64];
     h.finalize_into(&mut out);
     out
-}
-
-/// Public NIST FIPS 204 ML-DSA-65 peer/server identity verifying key (`1,952` bytes).
-#[derive(Clone)]
-pub struct IdentityPublicKey {
-    pk: ml_dsa_65::PublicKey,
-    bytes: [u8; MLDSA65_PK_LEN],
-}
-
-impl std::fmt::Debug for IdentityPublicKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("IdentityPublicKey(ML-DSA-65)")
-    }
-}
-
-impl IdentityPublicKey {
-    pub fn from_bytes(bytes: [u8; MLDSA65_PK_LEN]) -> Option<Self> {
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(bytes).ok()?;
-        Some(Self { pk, bytes })
-    }
-
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8; MLDSA65_PK_LEN] {
-        &self.bytes
-    }
-
-    /// Verifies an ML-DSA-65 handshake signature over the canonical 1-RTT hybrid transcript.
-    pub fn verify_handshake(
-        &self,
-        client_x25519: &[u8; 32],
-        client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
-        server_x25519: &[u8; 32],
-        mlkem_ct: &[u8; MLKEM768_CT_LEN],
-        sig: &[u8; MLDSA65_SIG_LEN],
-    ) -> bool {
-        let transcript =
-            handshake_transcript(client_x25519, client_mlkem_ek, server_x25519, mlkem_ct);
-        self.pk.verify(&transcript, sig, HANDSHAKE_SIG_CTX)
-    }
-}
-
-/// Long-term NIST FIPS 204 ML-DSA-65 peer/server identity signing keypair.
-/// Wire-compatible with `wavey-rt-blood/crypto.blood::IdentityKeypair`.
-pub struct IdentityKeypair {
-    pk: ml_dsa_65::PublicKey,
-    pk_bytes: [u8; MLDSA65_PK_LEN],
-    sk: ml_dsa_65::PrivateKey,
-}
-
-impl std::fmt::Debug for IdentityKeypair {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("IdentityKeypair(ML-DSA-65, <redacted>)")
-    }
-}
-
-impl IdentityKeypair {
-    pub fn generate() -> Self {
-        let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen");
-        let pk_bytes = pk.clone().into_bytes();
-        Self { pk, pk_bytes, sk }
-    }
-
-    pub fn from_seed(xi: &[u8; 32]) -> Self {
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(xi);
-        let pk_bytes = pk.clone().into_bytes();
-        Self { pk, pk_bytes, sk }
-    }
-
-    #[inline]
-    pub fn public_bytes(&self) -> [u8; MLDSA65_PK_LEN] {
-        self.pk_bytes
-    }
-
-    #[inline]
-    pub fn public_key(&self) -> IdentityPublicKey {
-        IdentityPublicKey {
-            pk: self.pk.clone(),
-            bytes: self.pk_bytes,
-        }
-    }
-
-    /// Hedged (OS CSPRNG) ML-DSA-65 signature over the canonical 1-RTT hybrid transcript.
-    pub fn sign_handshake(
-        &self,
-        client_x25519: &[u8; 32],
-        client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
-        server_x25519: &[u8; 32],
-        mlkem_ct: &[u8; MLKEM768_CT_LEN],
-    ) -> [u8; MLDSA65_SIG_LEN] {
-        let transcript =
-            handshake_transcript(client_x25519, client_mlkem_ek, server_x25519, mlkem_ct);
-        self.sk
-            .try_sign(&transcript, HANDSHAKE_SIG_CTX)
-            .expect("ML-DSA-65 sign")
-    }
-
-    /// Deterministic ML-DSA-65 signature (`rnd = 0^32`) over the canonical handshake transcript.
-    pub fn sign_handshake_deterministic(
-        &self,
-        client_x25519: &[u8; 32],
-        client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
-        server_x25519: &[u8; 32],
-        mlkem_ct: &[u8; MLKEM768_CT_LEN],
-    ) -> [u8; MLDSA65_SIG_LEN] {
-        let transcript =
-            handshake_transcript(client_x25519, client_mlkem_ek, server_x25519, mlkem_ct);
-        self.sk
-            .try_sign_with_seed(&[0u8; 32], &transcript, HANDSHAKE_SIG_CTX)
-            .expect("ML-DSA-65 deterministic sign")
-    }
-}
-
-/// Server-side ML-DSA-65 authenticated 1-RTT hybrid X25519 + ML-KEM-768 encapsulation.
-pub fn hybrid_encapsulate_authenticated(
-    server_id: &IdentityKeypair,
-    client_x25519: &[u8; 32],
-    client_mlkem_ek: &[u8; MLKEM768_EK_LEN],
-    psk: Option<&[u8]>,
-) -> Option<([u8; 32], [u8; MLKEM768_CT_LEN], [u8; MLDSA65_SIG_LEN], SessionCrypto)> {
-    let (server_x_pub, ct, crypto) = hybrid_encapsulate(client_x25519, client_mlkem_ek, psk)?;
-    let sig = server_id.sign_handshake(client_x25519, client_mlkem_ek, &server_x_pub, &ct);
-    Some((server_x_pub, ct, sig, crypto))
-}
-
-// ============================================================================
-// Layer 3: Offline Hash-Based Root-of-Trust Certification (FIPS 205 SLH-DSA-SHA2-128s)
-// ============================================================================
-
-fn cert_body_encode(subject_pk: &[u8; MLDSA65_PK_LEN], not_before: u64, not_after: u64) -> [u8; 1968] {
-    let mut out = [0u8; 1968];
-    out[0..MLDSA65_PK_LEN].copy_from_slice(subject_pk);
-    out[MLDSA65_PK_LEN..MLDSA65_PK_LEN + 8].copy_from_slice(&not_before.to_be_bytes());
-    out[MLDSA65_PK_LEN + 8..1968].copy_from_slice(&not_after.to_be_bytes());
-    out
-}
-
-/// Offline-signed certificate binding a server's ML-DSA-65 identity key to a validity window
-/// under an SLH-DSA-SHA2-128s hash-based root of trust (zero lattice assumptions at the root).
-#[derive(Clone)]
-pub struct IdentityCert {
-    pub subject_pk: [u8; MLDSA65_PK_LEN],
-    pub not_before: u64,
-    pub not_after: u64,
-    pub sig: [u8; SLH128S_SIG_LEN],
-}
-
-impl IdentityCert {
-    pub fn subject_key(&self) -> Option<IdentityPublicKey> {
-        IdentityPublicKey::from_bytes(self.subject_pk)
-    }
-
-    pub const fn is_valid_at(&self, now_unix_s: u64) -> bool {
-        now_unix_s >= self.not_before && now_unix_s <= self.not_after
-    }
-}
-
-/// Public NIST FIPS 205 SLH-DSA-SHA2-128s root CA verifying key (`32` bytes).
-#[derive(Clone)]
-pub struct RootCaPublicKey {
-    pk: slh_dsa_sha2_128s::PublicKey,
-    bytes: [u8; SLH128S_PK_LEN],
-}
-
-impl std::fmt::Debug for RootCaPublicKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RootCaPublicKey(SLH-DSA-SHA2-128s)")
-    }
-}
-
-impl RootCaPublicKey {
-    pub fn from_bytes(bytes: [u8; SLH128S_PK_LEN]) -> Option<Self> {
-        let pk = slh_dsa_sha2_128s::PublicKey::try_from_bytes(bytes).ok()?;
-        Some(Self { pk, bytes })
-    }
-
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8; SLH128S_PK_LEN] {
-        &self.bytes
-    }
-
-    /// Verifies `cert`'s validity window and `SLH-DSA-SHA2-128s` signature against this root CA.
-    pub fn verify_identity_cert(&self, cert: &IdentityCert, now_unix_s: u64) -> bool {
-        if !cert.is_valid_at(now_unix_s) {
-            return false;
-        }
-        let body = cert_body_encode(&cert.subject_pk, cert.not_before, cert.not_after);
-        self.pk.verify(&body, &cert.sig, IDENTITY_CERT_CTX)
-    }
-}
-
-/// Offline NIST FIPS 205 SLH-DSA-SHA2-128s root CA signing keypair (`32` B pk, `64` B sk).
-/// Wire-compatible with `wavey-rt-blood/crypto.blood::RootCaKeypair`.
-pub struct RootCaKeypair {
-    pk: slh_dsa_sha2_128s::PublicKey,
-    pk_bytes: [u8; SLH128S_PK_LEN],
-    sk: slh_dsa_sha2_128s::PrivateKey,
-}
-
-impl std::fmt::Debug for RootCaKeypair {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RootCaKeypair(SLH-DSA-SHA2-128s, <redacted>)")
-    }
-}
-
-impl RootCaKeypair {
-    pub fn generate() -> Self {
-        let (pk, sk) = slh_dsa_sha2_128s::try_keygen().expect("SLH-DSA-SHA2-128s keygen");
-        let pk_bytes = pk.clone().into_bytes();
-        Self { pk, pk_bytes, sk }
-    }
-
-    pub fn from_seeds(sk_seed: &[u8; 16], sk_prf: &[u8; 16], pk_seed: &[u8; 16]) -> Self {
-        let (pk, sk) = slh_dsa_sha2_128s::KG::keygen_from_seed(sk_seed, sk_prf, pk_seed);
-        let pk_bytes = pk.clone().into_bytes();
-        Self { pk, pk_bytes, sk }
-    }
-
-    #[inline]
-    pub fn public_bytes(&self) -> [u8; SLH128S_PK_LEN] {
-        self.pk_bytes
-    }
-
-    #[inline]
-    pub fn public_key(&self) -> RootCaPublicKey {
-        RootCaPublicKey {
-            pk: self.pk.clone(),
-            bytes: self.pk_bytes,
-        }
-    }
-
-    /// Signs a server's ML-DSA-65 identity public key with hedged OS CSPRNG `SLH-DSA-SHA2-128s`.
-    pub fn certify_identity(
-        &self,
-        subject_pk: &IdentityPublicKey,
-        not_before: u64,
-        not_after: u64,
-    ) -> IdentityCert {
-        let body = cert_body_encode(subject_pk.as_bytes(), not_before, not_after);
-        let sig = self
-            .sk
-            .try_sign(&body, IDENTITY_CERT_CTX, true)
-            .expect("SLH-DSA-SHA2-128s sign");
-        IdentityCert {
-            subject_pk: *subject_pk.as_bytes(),
-            not_before,
-            not_after,
-            sig,
-        }
-    }
-
-    /// Deterministic `SLH-DSA-SHA2-128s` identity certification (`opt_rand = PK.seed`).
-    pub fn certify_identity_deterministic(
-        &self,
-        subject_pk: &IdentityPublicKey,
-        not_before: u64,
-        not_after: u64,
-    ) -> IdentityCert {
-        let body = cert_body_encode(subject_pk.as_bytes(), not_before, not_after);
-        let sig = self
-            .sk
-            .try_sign(&body, IDENTITY_CERT_CTX, false)
-            .expect("SLH-DSA-SHA2-128s deterministic sign");
-        IdentityCert {
-            subject_pk: *subject_pk.as_bytes(),
-            not_before,
-            not_after,
-            sig,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1067,6 +764,28 @@ mod tests {
         let mut bad = orig.clone();
         let bad_tag = wrong_crypto.encrypt_in_place(99, 13, 0, &aad, &mut bad);
         assert!(!server_crypto.decrypt_in_place(99, 13, 0, &aad, &mut bad, &bad_tag));
+    }
+
+    /// The bytes an identity key signs: recorded from the release before the
+    /// signatures moved to `wavey-rt-identity`. The Blood port signs the same.
+    #[test]
+    fn handshake_transcript_matches_golden() {
+        let (mut ek, mut ct) = ([0u8; MLKEM768_EK_LEN], [0u8; MLKEM768_CT_LEN]);
+        for (i, b) in ek.iter_mut().enumerate() {
+            *b = (i * 7) as u8;
+        }
+        for (i, b) in ct.iter_mut().enumerate() {
+            *b = (i * 11 + 3) as u8;
+        }
+        let client_x = std::array::from_fn(|i| i as u8);
+        let server_x = std::array::from_fn(|i| 0x80 | i as u8);
+        assert_eq!(
+            handshake_transcript(&client_x, &ek, &server_x, &ct).to_vec(),
+            hex(concat!(
+                "84b2e10b8af6d13d0ef29800c0556336c4697a88a87c0d0df52aaee5a598fcdb",
+                "c302ac4a8dbd03797d3144133ec02a71d9c2630cffdb53b5745b66427a0143ae"
+            ))
+        );
     }
 
     /// What a cookie is the MAC of, spelled out: family, address, port, client
@@ -1269,7 +988,7 @@ mod tests {
         fn generate() -> Self {
             use fips203::traits::{KeyGen, SerDes};
             let mut b = [0u8; 32];
-            getrandom::getrandom(&mut b).unwrap();
+            random::fill(&mut b);
             let x_secret = x25519_dalek::StaticSecret::from(b);
             let x_public = x25519_dalek::PublicKey::from(&x_secret).to_bytes();
             let (ek, dk) = fips203::ml_kem_768::KG::try_keygen().unwrap();
@@ -1317,7 +1036,7 @@ mod tests {
         use fips203::traits::{Encaps, SerDes};
         let ek = fips203::ml_kem_768::EncapsKey::try_from_bytes(*client_ek).ok()?;
         let mut b = [0u8; 32];
-        getrandom::getrandom(&mut b).unwrap();
+        random::fill(&mut b);
         let secret = x25519_dalek::StaticSecret::from(b);
         let server_x = x25519_dalek::PublicKey::from(&secret).to_bytes();
         let x = secret.diffie_hellman(&x25519_dalek::PublicKey::from(*client_x));
@@ -1430,6 +1149,49 @@ mod tests {
         check!(xdh_dalek);
     }
 
+    /// RFC 7748 §5.2: the output fed back in as the scalar, a thousand times.
+    #[test]
+    fn x25519_rfc7748_iterated_vector() {
+        let mut k = [0u8; 32];
+        k[0] = 9;
+        let mut u = k;
+        for i in 0..1000 {
+            let next = *xdh::Secret::from_bytes(&k).0.dh(&u).unwrap();
+            (k, u) = (next, k);
+            if i == 0 {
+                let once = "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079";
+                assert_eq!(k.to_vec(), hex(once));
+            }
+        }
+        let thousand = "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51";
+        assert_eq!(k.to_vec(), hex(thousand));
+    }
+
+    /// Project Wycheproof `x25519_test.json`, all 518 cases: twist points,
+    /// non-canonical coordinates, edge cases of the field arithmetic, and the
+    /// low-order points, which are refused.
+    #[test]
+    fn x25519_wycheproof_vectors() {
+        let (mut agreed, mut refused) = (0, 0);
+        for line in include_str!("../tests/data/x25519/wycheproof_x25519.txt").lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let columns: Vec<&str> = line.split(' ').collect();
+            let [private, public, shared]: [[u8; 32]; 3] =
+                std::array::from_fn(|i| hex(columns[i]).try_into().unwrap());
+            let got = xdh::Secret::from_bytes(&private).0.dh(&public);
+            if shared == [0; 32] {
+                assert!(got.is_none(), "case {}", columns[3]);
+                refused += 1;
+            } else {
+                assert_eq!(got.as_deref(), Some(&shared), "case {}", columns[3]);
+                agreed += 1;
+            }
+        }
+        assert_eq!((agreed, refused), (487, 31));
+    }
+
     /// The selected X25519 backend agrees with x25519-dalek on public keys,
     /// shared secrets (including unclamped secrets, non-canonical peer
     /// u-coordinates and peers with the top bit set) and on which peer keys
@@ -1522,79 +1284,6 @@ mod tests {
             let peer = SessionCrypto::from_keys(second, first);
             assert_same_session(&ours.derive_session(&their_pub, psk, true), &peer);
         }
-    }
-
-    #[test]
-    fn three_layer_pqc_auth_and_slh_dsa_root_cert_round_trip() {
-        // Layer 3: Offline SLH-DSA-SHA2-128s Root CA certifies server's ML-DSA-65 identity key.
-        let ca = RootCaKeypair::from_seeds(&[0x11u8; 16], &[0x22u8; 16], &[0x33u8; 16]);
-        let ca_pk = ca.public_key();
-        let server_id = IdentityKeypair::from_seed(&[0x77u8; 32]);
-        let cert = ca.certify_identity_deterministic(&server_id.public_key(), 1_700_000_000, 1_900_000_000);
-        assert!(ca_pk.verify_identity_cert(&cert, 1_800_000_000));
-        assert!(!ca_pk.verify_identity_cert(&cert, 1_699_999_999)); // not yet valid
-        assert!(!ca_pk.verify_identity_cert(&cert, 1_900_000_001)); // expired
-
-        let mut bad_cert = cert.clone();
-        bad_cert.not_after += 1;
-        assert!(!ca_pk.verify_identity_cert(&bad_cert, 1_800_000_000));
-
-        // Layer 2 + Layer 1: Authenticated 1-RTT hybrid X25519 + ML-KEM-768 + ML-DSA-65 handshake.
-        let expected_server_pk = cert.subject_key().expect("valid subject pk");
-        let client = HybridKeypair::generate();
-        let client_x = client.x25519_public_bytes();
-        let client_ek = client.mlkem_ek_bytes();
-        let (server_x, ct, sig, server_c) =
-            hybrid_encapsulate_authenticated(&server_id, &client_x, &client_ek, None)
-                .expect("auth encaps");
-        let client_c = client
-            .decapsulate_authenticated(&expected_server_pk, &server_x, &ct, &sig, None)
-            .expect("auth decaps");
-
-        let aad = [0x21u8; 24];
-        let mut msg = b"3-layer NIST PQC verified broadcast frame".to_vec();
-        let orig = msg.clone();
-        let tag = client_c.encrypt_in_place(10, 1, 0, &aad, &mut msg);
-        assert!(server_c.decrypt_in_place(10, 1, 0, &aad, &mut msg, &tag));
-        assert_eq!(msg, orig);
-
-        // Wrong server identity or MITM key swap must fail authentication.
-        let rogue_id = IdentityKeypair::from_seed(&[0x88u8; 32]);
-        assert!(client
-            .decapsulate_authenticated(&rogue_id.public_key(), &server_x, &ct, &sig, None)
-            .is_none());
-        let mut bad_sx = server_x;
-        bad_sx[0] ^= 1;
-        assert!(client
-            .decapsulate_authenticated(&expected_server_pk, &bad_sx, &ct, &sig, None)
-            .is_none());
-
-        // Redacted Debug on new keypair types.
-        assert_eq!(format!("{:?}", server_id), "IdentityKeypair(ML-DSA-65, <redacted>)");
-        assert_eq!(format!("{:?}", ca), "RootCaKeypair(SLH-DSA-SHA2-128s, <redacted>)");
-
-        // Deterministic Rust <-> Blood 3-layer PQC cross-interop KAT checks (mirrored in core_tests.blood).
-        let d_sig = server_id.sign_handshake_deterministic(
-            &[0x11u8; 32],
-            &[0x22u8; 1184],
-            &[0x33u8; 32],
-            &[0x44u8; 1088],
-        );
-        let d_sig_h = blake3::hash(&d_sig);
-        let cert_sig_h = blake3::hash(&cert.sig);
-        let ca_pk_b = ca.public_bytes();
-        assert_eq!(
-            (d_sig_h[0], d_sig_h[1], d_sig_h[30], d_sig_h[31]),
-            (0x94, 0x6c, 0xec, 0x9c)
-        );
-        assert_eq!(
-            (cert_sig_h[0], cert_sig_h[1], cert_sig_h[30], cert_sig_h[31]),
-            (0xf2, 0xd8, 0x8b, 0x97)
-        );
-        assert_eq!(
-            (ca_pk_b[0], ca_pk_b[1], ca_pk_b[30], ca_pk_b[31]),
-            (0x33, 0x33, 0x67, 0x19)
-        );
     }
 
     // ------------------------------------------------------------------
