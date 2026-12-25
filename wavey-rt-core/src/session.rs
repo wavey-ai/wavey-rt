@@ -45,8 +45,9 @@ struct SlabRing {
     live: Vec<u16>,
     pool: Vec<Vec<u8>>,
     n_chunks: usize,
-    /// Chunks holding packets now, and the most at once since the last
-    /// `trim`.
+    /// Packets held, the chunks they are in, and the most of those at once
+    /// since the last `trim`.
+    packets: usize,
     in_use: usize,
     peak: usize,
     /// Chunks the pool may always keep: one, or what `prealloc` took.
@@ -69,6 +70,7 @@ impl SlabRing {
             live: Vec::new(),
             pool: Vec::new(),
             n_chunks: (slots >> CHUNK_SHIFT).max(1),
+            packets: 0,
             in_use: 0,
             peak: 0,
             keep: 1,
@@ -97,17 +99,13 @@ impl SlabRing {
 
     /// Gives chunk `ci` its memory. False if the packets in the other chunks
     /// are too few for one more.
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn take_chunk(&mut self, ci: usize) -> bool {
         if self.chunks.is_empty() {
             self.init_tables();
         }
-        if self.in_use >= self.sparse {
-            let packets: usize = self.live.iter().map(|&n| usize::from(n)).sum();
-            if self.in_use >= self.sparse + packets / self.packets_per_chunk {
-                return false;
-            }
+        if self.in_use >= self.sparse + self.packets / self.packets_per_chunk {
+            return false;
         }
         self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
         self.in_use += 1;
@@ -130,7 +128,20 @@ impl SlabRing {
     #[inline]
     fn prepare_slot_mut(&mut self, idx: usize, len: usize) -> Option<&mut [u8]> {
         let ci = idx >> CHUNK_SHIFT;
-        if self.chunks.get(ci).is_none_or(|c| c.is_empty()) && !self.take_chunk(ci) {
+        let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
+        // A chunk is empty or whole, so this is the only check needed.
+        if self.chunks.get(ci).is_none_or(|c| c.len() < off + len) {
+            return self.prepare_first_slot(idx, len);
+        }
+        Some(&mut self.chunks[ci][off..off + len])
+    }
+
+    /// The same for the first packet of a chunk.
+    #[cold]
+    #[inline(never)]
+    fn prepare_first_slot(&mut self, idx: usize, len: usize) -> Option<&mut [u8]> {
+        let ci = idx >> CHUNK_SHIFT;
+        if !self.take_chunk(ci) {
             return None;
         }
         let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
@@ -141,7 +152,8 @@ impl SlabRing {
     #[cold]
     fn unprepare(&mut self, idx: usize) {
         let ci = idx >> CHUNK_SHIFT;
-        if self.live[ci] == 0 {
+        // Room for an empty packet may have needed no chunk.
+        if self.live[ci] == 0 && !self.chunks[ci].is_empty() {
             self.put_chunk(ci);
         }
     }
@@ -156,6 +168,7 @@ impl SlabRing {
     #[inline]
     fn mark_live(&mut self, idx: usize) {
         self.live[idx >> CHUNK_SHIFT] += 1;
+        self.packets += 1;
     }
 
     /// Copies a packet in. False if there may be no room for it.
@@ -178,6 +191,7 @@ impl SlabRing {
             return;
         };
         let rem = live.saturating_sub(1);
+        self.packets -= usize::from(*live - rem);
         *live = rem;
         if rem == 0 && !self.chunks[ci].is_empty() {
             self.put_chunk(ci);
@@ -192,6 +206,7 @@ impl SlabRing {
     }
 
     fn clear_all(&mut self) {
+        self.packets = 0;
         for ci in 0..self.live.len() {
             self.live[ci] = 0;
             if !self.chunks[ci].is_empty() {
@@ -2804,12 +2819,13 @@ impl Session {
     /// Notes a datagram whose tag verified (or that needs none).
     #[inline]
     fn arrived(&mut self, kind: Kind, common: &CommonHeader) -> Arrival {
-        self.last_arrival = if self.cfg.crypto.is_some() {
-            self.replay.arrived(kind, common.path_id, common.seq)
-        } else {
+        let arrival = if self.cfg.crypto.is_none() {
             Arrival::Newest
+        } else {
+            self.replay.arrived(kind, common.path_id, common.seq)
         };
-        self.last_arrival
+        self.last_arrival = arrival;
+        arrival
     }
 
     fn untagged_arrival(&self) -> Arrival {
@@ -2827,6 +2843,7 @@ impl Session {
     /// itself. A session that has measured nothing yet takes it, up to four
     /// times its latency, and starts over with its first measurement if the
     /// two do not agree.
+    #[inline(never)]
     fn on_path_probe(&mut self, common: CommonHeader) -> bool {
         self.last_arrival = self.untagged_arrival();
         let (srtt, rttvar) = (common.seq, common.timestamp_us);
@@ -2861,6 +2878,7 @@ impl Session {
 
     /// Notes a round trip that authentic datagrams show took `us` or less,
     /// and exactly `us` if `exact`.
+    #[inline(never)]
     fn note_measured_rtt(&mut self, us: u64, exact: bool) {
         if self.cfg.crypto.is_none() {
             return;
@@ -2905,8 +2923,10 @@ impl Session {
             let direct_ok = self.rcv_init
                 && !seq_lt(seq, self.rcv_start)
                 && (seq.wrapping_sub(self.rcv_start) as usize) < (self.rcv_ring.len() / 2)
-                && !self.rcv_ring[idx].has_payload()
-                && !self.rcv_ring[idx].holds(seq);
+                && {
+                    let slot = &self.rcv_ring[idx];
+                    !slot.has_payload() && !slot.holds(seq)
+                };
             let room = if direct_ok {
                 self.rcv_slab.prepare_slot_mut(idx, plen)
             } else {
@@ -3155,7 +3175,7 @@ impl Session {
     /// equation one about the packets of all later ones, so that a single
     /// datagram can take 100 million instructions. The decoder does not tell
     /// how long its equations are, but the memory they take shows it.
-    #[inline]
+    #[inline(never)]
     fn may_decode(&mut self, now_us: u64, rh: &RepairHeader) -> bool {
         let end = rh.win_base.wrapping_add(u32::from(rh.win_len));
         if !seq_lt(self.rcv_contig, end) {
@@ -3211,7 +3231,7 @@ impl Session {
     /// The same for a source packet the pending equations may contain. The
     /// packet itself is kept; the equations are not if there is no work left
     /// to keep them up to date.
-    #[inline]
+    #[inline(never)]
     fn may_feed_decoder(&mut self, now_us: u64, seq: u32) -> bool {
         if !seq_lt(seq, self.decoder_end) {
             // Newer than all of them: the decoder only looks.

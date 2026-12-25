@@ -363,7 +363,7 @@ fn a_forged_packet_leaves_no_memory_behind() {
     let before = live();
     for seq in (64..8_192u32).step_by(64) {
         let h = w::header(PacketType::SourceData, 0, 1, seq, 1_000);
-        let mut d = w::source(h, (0, 0, 1), &[0; 1], None);
+        let mut d = w::source(h, (0, 0, 1), &[0; 1][..(seq / 64 % 2) as usize], None);
         d.extend_from_slice(&[0; 16]);
         assert!(!rx.on_datagram(2_000, &mut d));
     }

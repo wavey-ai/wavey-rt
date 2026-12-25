@@ -301,6 +301,18 @@ fn slab_ring_builds_its_tables_on_first_write_only() {
     slab.release(701);
     assert!(slab.chunks[700 >> 6].is_empty() && slab.pool.len() == 1);
 
+    // Room for an empty packet needs no chunk, so there is none to give back;
+    // room for another is given back unless a packet is in the chunk.
+    for len in [0, 5] {
+        assert_eq!(slab.prepare_slot_mut(704, len).unwrap().len(), len);
+        slab.unprepare(704);
+        assert_eq!((slab.in_use, slab.packets, slab.pool.len()), (0, 0, 1));
+    }
+    slab.write(705, &[1], false);
+    slab.prepare_slot_mut(706, 5).unwrap();
+    slab.unprepare(706);
+    assert_eq!((slab.in_use, slab.packets, slab.slice(705, 1)), (1, 1, &[1][..]));
+
     // `prepare_slot_mut` and `prealloc` build the tables as well.
     let mut b = SlabRing::new(64);
     b.prepare_slot_mut(3, 4).unwrap().fill(1);
