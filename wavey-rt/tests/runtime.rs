@@ -992,3 +992,86 @@ fn handles_are_send_and_sync() {
     send_sync::<wavey_rt::MeshRelay>();
     send_sync::<FrameReassembler>();
 }
+
+/// The first datagram of a caller that will never send another.
+fn lone_hello(cfg: &SessionConfig, own_id: u32) -> Vec<u8> {
+    use wavey_rt_core::wire::{
+        CommonHeader, HandshakeKind, HandshakePayload, PacketType, COMMON_HDR_LEN,
+        HANDSHAKE_PAYLOAD_LEN,
+    };
+    let kp = wavey_rt_core::HybridKeypair::generate();
+    let ek = kp.mlkem_ek_bytes();
+    let mut d = vec![0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN];
+    CommonHeader {
+        pkt_type: PacketType::Handshake,
+        flags: HandshakeKind::ClientHello as u8,
+        path_id: 0,
+        payload_len: (HANDSHAKE_PAYLOAD_LEN + ek.len()) as u16,
+        conn_id: 0,
+        seq: 0,
+        timestamp_us: 7,
+    }
+    .encode(&mut d);
+    let mut cookie = [0u8; 32];
+    cookie[0] = cfg.delivery_mode.wire_tag();
+    HandshakePayload {
+        pubkey: kp.x25519_public_bytes(),
+        cookie,
+        latency_us: cfg.latency_us as u32,
+        max_payload: cfg.max_payload as u16,
+        fec_enabled: true,
+        encrypted: true,
+        peer_conn_id: own_id,
+    }
+    .encode(&mut d[COMMON_HDR_LEN..]);
+    d.extend_from_slice(&ek);
+    d
+}
+
+/// One hello with nobody behind it used to be in every broadcast for ever.
+/// It gets its share, leaves the broadcast set, and a real viewer that was
+/// there all along misses nothing.
+#[test]
+fn a_hello_with_nobody_behind_it_leaves_the_broadcast_set() {
+    let template = SessionConfig {
+        ring_slots: 1_024,
+        ..SessionConfig::default()
+    };
+    let mut config = RuntimeConfig::shards(2);
+    config.listen = Some(template.clone());
+    config.engine.admission.unproven_timeout = Duration::from_millis(500);
+    config.engine.admission.unproven_media = 100_000;
+    let rt = Runtime::bind_with(local(), config).unwrap();
+    let mut edge = Edge::new();
+    let viewer = edge.eng.connect(Instant::now(), rt.local_addr(), template.clone());
+    edge.pump_until("the viewer is connected", |e| e.eng.is_connected(viewer));
+
+    let victim = UdpSocket::bind(local()).unwrap();
+    victim.set_nonblocking(true).unwrap();
+    victim
+        .send_to(&lone_hello(&template, 7), rt.local_addr())
+        .unwrap();
+    edge.pump_until("both are in the broadcast set", |_| rt.stats().sessions == 2);
+
+    let (mut bytes, mut frames, mut quiet) = (0, 0u32, 0);
+    let mut buf = [0u8; 2048];
+    let started = Instant::now();
+    while quiet < 100 {
+        assert!(started.elapsed() < GENEROUS, "still sending to nobody");
+        let sent = rt.try_broadcast_frame(frames, Priority::Ref, pattern(0, frames, 5_000).into());
+        frames += u32::from(sent == 2);
+        for _ in 0..5 {
+            edge.pump();
+        }
+        let before = bytes;
+        while let Ok(n) = victim.recv(&mut buf) {
+            bytes += n;
+        }
+        let gone = rt.stats().expired_sessions == 1;
+        quiet = if gone && bytes == before { quiet + 1 } else { 0 };
+    }
+    println!("{bytes} bytes to the silent address, {frames} frames broadcast");
+    assert!(bytes <= 105_000, "{bytes}");
+    assert_eq!(rt.stats().sessions, 1);
+    edge.pump_until("the viewer has every frame", |e| e.count(viewer) == frames as usize);
+}

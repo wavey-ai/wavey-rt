@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use wavey_rt::{ClientConfig, Listener, MediaLane, Priority, Receiver, Sender};
+use wavey_rt::{ClientConfig, Listener, ListenerLimits, MediaLane, Priority, Receiver, Sender};
 
 const GENEROUS: Duration = Duration::from_secs(40);
 
@@ -135,6 +135,102 @@ fn connections_over_the_accept_backlog_wait_in_line_and_are_not_closed() {
     }
     assert!(listener.try_accept().is_none());
     assert_eq!(listener.backlogged_connections(), 2);
+}
+
+/// The line itself has a limit: while it is full, new callers are not
+/// answered and their `connect` fails, instead of connections nobody
+/// accepts piling up in memory; when `accept` makes room they get in.
+#[test]
+fn the_line_behind_the_accept_queue_is_bounded() {
+    let cfg = ClientConfig::for_lane(MediaLane::AudioOpus1ms, 30).with_accept_backlog(1);
+    let mut limits = ListenerLimits::default();
+    assert_eq!(limits.max_waiting, 4_096);
+    limits.max_waiting = 2;
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let listener = Listener::bind_with(addr, cfg.clone(), limits).unwrap();
+    let hasty = cfg.clone().with_handshake_timeout(Duration::from_millis(400));
+    let mut senders = Vec::new();
+    for n in 0..3u64 {
+        senders.push(Sender::connect(listener.local_addr(), cfg.clone()).unwrap());
+        wait_for("the connection is in line", || {
+            listener.backlogged_connections() >= n
+        });
+        // (The first leaves the line for the queue.)
+        thread::sleep(Duration::from_millis(50));
+    }
+    for _ in 0..3 {
+        assert!(Sender::connect(listener.local_addr(), hasty.clone()).is_err());
+    }
+    assert_eq!(listener.backlogged_connections(), 2);
+    let receivers: Vec<Receiver> = (0..3)
+        .map(|_| listener.accept_timeout(GENEROUS).unwrap().expect("a connection"))
+        .collect();
+    let late = Sender::connect(listener.local_addr(), cfg).unwrap();
+    late.send_audio(vec![4; 40]).unwrap();
+    let receiver = listener.accept_timeout(GENEROUS).unwrap().expect("the late one");
+    let frame = receiver.recv_frame_timeout(GENEROUS).unwrap().expect("its frame");
+    assert_eq!(frame.payload, [4; 40]);
+    drop(receivers);
+}
+
+/// `accept` returns callers, not hellos: a caller is handed over when its
+/// first datagram has arrived (every caller sends one by itself, without
+/// media), and one that never sends any is not handed over at all.
+#[test]
+fn hellos_with_nobody_behind_them_do_not_reach_accept() {
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 150);
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), cfg.clone()).unwrap();
+    let ghost = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    ghost.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for own_id in 1..=50 {
+        ghost.send_to(&lone_hello(own_id), listener.local_addr()).unwrap();
+        let mut buf = [0u8; 2048];
+        let n = ghost.recv(&mut buf).expect("a ServerHello");
+        assert!(n > 1_000);
+    }
+    assert!(listener.accept_timeout(Duration::from_millis(300)).unwrap().is_none());
+    // A caller that has sent nothing yet is there all the same.
+    let sender = Sender::connect(listener.local_addr(), cfg).unwrap();
+    let receiver = listener.accept_timeout(GENEROUS).unwrap().expect("the caller");
+    sender.send_keyframe(body(1, 3_000)).unwrap();
+    let frame = receiver.recv_frame_timeout(GENEROUS).unwrap().expect("its frame");
+    assert_eq!(frame.payload, body(1, 3_000));
+    assert!(listener.try_accept().is_none());
+}
+
+fn lone_hello(own_id: u32) -> Vec<u8> {
+    use wavey_rt_core::wire::{
+        CommonHeader, HandshakeKind, HandshakePayload, PacketType, COMMON_HDR_LEN,
+        HANDSHAKE_PAYLOAD_LEN,
+    };
+    let cfg = ClientConfig::for_lane(MediaLane::BroadcastIngest, 150).to_session_config();
+    let kp = wavey_rt_core::HybridKeypair::generate();
+    let ek = kp.mlkem_ek_bytes();
+    let mut d = vec![0u8; COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN];
+    CommonHeader {
+        pkt_type: PacketType::Handshake,
+        flags: HandshakeKind::ClientHello as u8,
+        path_id: 0,
+        payload_len: (HANDSHAKE_PAYLOAD_LEN + ek.len()) as u16,
+        conn_id: 0,
+        seq: 0,
+        timestamp_us: 7,
+    }
+    .encode(&mut d);
+    let mut cookie = [0u8; 32];
+    cookie[0] = cfg.delivery_mode.wire_tag();
+    HandshakePayload {
+        pubkey: kp.x25519_public_bytes(),
+        cookie,
+        latency_us: cfg.latency_us as u32,
+        max_payload: cfg.max_payload as u16,
+        fec_enabled: true,
+        encrypted: true,
+        peer_conn_id: own_id,
+    }
+    .encode(&mut d[COMMON_HDR_LEN..]);
+    d.extend_from_slice(&ek);
+    d
 }
 
 /// One `Sender` shared by four threads, one `Receiver` read by two: every

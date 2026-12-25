@@ -63,14 +63,14 @@ mod sync;
 mod tasks;
 mod wake;
 
-pub use client::{ClientConfig, Listener, Receiver, Sender};
+pub use client::{ClientConfig, Listener, ListenerLimits, Receiver, Sender};
 pub use mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 pub use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, OptimizeFor, Priority, SendError, SessionConfig,
     SessionCrypto, SessionStats, SharedPayload,
 };
 pub use wavey_rt_mio::{
-    poll_deadline, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
+    poll_deadline, AdmissionLimits, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
 };
 
 use budget::{Budget, MAX_BROADCASTS, MAX_QUEUED_BYTES};
@@ -146,6 +146,12 @@ pub struct RuntimeConfig {
     /// same on every shard). Accepted sessions join the broadcast set and
     /// are reported by [`Runtime::try_accept`]. `None` (default): sessions
     /// are only created by `add_session`.
+    ///
+    /// A connection gets broadcasts from the moment its hello is answered,
+    /// within [`EngineConfig::admission`]: up to 1 MiB until its caller has
+    /// been heard from. A caller that never is, and one that stops
+    /// answering, leaves the broadcast set
+    /// ([`RuntimeStats::expired_sessions`]).
     pub listen: Option<SessionConfig>,
     /// With `listen`: run the key exchange of incoming connections on a
     /// worker thread shared by all shards instead of on the I/O threads
@@ -233,6 +239,9 @@ pub struct RuntimeStats {
     pub service_errors: u64,
     /// Accepted connections not reported because the accept queue was full.
     pub accept_overflow: u64,
+    /// Accepted connections removed because their caller was never heard
+    /// from or stopped answering (see [`AdmissionLimits`]).
+    pub expired_sessions: u64,
     /// Shards whose thread is pinned to a core.
     pub pinned_shards: u64,
     /// Broadcasts the shards hold now, queued or part-way through their
@@ -267,6 +276,7 @@ struct IoCounters {
     sessions: AtomicU64,
     service_errors: AtomicU64,
     accept_overflow: AtomicU64,
+    expired_sessions: AtomicU64,
     pinned: AtomicBool,
 }
 
@@ -884,6 +894,7 @@ impl Runtime {
             out.rejected_frames += io.rejected_frames.load(Ordering::Relaxed);
             out.service_errors += io.service_errors.load(Ordering::Relaxed);
             out.accept_overflow += io.accept_overflow.load(Ordering::Relaxed);
+            out.expired_sessions += io.expired_sessions.load(Ordering::Relaxed);
             out.pinned_shards += u64::from(io.pinned.load(Ordering::Relaxed));
             out.rejected_commands += s.shared.counters.rejected_commands.load(Ordering::Relaxed);
         }
@@ -1028,8 +1039,10 @@ struct Shard {
     /// A command taken by the look at the queue that precedes a sleep.
     stash: Option<ShardCmd>,
     shared: Arc<ShardShared>,
-    /// Local connection ids in the order the sessions were created.
+    /// Local connection ids in the order the sessions were created; the
+    /// place of one that is gone (0) is given to the next.
     sessions: Vec<u32>,
+    vacant: Vec<u32>,
     /// Position of each id in `sessions`; read only while a broadcast is
     /// in progress.
     positions: HashMap<u32, u32>,
@@ -1058,8 +1071,6 @@ struct Shard {
     /// Sessions nobody learned the id of (see `NewSession`).
     orphans: MpscReceiver<u32>,
     orphans_tx: MpscSender<u32>,
-    /// Positions in `sessions` left by removed ones.
-    vacant: Vec<u32>,
     /// Test seam: answers for the next calls of `send_blocked`, in place
     /// of the engine's (a loopback socket never refuses a datagram).
     #[cfg(test)]
@@ -1130,6 +1141,7 @@ impl Shard {
             stash: None,
             shared: Arc::clone(&shared),
             sessions: Vec::new(),
+            vacant: Vec::new(),
             positions: HashMap::new(),
             given: Vec::new(),
             next_seq: 0,
@@ -1141,7 +1153,6 @@ impl Shard {
             unanswered: Vec::new(),
             orphans,
             orphans_tx,
-            vacant: Vec::new(),
             #[cfg(test)]
             blocked_script: VecDeque::new(),
             #[cfg(test)]
@@ -1317,7 +1328,7 @@ impl Shard {
                 submitted,
             } => {
                 let bytes = payload.len();
-                if self.sessions.is_empty() {
+                if self.positions.is_empty() {
                     self.shared.counters.budget.retire(bytes);
                 } else {
                     self.broadcasts.push_back(Broadcast {
@@ -1406,30 +1417,52 @@ impl Shard {
         self.shared.orphans.swap(false, Ordering::SeqCst);
         while let Ok(conn_id) = self.orphans.try_recv() {
             self.engine.remove_session(conn_id);
-            if let Some(pos) = self.positions.remove(&conn_id) {
-                // The broadcasts step over the position as over a session
-                // that has every frame already, until `adopt` reuses it.
-                self.given[pos as usize] = u64::MAX;
-                self.vacant.push(pos);
-                let io = &self.shared.io.sessions;
-                io.store(io.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
-            }
+            self.leave(conn_id);
         }
     }
 
     /// A session joins the broadcast set.
     fn adopt(&mut self, conn_id: u32) {
         if let Some(pos) = self.vacant.pop() {
-            // Not for the broadcasts in progress: they were taken before.
             self.positions.insert(conn_id, pos);
             self.sessions[pos as usize] = conn_id;
+            // Like any new session: not for the broadcasts in progress,
+            // which were taken before.
             self.given[pos as usize] = self.next_seq;
         } else {
             self.positions.insert(conn_id, self.sessions.len() as u32);
             self.sessions.push(conn_id);
             self.given.push(0);
         }
-        IoCounters::bump(&self.shared.io.sessions, 1);
+        self.count_sessions();
+    }
+
+    /// A session that is gone leaves the broadcast set; false if it was not
+    /// in it. The cursors of broadcasts in progress step over its place, as
+    /// over a session that has every frame already, until `adopt` gives it
+    /// to another.
+    fn leave(&mut self, conn_id: u32) -> bool {
+        let Some(pos) = self.positions.remove(&conn_id) else {
+            return false;
+        };
+        self.sessions[pos as usize] = 0;
+        self.given[pos as usize] = u64::MAX;
+        self.vacant.push(pos);
+        self.count_sessions();
+        true
+    }
+
+    /// The engine has removed an accepted session by itself.
+    fn forget(&mut self, conn_id: u32) {
+        if self.leave(conn_id) {
+            self.unreported.retain(|&cid| cid != conn_id);
+            IoCounters::bump(&self.shared.io.expired_sessions, 1);
+        }
+    }
+
+    fn count_sessions(&self) {
+        let live = self.positions.len() as u64;
+        self.shared.io.sessions.store(live, Ordering::Relaxed);
     }
 
     /// Queues the broadcasts in progress on `conn_id` ahead of their
@@ -1594,6 +1627,9 @@ impl Shard {
     /// them to the application's queue without blocking. True when the
     /// queue's lock was busy and a connection is still to be handed over.
     fn report_accepted(&mut self) -> bool {
+        while let Some(cid) = self.engine.pop_expired() {
+            self.forget(cid);
+        }
         while let Some(cid) = self.engine.pop_accepted() {
             self.adopt(cid);
             if self.accepted.is_some() {
@@ -1784,6 +1820,61 @@ mod tests {
 
         rig.finish();
         assert_eq!(rig.io().rejected_frames.load(Ordering::Relaxed), 0);
+        assert_eq!((rig.pending(), rig.reserved()), (0, 0));
+    }
+
+    /// The engine removes a session while a broadcast is in progress, and
+    /// a new one takes its place in the list before the cursor gets there:
+    /// the broadcast in progress goes to neither, the next to the new one.
+    #[test]
+    fn a_session_that_went_leaves_its_place_to_the_next() {
+        let mut rig = rig(RuntimeConfig::default(), 40);
+        assert!(rig.broadcast(1, 30_000));
+        rig.shard.turn();
+        let at = rig.head_cursor() + 5;
+        assert!(at < 40);
+        let gone = rig.ids[at];
+        assert!(rig.shard.engine.remove_session(gone));
+        rig.shard.forget(gone);
+        rig.shard.forget(gone);
+        assert_eq!(rig.io().sessions.load(Ordering::Relaxed), 39);
+        assert_eq!(rig.io().expired_sessions.load(Ordering::Relaxed), 1);
+        let peer = rig._sink.local_addr().unwrap();
+        let cfg = SessionConfig {
+            ring_slots: 256,
+            ..SessionConfig::default()
+        };
+        let new = rig.shard.engine.try_add_session(peer, cfg, None).unwrap();
+        rig.shard.adopt(new);
+        assert_eq!(rig.shard.sessions.len(), 40, "the place is used again");
+        assert_eq!(rig.shard.sessions[at], new);
+        rig.finish();
+        assert!(rig.broadcast(2, 1_000));
+        rig.shard.turn();
+        rig.finish();
+        let given = |frame: u32| -> Vec<u32> {
+            let log = rig.shard.queued_log.iter();
+            log.filter(|q| q.0 == frame).map(|q| q.1).collect()
+        };
+        let first: Vec<u32> = (0..40).filter(|&p| p != at as u32).collect();
+        assert_eq!(given(1), first);
+        assert_eq!(given(2), (0..40).collect::<Vec<u32>>());
+        assert_eq!(rig.io().sessions.load(Ordering::Relaxed), 40);
+        assert_eq!(rig.io().rejected_frames.load(Ordering::Relaxed), 0);
+        assert_eq!((rig.pending(), rig.reserved()), (0, 0));
+    }
+
+    /// With every session gone a broadcast has nobody to go to.
+    #[test]
+    fn a_broadcast_to_no_session_is_retired() {
+        let mut rig = rig(RuntimeConfig::default(), 2);
+        for id in rig.ids.clone() {
+            rig.shard.engine.remove_session(id);
+            rig.shard.forget(id);
+        }
+        assert!(rig.broadcast(1, 1_000));
+        rig.shard.turn();
+        assert!(rig.shard.broadcasts.is_empty());
         assert_eq!((rig.pending(), rig.reserved()), (0, 0));
     }
 
