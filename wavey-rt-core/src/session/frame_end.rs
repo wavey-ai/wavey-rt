@@ -188,13 +188,30 @@ impl Session {
         }
         // Of the same frame as the newest packet: due with it.
         let same_frame = !seq_lt(self.expected_tail_seq, win_end);
-        let newest = self.rcv.get(self.rcv_highest).map(|s| s.timestamp_us());
-        let ts = newest.filter(|_| same_frame).unwrap_or(sent_ts_us);
+        let ts = if same_frame {
+            self.newest_ts_us()
+        } else {
+            sent_ts_us
+        };
         self.record_loss_gap(now_us, first, count, ts);
         self.rcv_highest = win_end;
+        self.sent_up_to = Some((win_end, ts));
         if !seq_lt(win_end, self.expected_tail_seq) {
             self.tail_armed = false;
             self.tail_deadline_us = u64::MAX;
+        }
+    }
+
+    /// The timestamp of the newest packet: `rcv_highest`. If only a repair has
+    /// told of it, its slot is empty or holds a much older packet.
+    pub(super) fn newest_ts_us(&self) -> u32 {
+        match self.sent_up_to {
+            Some((seq, ts)) if seq == self.rcv_highest => ts,
+            // Its slot is never one given back.
+            _ => self
+                .rcv
+                .slot(self.rcv_highest)
+                .map_or(0, |s| s.timestamp_us()),
         }
     }
 

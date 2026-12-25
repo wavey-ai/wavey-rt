@@ -1214,6 +1214,9 @@ pub struct Session {
     frame_repair_end: u32,
     frame_repair_us: u64,
     frame_repair_gap_us: u64,
+    /// The newest packet such a repair has told of before any packet did, and
+    /// its timestamp.
+    sent_up_to: Option<(u32, u32)>,
     /// Sliding-window RLNC decoder.
     fec_dec: FecDecoder,
     /// Row operations the peer may still make it do.
@@ -1353,6 +1356,7 @@ impl Session {
             frame_repair_end: 0,
             frame_repair_us: 0,
             frame_repair_gap_us: 0,
+            sent_up_to: None,
             eligible_scratch: Vec::new(),
             rcv_unwrap_base_seq: 0,
             rcv_unwrap_base_u64: 1u64 << 32,
@@ -4316,11 +4320,7 @@ impl Session {
                     .expected_tail_seq
                     .wrapping_sub(first_miss)
                     .wrapping_add(1);
-                // The newest packet, so its slot is never one given back.
-                let ref_ts = self
-                    .rcv
-                    .slot(self.rcv_highest)
-                    .map_or(0, |s| s.timestamp_us());
+                let ref_ts = self.newest_ts_us();
                 let deadline = self.playout.delivery_time_us(ref_ts).max(0) as u64;
                 // Large tails may still be in flight. Defer declaring them until playout.
                 if count > 16 && now_us < deadline {

@@ -231,6 +231,52 @@ fn a_repair_alone_tells_of_a_frame_that_is_lost() {
     assert_eq!(asked[0], (51_000, (13, 25)));
 }
 
+/// A repair from the middle of a frame (of a sender that spreads them) covers
+/// a lost packet, and everything behind it is lost too: the end of the frame
+/// is as urgent as the rest of it, not given up.
+#[test]
+fn the_end_behind_a_lost_packet_a_repair_told_of_is_asked_for() {
+    // Far from 0, which no timestamp must be taken for.
+    const START: u64 = 10_000_000;
+    let mut asked_for_end = 0;
+    for upto in 0..12 {
+        let mut tx = session(Spread);
+        report_loss(&mut tx, 100_000);
+        let mut rx = session(FrameEnd);
+        for f in 0..2 {
+            let (sent, now) = (START + 41_667 * u64::from(f), START + 50_000 * u64::from(f));
+            for mut d in frame(&mut tx, sent, f, 16) {
+                let h = CommonHeader::decode(&d).unwrap();
+                let end = if is_repair(&d) {
+                    let r = RepairHeader::decode_with_common(h, &d).unwrap();
+                    r.win_base + u32::from(r.win_len) - 1
+                } else {
+                    h.seq
+                };
+                // Of the second frame: packets 0..upto, and the repairs that
+                // end with one of the next.
+                let taken = if is_repair(&d) {
+                    end < 25
+                } else {
+                    end < 13 + upto
+                };
+                if f == 0 || taken {
+                    assert!(rx.on_datagram(now, &mut d));
+                }
+            }
+            while rx.recv_packet_with(now, |_, _| ()).is_some() {}
+        }
+        if upto == 0 {
+            continue; // Nothing says how long the frame is.
+        }
+        let naks = asked(&mut rx, START + 50_000, START + 70_000);
+        assert!(naks.iter().any(|n| n.1 .1 == 25), "{upto}: {naks:?}");
+        assert!(rx.stats().pkts_dropped == 0, "{upto}");
+        asked_for_end += 1;
+    }
+    assert_eq!(asked_for_end, 11);
+}
+
 #[test]
 fn slow_repairs_are_waited_for() {
     // A link that takes 1.5 ms for each packet, and nothing missing in the
@@ -310,5 +356,7 @@ fn frames_come_sooner_with_any_peer() {
         let packets = 24 * 240 * 16;
         assert!(all[3][1] < all[0][1] + packets / 25, "{all:?}");
         assert!(all[3][2] <= all[0][2] + 2, "{all:?}");
+        // There is time for many requests: no frame is ever given up.
+        assert!(rtt_ms != 13 || all.iter().all(|t| t[2] == 0), "{all:?}");
     }
 }
