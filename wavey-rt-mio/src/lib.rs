@@ -294,7 +294,7 @@ pub struct Engine {
     /// Arrival order of the `Queued` entries of `hello_pending`.
     hello_fifo: VecDeque<HelloKey>,
     /// Worker results taken from the inbox, not yet installed.
-    hello_done: VecDeque<Box<HelloDone>>,
+    hello_done: VecDeque<HelloDone>,
     /// Sessions whose caller retransmitted its ClientHello this turn, with
     /// the address to answer: one entry per session, at most
     /// `HELLO_REPLIES_PER_TURN`. Emptied by every `service` call.
@@ -402,27 +402,36 @@ enum HelloState {
     },
 }
 
-/// Server half of the hybrid key exchange, as the worker returns it.
+/// Server half of the hybrid key exchange.
 type Encapsulated = ([u8; 32], Box<[u8; MLKEM768_CT_LEN]>, wavey_rt_core::SessionCrypto);
 
 struct HelloJob {
     key: HelloKey,
     client_x: [u8; 32],
-    ek: Box<[u8; MLKEM768_EK_LEN]>,
+    boxes: HelloBoxes,
     reply: Arc<HelloInbox>,
+}
+
+/// The engine's memory for a job. It goes to the worker and comes back:
+/// to free memory of another thread can be to wait for that thread, when it
+/// was stopped in the allocator.
+struct HelloBoxes {
+    ek: Box<[u8; MLKEM768_EK_LEN]>,
+    ct: Box<[u8; MLKEM768_CT_LEN]>,
 }
 
 struct HelloDone {
     key: HelloKey,
     /// `None`: the caller's key material was rejected.
-    result: Option<Encapsulated>,
+    result: Option<([u8; 32], wavey_rt_core::SessionCrypto)>,
+    boxes: HelloBoxes,
 }
 
 /// Where the worker leaves results for one engine. The key material in a
 /// queued result is zeroized when it is dropped (`SessionCrypto`'s `Drop`),
 /// used or not.
 struct HelloInbox {
-    done: Sender<Box<HelloDone>>,
+    done: Sender<HelloDone>,
     /// Rung by the worker after a push; the engine checks it once per turn
     /// and looks at the queue only when it rang.
     bell: Doorbell,
@@ -433,7 +442,7 @@ struct HelloInbox {
 struct HelloDesk {
     worker: HandshakeWorker,
     inbox: Arc<HelloInbox>,
-    done: Receiver<Box<HelloDone>>,
+    done: Receiver<HelloDone>,
     /// Jobs submitted whose results have not been taken from `done`: kept
     /// to its capacity, so a worker always has room for its result and
     /// one engine that stands still holds up no other.
@@ -471,12 +480,17 @@ impl HandshakeWorker {
     }
 
     fn run(job: HelloJob) {
-        let result = hybrid_encapsulate(&job.client_x, &job.ek, None)
-            .map(|(srv_x, ct, crypto)| (srv_x, Box::new(ct), crypto));
-        let mut done = Box::new(HelloDone {
+        let mut boxes = job.boxes;
+        let result =
+            hybrid_encapsulate(&job.client_x, &boxes.ek, None).map(|(srv_x, ct, crypto)| {
+                *boxes.ct = ct;
+                (srv_x, crypto)
+            });
+        let mut done = HelloDone {
             key: job.key,
             result,
-        });
+            boxes,
+        };
         // The engine sees to it that there is room (`HelloDesk::out`); if
         // there were none it would be this thread that waits.
         while let Err(TrySendError::Full(back)) = job.reply.done.try_send(done) {
@@ -494,17 +508,22 @@ impl HandshakeWorker {
 const FORWARD_BATCH: usize = 64;
 /// Batches a shard's mailbox holds before further ones are dropped.
 const FORWARD_QUEUE: usize = 256;
+/// Emptied batches that wait for the shard that made them, at most.
+const FORWARD_SPENT: usize = 64;
 
 /// Datagrams one shard read from the shared port for another shard.
 struct ForwardBatch {
+    /// The shard that made it, reuses it and in the end frees it.
+    home: u32,
     data: Vec<u8>,
     /// Source address, offset into `data`, length.
     items: Vec<(SocketAddr, u32, u16)>,
 }
 
 impl ForwardBatch {
-    const fn new() -> Self {
+    const fn new(home: u32) -> Self {
         Self {
+            home,
             data: Vec::new(),
             items: Vec::new(),
         }
@@ -513,6 +532,8 @@ impl ForwardBatch {
 
 struct ShardMailbox {
     tx: Sender<ForwardBatch>,
+    /// Where the owner's own batches come back to.
+    spent: Sender<ForwardBatch>,
     /// Rung by a sender after it queued a batch: the first to ring fires
     /// the waker. Answered by the owner before it empties the queue.
     bell: Doorbell,
@@ -525,6 +546,7 @@ struct ShardSeat {
     socket: Socket,
     tuning: SocketTuning,
     inbox: Receiver<ForwardBatch>,
+    spent: Receiver<ForwardBatch>,
 }
 
 struct ShardShared {
@@ -639,13 +661,16 @@ impl ShardGroup {
                 local_addr = bound;
             }
             let (tx, inbox) = bounded(FORWARD_QUEUE);
+            let (spent_tx, spent) = bounded(FORWARD_SPENT);
             seats.push(ShardSeat {
                 socket,
                 tuning,
                 inbox,
+                spent,
             });
             mailboxes.push(ShardMailbox {
                 tx,
+                spent: spent_tx,
                 bell: Doorbell::new(),
                 waker: OnceLock::new(),
             });
@@ -702,7 +727,7 @@ impl ShardGroup {
     ) -> io::Result<Engine> {
         let seat = self.take_seat(index)?;
         let _ = self.0.mailboxes[index].waker.set(waker.into());
-        let link = self.link(index, seat.inbox);
+        let link = self.link(index, seat.inbox, seat.spent);
         Engine::from_socket(
             WaitSource::Caller(registry, token),
             seat.socket,
@@ -719,7 +744,7 @@ impl ShardGroup {
     /// datagrams to it.
     pub fn open_engine(&self, index: usize) -> io::Result<Engine> {
         let seat = self.take_seat(index)?;
-        let link = self.link(index, seat.inbox);
+        let link = self.link(index, seat.inbox, seat.spent);
         let engine = Engine::from_socket(
             WaitSource::Own,
             seat.socket,
@@ -747,14 +772,20 @@ impl ShardGroup {
             })
     }
 
-    fn link(&self, index: usize, inbox: Receiver<ForwardBatch>) -> Box<ShardLink> {
+    fn link(
+        &self,
+        index: usize,
+        inbox: Receiver<ForwardBatch>,
+        spent: Receiver<ForwardBatch>,
+    ) -> Box<ShardLink> {
         let count = self.count();
         Box::new(ShardLink {
             group: Arc::clone(&self.0),
             index: index as u32,
             count: count as u32,
             inbox,
-            out: (0..count).map(|_| ForwardBatch::new()).collect(),
+            spent,
+            out: (0..count).map(|_| ForwardBatch::new(index as u32)).collect(),
             dirty: false,
             forwarded: 0,
             received: 0,
@@ -769,6 +800,8 @@ struct ShardLink {
     index: u32,
     count: u32,
     inbox: Receiver<ForwardBatch>,
+    /// This shard's batches that others have emptied.
+    spent: Receiver<ForwardBatch>,
     /// Datagrams for the other shards, gathered during one receive pass.
     out: Vec<ForwardBatch>,
     dirty: bool,
@@ -805,7 +838,11 @@ impl ShardLink {
     }
 
     fn post(&mut self, to: usize) {
-        let batch = std::mem::replace(&mut self.out[to], ForwardBatch::new());
+        let next = self.spent.try_recv();
+        // One more is freed, so that they do not pile up.
+        drop(self.spent.try_recv());
+        let next = next.unwrap_or(ForwardBatch::new(self.index));
+        let batch = std::mem::replace(&mut self.out[to], next);
         let n = batch.items.len() as u64;
         let mailbox = &self.group.mailboxes[to];
         match mailbox.tx.try_send(batch) {
@@ -821,6 +858,14 @@ impl ShardLink {
             // socket buffer would.
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => self.dropped += n,
         }
+    }
+
+    /// Sends an emptied batch back to the shard that made it.
+    fn give_back(&self, mut batch: ForwardBatch) {
+        batch.data.clear();
+        batch.items.clear();
+        // (No room: it is freed here.)
+        let _ = self.group.mailboxes[batch.home as usize].spent.try_send(batch);
     }
 
     /// Hands over everything gathered in this receive pass.
@@ -2678,7 +2723,10 @@ impl Engine {
             match desk.worker.jobs.submit(HelloJob {
                 key,
                 client_x: hs.pubkey,
-                ek: ek.take().expect("checked above"),
+                boxes: HelloBoxes {
+                    ek: ek.take().expect("checked above"),
+                    ct: Box::new([0; MLKEM768_CT_LEN]),
+                },
                 reply: Arc::clone(&desk.inbox),
             }) {
                 Ok(()) => {
@@ -2696,7 +2744,7 @@ impl Engine {
                 }
                 // No room (or no threads left): this thread does it.
                 Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
-                    ek = Some(job.ek);
+                    ek = Some(job.boxes.ek);
                 }
             }
         }
@@ -2855,8 +2903,9 @@ impl Engine {
                 let (latency_us, echo_ts32) = (*latency_us, *echo_ts32);
                 self.hello_pending.remove(&done.key);
                 match done.result {
-                    Some(pqc) => {
-                        self.accept_hello(now_us, done.key, latency_us, echo_ts32, Some(pqc));
+                    Some((srv_x, crypto)) => {
+                        let pqc = Some((srv_x, done.boxes.ct, crypto));
+                        self.accept_hello(now_us, done.key, latency_us, echo_ts32, pqc);
                     }
                     None => self.hello_stats.rejected += 1,
                 }
@@ -2929,6 +2978,7 @@ impl Engine {
             taken += batch.items.len();
             if let Some(link) = self.shard.as_mut() {
                 link.received += batch.items.len() as u64;
+                link.give_back(batch);
             }
             if taken >= MAX_READ_PER_PASS {
                 // Leave the rest for the next turn, like the socket.
@@ -4169,5 +4219,44 @@ mod rx_cost_probe {
             per_round[per_round.len() / 10],
             per_round[per_round.len() / 2]
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod forward_tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_batch_comes_back_to_the_shard_that_made_it() {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let group = ShardGroup::bind(any, 2, &EngineConfig::default()).unwrap();
+        let link = |index| {
+            let seat = group.take_seat(index).unwrap();
+            group.link(index, seat.inbox, seat.spent)
+        };
+        let (mut a, mut b) = (link(0), link(1));
+        let mut memory = std::collections::HashSet::new();
+        for round in 0..20u8 {
+            a.forward(1, any, &[round; 100]);
+            a.post_all();
+            let batch = b.inbox.try_recv().unwrap();
+            assert_eq!((batch.home, &batch.data[..]), (0, &[round; 100][..]));
+            memory.insert(batch.data.as_ptr());
+            b.give_back(batch);
+        }
+        assert_eq!(memory.len(), 2, "one under way, one being filled");
+        // A shard that sends no more keeps a bounded number of them.
+        for _ in 0..2 {
+            for _ in 0..FORWARD_QUEUE {
+                a.forward(1, any, &[0; 100]);
+                a.post_all();
+            }
+            while let Some(batch) = b.inbox.try_recv() {
+                b.give_back(batch);
+            }
+        }
+        let back = std::iter::from_fn(|| a.spent.try_recv()).count();
+        assert_eq!(back, FORWARD_SPENT);
+        assert_eq!(a.dropped + b.dropped, 0);
     }
 }
