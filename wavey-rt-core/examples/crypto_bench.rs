@@ -7,6 +7,8 @@
 //! crypto_bench aead 256,384,512       (payload sizes to measure; default 48,188,512,1316,1448)
 //! crypto_bench count seal 1316 100000 (exactly that many calls and nothing else, for an
 //!                                      instruction counter; also `seal_into`, `open`, `open_into`)
+//! crypto_bench count generate 0 10000 (the same for the handshake: also `encapsulate`,
+//!                                      `decapsulate`, and `handshake`, which is all three)
 //! ```
 //!
 //! `WAVEY_RT_AEAD=<kernel>` selects the AES-256-GCM kernel (see
@@ -80,6 +82,9 @@ fn aead(plen: usize, iters: u32, reps: u32) {
 /// the wire's 24 bytes of AAD: run it under an instruction counter with two
 /// different counts and divide the difference.
 fn count_ops(op: &str, plen: usize, count: u64) {
+    if ["generate", "encapsulate", "decapsulate", "handshake"].contains(&op) {
+        return count_handshakes(op, count);
+    }
     let (k1, k2) = ([0x11u8; 32], [0x22u8; 32]);
     let tx = SessionCrypto::from_keys(k1, k2);
     let rx = SessionCrypto::from_keys(k2, k1);
@@ -110,10 +115,39 @@ fn count_ops(op: &str, plen: usize, count: u64) {
                 let t = tx.encrypt_in_place(1, 7, 0, &aad, &mut ct);
                 assert_eq!(t, tag);
             }
-            other => panic!("unknown operation {other}: seal, seal_into, open, open_into"),
+            other => panic!(
+                "unknown operation {other}: seal, seal_into, open, open_into, \
+                 generate, encapsulate, decapsulate, handshake"
+            ),
         }
     }
     black_box((tags, &out, &buf));
+}
+
+/// Exactly `count` calls of one step of the hybrid handshake, or of all three.
+/// Keys are random and ML-KEM samples its matrix by rejection, so the count per
+/// call is an average: use thousands of calls.
+fn count_handshakes(op: &str, count: u64) {
+    let kp = HybridKeypair::generate();
+    let (cx, ek) = (kp.x25519_public_bytes(), kp.mlkem_ek_bytes());
+    let (sx, ct, _) = hybrid_encapsulate(&cx, &ek, None).unwrap();
+    for _ in 0..count {
+        match op {
+            "generate" => drop(black_box(HybridKeypair::generate())),
+            "encapsulate" => {
+                black_box(hybrid_encapsulate(black_box(&cx), black_box(&ek), None).unwrap());
+            }
+            "decapsulate" => {
+                black_box(kp.decapsulate(black_box(&sx), black_box(&ct), None).unwrap());
+            }
+            _ => {
+                let kp = HybridKeypair::generate();
+                let (cx, ek) = (kp.x25519_public_bytes(), kp.mlkem_ek_bytes());
+                let (sx, ct, server) = hybrid_encapsulate(&cx, &ek, None).unwrap();
+                black_box((server, kp.decapsulate(&sx, &ct, None).unwrap()));
+            }
+        }
+    }
 }
 
 fn handshake(iters: u32, reps: u32) {

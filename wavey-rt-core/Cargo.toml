@@ -13,26 +13,34 @@ documentation = "https://docs.rs/wavey-rt-core"
 readme = "../README.md"
 description = "Sans-I/O broadcast-grade real-time video transport core (frame-native, SIMD sliding-window RLNC FEC + coded ARQ, 1-RTT crypto, multipath)"
 
+# Cryptography and nothing else: what each of these is for, who has looked at it
+# and what it brings along is in docs/crypto-dependencies.md. The whole tree is
+# held to scripts/allowed-crates.txt by scripts/check_dependencies.sh.
 [dependencies]
+# The portable fallback, and the reference of the tests, for the kernels in
+# src/crypto/aead. Its random number support and its `alloc` stay off.
 # Not with `zeroize`: that feature volatile-wipes a clone of the GHASH state on
 # every seal and open. `crypto.rs` wipes the cached key once instead, when the
 # session's keys drop.
-aes-gcm = "0.11"
-fips204 = "0.5"
-fips205 = "0.5"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 # The FEC kernels: an exact copy of another repository, see
 # scripts/gf256_simd_copy.sh. Cargo leaves out the path when it packages this
 # crate, so gf256-simd has to be on crates.io before the next release of this
 # crate, and of wavey-rt-mio and wavey-rt if they need that release.
 gf256-simd = { version = "0.1.0", path = "../third_party/gf256-simd" }
-getrandom = "0.2"
-# ML-KEM-768 (FIPS 203): formally verified, AVX2 / NEON selected at run time.
+# ML-KEM-768 (FIPS 203): AVX2 / NEON selected at run time; formally verified in
+# part (not its NEON code, and not audited).
 # Pinned: the crate is 0.0.x and pins its own sub-crates exactly.
 libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 subtle = "2"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 # 1.4.1: first release with `Zeroize for [MaybeUninit<_>]` (the AEAD key wipe).
 zeroize = "1.4.1"
+
+# src/crypto/random.rs asks the system itself where that has been tested; these
+# are the other systems. The same condition is on `mod os` there.
+[target.'cfg(not(any(target_vendor = "apple", all(any(target_os = "linux", target_os = "android"), any(all(target_arch = "x86_64", target_pointer_width = "64"), target_arch = "aarch64", target_arch = "x86", target_arch = "arm", target_arch = "riscv64")))))'.dependencies]
+getrandom = "0.2"
 
 [dev-dependencies]
 # Independent FIPS 203 implementation (the one used before libcrux-ml-kem):

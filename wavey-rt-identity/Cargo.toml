@@ -1,0 +1,34 @@
+# Not a member of the wavey-rt workspace, on purpose: fips204, fips205 and what
+# they need stay out of the lock file, the builds and the dependency trees of the
+# three crates, none of which uses an identity key. Test it with
+#
+#   cargo test --release --manifest-path wavey-rt-identity/Cargo.toml
+[workspace]
+
+[package]
+name = "wavey-rt-identity"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+authors = ["Wavey AI <engineering@wavey.ai>"]
+repository = "https://github.com/wavey-ai/wavey-rt"
+homepage = "https://wavey.baby"
+publish = false
+description = "Long-term identities for wavey-rt: ML-DSA-65 signatures over the hybrid handshake, certified by an SLH-DSA-SHA2-128s root"
+
+[dependencies]
+# Neither crate has been audited: ../docs/crypto-dependencies.md.
+# 0.5.2: RUSTSEC-2026-0682 and RUSTSEC-2026-0707.
+fips204 = { version = "0.5.2", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+fips205 = { version = "0.5", default-features = false, features = ["default-rng", "slh-dsa-sha2-128s"] }
+wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
+
+[profile.dev.package.fips204]
+opt-level = 3
+[profile.dev.package.fips205]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3

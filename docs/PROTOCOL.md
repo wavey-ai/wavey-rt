@@ -121,8 +121,11 @@ The receiver verifies with the reverse ordering.
 The final fields carry latency, payload limit, capability bits and the sender's connection ID.
 
 Provision matching directional keys through `SessionConfig::crypto` before connecting, or
-establish them via the wire-compatible 3-layer NIST post-quantum `crypto` helpers (shared
-identically across Rust `wavey-rt-core` and pure Blood `wavey-rt-blood`):
+establish them via the wire-compatible 3-layer NIST post-quantum helpers (shared identically
+across Rust and pure Blood `wavey-rt-blood`). The engine's own handshake is layer 1. Layers 2 and 3
+are for programs that carry the signature and the certificate themselves; in Rust they are in
+[`wavey-rt-identity`](../wavey-rt-identity/), a crate outside the workspace, so that the three
+crates do not depend on signature code ([crypto-dependencies.md](crypto-dependencies.md)):
 
 - **Layer 1 — Ephemeral Confidentiality:** Hybrid **X25519 + NIST FIPS 203 ML-KEM-768** + optional
   PSK mixed via `BLAKE3::derive_key("wavey-rt v1 x25519+mlkem768 aes256")` (ClientHello 1,276 B,
