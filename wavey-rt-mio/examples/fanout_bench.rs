@@ -3449,16 +3449,21 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     /// Hands out UDP port ranges on 127.0.0.1 that are free right now and
-    /// that no other test of this process was given.
+    /// that no other test of this process was given. They lie below the ports
+    /// the kernel picks for a socket that does not ask for one (32,768 and up on
+    /// Linux). A server socket that is given a port of a range handed out here
+    /// makes the audience's bind fail, or the two share it and what viewers
+    /// send to the server goes to the audience's more specific address.
     fn free_ports(n: u16) -> u16 {
+        const RANGE: std::ops::Range<u16> = 10_000..21_000;
         static NEXT: StdMutex<u16> = StdMutex::new(0);
         let mut next = NEXT.lock().unwrap();
         if *next == 0 {
-            *next = 24_000 + (std::process::id() % 97) as u16 * 256;
+            *next = RANGE.start + (std::process::id() % 32) as u16 * 256;
         }
         loop {
-            let base = *next;
-            *next = if base > 60_000 { 24_000 } else { base + n };
+            let base = if *next + n > RANGE.end { RANGE.start } else { *next };
+            *next = base + n;
             let free = (0..n).all(|i| std::net::UdpSocket::bind(("127.0.0.1", base + i)).is_ok());
             if free {
                 return base;
