@@ -17,16 +17,13 @@ build() { # the arguments of cargo test
 unit=$(build --lib) residue=$(build --test residue)
 [ -x "$unit" ] && [ -x "$residue" ]
 
-# QEMU has no seccomp filters.
-skip=(--skip sandboxed)
-
 out=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$out"' EXIT
 
 run() { # CPU, the kernels that must be there; the first must be selected
   local log="$out/$1.log" want=${2%%,*} got k
   WAVEY_RT_TEST_EMULATED=1 WAVEY_RT_TEST_REQUIRE=$2 \
-    "$qemu" -cpu "$1" "$unit" --nocapture crypto:: "${skip[@]}" > "$log" 2>&1 || return 1
+    "$qemu" -cpu "$1" "$unit" --nocapture crypto:: > "$log" 2>&1 || return 1
   got=$(sed -n 's/.*selected for this process: //p' "$log")
   echo "$1: selected $got; $(sed -n 's/^test result: //p' "$log")"
   [ "$got" = "$want" ] || { echo "expected $want" >> "$log"; return 1; }

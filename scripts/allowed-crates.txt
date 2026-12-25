@@ -1,5 +1,5 @@
-# The crates that wavey-rt-core, wavey-rt-mio and wavey-rt may bring into a program, or
-# use in their tests. All are our own and in this repository: nothing from outside is
+# The crates that wavey-rt-core, wavey-rt-mio, wavey-rt and wavey-rt-identity may bring into
+# a program, or use in their tests. All are our own and in this repository: nothing from outside is
 # allowed, on any system, cryptography included (the owner's decision, December 2026).
 # scripts/check_dependencies.sh says what the columns are and holds the trees to it;
 # docs/crypto-dependencies.md says what the cryptography was tested against, and that
@@ -7,15 +7,19 @@
 #
 # Both directories are exact copies of a commit: scripts/third_party_copy.sh.
 #
-# NAME          BY    WHERE  why
+# NAME          BY             WHERE  why
 
-gf256-simd      core  *      the FEC kernels, third_party/gf256-simd
+gf256-simd      core           *      the FEC kernels, third_party/gf256-simd
 
-aes-gcm-simd    core  *      AES-256-GCM, third_party/session-crypto/aes-gcm-simd
-ml-kem-simd     core  *      ML-KEM-768, third_party/session-crypto/ml-kem-simd
-x25519-simd     core  *      X25519, third_party/session-crypto/x25519-simd
-secret-bytes    core  *      comparing, wiping, random bytes, third_party/session-crypto/secret-bytes
-keccak-simd     -     *      SHA-3 and SHAKE, with ml-kem-simd, third_party/session-crypto/keccak-simd
+aes-gcm-simd    core           *      AES-256-GCM, third_party/session-crypto/aes-gcm-simd
+ml-kem-simd     core           *      ML-KEM-768, third_party/session-crypto/ml-kem-simd
+x25519-simd     core           *      X25519, third_party/session-crypto/x25519-simd
+secret-bytes    core,identity  *      comparing, wiping, random bytes, third_party/session-crypto/secret-bytes
+# With ml-kem-simd and ml-dsa-simd; wavey-rt-identity names it for its tests only.
+keccak-simd     identity       *      SHA-3 and SHAKE, third_party/session-crypto/keccak-simd
+
+ml-dsa-simd     identity       *      ML-DSA-65, third_party/session-crypto/ml-dsa-simd
+slh-dsa-simd    identity       *      SLH-DSA-SHA2-128s, third_party/session-crypto/slh-dsa-simd
 
 # Only for tests.
-test-support    core  *      what a call leaves behind, third_party/session-crypto/test-support
+test-support    core,identity  *      what a call leaves behind, third_party/session-crypto/test-support

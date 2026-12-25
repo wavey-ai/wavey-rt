@@ -99,8 +99,22 @@ opt-level = 3
 and with `wavey-rt-identity` the same for `ml-dsa-simd` and `slh-dsa-simd`. A
 release build needs nothing. It also makes such builds fast enough to use.
 
+Without these lines an unoptimised build is slower than one with the crates from outside was, without
+lines for those, wherever X25519 has to do with somebody else's key (instructions, x86-64):
+
+| | with crates from outside | now |
+| --- | ---: | ---: |
+| `EphemeralKeypair::derive_session` | 3,899,951 | 7,415,955 (+90%) |
+| `EphemeralKeypair::try_derive_session` refusing a key of low order | 3,728,177 | 7,308,617 (+96%) |
+| `hybrid_encapsulate` refusing a key of low order | 5,392,878 | 7,329,274 (+36%) |
+| `EphemeralKeypair::generate` | 1,365,939 | 1,487,170 (+9%) |
+
+A whole hybrid handshake is quicker in such a build as well: `HybridKeypair::generate` 12.7 to 5.2
+million instructions, `hybrid_encapsulate` 18.0 to 13.5, `decapsulate` 17.1 to 10.1.
+
 **Run the tests for what is left behind with its own compiler and profile**, if that matters to it:
-`cargo test --release -p wavey-rt-core --test residue --test handshake_residue`. What an optimiser
+`cargo test --release -p wavey-rt-core --test residue --test handshake_residue`, and
+`cargo test --release --test residue` in `wavey-rt-identity`. What an optimiser
 puts on the stack is a property of each build. Those that `scripts/x86_64_builds.sh` and
 `scripts/aarch64_linux.sh` name were found to leave nothing on the stack, in registers or in freed
 memory. `opt-level` 1, `"s"` and `"z"`, and `lto = "off"` with more than one codegen unit, are not among
@@ -108,15 +122,19 @@ them: there something of AES-GCM's can be left.
 
 ## Systems
 
-Random bytes come from the system: `getrandom` on Linux, Android and FreeBSD, `getentropy` on macOS,
-CommonCrypto on iOS, `ProcessPrng` on Windows. Where Linux has no such call or a sandbox forbids it,
-`wavey-rt-core/src/crypto/random.rs` reads `/dev/urandom` once the kernel's generator is seeded
-(`wavey-rt-identity` gives an error there).
+Random bytes come from the system, for all of the crates by way of `secret-bytes`: `getrandom` on
+Linux, Android, FreeBSD, DragonFly BSD, NetBSD, illumos and Solaris, `getentropy` on macOS, OpenBSD and
+WASI, CommonCrypto on iOS, `ProcessPrng` on Windows. Where Linux has no such call or a sandbox forbids
+it, `/dev/urandom` is read, once the kernel's generator is seeded. If the system gives none in either
+way, the functions that make keys, answer a handshake or sign **panic**: they return no key.
 
-**On any other system the crates do not compile**: NetBSD, OpenBSD, DragonFly BSD, illumos, WASI, and
-Linux on processors other than x86, Arm, RISC-V 64, LoongArch 64, POWER 64 and s390x. The versions
-with crates from outside did build for some of those. An entry in the table of
-`secret-bytes/src/random.rs` is all that is missing.
+The tests have been run on Linux, macOS and, those of `secret-bytes`, on Windows. **For all other
+systems it was only checked that it compiles**: `wavey-rt-core` and `wavey-rt-identity` for NetBSD,
+OpenBSD, DragonFly BSD, FreeBSD, illumos, Solaris, WASI, iOS, Android and Windows, and for Linux on x86
+(also x32), Arm, RISC-V 64, LoongArch 64, POWER (32 and 64 bits), s390x and SPARC 64;
+`wavey-rt-mio` and `wavey-rt` for those of them whose sockets they know, which excludes WASI and Linux
+with 32 bits or the high byte first. On a system that is not in the table of
+`secret-bytes/src/random.rs` (`wasm32-unknown-unknown`, Haiku) the crates do not compile.
 
 The vector code for AES-GCM needs the processor's AES instructions: any x86-64 of the last ten years,
 AArch64 with the cryptography extension. Without them a bitsliced version runs, in constant time and

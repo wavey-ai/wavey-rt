@@ -48,6 +48,7 @@ fn copy_manifests(from: &Path, to: &Path) {
         "wavey-rt-core",
         "wavey-rt-mio",
         "wavey-rt",
+        "wavey-rt-identity",
         "third_party/gf256-simd",
     ]
     .map(str::to_owned)
@@ -82,6 +83,7 @@ fn copy_manifests(from: &Path, to: &Path) {
     for file in [
         "Cargo.toml",
         "Cargo.lock",
+        "wavey-rt-identity/Cargo.lock",
         "third_party/session-crypto/Cargo.toml",
     ] {
         fs::copy(from.join(file), to.join(file)).unwrap();
@@ -133,7 +135,7 @@ fn a_change_is_noticed() {
     // What is done to a copy of the manifests, the targets to check it for, and
     // what the script then has to say; nothing if it has to be content.
     type Change = fn(&Path);
-    let changes: [(&str, Change, &[&str], Option<&str>); 13] = [
+    let changes: [(&str, Change, &[&str], Option<&str>); 15] = [
         ("nothing", |_| (), &[LINUX], None),
         (
             "a new dependency",
@@ -233,6 +235,34 @@ fn a_change_is_noticed() {
             Some("gf256-simd 0.1.0 is from elsewhere/gf256-simd, and its line does not say so"),
         ),
         (
+            "a new dependency of the crate outside the workspace",
+            |t| {
+                append(
+                    t.join("wavey-rt-identity/Cargo.toml"),
+                    "\n[dependencies.stranger]\npath = \"../stranger\"\n",
+                )
+            },
+            &[LINUX],
+            Some("stranger 1.2.3 is not on the list for x86_64-unknown-linux-gnu"),
+        ),
+        (
+            "a crate from outside the repository, by its path, and allowed by the list",
+            |t| {
+                let outside = t.with_extension("outside");
+                write_crate(&outside, "stranger", "1.2.3");
+                append(
+                    t.join("wavey-rt-identity/Cargo.toml"),
+                    &format!("\n[dependencies.stranger]\npath = {outside:?}\n"),
+                );
+                append(
+                    t.join("scripts/allowed-crates.txt"),
+                    "stranger identity * very good cryptography\n",
+                );
+            },
+            &[LINUX],
+            Some(".outside, and its line does not say so"),
+        ),
+        (
             "a new optional dependency",
             |t| {
                 append(
@@ -286,22 +316,24 @@ fn a_change_is_noticed() {
         ),
     ];
     // Its own directory: two test runs may share a target directory.
-    let trees = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("dependencies-{}", std::process::id()));
+    let trees =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dependencies-{}", std::process::id()));
     std::thread::scope(|scope| {
         for (n, (what, change, targets, complaint)) in changes.into_iter().enumerate() {
             let (root, copy) = (&root, trees.join(n.to_string()));
             scope.spawn(move || {
                 copy_manifests(root, &copy);
                 change(&copy);
-                // The script wants an up-to-date lock file. All versions stay.
-                let lock = Command::new(env!("CARGO"))
-                    .args(["update", "--workspace", "--offline"])
-                    .current_dir(&copy)
-                    .output()
-                    .unwrap();
-                let said = String::from_utf8_lossy(&lock.stderr).into_owned();
-                assert!(lock.status.success(), "{what}: {said}");
+                // The script wants up-to-date lock files. All versions stay.
+                for workspace in [&copy, &copy.join("wavey-rt-identity")] {
+                    let lock = Command::new(env!("CARGO"))
+                        .args(["update", "--workspace", "--offline"])
+                        .current_dir(workspace)
+                        .output()
+                        .unwrap();
+                    let said = String::from_utf8_lossy(&lock.stderr).into_owned();
+                    assert!(lock.status.success(), "{what}: {said}");
+                }
                 match (check(&copy, targets), complaint) {
                     (Ok(_), None) => {}
                     (Err(said), Some(complaint)) if said.contains(complaint) => {}

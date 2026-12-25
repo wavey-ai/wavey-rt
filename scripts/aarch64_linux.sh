@@ -1,10 +1,10 @@
 #!/bin/bash
 # Tests the cryptography as it is compiled for AArch64 Linux, in QEMU's user mode on
 # another machine: the quick tests, with the known answers of all of it, and above all
-# what the two NEON kernels and a handshake leave behind, which depends on the target
-# and on the build. For a generic CPU and three others, and for the ways to link that
-# `x86_64_builds.sh` also tries. (The kernels' own tests: `scripts/aarch64_linux.sh` in
-# third_party/session-crypto/aes-gcm-simd.)
+# what the two NEON kernels, a handshake and the signatures of `wavey-rt-identity` leave
+# behind, which depends on the target and on the build. For a generic CPU and three
+# others, and for the ways to link that `x86_64_builds.sh` also tries. (The kernels' own
+# tests: `scripts/aarch64_linux.sh` in third_party/session-crypto/aes-gcm-simd.)
 #
 #   rustup target add aarch64-unknown-linux-musl
 #   QEMU_AARCH64=/path/to/qemu-aarch64 scripts/aarch64_linux.sh
@@ -37,6 +37,12 @@ residue() { # name, compiler flags
     WAVEY_RT_AEAD=$k run "$1" "$2" --test residue --test handshake_residue -- --nocapture ||
       return 1
   done
+  # It has a workspace, and with that a profile, of its own.
+  CARGO_TARGET_DIR="$root/arm-$1/identity" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$flags $2" \
+    CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} \
+    cargo test --release --manifest-path wavey-rt-identity/Cargo.toml --target $target \
+    --test residue
 }
 profile() { # name, compiler flags, what the release profile has instead of its own
   local setting
@@ -48,8 +54,7 @@ names=() ids=()
 start() { # a function and its arguments, the first of them a name
   "$@" > "$root/arm-$2.log" 2>&1 & ids+=($!); names+=("$2")
 }
-# (QEMU has no seccomp filters.)
-start run tests "" --lib -- --nocapture crypto:: --skip sandboxed
+start run tests "" --lib -- --nocapture crypto::
 start residue generic ""
 start profile fat "" LTO=fat
 start profile fat-1-unit "" LTO=fat CODEGEN_UNITS=1

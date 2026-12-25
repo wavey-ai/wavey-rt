@@ -2,8 +2,8 @@
 # What the AES-GCM kernels and a handshake leave on the stack, in registers and in
 # freed memory depends on the build, and a program that uses the library is built
 # with a profile of its own, not with the one of this workspace. Runs
-# `tests/residue.rs`, for every kernel this CPU has, `tests/handshake_residue.rs`
-# and `stack_moves.sh` in the builds below. x86-64, with `objdump`. Takes a few
+# `tests/residue.rs`, for every kernel this CPU has, `tests/handshake_residue.rs`, the
+# test of the signatures in `wavey-rt-identity` and `stack_moves.sh` in the builds below. x86-64, with `objdump`. Takes a few
 # minutes; only a CPU with AVX-512 has all five kernels.
 #
 #   rustup toolchain install 1.92.0
@@ -66,7 +66,10 @@ look() { # name, compiler, flags or `-`, settings of the profile
   "$bin" || return 1
   bin=$(sed -n 's/.*"executable":"\([^"]*\/residue-[^"]*\)".*/\1/p' "$root/build-$name.json")
   "$bin" --nocapture || return 1
-  scripts/stack_moves.sh "$bin"
+  scripts/stack_moves.sh "$bin" || return 1
+  # It has a workspace, and with that a profile, of its own.
+  CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} CARGO_TARGET_DIR="$root/build-$name/identity" \
+    cargo test --release --manifest-path wavey-rt-identity/Cargo.toml --test residue
 }
 
 mkdir -p "$root"
@@ -84,7 +87,7 @@ done <<< "$builds"
 for i in "${!ids[@]}"; do
   name=${names[$i]} log="$root/build-${names[$i]}.log"
   if wait "${ids[$i]}"; then
-    echo "$name: $(grep -c 'calls, left on the stack: nothing' "$log") kernels and a handshake, nothing left"
+    echo "$name: $(grep -c 'calls, left on the stack: nothing' "$log") kernels, a handshake and signatures, nothing left"
   else
     bad=1; echo "$name: FAILED"
     grep -vE '^ *(Compiling|Finished)|: not on this CPU$' "$log" | tail -40 | cut -c1-300

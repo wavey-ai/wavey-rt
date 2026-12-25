@@ -1,6 +1,7 @@
 #!/bin/sh
 # wavey-rt has no dependencies from outside, on no system, not even for its tests:
-# everything a program gets with one of the three crates is in this repository. Fails
+# everything a program gets with one of its crates, wavey-rt-core, wavey-rt-mio, wavey-rt
+# and wavey-rt-identity (which has a workspace of its own), is in this repository. Fails
 # if that is not so, or if anything is there that is not written down: the crates'
 # normal, build and dev-dependencies, and all that those bring along, with every
 # feature on, for any system at once and for each of those below.
@@ -12,7 +13,7 @@
 #
 #   NAME  BY  WHERE  why
 #
-# BY     which of core, mio and rt may name it in their Cargo.toml, with commas;
+# BY     which of core, mio, rt and identity may name it in their Cargo.toml, with commas;
 #        "-" if it may only be brought along by another crate on the list
 # WHERE  the targets that may have it: "*", or shell patterns with commas
 #
@@ -77,11 +78,19 @@ trap 'rm -rf "$tmp"' EXIT
 tree() { # what to call the target, then the arguments of cargo tree
     name=$1
     shift
-    if ! "$cargo" tree --locked --all-features -e normal,build,dev --prefix depth \
-        -p wavey-rt-core -p wavey-rt-mio -p wavey-rt "$@" > "$tmp/tree" 2> "$tmp/err"
+    tree_of Cargo.toml -p wavey-rt-core -p wavey-rt-mio -p wavey-rt "$@"
+    if [ -e wavey-rt-identity/Cargo.toml ]; then
+        tree_of wavey-rt-identity/Cargo.toml -p wavey-rt-identity "$@"
+    fi
+}
+tree_of() { # the manifest, then the arguments of cargo tree
+    manifest=$1
+    shift
+    if ! "$cargo" tree --manifest-path "$manifest" --locked --all-features \
+        -e normal,build,dev --prefix depth "$@" > "$tmp/tree" 2> "$tmp/err"
     then
         cat "$tmp/err" >&2
-        echo "check_dependencies: cargo cannot show the tree ($name)" >&2
+        echo "check_dependencies: cargo cannot show the tree of $manifest ($name)" >&2
         exit 1
     fi
     sed -n "s/^\([0-9][0-9]*\)\([^ ]*\) v\([^ ]*\)/$name \1 \2 \3/p" "$tmp/tree"
@@ -124,7 +133,10 @@ function origin(    from) {
     if (index(from, ENVIRON["root"] "/") == 1) from = substr(from, length(ENVIRON["root"]) + 2)
     return from
 }
-BEGIN { ours["wavey-rt-core"] = "core"; ours["wavey-rt-mio"] = "mio"; ours["wavey-rt"] = "rt" }
+BEGIN {
+    ours["wavey-rt-core"] = "core"; ours["wavey-rt-mio"] = "mio"; ours["wavey-rt"] = "rt"
+    ours["wavey-rt-identity"] = "identity"
+}
 FILENAME == list || FILENAME == pending {
     if ($0 ~ /^[ \t]*(#|$)/) next
     if (NF < 4) { complain(FILENAME ":" FNR ": not NAME BY WHERE why: " $0); next }
