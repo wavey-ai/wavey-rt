@@ -350,8 +350,10 @@ fn wide_vectors_measured() -> bool {
         if !Level::Gfni512.is_supported() {
             return false;
         }
-        let vendor = __cpuid(0);
-        let sig = __cpuid(1).eax;
+        // SAFETY: the level above needs CPUID, and every processor that has
+        // it answers these two leaves.
+        #[allow(unused_unsafe)] // The minimum Rust version still asks for `unsafe`.
+        let (vendor, sig) = unsafe { (__cpuid(0), __cpuid(1).eax) };
         return wide_vectors_for((vendor.ebx, vendor.edx, vendor.ecx), sig);
     }
     #[allow(unreachable_code)]
