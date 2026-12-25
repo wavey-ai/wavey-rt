@@ -29,7 +29,13 @@ use wavey_rt_mio::os::thread::CpuSet;
 use wavey_rt_mio::os::udp::{self, Buffer};
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::uring;
-use wavey_rt_mio::{poll_deadline, Events, Interest, Poll, RecvBatch, Token, Waiter, Waker};
+use wavey_rt_mio::{
+    poll_deadline, Events, FeedbackWait, Interest, Poll, RecvBatch, Token, Waiter, Waker,
+};
+
+#[path = "fanout/held.rs"]
+mod held;
+use held::{HeldTrains, Hold};
 
 pub(crate) const SOCK_BUF_CONTRIB: usize = 8 * 1024 * 1024;
 pub(crate) const SOCK_BUF_VIEWER: usize = 128 * 1024;
@@ -296,20 +302,33 @@ struct FrameDone {
 /// - `behind_*`: how long after the first of this host's viewers of the same
 ///   stream a viewer had the frame (one clock, no stamp).
 /// - `last_*`: the same for the last viewer of every frame.
-fn delay_stats_json(mut dones: Vec<FrameDone>) -> String {
+///
+/// `each_frame` (`--delay-stats 2`) adds `frames`: per stream and frame the
+/// first, the median and the last viewer's delay in µs. A frame that is late
+/// for its first viewer already was late before the server had it.
+fn delay_stats_json(mut dones: Vec<FrameDone>, each_frame: bool) -> String {
     let mut delay: Vec<i64> = dones.iter().map(|d| d.delay_us).collect();
     delay.sort_unstable();
     dones.sort_unstable_by_key(|d| (d.contrib, d.frame, d.done_us));
     let (mut behind, mut last) = (Vec::with_capacity(dones.len()), Vec::new());
+    let mut frames = Vec::new();
+    let mut first_delay = Vec::new();
     for same_frame in dones.chunk_by(|a, b| (a.contrib, a.frame) == (b.contrib, b.frame)) {
         let first = same_frame[0].done_us;
+        first_delay.push(same_frame[0].delay_us);
         behind.extend(same_frame.iter().map(|d| (d.done_us - first) as i64));
         last.extend(behind.last().copied());
+        if each_frame {
+            let [first, mid, last] = [0, same_frame.len() / 2, same_frame.len() - 1].map(|i| same_frame[i].delay_us);
+            frames.push(format!("[{},{},{first},{mid},{last}]", same_frame[0].contrib, same_frame[0].frame));
+        }
     }
+    let frames = if each_frame { format!(",\"frames\":[{}]", frames.join(",")) } else { String::new() };
     behind.sort_unstable();
     last.sort_unstable();
+    first_delay.sort_unstable();
     format!(
-        "\"delay_p50_ms\":{:.3},\"delay_p95_ms\":{:.3},\"delay_p99_ms\":{:.3},\"behind_p50_ms\":{:.3},\"behind_p95_ms\":{:.3},\"behind_p99_ms\":{:.3},\"last_p50_ms\":{:.3},\"last_p95_ms\":{:.3}",
+        "\"delay_p50_ms\":{:.3},\"delay_p95_ms\":{:.3},\"delay_p99_ms\":{:.3},\"behind_p50_ms\":{:.3},\"behind_p95_ms\":{:.3},\"behind_p99_ms\":{:.3},\"last_p50_ms\":{:.3},\"last_p95_ms\":{:.3},\"first_p50_ms\":{:.3},\"first_p95_ms\":{:.3}{frames}",
         pct_ms(&delay, 50),
         pct_ms(&delay, 95),
         pct_ms(&delay, 99),
@@ -318,6 +337,8 @@ fn delay_stats_json(mut dones: Vec<FrameDone>) -> String {
         pct_ms(&behind, 99),
         pct_ms(&last, 50),
         pct_ms(&last, 95),
+        pct_ms(&first_delay, 50),
+        pct_ms(&first_delay, 95),
     )
 }
 
@@ -503,50 +524,32 @@ pub(crate) fn send_fd_gso(fd: std::os::fd::RawFd, buf: &[u8], _seg_len: usize, _
 }
 
 pub(crate) struct GsoFlusher {
-    buf: Vec<u8>,
+    /// Where the trains are built, and what is held of them.
+    out: HeldTrains,
     /// The last `flush_fd` stopped because it had sent `max_pkts`, not
     /// because the session had nothing more for this instant or a send
     /// failed: the session may hold more. Its pacer says when
     /// (`Session::next_timeout_us`); a caller that does not come back then
     /// leaves the rest to its next timer sweep.
     capped: bool,
-    /// Send syscalls issued.
-    sends: u64,
-    /// Sends the kernel refused (the datagrams of that send are lost, as
-    /// they always were here: ARQ recovers them).
-    send_errors: u64,
 }
 
 impl GsoFlusher {
+    /// Every train leaves as soon as it is built.
     pub(crate) fn new() -> Self {
-        Self {
-            buf: vec![0u8; MAX_GSO_BYTES + MAX_DATAGRAM_LEN + 64],
-            capped: false,
-            sends: 0,
-            send_errors: 0,
-        }
+        Self::holding(Hold::NONE)
     }
 
-    /// One datagram that is not a session's (a handshake reply).
-    fn send_datagram(&mut self, fd: std::os::fd::RawFd, bytes: &[u8]) -> io::Result<usize> {
-        self.sends += 1;
-        let r = send_fd_gso(fd, bytes, 0, 1);
-        if r.is_err() {
-            self.send_errors += 1;
-        }
-        r
+    /// Trains may wait for each other: the caller ends every round of
+    /// flushes with `out.release()`.
+    fn holding(hold: Hold) -> Self {
+        Self { out: HeldTrains::new(hold), capped: false }
     }
 
-    #[inline]
-    fn send_train(&mut self, fd: std::os::fd::RawFd, len: usize, seg_len: usize, n_pkts: usize) -> io::Result<usize> {
-        self.sends += 1;
-        let r = send_fd_gso(fd, &self.buf[..len], seg_len, n_pkts);
-        if r.is_err() {
-            self.send_errors += 1;
-        }
-        r
-    }
-
+    /// Sends (or holds, see [`GsoFlusher::holding`]) what `sess` has for
+    /// this instant, at most `max_pkts` datagrams, and stops at a train the
+    /// kernel refuses. Returns datagrams and bytes; those of a held train
+    /// count although the kernel may still refuse it (`HeldTrains::refused`).
     pub(crate) fn flush_fd(
         &mut self,
         sess: &mut Session,
@@ -559,15 +562,25 @@ impl GsoFlusher {
         let mut tot_bytes = 0u64;
         self.capped = false;
         if !use_gso || !cfg!(target_os = "linux") {
+            let asks = self.out.has_refused(fd);
             for _ in 0..max_pkts {
-                let Some((_, wlen)) = sess.poll_transmit(now_us, &mut self.buf[..MAX_DATAGRAM_LEN]) else {
+                let Some((_, wlen)) = sess.poll_transmit(now_us, self.out.slot(0)) else {
+                    if asks && tot_pkts > 0 {
+                        self.out.forgive(fd);
+                    }
                     return (tot_pkts, tot_bytes);
                 };
-                if self.send_train(fd, wlen, 0, 1).is_err() {
+                if self.out.push_datagram(fd, wlen, !asks).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += 1;
                 tot_bytes += wlen as u64;
+                if !asks && self.out.has_refused(fd) {
+                    return (tot_pkts, tot_bytes);
+                }
+            }
+            if asks {
+                self.out.forgive(fd);
             }
             self.capped = max_pkts > 0;
             return (tot_pkts, tot_bytes);
@@ -580,7 +593,7 @@ impl GsoFlusher {
         let mut drained = false;
         while rem > 0 {
             if pos + MAX_DATAGRAM_LEN > MAX_GSO_BYTES && batch_pkts > 0 {
-                if self.send_train(fd, pos, seg_len, batch_pkts).is_err() {
+                if self.out.push(fd, pos, seg_len, batch_pkts, 0).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += batch_pkts as u64;
@@ -590,7 +603,7 @@ impl GsoFlusher {
                 batch_pkts = 0;
                 continue;
             }
-            let Some((_, wlen)) = sess.poll_transmit(now_us, &mut self.buf[pos..pos + MAX_DATAGRAM_LEN]) else {
+            let Some((_, wlen)) = sess.poll_transmit(now_us, self.out.slot(pos)) else {
                 drained = true;
                 break;
             };
@@ -605,7 +618,7 @@ impl GsoFlusher {
             } else if wlen < seg_len {
                 pos += wlen;
                 batch_pkts += 1;
-                if self.send_train(fd, pos, seg_len, batch_pkts).is_err() {
+                if self.out.push(fd, pos, seg_len, batch_pkts, 0).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += batch_pkts as u64;
@@ -614,19 +627,18 @@ impl GsoFlusher {
                 seg_len = 0;
                 batch_pkts = 0;
             } else {
-                if self.send_train(fd, pos, seg_len, batch_pkts).is_err() {
+                if self.out.push(fd, pos, seg_len, batch_pkts, wlen).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
                 tot_pkts += batch_pkts as u64;
                 tot_bytes += pos as u64;
-                self.buf.copy_within(pos..pos + wlen, 0);
                 seg_len = wlen;
                 pos = wlen;
                 batch_pkts = 1;
             }
         }
         if batch_pkts > 0 {
-            if self.send_train(fd, pos, seg_len, batch_pkts).is_ok() {
+            if self.out.push(fd, pos, seg_len, batch_pkts, 0).is_ok() {
                 tot_pkts += batch_pkts as u64;
                 tot_bytes += pos as u64;
             } else {
@@ -795,6 +807,10 @@ fn run_contrib_tx(args: &[String]) -> String {
     let use_gso = arg_u64(args, "--gso", 1) != 0;
     let workers = arg_u64(args, "--workers", 4).max(1).min(contribs.max(1) as u64) as usize;
     let delay_stats = arg_u64(args, "--delay-stats", 0) != 0;
+    // Frames of this many bytes, one datagram each, instead of a multiple of
+    // a full datagram as `--rate-mbps` asks for: an audio frame, say.
+    let frame_bytes = arg_u64(args, "--frame-bytes", 0) as usize;
+    assert!(frame_bytes == 0 || (20..=MTU).contains(&frame_bytes), "--frame-bytes: 20 to {MTU}");
 
     let total_frames = (fps * secs) as usize;
     let frame_interval_us = 1_000_000u64 / fps.max(1);
@@ -834,7 +850,7 @@ fn run_contrib_tx(args: &[String]) -> String {
                         rate_mbps
                     };
                     let fb = ((r * 1_000_000.0 / 8.0 / fps as f64) as usize).max(MTU);
-                    fbytes.push((fb + MTU - 1) / MTU * MTU);
+                    fbytes.push(if frame_bytes > 0 { frame_bytes } else { (fb + MTU - 1) / MTU * MTU });
                     next_frame_us[i] = (c as u64 * frame_interval_us) / contribs.max(1) as u64;
                 }
 
@@ -855,11 +871,11 @@ fn run_contrib_tx(args: &[String]) -> String {
                         while next_fid[i] < total_frames && next_frame_us[i] <= now_us {
                             let fid = next_fid[i] as u32;
                             let fb = fbytes[i];
-                            let fcnt = (fb / MTU) as u16;
+                            let fcnt = fb.div_ceil(MTU) as u16;
                             let mut payload = vec![0u8; fb];
                             let stamp_us = if delay_stats { wall_us() } else { now_us };
                             for fi in 0..fcnt as usize {
-                                stamp_frag(&mut payload[fi * MTU..(fi + 1) * MTU], fid, fi as u16, fcnt, c as u32, stamp_us);
+                                stamp_frag(&mut payload[fi * MTU..fb.min((fi + 1) * MTU)], fid, fi as u16, fcnt, c as u32, stamp_us);
                             }
                             let _ = sessions[i].send_frame(now_us, fid, Priority::Idr, &payload);
                             next_fid[i] += 1;
@@ -1291,7 +1307,7 @@ fn run_aud_rx(args: &[String]) -> String {
     let steady_p99 = pct(&mut steady_jits, 99);
     let heavy_p99 = pct(&mut heavy_jits, 99);
     let join_p99 = pct(&mut join_lats, 99);
-    let delay_json = if delay_stats { format!(",{}", delay_stats_json(dones)) } else { String::new() };
+    let delay_json = if delay_stats { format!(",{}", delay_stats_json(dones, arg_u64(args, "--delay-stats", 0) > 1)) } else { String::new() };
     format!(
         "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"pkts_dup\":{pkts_dup},\"feedback_sent\":{feedback_sent},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
         all_tot.saturating_sub(all_ok),
@@ -1347,23 +1363,18 @@ struct ServerOpts {
     /// the 8% measured on an aarch64 VM did not show there. See
     /// `shard_uring` for what each costs elsewhere.
     uring_shared_sock: bool,
-    /// `--uring-batch-kb N` (server-uring; default 0): how many kB of
-    /// trains a shard may build before it hands them to the kernel. With
-    /// 0 every train is submitted as soon as it is built, which is when
-    /// server-mio's `sendmsg` sends it: no viewer's datagrams wait for
-    /// another viewer's to be encrypted. A larger value makes one
-    /// `io_uring_enter` carry several viewers' trains (with 256 or more a
-    /// turn has one syscall in all) and holds the first of them back until
-    /// the last is built. At 1,024 viewers on Zen 3, loopback, 256 made 280k
-    /// syscalls of 450k; CPU was lower in most runs, inside their spread,
-    /// and no added wait showed. It is not the default because it can only
-    /// delay a datagram, never send it sooner, and no run on a real network
-    /// has shown yet that this costs nothing.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    uring_batch_kb: usize,
+    /// `--hold-trains N`, `--hold-kb N`, `--hold-pkts N` (default
+    /// [`DEFAULT_HOLD`]): how many trains, for different viewers, or kB of
+    /// them a shard may build before it sends them, back to back
+    /// (`fanout/held.rs` says what that is good for), and of how many
+    /// datagrams a train that waits may be. server-uring then also makes one
+    /// `io_uring_enter` for them all.
+    /// `--hold-trains 1` sends every train as soon as it is built. The older
+    /// `--uring-batch-kb N` limits the kB alone, for both servers.
+    hold: Hold,
     /// `--uring-arena-kb N` (server-uring; default 256, the ring's own):
     /// the ring's send memory, the upper bound on what can be queued
-    /// between two submits whatever `--uring-batch-kb` says.
+    /// between two submits whatever `--hold-kb` says.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     uring_arena_kb: usize,
     /// `--no-uring 1` (server-uring): serve with server-mio's epoll path
@@ -1374,7 +1385,7 @@ struct ServerOpts {
     /// thread until they are with the kernel for the last of their viewers
     /// (`fan_*`), on the server's own clock. A flush that stops at its packet
     /// cap counts as sent. Costs an atomic per batch and shard and a clock
-    /// reading; with `--uring-batch-kb` also an `io_uring_enter` per turn that
+    /// reading; on server-uring also an `io_uring_enter` per turn that
     /// has something to send (in `mid_submits`), because a submit that waits as
     /// well does not say when the sending was done.
     serve_stats: bool,
@@ -1387,6 +1398,11 @@ struct ServerOpts {
     /// longer then, and a shard they get in the way of cannot go elsewhere.
     /// Whether that costs frames in overload is open (runs disagree).
     pin: bool,
+    /// `--feedback-wait-us N` (default 0: off): feedback does not wake a
+    /// shard; it is read when the shard wakes for a batch, a finished key
+    /// exchange or its sweep, and after N µs at the latest. Only while
+    /// enough of it comes in ([`FeedbackWait`]).
+    feedback_wait_us: u32,
 }
 
 /// The processors the calling thread may run on (none where the platform
@@ -1444,6 +1460,45 @@ fn default_join_workers(shards: usize) -> usize {
 /// `--shard-mode` when the option is not given.
 const DEFAULT_SHARD_MODE: &str = "split";
 
+/// `--hold-trains`, `--hold-kb` and `--hold-pkts` when the options are not
+/// given: on Linux up to 32 trains or 8 kB, of one datagram each.
+///
+/// Many viewers of small frames, audio, gain from it. Measured between two
+/// machines with virtio cards (8 shards, a frame to every viewer each 20 ms;
+/// CPU of the whole server machine with its interrupts, against the server
+/// that sent every train as built, 6 to 18 interleaved pairs, 95% intervals):
+///
+/// ```text
+///                             server-mio         server-uring
+/// 128 viewers, 160 bytes      -2.6% +- 1.1      -7.9% +- 3.1
+/// 512 viewers, 160 bytes     -10.5% +- 2.3     -16.5% +- 1.4
+/// 1,280 viewers, 160 bytes   -17.1% +- 2.0     -24.3% +- 2.8
+/// 512 viewers, 1,398 bytes    -7.5% +- 2.1     -14.0% +- 1.9
+/// ```
+///
+/// Over all viewers no case was later at the median, p95 or p99; with 1,280
+/// the last viewer of a frame got it 0.24 and 0.64 ms sooner (median). The
+/// first viewer pays for that: 0.02 ms at the median, and at p95 0.12 +-
+/// 0.04 ms (server-mio) and 0.17 +- 0.04 ms (server-uring) with 1,280
+/// viewers, 0.07 +- 0.02 ms with 512 on server-uring, nothing in the other
+/// cases. One viewer alone: no difference. More than 32 trains gained
+/// nothing more.
+///
+/// With `--gso 0` every datagram is a train of one, so those of video wait
+/// too. 128 viewers of 4 Mbit/s: CPU -10% +- 6 and -20% +- 1, p99 0.12 +-
+/// 0.10 and 0.57 +- 0.07 ms sooner, the first viewer no later.
+///
+/// Trains of several datagrams, video, leave at once. Held (`--hold-pkts 64
+/// --hold-kb N`, N from 8 to 256, 512 and 1,280 viewers), they took
+/// server-mio between 6% less and 5% more CPU, never clear of the noise. With
+/// 48 kB they saved server-uring 13% to 15%, but came later: 0.06 +- 0.04 ms
+/// for 512 viewers of 4 Mbit/s, 0.17 +- 0.11 ms for 1,280 of 3 Mbit/s, at the
+/// median. An option where CPU matters more than a tenth of a millisecond.
+///
+/// Other platforms are not measured and hold nothing.
+const DEFAULT_HOLD: Hold =
+    if cfg!(target_os = "linux") { Hold { trains: 32, bytes: 8 << 10, pkts: 1 } } else { Hold::NONE };
+
 /// Packets one flush may send after a batch or feedback, and from the
 /// timer sweep. With `--continue-capped 1` a flush that stops at its cap
 /// is continued when the session's pacer allows the next burst (see
@@ -1476,7 +1531,7 @@ pub(crate) struct ShardOut {
     /// WVJA again.
     joins_repeated: u64,
     /// server-uring: submits in the middle of a turn: trains handed to
-    /// the kernel as soon as they were built (`--uring-batch-kb`).
+    /// the kernel before the turn's end (`--hold-trains`).
     mid_submits: u64,
     /// server-uring: of those, the ones a full send arena, slot pool or
     /// submission queue forced.
@@ -1491,6 +1546,8 @@ pub(crate) struct ShardOut {
     fan_us: Vec<u32>,
     /// `--pin 1`: the processor the thread was kept on.
     pinned: Option<usize>,
+    /// `--feedback-wait-us`: waits that feedback could not end.
+    closed_waits: u64,
 }
 
 /// What a shard thread is given.
@@ -1744,6 +1801,8 @@ struct RxMulti {
     lens: [usize; Self::CAP],
     /// Receive syscalls issued.
     calls: u64,
+    /// Datagrams read.
+    dgrams: u64,
 }
 
 impl RxMulti {
@@ -1753,7 +1812,7 @@ impl RxMulti {
     const CAP: usize = 1;
 
     fn new() -> Self {
-        Self { bufs: vec![[0u8; MAX_DATAGRAM_LEN]; Self::CAP], lens: [0; Self::CAP], calls: 0 }
+        Self { bufs: vec![[0u8; MAX_DATAGRAM_LEN]; Self::CAP], lens: [0; Self::CAP], calls: 0, dgrams: 0 }
     }
 
     /// Number of datagrams read: `0` when none is waiting (or on an error),
@@ -1783,6 +1842,7 @@ impl RxMulti {
         for i in 0..n as usize {
             self.lens[i] = (hdrs[i].msg_len as usize).min(MAX_DATAGRAM_LEN);
         }
+        self.dgrams += n as u64;
         n as usize
     }
 
@@ -1795,6 +1855,7 @@ impl RxMulti {
             return 0;
         }
         self.lens[0] = n as usize;
+        self.dgrams += 1;
         1
     }
 
@@ -1815,9 +1876,11 @@ fn is_churn_join(d: &[u8]) -> bool {
 ///
 /// A turn of the loop: wait for feedback, a batch or the sweep deadline;
 /// read the ready viewer sockets (one `recvmmsg` each); then, viewer by
-/// viewer, queue what ingest delivered and send it while that viewer's state
-/// is in cache; then serve the viewers that only had feedback; then, every
-/// 2 ms, run every viewer's timers. Nothing is held back: feedback is
+/// viewer, queue what ingest delivered and build its trains while that
+/// viewer's state is in cache; then serve the viewers that only had feedback;
+/// then, every 2 ms, run every viewer's timers. Small trains for several
+/// viewers wait for each other, within a step and up to [`DEFAULT_HOLD`], and
+/// leave back to back. Nothing waits for the next step or turn: feedback is
 /// handled in the turn that reads it and a batch in the turn that takes it.
 pub(crate) struct SocketShard<S> {
     cx: ShardCtx,
@@ -1829,15 +1892,19 @@ pub(crate) struct SocketShard<S> {
     next_sweep_us: u64,
     fan_us: Vec<u32>,
     cpu_start: f64,
+    /// How long the feedback of the next turn may have lain in the sockets
+    /// because the shard slept on (µs; `--feedback-wait-us`).
+    waited_us: u64,
 }
 
 impl<S: std::os::fd::AsRawFd> SocketShard<S> {
     /// `watch` has the wait report when viewer `k`'s socket can be read.
     pub(crate) fn open(mut cx: ShardCtx, mut watch: impl FnMut(usize, UdpSocket) -> S) -> Self {
         let cpu_start = thread_cpu_ms();
+        let hold = cx.opts.hold;
         let st = ShardState::new(std::mem::take(&mut cx.viewers), &cx.opts);
         let socks = st.specs.iter().enumerate().map(|(k, v)| watch(k, bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER))).collect();
-        Self { cx, st, socks, flusher: GsoFlusher::new(), rxm: RxMulti::new(), next_sweep_us: SWEEP_US, fan_us: Vec::new(), cpu_start }
+        Self { cx, st, socks, flusher: GsoFlusher::holding(hold), rxm: RxMulti::new(), next_sweep_us: SWEEP_US, fan_us: Vec::new(), cpu_start, waited_us: 0 }
     }
 
     /// How long the shard may wait before its next turn (µs; 0: look for
@@ -1874,7 +1941,7 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
     /// What follows the wait. `ready`: the viewers whose sockets it named.
     #[inline]
     pub(crate) fn turn(&mut self, ready: impl Iterator<Item = usize>) {
-        let Self { cx, st, socks, flusher, rxm, next_sweep_us, fan_us, .. } = self;
+        let Self { cx, st, socks, flusher, rxm, next_sweep_us, fan_us, waited_us, .. } = self;
         let (o, t0) = (&*cx.opts, cx.t0);
         // Sends what viewer `k` has for this instant, at most `cap` packets.
         let flush = |st: &mut ShardState, flusher: &mut GsoFlusher, k: usize, now_us: u64, cap: usize| {
@@ -1903,7 +1970,7 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
                         st.request_join(cx.w, k, d, cx.join_tx.as_ref(), o);
                         continue;
                     }
-                    st.sessions[k].on_datagram(cur_us, d);
+                    st.sessions[k].on_datagram_waited(cur_us, *waited_us, d);
                     touched = true;
                 }
                 if got < RxMulti::CAP {
@@ -1923,7 +1990,7 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
             st.install_join(d, o);
         }
         while let Some((k, wvja)) = st.next_answer() {
-            let _ = flusher.send_datagram(socks[k].as_raw_fd(), wvja);
+            let _ = flusher.out.send_datagram(socks[k].as_raw_fd(), wvja);
         }
 
         // 3. Batches from ingest: per viewer, queue and send in one go. The
@@ -1942,6 +2009,9 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
                     st.enqueue_staged(c, k, cur_us);
                     flush(st, flusher, k, cur_us, FLUSH_CAP);
                 }
+            }
+            flusher.out.release();
+            for &c in &st.staged_c {
                 st.staged_served(c, t0, fan_us);
             }
             st.unstage();
@@ -1958,6 +2028,7 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
             }
             flush(st, flusher, k, cur_us, FLUSH_CAP);
         }
+        flusher.out.release();
 
         // 5. Timer sweep: every viewer's timers run (RTT sync and the
         // receive timers live there); only those with something to send
@@ -1970,32 +2041,86 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
                     flush(st, flusher, k, cur_us, SWEEP_FLUSH_CAP);
                 }
             }
+            flusher.out.release();
         }
+        debug_assert!(flusher.out.is_empty(), "a train is held from one turn to the next");
     }
 
     /// The shard's report. `waits`: the system calls the wait made.
     pub(crate) fn close(self, waits: u64) -> ShardOut {
         let mut out = self.st.out;
-        out.syscalls = waits + self.rxm.calls + self.flusher.sends;
-        out.send_errors = self.flusher.send_errors;
+        out.syscalls = waits + self.rxm.calls + self.flusher.out.sends;
+        out.send_errors = self.flusher.out.send_errors;
+        out.wire_pkts -= self.flusher.out.refused.0;
+        out.wire_bytes -= self.flusher.out.refused.1;
         out.fan_us = self.fan_us;
         out.cpu_ms = thread_cpu_ms() - self.cpu_start;
         out
     }
 }
 
-/// One fan-out shard on epoll: [`SocketShard`], with one `epoll_pwait2` a turn.
-fn shard_mio(cx: ShardCtx, mut poll: Poll) -> ShardOut {
+/// What a shard on epoll waits on: `all` has the viewers' sockets and,
+/// nested, `gate`, which has only the shard's waker. A wait on `gate` is one
+/// that feedback does not end (`--feedback-wait-us`); without that option
+/// there is none and the waker is in `all`.
+struct ShardPoll {
+    all: Poll,
+    gate: Option<Poll>,
+}
+
+impl ShardPoll {
+    fn new(gated: bool) -> io::Result<(Self, Arc<Waker>)> {
+        let all = Poll::new()?;
+        // (The portable poller's polls do not nest: no gate there.)
+        let _ = gated;
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android", target_vendor = "apple"),
+            not(wavey_rt_scan)
+        ))]
+        if gated {
+            let gate = Poll::new()?;
+            let waker = Arc::new(Waker::new(gate.registry(), WAKE_TOKEN)?);
+            all.registry().register(&gate, WAKE_TOKEN, Interest::READABLE)?;
+            return Ok((Self { all, gate: Some(gate) }, waker));
+        }
+        let waker = Arc::new(Waker::new(all.registry(), WAKE_TOKEN)?);
+        Ok((Self { all, gate: None }, waker))
+    }
+}
+
+/// One fan-out shard on epoll: [`SocketShard`], with one `epoll_pwait2` a
+/// turn (two in a turn that feedback could not begin).
+fn shard_mio(cx: ShardCtx, ShardPoll { all: mut poll, mut gate }: ShardPoll) -> ShardOut {
+    let mut fw = FeedbackWait::new(cx.opts.feedback_wait_us);
+    let t0 = cx.t0;
     let mut shard = SocketShard::open(cx, |k, std_s| {
         poll.registry().register(&std_s, Token(k + 1), Interest::READABLE).unwrap();
         std_s
     });
-    let mut waiter = Waiter::for_poll(&poll, 256);
-    while let Some(wait_us) = shard.next_wait_us() {
+    // (A closed wait may find every viewer's socket readable.)
+    let mut waiter = Waiter::for_poll(&poll, 256.max(if gate.is_some() { shard.socks.len() + 1 } else { 0 }));
+    let mut gate_waiter = Waiter::new(1);
+    while let Some(mut wait_us) = shard.next_wait_us() {
+        if let (Some(gate), Some(cap), true) = (gate.as_mut(), fw.closed_us(), wait_us > 0) {
+            shard.st.out.closed_waits += 1;
+            let from_us = t0.elapsed().as_micros() as u64;
+            let woken = gate_waiter.wait(gate, Some(Duration::from_micros(wait_us.min(cap))));
+            wait_us = 0;
+            if !matches!(woken, Ok(0)) {
+                // A batch does not wait behind the feedback that was left
+                // lying: it goes out first.
+                shard.turn(std::iter::empty());
+            }
+            shard.waited_us = t0.elapsed().as_micros() as u64 - from_us;
+        }
         let _ = waiter.wait(&mut poll, Some(Duration::from_micros(wait_us)));
+        let before = shard.rxm.dgrams;
+        let now_us = t0.elapsed().as_micros() as u64;
         shard.turn(waiter.iter().filter(|ev| ev.token != WAKE_TOKEN).map(|ev| ev.token.0 - 1));
+        fw.looked(now_us, (shard.rxm.dgrams - before) as usize);
+        shard.waited_us = 0;
     }
-    shard.close(waiter.stats().syscalls)
+    shard.close(waiter.stats().syscalls + gate_waiter.stats().syscalls)
 }
 
 /// How long a shard's waits may fail without a break before it gives up (µs).
@@ -2065,15 +2190,15 @@ impl RingHealth {
 }
 
 /// Builds a session's datagrams straight into an io_uring send arena: the
-/// counterpart of `GsoFlusher::flush_fd` for `server-uring`. A train is
-/// submitted as soon as `batch_bytes` are queued (at once with 0);
-/// what stays below that leaves with the shard's next `io_uring_enter`.
+/// counterpart of `GsoFlusher::flush_fd` for `server-uring`. Trains are
+/// submitted when as many as [`Hold`] allows are queued; what stays below
+/// that leaves with the shard's next `io_uring_enter`.
 #[cfg(target_os = "linux")]
 struct RingFlusher {
-    /// Bytes that may wait for a submit (`--uring-batch-kb`).
-    batch_bytes: usize,
-    /// Bytes queued since the last submit.
-    queued: usize,
+    /// What may wait for a submit.
+    hold: Hold,
+    /// Trains and bytes queued since the last submit.
+    queued: Hold,
     /// A datagram longer than the train it followed: it starts the next.
     carry: [u8; MAX_DATAGRAM_LEN],
     carry_len: usize,
@@ -2096,10 +2221,10 @@ struct RingFlusher {
 
 #[cfg(target_os = "linux")]
 impl RingFlusher {
-    fn new(batch_bytes: usize, shard: usize, t0: Instant) -> Self {
+    fn new(hold: Hold, shard: usize, t0: Instant) -> Self {
         Self {
-            batch_bytes,
-            queued: 0,
+            hold,
+            queued: Hold::EMPTY,
             carry: [0u8; MAX_DATAGRAM_LEN],
             carry_len: 0,
             capped: false,
@@ -2117,7 +2242,7 @@ impl RingFlusher {
     #[inline]
     fn submit(&mut self, ring: &mut uring::Ring) {
         self.mid_submits += 1;
-        self.queued = 0;
+        self.queued = Hold::EMPTY;
         if let Err(e) = ring.submit() {
             self.health.failed(&e);
         }
@@ -2142,11 +2267,13 @@ impl RingFlusher {
         self.count_sent(ring);
     }
 
-    /// `len` bytes were queued: submit them if no more may wait.
+    /// A train of `len` bytes, `n_pkts` datagrams, was queued: submit what is
+    /// queued if no more may wait.
     #[inline]
-    fn queued(&mut self, ring: &mut uring::Ring, len: usize) {
-        self.queued += len;
-        if self.queued > self.batch_bytes {
+    fn queued(&mut self, ring: &mut uring::Ring, len: usize, n_pkts: usize) {
+        self.queued.trains += 1;
+        self.queued.bytes += len;
+        if self.hold.is_reached(self.queued.trains, self.queued.bytes, n_pkts) {
             self.submit(ring);
         }
     }
@@ -2230,7 +2357,7 @@ impl RingFlusher {
                 if queued.is_ok() {
                     tot_pkts += pkts as u64;
                     tot_bytes += pos as u64;
-                    self.queued(ring, pos);
+                    self.queued(ring, pos, pkts);
                 } else {
                     self.no_room += 1;
                 }
@@ -2246,7 +2373,7 @@ impl RingFlusher {
             Some(mut buf) => {
                 buf[..bytes.len()].copy_from_slice(bytes);
                 let _ = buf.commit(bytes.len());
-                self.queued(ring, bytes.len());
+                self.queued(ring, bytes.len(), 1);
             }
             None => self.no_room += 1,
         }
@@ -2357,10 +2484,12 @@ fn make_rings(o: &ServerOpts, shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec<(
 /// the viewers' feedback with it (multishot receives): where `shard_mio`
 /// pays an `epoll_pwait2` and a `recvmmsg` per ready socket, a turn that
 /// only has feedback to take costs that one call. Trains are built in the
-/// ring's send arena (no copy) and submitted as soon as they are built,
-/// one `io_uring_enter` where `shard_mio` has a `sendmsg`, so nothing
-/// leaves later than it does there. `--uring-batch-kb` lets trains wait
-/// for each other instead (one call per turn in all, later delivery).
+/// ring's send arena (no copy) and submitted by the rule `shard_mio` sends
+/// by ([`DEFAULT_HOLD`]), but not at the end of every step, which would cost
+/// a call each time: what the answers and the batches leave queued waits for
+/// the trains of the viewers with feedback, within the same limits. Before
+/// the timer sweep it is submitted; what is queued when the turn ends leaves
+/// with the wait.
 ///
 /// Two socket models (`--uring-sock`). `shared`, the default, uses one
 /// unconnected socket per shard, names the viewer in every send and finds
@@ -2381,8 +2510,9 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     let n = st.specs.len();
     let shared = o.uring_shared_sock;
     let mut socks = UringSocks::open(&mut ring, &st.specs, shared).expect("server-uring: sockets");
-    let mut rf = RingFlusher::new(o.uring_batch_kb << 10, cx.w, t0);
+    let mut rf = RingFlusher::new(o.hold, cx.w, t0);
     let mut next_sweep_us = SWEEP_US;
+    let mut fw = FeedbackWait::new(o.feedback_wait_us);
 
     // Queues what viewer `k` has for this instant, at most `cap` packets.
     fn flush(st: &mut ShardState, ring: &mut uring::Ring, rf: &mut RingFlusher, socks: &UringSocks, o: &ServerOpts, k: usize, now_us: u64, cap: usize) {
@@ -2394,6 +2524,28 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
             let due = st.sessions[k].next_timeout_us(now_us).unwrap_or(now_us + 1);
             st.mark_cont(k, due);
         }
+    }
+
+    // Queues the batches at hand on their viewers and builds the trains,
+    // viewer by viewer. Returns the time (`now_us` if there was none).
+    #[allow(clippy::too_many_arguments)]
+    fn serve_batches(st: &mut ShardState, ring: &mut uring::Ring, rf: &mut RingFlusher, socks: &UringSocks, o: &ServerOpts, t0: Instant, now_us: u64) -> u64 {
+        if st.pend.is_empty() {
+            return now_us;
+        }
+        st.stage();
+        for ci in 0..st.staged_c.len() {
+            let c = st.staged_c[ci];
+            for vi in 0..st.by_contrib[c].len() {
+                let k = st.by_contrib[c][vi];
+                let now_us = t0.elapsed().as_micros() as u64;
+                st.enqueue_staged(c, k, now_us);
+                flush(st, ring, rf, socks, o, k, now_us, FLUSH_CAP);
+            }
+            rf.staged_queued(ring, st, c);
+        }
+        st.unstage();
+        t0.elapsed().as_micros() as u64
     }
 
     loop {
@@ -2416,8 +2568,15 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
         }
         // The wait: feedback, a batch (the ring's waker) or the next
         // deadline. It also carries what the last turn left queued.
-        let waited = ring.submit_and_wait(1, Some(Duration::from_micros(wait_us)));
-        rf.queued = 0;
+        let closed = wait_us > 0 && fw.closed_us().is_some();
+        let waited = match fw.closed_us() {
+            Some(cap) if closed => {
+                st.out.closed_waits += 1;
+                ring.submit_and_wait_quiet(Duration::from_micros(wait_us.min(cap)))
+            }
+            _ => ring.submit_and_wait(1, Some(Duration::from_micros(wait_us))),
+        };
+        rf.queued = Hold::EMPTY;
         match rf.health.check(waited, ring.pending_sqes(), t0.elapsed().as_micros() as u64) {
             RingState::Works => {}
             // It did not wait: do that here.
@@ -2432,11 +2591,27 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
         let mut cur_us = t0.elapsed().as_micros() as u64;
         st.begin_turn(cur_us);
 
+        // A batch does not wait behind the feedback that was left lying.
+        if closed {
+            while let Ok(b) = cx.rx.try_recv() {
+                st.pend.push(b);
+            }
+            if !st.pend.is_empty() {
+                cur_us = serve_batches(&mut st, &mut ring, &mut rf, &socks, o, t0, cur_us);
+                // What the feedback calls for is not in what was just sent.
+                st.begin_turn(cur_us);
+            }
+        }
+
         // 1. Viewer feedback and CHURN_JOIN, as the kernel delivered them.
+        // What of its age is due to the closed wait is no round trip.
+        let waited_us = if closed { cur_us - now_us } else { 0 };
         let mut comps = ring.completions();
+        let mut dgrams = 0;
         while let Some(ev) = comps.next() {
             match ev {
                 uring::Event::Recv { token, data, .. } => {
+                    dgrams += 1;
                     let k = if shared {
                         match socks.viewer_of(data) {
                             Some(k) => k,
@@ -2452,7 +2627,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
                         st.request_join(cx.w, k, data, cx.join_tx.as_ref(), o);
                         continue;
                     }
-                    st.sessions[k].on_datagram(cur_us, data);
+                    st.sessions[k].on_datagram_waited(cur_us, waited_us, data);
                     st.mark_dirty(k);
                 }
                 uring::Event::GsoRefused { addr: Some(addr), .. } => {
@@ -2466,6 +2641,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
             }
         }
         drop(comps);
+        fw.looked(cur_us, dgrams);
 
         // 2. Key exchanges that are done: new session in, WVJA out.
         while let Ok(d) = cx.done_rx.try_recv() {
@@ -2482,21 +2658,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
         while let Ok(b) = cx.rx.try_recv() {
             st.pend.push(b);
         }
-        if !st.pend.is_empty() {
-            st.stage();
-            for ci in 0..st.staged_c.len() {
-                let c = st.staged_c[ci];
-                for vi in 0..st.by_contrib[c].len() {
-                    let k = st.by_contrib[c][vi];
-                    cur_us = t0.elapsed().as_micros() as u64;
-                    st.enqueue_staged(c, k, cur_us);
-                    flush(&mut st, &mut ring, &mut rf, &socks, o, k, cur_us, FLUSH_CAP);
-                }
-                rf.staged_queued(&ring, &st, c);
-            }
-            st.unstage();
-            cur_us = t0.elapsed().as_micros() as u64;
-        }
+        cur_us = serve_batches(&mut st, &mut ring, &mut rf, &socks, o, t0, cur_us);
 
         // 4. Viewers that had feedback (or a flush due to continue).
         while let Some(k) = st.dirty_q.pop_front() {
@@ -2507,8 +2669,11 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
             flush(&mut st, &mut ring, &mut rf, &socks, o, k, cur_us, FLUSH_CAP);
         }
 
-        // 5. Timer sweep.
+        // 5. Timer sweep. What is queued does not wait for it.
         if cur_us >= next_sweep_us {
+            if rf.queued.trains > 0 {
+                rf.submit(&mut ring);
+            }
             next_sweep_us = cur_us + SWEEP_US;
             for k in 0..n {
                 st.sessions[k].on_timer(cur_us);
@@ -2530,7 +2695,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     }
     let rs = ring.stats();
     let mut out = st.out;
-    out.syscalls = rs.enters;
+    out.syscalls = rs.enters + ring.quiet_waits();
     out.send_errors = rs.send_errors + rf.no_room;
     out.ring_errors = rf.health.errors;
     out.mid_submits = rf.mid_submits;
@@ -2629,7 +2794,7 @@ pub(crate) struct OtherWait {
 
 /// What a shard thread waits on.
 enum ShardIo {
-    Mio(Poll),
+    Mio(ShardPoll),
     #[cfg(target_os = "linux")]
     Uring(Box<uring::Ring>),
     #[allow(dead_code)] // see `OtherWait`
@@ -2881,6 +3046,20 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
     ing.out
 }
 
+/// `--hold-trains`, `--hold-kb` and `--hold-pkts`, or the older
+/// `--uring-batch-kb N` (bytes only; 0: every train by itself).
+fn parse_hold(args: &[String]) -> Hold {
+    match arg_u64(args, "--uring-batch-kb", u64::MAX) as usize {
+        usize::MAX => Hold {
+            trains: (arg_u64(args, "--hold-trains", DEFAULT_HOLD.trains as u64) as usize).max(1),
+            bytes: (arg_u64(args, "--hold-kb", DEFAULT_HOLD.bytes as u64 >> 10) as usize) << 10,
+            pkts: arg_u64(args, "--hold-pkts", DEFAULT_HOLD.pkts as u64) as usize,
+        },
+        0 => Hold::NONE,
+        kb => Hold { trains: usize::MAX, bytes: kb << 10, pkts: usize::MAX },
+    }
+}
+
 fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, Vec<ViewerSpec>) {
     let contribs = arg_u64(args, "--contribs", 4) as usize;
     let heavy_viewers = arg_u64(args, "--heavy-viewers", 0) as usize;
@@ -2909,11 +3088,12 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
             "connected" => false,
             other => panic!("--uring-sock {other}: expected connected or shared"),
         },
-        uring_batch_kb: arg_u64(args, "--uring-batch-kb", 0) as usize,
+        hold: parse_hold(args),
         uring_arena_kb: (arg_u64(args, "--uring-arena-kb", 256) as usize).clamp(64, 16 << 10),
         no_uring: arg_u64(args, "--no-uring", 0) != 0,
         serve_stats: arg_u64(args, "--serve-stats", 0) != 0,
         pin: arg_u64(args, "--pin", 0) != 0,
+        feedback_wait_us: arg_u64(args, "--feedback-wait-us", 0) as u32,
     };
     let viewers = parse_aud_groups(&aud_spec, contribs, heavy_viewers);
     (o, viewers)
@@ -3036,8 +3216,7 @@ pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option
     }
     if shard_ios.is_empty() {
         for _ in 0..workers {
-            let p = Poll::new().expect("shard poll");
-            let wk = Arc::new(Waker::new(p.registry(), WAKE_TOKEN).expect("waker"));
+            let (p, wk) = ShardPoll::new(o.feedback_wait_us > 0).expect("shard poll");
             shard_ios.push((ShardIo::Mio(p), WakeHandle::Mio(wk)));
         }
     }
@@ -3145,6 +3324,7 @@ pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option
         tot.full_submits += so.full_submits;
         tot.rx_unknown += so.rx_unknown;
         tot.ring_errors += so.ring_errors;
+        tot.closed_waits += so.closed_waits;
         fan_us.extend(so.fan_us.iter().map(|&us| i64::from(us)));
         wcpus_json.push(format!("{:.1}", so.cpu_ms));
         wpkts_json.push(so.wire_pkts.to_string());
@@ -3165,6 +3345,9 @@ pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option
     if o.pin {
         let cpus: Vec<String> = outs.iter().filter_map(|so| so.pinned).map(|c| c.to_string()).collect();
         more += &format!(",\"pinned_cpus\":[{}]", cpus.join(","));
+    }
+    if o.feedback_wait_us > 0 {
+        more += &format!(",\"feedback_wait_us\":{},\"closed_waits\":{}", o.feedback_wait_us, tot.closed_waits);
     }
     if o.serve_stats {
         fan_us.sort_unstable();
@@ -3443,8 +3626,8 @@ pub(crate) mod tests {
             serve: Some(ServeClock { born_us: 0, left: AtomicU32::new(n) }),
         });
         let mut st = ShardState::new(parse_aud_groups("127.0.0.1:9:2:2:80", 1, 0), &parse_server_opts(&argv("--contribs 1".into()), "split").0);
-        for (batch_bytes, waits) in [(1 << 20, true), (0, false)] {
-            let mut rf = RingFlusher::new(batch_bytes, 0, Instant::now());
+        for (hold, waits) in [(Hold { trains: 32, bytes: 1 << 20, pkts: usize::MAX }, true), (Hold::NONE, false)] {
+            let mut rf = RingFlusher::new(hold, 0, Instant::now());
             // The first batch is for this shard's two viewers only, the second
             // also for two of another shard, who have not had it yet.
             st.pend.extend([viewers(2), viewers(4)]);
@@ -3599,12 +3782,13 @@ pub(crate) mod tests {
         // Two frames of one stream: viewers 0, 2 and 5 ms behind the first,
         // then 0 and 1 ms.
         let done = |frame, done_us, delay_us| FrameDone { contrib: 1, frame, done_us, delay_us };
-        let line = delay_stats_json(vec![done(0, 12_000, 4_000), done(1, 51_000, 2_000), done(0, 10_000, 2_000), done(0, 15_000, 7_000), done(1, 50_000, 1_000)]);
+        let line = delay_stats_json(vec![done(0, 12_000, 4_000), done(1, 51_000, 2_000), done(0, 10_000, 2_000), done(0, 15_000, 7_000), done(1, 50_000, 1_000)], true);
         let line = format!("{{{line}}}");
         assert_eq!((jnum(&line, "delay_p50_ms"), jnum(&line, "delay_p99_ms")), (2.0, 7.0), "{line}");
         assert_eq!((jnum(&line, "behind_p50_ms"), jnum(&line, "behind_p99_ms")), (1.0, 5.0), "{line}");
         assert_eq!((jnum(&line, "last_p50_ms"), jnum(&line, "last_p95_ms")), (5.0, 5.0), "{line}");
-        assert_eq!(delay_stats_json(Vec::new()).matches("0.000").count(), 8);
+        assert_eq!((jnum(&line, "first_p50_ms"), jnum(&line, "first_p95_ms")), (2.0, 2.0), "{line}");
+        assert_eq!(delay_stats_json(Vec::new(), false).matches("0.000").count(), 10);
 
         let lab = Lab::default();
         let out = run_lab(&lab, run_server_mio, "");
@@ -3629,6 +3813,30 @@ pub(crate) mod tests {
             assert!(jnum(&out.server, "churn_handshakes") > 0.0, "{}", out.server);
             assert!(jnum(&out.aud, "churn_joins") > 0.0, "{}", out.aud);
             assert_eq!(jnum(&out.server, "joins_refused"), 0.0, "{}", out.server);
+        }
+    }
+
+    /// With `--feedback-wait-us` feedback and re-keys are read late, not lost,
+    /// on epoll and on the ring with either socket model.
+    #[test]
+    fn a_server_that_leaves_feedback_waiting_delivers_and_rekeys() {
+        let lab = Lab { viewers: 72, churn: 8, secs: 3, ..Lab::default() };
+        for (server, extra) in [
+            (run_server_mio as fn(&[String]) -> String, ""),
+            (run_server_uring, "--uring-sock shared"),
+            (run_server_uring, "--uring-sock connected --uring-batch-kb 256"),
+        ] {
+            let out = run_lab(&lab, server, &format!("--feedback-wait-us 1000 {extra}"));
+            assert_delivered(&out, &lab);
+            assert!(jnum(&out.server, "churn_handshakes") > 0.0, "{}", out.server);
+            assert!(jnum(&out.aud, "churn_joins") > 0.0, "{}", out.aud);
+            assert_eq!(jnum(&out.server, "ring_errors"), 0.0, "{}", out.server);
+            // Some 36 viewers a shard, 100 reports a second each.
+            // (None without a ring where polls do not nest.)
+            #[cfg(unix)]
+            if !cfg!(wavey_rt_scan) || extra.contains("--uring") {
+                assert!(jnum(&out.server, "closed_waits") > 100.0, "{}", out.server);
+            }
         }
     }
 
@@ -4010,11 +4218,11 @@ pub(crate) mod tests {
             assert!(sent >= 150, "gso {use_gso}: {sent} packets in {passes} passes");
             assert!(passes <= 4, "gso {use_gso}: {passes} passes for 150 packets");
             assert!(!flusher.capped);
-            assert_eq!(flusher.send_errors, 0);
+            assert_eq!(flusher.out.send_errors, 0);
             if use_gso && cfg!(target_os = "linux") {
-                assert!(flusher.sends < sent, "{} sends for {sent} packets", flusher.sends);
+                assert!(flusher.out.sends < sent, "{} sends for {sent} packets", flusher.out.sends);
             } else {
-                assert_eq!(flusher.sends, sent);
+                assert_eq!(flusher.out.sends, sent);
             }
             assert_eq!(arrived as u64, sent, "gso {use_gso}");
             // A flush that ends because the session is empty is not capped.
@@ -4230,7 +4438,7 @@ pub(crate) mod tests {
     fn server_uring_delivers_every_frame_with_both_socket_models() {
         let lab = Lab { viewers: 16, shards: 3, ..Lab::default() };
         for model in ["connected", "shared"] {
-            let out = run_lab(&lab, run_server_uring, &format!("--uring-sock {model}"));
+            let out = run_lab(&lab, run_server_uring, &format!("--uring-sock {model} --hold-trains 1"));
             assert_delivered(&out, &lab);
             assert_eq!(jstr(&out.server, "impl"), "rust-uring");
             assert_eq!(jstr(&out.server, "datapath"), uring_datapath(), "{}", out.server);
@@ -4248,18 +4456,37 @@ pub(crate) mod tests {
         }
     }
 
-    /// `--uring-batch-kb 256`: a turn's trains leave together, and a turn
-    /// costs one io_uring_enter in all.
+    /// Trains that wait for each other leave together: with few viewers a
+    /// turn costs one io_uring_enter in all, and one more when its timers
+    /// are due, which what is queued does not wait for.
     #[test]
-    fn server_uring_with_a_batch_makes_one_syscall_per_turn() {
+    fn server_uring_that_holds_trains_makes_one_syscall_per_turn() {
         let lab = Lab { viewers: 16, shards: 2, ..Lab::default() };
-        let out = run_lab(&lab, run_server_uring, "--uring-batch-kb 256");
-        assert_delivered(&out, &lab);
-        if uring_datapath() == "io_uring" {
-            assert_eq!(jstr(&out.server, "uring_sock"), "shared", "the default socket model");
-            assert_eq!(jnum(&out.server, "mid_submits"), 0.0, "{}", out.server);
-            let (calls, turns) = (jnum(&out.server, "syscalls"), jnum(&out.server, "turns"));
-            assert!(calls <= turns + 2.0 * lab.shards as f64, "{calls} enters in {turns} turns: {}", out.server);
+        for hold in ["--hold-trains 64 --hold-kb 256 --hold-pkts 64", "--uring-batch-kb 256"] {
+            let out = run_lab(&lab, run_server_uring, hold);
+            assert_delivered(&out, &lab);
+            if uring_datapath() == "io_uring" {
+                assert_eq!(jstr(&out.server, "uring_sock"), "shared", "the default socket model");
+                assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{}", out.server);
+                let (calls, turns, mid) = (jnum(&out.server, "syscalls"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
+                let sweeps = ((lab.secs + 2) * 1_000_000 / SWEEP_US * lab.shards as u64) as f64;
+                assert!(mid <= sweeps, "{mid} submits within turns, {sweeps} sweeps: {}", out.server);
+                assert!(calls <= turns + mid + 2.0 * lab.shards as f64, "{calls} enters in {turns} turns: {}", out.server);
+            }
+        }
+    }
+
+    /// Both servers deliver every frame whether they hold trains or not, on
+    /// a shard that serves many viewers in a turn, and say what they sent.
+    #[test]
+    fn servers_deliver_with_and_without_held_trains() {
+        let lab = Lab { viewers: 48, shards: 1, ..Lab::default() };
+        for server in [run_server_mio as fn(&[String]) -> String, run_server_uring] {
+            for hold in ["--hold-trains 1", "--hold-trains 5 --hold-kb 16 --hold-pkts 64", ""] {
+                let out = run_lab(&lab, server, hold);
+                assert_delivered(&out, &lab);
+                assert_eq!(jnum(&out.server, "send_errors"), 0.0, "{hold}: {}", out.server);
+            }
         }
     }
 
@@ -4358,14 +4585,19 @@ pub(crate) mod tests {
         };
         assert_eq!(reference.len(), 100, "the reference sends every unit once");
 
-        for (shared, gso, arena, batch) in [
-            (false, true, 256usize << 10, usize::MAX),
-            (true, true, 256 << 10, usize::MAX),
-            (false, false, 256 << 10, usize::MAX),
-            (true, true, 64 << 10, usize::MAX),
-            (false, true, 50_000, usize::MAX),
-            (false, true, 256 << 10, 0),
-            (true, false, 256 << 10, 0),
+        let all = Hold { trains: usize::MAX, bytes: usize::MAX, pkts: usize::MAX };
+        for (shared, gso, arena, hold) in [
+            (false, true, 256usize << 10, all),
+            (true, true, 256 << 10, all),
+            (false, false, 256 << 10, all),
+            (true, true, 64 << 10, all),
+            (false, true, 50_000, all),
+            (true, true, 256 << 10, Hold { trains: 3, bytes: 256 << 10, pkts: usize::MAX }),
+            (false, true, 256 << 10, Hold { trains: 32, bytes: 5_000, pkts: usize::MAX }),
+            (true, true, 256 << 10, Hold { trains: 32, bytes: 256 << 10, pkts: 1 }),
+            (true, false, 256 << 10, DEFAULT_HOLD),
+            (false, true, 256 << 10, Hold::NONE),
+            (true, false, 256 << 10, Hold::NONE),
         ] {
             let cfg = uring::Config { send_arena_bytes: arena, ..uring::Config::default() };
             let mut ring = uring::Ring::new(&cfg).unwrap();
@@ -4379,15 +4611,16 @@ pub(crate) mod tests {
             };
             let id = ring.register_socket(&sock, 0).unwrap();
             let mut sess = session();
-            let mut rf = RingFlusher::new(batch, 0, Instant::now());
+            let mut rf = RingFlusher::new(hold, 0, Instant::now());
             let mut got = Vec::new();
             let mut now = 1_000;
             let mut capped_seen = false;
             for _ in 0..50 {
                 let (pkts, bytes) = rf.flush(&mut ring, &mut sess, now, id, addr, gso, 64);
                 capped_seen |= rf.capped;
-                if batch == 0 {
-                    assert_eq!(rf.queued, 0, "with no batch nothing waits for a later submit");
+                assert!(rf.queued.trains < hold.trains && (rf.queued.bytes < hold.bytes || rf.queued.trains == 0), "{:?} wait, {hold:?} may", rf.queued);
+                if hold == Hold::NONE {
+                    assert_eq!(rf.queued, Hold::EMPTY, "nothing waits for a later submit");
                 } else {
                     ring.submit().unwrap();
                 }
@@ -4409,7 +4642,10 @@ pub(crate) mod tests {
             if arena == 50_000 {
                 assert!(rf.full_submits > 0, "a second train cannot wait in a 50 kB arena");
             }
-            if batch == 0 {
+            if hold == DEFAULT_HOLD {
+                assert!(rf.mid_submits < 25, "without GSO datagrams share a submit too: {}", rf.mid_submits);
+            }
+            if hold == Hold::NONE {
                 assert!(rf.mid_submits >= 4, "a submit per train");
                 assert_eq!(rf.full_submits, 0);
             }

@@ -11,6 +11,7 @@ const FRAGS: u32 = 4;
 const EVERY: Duration = Duration::from_millis(25);
 
 fn backends() -> Vec<IoBackend> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut all = vec![IoBackend::Epoll];
     #[cfg(target_os = "linux")]
     match wavey_rt_mio::uring::probe() {

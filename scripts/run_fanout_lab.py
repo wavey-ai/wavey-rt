@@ -53,7 +53,7 @@ RUST_BASE_BIN = os.environ.get("FANOUT_RUST_BASE_BIN", "/root/wavey-rt-base/targ
 # Extra server-uring options for the rust-uring engines (default: none), to
 # try its variants without a new engine name, e.g.
 #   FANOUT_RUST_URING_ARGS="--uring-sock connected"   a connected socket per viewer
-#   FANOUT_RUST_URING_ARGS="--uring-batch-kb 256"     one syscall per loop turn, later sends
+#   FANOUT_RUST_URING_ARGS="--hold-trains 1"          every train sent as soon as it is built
 RUST_URING_EXTRA = os.environ.get("FANOUT_RUST_URING_ARGS", "").strip()
 # Engines defined on the command line (--variant NAME=ENGINE:ARGS): a known
 # engine with further server options, run beside the others in every scenario.
@@ -844,7 +844,7 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=None)
     ap.add_argument("--variant", action="append", default=[], metavar="NAME=ENGINE:ARGS",
                     help="also run ENGINE with the further server options ARGS, as engine NAME, in every selected scenario "
-                         "(repeatable), e.g. --variant 'uring-b256=rust-uring:--uring-batch-kb 256'; "
+                         "(repeatable), e.g. --variant 'uring-h1=rust-uring:--hold-trains 1'; "
                          "--engines, if given, must name it too")
     ap.add_argument("--delay-stats", type=int, default=1, choices=[0, 1],
                     help="have aud-rx report the frames' age and how far each viewer is behind the first (default 1)")

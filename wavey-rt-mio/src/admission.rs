@@ -842,18 +842,19 @@ impl Engine {
     /// A datagram for a caller whose peer is not confirmed yet. True when
     /// the session took it.
     fn caller_dgram(&mut self, idx: usize, now_us: u64, authentic: bool, data: &mut [u8]) -> bool {
+        let waited_us = self.quiet.waited_us;
         let e = &mut self.slots[idx];
         let sess = e.session.as_mut().unwrap();
         let Some(op) = e.opening.as_mut() else {
-            return sess.on_datagram(now_us, data);
+            return sess.on_datagram_waited(now_us, waited_us, data);
         };
         if !authentic {
-            return sess.on_datagram(now_us, data);
+            return sess.on_datagram_waited(now_us, waited_us, data);
         }
         let mut ok = false;
         let mut other = None;
         if op.answers.len() <= 1 {
-            ok = sess.on_datagram(now_us, data);
+            ok = sess.on_datagram_waited(now_us, waited_us, data);
         } else {
             // Whose keys open it? A failed attempt spoils the bytes.
             let mut copy = [0u8; MAX_DATAGRAM_LEN + 64];
@@ -865,7 +866,7 @@ impl Engine {
                 sess.set_crypto(a.crypto.clone());
                 sess.set_peer_conn_id(a.peer_id);
                 copy[..n].copy_from_slice(&data[..n]);
-                if sess.on_datagram(now_us, &mut copy[..n]) {
+                if sess.on_datagram_waited(now_us, waited_us, &mut copy[..n]) {
                     ok = true;
                     other = (k != first).then_some(k);
                     break;
@@ -934,7 +935,7 @@ impl Engine {
         let ok = if e.is_caller {
             self.caller_dgram(idx, now_us, authentic, data)
         } else {
-            s.on_datagram(now_us, data)
+            s.on_datagram_waited(now_us, self.quiet.waited_us, data)
         };
         // A probe shows that somebody reads what is sent to its address, also
         // when the session does not believe the round trip it claims.
