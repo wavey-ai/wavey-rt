@@ -110,13 +110,17 @@ fn cases() -> Vec<(&'static str, SimCase)> {
 }
 
 /// `(wire_hash, delivered packets)` per case, in `cases()` order.
+///
+/// Cases 4 and 5 were recorded again when a Feedback that names a packet
+/// twice (a NAK and the copy of an earlier one, sent together) stopped
+/// drawing two retransmissions of it.
 const EXPECTED: &[(u64, u64)] = &[
     (0xde871ef021b71eef, 4752), // clean 25M rtt30 lat120
     (0x497824421c358d9b, 4752), // 5% 25M rtt30 lat45 fec
     (0x1d858bbef37a4d30, 15216), // 5% 80M rtt250 lat625 arq
     (0xa4cae17e746f007c, 30408), // 5% 320M rtt250 lat625 arq
-    (0xeffba1f500419869, 4752), // 12% burst4 25M rtt100 lat250
-    (0x14f7419c843405bd, 4752), // 5% 25M rtt30 lat75 reorder 1.5ms
+    (0x6b3a4bfa817ea734, 4752), // 12% burst4 25M rtt100 lat250
+    (0x551b78d39bd4f9f1, 4752), // 5% 25M rtt30 lat75 reorder 1.5ms
     (0x994f964d4f24c14c, 4744), // 2% 25M rtt6 lat16 reorder 9ms
     (0x3ad25589fdbaf944, 30426), // 1% 80M rtt100 lat150 outage 30ms
     (0xeeae75f706c19f09, 4741), // 25% 25M rtt30 lat120 fec off

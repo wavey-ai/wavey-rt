@@ -291,7 +291,9 @@ fn slab_ring_builds_its_tables_on_first_write_only() {
     slab.write(700, &[9, 8, 7], false);
     assert_eq!(slab.chunks.len(), 16);
     assert_eq!(slab.slice(700, 3), &[9, 8, 7]);
-    slab.prepare_slot_mut(701, 2).copy_from_slice(&[1, 2]);
+    slab.prepare_slot_mut(701, 2)
+        .unwrap()
+        .copy_from_slice(&[1, 2]);
     slab.mark_live(701);
     assert_eq!(slab.live[700 >> 6], 2);
     slab.release(700);
@@ -301,7 +303,7 @@ fn slab_ring_builds_its_tables_on_first_write_only() {
 
     // `prepare_slot_mut` and `prealloc` build the tables as well.
     let mut b = SlabRing::new(64);
-    b.prepare_slot_mut(3, 4).fill(1);
+    b.prepare_slot_mut(3, 4).unwrap().fill(1);
     assert_eq!(b.chunks.len(), 1);
     let mut c = SlabRing::new(256);
     c.prealloc(8);
@@ -929,7 +931,8 @@ fn naks_straddling_the_floor_and_the_sequence_wrap_queue_the_same_retransmission
         (floor, floor.wrapping_add(2_048)),             // span 2049: ignored
     ];
     // What the per-sequence rule selects, in wire order (FEC off: every
-    // eligible sequence is retransmitted directly, repeats included).
+    // eligible sequence is retransmitted directly, once however often the
+    // Feedback names it).
     let mut want = Vec::new();
     for &(lo, hi) in &naks {
         let span = hi.wrapping_sub(lo).wrapping_add(1);
@@ -938,12 +941,12 @@ fn naks_straddling_the_floor_and_the_sequence_wrap_queue_the_same_retransmission
         }
         for off in 0..span {
             let seq = lo.wrapping_add(off);
-            if !seq_lt(seq, floor) && seq_lt(seq, top) {
+            if !seq_lt(seq, floor) && seq_lt(seq, top) && !want.contains(&seq) {
                 want.push(seq);
             }
         }
     }
-    assert_eq!(want.len(), 3 + 7 + 2 + 1);
+    assert_eq!(want.len(), 3 + 7 + 2); // The range ending on the floor adds none.
     let mut fb = feedback(1, 30_000, floor, floor.wrapping_sub(1), &naks);
     assert!(s.on_datagram(30_000, &mut fb));
     assert_eq!(s.snd_first, floor);

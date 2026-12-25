@@ -38,8 +38,8 @@ use wavey_rt_core::wire::{
     HANDSHAKE_PAYLOAD_LEN,
 };
 use wavey_rt_core::{
-    hybrid_encapsulate, DeliveredPacket, FecMode, HybridKeypair, Priority, SendError, Session,
-    SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+    hybrid_encapsulate, Arrival, DeliveredPacket, FecMode, HybridKeypair, Priority, SendError,
+    Session, SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
 
 /// Wait for readiness or a pacing deadline. Linux Mio rounds positive waits
@@ -2212,7 +2212,11 @@ impl Engine {
                 e.queued = true;
                 self.ready.push_back(idx);
             }
-            s.next_timeout_us(now).map(|d| if d <= now { 0 } else { d })
+            let due = match (s.next_timeout_us(now), s.next_receive_reclaim_us()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            due.map(|d| if d <= now { 0 } else { d })
         };
         self.schedule(idx, due);
     }
@@ -3108,8 +3112,18 @@ impl Engine {
                     e.pqc_reply = None;
                     e.pqc_confirmed = true;
                 }
-                s.paths_mut().on_rx(common.path_id, from, now_us);
-                if common.path_id == 0 && e.peer != from {
+                // Only the peer's newest datagram says where it is now: a
+                // recorded one can be sent again from anywhere.
+                // A probe carries no tag and moves nothing, but it does show
+                // that the path it came over is up: when the peer's feedback
+                // takes another path, probes are all that path 0 carries.
+                let arrival = s.last_arrival();
+                let moved = arrival == Arrival::Newest;
+                let up = arrival == Arrival::Late || common.pkt_type == PacketType::PathProbe;
+                if moved || (known && up) {
+                    s.paths_mut().on_rx(common.path_id, from, now_us);
+                }
+                if moved && common.path_id == 0 && e.peer != from {
                     // Path 0 moved (NAT rebinding): re-key the hello index
                     // so a retransmitted hello still finds this session.
                     let (old, peer_id, listener) = (e.peer, e.peer_id, !e.is_caller);

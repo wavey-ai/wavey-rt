@@ -35,20 +35,45 @@ const CHUNK_BYTES: usize = CHUNK_SLOTS * SLOT_STRIDE;
 ///
 /// `new` allocates nothing: the per-chunk tables are built by the first write
 /// (or `prealloc`), so a session that never receives media holds no slab state.
+///
+/// Chunks no packet needs any more wait in `pool` for the next ones. How many
+/// chunks are in use at once is bounded by the packets in them, not by where
+/// their sequence numbers fall (see [`SessionLimits::sparse_chunks`]), and
+/// what the pool holds beyond recent use is freed by [`trim`](Self::trim).
 struct SlabRing {
     chunks: Vec<Vec<u8>>,
     live: Vec<u16>,
     pool: Vec<Vec<u8>>,
     n_chunks: usize,
+    /// Chunks holding packets now, and the most at once since the last
+    /// `trim`.
+    in_use: usize,
+    peak: usize,
+    /// Chunks the pool may always keep: one, or what `prealloc` took.
+    keep: usize,
+    /// [`SessionLimits::sparse_chunks`] and
+    /// [`SessionLimits::packets_per_chunk`].
+    sparse: usize,
+    packets_per_chunk: usize,
 }
 
 impl SlabRing {
+    #[cfg(test)]
     fn new(slots: usize) -> Self {
+        Self::with_limits(slots, &SessionLimits::default())
+    }
+
+    fn with_limits(slots: usize, limits: &SessionLimits) -> Self {
         Self {
             chunks: Vec::new(),
             live: Vec::new(),
             pool: Vec::new(),
             n_chunks: (slots >> CHUNK_SHIFT).max(1),
+            in_use: 0,
+            peak: 0,
+            keep: 1,
+            sparse: limits.sparse_chunks.max(1) as usize,
+            packets_per_chunk: limits.packets_per_chunk.max(1) as usize,
         }
     }
 
@@ -67,19 +92,65 @@ impl SlabRing {
         while self.pool.len() < want {
             self.pool.push(vec![0u8; CHUNK_BYTES]);
         }
+        self.keep = self.keep.max(want);
     }
 
-    #[inline]
-    fn prepare_slot_mut(&mut self, idx: usize, len: usize) -> &mut [u8] {
-        let ci = idx >> CHUNK_SHIFT;
+    /// Gives chunk `ci` its memory. False if the packets in the other chunks
+    /// are too few for one more.
+    #[cold]
+    #[inline(never)]
+    fn take_chunk(&mut self, ci: usize) -> bool {
         if self.chunks.is_empty() {
             self.init_tables();
         }
-        if self.chunks[ci].is_empty() {
-            self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
+        if self.in_use >= self.sparse {
+            let packets: usize = self.live.iter().map(|&n| usize::from(n)).sum();
+            if self.in_use >= self.sparse + packets / self.packets_per_chunk {
+                return false;
+            }
+        }
+        self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
+        self.in_use += 1;
+        self.peak = self.peak.max(self.in_use);
+        true
+    }
+
+    /// Takes the memory of chunk `ci`, which no packet needs, back.
+    #[inline]
+    fn put_chunk(&mut self, ci: usize) {
+        let buf = std::mem::take(&mut self.chunks[ci]);
+        self.in_use -= 1;
+        if self.pool.len() < 128 {
+            self.pool.push(buf);
+        }
+    }
+
+    /// Room for a packet at `idx`, if there may be any. Follow with
+    /// [`mark_live`](Self::mark_live) or [`unprepare`](Self::unprepare).
+    #[inline]
+    fn prepare_slot_mut(&mut self, idx: usize, len: usize) -> Option<&mut [u8]> {
+        let ci = idx >> CHUNK_SHIFT;
+        if self.chunks.get(ci).is_none_or(|c| c.is_empty()) && !self.take_chunk(ci) {
+            return None;
         }
         let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
-        &mut self.chunks[ci][off..off + len]
+        Some(&mut self.chunks[ci][off..off + len])
+    }
+
+    /// The packet the room was for did not verify.
+    #[cold]
+    fn unprepare(&mut self, idx: usize) {
+        let ci = idx >> CHUNK_SHIFT;
+        if self.live[ci] == 0 {
+            self.put_chunk(ci);
+        }
+    }
+
+    /// Frees the chunks that were not needed since the last call.
+    fn trim(&mut self) {
+        let recent = self.peak.max(self.keep);
+        self.pool.truncate(recent.saturating_sub(self.in_use));
+        self.peak = self.in_use;
     }
 
     #[inline]
@@ -87,20 +158,17 @@ impl SlabRing {
         self.live[idx >> CHUNK_SHIFT] += 1;
     }
 
+    /// Copies a packet in. False if there may be no room for it.
     #[inline]
-    fn write(&mut self, idx: usize, data: &[u8], was_live: bool) {
-        let ci = idx >> CHUNK_SHIFT;
-        if self.chunks.is_empty() {
-            self.init_tables();
-        }
-        if self.chunks[ci].is_empty() {
-            self.chunks[ci] = self.pool.pop().unwrap_or_else(|| vec![0u8; CHUNK_BYTES]);
-        }
-        let off = (idx & CHUNK_MASK) * SLOT_STRIDE;
-        self.chunks[ci][off..off + data.len()].copy_from_slice(data);
+    fn write(&mut self, idx: usize, data: &[u8], was_live: bool) -> bool {
+        let Some(room) = self.prepare_slot_mut(idx, data.len()) else {
+            return false;
+        };
+        room.copy_from_slice(data);
         if !was_live {
-            self.live[ci] += 1;
+            self.mark_live(idx);
         }
+        true
     }
 
     #[inline]
@@ -112,10 +180,7 @@ impl SlabRing {
         let rem = live.saturating_sub(1);
         *live = rem;
         if rem == 0 && !self.chunks[ci].is_empty() {
-            let buf = std::mem::take(&mut self.chunks[ci]);
-            if self.pool.len() < 128 {
-                self.pool.push(buf);
-            }
+            self.put_chunk(ci);
         }
     }
 
@@ -127,13 +192,10 @@ impl SlabRing {
     }
 
     fn clear_all(&mut self) {
-        for (ci, live) in self.live.iter_mut().enumerate() {
-            *live = 0;
+        for ci in 0..self.live.len() {
+            self.live[ci] = 0;
             if !self.chunks[ci].is_empty() {
-                let buf = std::mem::take(&mut self.chunks[ci]);
-                if self.pool.len() < 128 {
-                    self.pool.push(buf);
-                }
+                self.put_chunk(ci);
             }
         }
     }
@@ -263,6 +325,9 @@ pub struct SessionConfig {
     pub path_policy: PathPolicy,
     /// Optional established AES-128-GCM session crypto (`None` = cleartext).
     pub crypto: Option<SessionCrypto>,
+    /// How much work and memory the peer may take. The defaults suit every
+    /// preset.
+    pub limits: SessionLimits,
 }
 
 impl Default for SessionConfig {
@@ -281,6 +346,7 @@ impl Default for SessionConfig {
             protect_critical_frames: true,
             path_policy: PathPolicy::BestPath,
             crypto: None,
+            limits: SessionLimits::default(),
         }
     }
 }
@@ -375,7 +441,9 @@ pub struct SessionStats {
     pub wire_dropped: u64,
     /// Frame or unit requests this session refused. Engine only.
     pub enqueue_rejected: u64,
-    /// Arrivals beyond the receive window before a safe restart.
+    /// Arrivals beyond the receive window before a safe restart, and those
+    /// too thinly spread for the memory they would take
+    /// ([`SessionLimits::sparse_chunks`]).
     pub out_of_window: u64,
     pub pkts_sent: u64,
     pub bytes_sent: u64,
@@ -1011,6 +1079,9 @@ struct PendingRepair {
 
 mod holes;
 use holes::{DueKeys, HoleTab};
+mod guard;
+use guard::{Budget, Kind, ReplayGuard};
+pub use guard::{Arrival, SessionLimits};
 
 /// Complete sans-I/O `wavey-rt` session.
 pub struct Session {
@@ -1147,6 +1218,30 @@ pub struct Session {
     /// without per-packet heap allocations.
     fec_recovered_meta: Vec<(u32, SourceMeta, usize, usize)>,
     fec_recovered_slab: Vec<u8>,
+
+    // ----- What the peer may do -----
+    /// What has arrived, by kind and path. Encrypted sessions only: without
+    /// tags anybody can write a new sequence number.
+    replay: ReplayGuard,
+    /// What the last datagram said about the peer's address.
+    last_arrival: Arrival,
+    /// The longest a round trip measured here has taken lately, decaying by
+    /// a quarter with each measurement, and the shortest ever (µs; 0 before
+    /// the first): what an unauthenticated PathProbe may claim.
+    rtt_ceiling_us: u32,
+    rtt_floor_us: u32,
+    /// Row operations of the FEC decoder, the widest repair window among its
+    /// pending equations and the end of the newest.
+    decoder_budget: Budget,
+    decoder_widest: u16,
+    decoder_end: u32,
+    /// What the equations are longer than their windows, in 64 packets.
+    decoder_long: u32,
+    /// Packets named in NAK ranges.
+    nak_budget: Budget,
+    /// When receive memory is next compared with its recent use; `u64::MAX`
+    /// while nothing arrives and nothing is left to free.
+    rcv_trim_at_us: u64,
 }
 
 impl Session {
@@ -1157,6 +1252,7 @@ impl Session {
         let playout = PlayoutClock::new(cfg.latency_us);
         let pacer = Pacer::new(cfg.max_bw_bps, cfg.pacer_quantum_us);
         let paths = PathManager::new(cfg.path_policy);
+        let limits = cfg.limits;
         Self {
             cfg,
             rtt: RttEstimator::new(),
@@ -1187,7 +1283,7 @@ impl Session {
             snd_tail_last_us: 0,
             snd_tail_probes: 0,
             rcv_ring: Vec::new(),
-            rcv_slab: SlabRing::new(slots),
+            rcv_slab: SlabRing::with_limits(slots, &limits),
             rcv_mask: slots - 1,
             rcv_init: false,
             last_insert_us: 0,
@@ -1239,6 +1335,16 @@ impl Session {
             naks_scratch: Vec::new(),
             fec_recovered_meta: Vec::new(),
             fec_recovered_slab: Vec::new(),
+            replay: ReplayGuard::new(limits.replay_window),
+            last_arrival: Arrival::Unproven,
+            rtt_ceiling_us: 0,
+            rtt_floor_us: 0,
+            decoder_budget: Budget::full(limits.decoder_rows_burst),
+            decoder_widest: 0,
+            decoder_end: 0,
+            decoder_long: 0,
+            nak_budget: Budget::full(limits.nak_lookups_burst),
+            rcv_trim_at_us: u64::MAX,
         }
     }
 
@@ -2659,7 +2765,14 @@ impl Session {
     // =========================================================================
 
     /// Processes one incoming UDP datagram at `now_us` (decrypts in place).
+    ///
+    /// Returns whether it was taken. A datagram that is not of this session,
+    /// not authentic or repeated is not (a repeated source packet is counted
+    /// and dropped, like a needless retransmission, and returns true). Ask
+    /// [`last_arrival`](Self::last_arrival) before following the peer to the
+    /// address a datagram came from.
     pub fn on_datagram(&mut self, now_us: u64, dgram: &mut [u8]) -> bool {
+        self.last_arrival = Arrival::Unproven;
         let Some(common) = CommonHeader::decode(dgram) else {
             return false;
         };
@@ -2670,14 +2783,97 @@ impl Session {
             PacketType::SourceData => self.on_source_data(now_us, common, dgram),
             PacketType::CodedRepair => self.on_coded_repair(now_us, common, dgram),
             PacketType::Feedback => self.on_feedback(now_us, common, dgram),
-            PacketType::PathProbe => {
-                if common.flags == 0 && (50..10_000_000).contains(&common.seq) {
-                    self.rtt
-                        .sync_from_peer(common.seq as u64, common.timestamp_us as u64);
-                }
+            PacketType::PathProbe => self.on_path_probe(common),
+            PacketType::Handshake | PacketType::Close => {
+                self.last_arrival = self.untagged_arrival();
                 true
             }
-            PacketType::Handshake | PacketType::Close => true,
+        }
+    }
+
+    /// What the last datagram given to [`on_datagram`](Self::on_datagram)
+    /// says about where the peer is: only [`Arrival::Newest`] is a reason to
+    /// send to the address it came from. In a cleartext session every
+    /// datagram it took counts as that: there is nothing to tell a repeated
+    /// one by, so such a session must not follow new addresses at all.
+    #[inline]
+    pub fn last_arrival(&self) -> Arrival {
+        self.last_arrival
+    }
+
+    /// Notes a datagram whose tag verified (or that needs none).
+    #[inline]
+    fn arrived(&mut self, kind: Kind, common: &CommonHeader) -> Arrival {
+        self.last_arrival = if self.cfg.crypto.is_some() {
+            self.replay.arrived(kind, common.path_id, common.seq)
+        } else {
+            Arrival::Newest
+        };
+        self.last_arrival
+    }
+
+    fn untagged_arrival(&self) -> Arrival {
+        if self.cfg.crypto.is_some() {
+            Arrival::Unproven
+        } else {
+            Arrival::Newest
+        }
+    }
+
+    /// The peer's smoothed round-trip time. Probes carry no tag, and peers
+    /// send them that way, so in an encrypted session anybody who knows the
+    /// connection id and forges the peer's address can write one. There it
+    /// is taken only while it agrees with what the session has measured
+    /// itself. A session that has measured nothing yet takes it, up to four
+    /// times its latency, and starts over with its first measurement if the
+    /// two do not agree.
+    fn on_path_probe(&mut self, common: CommonHeader) -> bool {
+        self.last_arrival = self.untagged_arrival();
+        let (srtt, rttvar) = (common.seq, common.timestamp_us);
+        let valid = common.flags == 0 && (50..10_000_000).contains(&srtt);
+        if self.cfg.crypto.is_none() {
+            if valid {
+                self.rtt.sync_from_peer(srtt.into(), rttvar.into());
+            }
+            return true;
+        }
+        if !valid || !self.agrees_with_measured_rtt(srtt) {
+            return false;
+        }
+        // With nothing to compare it to: past a few times the latency it only
+        // says that a retransmission would come too late.
+        let most = match self.rtt_ceiling_us {
+            0 => (self.cfg.latency_us.saturating_mul(4)).clamp(200_000, 10_000_000),
+            measured => u64::from(srtt.max(measured)),
+        };
+        self.rtt
+            .sync_from_peer(u64::from(srtt).min(most), u64::from(rttvar).min(most));
+        true
+    }
+
+    /// Whether a round-trip time could be true: no more than twice the
+    /// longest measured here lately and 10 ms, no less than a quarter of the
+    /// shortest.
+    fn agrees_with_measured_rtt(&self, us: u32) -> bool {
+        self.rtt_ceiling_us == 0
+            || (us / 2 <= self.rtt_ceiling_us.saturating_add(5_000) && us >= self.rtt_floor_us / 4)
+    }
+
+    /// Notes a round trip that authentic datagrams show took `us` or less,
+    /// and exactly `us` if `exact`.
+    fn note_measured_rtt(&mut self, us: u64, exact: bool) {
+        if self.cfg.crypto.is_none() {
+            return;
+        }
+        let us = us.clamp(50, 10_000_000) as u32;
+        let first = self.rtt_ceiling_us == 0;
+        self.rtt_ceiling_us = us.max(self.rtt_ceiling_us - self.rtt_ceiling_us / 4);
+        if exact && (self.rtt_floor_us == 0 || us < self.rtt_floor_us) {
+            self.rtt_floor_us = us;
+        }
+        if first && !self.agrees_with_measured_rtt(self.rtt.srtt_us()) {
+            self.rtt = RttEstimator::new();
+            self.rtt.update(us.into());
         }
     }
 
@@ -2711,8 +2907,12 @@ impl Session {
                 && (seq.wrapping_sub(self.rcv_start) as usize) < (self.rcv_ring.len() / 2)
                 && !self.rcv_ring[idx].has_payload()
                 && !self.rcv_ring[idx].holds(seq);
-            if direct_ok {
-                let dst = self.rcv_slab.prepare_slot_mut(idx, plen);
+            let room = if direct_ok {
+                self.rcv_slab.prepare_slot_mut(idx, plen)
+            } else {
+                None
+            };
+            if let Some(dst) = room {
                 if !crypto.decrypt_into(
                     self.cfg.local_conn_id,
                     seq,
@@ -2722,6 +2922,7 @@ impl Session {
                     dst,
                     &tag,
                 ) {
+                    self.rcv_slab.unprepare(idx);
                     return false;
                 }
                 decrypted_in_slab = true;
@@ -2741,10 +2942,15 @@ impl Session {
         self.ensure_rcv_init();
 
         let is_rexmit = sh.is_retransmitted();
-        if !is_rexmit {
+        // The retransmit flag is not authenticated: retransmissions are
+        // noted too, or one of them could be repeated as an original.
+        let arrival = self.arrived(Kind::Source, &common);
+        if !is_rexmit && arrival != Arrival::Unproven {
             self.last_echo_ts_us = common.seq;
             self.last_echo_rx_us = now_us;
-            self.last_rx_path = common.path_id;
+            if arrival == Arrival::Newest {
+                self.last_rx_path = common.path_id;
+            }
             if sh.frag_idx == 0 || !self.playout.is_initialized() {
                 self.playout.observe(now_us, common.timestamp_us);
             }
@@ -2781,7 +2987,10 @@ impl Session {
 
         // If pending FEC pivot equations exist, feed this source packet (even a
         // recently belated arrival!) in for a possible domino cascade!
-        if (inserted || cached_belated) && self.fec_dec.active_pivots() > 0 {
+        if (inserted || cached_belated)
+            && self.fec_dec.active_pivots() > 0
+            && self.may_feed_decoder(now_us, seq)
+        {
             self.fec_recovered_meta.clear();
             self.fec_recovered_slab.clear();
             let metas = &mut self.fec_recovered_meta;
@@ -2858,6 +3067,10 @@ impl Session {
         if !(1..=crate::fec::MAX_WINDOW as u16).contains(&rh.win_len) {
             return false;
         }
+        let arrival = self.arrived(Kind::Repair, &common);
+        if arrival == Arrival::Unproven {
+            return false;
+        }
         if !rh.is_reactive() {
             if self.last_proactive_repair_us > 0 {
                 let dt = now_us.saturating_sub(self.last_proactive_repair_us);
@@ -2867,8 +3080,21 @@ impl Session {
             }
             self.last_proactive_repair_us = now_us;
         }
-        self.last_rx_path = common.path_id;
+        if arrival == Arrival::Newest {
+            self.last_rx_path = common.path_id;
+        }
         self.ensure_rcv_init();
+        if self.cfg.crypto.is_some()
+            && self
+                .replay
+                .came_over_another_path(Kind::Repair, common.path_id, common.seq)
+        {
+            // The copy says what the first one said.
+            return true;
+        }
+        if !self.may_decode(now_us, &rh) {
+            return true;
+        }
 
         let rcv_ring = &self.rcv_ring;
         let rcv_slab = &self.rcv_slab;
@@ -2916,6 +3142,126 @@ impl Session {
         self.fec_recovered_meta.clear();
         self.fec_recovered_slab.clear();
         true
+    }
+
+    /// Charges the peer for the work of one repair, if it is about a missing
+    /// packet: a row operation for each packet of its window, one for each
+    /// pending equation that may contain a packet it is about, and one for
+    /// each it may be subtracted from. The last two grow with the number of
+    /// packets the equations are about. False if that is more than the peer
+    /// may still ask for.
+    ///
+    /// Windows that each begin where the one before ends make every pending
+    /// equation one about the packets of all later ones, so that a single
+    /// datagram can take 100 million instructions. The decoder does not tell
+    /// how long its equations are, but the memory they take shows it.
+    #[inline]
+    fn may_decode(&mut self, now_us: u64, rh: &RepairHeader) -> bool {
+        let end = rh.win_base.wrapping_add(u32::from(rh.win_len));
+        if !seq_lt(self.rcv_contig, end) {
+            return true; // Nothing is missing: the decoder only looks.
+        }
+        let mut pending = self.fec_dec.active_pivots() as u32;
+        if pending == 0 {
+            self.decoder_widest = 0;
+        }
+        let (mut missing, mut long) = (0, 0);
+        if pending != 0 {
+            missing = self.missing_in(rh.win_base, rh.win_len);
+            if missing == 0 {
+                return true;
+            }
+            let (held, most) = (self.fec_dec.heap_bytes(), self.cfg.limits.decoder_bytes);
+            if held > most as usize {
+                self.fec_dec = FecDecoder::new();
+                self.fec_dec.warm_up();
+                pending = 0;
+            } else {
+                // 128 KiB are 64 terms for each of the most equations.
+                long = (held.saturating_sub(most as usize / 2) >> 17) as u32;
+            }
+        }
+        self.decoder_long = long;
+        if pending == 0 || seq_lt(self.decoder_end, end) {
+            self.decoder_end = end;
+        }
+        self.decoder_widest = self.decoder_widest.max(rh.win_len);
+        let wide = u32::from(self.decoder_widest - 1) / 64;
+        let rows = u32::from(rh.win_len) + (pending + missing.min(pending)) * (1 + wide + long);
+        self.take_rows(now_us, rows)
+    }
+
+    /// Packets of a repair window the decoder would have to solve for: none
+    /// if it is about one that is no longer kept.
+    fn missing_in(&self, base: u32, len: u16) -> u32 {
+        let floor = self.rcv_start.wrapping_sub(self.fec_keep_back() as u32);
+        let mut missing = 0;
+        for seq in (0..u32::from(len)).map(|i| base.wrapping_add(i)) {
+            let s = &self.rcv_ring[seq as usize & self.rcv_mask];
+            if !(s.has_payload() && s.holds(seq)) {
+                if seq_lt(seq, floor) {
+                    return 0;
+                }
+                missing += 1;
+            }
+        }
+        missing
+    }
+
+    /// The same for a source packet the pending equations may contain. The
+    /// packet itself is kept; the equations are not if there is no work left
+    /// to keep them up to date.
+    #[inline]
+    fn may_feed_decoder(&mut self, now_us: u64, seq: u32) -> bool {
+        if !seq_lt(seq, self.decoder_end) {
+            // Newer than all of them: the decoder only looks.
+            return true;
+        }
+        let pending = self.fec_dec.active_pivots() as u32;
+        let wide = u32::from(self.decoder_widest.max(1) - 1) / 64;
+        let may = self.take_rows(now_us, pending * (1 + wide + self.decoder_long));
+        if !may {
+            self.fec_dec.clear();
+        }
+        may
+    }
+
+    #[inline]
+    fn take_rows(&mut self, now_us: u64, rows: u32) -> bool {
+        let l = &self.cfg.limits;
+        self.decoder_budget.take(
+            now_us,
+            rows,
+            l.decoder_rows_per_ms,
+            l.decoder_rows_burst,
+            l.decoder_rows_per_turn,
+        )
+    }
+
+    /// Frees receive memory that has not been needed for a while. While a
+    /// stream goes on that is what its largest burst lately did not use; once
+    /// it has stopped, everything but the packets still held and what
+    /// `prealloc_rx` took.
+    #[cold]
+    #[inline(never)]
+    fn release_receive_memory(&mut self, now_us: u64) {
+        let hold = self.cfg.limits.memory_hold_us;
+        self.rcv_slab.trim();
+        if now_us.saturating_sub(self.last_insert_us) < hold {
+            self.rcv_trim_at_us = now_us.saturating_add(hold);
+            return;
+        }
+        // Again, now that the last burst is before the last call.
+        self.rcv_slab.trim();
+        if self.fec_dec.active_pivots() == 0 || self.cfg.latency_us < hold {
+            self.fec_dec = FecDecoder::new();
+            self.fec_dec.warm_up();
+        }
+        self.fec_recovered_slab.shrink_to(4 * MAX_PAYLOAD_LEN);
+        self.fec_recovered_meta.shrink_to(16);
+        self.holes.shrink(PREALLOC_HOLES);
+        // `emit_feedback` sets the next time when media arrives again.
+        self.rcv_trim_at_us = u64::MAX;
     }
 
     /// Select the agreed start position for a midstream join before receiving.
@@ -2985,7 +3331,9 @@ impl Session {
         // needs no separate length.
         debug_assert_eq!(payload.len(), meta.payload_len as usize);
         let was_live = slot.has_payload();
-        self.rcv_slab.write(idx, payload, was_live);
+        if !self.rcv_slab.write(idx, payload, was_live) {
+            return false;
+        }
         slot.store(seq, meta, fec_recovered, retransmitted);
         true
     }
@@ -3178,7 +3526,11 @@ impl Session {
         }
         let was_live = slot.has_payload();
         if let Some(p) = payload {
-            self.rcv_slab.write(idx, p, was_live);
+            if !self.rcv_slab.write(idx, p, was_live) {
+                // Too few packets for the memory they are spread over.
+                self.stats.out_of_window += 1;
+                return false;
+            }
         } else if !was_live {
             self.rcv_slab.mark_live(idx);
         }
@@ -3233,7 +3585,12 @@ impl Session {
                             let s = now_us.saturating_sub(h.last_nak_us);
                             if (50..5_000_000).contains(&s) {
                                 self.rtt.update(s);
+                                self.note_measured_rtt(s, true);
                             }
+                        } else if h.naks_sent > 1 {
+                            // Whichever NAK drew it, no more than this.
+                            let s = now_us.saturating_sub(h.detected_us);
+                            self.note_measured_rtt(s, false);
                         }
                     } else {
                         // Reordered original arrival, NOT a loss!
@@ -3523,6 +3880,9 @@ impl Session {
         else {
             return false;
         };
+        if self.arrived(Kind::Feedback, &common) == Arrival::Unproven {
+            return false;
+        }
         self.stats.feedback_recv += 1;
 
         // Karn-clean wire RTT measurement using the sender's exact wire
@@ -3541,6 +3901,7 @@ impl Session {
                 let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
                 if sample >= 50 {
                     self.rtt.update(sample);
+                    self.note_measured_rtt(sample, true);
                     self.paths.update_rtt(common.path_id, sample);
                     if self.last_rtt_sync_us == 0
                         || now_us.saturating_sub(self.last_rtt_sync_us) >= 200_000
@@ -3608,10 +3969,21 @@ impl Session {
             }
             // Walk only the part of the range inside the send window, in the
             // same ascending order as before.
-            for off in nak_offsets_in_window(lo, span, self.snd_first, in_window) {
+            let offsets = nak_offsets_in_window(lo, span, self.snd_first, in_window);
+            let l = &self.cfg.limits;
+            if !self.nak_budget.take(
+                now_us,
+                offsets.len() as u32,
+                l.nak_lookups_per_ms,
+                l.nak_lookups_burst,
+                l.nak_lookups_burst,
+            ) {
+                break;
+            }
+            for off in offsets {
                 let seq = lo.wrapping_add(off);
                 debug_assert!(!seq_lt(seq, self.snd_first) && seq_lt(seq, self.snd_next_new));
-                let Some(s) = self.snd.get((seq as usize) & self.snd_mask) else {
+                let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) else {
                     continue;
                 };
                 if s.seq != seq || s.rexmit_queued() {
@@ -3627,6 +3999,9 @@ impl Session {
                 let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
                 let prio = s.priority();
                 let repeat = s.rexmitted();
+                // From here on: another range of this Feedback that names
+                // the packet again asks for nothing.
+                s.set_rexmit_queued(true);
                 all_eligible.push((seq, prio, repeat, slack));
             }
         }
@@ -3698,6 +4073,7 @@ impl Session {
                     for &(seq, _, _, _) in group {
                         if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
                             s.last_tx_us = now_us;
+                            s.set_rexmit_queued(false);
                             s.mark_rexmitted();
                         }
                     }
@@ -3708,7 +4084,6 @@ impl Session {
                     for &(seq, prio, _, _) in group {
                         if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
                             s.last_tx_us = now_us;
-                            s.set_rexmit_queued(true);
                         }
                         self.snd_rexmit.push_back((now_us, seq, prio));
                     }
@@ -3757,7 +4132,6 @@ impl Session {
                 for &(seq, prio, repeat, slack) in group {
                     if let Some(s) = self.snd.get_mut((seq as usize) & self.snd_mask) {
                         s.last_tx_us = now_us;
-                        s.set_rexmit_queued(true);
                     }
                     self.snd_rexmit.push_back((now_us, seq, prio));
                     if slack < last_chance_round && (repeat || tight) {
@@ -3854,6 +4228,9 @@ impl Session {
         }
         if !self.holes.is_empty() {
             self.refresh_hole_due_cache(now_us);
+        }
+        if now_us >= self.rcv_trim_at_us {
+            self.release_receive_memory(now_us);
         }
     }
 
@@ -3962,6 +4339,9 @@ impl Session {
         self.fb_pending_immediate = false;
         self.fb_pkts_since = 0;
         self.next_fb_us = now_us + FEEDBACK_INTERVAL_US;
+        if self.rcv_trim_at_us == u64::MAX {
+            self.rcv_trim_at_us = now_us.saturating_add(self.cfg.limits.memory_hold_us);
+        }
 
         if include_naks && !self.holes.is_empty() {
             let iv = self.renak_interval_us();
@@ -4320,9 +4700,20 @@ impl Session {
         None
     }
 
+    /// When [`on_timer`](Self::on_timer) next frees receive memory, if the
+    /// stream has stopped: nothing else wakes the session then. `None` while
+    /// it goes on, which needs no wake-up for this, and when everything has
+    /// been freed. An engine folds this into its timer, or an idle session
+    /// keeps the memory its last burst took.
+    pub fn next_receive_reclaim_us(&self) -> Option<u64> {
+        (self.rcv_trim_at_us != u64::MAX && !self.feedback_due()).then_some(self.rcv_trim_at_us)
+    }
+
     /// Next wake-up timestamp (µs) needed by timers, pacer, or TSBPD delivery.
     /// (Releasing a silent peer's unacknowledged packets by age is not a
-    /// wake-up: see [`next_send_reclaim_us`](Self::next_send_reclaim_us).)
+    /// wake-up, nor is freeing receive memory: see
+    /// [`next_send_reclaim_us`](Self::next_send_reclaim_us) and
+    /// [`next_receive_reclaim_us`](Self::next_receive_reclaim_us).)
     pub fn next_timeout_us(&self, now_us: u64) -> Option<u64> {
         let mut t: Option<u64> = None;
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
