@@ -26,6 +26,10 @@
 //! small payloads that one silent peer holds up would hide the large ones
 //! that all others have acknowledged.
 //!
+//! Up to 1 MiB in a class a send frees one payload and leaves it at that: no
+//! more come in than go out, and an allocator that gets back one block for
+//! each it gives has less to do than one that gets two and then none.
+//!
 //! What was under way when the application stopped sending stays until it
 //! sends again, or calls [`collect`](Lent::collect).
 
@@ -43,6 +47,11 @@ const CLASSES: usize = 8;
 /// Payloads looked at per send: more than one, so that a shelf empties
 /// faster than it fills.
 const LOOKS: usize = 2;
+/// As many payloads as this in a class of a shelf, 1 MiB of them, may be
+/// finished ones.
+const fn few(class: usize) -> usize {
+    256 >> (2 * class)
+}
 
 type Finished = [Option<SharedPayload>; LOOKS];
 
@@ -80,6 +89,9 @@ impl Shelf {
             } else {
                 self.len -= 1;
                 *place = Some(oldest);
+                if kept.len() < few(class) {
+                    break;
+                }
             }
         }
         finished
@@ -256,8 +268,10 @@ mod tests {
         drop(io);
         assert_eq!(Arc::strong_count(&bytes), 2, "the I/O side was not the last");
         send(&lent, 10);
-        assert_eq!(Arc::strong_count(&bytes), 1, "freed by the next send");
-        assert_eq!(kept(&lent), 1);
+        send(&lent, 10);
+        assert_eq!(Arc::strong_count(&bytes), 1, "freed when its turn came");
+        assert_eq!(kept(&lent), 2, "no more than before");
+        assert_eq!((lent.collect(), kept(&lent)), (2, 0));
     }
 
     /// However much the I/O side holds, it never has the last handle; and
@@ -274,7 +288,9 @@ mod tests {
         for _ in 0..n {
             send(&lent, 0);
         }
-        assert_eq!(kept(&lent), 1);
+        // One of class 0 a send, two of another.
+        let left = lent.shelves[0].lock().unwrap().classes.each_ref().map(VecDeque::len);
+        assert!((0..CLASSES).all(|c| left[c] <= few(c)), "{left:?}");
     }
 
     /// The I/O side holds `held` small payloads for a peer that does not
@@ -317,7 +333,7 @@ mod tests {
         for _ in 0..2 * SHELVES {
             send(&lent, 1);
         }
-        assert_eq!(kept(&lent), 1);
+        assert!(kept(&lent) <= few(0));
         assert_eq!(lent.last.load(Ordering::Relaxed), 0);
     }
 
@@ -345,7 +361,8 @@ mod tests {
         for _ in 0..8 * 25 * SHELVES {
             send(&lent, 1);
         }
-        assert_eq!(kept(&lent), 1);
+        assert_eq!(lent.last.load(Ordering::Relaxed), 0);
+        assert!(kept(&lent) <= (0..CLASSES).map(few).sum());
     }
 
     /// A handle is used again only when nobody else has it, and its old
@@ -361,8 +378,9 @@ mod tests {
         assert_eq!((second.len(), third.len(), kept(&lent)), (100, 200, 2));
         let bytes: Arc<[u8]> = vec![7u8; 100].into();
         drop((lent.share_arc(bytes.clone()), second, third));
-        send(&lent, 1);
-        send(&lent, 1);
+        for _ in 0..3 {
+            send(&lent, 1);
+        }
         assert_eq!(Arc::strong_count(&bytes), 1);
     }
 }
