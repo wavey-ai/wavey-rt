@@ -45,18 +45,21 @@ pub enum FeedbackMode {
     /// nothing new it is repeated after 50 ms and after another 100 ms, then
     /// no more. That makes one report per frame: 24 a second for film, 50 for
     /// audio in 20 ms packets. A frame that takes longer than those 5 ms to
-    /// arrive, as behind a slow link, can need two. While packets are missing
-    /// nothing waits.
+    /// arrive, as behind a slow link, can need two. Requests for missing
+    /// packets do not wait for any of this.
     ///
     /// Meant for the viewers of a server that sends to many. There, taking
-    /// in reports costs more than sending media. With server and viewers on
-    /// one 8-core machine, joined by virtual links, a server with 512 viewers
-    /// of 2 Mbit/s video needed 15 % of one processor instead of 41 %, and
-    /// one with 1,280 viewers of audio 68 % instead of 102 %. The viewers
-    /// saved 28 to 56 %. Their frames also came sooner, since few reports
-    /// arrive while the server still sends: with 1,280 viewers of audio 99 of
-    /// 100 within 1.3 ms instead of 4.4 ms. A single viewer changes nothing
-    /// that can be measured.
+    /// in reports costs more than sending media. Over a real network card
+    /// between two machines, a server with 1,280 viewers of video needed 58 %
+    /// fewer processor cycles, and one with 1,280 viewers of audio 23 to 29 %
+    /// fewer. A single viewer saves its sender 5 % at most.
+    ///
+    /// It is not a way to lower delay. On a server with processor time to
+    /// spare the median video frame came 0.02 to 0.04 ms later. Where the
+    /// server is short of it, frames do come sooner, since few reports
+    /// arrive while it still sends: with 1,280 viewers of video on one
+    /// processor the last viewer had 95 of 100 frames within 4.7 ms instead
+    /// of 7.6 ms. The same goes for one machine that plays many viewers.
     ///
     /// A lost report is not made up for 10 ms later. The next frame's does
     /// that, or the sender repeats its newest packet after a round trip and
@@ -86,10 +89,13 @@ impl Session {
         match self.cfg.feedback {
             FeedbackMode::Steady => self.feedback_due().then_some(self.next_fb_us),
             FeedbackMode::OnChange if !self.rcv_init => None,
-            FeedbackMode::OnChange if self.has_holes() => Some(self.next_fb_us),
+            // Also with a gap open, or a report would leave for the first
+            // packet of every frame that arrives out of order. What asks for
+            // the missing packets does not wait for this one.
             FeedbackMode::OnChange if self.has_news() => {
                 Some(self.next_fb_us.max(self.reported.first_us + HOLD_US))
             }
+            FeedbackMode::OnChange if self.has_holes() => Some(self.next_fb_us),
             FeedbackMode::OnChange => {
                 let last_us = self.next_fb_us - FEEDBACK_INTERVAL_US;
                 let repeats = self.reported.repeats;
@@ -187,24 +193,67 @@ mod tests {
         }
     }
 
-    /// While packets are missing nothing is held back.
+    /// What asks for a missing packet leaves at once and starts the 10 ms
+    /// anew: with a gap open a report follows every 10 ms, news or not.
     #[test]
-    fn no_hold_with_a_gap() {
+    fn nothing_holds_a_request_back() {
         let cfg = SessionConfig {
             feedback: FeedbackMode::OnChange,
             ..SessionConfig::mesh_video(100_000)
         };
         let (mut tx, mut rx) = (Session::new(cfg.clone()), Session::new(cfg));
         let mut buf = [0; MAX_DATAGRAM_LEN];
-        for f in 0..3 {
+        for f in 0..4 {
             tx.send_frame(0, f, Priority::Ref, &[1; 500]).unwrap();
             let (_, n) = tx.poll_transmit(0, &mut buf).unwrap();
-            if f != 1 {
-                rx.on_datagram(40_000, &mut buf[..n]);
+            match f {
+                0 | 2 => assert!(rx.on_datagram(40_000, &mut buf[..n])),
+                1 => {} // lost
+                _ => {
+                    assert!(rx.has_holes());
+                    rx.on_timer(40_000);
+                    assert_eq!(rx.feedback_sent, 1, "the request");
+                    assert_eq!(rx.report_due_us(), Some(50_000));
+                    assert!(rx.on_datagram(41_000, &mut buf[..n]));
+                    assert_eq!(rx.report_due_us(), Some(50_000));
+                }
             }
         }
-        assert!(rx.has_holes());
-        assert_eq!(rx.report_due_us(), Some(rx.next_fb_us));
+    }
+
+    /// Packets that change places are no loss. The first of a frame to
+    /// arrive seems to leave a gap: the report waits for the others all the
+    /// same, and speaks for the frame.
+    #[test]
+    fn a_frame_out_of_order_takes_one_report() {
+        let cfg = SessionConfig {
+            feedback: FeedbackMode::OnChange,
+            ..SessionConfig::mesh_video(100_000)
+        };
+        let (mut tx, mut rx) = (Session::new(cfg.clone()), Session::new(cfg));
+        let mut buf = [0; MAX_DATAGRAM_LEN];
+        let mut before = 0;
+        for f in 0..40u32 {
+            let sent = 20_000 + u64::from(f) * 33_000;
+            tx.send_frame(sent, f, Priority::Ref, &[1; 5_000]).unwrap();
+            let mut frame = Vec::new();
+            while let Some((_, n)) = tx.poll_transmit(sent, &mut buf) {
+                frame.push(buf[..n].to_vec());
+            }
+            // Four packets, the first of them last, 1 ms apart.
+            frame.rotate_left(1);
+            for (i, d) in frame.iter_mut().enumerate() {
+                let now = sent + 5_000 + i as u64 * 1_000;
+                rx.on_datagram(now, d);
+                rx.on_timer(now);
+            }
+            rx.on_timer(sent + 5_000 + HOLD_US);
+            if f == 20 {
+                before = rx.feedback_sent; // it knows the link by now
+            }
+        }
+        assert_eq!(rx.feedback_sent - before, 19);
+        assert!(!rx.has_holes());
     }
 
     #[test]

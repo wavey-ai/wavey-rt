@@ -7,8 +7,8 @@ mod wiresim;
 
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::wire::{CommonHeader, FeedbackView, PacketType, COMMON_HDR_LEN};
-use wavey_rt_core::{FecMode, FeedbackMode, Priority, Session, SessionConfig};
-use wiresim::{simulate, Rng, SimCase};
+use wavey_rt_core::{DeliveryMode, FecMode, FeedbackMode, Priority, Session, SessionConfig};
+use wiresim::{simulate, Rng, SimCase, SimOutcome, Squeeze};
 
 /// When it left, the acknowledged sequence, the packets asked for.
 type Report = (u64, u32, Vec<(u32, u32)>);
@@ -370,4 +370,130 @@ fn recovery_is_as_good() {
     assert!(bad2 * 100 <= bad * 103, "{sums:?}");
     assert!(extra2 * 100 <= extra * 103, "{sums:?}");
     assert!(reports2 * 100 <= reports * 80, "{sums:?}");
+}
+
+/// The sums of what matters over `cases`, for each mode: frames that came
+/// late or not whole, packets sent beside the media, reports, and the mean of
+/// the mean delay (µs).
+fn sums(cases: &[SimCase]) -> [[u64; 4]; 2] {
+    MODES.map(|feedback| {
+        let mut sum = [0; 4];
+        for (i, c) in cases.iter().enumerate() {
+            let o: SimOutcome = simulate(&SimCase { feedback, ..*c }, 0xBEEF ^ i as u64);
+            let extra = o.pkts_rexmit + o.repairs_pro + o.repairs_arq;
+            let all = [o.frames_bad, extra, o.feedback, o.delay_mean_us];
+            for (s, v) in sum.iter_mut().zip(all) {
+                *s += v;
+            }
+        }
+        sum[3] /= cases.len() as u64;
+        sum
+    })
+}
+
+/// `b` is no more than `a`, but for chance. A report some ms sooner or later
+/// changes which packets a lossy or full link drops, so a run differs from
+/// the next by a few late frames either way. Over 16,000 pairs of runs like
+/// those below, the modes differed by less than 0.2 late frames a run.
+fn no_worse(a: u64, b: u64) -> bool {
+    b * 100 <= a * 125 + 1_000
+}
+
+/// Delivery at a playout time: the time is kept and as much is recovered,
+/// also with jitter, which a report can fall into.
+#[test]
+fn timed_delivery_keeps_its_time() {
+    for mode in [DeliveryMode::Tsbpd, DeliveryMode::Auto] {
+        let mut cases = Vec::new();
+        for (rtt, latency) in [(10u64, 40u64), (20, 60), (40, 120), (80, 200)] {
+            for loss in [0.0f64, 1.0, 4.0] {
+                for jitter_us in [0u64, 2_000, 8_000] {
+                    for (rate, fps) in [(4.0f64, 30u64), (0.1, 50)] {
+                        cases.push(SimCase {
+                            mode,
+                            jitter_us,
+                            fps,
+                            secs: 8,
+                            ..SimCase::new(rtt, latency, loss, rate)
+                        });
+                    }
+                }
+            }
+        }
+        let [a, b] = sums(&cases);
+        println!("{mode:?}: late, beside the media, reports, mean delay: {a:?} {b:?}");
+        assert!(no_worse(a[0], b[0]), "{mode:?}: {a:?} {b:?}");
+        assert!(b[1] * 100 <= a[1] * 105, "{mode:?}: {a:?} {b:?}");
+        assert!(b[2] * 100 <= a[2] * 70, "{mode:?}: {a:?} {b:?}");
+        // `Auto` holds packets for the playout time from the first loss it
+        // notices. When that is, a run's mean delay turns on.
+        if mode == DeliveryMode::Tsbpd {
+            assert!(b[3].abs_diff(a[3]) <= 100, "{a:?} {b:?}");
+        }
+    }
+}
+
+/// A link that shrinks for two seconds and grows again, with a queue that
+/// overflows, for the media or for the reports.
+#[test]
+fn a_link_that_shrinks_and_grows_does_as_well() {
+    let squeezed = |down_mbps: f64, up_mbps: f64| {
+        let mut cases = Vec::new();
+        for mode in [DeliveryMode::Immediate, DeliveryMode::Tsbpd] {
+            for rtt in [10u64, 40, 80] {
+                for i in 0..6u64 {
+                    cases.push(SimCase {
+                        mode,
+                        fps: [24, 30][i as usize % 2],
+                        secs: 6,
+                        link_mbps: 20.0,
+                        squeeze: Some(Squeeze {
+                            from_ms: 1_500 + i * 7,
+                            to_ms: 3_500,
+                            down_mbps,
+                            up_mbps,
+                            queue_bytes: [16_000, 64_000][i as usize / 2 % 2],
+                        }),
+                        ..SimCase::new(rtt, rtt * 2 + 60, 0.0, 3.6 + i as f64 * 0.13)
+                    });
+                }
+            }
+        }
+        sums(&cases)
+    };
+    // To the receiver enough for the media, and not enough; then hardly
+    // enough for the reports that come every 10 ms.
+    for (down, up) in [(6.0, 0.0), (3.0, 0.0), (20.0, 0.03)] {
+        let [a, b] = squeezed(down, up);
+        let what = format!("{down} Mbit/s there, {up} back: {a:?} {b:?}");
+        println!("{what}");
+        assert!(no_worse(a[0], b[0]), "{what}");
+        assert!(b[1] * 100 <= a[1] * 105 + 1_000, "{what}");
+        assert!(b[2] < a[2], "{what}");
+        assert!(b[3] * 100 <= a[3] * 102, "{what}");
+    }
+}
+
+/// Packets that change places are not lost. Reports as such must not make
+/// the sender repeat them, nor lead it to too short a round trip, after
+/// which a lost one is asked for and sent twice.
+#[test]
+fn jitter_does_not_make_the_sender_repeat_more() {
+    let mut cases = Vec::new();
+    for loss in [1.0f64, 4.0] {
+        for jitter_us in [2_000u64, 3_000, 4_000] {
+            for i in 0..8u64 {
+                cases.push(SimCase {
+                    jitter_us,
+                    fps: 30,
+                    secs: 8,
+                    ..SimCase::new(10, 40, loss, 3.6 + i as f64 * 0.1)
+                });
+            }
+        }
+    }
+    let [a, b] = sums(&cases);
+    println!("late, beside the media, reports, mean delay: {a:?} {b:?}");
+    assert!(no_worse(a[0], b[0]), "{a:?} {b:?}");
+    assert!(b[1] * 100 <= a[1] * 102, "{a:?} {b:?}");
 }
