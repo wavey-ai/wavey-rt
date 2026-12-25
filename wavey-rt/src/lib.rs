@@ -15,7 +15,12 @@
 //!   size and however many are under way: the application side does, in a
 //!   later send or in [`Runtime::free_sent_payloads`]. The exception, more
 //!   than 128 threads inside a send to one shard at the same instant, is
-//!   counted in [`RuntimeStats::unkept_payloads`];
+//!   counted in [`RuntimeStats::unkept_payloads`]. No library can prevent
+//!   that the allocator lets threads share a heap, as glibc does in a
+//!   process with more threads than it makes heaps (2.44: one for each
+//!   CPU). There a shard can still wait in `malloc` for a stopped thread;
+//!   `MALLOC_ARENA_MAX`, or `mallopt(M_ARENA_MAX, ..)` before the threads
+//!   start, raises the number;
 //! * a send costs one queue push; the shard's poll waker is written only
 //!   when the shard is actually asleep (at most one system call per sleep,
 //!   however many threads send);

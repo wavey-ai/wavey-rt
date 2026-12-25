@@ -21,6 +21,22 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 static FROZEN: AtomicUsize = AtomicUsize::new(0);
 static THAW: AtomicBool = AtomicBool::new(false);
 
+/// glibc makes a limited number of heaps (version 2.44 one for each CPU) and
+/// lets further threads share them. A stopped thread can then hold the I/O
+/// thread's own heap, whatever is allocated where: nothing in this crate can
+/// prevent that, so these tests, which run up to 80 threads, rule it out. Set
+/// before `main`, because glibc looks once, when there are a few heaps.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[used]
+#[link_section = ".init_array"]
+static A_HEAP_FOR_EACH_THREAD: extern "C" fn() = {
+    extern "C" fn set() {
+        // SAFETY: only stores a number.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 4_096) };
+    }
+    set
+};
+
 /// Holds the thread it interrupts until the test lets it go.
 extern "C" fn freeze(_: libc::c_int) {
     FROZEN.fetch_add(1, SeqCst);
