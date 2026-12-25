@@ -840,8 +840,8 @@ fn hello_from_source_port_zero_keeps_the_listener_ok() {
 }
 
 /// Destinations that fail for reasons of their own (port 0: EINVAL for a
-/// plain datagram too) are not GSO rejections: nine of them must not use
-/// up the engine's deny list and turn trains off for healthy peers.
+/// plain datagram too) are not GSO rejections: nine of them must not turn
+/// trains off for healthy peers.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn failing_destinations_do_not_turn_gso_off() {

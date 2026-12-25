@@ -1195,10 +1195,12 @@ pub struct EngineConfig {
     /// (Linux 4.18+, one `UDP_SEGMENT` control message per train, no socket
     /// option changes). Ignored where the kernel lacks it. A host whose
     /// path refuses a train but takes the same datagrams singly gets plain
-    /// datagrams for the next minute, then a train is tried again; more
-    /// than eight such hosts at a time turn trains off for the whole
-    /// socket for that minute. A destination that fails for a plain
-    /// datagram as well is not counted against GSO.
+    /// datagrams for the next minute, then a train is tried again. Any
+    /// number of such hosts leaves the others their trains. (Only a machine
+    /// that cannot segment for anybody stops trying for a minute: many
+    /// hosts in a row, for a second, refused with `EIO`, which no ICMP
+    /// message brings about.) A destination that fails for a plain datagram
+    /// as well is not counted against GSO.
     pub gso: bool,
     /// Whether to take trains from the kernel whole (`UDP_GRO`, Linux 5.0+):
     /// datagrams of one sender that a GSO send or the network card's receive
@@ -1516,8 +1518,9 @@ pub struct EngineStats {
     /// datagrams singly (they were resent that way in the same send).
     pub gso_rejects: u64,
     /// True while the engine builds GSO trains: false where the kernel
-    /// lacks them, when turned off, and for a minute after more hosts
-    /// refused trains than the engine tracks one by one.
+    /// lacks them, when turned off, and for a minute after this machine
+    /// turned out to have no route that takes them (see
+    /// [`EngineConfig::gso`]).
     pub gso_active: bool,
     /// Trains of two or more datagrams the kernel delivered whole.
     pub gro_trains: u64,
