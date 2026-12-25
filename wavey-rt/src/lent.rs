@@ -36,12 +36,15 @@ use wavey_rt_core::SharedPayload;
 
 /// Shelves are taken with `try_lock`, the first free one each time. A
 /// thread stopped with one in its hands holds nobody up, and with fewer
-/// sending threads than this at once each finds a free one.
-const SHELVES: usize = 32;
+/// sending threads than this at once each finds a free one. (36 kB for
+/// each shard or client.)
+const SHELVES: usize = 128;
 const CLASSES: usize = 8;
 /// Payloads looked at per send: more than one, so that a shelf empties
 /// faster than it fills.
 const LOOKS: usize = 2;
+
+type Finished = [Option<SharedPayload>; LOOKS];
 
 /// Under 4 KiB, under 16 KiB and so on, up to 16 MiB and more.
 fn class_of(bytes: usize) -> usize {
@@ -60,14 +63,14 @@ struct Shelf {
 }
 
 impl Shelf {
-    /// Looks at the next payloads of `class` and takes out the finished: the
-    /// last of them is returned, the others are freed. (With the shelf in
-    /// hand: whoever is stopped here has only this one.)
+    /// Looks at the next payloads of `class` and takes out the finished, for
+    /// the caller to free when it has let go of the shelf: that can take
+    /// long.
     #[inline]
-    fn collect(&mut self, class: usize) -> Option<SharedPayload> {
+    fn collect(&mut self, class: usize) -> Finished {
         let kept = &mut self.classes[class];
-        let mut finished = None;
-        for _ in 0..LOOKS {
+        let mut finished = Finished::default();
+        for place in &mut finished {
             let Some(oldest) = kept.pop_front() else {
                 break;
             };
@@ -76,32 +79,41 @@ impl Shelf {
                 kept.push_back(oldest);
             } else {
                 self.len -= 1;
-                finished = Some(oldest);
+                *place = Some(oldest);
             }
         }
         finished
     }
 
     /// The same in the classes that have something, in turn.
-    fn collect_next(&mut self) {
+    fn collect_next(&mut self) -> Finished {
         for class in (self.next..self.next + CLASSES).map(|c| c % CLASSES) {
             if !self.classes[class].is_empty() {
                 self.next = class + 1;
-                self.collect(class);
-                return;
+                return self.collect(class);
             }
         }
+        Finished::default()
     }
 }
 
 /// The handles that the application side keeps. No I/O thread touches it.
-#[derive(Default)]
 pub(crate) struct Lent {
-    shelves: [Mutex<Shelf>; SHELVES],
+    shelves: Box<[Mutex<Shelf>]>,
     /// No shelf after this one has anything. Changed with the lock of the
     /// shelf concerned held.
     last: AtomicUsize,
     unkept: AtomicU64,
+}
+
+impl Default for Lent {
+    fn default() -> Self {
+        Self {
+            shelves: (0..SHELVES).map(|_| Mutex::default()).collect(),
+            last: AtomicUsize::new(0),
+            unkept: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Lent {
@@ -109,6 +121,7 @@ impl Lent {
     /// some of those that the I/O thread has finished with are freed.
     #[inline]
     pub(crate) fn share(&self, bytes: Vec<u8>) -> SharedPayload {
+        let mut old = Vec::new();
         self.keep(bytes.capacity(), |finished| {
             // The handle of a finished payload can be this one's: that
             // saves an allocation.
@@ -116,7 +129,10 @@ impl Lent {
                 return SharedPayload::from_vec(bytes);
             };
             match handle.replace(bytes) {
-                Ok(()) => handle,
+                Ok(bytes) => {
+                    old = bytes; // freed after the shelf
+                    handle
+                }
                 Err(bytes) => SharedPayload::from_vec(bytes),
             }
         })
@@ -133,23 +149,26 @@ impl Lent {
         bytes: usize,
         payload: impl FnOnce(Option<SharedPayload>) -> SharedPayload,
     ) -> SharedPayload {
-        let free = |i: usize| Some((i, self.shelves[i].try_lock().ok()?));
-        let Some((at, mut shelf)) = (0..SHELVES).find_map(free) else {
+        let mut shelves = self.shelves.iter().enumerate();
+        let Some((at, mut shelf)) = shelves.find_map(|(i, s)| Some((i, s.try_lock().ok()?)))
+        else {
             self.unkept.fetch_add(1, Ordering::Relaxed);
             return payload(None);
         };
         let class = class_of(bytes);
-        let finished = shelf.collect(class);
-        if shelf.len != shelf.classes[class].len() {
-            shelf.collect_next();
-        }
-        let payload = payload(finished);
+        let [first, second] = shelf.collect(class);
+        let others = match shelf.len == shelf.classes[class].len() {
+            true => Finished::default(),
+            false => shelf.collect_next(),
+        };
+        let payload = payload(first);
         shelf.classes[class].push_back(payload.clone());
         shelf.len += 1;
         if at > self.last.load(Ordering::Relaxed) {
             self.last.fetch_max(at, Ordering::Relaxed);
         }
         drop(shelf);
+        drop((second, others));
 
         let last = self.last.load(Ordering::Relaxed);
         if last != 0 {
@@ -161,7 +180,7 @@ impl Lent {
     /// Frees what several threads at once have left on later shelves.
     fn tidy(&self, last: usize) {
         if let Ok(mut shelf) = self.shelves[last].try_lock() {
-            shelf.collect_next();
+            let finished = shelf.collect_next();
             if shelf.len == 0 {
                 let _ = self.last.compare_exchange(
                     last,
@@ -170,6 +189,8 @@ impl Lent {
                     Ordering::Relaxed,
                 );
             }
+            drop(shelf);
+            drop(finished);
         }
     }
 

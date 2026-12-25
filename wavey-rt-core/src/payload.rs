@@ -77,15 +77,16 @@ impl SharedPayload {
     }
 
     /// Makes this the handle to `bytes`, without another allocation for the
-    /// handle, and frees the bytes it had. Only when there are no clones of
-    /// it; `bytes` come back otherwise.
+    /// handle, and returns the bytes it had (an empty `Vec` if those were in
+    /// a shared buffer). Only when there are no clones of it; `Err` has
+    /// `bytes` otherwise.
     #[inline]
-    pub fn replace(&mut self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
+    pub fn replace(&mut self, bytes: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
         match Arc::get_mut(&mut self.inner) {
-            Some(inner) => {
-                *inner = PayloadBytes::Owned(bytes);
-                Ok(())
-            }
+            Some(inner) => match std::mem::replace(inner, PayloadBytes::Owned(bytes)) {
+                PayloadBytes::Owned(old) => Ok(old),
+                PayloadBytes::Shared(_) => Ok(Vec::new()),
+            },
             None => Err(bytes),
         }
     }
@@ -208,9 +209,10 @@ mod tests {
         assert_eq!(p.replace(vec![1, 2]), Err(vec![1, 2]));
         assert_eq!(session.as_slice(), [9, 8, 7]);
         drop(session);
-        assert_eq!(p.replace(vec![1, 2]), Ok(()));
-        assert_eq!(p.as_slice(), [1, 2]);
-        assert_eq!(Arc::strong_count(&arc), 1, "the old bytes are freed");
+        assert_eq!(p.replace(vec![1, 2]), Ok(vec![]));
+        assert_eq!(Arc::strong_count(&arc), 1, "the old bytes are let go of");
+        assert_eq!(p.replace(vec![3]), Ok(vec![1, 2]));
+        assert_eq!(p.as_slice(), [3]);
     }
 
     #[test]

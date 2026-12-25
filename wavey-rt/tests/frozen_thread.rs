@@ -116,12 +116,13 @@ fn no_round_stalls(
     );
 }
 
-/// `work` on eight threads, each another chance to catch one half-way,
+/// `work` on `threads` threads, each another chance to catch one half-way,
 /// against a runtime of one shard with one session (`work` gets its id),
 /// whose peer never says a word. While they are stopped the shard gets
 /// datagrams, and has to complete passes.
 fn no_round_stalls_the_shard(
     what: &str,
+    threads: usize,
     rounds: usize,
     work: impl Fn(&Runtime, u32) + Send + Sync + 'static,
 ) {
@@ -153,14 +154,14 @@ fn no_round_stalls_the_shard(
             false
         })
     };
-    no_round_stalls(what, 8, rounds, move |_, _| work(&theirs, id), stalled);
+    no_round_stalls(what, threads, rounds, move |_, _| work(&theirs, id), stalled);
     assert_eq!(rt.stats().unkept_payloads, 0);
 }
 
 /// A sender stopped in the middle of `try_send_frame`.
 #[test]
 fn a_shard_does_not_wait_for_a_sender_stopped_half_way() {
-    no_round_stalls_the_shard("empty frames", 1_000, |rt, id| {
+    no_round_stalls_the_shard("empty frames", 8, 1_000, |rt, id| {
         rt.try_send_frame(0, id, 0, Priority::Audio, Vec::new());
     });
 }
@@ -171,17 +172,25 @@ fn a_shard_does_not_wait_for_a_sender_stopped_half_way() {
 #[test]
 fn a_shard_does_not_wait_for_the_heap_a_payload_came_from() {
     for len in [200, 3_000, 20_000, 200_000] {
-        no_round_stalls_the_shard(&format!("frames of {len} B"), 700, move |rt, id| {
+        no_round_stalls_the_shard(&format!("frames of {len} B"), 8, 700, move |rt, id| {
             rt.try_send_frame(0, id, 0, Priority::Audio, vec![1; len]);
         });
     }
+}
+
+/// More threads than are served at once by what keeps the payloads.
+#[test]
+fn a_shard_does_not_wait_for_any_of_a_crowd() {
+    no_round_stalls_the_shard("frames of 300 B from 80 threads", 80, 1_000, |rt, id| {
+        rt.try_send_frame(0, id, 0, Priority::Audio, vec![1; 300]);
+    });
 }
 
 /// A thread stopped anywhere in a call that waits for the shard's answer:
 /// handing over the question, going to sleep, waking up.
 #[test]
 fn a_shard_does_not_wait_for_a_thread_it_answers() {
-    no_round_stalls_the_shard("questions", 2_000, |rt, id| {
+    no_round_stalls_the_shard("questions", 8, 2_000, |rt, id| {
         assert!(rt.session_stats(0, id).is_some());
     });
 }
@@ -191,7 +200,7 @@ fn a_shard_does_not_wait_for_a_thread_it_answers() {
 fn a_shard_does_not_wait_for_a_task_that_gives_up() {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
-    no_round_stalls_the_shard("questions given up", 1_000, |rt, _| {
+    no_round_stalls_the_shard("questions given up", 8, 1_000, |rt, _| {
         let mut cx = Context::from_waker(Waker::noop());
         let mut stats = std::pin::pin!(rt.engine_stats_async(0));
         for _ in 0..3 {

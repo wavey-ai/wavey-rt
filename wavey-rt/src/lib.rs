@@ -14,7 +14,7 @@
 //!   wait for a thread stopped inside its own `malloc`), whatever their
 //!   size and however many are under way: the application side does, in a
 //!   later send or in [`Runtime::free_sent_payloads`]. The exception, more
-//!   than 32 threads inside a send to one shard at the same instant, is
+//!   than 128 threads inside a send to one shard at the same instant, is
 //!   counted in [`RuntimeStats::unkept_payloads`];
 //! * a send costs one queue push; the shard's poll waker is written only
 //!   when the shard is actually asleep (at most one system call per sleep,
@@ -252,7 +252,7 @@ pub struct RuntimeStats {
     /// Broadcasts dropped whole because they waited longer than
     /// [`RuntimeConfig::broadcast_max_wait`] to start, once per shard.
     pub dropped_broadcasts: u64,
-    /// Payloads that the shard has to free, because more than 32 threads
+    /// Payloads that the shard has to free, because more than 128 threads
     /// were inside a send to it at the same instant. With many allocators
     /// it may then wait for the thread that allocated the payload; all
     /// others are freed by the application side.

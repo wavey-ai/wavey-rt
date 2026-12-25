@@ -495,7 +495,7 @@ impl Sender {
         self.lent.collect()
     }
 
-    /// Payloads that the I/O thread has to free, because more than 32
+    /// Payloads that the I/O thread has to free, because more than 128
     /// threads were inside a send at the same instant. With many allocators
     /// it may then wait for the thread that allocated the payload; all
     /// others are freed by the sending side.
