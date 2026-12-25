@@ -14,10 +14,23 @@
 //! ```
 //!
 //! The median and p99 were level or sooner; the first viewer of a frame got
-//! it 0.01 to 0.03 ms later. Over loopback (8 runs a side) 128 viewers of
-//! 4 Mbit/s took as much CPU as before and 256 took 7% less, at a p50 and p95
-//! 8% sooner; 64 with 1% loss took 11% less, p95 23% sooner. The one figure
-//! that was worse is the median of 32 x 15 there, by 0.004 ms.
+//! it 0.01 to 0.03 ms later. With more viewers, and with loss, against what
+//! servers with more shards hold (`DEFAULT_HOLD`; same machines, 8 to 10
+//! pairs of runs):
+//!
+//! ```text
+//! 128 x 4            -23% [-27, -20]   -22% [-24, -20]   -43% [-48, -39]
+//! 256 x 4            -23% [-28, -17]   -33% [-36, -30]   -48% [-52, -44]
+//! 512 x 4            -16% [-19, -14]   -38% [-41, -35]   -49% [-52, -46]
+//! 16 x 4, 1% lost    -21% [-30, -12]   -18% [-27,  -8]   -37% [-50, -22]
+//! 64 x 4, 1% lost    -42% [-47, -37]   -37% [-41, -32]             level
+//! 512 x audio                  level             level             level
+//! 8 x 40                       level             level                 -
+//! ```
+//!
+//! p99 was 20 to 39% sooner with 128 to 512 viewers and not resolved with
+//! loss. Over loopback the gain is smaller (128 viewers level, 256 -7%), and
+//! the median of 32 x 15 was 0.004 ms later there.
 //!
 //! With 8 shards it is a trade, so it stays an option (`--hold-pkts 64
 //! --hold-kb 64`): 128 viewers of 4 Mbit/s took 6% less CPU, 512 some 14%

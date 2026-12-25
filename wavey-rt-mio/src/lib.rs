@@ -1450,11 +1450,21 @@ pub struct EngineConfig {
 pub enum IoBackend {
     /// The library's choice: today the poller, on every system.
     ///
-    /// io_uring needs fewer system calls, but in the measurements so far it
-    /// saved no CPU time and no latency, and on a congested egress it cost
-    /// more of both system calls and CPU. (Receiving from 64 or 512 sessions
-    /// it is level with the poller; 16 sessions of 100 frames a second took
-    /// 15 to 22% more, because every timer ends a wait of its own.) Name
+    /// io_uring needs fewer system calls, but which of the two takes less CPU
+    /// time depends on the load, which an engine does not know when it is
+    /// built; and on a congested egress io_uring cost more of both system
+    /// calls and CPU. A thread that receives frames of five datagrams in
+    /// [`Engine::turn`], its CPU time on io_uring against the poller (95%
+    /// intervals):
+    ///
+    /// | sessions x frames a second | between two machines | loopback |
+    /// |---|---|---|
+    /// | 512 x 20 | +8% (2 to 15) | level |
+    /// | 512 x 45 | +7% (-1 to 15) | not measured |
+    /// | 64 x 50 | -27% (-32 to -20) | level |
+    /// | 16 x 100 | +12% (3 to 23) | +14 to +22% |
+    ///
+    /// The 99th percentile of the delay was level between the machines. Name
     /// [`IoBackend::Uring`] to use it.
     ///
     /// The environment variable `WAVEY_RT_ENGINE_IO` (`epoll` or `uring`)
@@ -2085,7 +2095,7 @@ impl Engine {
             #[cfg(target_os = "linux")]
             rx_gated: own.is_some() || ring.as_ref().is_some_and(|io| io.watches),
             #[cfg(target_os = "linux")]
-            read_most: if ring_mode { ring_io::READ_MOST } else { MAX_READ_PER_PASS },
+            read_most: if ring_mode { ring_io::read_most(local_addr) } else { MAX_READ_PER_PASS },
             #[cfg(not(target_os = "linux"))]
             read_most: MAX_READ_PER_PASS,
             #[cfg(not(target_os = "linux"))]

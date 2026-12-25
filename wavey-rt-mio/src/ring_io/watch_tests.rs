@@ -8,7 +8,7 @@ fn local() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-fn ring_engine(feedback_wait_us: u32) -> Option<Engine> {
+fn ring_engine(at: SocketAddr, feedback_wait_us: u32) -> Option<Engine> {
     if let Err(e) = uring::probe() {
         eprintln!("SKIP: {e}");
         return None;
@@ -18,7 +18,7 @@ fn ring_engine(feedback_wait_us: u32) -> Option<Engine> {
         feedback_wait_us,
         ..EngineConfig::default()
     };
-    Some(Engine::open(local(), &cfg).unwrap())
+    Some(Engine::open(at, &cfg).unwrap())
 }
 
 /// A submit in the middle of a pass may take the watch's report. The watch
@@ -26,7 +26,7 @@ fn ring_engine(feedback_wait_us: u32) -> Option<Engine> {
 /// turn must not be one that only they would end.
 #[test]
 fn a_watch_that_fired_in_a_submit_ends_the_next_wait() {
-    let Some(mut eng) = ring_engine(0) else {
+    let Some(mut eng) = ring_engine(local(), 0) else {
         return;
     };
     let now = Instant::now();
@@ -49,11 +49,31 @@ fn a_watch_that_fired_in_a_submit_ends_the_next_wait() {
     }
 }
 
+/// Only an engine that hears nothing but its own machine reads a burst in
+/// parts.
+#[test]
+fn the_read_limit_follows_the_address() {
+    for (at, most) in [
+        ("127.0.0.1:0", READ_MOST_LOCAL),
+        ("0.0.0.0:0", MAX_READ_PER_PASS),
+    ] {
+        let Some(mut eng) = ring_engine(at.parse().unwrap(), 0) else {
+            return;
+        };
+        assert_eq!(eng.read_most, most, "{at}");
+        let now = Instant::now();
+        eng.turn(now, Some(now)).unwrap();
+        assert_eq!(eng.read_most, most, "{at}");
+    }
+    assert_eq!(read_most("[::1]:5000".parse().unwrap()), READ_MOST_LOCAL);
+    assert_eq!(read_most("192.0.2.1:5000".parse().unwrap()), MAX_READ_PER_PASS);
+}
+
 /// After a wait that datagrams could not end a turn reads all there is; the
-/// turns after it go back to [`READ_MOST`].
+/// turns after it go back to the engine's own limit.
 #[test]
 fn the_read_limit_is_back_after_a_closed_wait() {
-    let Some(mut eng) = ring_engine(2_000) else {
+    let Some(mut eng) = ring_engine(local(), 2_000) else {
         return;
     };
     if !eng.can_be_quiet() {
@@ -67,7 +87,7 @@ fn the_read_limit_is_back_after_a_closed_wait() {
             from.send_to(&[0x55; 40], eng.local_addr()).unwrap();
         }
         eng.turn(Instant::now(), Some(end)).unwrap();
-        assert_eq!(eng.read_most, READ_MOST);
+        assert_eq!(eng.read_most, READ_MOST_LOCAL);
     }
 }
 

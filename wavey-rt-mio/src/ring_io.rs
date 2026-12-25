@@ -4,17 +4,21 @@
 //!
 //! * **Receive**: an engine that waits in the ring ([`Engine::open`]) has the
 //!   ring watch its socket and reads it with `recvmmsg`, like the epoll
-//!   backend, so that it gets the kernel's `UDP_GRO` trains. (The ring's own
-//!   receive has no room for them, and without them the kernel spends 1,650
-//!   to 2,000 instructions more on each datagram of a frame.) An engine in
-//!   its caller's poller receives through the ring: a multishot `RECVMSG`
+//!   backend. With 512 sessions between two machines that alone brought the
+//!   median 15% (8 to 21) sooner than the ring's own receive, at the same CPU
+//!   time. It also gets the kernel's `UDP_GRO` trains, for which the ring's
+//!   own receive has no room: 1,650 to 2,000 instructions less in the kernel
+//!   for each datagram of a frame. In CPU time that did not show between
+//!   machines (without trains 3% less, -7 to +1, 43 pairs of runs). An engine
+//!   in its caller's poller receives through the ring: a multishot `RECVMSG`
 //!   over provided buffers, each datagram handled where the kernel put it.
 //! * **Send**: what a pass produces is staged here, back to back, and
 //!   handed to the ring as `SEND` / `SENDMSG`+`UDP_SEGMENT` requests that
 //!   the next `io_uring_enter` carries out. The staging is what lets a send
 //!   the kernel could not take (a full socket buffer) be offered again:
 //!   the ring itself forgets a send once it was submitted. Many messages at
-//!   once go past the ring, in one `sendmmsg` ([`direct`]).
+//!   once go past the ring, in one `sendmmsg` ([`direct`]). For a receiver of
+//!   many sessions, which answers them all, this is what saves CPU time.
 //! * **One system call**: that `io_uring_enter` submits the sends and waits
 //!   for the next datagram, wake or deadline ([`Engine::turn`]).
 
@@ -61,13 +65,17 @@ const _: () = assert!(STAGE_RECS <= u16::MAX as usize);
 const RECV_BUFFER_LEN: u32 = 2048;
 
 /// Datagrams a turn reads from a watched socket before it answers them and
-/// gives them to the caller; the rest is for the next turn. In a burst for
-/// many sessions the first ones wait for all that is read with them.
+/// gives them to the caller, in an engine bound to `at`; the rest is for the
+/// next turn. In a burst for many sessions the first ones wait for all that
+/// is read with them; but reading it in parts can cost CPU time (a guess at
+/// why: what waits in the socket meanwhile leaves the cache). Which matters
+/// more depends on where the datagrams come from.
 ///
-/// Measured with a frame of five datagrams for each of 512 sessions, 20
-/// times a second, over loopback (8 interleaved runs a side), against the
-/// ring's own receive, which brought 256 at most: the receiver's CPU, and
-/// the 99th percentile of the time from sending to delivery, 95% intervals:
+/// *From this machine* (a loopback address hears nothing else) a burst is
+/// there all at once, and reading it in parts is as cheap. A frame of five
+/// datagrams for each of 512 sessions, 20 times a second, against the ring's
+/// own receive, which brought 256 at most (receiver's CPU time, 99th
+/// percentile of the time from sending to delivery, 95% intervals):
 ///
 /// ```text
 /// 128      CPU -11 (-15, -6)%     p99 -12 (-17, -7)%
@@ -75,7 +83,26 @@ const RECV_BUFFER_LEN: u32 = 2048;
 /// 512          -13 (-20, -6)%          -7 (-13, -1)%
 /// 2,048        -19 (-23, -14)%         +4 (-1, +11)%   (+8 (5, 11)% in another set)
 /// ```
-pub(crate) const READ_MOST: usize = 512;
+///
+/// *Over a network card* it is the other way round. The same frames, 2,048
+/// against 512:
+///
+/// ```text
+/// 20 frames/s   CPU  -3 (-9, +3)%      p99  -1 (-7, +5)%     30 pairs of runs
+/// 45 frames/s       -15 (-22, -6)%         -17 (-30, -2)%    11
+/// ```
+///
+/// and at 100 frames/s, about as much as that receiver could take, 512 let
+/// 2.8% of the media miss its 60 ms, 2,048 none (medians of 4 runs). So there
+/// it is what the epoll backend reads.
+pub(crate) fn read_most(at: SocketAddr) -> usize {
+    if at.ip().is_loopback() {
+        READ_MOST_LOCAL
+    } else {
+        MAX_READ_PER_PASS
+    }
+}
+const READ_MOST_LOCAL: usize = 512;
 
 /// The message is complete: nothing more may join it.
 const CLOSED: u8 = 1;
@@ -1160,7 +1187,7 @@ impl Engine {
             // What the watch reported, or the rest of a long burst, before
             // anything is answered.
             let rest = self.ring_take_rest(now_us, got, &mut failed);
-            self.read_most = READ_MOST;
+            self.read_most = read_most(self.local_addr);
             rest?;
             self.note_look(now, self.ring_read());
             woken |= self.ring_take_woken();

@@ -6,9 +6,12 @@
 //! dozens of messages, each for another peer (a receiver's feedback), and
 //! then the call is not what counts: the kernel sets up, looks up and
 //! completes a request for every message, after the ring has copied it into
-//! its arena. Handing them over in one `sendmmsg` took 9% (2 to 16) off the
-//! CPU time of a receiver of 512 sessions between two machines, and 13% (11
-//! to 14) over loopback.
+//! its arena. Handing them over in one `sendmmsg` took 17% (12 to 21) off the
+//! CPU time of a receiver of 512 sessions between two machines (25 pairs of
+//! runs), and 13% (11 to 14) over loopback. Between machines, at 20 frames a
+//! second, that was all the CPU time such an engine saved against the ring's
+//! own receive: with these calls switched off it took as much (+0.3%, -4 to
+//! +5).
 //!
 //! It also keeps their order when the socket fills: `sendmmsg` stops at the
 //! first message that finds no room.
