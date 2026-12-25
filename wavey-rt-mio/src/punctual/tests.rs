@@ -6,6 +6,9 @@ use wavey_rt_core::{DeliveryMode, FecMode, Priority, Session, SessionConfig};
 
 const US: Duration = Duration::from_micros(1);
 const LATENCY_US: u64 = 40_000;
+/// For media that is to be held for as long as a test takes, on a machine that
+/// is overloaded as well.
+const LONG_US: u64 = 30_000_000;
 
 /// An engine that waits in a poll.
 fn engine() -> Engine {
@@ -20,15 +23,15 @@ fn engine() -> Engine {
 #[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
 pub(crate) fn engine_with_media() -> Engine {
     let mut eng = engine();
-    give_media(&mut eng);
+    give_media(&mut eng, LONG_US);
     eng
 }
 
 /// Has a peer of its own send it a packet, and serves it.
-fn give_media(eng: &mut Engine) {
+fn give_media(eng: &mut Engine, latency_us: u64) {
     let from = UdpSocket::bind("127.0.0.1:0").unwrap();
     let cfg = SessionConfig {
-        latency_us: LATENCY_US,
+        latency_us,
         delivery_mode: DeliveryMode::Tsbpd,
         fec_mode: FecMode::Off,
         ..SessionConfig::default()
@@ -74,7 +77,7 @@ fn only_the_last_microseconds_before_media_are_no_sleep() {
     for wait in all {
         assert_eq!(eng.prepare_wait(wait), wait, "nothing is held");
     }
-    give_media(&mut eng);
+    give_media(&mut eng, LATENCY_US);
     let want = [
         None,
         Some(Duration::ZERO),
@@ -109,7 +112,7 @@ fn the_slack_is_set_for_media_and_goes_back() {
         turn(&mut a);
         assert_eq!(slack::get(), slack::DEFAULT, "nothing is held");
         for eng in [&mut a, &mut b] {
-            give_media(eng);
+            give_media(eng, LONG_US);
             // (The first may end without a wait.)
             turn(eng);
             turn(eng);
@@ -123,7 +126,7 @@ fn the_slack_is_set_for_media_and_goes_back() {
         // And the next one starts anew. Dropped by another thread it can
         // change nothing here.
         let mut c = engine();
-        give_media(&mut c);
+        give_media(&mut c, LONG_US);
         c.prepare_wait(None);
         assert_eq!(slack::get(), slack::OURS);
         std::thread::spawn(move || {
@@ -147,7 +150,7 @@ fn a_slack_somebody_has_chosen_stays() {
         for ns in [1, 20_000, 1_000_000] {
             assert!(slack::set(ns));
             let mut eng = engine();
-            give_media(&mut eng);
+            give_media(&mut eng, LONG_US);
             eng.prepare_wait(None);
             assert_eq!(slack::get(), ns);
             drop(eng);
