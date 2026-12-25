@@ -1,7 +1,7 @@
 //! End-to-end tests for the `wavey-rt` Rust client SDK (`Sender`, `Listener`, `Receiver`).
 
 use std::time::Duration;
-use wavey_rt::{ClientConfig, Listener, MediaLane, Priority, Sender};
+use wavey_rt::{ClientConfig, FeedbackMode, Listener, MediaLane, Priority, Sender};
 
 #[test]
 fn sdk_1rtt_contributor_delivers_video_and_audio_frames() {
@@ -44,6 +44,32 @@ fn sdk_1rtt_contributor_delivers_video_and_audio_frames() {
     assert_eq!(got_a.priority, Priority::Audio);
     assert_eq!(got_a.payload, audio);
 
+    sender.close();
+    listener.close();
+}
+
+#[test]
+fn sdk_receiver_reports_as_told() {
+    let steady = ClientConfig::for_lane(MediaLane::Video4k, 40);
+    assert_eq!(steady.to_session_config().feedback, FeedbackMode::Steady);
+    let cfg = steady.clone().with_feedback(FeedbackMode::OnChange);
+    assert_eq!(cfg.to_session_config().feedback, FeedbackMode::OnChange);
+
+    // Only the receiving end knows.
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+    let sender = Sender::connect(listener.local_addr(), steady).unwrap();
+    let receiver = listener
+        .accept_timeout(Duration::from_secs(2))
+        .unwrap()
+        .expect("listener accepted contributor");
+    for i in 0..8u8 {
+        let id = sender.send_video(vec![i; 9_000], i == 0).unwrap();
+        let got = receiver
+            .recv_frame_timeout(Duration::from_secs(2))
+            .unwrap()
+            .expect("frame delivered");
+        assert_eq!((got.frame_id, got.payload), (id, vec![i; 9_000]));
+    }
     sender.close();
     listener.close();
 }
