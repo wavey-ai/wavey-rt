@@ -3576,8 +3576,8 @@ impl Engine {
             if let Err(e) = self.service_poll(now) {
                 failed.get_or_insert(e);
             }
-            let visible = read(self) != read0
-                || woken
+            let visible = woken
+                || read(self) != read0
                 || seen != self.seen()
                 || failed.is_some();
             // The pass took its time (sealing, sending, key exchanges): the
