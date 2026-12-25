@@ -187,6 +187,7 @@
 
 mod quiet;
 mod sys;
+mod watch;
 
 #[cfg(target_endian = "big")]
 compile_error!("wavey-rt-mio::uring writes little-endian kernel structs");
@@ -241,6 +242,7 @@ const K_SEND_GSO: u64 = 4;
 const K_GSO_RESENT: u64 = 5;
 const K_WAKE: u64 = 6;
 const K_INTERNAL: u64 = 7;
+const K_POLL: u64 = 8;
 
 #[inline]
 fn ud(kind: u64, idx: usize, gen: u32, aux: u32) -> u64 {
@@ -283,6 +285,8 @@ const ARM_ARMED: u8 = 2;
 const WANT_NONE: u8 = 0;
 const WANT_RECV: u8 = 1;
 const WANT_RECVMSG: u8 = 2;
+/// Readiness only ([`Ring::watch`]).
+const WANT_POLL: u8 = 3;
 
 /// The next [`thread_mark`]; 0 is "no thread".
 static NEXT_THREAD_MARK: AtomicU64 = AtomicU64::new(1);
@@ -1321,6 +1325,8 @@ struct RxState {
     wake_armed: bool,
     /// Multishot requests the kernel holds (receives + wake poll).
     multishots: u32,
+    /// A watched socket became readable ([`Ring::take_readable`]).
+    readable: bool,
     /// Something for `Ring::housekeeping` to do before the next enter.
     hk: bool,
     cqes_reaped: u64,
@@ -1659,6 +1665,18 @@ impl Completions<'_> {
                         errno: -res,
                         bytes,
                         tag,
+                    });
+                }
+                K_POLL => {
+                    let Some((errno, rearmed)) = rx.watch_fired(idx, gen, res, flags) else {
+                        continue;
+                    };
+                    let s = rx.socks[idx];
+                    return Some(Event::RecvError {
+                        sock: SockId::new(idx, s.gen),
+                        token: s.token,
+                        errno,
+                        rearmed,
                     });
                 }
                 K_WAKE => {
@@ -2224,6 +2242,7 @@ impl Ring {
             wake: None,
             wake_armed: false,
             multishots: 0,
+            readable: false,
             hk: false,
             cqes_reaped: 0,
             datagrams: 0,
@@ -3241,7 +3260,11 @@ impl Ring {
             if s.arm != ARM_ARMED {
                 continue;
             }
-            let kind = if s.want == WANT_RECV { K_RECV } else { K_RECVMSG };
+            let kind = match s.want {
+                WANT_RECV => K_RECV,
+                WANT_POLL => K_POLL,
+                _ => K_RECVMSG,
+            };
             self.tx.push_sqe(Sqe {
                 opcode: sys::OP_ASYNC_CANCEL,
                 flags: sys::IOSQE_CQE_SKIP_SUCCESS,
@@ -3295,6 +3318,13 @@ impl Ring {
                 return Ok(false);
             }
             self.rx.rearm.pop();
+            if s.want == WANT_POLL {
+                self.push_watch(idx, s.gen);
+                self.rx.socks[idx].arm = ARM_ARMED;
+                self.rx.multishots += 1;
+                self.arms += 1;
+                continue;
+            }
             // RECV: `MSG_TRUNC` asks for the datagram's real length as the
             // result, which is how a cut one is told from one that fills
             // the buffer exactly. (RECVMSG reports `MSG_TRUNC` by itself.)
@@ -3530,7 +3560,10 @@ impl Ring {
         while pos != self.tx.sq_tail {
             // SAFETY: index masked into the SQE array; we wrote this entry.
             let sqe = unsafe { &*self.tx.sqes.add((pos & self.tx.sq_mask) as usize) };
-            if matches!(sqe.user_data >> 56, K_RECV | K_RECVMSG | K_WAKE) {
+            if matches!(
+                sqe.user_data >> 56,
+                K_RECV | K_RECVMSG | K_WAKE | K_POLL
+            ) {
                 self.rx.multishots = self.rx.multishots.saturating_sub(1);
             }
             pos = pos.wrapping_add(1);

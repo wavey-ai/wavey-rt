@@ -7,8 +7,8 @@
 //!   (zero wrapper overhead, zero per-call heap allocations), with clean
 //!   portable fallback on macOS/BSD.
 //! - **io_uring on Linux** for engines that wait by themselves
-//!   ([`Engine::open`] + [`Engine::turn`]): one `io_uring_enter` sends,
-//!   receives and sleeps; the poller where io_uring is not usable.
+//!   ([`Engine::open`] + [`Engine::turn`]), if they ask for it
+//!   ([`IoBackend::Uring`]): one `io_uring_enter` sends and sleeps.
 //! - **1-RTT `ClientHello` ↔ `ServerHello` connection setup** with automatic
 //!   RTT seeding from packet 1 and idempotent retransmission handling.
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
@@ -448,6 +448,8 @@ pub struct Engine {
     /// [`Engine::shutdown`] was called.
     shut: bool,
     read_again: bool,
+    /// Datagrams one pass reads at most (or a batch more).
+    read_most: usize,
     /// False once a receive found the socket queue empty; set again when
     /// the poller reports the socket readable (see [`Engine::observe`]).
     rx_ready: bool,
@@ -1460,9 +1462,22 @@ pub struct EngineConfig {
 pub enum IoBackend {
     /// The library's choice: today the poller, on every system.
     ///
-    /// io_uring needs fewer system calls, but in the measurements so far it
-    /// saved no CPU time and no latency, and on a congested egress it cost
-    /// more of both system calls and CPU. Name [`IoBackend::Uring`] to use it.
+    /// io_uring needs fewer system calls, but which of the two takes less CPU
+    /// time depends on the load, which an engine does not know when it is
+    /// built; and on a congested egress io_uring cost more of both system
+    /// calls and CPU. A thread that receives frames of five datagrams in
+    /// [`Engine::turn`], its CPU time on io_uring against the poller (95%
+    /// intervals):
+    ///
+    /// | sessions x frames a second | between two machines | loopback |
+    /// |---|---|---|
+    /// | 512 x 20 | +8% (2 to 15) | level |
+    /// | 512 x 45 | +7% (-1 to 15) | not measured |
+    /// | 64 x 50 | -27% (-32 to -20) | level |
+    /// | 16 x 100 | +12% (3 to 23) | +14 to +22% |
+    ///
+    /// The 99th percentile of the delay was level between the machines. Name
+    /// [`IoBackend::Uring`] to use it.
     ///
     /// The environment variable `WAVEY_RT_ENGINE_IO` (`epoll` or `uring`)
     /// replaces this choice for every engine configured with `Auto`, as if
@@ -1472,10 +1487,14 @@ pub enum IoBackend {
     /// The readiness poller (epoll on Linux, kqueue on macOS and the BSDs)
     /// with `recvmmsg` / `sendmmsg` where the system has them.
     Epoll,
-    /// io_uring (Linux): multishot receive into provided buffers, sends
-    /// carried out by the same `io_uring_enter` that waits. Building the
-    /// engine fails with [`io::ErrorKind::Unsupported`] where io_uring
-    /// cannot be used.
+    /// io_uring (Linux). In an engine that waits by itself
+    /// ([`Engine::open`]) the `io_uring_enter` that waits also carries out
+    /// the sends of a turn, unless there are many, and says when there are
+    /// datagrams; the engine reads them with `recvmmsg`, in trains as
+    /// [`EngineConfig::gro`] says. In an engine registered with its caller's
+    /// poll the ring receives as well (multishot, into provided buffers,
+    /// without trains). Building the engine fails with
+    /// [`io::ErrorKind::Unsupported`] where io_uring cannot be used.
     ///
     /// In an engine registered with its caller's poll the ring's work can
     /// end that poll's wait the way a signal does: the loop must take
@@ -1782,9 +1801,11 @@ pub struct EngineStats {
     /// Datagrams for another shard dropped because its queue was full.
     pub shard_dropped: u64,
     /// `io_uring_enter` calls (io_uring backend: one enter submits the
-    /// sends, reads the datagrams and waits, so `send_syscalls` stays 0
-    /// there and `recv_syscalls` counts only the direct reads that take the
-    /// rest of a burst longer than the kernel hands over in one enter).
+    /// sends and waits. `send_syscalls` counts only the calls that took
+    /// eight messages or more past the ring. An engine that waits by itself
+    /// ([`Engine::open`]) reads its socket with `recv_syscalls`; in one
+    /// that is registered with its caller's poll the enter also brings the
+    /// datagrams, and `recv_syscalls` stays 0).
     pub uring_enters: u64,
     /// System calls [`Engine::turn`] spent waiting on the engine's own
     /// poll (epoll backend; the io_uring backend waits in its enters).
@@ -2036,10 +2057,13 @@ impl Engine {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         sender.set_gso(gso);
         let mut rx_batch = Box::new(batch::RecvBatch::new());
-        // A ring-backed engine reads the rest of a long burst with it. The
-        // ring's own receives have no room for trains, so there GRO stays off.
+        // Where the ring receives there is no room for trains: GRO stays off.
+        #[cfg(target_os = "linux")]
+        let ring_receives = ring.as_ref().is_some_and(|io| !io.watches);
+        #[cfg(not(target_os = "linux"))]
+        let ring_receives = false;
         match config.gro {
-            _ if ring_mode => false,
+            _ if ring_receives => false,
             UdpGro::Off => false,
             UdpGro::Auto => rx_batch.watch_gro(&sock),
             UdpGro::On => rx_batch.enable_gro(&sock),
@@ -2080,8 +2104,15 @@ impl Engine {
             mix: ahead::Mix::default(),
             outbox: batch::Outbox::new(),
             sender,
-            // An engine with its own poll sees every wait: it reads the
-            // socket only after the poll reported it readable.
+            // An engine with its own poll, or a ring that watches, sees every
+            // wait: it reads the socket only after it was reported readable.
+            #[cfg(target_os = "linux")]
+            rx_gated: own.is_some() || ring.as_ref().is_some_and(|io| io.watches),
+            #[cfg(target_os = "linux")]
+            read_most: if ring_mode { ring_io::read_most(local_addr) } else { MAX_READ_PER_PASS },
+            #[cfg(not(target_os = "linux"))]
+            read_most: MAX_READ_PER_PASS,
+            #[cfg(not(target_os = "linux"))]
             rx_gated: own.is_some(),
             own,
             #[cfg(target_os = "linux")]
@@ -2199,10 +2230,13 @@ impl Engine {
             let tx = &io.tx.stats;
             return EngineStats {
                 turns: self.turns,
-                // The rest of a long burst, read straight from the socket.
                 recv_syscalls: rx.syscalls,
                 recv_empty: rx.empty,
                 recv_packets: io.datagrams + rx.packets,
+                gro_trains: rx.gro_trains,
+                gro_segments: rx.gro_segments,
+                gro_active: self.rx_batch.as_ref().is_some_and(|r| r.gro()),
+                send_syscalls: io.tx.direct_calls(),
                 send_packets: tx.packets,
                 gso_trains: tx.gso_trains,
                 gso_segments: tx.gso_segments,
@@ -3705,10 +3739,12 @@ impl Engine {
     /// the calling thread, or its media would be late: see
     /// [`prepare_wait`](Self::prepare_wait).
     ///
-    /// On the io_uring backend the sleep, the sends and the receives are
-    /// one `io_uring_enter`; a second one follows only when datagrams
-    /// arrived that had to be answered at once. On the epoll backend a
-    /// turn is `service`, a wait on the engine's own poll, `service`.
+    /// On the io_uring backend the sleep and the sends are one
+    /// `io_uring_enter` (eight messages or more go in a `sendmmsg` before
+    /// it), and a `recvmmsg` reads what arrived; a second enter follows only
+    /// when datagrams arrived that had to be answered at once. On the epoll
+    /// backend a turn is `service`, a wait on the engine's own poll,
+    /// `service`.
     ///
     /// Errors are those of [`service`](Self::service), reported when the
     /// turn's work is done; the engine carries on with the next call.
@@ -3853,21 +3889,33 @@ impl Engine {
         // readiness (`observe`), only while the kernel may hold datagrams.
         // A socket error must not cost the other sessions this pass: it is
         // returned once timers and sends are done.
-        let mut failed = None;
+        let failed = self.read_socket(now_us).err();
+        self.run_pass(now_us)?;
+        // Everything due has left.
+        self.trim_rx();
+        pass_result(failed, &mut self.send_error)
+    }
+
+    /// Reads the socket if there may be something in it, and keeps it in step
+    /// with its group's `UDP_GRO`.
+    fn read_socket(&mut self, now_us: u64) -> io::Result<()> {
         let shard = self.shard.is_some();
+        let mut res = Ok(());
         if (shard && self.follow_gro(now_us)) || self.rx_ready || !self.rx_gated {
-            failed = self.drain_rx(now_us).err();
+            res = self.drain_rx(now_us);
             if shard {
                 self.follow_gro(now_us);
             }
         }
-        self.run_pass(now_us)?;
-        // Everything due has left: time to give some memory back, if a burst
-        // took it (`next_timeout` sees to the rest).
+        res
+    }
+
+    /// Gives some memory back, if a burst took it, at a time when nothing is
+    /// urgent (`next_timeout` sees to the rest).
+    fn trim_rx(&mut self) {
         if let Some(rx) = self.rx_batch.as_mut() {
             rx.trim();
         }
-        pass_result(failed, &mut self.send_error)
     }
 
     /// Everything of a pass but the socket reads: datagrams other shards
@@ -3998,7 +4046,7 @@ impl Engine {
 
     /// One receive call per readable burst: it is repeated only while the
     /// kernel fills every message offered (Linux `recvmmsg`; one datagram
-    /// per call elsewhere), until `MAX_READ_PER_PASS` datagrams were read;
+    /// per call elsewhere), until `read_most` datagrams were read;
     /// each one of a train counts. What the last trains hold beyond that is
     /// kept for the next pass, like what is left in the socket.
     fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
@@ -4009,7 +4057,7 @@ impl Engine {
         let mut drained = false;
         let mut res = Ok(());
         let in_trains = rx.stats.gro_segments;
-        while total < MAX_READ_PER_PASS {
+        while total < self.read_most {
             match rx.fill(&self.sock) {
                 Ok(0) => {
                     drained = true;
