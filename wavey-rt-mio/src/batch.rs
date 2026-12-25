@@ -1747,16 +1747,19 @@ impl Waiter {
         if let Some(alarm) = self.alarm.as_mut() {
             let (timeout, calls) = alarm.prepare(poll.as_raw_fd(), now, deadline);
             self.stats.syscalls += calls;
-            let look = timeout.is_some_and(|t| t.is_zero());
+            let (set, look) = (alarm.is_set(), timeout == Some(std::time::Duration::ZERO));
             let n = self.wait_on(poll, timeout)?;
-            let fired = n != 0 && self.events.take(ALARM);
-            self.stats.timeouts += u64::from(fired && n == 1);
-            match self.alarm.as_mut() {
-                Some(alarm) if fired => alarm.fired(),
-                Some(alarm) if n == 0 && !look => alarm.nothing(),
-                _ => {}
+            if set && self.events.take(ALARM) {
+                self.stats.timeouts += u64::from(n == 1);
+                if let Some(alarm) = self.alarm.as_mut() {
+                    alarm.fired();
+                }
+                return Ok(n - 1);
             }
-            return Ok(n - usize::from(fired));
+            if let (0, false, Some(alarm)) = (n, look, self.alarm.as_mut()) {
+                alarm.nothing();
+            }
+            return Ok(n);
         }
         self.wait_on(poll, deadline.map(|d| d.saturating_duration_since(now)))
     }

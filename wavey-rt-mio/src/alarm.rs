@@ -63,69 +63,96 @@ enum Step {
 /// several waits, and an ordinary timeout if it had one: a paced sender,
 /// whose every sleep ends at a deadline of its own, waits as it did without
 /// an alarm.
-#[derive(Debug, Default)]
+///
+/// (A thread that wakes up finds the processor's caches and its memory of
+/// branches cold. So this is small, and a wait with a deadline of its own
+/// takes one branch here.)
+#[derive(Debug)]
 struct Rule {
+    /// Deadlines are nanoseconds since [`START`] before this. None is 0.
+    base: Instant,
     /// The deadline the timer is set for, until it is seen to fire.
-    set_for: Option<Instant>,
+    set_for: u64,
     /// The deadline of the last wait, and how many waits it has had.
-    last: Option<Instant>,
+    last: u64,
     waits: u32,
     /// The deadline before `last` had several.
     several: bool,
 }
 
+const START: u64 = 1 << 20;
+
 /// Deadlines less than this apart are one: a caller that counts whole
 /// microseconds on a clock of its own names the same deadline a little
 /// differently each time.
-const SAME: Duration = Duration::from_micros(2);
+const SAME_NS: u64 = 2_000;
 
 /// With less than this left a wait takes what is left as its timeout: few
 /// more will share it.
 const SHORT: Duration = Duration::from_micros(50);
 
-fn same(a: Option<Instant>, b: Instant) -> bool {
-    a.is_some_and(|a| a.max(b).duration_since(a.min(b)) < SAME)
-}
-
 impl Rule {
+    fn new(base: Instant) -> Self {
+        Self {
+            base,
+            set_for: 0,
+            last: 0,
+            waits: 0,
+            several: false,
+        }
+    }
+
     #[inline]
     fn step(&mut self, now: Instant, deadline: Option<Instant>) -> Step {
         let Some(deadline) = deadline else {
-            return match self.set_for.take() {
-                Some(_) => Step::Stop(None),
-                None => Step::Timeout(None),
-            };
+            return self.without();
         };
         let left = deadline.saturating_duration_since(now);
         if left.is_zero() {
             // A look, not a sleep: it needs no timer.
             return Step::Timeout(Some(left));
         }
-        if same(self.last, deadline) {
-            self.waits = self.waits.saturating_add(1);
-        } else {
-            self.several = self.waits > 1;
-            self.last = Some(deadline);
-            self.waits = 1;
+        let at = deadline.saturating_duration_since(self.base);
+        let at = u64::try_from(at.as_nanos()).unwrap_or(u64::MAX);
+        let at = at.saturating_add(START);
+        let again = self.last.abs_diff(at) < SAME_NS;
+        self.several = if again { self.several } else { self.waits > 1 };
+        self.last = if again { self.last } else { at };
+        self.waits = if again { self.waits } else { 0 }.saturating_add(1);
+        if self.several | (self.waits > 1) | (self.set_for != 0) {
+            return self.shared(at, left);
         }
-        if same(self.set_for, deadline) {
+        Step::Timeout(Some(left))
+    }
+
+    /// The timer is set, or may be worth setting.
+    fn shared(&mut self, at: u64, left: Duration) -> Step {
+        if self.set_for.abs_diff(at) < SAME_NS {
             return Step::Keep;
         }
         if left >= SHORT && (self.waits > 1 || self.several) {
-            self.set_for = Some(deadline);
+            self.set_for = at;
             return Step::Set(left);
         }
-        if self.set_for.is_some_and(|at| at < deadline) {
-            self.set_for = None;
+        if self.set_for != 0 && self.set_for < at {
+            self.set_for = 0;
             return Step::Stop(Some(left));
         }
         Step::Timeout(Some(left))
+    }
+
+    fn without(&mut self) -> Step {
+        match std::mem::take(&mut self.set_for) {
+            0 => Step::Timeout(None),
+            _ => Step::Stop(None),
+        }
     }
 
     /// The wait reported nothing: it was over, or a moment early by the clock
     /// of [`Instant`] (as they are now and then in a virtual machine), or
     /// interrupted by a signal or the work of an `io_uring`. That is no sign
     /// that events will share the deadline.
+    #[inline]
     fn uncount(&mut self) {
         self.waits = self.waits.saturating_sub(1);
     }
@@ -161,7 +188,7 @@ impl Alarm {
         Ok(Self {
             timer,
             poll,
-            rule: Rule::default(),
+            rule: Rule::new(Instant::now()),
         })
     }
 
@@ -186,7 +213,7 @@ impl Alarm {
                 if self.set(left) {
                     return (None, 1);
                 }
-                self.rule.set_for = None;
+                self.rule.set_for = 0;
                 (timeout(), 1)
             }
             Step::Stop(t) => {
@@ -218,10 +245,16 @@ impl Alarm {
         rc == 0
     }
 
+    /// Whether the timer is set. If not, no wait reports it.
+    #[inline]
+    pub fn is_set(&self) -> bool {
+        self.rule.set_for != 0
+    }
+
     /// The wait reported the timer.
     #[inline]
     pub fn fired(&mut self) {
-        self.rule.set_for = None;
+        self.rule.set_for = 0;
     }
 
     /// The wait, one with a timeout or without limit, reported nothing.
@@ -238,6 +271,16 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
     const US: Duration = Duration::from_micros(1);
 
+    fn rule() -> (Rule, Instant) {
+        let t = Instant::now();
+        (Rule::new(t), t)
+    }
+
+    /// As the rule notes a deadline down.
+    fn at(rule: &Rule, deadline: Instant) -> u64 {
+        START + deadline.duration_since(rule.base).as_nanos() as u64
+    }
+
     /// The waits of one deadline: which of them did what.
     fn steps(rule: &mut Rule, from: Instant, deadline: Instant, waits: u32) -> Vec<Step> {
         (0..waits)
@@ -247,7 +290,7 @@ mod tests {
 
     #[test]
     fn a_deadline_with_several_waits_is_set_once() {
-        let (mut rule, t) = (Rule::default(), Instant::now());
+        let (mut rule, t) = rule();
         // Nothing is known yet: the second wait shows that it is worth while.
         assert_eq!(
             steps(&mut rule, t, t + 2 * MS, 4),
@@ -258,7 +301,7 @@ mod tests {
                 Step::Keep
             ]
         );
-        rule.set_for = None; // fired
+        rule.set_for = 0; // fired
         let t = t + 2 * MS;
         assert_eq!(
             steps(&mut rule, t, t + 2 * MS, 3),
@@ -268,7 +311,7 @@ mod tests {
 
     #[test]
     fn deadlines_with_one_wait_each_never_touch_the_timer() {
-        let (mut rule, mut t) = (Rule::default(), Instant::now());
+        let (mut rule, mut t) = rule();
         for i in 1..50 {
             let next = t + i * 10 * US;
             assert_eq!(rule.step(t, Some(next)), Step::Timeout(Some(next - t)));
@@ -280,12 +323,12 @@ mod tests {
     /// ones that follow for longer than one of them.
     #[test]
     fn the_rule_goes_back_to_timeouts() {
-        let (mut rule, t) = (Rule::default(), Instant::now());
+        let (mut rule, t) = rule();
         steps(&mut rule, t, t + 2 * MS, 5);
-        rule.set_for = None;
+        rule.set_for = 0;
         let t = t + 2 * MS;
         assert_eq!(rule.step(t, Some(t + MS)), Step::Set(MS));
-        rule.set_for = None;
+        rule.set_for = 0;
         let t = t + MS;
         assert_eq!(rule.step(t, Some(t + MS)), Step::Timeout(Some(MS)));
     }
@@ -294,10 +337,10 @@ mod tests {
     /// for a later one it does no harm.
     #[test]
     fn a_timer_set_for_another_deadline_is_stopped_only_if_it_is_in_the_way() {
-        let (mut rule, t) = (Rule::default(), Instant::now());
-        rule.set_for = Some(t + 5 * MS);
+        let (mut rule, t) = rule();
+        rule.set_for = at(&rule, t + 5 * MS);
         assert_eq!(rule.step(t, Some(t + MS)), Step::Timeout(Some(MS)));
-        assert_eq!(rule.set_for, Some(t + 5 * MS));
+        assert_eq!(rule.set_for, at(&rule, t + 5 * MS));
         // A deadline that moves away with every wait: one call, not one each.
         assert_eq!(
             rule.step(t + MS, Some(t + 9 * MS)),
@@ -311,7 +354,7 @@ mod tests {
 
     #[test]
     fn without_a_deadline_the_timer_is_stopped_once() {
-        let (mut rule, t) = (Rule::default(), Instant::now());
+        let (mut rule, t) = rule();
         assert_eq!(rule.step(t, None), Step::Timeout(None));
         steps(&mut rule, t, t + MS, 2);
         assert_eq!(rule.step(t, None), Step::Stop(None));
@@ -322,7 +365,7 @@ mod tests {
     /// is moved when the next one is known.
     #[test]
     fn a_deadline_that_has_passed_is_no_sleep() {
-        let (mut rule, t) = (Rule::default(), Instant::now());
+        let (mut rule, t) = rule();
         steps(&mut rule, t, t + MS, 2);
         assert_eq!(
             rule.step(t + MS, Some(t + MS)),
@@ -335,11 +378,27 @@ mod tests {
         assert_eq!(rule.step(t + 3 * MS, Some(t + 4 * MS)), Step::Set(MS));
     }
 
+    /// Deadlines of before the rule was made, and those that no clock will
+    /// reach, are deadlines like others.
+    #[test]
+    fn any_deadline_will_do() {
+        let (_, t) = rule();
+        let mut rule = Rule::new(t + 9 * MS);
+        assert_eq!(
+            steps(&mut rule, t, t + MS, 3)[1..],
+            [Step::Set(900 * US), Step::Keep]
+        );
+        assert!(rule.set_for != 0);
+        let far = Duration::from_secs(1 << 40);
+        let steps = steps(&mut rule, t, t + far, 3);
+        assert_eq!(steps[2], Step::Keep, "{steps:?}");
+    }
+
     /// A wait that ended a moment early or was interrupted is repeated as it
     /// was: only waits that end with an event make a timer worth while.
     #[test]
     fn waits_that_bring_nothing_do_not_count() {
-        let (mut rule, t) = (Rule::default(), Instant::now());
+        let (mut rule, t) = rule();
         for i in 0..5 {
             let deadline = t + (i + 1) * MS;
             for left in [MS, 600 * US, 5 * US] {
@@ -352,12 +411,12 @@ mod tests {
 
     #[test]
     fn the_last_microseconds_are_not_worth_a_timer() {
-        let (mut rule, t) = (Rule::default(), Instant::now());
+        let (mut rule, t) = rule();
         rule.step(t, Some(t + MS));
         let late = rule.step(t + 960 * US, Some(t + MS));
         assert_eq!(late, Step::Timeout(Some(40 * US)));
         // Set for an earlier deadline the timer is in the way all the same.
-        rule.set_for = Some(t);
+        rule.set_for = at(&rule, t);
         let late = rule.step(t + 970 * US, Some(t + MS));
         assert_eq!(late, Step::Stop(Some(30 * US)));
     }
@@ -366,7 +425,7 @@ mod tests {
     /// deadline comes out up to a microsecond later or earlier.
     #[test]
     fn a_deadline_named_a_little_differently_is_the_same() {
-        let (mut rule, t) = (Rule::default(), Instant::now());
+        let (mut rule, t) = rule();
         let d = t + 2 * MS;
         rule.step(t, Some(d));
         assert_eq!(rule.step(t + MS, Some(d + US)), Step::Set(MS + US));
