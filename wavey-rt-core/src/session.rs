@@ -1181,6 +1181,10 @@ pub struct Session {
     /// Row operations the peer may still make it do, and the end of the
     /// newest window among its pending equations.
     decoder_budget: Budget,
+    /// Authentic repairs, and source packets and repairs that `decoder_budget`
+    /// has been paid for.
+    repairs_recv: u64,
+    decoder_paid: u64,
     decoder_end: u32,
     /// What the equations are longer than their windows, in 64 packets.
     decoder_long: u32,
@@ -1347,6 +1351,8 @@ impl Session {
             rtt_floor_us: 0,
             rtt_floor_loose: true,
             decoder_budget: Budget::full(limits.decoder_rows_burst),
+            repairs_recv: 0,
+            decoder_paid: 0,
             decoder_end: 0,
             decoder_long: 0,
             nak_budget: Budget::full(limits.nak_lookups_burst),
@@ -3155,9 +3161,6 @@ impl Session {
             // The copy says what the first one said.
             return true;
         }
-        if !self.may_decode(now_us, &rh) {
-            return true;
-        }
 
         // A sender has a ring of unacknowledged packets at most, so none of
         // its repairs reaches two rings past the packet we wait for. Such an
@@ -3167,6 +3170,10 @@ impl Session {
         let ahead = i64::from(win_end.wrapping_sub(self.rcv_start) as i32);
         if ahead >= 2 * self.ring_slots as i64 {
             self.stats.out_of_window += 1;
+            return true;
+        }
+        self.repairs_recv += 1;
+        if !self.may_decode(now_us, &rh) {
             return true;
         }
 
@@ -3324,9 +3331,13 @@ impl Session {
     #[inline]
     fn take_rows(&mut self, now_us: u64, rows: u32) -> bool {
         let l = &self.cfg.limits;
+        let arrived = self.pkts_recv + self.repairs_recv;
+        let earned = (arrived - self.decoder_paid) * u64::from(l.decoder_rows_per_packet);
+        self.decoder_paid = arrived;
         self.decoder_budget.take(
             now_us,
             rows,
+            earned,
             l.decoder_rows_per_ms,
             l.decoder_rows_burst,
             l.decoder_rows_per_turn,
@@ -4069,6 +4080,7 @@ impl Session {
             if !self.nak_budget.take(
                 now_us,
                 offsets.len() as u32,
+                0,
                 l.nak_lookups_per_ms,
                 l.nak_lookups_burst,
                 l.nak_lookups_burst,

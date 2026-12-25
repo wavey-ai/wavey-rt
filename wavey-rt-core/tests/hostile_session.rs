@@ -926,6 +926,7 @@ fn repairs_alone_do_not_buy_unlimited_work() {
     let (each, turn) = repairs_alone(
         SessionLimits {
             decoder_rows_per_ms: 512,
+            decoder_rows_per_packet: 0,
             decoder_rows_burst: 4_096,
             ..limits
         },
@@ -1008,6 +1009,7 @@ fn video_in_turns(turn_us: u64, limits: SessionLimits) -> (u64, u64, u64) {
 fn honest_video_meets_no_limit_whatever_a_turn_takes() {
     let free = SessionLimits {
         decoder_rows_per_ms: u32::MAX,
+        decoder_rows_per_packet: u32::MAX,
         decoder_rows_burst: u32::MAX,
         decoder_rows_per_turn: u32::MAX,
         ..SessionLimits::default()
@@ -1079,6 +1081,7 @@ fn a_second_of_repairs_costs_bounded_work() {
     ];
     let free = SessionLimits {
         decoder_rows_per_ms: u32::MAX,
+        decoder_rows_per_packet: u32::MAX,
         decoder_rows_burst: u32::MAX,
         decoder_rows_per_turn: u32::MAX,
         ..SessionLimits::default()
@@ -1097,7 +1100,7 @@ fn a_second_of_repairs_costs_bounded_work() {
                 highest / 1_000_000,
                 without / 1_000_000
             );
-            // 8,192 rows a millisecond would be 9 G; what is charged is a
+            // What the limits add up to is far more; what is charged is a
             // bound from above, and the decoder does far less.
             assert!(total < 1_500_000_000, "{name} {per_ms}: {total}");
             assert!(highest < 100_000_000, "{name} {per_ms}: {highest}");
@@ -1108,6 +1111,7 @@ fn a_second_of_repairs_costs_bounded_work() {
         // leaves windows that are chained.
         let limits = SessionLimits {
             decoder_rows_per_ms: 512,
+            decoder_rows_per_packet: 0,
             decoder_rows_burst: 16_384,
             ..SessionLimits::default()
         };
@@ -1149,11 +1153,13 @@ fn sources_for_pending_equations_cost_bounded_work() {
     };
     let free = run(SessionLimits {
         decoder_rows_per_ms: u32::MAX,
+        decoder_rows_per_packet: u32::MAX,
         decoder_rows_burst: u32::MAX,
         decoder_rows_per_turn: u32::MAX,
         ..SessionLimits::default()
     });
     let strict = run(SessionLimits {
+        decoder_rows_per_packet: 0,
         decoder_rows_per_turn: 1_024,
         ..SessionLimits::default()
     });

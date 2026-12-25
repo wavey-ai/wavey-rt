@@ -10,8 +10,8 @@
 #[path = "support/wiresim.rs"]
 mod wiresim;
 
-use wavey_rt_core::{FecMode, SessionLimits};
-use wiresim::{simulate, SimCase};
+use wavey_rt_core::{DeliveryMode, FecMode, SessionLimits};
+use wiresim::{no_limits, simulate, Pace, SimCase};
 
 fn bad_frames(c: &SimCase, seeds: std::ops::Range<u64>) -> u64 {
     std::thread::scope(|s| {
@@ -68,15 +68,7 @@ fn bad_frames_are_no_more_than_before() {
 /// millisecond, the first from 30 late frames of 48 to 43.
 #[test]
 fn the_limits_on_hostile_work_change_no_honest_stream() {
-    let free = SessionLimits {
-        decoder_rows_per_ms: u32::MAX,
-        decoder_rows_burst: u32::MAX,
-        decoder_rows_per_turn: u32::MAX,
-        decoder_bytes: u32::MAX,
-        nak_lookups_per_ms: u32::MAX,
-        nak_lookups_burst: u32::MAX,
-        ..SessionLimits::default()
-    };
+    let free = no_limits();
     // Numbers and seeds of the full grid of `examples/wire_diffsim.rs`.
     for (n, rtt, latency) in [
         (2_874u64, 3, 32),
@@ -101,4 +93,54 @@ fn the_limits_on_hostile_work_change_no_honest_stream() {
         );
         assert_eq!(with.wire_hash, without.wire_hash, "stream {n}");
     }
+}
+
+/// The same for streams that are not held to the default 1 Gbit/s, which is
+/// how `MediaLane::Video4k` sends: what is lost and arrives out of order grows
+/// with the rate, and so does what the decoder has to do. (A fixed 8,192 row
+/// operations a millisecond made half to nearly all frames of these late.)
+#[test]
+fn nor_does_a_stream_that_is_faster() {
+    let video = SimCase {
+        pace: Pace::MeshVideo,
+        mode: DeliveryMode::Immediate,
+        ..SimCase::new(30, 60, 25.0, 600.0)
+    };
+    let unpaced = |rate| SimCase {
+        pace: Pace::None,
+        ..SimCase::new(30, 60, 25.0, rate)
+    };
+    let cases = [
+        ("mesh video, 600 Mbit/s", video),
+        ("not paced, 250 Mbit/s", unpaced(250.0)),
+        ("not paced, 300 Mbit/s", unpaced(300.0)),
+        (
+            "not paced, 300 Mbit/s, a receiver that is busy",
+            SimCase {
+                turn_us: 10_000,
+                ..unpaced(300.0)
+            },
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, case) in cases {
+            s.spawn(move || {
+                let run = |limits| {
+                    let case = SimCase {
+                        secs: 1,
+                        jitter_us: 9_000,
+                        limits,
+                        ..case
+                    };
+                    simulate(&case, 7)
+                };
+                let (with, without) = (run(SessionLimits::default()), run(no_limits()));
+                println!(
+                    "{name}: {} of {} late, {} without limits",
+                    with.frames_bad, with.frames_total, without.frames_bad
+                );
+                assert_eq!(with, without, "{name}");
+            });
+        }
+    });
 }

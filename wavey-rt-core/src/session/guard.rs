@@ -9,9 +9,10 @@ use crate::path::MAX_PATHS;
 ///
 /// The defaults are far from what media needs: each field says how far, as
 /// measured over this repository's simulated and real streams (up to 600
-/// Mbit/s, 0 to 45 % loss, received one by one or in turns of up to 50 ms). Past a bound the session goes on without what was
-/// asked for, as if the datagram had been lost, and works as usual again as
-/// soon as the peer asks for less.
+/// Mbit/s, 0 to 45 % loss, received one by one or in turns of up to 50 ms).
+/// Past a bound the session goes on without what was asked for, as if the
+/// datagram had been lost, and works as usual again as soon as the peer asks
+/// for less.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionLimits {
     /// Encrypted sessions recognise a datagram that arrives a second time.
@@ -25,30 +26,34 @@ pub struct SessionLimits {
     /// can be further behind, but are none of those three anyway.
     pub replay_window: u32,
     /// Row operations of the FEC decoder a peer may cause per millisecond in
-    /// the long run. One is the work of adding an equation about up to 64
-    /// packets to another: about 1,100 instructions. They are estimated from
-    /// the packets missing before the work is done; repairs that would take
-    /// more are dropped, and retransmission heals the loss.
-    ///
-    /// Default 8,192. No stream of the grids of `examples/wire_diffsim.rs`
-    /// is changed by it, nor by 7,168. With 6,144 some at 320 Mbit/s are,
-    /// where arrivals are 9 ms out of order: with 4,096 one loses 43 frames
-    /// of 48 instead of 30. The most costly of the attacks tried
-    /// (`tests/hostile_session.rs`) gets 670 million instructions a second. A
-    /// server that does not know its senders can set 1,024: enough for 4K
-    /// video with the presets on a link that loses a fifth.
+    /// the long run, whatever it sends. One is the work of adding an equation
+    /// about up to 64 packets to another: about 1,100 instructions. They are
+    /// estimated from the packets missing before the work is done; repairs
+    /// that would take more are dropped, and retransmission heals the loss.
+    /// Default 8,192. To hold a peer to less than that, lower
+    /// [`decoder_rows_per_packet`](Self::decoder_rows_per_packet) as well: a
+    /// peer that floods earns with every datagram.
     pub decoder_rows_per_ms: u32,
-    /// Row operations a peer may save up for a burst. Default 262,144. The
-    /// most seen at the default rate was 206,052, for the first stream above
-    /// after its receiver stood still for 50 ms. With the repairs the presets
-    /// send it was 116,705 at 900 Mbit/s and 30,958 at 324 Mbit/s.
+    /// Row operations a peer may cause for each source packet and repair
+    /// received from it (of an encrypted session: each authentic one), on
+    /// top of that. The faster a stream the more it has to recover, so a
+    /// limit by time alone is too much for a slow one or too little for a
+    /// fast one.
+    ///
+    /// Default 1,024. Streams of 300 to 600 Mbit/s with 10 to 40 % loss and
+    /// datagrams 9 ms out of order get by with that alone and 17,000 saved up;
+    /// with 512 they need 500,000, with 256 tens of millions.
+    pub decoder_rows_per_packet: u32,
+    /// Row operations a peer may save up for a burst. Default 262,144; those
+    /// streams use up to 9,000 of it with the other defaults.
     pub decoder_rows_burst: u32,
     /// Row operations for the datagrams of one instant, that is of one turn
     /// of an engine, for each millisecond since the turn before (at least
-    /// one): what other sessions on the thread may have to wait for. A turn
-    /// that comes late has more to do, so it may take more, up to the burst.
-    /// Default 24,576; the most seen was 18,153, at 600 Mbit/s with 25 %
-    /// loss.
+    /// one), on top of what they bring themselves
+    /// ([`decoder_rows_per_packet`](Self::decoder_rows_per_packet)): what
+    /// other sessions on the thread may have to wait for. A turn that comes
+    /// late has more to do, so it may take more, up to the burst. Default
+    /// 24,576.
     pub decoder_rows_per_turn: u32,
     /// Memory the FEC decoder may take (bytes). A decoder found to hold more
     /// when a repair arrives is emptied first. Default 3 MiB; the most seen
@@ -77,6 +82,7 @@ impl Default for SessionLimits {
         Self {
             replay_window: 4_096,
             decoder_rows_per_ms: 8_192,
+            decoder_rows_per_packet: 1_024,
             decoder_rows_burst: 262_144,
             decoder_rows_per_turn: 24_576,
             decoder_bytes: 3 << 20,
@@ -373,15 +379,16 @@ impl ReplayGuard {
     }
 }
 
-/// Work a peer may ask for: so much per millisecond, and up to `burst` saved
-/// while it asks for less.
+/// Work a peer may ask for: so much per millisecond, more for what it sends,
+/// and up to `burst` saved while it asks for less.
 pub(super) struct Budget {
     /// In thousandths.
     left: u64,
     at_us: u64,
-    /// Taken at `at_us`, and the whole milliseconds since the time before
-    /// (at least one).
-    now: u32,
+    /// Taken at `at_us`, earned at it, and the whole milliseconds since the
+    /// time before (at least one).
+    now: u64,
+    earned: u64,
     ms: u32,
 }
 
@@ -391,28 +398,43 @@ impl Budget {
             left: u64::from(burst) * 1_000,
             at_us: 0,
             now: 0,
+            earned: 0,
             ms: 1,
         }
     }
 
-    /// Takes `cost`, or nothing and returns false. `at_once` bounds what is
+    /// Takes `cost`, or nothing and returns false. `earned` is what the peer
+    /// has sent since the last time is good for. `at_once` bounds what is
     /// taken at the same `now_us`, for each millisecond since the last time:
     /// what arrived in ten milliseconds is ten times as much work.
     #[inline]
-    pub fn take(&mut self, now_us: u64, cost: u32, per_ms: u32, burst: u32, at_once: u32) -> bool {
+    pub fn take(
+        &mut self,
+        now_us: u64,
+        cost: u32,
+        earned: u64,
+        per_ms: u32,
+        burst: u32,
+        at_once: u32,
+    ) -> bool {
         let since = now_us.saturating_sub(self.at_us);
         if since != 0 {
             self.at_us = now_us;
-            self.now = 0;
+            (self.now, self.earned) = (0, 0);
             self.ms = (since / 1_000).clamp(1, u32::MAX.into()) as u32;
             self.left = self
                 .left
-                .saturating_add(since.saturating_mul(u64::from(per_ms)))
-                .min(u64::from(burst) * 1_000);
+                .saturating_add(since.saturating_mul(u64::from(per_ms)));
         }
-        let now = self.now.saturating_add(cost);
+        self.earned = self.earned.saturating_add(earned);
+        self.left = self
+            .left
+            .saturating_add(earned.saturating_mul(1_000))
+            .min(u64::from(burst) * 1_000);
+        let now = self.now + u64::from(cost);
+        let most = u64::from(at_once) * u64::from(self.ms);
         match self.left.checked_sub(u64::from(cost) * 1_000) {
-            Some(left) if now <= at_once.saturating_mul(self.ms) => {
+            Some(left) if now <= most.saturating_add(self.earned) => {
                 (self.left, self.now) = (left, now);
                 true
             }
@@ -545,25 +567,42 @@ mod tests {
     #[test]
     fn a_budget_refills_with_time_and_never_overflows() {
         let mut b = Budget::full(10);
-        assert!(b.take(1_000, 10, 2, 10, u32::MAX));
-        assert!(!b.take(1_000, 1, 2, 10, u32::MAX));
-        assert!(!b.take(1_499, 1, 2, 10, u32::MAX));
-        assert!(b.take(1_500, 1, 2, 10, u32::MAX));
-        assert!(!b.take(900, 1, 2, 10, u32::MAX));
-        assert!(b.take(u64::MAX, 10, u32::MAX, 10, u32::MAX));
-        assert!(!b.take(u64::MAX, 1, u32::MAX, 10, u32::MAX));
+        assert!(b.take(1_000, 10, 0, 2, 10, u32::MAX));
+        assert!(!b.take(1_000, 1, 0, 2, 10, u32::MAX));
+        assert!(!b.take(1_499, 1, 0, 2, 10, u32::MAX));
+        assert!(b.take(1_500, 1, 0, 2, 10, u32::MAX));
+        assert!(!b.take(900, 1, 0, 2, 10, u32::MAX));
+        assert!(b.take(u64::MAX, 10, 0, u32::MAX, 10, u32::MAX));
+        assert!(!b.take(u64::MAX, 1, 0, u32::MAX, 10, u32::MAX));
         // No more than 3 at once, whatever was saved.
         let mut b = Budget::full(10);
-        assert!(b.take(7, 2, 0, 10, 3) && !b.take(7, 2, 0, 10, 3) && b.take(7, 1, 0, 10, 3));
-        assert!(!b.take(7, 1, 0, 10, 3) && b.take(8, 3, 0, 10, 3));
+        assert!(b.take(7, 2, 0, 0, 10, 3) && !b.take(7, 2, 0, 0, 10, 3) && b.take(7, 1, 0, 0, 10, 3));
+        assert!(!b.take(7, 1, 0, 0, 10, 3) && b.take(8, 3, 0, 0, 10, 3));
         // After three milliseconds three times that.
         let mut b = Budget::full(100);
-        assert!(b.take(1_000, 1, 0, 100, 3) && b.take(4_900, 9, 0, 100, 3));
-        assert!(!b.take(4_900, 1, 0, 100, 3) && b.take(5_800, 3, 0, 100, 3));
-        assert!(!b.take(5_800, 1, 0, 100, 3));
+        assert!(b.take(1_000, 1, 0, 0, 100, 3) && b.take(4_900, 9, 0, 0, 100, 3));
+        assert!(!b.take(4_900, 1, 0, 0, 100, 3) && b.take(5_800, 3, 0, 0, 100, 3));
+        assert!(!b.take(5_800, 1, 0, 0, 100, 3));
         let mut none = Budget::full(u32::MAX);
         for _ in 0..1_000 {
-            assert!(none.take(5, 1 << 20, u32::MAX, u32::MAX, u32::MAX));
+            assert!(none.take(5, 1 << 20, 0, u32::MAX, u32::MAX, u32::MAX));
         }
+    }
+
+    /// What the peer sends pays for work too, at once and up to the burst.
+    #[test]
+    fn a_budget_grows_with_what_arrives() {
+        let mut b = Budget::full(0);
+        assert!(!b.take(1_000, 1, 0, 0, 100, 3));
+        // Ten earned: they count at this instant, beside the three.
+        assert!(b.take(1_000, 7, 10, 0, 100, 3) && b.take(1_000, 3, 0, 0, 100, 3));
+        assert!(!b.take(1_000, 1, 0, 0, 100, 3));
+        assert!(b.take(1_000, 13, 20, 0, 100, 3) && b.take(1_000, 7, 0, 0, 100, 3));
+        // What is saved of it is taken a little at a time.
+        assert!(!b.take(2_000, 101, 1_000, 0, 100, 3) && b.take(2_000, 100, 0, 0, 100, 3));
+        assert!(b.take(3_000, 0, 50, 0, 100, 3));
+        assert!(!b.take(4_000, 4, 0, 0, 100, 3) && b.take(4_000, 3, 0, 0, 100, 3));
+        assert!(b.take(u64::MAX, 100, u64::MAX, u32::MAX, 100, u32::MAX));
+        assert!(b.take(u64::MAX, 100, u64::MAX, u32::MAX, 100, u32::MAX));
     }
 }
