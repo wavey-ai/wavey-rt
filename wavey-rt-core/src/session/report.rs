@@ -4,7 +4,7 @@
 //! once and has timers of its own. This module is about the plain ones, which
 //! say what has arrived.
 
-use super::{Session, FEEDBACK_INTERVAL_US};
+use super::{seq_lt, Session, FEEDBACK_INTERVAL_US};
 
 /// The first repeat of a report that has nothing to add, counted from that
 /// report (µs). The next one leaves twice that later. No shorter than the
@@ -45,24 +45,48 @@ pub enum FeedbackMode {
     /// nothing new it is repeated after 50 ms and after another 100 ms, then
     /// no more. That makes one report per frame: 24 a second for film, 50 for
     /// audio in 20 ms packets. A frame that takes longer than those 5 ms to
-    /// arrive, as behind a slow link, can need two. While packets are missing
-    /// nothing waits.
+    /// arrive, as behind a slow link, can need two. Requests for missing
+    /// packets do not wait for any of this.
     ///
     /// Meant for the viewers of a server that sends to many. There, taking
-    /// in reports costs more than sending media. With server and viewers on
-    /// one 8-core machine, joined by virtual links, a server with 512 viewers
-    /// of 2 Mbit/s video needed 15 % of one processor instead of 41 %, and
-    /// one with 1,280 viewers of audio 68 % instead of 102 %. The viewers
-    /// saved 28 to 56 %. Their frames also came sooner, since few reports
-    /// arrive while the server still sends: with 1,280 viewers of audio 99 of
-    /// 100 within 1.3 ms instead of 4.4 ms. A single viewer changes nothing
-    /// that can be measured.
+    /// in reports costs more than sending media. Over a real network card
+    /// between two machines, a server with 1,280 viewers of video needed 58 %
+    /// fewer processor cycles, and one with 1,280 viewers of audio 23 to 29 %
+    /// fewer. With a single viewer there is little to save: some 0.1 % of a
+    /// processor, at most a third of what the process that sends needs.
+    ///
+    /// It is not a way to lower delay. On a server with processor time to
+    /// spare frames come a little later. Over that card the median video
+    /// frame came 0.02 to 0.04 ms later, and with 128 viewers the last
+    /// viewer's 95th percentile moved no more than that. Where one machine
+    /// played both ends, for frames of two packets to 32 to 512 viewers, the
+    /// median came 0.1 to 0.35 ms later and the last viewer's 95th percentile
+    /// 0.2 to 0.9 ms (with 128 viewers from 0.8 to 1.5 ms): with no reports
+    /// in between, the server falls idle after each frame and starts the next
+    /// one slower. 16 steady viewers among the others were enough to undo
+    /// both. Where the server is short of processor time, frames do come
+    /// sooner, since few reports arrive while it still sends: with 1,280
+    /// viewers of video on one processor the last viewer had 95 of 100 frames
+    /// within 4.7 ms instead of 7.6 ms. The same goes for one machine that
+    /// plays many viewers.
     ///
     /// A lost report is not made up for 10 ms later. The next frame's does
     /// that, or the sender repeats its newest packet after a round trip and
-    /// some 14 ms, which is answered with a report: one datagram more for
-    /// each lost report, at worst. The sender measures the round trip once a
-    /// frame.
+    /// some 14 ms, which is answered at once: one datagram more for a report
+    /// lost, or two if the latency is less than some three round trips. Slow
+    /// streams with a lossy way back feel it most. At 10 frames a second and
+    /// 20 % of the reports lost, a server sent 4 % of its packets again, not
+    /// 0.7 %, and saved 6 to 17 % of its processor time; with 5 % lost it was
+    /// 0.8 % instead of none, and 21 to 31 % of the processor time saved.
+    /// The sender measures the round trip once a frame.
+    ///
+    /// A sender that is held up by its window gets less through if its ring
+    /// ([`SessionConfig::ring_slots`]) is small, as the report that opens the
+    /// window leaves up to 5 ms later: a fifth less with 64 slots and round
+    /// trips of 8 to 20 ms, 2 % with 1,024. The presets have 4,096 or more
+    /// and lose nothing.
+    ///
+    /// [`SessionConfig::ring_slots`]: super::SessionConfig::ring_slots
     OnChange,
 }
 
@@ -86,10 +110,13 @@ impl Session {
         match self.cfg.feedback {
             FeedbackMode::Steady => self.feedback_due().then_some(self.next_fb_us),
             FeedbackMode::OnChange if !self.rcv_init => None,
-            FeedbackMode::OnChange if self.has_holes() => Some(self.next_fb_us),
+            // Also with a gap open, or a report would leave for the first
+            // packet of every frame that arrives out of order. What asks for
+            // the missing packets does not wait for this one.
             FeedbackMode::OnChange if self.has_news() => {
                 Some(self.next_fb_us.max(self.reported.first_us + HOLD_US))
             }
+            FeedbackMode::OnChange if self.has_holes() => Some(self.next_fb_us),
             FeedbackMode::OnChange => {
                 let last_us = self.next_fb_us - FEEDBACK_INTERVAL_US;
                 let repeats = self.reported.repeats;
@@ -98,11 +125,19 @@ impl Session {
         }
     }
 
-    /// Notes that a source packet arrived. Called before `fb_pkts_since`
-    /// counts it.
+    /// Notes that the source packet `seq` arrived. Called before
+    /// `fb_pkts_since` counts it.
     #[inline]
-    pub(super) fn note_arrival(&mut self, now_us: u64) {
-        if self.fb_pkts_since == 0 && self.cfg.feedback != FeedbackMode::Steady {
+    pub(super) fn note_arrival(&mut self, now_us: u64, seq: u32) {
+        if self.cfg.feedback == FeedbackMode::Steady {
+            return;
+        }
+        if seq_lt(seq, self.reported.contig) {
+            // Acknowledged, and here again: that report was lost, and the
+            // sender asks for another. It repeats the packet once more if
+            // the answer takes much longer than a round trip, so no hold.
+            self.reported.first_us = now_us.saturating_sub(HOLD_US);
+        } else if self.fb_pkts_since == 0 {
             self.reported.first_us = now_us;
         }
     }
@@ -179,7 +214,7 @@ mod tests {
         ] {
             let mut s = reported();
             for later_us in [0, 100, 4_000] {
-                s.note_arrival(first_us + later_us);
+                s.note_arrival(first_us + later_us, s.rcv_contig);
                 s.fb_pkts_since += 1;
                 assert_eq!(s.report_due_us(), Some(due_us), "first at {first_us}");
             }
@@ -187,24 +222,102 @@ mod tests {
         }
     }
 
-    /// While packets are missing nothing is held back.
+    /// What asks for a missing packet leaves at once and starts the 10 ms
+    /// anew: with a gap open a report follows every 10 ms, news or not.
     #[test]
-    fn no_hold_with_a_gap() {
+    fn nothing_holds_a_request_back() {
         let cfg = SessionConfig {
             feedback: FeedbackMode::OnChange,
             ..SessionConfig::mesh_video(100_000)
         };
         let (mut tx, mut rx) = (Session::new(cfg.clone()), Session::new(cfg));
         let mut buf = [0; MAX_DATAGRAM_LEN];
-        for f in 0..3 {
+        for f in 0..4 {
             tx.send_frame(0, f, Priority::Ref, &[1; 500]).unwrap();
             let (_, n) = tx.poll_transmit(0, &mut buf).unwrap();
-            if f != 1 {
-                rx.on_datagram(40_000, &mut buf[..n]);
+            match f {
+                0 | 2 => assert!(rx.on_datagram(40_000, &mut buf[..n])),
+                1 => {} // lost
+                _ => {
+                    assert!(rx.has_holes());
+                    rx.on_timer(40_000);
+                    assert_eq!(rx.feedback_sent, 1, "the request");
+                    assert_eq!(rx.report_due_us(), Some(50_000));
+                    assert!(rx.on_datagram(41_000, &mut buf[..n]));
+                    assert_eq!(rx.report_due_us(), Some(50_000));
+                }
             }
         }
-        assert!(rx.has_holes());
-        assert_eq!(rx.report_due_us(), Some(rx.next_fb_us));
+    }
+
+    /// Packets that change places are no loss. The first of a frame to
+    /// arrive seems to leave a gap: the report waits for the others all the
+    /// same, and speaks for the frame.
+    #[test]
+    fn a_frame_out_of_order_takes_one_report() {
+        let cfg = SessionConfig {
+            feedback: FeedbackMode::OnChange,
+            ..SessionConfig::mesh_video(100_000)
+        };
+        let (mut tx, mut rx) = (Session::new(cfg.clone()), Session::new(cfg));
+        let mut buf = [0; MAX_DATAGRAM_LEN];
+        let mut before = 0;
+        for f in 0..40u32 {
+            let sent = 20_000 + u64::from(f) * 33_000;
+            tx.send_frame(sent, f, Priority::Ref, &[1; 5_000]).unwrap();
+            let mut frame = Vec::new();
+            while let Some((_, n)) = tx.poll_transmit(sent, &mut buf) {
+                frame.push(buf[..n].to_vec());
+            }
+            // Four packets, the first of them last, 1 ms apart.
+            frame.rotate_left(1);
+            for (i, d) in frame.iter_mut().enumerate() {
+                let now = sent + 5_000 + i as u64 * 1_000;
+                rx.on_datagram(now, d);
+                rx.on_timer(now);
+            }
+            // Then whenever it asks to be woken, until the next frame.
+            let mut now = sent + 8_000;
+            while let Some(due) = rx.next_timeout_us(now) {
+                now = due.max(now + 1);
+                if now >= sent + 33_000 {
+                    break;
+                }
+                rx.on_timer(now);
+                while rx.poll_transmit(now, &mut buf).is_some() {}
+                while rx.recv_packet_with(now, |_, _| ()).is_some() {}
+            }
+            if f == 20 {
+                before = rx.feedback_sent; // it knows the link by now
+            }
+        }
+        assert_eq!(rx.feedback_sent - before, 19);
+        assert!(!rx.has_holes());
+    }
+
+    /// A packet that comes again after a report acknowledged it is the
+    /// sender's question where that report went: answered at once, or as
+    /// soon as the 10 ms are over. One that comes before is no question.
+    #[test]
+    fn a_packet_acknowledged_before_is_answered_at_once() {
+        for (again_us, due_us) in [(24_000, 30_000), (60_000, 60_000)] {
+            let mut s = reported();
+            let acked = s.rcv_contig.wrapping_sub(1);
+            s.note_arrival(again_us, acked);
+            s.fb_pkts_since += 1;
+            assert_eq!(s.report_due_us(), Some(due_us));
+        }
+        // Also when it comes in the hold of a new frame.
+        let mut s = reported();
+        s.note_arrival(60_000, s.rcv_contig);
+        s.fb_pkts_since += 1;
+        assert_eq!(s.report_due_us(), Some(60_000 + HOLD_US));
+        let new = s.rcv_contig;
+        s.rcv_contig = new.wrapping_add(1);
+        s.note_arrival(61_000, new); // twice, not reported yet
+        assert_eq!(s.report_due_us(), Some(60_000 + HOLD_US));
+        s.note_arrival(62_000, new.wrapping_sub(1));
+        assert_eq!(s.report_due_us(), Some(62_000));
     }
 
     #[test]

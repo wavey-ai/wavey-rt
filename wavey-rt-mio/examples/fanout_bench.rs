@@ -198,6 +198,31 @@ pub(crate) fn parse_mode(s: &str) -> DeliveryMode {
     }
 }
 
+/// `steady` or `on-change`.
+fn parse_feedback(s: &str) -> FeedbackMode {
+    match s {
+        "steady" => FeedbackMode::Steady,
+        "on-change" => FeedbackMode::OnChange,
+        other => panic!("feedback steady|on-change, not {other}"),
+    }
+}
+
+/// `--distances RTT:LATENCY,...` (ms): viewer `v` of `contribs` streams gets
+/// entry `v / contribs % entries`, so every stream and every shard serves
+/// viewers of all distances. Server and aud-rx need the same list, and the
+/// network has to be shaped to match.
+fn parse_distances(args: &[String]) -> Vec<(u64, u64)> {
+    arg_str(args, "--distances", "")
+        .split(',')
+        .filter_map(|e| e.split_once(':'))
+        .map(|(r, l)| (r.parse().expect("rtt"), l.parse().expect("latency")))
+        .collect()
+}
+
+fn distance_of(list: &[(u64, u64)], vid: usize, contribs: usize) -> Option<(u64, u64)> {
+    list.get((vid / contribs.max(1)) % list.len().max(1)).copied()
+}
+
 pub(crate) fn parse_fec(s: &str) -> FecMode {
     match s {
         "off" => FecMode::Off,
@@ -290,6 +315,35 @@ struct FrameDone {
     done_us: u64,
     /// That time minus the contributor's stamp, both on the wall clock.
     delay_us: i64,
+}
+
+/// One viewer in `--dump`'s file.
+struct DumpRow {
+    vid: u32,
+    /// Reports sent, duplicates, packets given up, packets from repairs.
+    counts: [u32; 4],
+    /// Per frame the contributor's stamp and when the viewer had all of it,
+    /// both on the wall clock (µs); 0 for never.
+    frames: Vec<(i64, i64)>,
+}
+
+/// Little-endian: viewers and frames (u32), aud-rx's start on the wall clock
+/// (i64), then for each viewer its id and four counts (u32) and two i64 for
+/// each frame.
+fn write_dump(path: &str, frames: usize, t0_wall_us: i64, rows: &[DumpRow]) -> io::Result<()> {
+    let mut out = Vec::with_capacity(16 + rows.len() * (20 + frames * 16));
+    out.extend((rows.len() as u32).to_le_bytes());
+    out.extend((frames as u32).to_le_bytes());
+    out.extend(t0_wall_us.to_le_bytes());
+    for r in rows {
+        out.extend(r.vid.to_le_bytes());
+        r.counts.iter().for_each(|c| out.extend(c.to_le_bytes()));
+        for (stamp, done) in &r.frames {
+            out.extend(stamp.to_le_bytes());
+            out.extend(done.to_le_bytes());
+        }
+    }
+    fs::write(path, out)
 }
 
 /// The fields `--delay-stats 1` adds to aud-rx's line, over its steady
@@ -957,11 +1011,22 @@ fn run_aud_rx(args: &[String]) -> String {
     // Leave the first frames out of them: contributors start unevenly.
     let delay_skip = arg_u64(args, "--delay-skip-ms", 0) * fps / 1_000;
     // When the viewers report to the server.
-    let feedback = match arg_str(args, "--feedback", "steady").as_str() {
-        "steady" => FeedbackMode::Steady,
-        "on-change" => FeedbackMode::OnChange,
-        other => panic!("--feedback steady|on-change, not {other}"),
+    let feedback = parse_feedback(&arg_str(args, "--feedback", "steady"));
+    let distances = parse_distances(args);
+    // A burst of loss that hits every viewer at once: what they receive (and,
+    // with `--blackout-both 1`, what they send) in the first `--blackout-ms`
+    // of every `--blackout-every-ms`, counted from `--blackout-from-ms`, is
+    // thrown away.
+    let blackout_us = arg_u64(args, "--blackout-ms", 0) * 1_000;
+    let blackout_every_us = arg_u64(args, "--blackout-every-ms", 500).max(1) * 1_000;
+    let blackout_from_us = arg_u64(args, "--blackout-from-ms", 0) * 1_000;
+    let blackout_until_us = arg_u64(args, "--blackout-until-ms", 1 << 40) * 1_000;
+    let blackout_both = arg_u64(args, "--blackout-both", 0) != 0;
+    let dark = move |us: u64| {
+        blackout_us != 0 && us >= blackout_from_us && us < blackout_until_us && (us - blackout_from_us) % blackout_every_us < blackout_us
     };
+    // `--dump FILE`: when each viewer had each frame, see `write_dump`.
+    let dump = arg_str(args, "--dump", "");
     // Take the server's GSO trains from the kernel whole (Linux 5.0+).
     let gro = arg_u64(args, "--gro", 1) != 0;
 
@@ -983,13 +1048,18 @@ fn run_aud_rx(args: &[String]) -> String {
         pkts_dup: u64,
         feedback_sent: u64,
         churn_joins: u64,
+        churn_asks: u64,
         steady_jits: Vec<u64>,
         heavy_jits: Vec<u64>,
         all_jits: Vec<u64>,
         join_lats_us: Vec<u64>,
+        first_frame_us: Vec<u64>,
         dones: Vec<FrameDone>,
+        rows: Vec<DumpRow>,
     }
 
+    let distances = &distances;
+    let want_rows = !dump.is_empty();
     let worker_res: Vec<WorkerStats> = std::thread::scope(|sc| {
         let mut handles = Vec::with_capacity(workers);
         for wid in 0..workers {
@@ -1024,7 +1094,12 @@ fn run_aud_rx(args: &[String]) -> String {
                 // again answers a repeated WVJN, not the next one.
                 let mut used_srv_x = vec![[0u8; 32]; n];
                 let mut churn_joins = 0u64;
+                let mut churn_asks = 0u64;
                 let mut join_lats_us = Vec::new();
+                // When a viewer asked that has the new session but no whole
+                // frame from it yet, and how long those took that have one.
+                let mut waiting_since: Vec<Option<u64>> = vec![None; n];
+                let mut first_frame_us = Vec::new();
 
                 for (k, &li) in locals.iter().enumerate() {
                     let vid = viewer_offset + li;
@@ -1034,6 +1109,7 @@ fn run_aud_rx(args: &[String]) -> String {
                     poll.registry().register(&std_s, Token(k), Interest::READABLE).unwrap();
                     socks.push(std_s);
                     let crypto = make_viewer_crypto(vid, false, encrypt);
+                    let (rtt_ms, lat_ms) = distance_of(distances, vid, contribs).unwrap_or((rtt_ms, lat_ms));
                     sessions.push(make_session_reporting(feedback, (10_000 + vid) as u32, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, false, true));
                     exp_cid.push(viewer_sub(vid, contribs, heavy_viewers) as u32);
                     is_heavy.push(vid < heavy_viewers);
@@ -1073,6 +1149,9 @@ fn run_aud_rx(args: &[String]) -> String {
                         while let Ok(n) = rx.fill(&socks[k]) {
                             for i in 0..n {
                                 if let Some((peer, d)) = rx.item_mut(i) {
+                                    if dark(cur_us) {
+                                        continue;
+                                    }
                                     peers[k] = Some(peer);
                                     if d.len() >= CHURN_ACK_LEN && d[0..4] == CHURN_ACK_MAGIC {
                                         let srv_x: [u8; 32] = d[8..40].try_into().unwrap();
@@ -1099,6 +1178,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                                 );
                                                 churn_joins += 1;
                                                 join_lats_us.push(cur_us.saturating_sub(start_us));
+                                                waiting_since[k] = Some(start_us);
                                             }
                                         }
                                         continue;
@@ -1115,6 +1195,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                                 frame_sts[k][fidx] = sts;
                                                 if frame_got[k][fidx] == fcnt {
                                                     frame_done[k][fidx] = cur_us;
+                                                    first_frame_us.extend(waiting_since[k].take().map(|since| cur_us - since));
                                                 }
                                             }
                                         } else {
@@ -1129,6 +1210,9 @@ fn run_aud_rx(args: &[String]) -> String {
                         }
                         if let Some(peer) = peers[k] {
                             while let Some((_, wlen)) = sessions[k].poll_transmit(cur_us, &mut tx_buf) {
+                                if blackout_both && dark(cur_us) {
+                                    continue;
+                                }
                                 let _ = socks[k].send_to(&tx_buf[..wlen], peer);
                             }
                         }
@@ -1149,6 +1233,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                         jpkt[8..40].copy_from_slice(&kp.x25519_public_bytes());
                                         jpkt[40..40 + MLKEM768_EK_LEN].copy_from_slice(&kp.mlkem_ek_bytes());
                                         let _ = socks[k].send_to(&jpkt, peer);
+                                        churn_asks += 1;
                                         pending_kp[k] = Some((kp, cur_us, cur_us + 80_000));
                                         next_churn_us[k] = cur_us + churn_ms * 1_000;
                                     } else if let Some((ref kp, _st, ref mut retry_us)) = pending_kp[k] {
@@ -1167,6 +1252,9 @@ fn run_aud_rx(args: &[String]) -> String {
                             if let Some(peer) = peers[k] {
                                 sessions[k].on_timer(cur_us);
                                 while let Some((_, wlen)) = sessions[k].poll_transmit(cur_us, &mut tx_buf) {
+                                    if blackout_both && dark(cur_us) {
+                                        continue;
+                                    }
                                     let _ = socks[k].send_to(&tx_buf[..wlen], peer);
                                 }
                                 while let Some((fid, fcnt, sts_opt)) = sessions[k].recv_packet_with(cur_us, |pkt, data| {
@@ -1180,6 +1268,7 @@ fn run_aud_rx(args: &[String]) -> String {
                                             frame_sts[k][fidx] = sts;
                                             if frame_got[k][fidx] == fcnt {
                                                 frame_done[k][fidx] = cur_us;
+                                                first_frame_us.extend(waiting_since[k].take().map(|since| cur_us - since));
                                             }
                                         }
                                     } else {
@@ -1204,11 +1293,14 @@ fn run_aud_rx(args: &[String]) -> String {
                     pkts_dup: 0,
                     feedback_sent: 0,
                     churn_joins,
+                    churn_asks,
                     steady_jits: Vec::new(),
                     heavy_jits: Vec::new(),
                     all_jits: Vec::new(),
                     join_lats_us,
+                    first_frame_us,
                     dones: Vec::new(),
+                    rows: Vec::new(),
                 };
                 for k in 0..n {
                     let st = sessions[k].stats();
@@ -1216,6 +1308,18 @@ fn run_aud_rx(args: &[String]) -> String {
                     ws.pkts_drop += st.pkts_dropped;
                     ws.pkts_dup += st.pkts_dup;
                     ws.feedback_sent += st.feedback_sent;
+                    if want_rows {
+                        ws.rows.push(DumpRow {
+                            vid: vids[k] as u32,
+                            counts: [st.feedback_sent, st.pkts_dup, st.pkts_dropped, st.pkts_fec_recovered].map(|c| c as u32),
+                            frames: (0..total_frames)
+                                .map(|f| {
+                                    let whole = frame_exp[k][f] > 0 && frame_got[k][f] == frame_exp[k][f];
+                                    (frame_sts[k][f] as i64, if whole { frame_done[k][f] as i64 + t0_wall_us } else { 0 })
+                                })
+                                .collect(),
+                        });
+                    }
                     let mut deltas = Vec::new();
                     let mut min_d = i64::MAX;
                     let mut ok_k = 0u64;
@@ -1271,11 +1375,14 @@ fn run_aud_rx(args: &[String]) -> String {
     let mut pkts_dup = 0u64;
     let mut feedback_sent = 0u64;
     let mut churn_joins = 0u64;
+    let mut churn_asks = 0u64;
+    let mut first_frames = Vec::new();
     let mut all_jits = Vec::new();
     let mut steady_jits = Vec::new();
     let mut heavy_jits = Vec::new();
     let mut join_lats = Vec::new();
     let mut dones = Vec::new();
+    let mut rows = Vec::new();
     for w in worker_res {
         steady_tot += w.steady_tot;
         steady_ok += w.steady_ok;
@@ -1289,11 +1396,17 @@ fn run_aud_rx(args: &[String]) -> String {
         pkts_dup += w.pkts_dup;
         feedback_sent += w.feedback_sent;
         churn_joins += w.churn_joins;
+        churn_asks += w.churn_asks;
+        first_frames.extend(w.first_frame_us);
         all_jits.extend(w.all_jits);
         steady_jits.extend(w.steady_jits);
         heavy_jits.extend(w.heavy_jits);
         join_lats.extend(w.join_lats_us);
         dones.extend(w.dones);
+        rows.extend(w.rows);
+    }
+    if !dump.is_empty() {
+        write_dump(&dump, total_frames, t0_wall_us, &rows).expect("--dump");
     }
     let pct = |v: &mut Vec<u64>, p: usize| -> f64 {
         if v.is_empty() {
@@ -1309,11 +1422,13 @@ fn run_aud_rx(args: &[String]) -> String {
     let steady_p99 = pct(&mut steady_jits, 99);
     let heavy_p99 = pct(&mut heavy_jits, 99);
     let join_p99 = pct(&mut join_lats, 99);
+    let (join_p50, first_p50, first_p99) = (pct(&mut join_lats, 50), pct(&mut first_frames, 50), pct(&mut first_frames, 99));
     let delay_json = if delay_stats { format!(",{}", delay_stats_json(dones, arg_u64(args, "--delay-stats", 0) > 1)) } else { String::new() };
     format!(
-        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"pkts_dup\":{pkts_dup},\"feedback_sent\":{feedback_sent},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
+        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"pkts_dup\":{pkts_dup},\"feedback_sent\":{feedback_sent},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"churn_asks\":{churn_asks},\"churn_join_p50_ms\":{join_p50:.3},\"churn_first_frames\":{},\"churn_first_frame_p50_ms\":{first_p50:.3},\"churn_first_frame_p99_ms\":{first_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
         all_tot.saturating_sub(all_ok),
         steady_tot.saturating_sub(steady_ok),
+        first_frames.len(),
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
         u1.rss_mb
     )
@@ -1333,6 +1448,9 @@ struct ServerOpts {
     secs: u64,
     contrib_rtt: u64,
     contrib_lat: u64,
+    /// `--contrib-feedback steady|on-change`: when the server reports to its
+    /// contributors.
+    contrib_feedback: FeedbackMode,
     fec_win: u16,
     ring_slots: usize,
     mode: DeliveryMode,
@@ -2983,7 +3101,7 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
         poll.registry().register(&std_s, Token(i), Interest::READABLE).unwrap();
         socks.push(std_s);
         let crypto = make_contrib_crypto(c, false, o.encrypt);
-        sessions.push(make_session((100 + c) as u32, o.contrib_rtt, o.contrib_lat, 2048, o.fec_win, o.mode, o.fec, crypto, false, true));
+        sessions.push(make_session_reporting(o.contrib_feedback, (100 + c) as u32, o.contrib_rtt, o.contrib_lat, 2048, o.fec_win, o.mode, o.fec, crypto, false, true));
     }
     let mut ing = Ingest {
         cids,
@@ -3093,6 +3211,7 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         secs: arg_u64(args, "--secs", 11),
         contrib_rtt: arg_u64(args, "--contrib-rtt-ms", 15),
         contrib_lat: arg_u64(args, "--contrib-lat-ms", 50),
+        contrib_feedback: parse_feedback(&arg_str(args, "--contrib-feedback", "steady")),
         fec_win: arg_u64(args, "--fec-window", 48) as u16,
         ring_slots: arg_u64(args, "--ring-slots", 1024) as usize,
         mode: parse_mode(&arg_str(args, "--mode", "immediate")),
@@ -3114,7 +3233,11 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         pin: arg_u64(args, "--pin", 0) != 0,
         feedback_wait_us: arg_u64(args, "--feedback-wait-us", 0) as u32,
     };
-    let viewers = parse_aud_groups(&aud_spec, contribs, heavy_viewers);
+    let mut viewers = parse_aud_groups(&aud_spec, contribs, heavy_viewers);
+    let distances = parse_distances(args);
+    for v in &mut viewers {
+        (v.rtt_ms, v.lat_ms) = distance_of(&distances, v.id, contribs).unwrap_or((v.rtt_ms, v.lat_ms));
+    }
     (o, viewers)
 }
 

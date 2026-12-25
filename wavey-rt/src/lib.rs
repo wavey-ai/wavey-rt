@@ -65,6 +65,33 @@
 //! unlike [`Sender::send_frame_async`] it does not slow its caller down to
 //! what the session can send. Dropping the [`Runtime`] joins its threads.
 //!
+//! # Viewers
+//!
+//! What a server of many viewers does most is take in their reports. A
+//! viewer therefore reports when it has something to say, not every 10 ms:
+//! [`FeedbackMode::OnChange`]. It is the receiver's own choice, made on its
+//! side:
+//!
+//! * a [`Receiver`] (from a [`Listener`]) and a [`MeshRelay`] towards its
+//!   upstream do so unless told otherwise ([`ClientConfig::with_feedback`],
+//!   [`MeshRelay::with_feedback`]);
+//! * a viewer that connects to a [`Runtime`] with an [`Engine`] brings its
+//!   own [`SessionConfig`], and sets it there:
+//!
+//! ```
+//! use wavey_rt::{mesh::MediaLane, FeedbackMode, SessionConfig};
+//!
+//! let viewer = SessionConfig {
+//!     feedback: FeedbackMode::OnChange,
+//!     ..MediaLane::Video4k.session_config(80)
+//! };
+//! # assert_eq!(viewer.feedback, FeedbackMode::OnChange);
+//! ```
+//!
+//! Peers of any release and mode work with each other.
+//!
+//! # Shards
+//!
 //! With more than one shard all shards share one UDP port
 //! ([`wavey_rt_mio::ShardGroup`]): every datagram a peer sends back reaches
 //! the shard that owns its session, steered by the kernel on Linux and
@@ -174,6 +201,12 @@ pub struct RuntimeConfig {
     /// been heard from. A caller that never is, and one that stops
     /// answering, leaves the broadcast set
     /// ([`RuntimeStats::expired_sessions`]).
+    ///
+    /// The viewers should connect with
+    /// [`SessionConfig::feedback`] set to [`FeedbackMode::OnChange`]: it
+    /// saves this server up to 58% of its processor cycles. It is theirs to
+    /// set, as the mode is not negotiated; in this template it matters only
+    /// if the callers send.
     pub listen: Option<SessionConfig>,
     /// With `listen`: run the key exchange of incoming connections on a
     /// worker thread shared by all shards instead of on the I/O threads

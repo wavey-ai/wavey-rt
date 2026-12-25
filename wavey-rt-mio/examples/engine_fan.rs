@@ -8,6 +8,7 @@
 //! engine_fan serve listen=0.0.0.0:21480 viewers=512 shards=8 io=epoll|uring
 //!                  [feedback_wait_us=1000] [frame=10528] [fps=24] [secs=4]
 //! engine_fan view  peer=HOST:21480 viewers=512 [threads=8] [fps=24] [secs=4]
+//!                  [feedback=on-change|steady]
 //! ```
 //!
 //! The viewers connect first, each from a socket of its own (512 of them need
@@ -15,12 +16,15 @@
 //! waits a second and sends. Both print one JSON line. The viewers' delays are
 //! measured from the server's clock and given without the smallest one, which
 //! contains the difference of the clocks; `last` is the viewer that had a frame
-//! last.
+//! last. The viewers report as `FeedbackMode::OnChange` says, as viewers of a
+//! server should; figures from before 25 December 2026 are `feedback=steady`.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig, DEFAULT_MTU_PAYLOAD as MTU};
+use wavey_rt_core::{
+    DeliveryMode, FecMode, FeedbackMode, Priority, SessionConfig, DEFAULT_MTU_PAYLOAD as MTU,
+};
 use wavey_rt_mio::{Engine, EngineConfig, IoBackend, Poll, ShardGroup, Token, Waiter};
 
 /// Streams, their frames spread evenly over the frame interval.
@@ -46,6 +50,18 @@ fn session() -> SessionConfig {
         fec_mode: FecMode::Adaptive,
         ring_slots: 1_024,
         ..SessionConfig::default()
+    }
+}
+
+/// A viewer's side of [`session`]: when it reports is its own matter.
+fn viewer() -> SessionConfig {
+    SessionConfig {
+        feedback: match arg("feedback", String::from("on-change")).as_str() {
+            "steady" => FeedbackMode::Steady,
+            "on-change" => FeedbackMode::OnChange,
+            other => panic!("feedback={other}: steady or on-change"),
+        },
+        ..session()
     }
 }
 
@@ -250,7 +266,7 @@ fn viewer_thread(n: usize, peer: SocketAddr, frames: usize) -> (usize, Vec<(usiz
             let mut eng =
                 Engine::bind_with(poll.registry(), Token(k), local, &EngineConfig::default())
                     .unwrap();
-            let id = eng.connect(Instant::now(), peer, session());
+            let id = eng.connect(Instant::now(), peer, viewer());
             (eng, id)
         })
         .collect();

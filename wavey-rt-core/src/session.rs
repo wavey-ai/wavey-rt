@@ -168,6 +168,10 @@ pub struct SessionConfig {
     /// preset.
     pub limits: SessionLimits,
     /// When a receiver reports to the sender. Ends that only send ignore it.
+    /// The default is [`FeedbackMode::Steady`], because a session does not
+    /// know which end it is. Whoever receives from a server with many
+    /// receivers sets [`FeedbackMode::OnChange`] here; `wavey-rt`'s
+    /// `ClientConfig` and `MeshRelay` do so by themselves.
     pub feedback: FeedbackMode,
 }
 
@@ -3076,7 +3080,7 @@ impl Session {
         }
         self.pkts_recv += 1;
         self.bytes_recv += plen as u64;
-        self.note_arrival(now_us);
+        self.note_arrival(now_us, seq);
         self.fb_pkts_since += 1;
 
         let meta = sh.to_source_meta();

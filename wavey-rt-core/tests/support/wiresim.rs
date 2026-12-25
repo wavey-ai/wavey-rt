@@ -10,8 +10,8 @@
 use std::collections::BinaryHeap;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, FeedbackMode, Priority, Session, SessionConfig, SessionLimits,
-    DEFAULT_MTU_PAYLOAD as MTU,
+    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, FeedbackMode, Priority, Session,
+    SessionConfig, SessionLimits, DEFAULT_MTU_PAYLOAD as MTU,
 };
 
 #[derive(Clone)]
@@ -73,6 +73,51 @@ pub struct SimCase {
     /// The narrowest link on the way to the receiver (Mbit/s, 0 for none):
     /// the packets of a frame leave it one after the other.
     pub link_mbps: f64,
+    /// What becomes of the link for a while.
+    pub squeeze: Option<Squeeze>,
+}
+
+/// From `from_ms` to `to_ms` the link has these rates (Mbit/s, 0 for no
+/// limit) instead of `SimCase::link_mbps` and no limit back to the sender.
+/// While a case has one, neither way queues more than `queue_bytes`: what
+/// does not fit is lost.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct Squeeze {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub down_mbps: f64,
+    pub up_mbps: f64,
+    pub queue_bytes: u64,
+}
+
+impl SimCase {
+    /// The rates to the receiver and back at `now_us`.
+    fn rates(&self, now_us: u64) -> (f64, f64) {
+        match self.squeeze {
+            Some(s) if (s.from_ms * 1_000..s.to_ms * 1_000).contains(&now_us) => {
+                (s.down_mbps, s.up_mbps)
+            }
+            _ => (self.link_mbps, 0.0),
+        }
+    }
+}
+
+/// One way through the link: how long `n` bytes take to leave it, or `None`
+/// if its queue is full.
+fn through(c: &SimCase, free_us: &mut f64, now_us: u64, n: usize, mbps: f64) -> Option<u64> {
+    if mbps <= 0.0 {
+        return Some(0);
+    }
+    let begins = free_us.max(now_us as f64);
+    if let Some(s) = c.squeeze {
+        let queued = (begins - now_us as f64) * mbps / 8.0;
+        if queued + n as f64 > s.queue_bytes as f64 {
+            return None;
+        }
+    }
+    *free_us = begins + n as f64 * 8.0 / mbps;
+    Some(*free_us as u64 - now_us)
 }
 
 /// Nothing a peer asks for is refused. (Not `memory_hold_us`, which changes no
@@ -123,6 +168,7 @@ impl SimCase {
             feedback: FeedbackMode::Steady,
             fps: 24,
             link_mbps: 0.0,
+            squeeze: None,
         }
     }
 }
@@ -334,7 +380,7 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
         .map(|i| ((i * 37 + i / 7) % 251) as u8)
         .collect();
     let mut last_seq = None;
-    let mut link_free_us = 0.0f64;
+    let (mut link_free_us, mut back_free_us) = (0.0f64, 0.0f64);
     let mut tx_buf = vec![0u8; MAX_DATAGRAM_LEN];
     let mut delivered = 0u64;
 
@@ -402,12 +448,8 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
                 delivered += 1;
             };
             match c.drain {
-                Drain::PerPacket => {
-                    while rx.recv_packet_with(now_us, &mut on_pkt).is_some() {}
-                }
-                Drain::Batch(max) => {
-                    while rx.recv_batch_with(now_us, max, &mut on_pkt) == max {}
-                }
+                Drain::PerPacket => while rx.recv_packet_with(now_us, &mut on_pkt).is_some() {},
+                Drain::Batch(max) => while rx.recv_batch_with(now_us, max, &mut on_pkt) == max {},
             }
         }
 
@@ -425,11 +467,10 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
                 } else {
                     0
                 };
-                let mut queued_us = 0;
-                if c.link_mbps > 0.0 {
-                    link_free_us = link_free_us.max(now_us as f64) + n as f64 * 8.0 / c.link_mbps;
-                    queued_us = link_free_us as u64 - now_us;
-                }
+                let down = c.rates(now_us).0;
+                let Some(queued_us) = through(c, &mut link_free_us, now_us, n, down) else {
+                    continue;
+                };
                 let mut arrive_us = now_us + owd_us + queued_us + jitter;
                 if c.turn_us > 0 {
                     arrive_us = arrive_us.next_multiple_of(c.turn_us);
@@ -452,8 +493,12 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
             }
             if !in_outage(now_us) && !rev_loss.drop() {
                 order += 1;
+                let up = c.rates(now_us).1;
+                let Some(queued_us) = through(c, &mut back_free_us, now_us, n, up) else {
+                    continue;
+                };
                 wire.push(InFlight {
-                    arrive_us: now_us + owd_us,
+                    arrive_us: now_us + owd_us + queued_us,
                     order,
                     to_rx: false,
                     data: tx_buf[..n].to_vec(),

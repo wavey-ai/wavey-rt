@@ -135,8 +135,10 @@ pub struct ClientConfig {
     /// lane.
     pub session_limits: SessionLimits,
     /// When a [`Receiver`] reports to the sender (default
-    /// [`FeedbackMode::Steady`]). [`FeedbackMode::OnChange`] saves a sender
-    /// that serves many receivers much of its work.
+    /// [`FeedbackMode::OnChange`], unlike a bare [`SessionConfig`]: who
+    /// accepts connections here receives, so the role is known). Set
+    /// [`FeedbackMode::Steady`] for a report every 10 ms. The mode is the
+    /// receiver's own: a [`Sender`] ignores it, and works with either.
     pub feedback: FeedbackMode,
     /// Optional `SO_REUSEPORT` flag for [`Listener::bind`].
     pub reuse_port: bool,
@@ -226,7 +228,7 @@ impl ClientConfig {
             max_reassembly_frames: 128,
             reassembly_reserve_bytes: FrameReassembler::DEFAULT_RESERVE,
             session_limits: SessionLimits::default(),
-            feedback: FeedbackMode::default(),
+            feedback: FeedbackMode::OnChange,
             reuse_port: false,
             max_queued_frames: 1_024,
             max_queued_bytes: 64 * 1024 * 1024,
@@ -284,7 +286,8 @@ impl ClientConfig {
         self
     }
 
-    /// Sets when receivers report to the sender.
+    /// Sets when receivers report to the sender; see
+    /// [`feedback`](Self::feedback).
     pub fn with_feedback(mut self, mode: FeedbackMode) -> Self {
         self.feedback = mode;
         self
@@ -326,7 +329,8 @@ impl ClientConfig {
         self
     }
 
-    /// Converts this client configuration into the underlying [`SessionConfig`].
+    /// Converts this client configuration into the underlying [`SessionConfig`]
+    /// ([`feedback`](Self::feedback) included).
     pub fn to_session_config(&self) -> SessionConfig {
         let mut cfg = self.lane.session_config(self.latency_ms);
         if let Some(bps) = self.max_bitrate_bps {
