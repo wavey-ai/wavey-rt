@@ -7,7 +7,6 @@
 mod hostile;
 
 use hostile::{self as w, live, Fb};
-use mio::{Poll, Token};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use wavey_rt_core::wire::{
@@ -17,7 +16,7 @@ use wavey_rt_core::wire::{
 use wavey_rt_core::{
     FecMode, HybridKeypair, PathPolicy, Priority, Session, SessionConfig, SessionCrypto,
 };
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{Engine, Poll, Token};
 
 #[global_allocator]
 static ALLOC: hostile::Counting = hostile::Counting;

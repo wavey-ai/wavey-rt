@@ -4,7 +4,6 @@
 //! (What forged datagrams may do under the default limits is in
 //! `handshake_admission.rs`.)
 
-use mio::{Poll, Token, Waker};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +12,10 @@ use wavey_rt_core::wire::{
     HANDSHAKE_PAYLOAD_LEN,
 };
 use wavey_rt_core::{HybridKeypair, Priority, SessionConfig, MLKEM768_CT_LEN};
-use wavey_rt_mio::{AdmissionLimits, Engine, EngineConfig, HandshakeWorker, IoBackend, ShardGroup};
+use wavey_rt_mio::{
+    AdmissionLimits, Engine, EngineConfig, HandshakeWorker, IoBackend, Poll, ShardGroup, Token,
+    Waker,
+};
 
 fn any() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()

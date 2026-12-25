@@ -1,23 +1,15 @@
 //! The shared-payload sends of `Engine` (one reference-counted buffer for
 //! many sessions) against the copying sends: same bytes on the wire.
 
-use mio::{Poll, Token};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{Priority, SendError, SessionConfig, SessionCrypto, SharedPayload};
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::os::udp::{self, Buffer};
+use wavey_rt_mio::{Engine, Poll, Token};
 
 fn sink() -> (UdpSocket, SocketAddr) {
-    let sock = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )
-    .unwrap();
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
-        .unwrap();
-    let sock: UdpSocket = sock.into();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _ = udp::set_buffer_size(&sock, Buffer::Receive, 4 * 1024 * 1024);
     let addr = sock.local_addr().unwrap();
     (sock, addr)
 }

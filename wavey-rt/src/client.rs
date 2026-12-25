@@ -87,7 +87,6 @@ use crate::returns::Returns;
 use crate::stats_cell::StatsCell;
 use crate::tasks::{Admission, TaskGate};
 use crate::wake::WakeGate;
-use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -100,7 +99,8 @@ use wavey_rt_core::{
     FecMode, OptimizeFor, Priority, SessionConfig, SessionLimits, SessionStats, SharedPayload,
 };
 use wavey_rt_mio::{
-    queue, AdmissionLimits, Engine, EngineConfig, HandshakeWorker, SocketTuning, Waiter,
+    queue, AdmissionLimits, Engine, EngineConfig, HandshakeWorker, Poll, SocketTuning, Token,
+    Waiter, Waker,
 };
 
 const WAKE_TOKEN: Token = Token(0);

@@ -67,6 +67,7 @@ mod linux {
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
+    use wavey_rt_mio::os::libc::lab as libc;
     use wavey_rt_mio::uring::{self, BufferMode, Config, Event, Ring};
 
     const SIZE: usize = 1316;

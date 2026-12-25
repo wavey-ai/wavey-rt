@@ -7,7 +7,6 @@
 //!   # Sender (loops an indexed clip.ts + clip.ts.idx at 24 fps, or reads MPEG-TS from stdin):
 //!   live_ts tx --dest 1.2.3.4:9200 --ts clip.ts --idx clip.ts.idx --loop --latency-ms 120 --stats-file /tmp/wrt-tx.json
 
-use mio::{Events, Poll, Token};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -15,7 +14,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{poll_deadline, Engine};
+use wavey_rt_mio::{poll_deadline, Engine, Events, Poll, Token};
 
 const TS_UNIT: usize = 1316;
 const ENGINE_TOKEN: Token = Token(0);

@@ -33,10 +33,10 @@ fn public_types_are_send_and_sync_everywhere() {
 fn an_engine_moves_between_threads_and_sits_behind_a_lock() {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
-    let poll = mio::Poll::new().unwrap();
+    let poll = wavey_rt_mio::Poll::new().unwrap();
     let engine = Engine::bind(
         poll.registry(),
-        mio::Token(0),
+        wavey_rt_mio::Token(0),
         "127.0.0.1:0".parse().unwrap(),
         false,
     )

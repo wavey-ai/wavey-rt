@@ -16,6 +16,10 @@
 mod admission;
 mod batch;
 mod jobs;
+/// Shared with `wavey-rt`, the tests and the lab programs; not part of the
+/// public interface.
+#[doc(hidden)]
+pub mod os;
 /// Shared with `wavey-rt`; not part of the public interface.
 #[doc(hidden)]
 pub mod queue;
@@ -30,17 +34,16 @@ pub use batch::{Ready, WaitStats, Waiter};
 /// drive sessions without an engine. Not a stable interface.
 #[doc(hidden)]
 pub use batch::RecvBatch;
+pub use os::{AsPoll, Event, Events, Interest, Poll, Registry, Token, Waker};
 
 use admission::{Admission, Opening, Standing};
 use jobs::Jobs;
-use mio::net::UdpSocket;
-use mio::{Interest, Registry, Token};
+use os::udp::{self, Buffer};
 use queue::{bounded, Doorbell, Receiver, Sender};
-use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{hash_map::RandomState, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -58,38 +61,13 @@ use wavey_rt_core::{
 /// Receive memory that could be freed may wait this long for another timer.
 const RECLAIM_WAITS_US: u64 = 1_000_000;
 
-/// Wait for readiness or a pacing deadline. Linux Mio rounds positive waits
-/// up to a millisecond. Its epoll descriptor is itself readable when events
-/// are queued, so ppoll can wait on the same sockets and wakers with a timespec.
-pub fn poll_deadline(
-    poll: &mut mio::Poll,
-    events: &mut mio::Events,
-    wait: Duration,
-) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if !wait.subsec_nanos().is_multiple_of(1_000_000) {
-        use std::os::fd::AsRawFd;
-        let mut fd = libc::pollfd {
-            fd: poll.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout = libc::timespec {
-            tv_sec: wait.as_secs().try_into().unwrap_or(libc::time_t::MAX),
-            tv_nsec: wait.subsec_nanos().into(),
-        };
-        // SAFETY: fd and timeout live through ppoll. We pass one descriptor
-        // and leave the calling thread's signal mask unchanged.
-        let n = unsafe { libc::ppoll(&mut fd, 1, &timeout, std::ptr::null()) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if n == 0 {
-            events.clear();
-            return Ok(());
-        }
-        return poll.poll(events, Some(Duration::ZERO));
-    }
+/// Wait for readiness or a pacing deadline. On Linux, [`Poll::poll`] rounds
+/// positive waits up to a millisecond; this does not (nor does [`Waiter`],
+/// which needs one system call for it where this needs two).
+pub fn poll_deadline(poll: &mut Poll, events: &mut Events, wait: Duration) -> io::Result<()> {
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(wavey_rt_scan)))]
+    return events.collect_in_two(poll.handle(), Some(wait)).1;
+    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(wavey_rt_scan))))]
     poll.poll(events, Some(wait))
 }
 
@@ -340,6 +318,10 @@ impl SlotEntry {
 pub struct Engine {
     epoch: Instant,
     feistel: Feistel30,
+    /// The socket's registration with a poll: the caller's, or the engine's
+    /// own (`own`). `None` for an engine that waits in its ring. (Ahead of
+    /// the socket, so that it ends first.)
+    registry: Option<os::Member>,
     sock: UdpSocket,
     token: Token,
     local_addr: SocketAddr,
@@ -385,9 +367,6 @@ pub struct Engine {
     work: VecDeque<usize>,
     outbox: batch::Outbox,
     sender: Box<batch::Sender>,
-    /// The poll the socket is registered with: the caller's, or the
-    /// engine's own (`own`). `None` for an engine that waits in its ring.
-    registry: Option<Registry>,
     /// The engine's own poll, for one built by [`Engine::open`] on the
     /// epoll backend.
     own: Option<Box<OwnPoll>>,
@@ -611,7 +590,7 @@ struct ShardMailbox {
 
 /// What [`ShardGroup::bind`] prepared for a shard no engine has taken yet.
 struct ShardSeat {
-    socket: Socket,
+    socket: UdpSocket,
     tuning: SocketTuning,
     inbox: Receiver<ForwardBatch>,
     spent: Receiver<ForwardBatch>,
@@ -686,8 +665,7 @@ struct ShardShared {
 ///
 /// ```no_run
 /// # use std::sync::Arc;
-/// # use wavey_rt_mio::{EngineConfig, ShardGroup, Waiter};
-/// # use mio::{Poll, Token, Waker};
+/// # use wavey_rt_mio::{EngineConfig, Poll, ShardGroup, Token, Waiter, Waker};
 /// # fn main() -> std::io::Result<()> {
 /// let group = ShardGroup::bind("0.0.0.0:7000".parse().unwrap(), 4, &EngineConfig::default())?;
 /// for index in 0..group.count() {
@@ -760,9 +738,7 @@ impl ShardGroup {
         for _ in 0..count {
             // Bind order is the kernel's socket numbering.
             let (socket, tuning) = open_socket(local_addr, true, &config)?;
-            if let Some(bound) = socket.local_addr()?.as_socket() {
-                local_addr = bound;
-            }
+            local_addr = socket.local_addr()?;
             let (tx, inbox) = bounded(FORWARD_QUEUE);
             let (spent_tx, spent) = bounded(FORWARD_SPENT);
             seats.push(ShardSeat {
@@ -780,14 +756,17 @@ impl ShardGroup {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let kernel = {
-            use std::os::fd::AsRawFd;
-            let fd = seats[0].socket.as_raw_fd();
+            let socket = &seats[0].socket;
             // One socket gets everything anyway (and may not have a steering
             // group yet: a second socket on the port creates it).
             config.shard_kernel_steering
                 && (count == 1
-                    || batch::attach_conn_id_steering(fd, count as u32, HELLO_KEY_OFFSET as u32)
-                        .is_ok())
+                    || batch::attach_conn_id_steering(
+                        socket,
+                        count as u32,
+                        HELLO_KEY_OFFSET as u32,
+                    )
+                    .is_ok())
         };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let kernel = false;
@@ -824,20 +803,21 @@ impl ShardGroup {
     }
 
     /// Builds the engine of shard `index` (once per index) on the calling
-    /// thread's poll. `waker` must wake that poll: other shards fire it
-    /// after forwarding datagrams to this one.
+    /// thread's poll. `waker` (an `Arc<Waker>`, or any other
+    /// [`EngineWaker`]) must wake that poll: other shards fire it after
+    /// forwarding datagrams to this one.
     pub fn engine(
         &self,
         index: usize,
-        registry: &Registry,
-        token: Token,
-        waker: Arc<mio::Waker>,
+        registry: &(impl AsPoll + ?Sized),
+        token: impl Into<usize>,
+        waker: impl Into<EngineWaker>,
     ) -> io::Result<Engine> {
         let seat = self.take_seat(index)?;
         let _ = self.0.mailboxes[index].waker.set(waker.into());
         let link = self.link(index, seat.inbox, seat.spent);
         Engine::from_socket(
-            WaitSource::Caller(registry, token),
+            WaitSource::Caller(registry.handle(), Token(token.into())),
             seat.socket,
             seat.tuning,
             &self.0.config,
@@ -1115,40 +1095,71 @@ fn open_socket(
     bind_addr: SocketAddr,
     reuse_port: bool,
     config: &EngineConfig,
-) -> io::Result<(Socket, SocketTuning)> {
-    let domain = if bind_addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let s2 = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    s2.set_nonblocking(true)?;
-    let share_port = || {
-        #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+) -> io::Result<(UdpSocket, SocketTuning)> {
+    let v4 = bind_addr.is_ipv4();
+    let share_port = |socket: &UdpSocket| {
         if reuse_port {
-            let _ = s2.set_reuse_port(true);
+            let _ = udp::share_port(socket);
         }
     };
-    // With the option on, Linux may answer a bind to port 0 with a port that
-    // another sharing socket of the same user holds, and split its datagrams
-    // between the two. So a free port is asked for without it.
-    if bind_addr.port() != 0 {
-        share_port();
+    let socket = udp::bind(bind_addr, |socket| {
+        // With the option on, Linux may answer a bind to port 0 with a port
+        // that another sharing socket of the same user holds, and split its
+        // datagrams between the two. So a free port is asked for without it.
+        if bind_addr.port() != 0 {
+            share_port(socket);
+        }
+        size_buffers(socket, config.force_send_buffer);
+        // Opt-in options: best effort, the readback below says what took.
+        if let Some(tos) = config.tos {
+            let _ = udp::set_tos(socket, v4, tos);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if config.busy_poll_us != 0 {
+            let _ = batch::set_busy_poll(socket, config.busy_poll_us);
+        }
+    })?;
+    if bind_addr.port() == 0 {
+        share_port(&socket);
     }
+
+    // Linux reports twice the usable size (the other half is bookkeeping).
+    let usable = |which| {
+        let bytes = udp::buffer_size(&socket, which).unwrap_or(0);
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            bytes / 2
+        } else {
+            bytes
+        }
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let busy_poll_us = batch::busy_poll(&socket);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let busy_poll_us = 0;
+    let tuning = SocketTuning {
+        recv_buffer: usable(Buffer::Receive),
+        send_buffer: usable(Buffer::Send),
+        requested_buffer: DEFAULT_UDP_BUF_BYTES,
+        busy_poll_us,
+        tos: udp::tos(&socket, v4).ok(),
+    };
+    Ok((socket, tuning))
+}
+
+/// Gives the socket the largest buffers up to [`DEFAULT_UDP_BUF_BYTES`] that
+/// the system permits.
+fn size_buffers(socket: &UdpSocket, force_send: bool) {
     // With CAP_NET_ADMIN, Linux grants the full receive size whatever
     // rmem_max says (and the send size past wmem_max, only if the
     // configuration asks for it); otherwise the ladder below applies.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let (rcv_forced, snd_forced) = {
-        use std::os::fd::AsRawFd;
-        batch::force_buffer_sizes(
-            s2.as_raw_fd(),
-            DEFAULT_UDP_BUF_BYTES,
-            config.force_send_buffer,
-        )
-    };
+    let (rcv_forced, snd_forced) =
+        batch::force_buffer_sizes(socket, DEFAULT_UDP_BUF_BYTES, force_send);
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let (rcv_forced, snd_forced) = (false, false);
+    let (rcv_forced, snd_forced) = {
+        let _ = force_send;
+        (false, false)
+    };
     // Step down from `DEFAULT_UDP_BUF_BYTES` (32 MiB) so macOS/BSD (where
     // `setsockopt` fails with ENOBUFS above `kern.ipc.maxsockbuf` instead of
     // clamping, leaving SO_SNDBUF at 9 KiB and SO_RCVBUF at 768 KiB!) and
@@ -1163,72 +1174,15 @@ fn open_socket(
         1024 * 1024,
         512 * 1024,
     ];
-    if !rcv_forced {
-        for sz in BUF_LADDER {
-            if s2.set_recv_buffer_size(sz).is_ok() {
-                break;
+    for (which, forced) in [(Buffer::Receive, rcv_forced), (Buffer::Send, snd_forced)] {
+        if !forced {
+            for bytes in BUF_LADDER {
+                if udp::set_buffer_size(socket, which, bytes).is_ok() {
+                    break;
+                }
             }
         }
     }
-    if !snd_forced {
-        for sz in BUF_LADDER {
-            if s2.set_send_buffer_size(sz).is_ok() {
-                break;
-            }
-        }
-    }
-    // Opt-in options: best effort, the readback below says what took.
-    if let Some(tos) = config.tos {
-        if bind_addr.is_ipv4() {
-            let _ = s2.set_tos_v4(u32::from(tos));
-        } else {
-            #[cfg(unix)]
-            let _ = s2.set_tclass_v6(u32::from(tos));
-        }
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if config.busy_poll_us != 0 {
-        use std::os::fd::AsRawFd;
-        let _ = batch::set_busy_poll(s2.as_raw_fd(), config.busy_poll_us);
-    }
-    s2.bind(&bind_addr.into())?;
-    if bind_addr.port() == 0 {
-        share_port();
-    }
-
-    // Linux reports twice the usable size (the other half is bookkeeping).
-    let usable = |reported: io::Result<usize>| {
-        let bytes = reported.unwrap_or(0);
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            bytes / 2
-        } else {
-            bytes
-        }
-    };
-    let tos = if bind_addr.is_ipv4() {
-        s2.tos_v4().ok()
-    } else {
-        #[cfg(unix)]
-        let class = s2.tclass_v6().ok();
-        #[cfg(not(unix))]
-        let class = None;
-        class
-    };
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let busy_poll_us = {
-        use std::os::fd::AsRawFd;
-        batch::busy_poll(s2.as_raw_fd())
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let busy_poll_us = 0;
-    let tuning = SocketTuning {
-        recv_buffer: usable(s2.recv_buffer_size()),
-        send_buffer: usable(s2.send_buffer_size()),
-        requested_buffer: DEFAULT_UDP_BUF_BYTES,
-        busy_poll_us,
-        tos: tos.map(|t| t as u8),
-    };
-    Ok((s2, tuning))
 }
 
 /// A hello the worker has held this long is taken back by the I/O thread
@@ -1500,14 +1454,14 @@ fn choose_backend(io: IoBackend) -> io::Result<Chosen> {
 /// Who waits for the socket.
 enum WaitSource<'a> {
     /// The caller's poll: the socket is registered there under the token.
-    Caller(&'a Registry, Token),
+    Caller(os::PollRef<'a>, Token),
     /// The engine itself ([`Engine::turn`]).
     Own,
 }
 
 /// The poll of an engine that waits by itself on the epoll backend.
 struct OwnPoll {
-    poll: mio::Poll,
+    poll: Poll,
     waiter: Waiter,
     waker: Arc<OwnWaker>,
 }
@@ -1518,7 +1472,7 @@ struct OwnPoll {
 /// alone would never be seen.
 struct OwnWaker {
     fired: AtomicBool,
-    waker: mio::Waker,
+    waker: Waker,
 }
 
 impl OwnWaker {
@@ -1549,7 +1503,9 @@ pub struct EngineWaker(WakerKind);
 #[derive(Clone)]
 enum WakerKind {
     /// The waker of a poll the caller runs.
-    Poll(Arc<mio::Waker>),
+    Poll(Arc<Waker>),
+    /// The caller's own way to wake the poll it runs.
+    Call(Arc<dyn Fn() -> io::Result<()> + Send + Sync>),
     /// An engine's own poll ([`Engine::turn`] on the epoll backend).
     Own(Arc<OwnWaker>),
     #[cfg(target_os = "linux")]
@@ -1557,11 +1513,24 @@ enum WakerKind {
 }
 
 impl EngineWaker {
+    /// A waker that calls `wake`: for an engine that lives in an event loop
+    /// other than a [`Poll`]. The call has to end that loop's current wait,
+    /// or its next one, and must not block; any thread can make it, I/O
+    /// threads included.
+    ///
+    /// With the waker of the `mio` crate's poll:
+    /// `EngineWaker::from_fn(move || waker.wake())`.
+    pub fn from_fn(wake: impl Fn() -> io::Result<()> + Send + Sync + 'static) -> Self {
+        Self(WakerKind::Call(Arc::new(wake)))
+    }
+
     /// Ends the engine's current wait, or its next one if it is not
     /// waiting ([`Turn::woken`]).
+    #[inline]
     pub fn wake(&self) -> io::Result<()> {
         match &self.0 {
             WakerKind::Poll(w) => w.wake(),
+            WakerKind::Call(wake) => wake(),
             WakerKind::Own(w) => w.wake(),
             #[cfg(target_os = "linux")]
             WakerKind::Ring(w) => {
@@ -1572,8 +1541,8 @@ impl EngineWaker {
     }
 }
 
-impl From<Arc<mio::Waker>> for EngineWaker {
-    fn from(waker: Arc<mio::Waker>) -> Self {
+impl From<Arc<Waker>> for EngineWaker {
+    fn from(waker: Arc<Waker>) -> Self {
         Self(WakerKind::Poll(waker))
     }
 }
@@ -1582,6 +1551,7 @@ impl std::fmt::Debug for EngineWaker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.0 {
             WakerKind::Poll(_) | WakerKind::Own(_) => "EngineWaker(poll)",
+            WakerKind::Call(_) => "EngineWaker(call)",
             #[cfg(target_os = "linux")]
             WakerKind::Ring(_) => "EngineWaker(ring)",
         })
@@ -1819,10 +1789,11 @@ fn pass_result(failed: Option<io::Error>, send_error: &mut Option<io::Error>) ->
 
 impl Engine {
     /// Binds a non-blocking UDP socket (optionally with `SO_REUSEPORT` on
-    /// Linux for multi-shard scaling) and registers it with `registry`.
+    /// Linux for multi-shard scaling) and registers it with `registry`, that
+    /// of a [`Poll`] or another event loop's ([`AsPoll`]).
     pub fn bind(
-        registry: &Registry,
-        token: Token,
+        registry: &(impl AsPoll + ?Sized),
+        token: impl Into<usize>,
         bind_addr: SocketAddr,
         reuse_port: bool,
     ) -> io::Result<Self> {
@@ -1839,14 +1810,14 @@ impl Engine {
 
     /// [`bind`](Self::bind) with explicit [`EngineConfig`] options.
     pub fn bind_with(
-        registry: &Registry,
-        token: Token,
+        registry: &(impl AsPoll + ?Sized),
+        token: impl Into<usize>,
         bind_addr: SocketAddr,
         config: &EngineConfig,
     ) -> io::Result<Self> {
         let (s2, tuning) = open_socket(bind_addr, config.reuse_port, config)?;
         Self::from_socket(
-            WaitSource::Caller(registry, token),
+            WaitSource::Caller(registry.handle(), Token(token.into())),
             s2,
             tuning,
             config,
@@ -1889,14 +1860,12 @@ impl Engine {
 
     fn from_socket(
         wait: WaitSource<'_>,
-        s2: Socket,
+        sock: UdpSocket,
         tuning: SocketTuning,
         config: &EngineConfig,
         shard: Option<Box<ShardLink>>,
     ) -> io::Result<Self> {
-        let std_sock: std::net::UdpSocket = s2.into();
-        let local_addr = std_sock.local_addr()?;
-        let mut sock = UdpSocket::from_std(std_sock);
+        let local_addr = sock.local_addr()?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let gso = config.gso && batch::Sender::probe_gso(&sock);
         #[cfg(target_os = "linux")]
@@ -1918,26 +1887,25 @@ impl Engine {
         // ring's notification ahead of the poll's, so a caller woken by
         // its poll finds the ring already marked as having work.
         let (registry, token, own) = match wait {
-            WaitSource::Caller(registry, token) => {
-                registry.register(&mut sock, token, Interest::READABLE)?;
-                (Some(registry.try_clone()?), token, None)
+            WaitSource::Caller(poll, token) => {
+                let member = os::Member::join(poll, &sock, token, Interest::READABLE)?;
+                (Some(member), token, None)
             }
             WaitSource::Own if ring_mode => (None, OWN_SOCKET, None),
             WaitSource::Own => {
-                let poll = mio::Poll::new()?;
-                poll.registry()
-                    .register(&mut sock, OWN_SOCKET, Interest::READABLE)?;
+                let poll = Poll::new()?;
+                let member =
+                    os::Member::join(poll.handle(), &sock, OWN_SOCKET, Interest::READABLE)?;
                 let waker = Arc::new(OwnWaker {
                     fired: AtomicBool::new(false),
-                    waker: mio::Waker::new(poll.registry(), OWN_WAKER)?,
+                    waker: Waker::new(poll.registry(), OWN_WAKER)?,
                 });
-                let registry = poll.registry().try_clone()?;
                 let own = Box::new(OwnPoll {
                     poll,
                     waiter: Waiter::new(8),
                     waker,
                 });
-                (Some(registry), OWN_SOCKET, Some(own))
+                (Some(member), OWN_SOCKET, Some(own))
             }
         };
         #[cfg_attr(
@@ -1960,6 +1928,7 @@ impl Engine {
         Ok(Self {
             epoch: Instant::now(),
             feistel: Feistel30::random(),
+            registry,
             sock,
             token,
             local_addr,
@@ -1988,7 +1957,6 @@ impl Engine {
             work: VecDeque::new(),
             outbox: batch::Outbox::new(),
             sender,
-            registry,
             // An engine with its own poll sees every wait: it reads the
             // socket only after the poll reported it readable.
             rx_gated: own.is_some(),
@@ -2212,7 +2180,11 @@ impl Engine {
     /// Messages on the wire are the same as without a worker. Hellos the
     /// worker has no room for are handled on this thread under the
     /// per-turn budget ([`EngineConfig::handshakes_per_turn`]).
-    pub fn set_handshake_worker(&mut self, worker: &HandshakeWorker, waker: Arc<mio::Waker>) {
+    pub fn set_handshake_worker(
+        &mut self,
+        worker: &HandshakeWorker,
+        waker: impl Into<EngineWaker>,
+    ) {
         self.set_handshake_worker_with(worker, waker.into());
     }
 
@@ -3860,7 +3832,7 @@ impl Engine {
                 Interest::READABLE | Interest::WRITABLE
             };
             if let Some(registry) = self.registry.as_ref() {
-                registry.reregister(&mut self.sock, self.token, interest)?;
+                registry.reregister(&self.sock, self.token, interest)?;
             }
             self.blocked = !flushed;
         }
@@ -3957,8 +3929,8 @@ impl Engine {
 mod timer_index_tests {
     use super::*;
 
-    fn engine_with(n: usize) -> (mio::Poll, Engine, Vec<usize>) {
-        let poll = mio::Poll::new().unwrap();
+    fn engine_with(n: usize) -> (Poll, Engine, Vec<usize>) {
+        let poll = Poll::new().unwrap();
         let mut eng =
             Engine::bind(poll.registry(), Token(0), "127.0.0.1:0".parse().unwrap(), false).unwrap();
         let cfg = SessionConfig {
@@ -4229,7 +4201,7 @@ mod service_error_tests {
 
     const ANY: &str = "127.0.0.1:0";
 
-    fn engine(poll: &mio::Poll, token: usize) -> Engine {
+    fn engine(poll: &Poll, token: usize) -> Engine {
         Engine::bind(poll.registry(), Token(token), ANY.parse().unwrap(), false).unwrap()
     }
 
@@ -4238,7 +4210,7 @@ mod service_error_tests {
     fn captured_hello(cfg: &SessionConfig) -> Vec<u8> {
         let fake = std::net::UdpSocket::bind(ANY).unwrap();
         fake.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let poll = mio::Poll::new().unwrap();
+        let poll = Poll::new().unwrap();
         let mut caller = engine(&poll, 2);
         caller.connect(Instant::now(), fake.local_addr().unwrap(), cfg.clone());
         let mut buf = [0u8; 2048];
@@ -4256,7 +4228,7 @@ mod service_error_tests {
     #[test]
     fn hello_from_an_unanswerable_address_is_not_a_service_error() {
         let cfg = SessionConfig::default();
-        let poll = mio::Poll::new().unwrap();
+        let poll = Poll::new().unwrap();
         let mut lst = engine(&poll, 1);
         lst.set_listen_config(cfg.clone());
         let mut hello = captured_hello(&cfg);
@@ -4309,7 +4281,7 @@ mod server_pqc_tests {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let relay_addr = relay.local_addr().unwrap();
-        let poll = mio::Poll::new().unwrap();
+        let poll = Poll::new().unwrap();
         let mut lst = Engine::bind(poll.registry(), Token(1), ANY.parse().unwrap(), false).unwrap();
         lst.set_listen_config(cfg.clone());
         let mut caller =
@@ -4429,7 +4401,7 @@ mod server_pqc_tests {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let relay_addr = relay.local_addr().unwrap();
-        let poll = mio::Poll::new().unwrap();
+        let poll = Poll::new().unwrap();
         let mut lst = Engine::bind(poll.registry(), Token(1), ANY.parse().unwrap(), false).unwrap();
         lst.set_listen_config(listen);
         let mut caller =
@@ -4462,7 +4434,7 @@ mod rx_cost_probe {
     /// application (`add_path`). Other paths are checked in the table.
     #[test]
     fn path_zero_check_follows_the_peer_address() {
-        let poll = mio::Poll::new().unwrap();
+        let poll = Poll::new().unwrap();
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut rx = Engine::bind(poll.registry(), Token(1), any, false).unwrap();
         let addr = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
@@ -4537,7 +4509,7 @@ mod rx_cost_probe {
         // Fewer rounds than the senders' ring has slots: nothing here
         // acknowledges what they send.
         let rounds = (400_000 / n).clamp(40, 200);
-        let poll = mio::Poll::new().unwrap();
+        let poll = Poll::new().unwrap();
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut rx = Engine::bind(poll.registry(), Token(1), any, false).unwrap();
         let from: SocketAddr = "127.0.0.1:9".parse().unwrap();
@@ -4645,12 +4617,12 @@ mod forward_tests {
     }
 
     /// Two engines of a group, with the polls their wakers belong to.
-    fn engines() -> [(mio::Poll, Engine); 2] {
+    fn engines() -> [(Poll, Engine); 2] {
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let group = ShardGroup::bind(any, 2, &EngineConfig::default()).unwrap();
         [0, 1].map(|i| {
-            let poll = mio::Poll::new().unwrap();
-            let waker = Arc::new(mio::Waker::new(poll.registry(), Token(9)).unwrap());
+            let poll = Poll::new().unwrap();
+            let waker = Arc::new(Waker::new(poll.registry(), Token(9)).unwrap());
             let engine = group.engine(i, poll.registry(), Token(i), waker);
             (poll, engine.unwrap())
         })
@@ -4707,12 +4679,12 @@ mod hello_desk_tests {
     const QUEUE: usize = 4;
 
     /// An engine with a handshake worker, and its poll.
-    fn engine() -> (mio::Poll, Engine) {
-        let poll = mio::Poll::new().unwrap();
+    fn engine() -> (Poll, Engine) {
+        let poll = Poll::new().unwrap();
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut engine = Engine::bind(poll.registry(), Token(0), any, true).unwrap();
         let worker = HandshakeWorker::spawn(1, QUEUE).unwrap();
-        let waker = Arc::new(mio::Waker::new(poll.registry(), Token(1)).unwrap());
+        let waker = Arc::new(Waker::new(poll.registry(), Token(1)).unwrap());
         engine.set_handshake_worker(&worker, waker);
         (poll, engine)
     }

@@ -1,6 +1,7 @@
 //! High-throughput Linux `recvmmsg(64)` / `sendmmsg(64)` batching using direct
-//! `libc` pre-initialized `mmsghdr`/`iovec`/`sockaddr_storage` arrays (zero
-//! per-call heap allocation, zero wrapper overhead).
+//! C library calls ([`crate::os::libc`]) on pre-initialized
+//! `mmsghdr`/`iovec`/`sockaddr_storage` arrays (zero per-call heap
+//! allocation, zero wrapper overhead).
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod refusals;
@@ -8,10 +9,13 @@ pub mod refusals;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use super::refusals::Refusals;
+    use crate::os::{libc, thread::leave_the_io_core};
     use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
     use std::io;
     use std::mem::{self, MaybeUninit};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::net::{
+        IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket,
+    };
     use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -195,25 +199,6 @@ mod linux {
             if let Some(waker) = &self.waker {
                 let _ = waker.wake();
             }
-        }
-    }
-
-    /// A new thread has the core and the priority of the one that started
-    /// it, here often an I/O thread with a core of its own. It must not
-    /// compete with that one: this moves the calling thread to the CPUs the
-    /// process started with (those of its first thread) and to the normal
-    /// scheduling class. Where that is refused the thread stays as it is.
-    fn leave_the_io_core() {
-        // SAFETY: plain data, valid when all-zero, passed with its size;
-        // the calls change nothing but the calling thread.
-        unsafe {
-            let mut cpus: libc::cpu_set_t = mem::zeroed();
-            let size = mem::size_of_val(&cpus);
-            if libc::sched_getaffinity(libc::getpid(), size, &raw mut cpus) == 0 {
-                libc::sched_setaffinity(0, size, &raw const cpus);
-            }
-            let normal: libc::sched_param = mem::zeroed();
-            libc::sched_setscheduler(0, libc::SCHED_OTHER, &raw const normal);
         }
     }
 
@@ -476,7 +461,7 @@ mod linux {
         /// For the time before a socket is in use: this can take a fraction
         /// of a millisecond ([`enable_gro_soon`](Self::enable_gro_soon) does
         /// not).
-        pub fn enable_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
+        pub fn enable_gro(&mut self, socket: &UdpSocket) -> bool {
             self.watching = false;
             if self.gro && self.switching.is_some() {
                 return true;
@@ -510,7 +495,7 @@ mod linux {
         /// it may also call [`advance`](Self::advance).
         pub fn enable_gro_soon(
             &mut self,
-            socket: &mio::net::UdpSocket,
+            socket: &UdpSocket,
             waker: Option<&crate::EngineWaker>,
         ) -> bool {
             self.watching = false;
@@ -545,7 +530,7 @@ mod linux {
         /// [`enable_gro_soon`](Self::enable_gro_soon), if there is anything.
         /// [`fill`](Self::fill) does so too. The datagrams of the last `fill`
         /// are gone.
-        pub fn advance(&mut self, socket: &mio::net::UdpSocket) {
+        pub fn advance(&mut self, socket: &UdpSocket) {
             let (Some(order), Some(switcher)) = (&self.switching, &self.switcher) else {
                 return;
             };
@@ -607,7 +592,7 @@ mod linux {
         /// kernel has no `UDP_GRO`.
         ///
         /// For a batch that serves this one socket.
-        pub fn watch_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
+        pub fn watch_gro(&mut self, socket: &UdpSocket) -> bool {
             if self.gro || self.switching.is_some() {
                 return true;
             }
@@ -632,7 +617,7 @@ mod linux {
         /// was in force before, [`watch_gro`](Self::watch_gro) or
         /// [`enable_gro`](Self::enable_gro). Does nothing on a batch on which
         /// neither succeeded.
-        pub fn resume_gro(&mut self, socket: &mio::net::UdpSocket) {
+        pub fn resume_gro(&mut self, socket: &UdpSocket) {
             if self.able && !self.gro && !self.watching {
                 if self.auto {
                     self.watch_gro(socket);
@@ -645,7 +630,7 @@ mod linux {
         /// A receive call while watching or switching.
         #[cold]
         #[inline(never)]
-        fn attend(&mut self, socket: &mio::net::UdpSocket) {
+        fn attend(&mut self, socket: &UdpSocket) {
             if self.watching {
                 self.watch(socket);
             } else {
@@ -655,7 +640,7 @@ mod linux {
 
         /// Looks at the batch before this call, now and then, and turns GRO
         /// on when that is due.
-        fn watch(&mut self, socket: &mio::net::UdpSocket) {
+        fn watch(&mut self, socket: &UdpSocket) {
             self.watch_in -= 1;
             if self.watch_in != 0 {
                 return;
@@ -692,7 +677,7 @@ mod linux {
         /// otherwise nothing changes and the answer is false. Ask again
         /// when a batch came back with [`drained`](Self::drained). (It
         /// ends [`watch_gro`](Self::watch_gro) in any case.)
-        pub fn try_disable_gro(&mut self, socket: &mio::net::UdpSocket) -> bool {
+        pub fn try_disable_gro(&mut self, socket: &UdpSocket) -> bool {
             let fd = socket.as_raw_fd();
             self.watching = false;
             if !self.gro {
@@ -803,7 +788,7 @@ mod linux {
         /// Do not use the batch for another socket while it
         /// [holds more](Self::holds_more): that belongs to the socket it was
         /// read from.
-        pub fn fill(&mut self, socket: &mio::net::UdpSocket) -> io::Result<usize> {
+        pub fn fill(&mut self, socket: &UdpSocket) -> io::Result<usize> {
             loop {
                 if self.next < self.got {
                     self.list();
@@ -827,7 +812,7 @@ mod linux {
 
         /// One `recvmmsg`. The messages of the call before it are done with.
         #[inline]
-        fn receive(&mut self, socket: &mio::net::UdpSocket) -> io::Result<()> {
+        fn receive(&mut self, socket: &UdpSocket) -> io::Result<()> {
             if self.watching || self.switching.is_some() {
                 self.attend(socket);
             }
@@ -998,7 +983,7 @@ mod linux {
             while !c.is_null() {
                 if (*c).cmsg_level == libc::SOL_UDP && (*c).cmsg_type == UDP_GRO {
                     let whole = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32);
-                    if ((*c).cmsg_len as usize) < whole as usize {
+                    if (*c).cmsg_len < whole as usize {
                         return None;
                     }
                     let seg = libc::CMSG_DATA(c).cast::<libc::c_int>().read_unaligned();
@@ -1097,7 +1082,7 @@ mod linux {
         /// True when the kernel knows `UDP_SEGMENT` (Linux 4.18+). Older
         /// kernels skip the unknown control message and would send a train
         /// as one oversized datagram, so trains are built only after this.
-        pub fn probe_gso(socket: &mio::net::UdpSocket) -> bool {
+        pub fn probe_gso(socket: &UdpSocket) -> bool {
             let fd = socket.as_raw_fd();
             let mut val: libc::c_int = 0;
             let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -1190,7 +1175,7 @@ mod linux {
         /// and the error covers the train's datagrams of that size.
         pub fn submit(
             &mut self,
-            socket: &mio::net::UdpSocket,
+            socket: &UdpSocket,
             packets: &[super::Packet],
             now: u64,
         ) -> Result<usize, super::SubmitError> {
@@ -1270,42 +1255,20 @@ mod linux {
 
     fn addr_to_storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
         let mut st: MaybeUninit<libc::sockaddr_storage> = MaybeUninit::zeroed();
-        match addr {
-            SocketAddr::V4(v4) => {
-                let s4 = libc::sockaddr_in {
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: v4.port().to_be(),
-                    sin_addr: libc::in_addr {
-                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
-                    },
-                    sin_zero: [0; 8],
-                };
-                unsafe {
-                    std::ptr::write(st.as_mut_ptr() as *mut libc::sockaddr_in, s4);
-                    (
-                        st.assume_init(),
-                        mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                    )
+        // SAFETY: the storage is larger than either address and as aligned,
+        // and all of it is initialized (to zero, then in part anew).
+        unsafe {
+            let len = match addr {
+                SocketAddr::V4(v4) => {
+                    st.as_mut_ptr().cast::<libc::sockaddr_in>().write(v4.into());
+                    mem::size_of::<libc::sockaddr_in>()
                 }
-            }
-            SocketAddr::V6(v6) => {
-                let s6 = libc::sockaddr_in6 {
-                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                    sin6_port: v6.port().to_be(),
-                    sin6_flowinfo: v6.flowinfo(),
-                    sin6_addr: libc::in6_addr {
-                        s6_addr: v6.ip().octets(),
-                    },
-                    sin6_scope_id: v6.scope_id(),
-                };
-                unsafe {
-                    std::ptr::write(st.as_mut_ptr() as *mut libc::sockaddr_in6, s6);
-                    (
-                        st.assume_init(),
-                        mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                    )
+                SocketAddr::V6(v6) => {
+                    st.as_mut_ptr().cast::<libc::sockaddr_in6>().write(v6.into());
+                    mem::size_of::<libc::sockaddr_in6>()
                 }
-            }
+            };
+            (st.assume_init(), len as libc::socklen_t)
         }
     }
 }
@@ -1313,36 +1276,17 @@ mod linux {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::{RecvBatch, Sender};
 
-/// Sets an `int` socket option at `SOL_SOCKET`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn set_socket_int(fd: std::os::fd::RawFd, name: libc::c_int, value: libc::c_int) -> io::Result<()> {
-    // SAFETY: the option value is a live `c_int` of the length passed.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            name,
-            (&raw const value).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 /// Sets `SO_RCVBUF` and, when `send` is set, `SO_SNDBUF` to `bytes` past
 /// the `rmem_max` / `wmem_max` limits (`SO_RCVBUFFORCE` /
 /// `SO_SNDBUFFORCE`), which needs `CAP_NET_ADMIN`. Returns which of the
 /// two (receive, send) took effect.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn force_buffer_sizes(fd: std::os::fd::RawFd, bytes: usize, send: bool) -> (bool, bool) {
+pub fn force_buffer_sizes(socket: &UdpSocket, bytes: usize, send: bool) -> (bool, bool) {
     let bytes = bytes.min(libc::c_int::MAX as usize / 2) as libc::c_int;
+    let force = |name| udp::set_option(socket, libc::SOL_SOCKET, name, bytes).is_ok();
     (
-        set_socket_int(fd, libc::SO_RCVBUFFORCE, bytes).is_ok(),
-        send && set_socket_int(fd, libc::SO_SNDBUFFORCE, bytes).is_ok(),
+        force(libc::SO_RCVBUFFORCE),
+        send && force(libc::SO_SNDBUFFORCE),
     )
 }
 
@@ -1350,31 +1294,15 @@ pub fn force_buffer_sizes(fd: std::os::fd::RawFd, bytes: usize, send: bool) -> (
 /// to raise it). `SO_PREFER_BUSY_POLL` is left alone: it changes how the
 /// device defers its interrupts, which nothing here has measured.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn set_busy_poll(fd: std::os::fd::RawFd, micros: u32) -> io::Result<()> {
+pub fn set_busy_poll(socket: &UdpSocket, micros: u32) -> io::Result<()> {
     let micros = micros.min(libc::c_int::MAX as u32) as libc::c_int;
-    set_socket_int(fd, libc::SO_BUSY_POLL, micros)
+    udp::set_option(socket, libc::SOL_SOCKET, libc::SO_BUSY_POLL, micros)
 }
 
 /// `SO_BUSY_POLL` as the kernel reports it (0 when off or unreadable).
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn busy_poll(fd: std::os::fd::RawFd) -> u32 {
-    let mut value: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: `value` and `len` are live and `len` is `value`'s size.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_BUSY_POLL,
-            (&raw mut value).cast(),
-            &raw mut len,
-        )
-    };
-    if rc == 0 {
-        value.max(0) as u32
-    } else {
-        0
-    }
+pub fn busy_poll(socket: &UdpSocket) -> u32 {
+    udp::option(socket, libc::SOL_SOCKET, libc::SO_BUSY_POLL).map_or(0, |us| us.max(0) as u32)
 }
 
 /// Makes the kernel pick the socket of a `SO_REUSEPORT` group from each
@@ -1389,7 +1317,7 @@ pub fn busy_poll(fd: std::os::fd::RawFd) -> u32 {
 /// privilege needed); one call on any socket of the group covers all.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn attach_conn_id_steering(
-    fd: std::os::fd::RawFd,
+    socket: &UdpSocket,
     shards: u32,
     hello_key_offset: u32,
 ) -> io::Result<()> {
@@ -1419,7 +1347,7 @@ pub fn attach_conn_id_steering(
     // copies the program and keeps no pointer into this frame.
     let rc = unsafe {
         libc::setsockopt(
-            fd,
+            std::os::fd::AsRawFd::as_raw_fd(socket),
             libc::SOL_SOCKET,
             libc::SO_ATTACH_REUSEPORT_CBPF,
             (&raw const fprog).cast(),
@@ -1433,7 +1361,13 @@ pub fn attach_conn_id_steering(
     }
 }
 
-use std::{io, net::SocketAddr};
+#[cfg(unix)]
+use crate::os::libc;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::os::udp;
+use crate::os::{AsPoll, Events, PollRef, Token};
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 
 /// Packets per batch: the outbox capacity and the most datagrams one
@@ -1565,22 +1499,22 @@ impl RecvBatch {
     }
 
     /// Trains are a Linux feature.
-    pub fn enable_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
+    pub fn enable_gro(&mut self, _socket: &UdpSocket) -> bool {
         false
     }
     pub fn enable_gro_soon(
         &mut self,
-        _socket: &mio::net::UdpSocket,
+        _socket: &UdpSocket,
         _waker: Option<&crate::EngineWaker>,
     ) -> bool {
         false
     }
-    pub fn advance(&mut self, _socket: &mio::net::UdpSocket) {}
-    pub fn watch_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
+    pub fn advance(&mut self, _socket: &UdpSocket) {}
+    pub fn watch_gro(&mut self, _socket: &UdpSocket) -> bool {
         false
     }
-    pub fn resume_gro(&mut self, _socket: &mio::net::UdpSocket) {}
-    pub fn try_disable_gro(&mut self, _socket: &mio::net::UdpSocket) -> bool {
+    pub fn resume_gro(&mut self, _socket: &UdpSocket) {}
+    pub fn try_disable_gro(&mut self, _socket: &UdpSocket) -> bool {
         true
     }
     pub fn watching(&self) -> bool {
@@ -1605,7 +1539,7 @@ impl RecvBatch {
         self.drained
     }
 
-    pub fn fill(&mut self, socket: &mio::net::UdpSocket) -> io::Result<usize> {
+    pub fn fill(&mut self, socket: &UdpSocket) -> io::Result<usize> {
         self.stats.syscalls += 1;
         self.drained = false;
         match socket.recv_from(&mut self.buf[..]) {
@@ -1650,7 +1584,7 @@ impl Sender {
     }
     pub fn submit(
         &mut self,
-        socket: &mio::net::UdpSocket,
+        socket: &UdpSocket,
         packets: &[Packet],
         _now: u64,
     ) -> Result<usize, SubmitError> {
@@ -1669,7 +1603,7 @@ impl Sender {
 /// One readiness report from [`Waiter::wait`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ready {
-    pub token: mio::Token,
+    pub token: Token,
     pub readable: bool,
     pub writable: bool,
 }
@@ -1687,30 +1621,19 @@ pub struct WaitStats {
     pub timeouts: u64,
 }
 
-/// True once `epoll_pwait2` turned out to be missing (kernel before 5.11) or
-/// filtered (old container seccomp profiles answer EPERM).
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-static PWAIT2_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Waits on a [`mio::Poll`] for readiness or a deadline with **one system
-/// call** and reports which tokens fired.
+/// Waits on a [`Poll`](crate::Poll) for readiness or a deadline with **one
+/// system call** and reports which tokens fired.
 ///
-/// `mio::Poll::poll` rounds waits up to a millisecond on Linux, and
+/// `Poll::poll` rounds waits up to a millisecond on Linux, and
 /// [`poll_deadline`](crate::poll_deadline) works around that with `ppoll`
 /// followed by a zero-timeout `epoll_wait` to collect the events. `Waiter`
-/// calls `epoll_pwait2` (nanosecond timeout, Linux 5.11+) on the poll's own
-/// descriptor instead, and falls back to `poll_deadline` where that call is
-/// missing or on other systems.
+/// calls `epoll_pwait2` (nanosecond timeout, Linux 5.11+) instead, and falls
+/// back to those two where that call is missing.
 ///
 /// Pair it with [`Engine::observe`](crate::Engine::observe) so the engine
 /// reads its socket only after the kernel reported it readable.
 pub struct Waiter {
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    raw: Vec<libc::epoll_event>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    raw_len: usize,
-    events: mio::Events,
-    use_events: bool,
+    events: Events,
     stats: WaitStats,
 }
 
@@ -1718,14 +1641,8 @@ impl Waiter {
     /// `capacity` is the most events one wait reports (further ones are
     /// reported by the next wait).
     pub fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
         Self {
-            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            raw: vec![libc::epoll_event { events: 0, u64: 0 }; capacity],
-            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            raw_len: 0,
-            events: mio::Events::with_capacity(capacity),
-            use_events: true,
+            events: Events::with_capacity(capacity),
             stats: WaitStats::default(),
         }
     }
@@ -1733,112 +1650,48 @@ impl Waiter {
     /// Blocks until a registered source is ready, a waker fires or
     /// `timeout` passes (`None` waits without limit). Returns the number of
     /// events; a signal interruption is reported as zero events.
+    ///
+    /// `poll` is a [`Poll`](crate::Poll), or another event loop's
+    /// ([`AsPoll`]).
     pub fn wait(
         &mut self,
-        poll: &mut mio::Poll,
+        poll: &mut (impl AsPoll + ?Sized),
         timeout: Option<std::time::Duration>,
     ) -> io::Result<usize> {
+        self.wait_on(poll.handle(), timeout)
+    }
+
+    fn wait_on(
+        &mut self,
+        poll: PollRef<'_>,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<usize> {
+        let (syscalls, result) = self.events.collect(poll, timeout);
         self.stats.waits += 1;
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        if !PWAIT2_MISSING.load(std::sync::atomic::Ordering::Relaxed) {
-            use std::os::fd::AsRawFd;
-            // `struct __kernel_timespec`: two 64-bit fields on every ABI,
-            // which is `libc::timespec` on 64-bit targets.
-            let ts = timeout.map(|d| libc::timespec {
-                tv_sec: d.as_secs().try_into().unwrap_or(libc::time_t::MAX),
-                tv_nsec: d.subsec_nanos().into(),
-            });
-            let ts_ptr = ts
-                .as_ref()
-                .map_or(std::ptr::null(), std::ptr::from_ref::<libc::timespec>);
-            self.stats.syscalls += 1;
-            // SAFETY: `raw` holds `raw.len()` writable events, `ts_ptr` is
-            // null or points at a live timespec, and no signal mask is passed.
-            let n = unsafe {
-                libc::syscall(
-                    libc::SYS_epoll_pwait2,
-                    poll.as_raw_fd(),
-                    self.raw.as_mut_ptr(),
-                    self.raw.len() as libc::c_int,
-                    ts_ptr,
-                    std::ptr::null::<libc::sigset_t>(),
-                    8usize,
-                )
-            };
-            if n >= 0 {
-                self.raw_len = n as usize;
-                self.use_events = false;
+        self.stats.syscalls += u64::from(syscalls);
+        match result {
+            Ok(()) => {
+                let n = self.events.len();
                 self.stats.timeouts += u64::from(n == 0);
-                return Ok(n as usize);
+                Ok(n)
             }
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::EINTR) => {
-                    self.raw_len = 0;
-                    self.use_events = false;
-                    return Ok(0);
-                }
-                Some(libc::ENOSYS | libc::EPERM) => {
-                    PWAIT2_MISSING.store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.stats.syscalls -= 1;
-                }
-                _ => return Err(err),
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(0),
+            Err(e) => Err(e),
         }
-        self.use_events = true;
-        let wait = timeout.unwrap_or(std::time::Duration::from_secs(3_600));
-        let sub_ms = cfg!(any(target_os = "linux", target_os = "android"))
-            && !wait.subsec_nanos().is_multiple_of(1_000_000);
-        self.stats.syscalls += 1;
-        match crate::poll_deadline(poll, &mut self.events, wait) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => self.events.clear(),
-            Err(e) => return Err(e),
-        }
-        let n = self.events.iter().count();
-        // ppoll, then a zero-timeout epoll_wait to collect the events.
-        self.stats.syscalls += u64::from(sub_ms && n != 0);
-        self.stats.timeouts += u64::from(n == 0);
-        Ok(n)
     }
 
     /// The events of the last [`wait`](Self::wait).
     pub fn iter(&self) -> impl Iterator<Item = Ready> + '_ {
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        let raw = {
-            let live = if self.use_events { 0 } else { self.raw_len };
-            self.raw[..live].iter().map(|ev| {
-                // mio registers every source with its token in the event's
-                // user data (checked by `waiter_reports_mio_tokens`).
-                let (bits, data) = (ev.events, ev.u64);
-                let readable = (libc::EPOLLIN
-                    | libc::EPOLLPRI
-                    | libc::EPOLLERR
-                    | libc::EPOLLHUP
-                    | libc::EPOLLRDHUP) as u32;
-                Ready {
-                    token: mio::Token(data as usize),
-                    readable: bits & readable != 0,
-                    writable: bits & libc::EPOLLOUT as u32 != 0,
-                }
-            })
-        };
-        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-        let raw = std::iter::empty();
-        let live = if self.use_events {
-            Some(self.events.iter())
-        } else {
-            None
-        };
-        raw.chain(live.into_iter().flatten().map(|ev| Ready {
-            token: ev.token(),
-            readable: ev.is_readable() || ev.is_error() || ev.is_read_closed(),
-            writable: ev.is_writable(),
-        }))
+        self.events.iter().map(|event| Ready {
+            token: event.token(),
+            readable: event.is_readable() || event.is_error() || event.is_read_closed(),
+            writable: event.is_writable(),
+        })
     }
 
     /// True when `token` is among the events of the last wait.
-    pub fn fired(&self, token: mio::Token) -> bool {
+    pub fn fired(&self, token: impl Into<usize>) -> bool {
+        let token = Token(token.into());
         self.iter().any(|r| r.token == token)
     }
 
@@ -2262,20 +2115,27 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn bound(addr: SocketAddr) -> UdpSocket {
+        let s = UdpSocket::bind(addr).unwrap();
+        s.set_nonblocking(true).unwrap();
+        s
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     mod linux_gso {
         use super::super::refusals::{GSO_RETRY_US, PLACES};
         use super::*;
         use std::time::Duration;
 
-        fn sink() -> (std::net::UdpSocket, SocketAddr) {
-            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        fn sink() -> (UdpSocket, SocketAddr) {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
             s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
             let a = s.local_addr().unwrap();
             (s, a)
         }
 
-        fn sender(gso: bool) -> (mio::net::UdpSocket, Box<Sender>) {
-            let sock = mio::net::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        fn sender(gso: bool) -> (UdpSocket, Box<Sender>) {
+            let sock = bound("127.0.0.1:0".parse().unwrap());
             let mut tx = Box::new(Sender::new());
             assert!(Sender::probe_gso(&sock), "kernel lacks UDP_SEGMENT");
             tx.set_gso(gso);
@@ -2283,7 +2143,7 @@ mod tests {
         }
 
         /// Reads `want.len()` datagrams and checks each one's exact bytes.
-        fn expect(rx: &std::net::UdpSocket, want: &[&Packet]) {
+        fn expect(rx: &UdpSocket, want: &[&Packet]) {
             let mut buf = [0u8; 65_536];
             for (k, p) in want.iter().enumerate() {
                 let n = rx.recv(&mut buf).unwrap_or_else(|e| panic!("datagram {k}: {e}"));
@@ -2295,7 +2155,7 @@ mod tests {
             rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         }
 
-        fn send_all(tx: &mut Sender, sock: &mio::net::UdpSocket, q: &[Packet]) {
+        fn send_all(tx: &mut Sender, sock: &UdpSocket, q: &[Packet]) {
             let mut off = 0;
             while off < q.len() {
                 off += tx.submit(sock, &q[off..], 0).expect("send");
@@ -2394,16 +2254,16 @@ mod tests {
         /// `SO_NO_CHECK` makes the kernel refuse `UDP_SEGMENT` with a real
         /// EINVAL while plain datagrams still go out, as they do where a
         /// route takes no trains.
-        fn no_checksum(sock: &mio::net::UdpSocket) {
+        fn no_checksum(sock: &UdpSocket) {
             set_no_check(sock, 1);
         }
 
         /// Undoes [`no_checksum`].
-        fn checksum(sock: &mio::net::UdpSocket) {
+        fn checksum(sock: &UdpSocket) {
             set_no_check(sock, 0);
         }
 
-        fn set_no_check(sock: &mio::net::UdpSocket, value: libc::c_int) {
+        fn set_no_check(sock: &UdpSocket, value: libc::c_int) {
             use std::os::fd::AsRawFd;
             // SAFETY: plain setsockopt with a live int.
             let rc = unsafe {
@@ -2420,8 +2280,8 @@ mod tests {
 
         /// A sink on its own loopback host address (refusals are
         /// remembered per host).
-        fn sink_on(host: usize) -> (std::net::UdpSocket, SocketAddr) {
-            let s = std::net::UdpSocket::bind(format!("127.0.1.{host}:0")).unwrap();
+        fn sink_on(host: usize) -> (UdpSocket, SocketAddr) {
+            let s = UdpSocket::bind(format!("127.0.1.{host}:0")).unwrap();
             s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
             let a = s.local_addr().unwrap();
             (s, a)
@@ -2448,7 +2308,7 @@ mod tests {
                 assert_eq!(tx.stats.syscalls, before + 1);
                 assert_eq!(tx.stats.gso_rejects, k as u64 + 1);
                 expect(rx, &q.iter().collect::<Vec<_>>());
-                let other = std::net::UdpSocket::bind((a.ip(), 0)).unwrap();
+                let other = UdpSocket::bind((a.ip(), 0)).unwrap();
                 other.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
                 let q2: Vec<Packet> = (0..3)
                     .map(|i| pkt(other.local_addr().unwrap(), 600, i))
@@ -2504,7 +2364,7 @@ mod tests {
         #[test]
         fn trains_go_off_for_all_only_when_the_machine_cannot_send_them() {
             // (One socket is all these hosts; nobody looks at what arrives.)
-            let everywhere = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            let everywhere = UdpSocket::bind("0.0.0.0:0").unwrap();
             let port = everywhere.local_addr().unwrap().port();
             let host = |k: usize| SocketAddr::from(([127, 1, (k >> 8) as u8, k as u8], port));
             for (errno, stops) in [
@@ -2540,30 +2400,15 @@ mod tests {
         /// The busy-poll option sets `SO_BUSY_POLL` and nothing else.
         #[test]
         fn busy_poll_option_leaves_interrupt_deferral_alone() {
-            use std::os::fd::AsRawFd;
-            let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let fd = sock.as_raw_fd();
-            let prefer = || {
-                let mut value: libc::c_int = -1;
-                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                // SAFETY: `value` and `len` are live and `len` is `value`'s size.
-                let rc = unsafe {
-                    libc::getsockopt(
-                        fd,
-                        libc::SOL_SOCKET,
-                        libc::SO_PREFER_BUSY_POLL,
-                        (&raw mut value).cast(),
-                        &raw mut len,
-                    )
-                };
-                (rc == 0).then_some(value)
-            };
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let prefer =
+                || udp::option(&sock, libc::SOL_SOCKET, libc::lab::SO_PREFER_BUSY_POLL).ok();
             let before = prefer();
-            if crate::batch::set_busy_poll(fd, 50).is_err() {
+            if crate::batch::set_busy_poll(&sock, 50).is_err() {
                 println!("skipped: SO_BUSY_POLL not permitted here");
                 return;
             }
-            assert_eq!(crate::batch::busy_poll(fd), 50);
+            assert_eq!(crate::batch::busy_poll(&sock), 50);
             assert_eq!(prefer(), before);
             assert!(before.is_none_or(|v| v == 0));
         }
@@ -2593,7 +2438,7 @@ mod tests {
             }
             assert_eq!(tx.stats.packets, 0);
             // A healthy destination on a host that failed before: a train.
-            let rx = std::net::UdpSocket::bind("127.0.2.1:0").unwrap();
+            let rx = UdpSocket::bind("127.0.2.1:0").unwrap();
             rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
             let q: Vec<Packet> = (0..5).map(|i| pkt(rx.local_addr().unwrap(), 700, i)).collect();
             assert_eq!(tx.submit(&sock, &q, 0).unwrap(), 5);
@@ -2610,14 +2455,14 @@ mod tests {
 
         type Datagram = (SocketAddr, Vec<u8>);
 
-        fn socket(ip: &str) -> (mio::net::UdpSocket, SocketAddr) {
-            let s = mio::net::UdpSocket::bind(format!("{ip}:0").parse().unwrap()).unwrap();
-            force_buffer_sizes(s.as_raw_fd(), 16 << 20, true);
+        fn socket(ip: &str) -> (UdpSocket, SocketAddr) {
+            let s = bound(format!("{ip}:0").parse().unwrap());
+            force_buffer_sizes(&s, 16 << 20, true);
             let a = s.local_addr().unwrap();
             (s, a)
         }
 
-        fn gro_socket(ip: &str) -> (mio::net::UdpSocket, SocketAddr, Box<RecvBatch>) {
+        fn gro_socket(ip: &str) -> (UdpSocket, SocketAddr, Box<RecvBatch>) {
             let (s, a) = socket(ip);
             let mut rx = Box::new(RecvBatch::new());
             assert!(rx.enable_gro(&s), "kernel lacks UDP_GRO");
@@ -2625,7 +2470,7 @@ mod tests {
             (s, a, rx)
         }
 
-        fn opt(s: &mio::net::UdpSocket, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
+        fn opt(s: &UdpSocket, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
             // SAFETY: plain setsockopt with a live int.
             let rc = unsafe {
                 libc::setsockopt(s.as_raw_fd(), level, name, (&raw const value).cast(), 4)
@@ -2636,7 +2481,7 @@ mod tests {
         /// Sends `count` datagrams of `seg` bytes, the last one of `last`,
         /// as one GSO train (or as a plain datagram when there is one), and
         /// returns them.
-        fn train(from: &mio::net::UdpSocket, to: SocketAddr, count: usize, seg: usize, last: usize, tag: u8) -> Vec<Datagram> {
+        fn train(from: &UdpSocket, to: SocketAddr, count: usize, seg: usize, last: usize, tag: u8) -> Vec<Datagram> {
             let len = (count - 1) * seg + last;
             let bytes: Vec<u8> = (0..len).map(|i| tag.wrapping_add((i % 251) as u8)).collect();
             opt(from, libc::SOL_UDP, libc::UDP_SEGMENT, if count > 1 { seg as i32 } else { 0 });
@@ -2651,7 +2496,7 @@ mod tests {
 
         /// Reads until `n` datagrams arrived (delivery on loopback may lag
         /// behind the send) and the queue is empty.
-        fn read(rx: &mut RecvBatch, s: &mio::net::UdpSocket, n: usize) -> Vec<Datagram> {
+        fn read(rx: &mut RecvBatch, s: &UdpSocket, n: usize) -> Vec<Datagram> {
             let mut got = Vec::new();
             let t0 = std::time::Instant::now();
             while got.len() < n || !rx.drained() {
@@ -2671,7 +2516,7 @@ mod tests {
         }
 
         /// `UDP_GRO` as the kernel has it.
-        fn option(s: &mio::net::UdpSocket) -> bool {
+        fn option(s: &UdpSocket) -> bool {
             let mut value: libc::c_int = 0;
             let mut len = 4;
             // SAFETY: a live `c_int` and a length that is its size.
@@ -2689,7 +2534,7 @@ mod tests {
         }
 
         /// Waits until GRO, on its way, is in force.
-        fn in_force(s: &mio::net::UdpSocket, rx: &mut RecvBatch) {
+        fn in_force(s: &UdpSocket, rx: &mut RecvBatch) {
             let t0 = std::time::Instant::now();
             while !option(s) {
                 assert!(t0.elapsed().as_secs() < 5);
@@ -2701,7 +2546,7 @@ mod tests {
 
         /// Blocks until something is queued, so that what was sent before
         /// (by this thread) can be read in one call.
-        fn settle(s: &mio::net::UdpSocket, bytes: usize) {
+        fn settle(s: &UdpSocket, bytes: usize) {
             let t0 = std::time::Instant::now();
             loop {
                 let mut mem = [0u32; 9];
@@ -2857,7 +2702,7 @@ mod tests {
             };
             assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
             assert!(!rx.drained());
-            let p = mio::net::UdpSocket::bind(pa).unwrap();
+            let p = bound(pa);
             let want = train(&p, a, 48, 1200, 1200, 2);
             check(read(&mut rx, &s, 48), want);
         }
@@ -2884,7 +2729,7 @@ mod tests {
             let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
             a.set_nonblocking(true).unwrap();
             // SAFETY: an owned descriptor, given up by `a`.
-            let s = unsafe { mio::net::UdpSocket::from_raw_fd(a.into_raw_fd()) };
+            let s = unsafe { UdpSocket::from_raw_fd(a.into_raw_fd()) };
             let mut rx = Box::new(RecvBatch::new());
             assert!(!rx.watch_gro(&s));
             assert!(!rx.watching());
@@ -3044,10 +2889,10 @@ mod tests {
             let (p, pa) = socket("127.0.0.1");
             let mut host = pa;
             host.set_ip("127.0.0.2".parse().unwrap());
-            let q = mio::net::UdpSocket::bind(host).unwrap();
+            let q = bound(host);
             let mut rx = Box::new(RecvBatch::new());
             assert!(rx.watch_gro(&s));
-            let turn = |rx: &mut RecvBatch, order: [&mio::net::UdpSocket; 2]| {
+            let turn = |rx: &mut RecvBatch, order: [&UdpSocket; 2]| {
                 let want: Vec<_> = (0..40).flat_map(|i| train(order[i % 2], a, 1, 90, 90, 1)).collect();
                 settle(&s, bytes(&want));
                 check(read(rx, &s, 40), want);
@@ -3080,7 +2925,7 @@ mod tests {
                 }
                 (s, a, rx)
             };
-            let until_on = |rx: &mut RecvBatch, s: &mio::net::UdpSocket| {
+            let until_on = |rx: &mut RecvBatch, s: &UdpSocket| {
                 let t0 = std::time::Instant::now();
                 while !rx.gro() {
                     assert!(t0.elapsed().as_secs() < 5);
@@ -3119,19 +2964,19 @@ mod tests {
                 }
                 drop(s);
                 drop(rx);
-                drop(std::net::UdpSocket::bind(a).expect("the port is free"));
+                drop(UdpSocket::bind(a).expect("the port is free"));
             }
         }
 
         /// A batch that is not read learns that its slots are ready.
         #[test]
         fn the_switch_wakes_an_idle_receiver() {
-            let mut poll = mio::Poll::new().unwrap();
-            let waker = std::sync::Arc::new(mio::Waker::new(poll.registry(), mio::Token(1)).unwrap());
+            let mut poll = crate::Poll::new().unwrap();
+            let waker = std::sync::Arc::new(crate::Waker::new(poll.registry(), crate::Token(1)).unwrap());
             let (s, _) = socket("127.0.0.1");
             let mut rx = Box::new(RecvBatch::new());
             assert!(rx.watch_gro(&s) && rx.enable_gro_soon(&s, Some(&waker.into())));
-            let mut events = mio::Events::with_capacity(4);
+            let mut events = crate::Events::with_capacity(4);
             poll.poll(&mut events, Some(std::time::Duration::from_secs(5))).unwrap();
             assert!(!events.is_empty());
             rx.advance(&s);
@@ -3190,11 +3035,11 @@ mod tests {
         fn resident(rx: &RecvBatch) -> usize {
             let (base, len) = rx.slots();
             // SAFETY: sysconf reads a constant.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let page = unsafe { libc::lab::sysconf(libc::lab::_SC_PAGESIZE) } as usize;
             let mut map = vec![0u8; len.div_ceil(page)];
             // SAFETY: `base` is the page-aligned start of a live mapping of
             // `len` bytes and `map` has a byte for each of its pages.
-            let rc = unsafe { libc::mincore(base.cast_mut().cast(), len, map.as_mut_ptr().cast()) };
+            let rc = unsafe { libc::lab::mincore(base.cast_mut().cast(), len, map.as_mut_ptr().cast()) };
             assert_eq!(rc, 0, "{}", io::Error::last_os_error());
             map.iter().filter(|&&b| b & 1 != 0).count() * page
         }
@@ -3206,7 +3051,7 @@ mod tests {
             let (s, a, mut rx) = gro_socket("127.0.0.1");
             let (p, _) = socket("127.0.0.1");
             // SAFETY: sysconf reads a constant.
-            if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+            if unsafe { libc::lab::sysconf(libc::lab::_SC_PAGESIZE) } != 4096 {
                 println!("skipped: written for 4 KiB pages");
                 return;
             }
@@ -3291,12 +3136,12 @@ mod tests {
         #[test]
         fn an_idle_engine_does_not_keep_the_memory_of_a_burst() {
             // SAFETY: sysconf reads a constant.
-            if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+            if unsafe { libc::lab::sysconf(libc::lab::_SC_PAGESIZE) } != 4096 {
                 println!("skipped: written for 4 KiB pages");
                 return;
             }
             use std::time::Duration;
-            let poll = mio::Poll::new().unwrap();
+            let poll = crate::Poll::new().unwrap();
             let cfg = crate::EngineConfig {
                 gro: crate::UdpGro::On,
                 // A ring-backed engine receives without trains.
@@ -3304,7 +3149,7 @@ mod tests {
                 ..crate::EngineConfig::default()
             };
             let any = "127.0.0.1:0".parse().unwrap();
-            let mut e = crate::Engine::bind_with(poll.registry(), mio::Token(0), any, &cfg).unwrap();
+            let mut e = crate::Engine::bind_with(poll.registry(), crate::Token(0), any, &cfg).unwrap();
             let (p, _) = socket("127.0.0.1");
             // Fewer datagrams than one pass reads.
             let want: Vec<_> = (0..42)

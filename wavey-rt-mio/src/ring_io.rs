@@ -13,6 +13,7 @@
 //!   for the next datagram, wake or deadline ([`Engine::turn`]).
 
 use super::*;
+use crate::os::libc;
 use crate::uring::{self, Event, Ring, SockId};
 use batch::refusals::{Refusals, GSO_RETRY_US};
 
@@ -983,7 +984,7 @@ impl Engine {
                 } else {
                     Interest::READABLE
                 };
-                registry.reregister(&mut self.sock, self.token, interest)?;
+                registry.reregister(&self.sock, self.token, interest)?;
             }
         }
         Ok(())

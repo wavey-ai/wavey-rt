@@ -4,7 +4,6 @@
 //! Nothing here asserts a tight time: deadlines are tens of seconds and
 //! only decide when a stalled run is declared failed.
 
-use mio::{Events, Poll, Token};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +14,8 @@ use wavey_rt::{
     FecMode, FrameReassembler, Priority, ReassembledObject, Runtime, RuntimeConfig, SessionConfig,
     SessionCrypto,
 };
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::os::udp::{self, Buffer};
+use wavey_rt_mio::{Engine, Events, Poll, Token};
 
 const GENEROUS: Duration = Duration::from_secs(40);
 
@@ -363,15 +363,8 @@ fn a_broadcast_buffer_can_be_used_again() {
 
 /// A sink that notes when the first datagram of each frame arrived.
 fn frame_sink(frames: usize) -> (SocketAddr, Arc<Vec<AtomicU64>>, Arc<AtomicBool>, thread::JoinHandle<()>, Instant) {
-    let sock = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )
-    .unwrap();
-    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
-    sock.bind(&local().into()).unwrap();
-    let sock: UdpSocket = sock.into();
+    let sock = UdpSocket::bind(local()).unwrap();
+    let _ = udp::set_buffer_size(&sock, Buffer::Receive, 8 * 1024 * 1024);
     sock.set_read_timeout(Some(Duration::from_millis(20)))
         .unwrap();
     let addr = sock.local_addr().unwrap();
@@ -448,33 +441,20 @@ impl ViewerSink {
 /// Past `net.core.rmem_max`, where the kernel lets us (CAP_NET_ADMIN): the
 /// sink then loses little or nothing of a broadcast's burst.
 #[cfg(target_os = "linux")]
-fn force_receive_buffer(sock: &socket2::Socket) {
-    use std::os::fd::AsRawFd;
-    extern "C" {
-        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
-    }
-    let bytes: i32 = 64 * 1024 * 1024;
-    // SAFETY: `bytes` is a live `int` of the length passed, and the
-    // descriptor is open. SOL_SOCKET = 1, SO_RCVBUFFORCE = 33.
-    let _ = unsafe { setsockopt(sock.as_raw_fd(), 1, 33, &bytes, 4) };
+fn force_receive_buffer(sock: &UdpSocket) {
+    use wavey_rt_mio::os::libc::{SOL_SOCKET, SO_RCVBUFFORCE};
+    let _ = udp::set_option(sock, SOL_SOCKET, SO_RCVBUFFORCE, 64 * 1024 * 1024);
 }
 
 #[cfg(not(target_os = "linux"))]
-fn force_receive_buffer(_sock: &socket2::Socket) {}
+fn force_receive_buffer(_sock: &UdpSocket) {}
 
 /// A sink for many viewers. The viewer is the `peer_conn_id` of its
 /// session, counted from 1.
 fn viewer_sink(frames: usize, viewers: usize, note: Note) -> ViewerSink {
-    let sock = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )
-    .unwrap();
-    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+    let sock = UdpSocket::bind(local()).unwrap();
+    let _ = udp::set_buffer_size(&sock, Buffer::Receive, 8 * 1024 * 1024);
     force_receive_buffer(&sock);
-    sock.bind(&local().into()).unwrap();
-    let sock: UdpSocket = sock.into();
     sock.set_read_timeout(Some(Duration::from_millis(20)))
         .unwrap();
     let addr = sock.local_addr().unwrap();

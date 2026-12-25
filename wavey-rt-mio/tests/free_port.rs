@@ -3,24 +3,23 @@
 //! same user holds, and the two then share its datagrams.
 #![cfg(unix)]
 
-use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashSet;
-use std::net::SocketAddr;
-use wavey_rt_mio::{Engine, EngineConfig, ShardGroup};
+use std::net::{SocketAddr, UdpSocket};
+use wavey_rt_mio::os::udp;
+use wavey_rt_mio::{Engine, EngineConfig, Poll, ShardGroup, Token};
 
 fn any() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
 /// Strangers' sockets on ports of their own, open to sharing.
-fn strangers(n: usize) -> (Vec<Socket>, HashSet<u16>) {
+fn strangers(n: usize) -> (Vec<UdpSocket>, HashSet<u16>) {
     let mut sockets = Vec::new();
     let mut ports = HashSet::new();
     while sockets.len() < n {
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        s.bind(&any().into()).unwrap();
-        s.set_reuse_port(true).unwrap();
-        assert!(ports.insert(s.local_addr().unwrap().as_socket().unwrap().port()));
+        let s = UdpSocket::bind(any()).unwrap();
+        udp::share_port(&s).unwrap();
+        assert!(ports.insert(s.local_addr().unwrap().port()));
         sockets.push(s);
     }
     (sockets, ports)
@@ -49,12 +48,12 @@ fn an_engine_that_allows_sharing_gets_a_port_of_its_own_on_port_0() {
     let (_held, ports) = strangers(HELD);
     let mut shared = 0;
     for _ in 0..BINDS {
-        let poll = mio::Poll::new().unwrap();
-        let engine = Engine::bind(poll.registry(), mio::Token(0), any(), true).unwrap();
+        let poll = Poll::new().unwrap();
+        let engine = Engine::bind(poll.registry(), Token(0), any(), true).unwrap();
         let addr = engine.local_addr();
         shared += usize::from(ports.contains(&addr.port()));
         // The option is on afterwards: a second engine may join by number.
-        let second = Engine::bind(poll.registry(), mio::Token(1), addr, true).unwrap();
+        let second = Engine::bind(poll.registry(), Token(1), addr, true).unwrap();
         assert_eq!(second.local_addr(), addr);
     }
     assert_eq!(shared, 0, "of {BINDS} engines shared a stranger's port");

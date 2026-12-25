@@ -88,12 +88,13 @@ pub use wavey_rt_core::{
 pub use wavey_rt_mio::{
     poll_deadline, AdmissionLimits, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
 };
+/// What [`Engine::bind`] and [`poll_deadline`] take.
+pub use wavey_rt_mio::{Event, Events, Interest, Poll, Registry, Token, Waker};
 
 use budget::{Budget, MAX_BROADCASTS, MAX_QUEUED_BYTES};
 use client::CloseGate;
 use lent::Lent;
 use mailbox::{answer, Asked, Asker, Mailbox, Refused};
-use mio::{Poll, Token, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;

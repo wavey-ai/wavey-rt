@@ -54,11 +54,10 @@
 //! producer can clear the flag and write the waker just as the thread's
 //! second look finds the item. The next poll then returns immediately once.
 
-use mio::Waker;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TrySendError;
 use std::sync::Arc;
-use wavey_rt_mio::queue;
+use wavey_rt_mio::{queue, Waker};
 
 /// Keeps a value on cache lines of its own (two lines: adjacent-line
 /// prefetchers pull the neighbour in as well).
@@ -149,7 +148,7 @@ impl WakeGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mio::{Events, Poll, Token};
+    use wavey_rt_mio::{Events, Poll, Token};
     use std::sync::mpsc::TrySendError;
     use std::time::{Duration, Instant};
 

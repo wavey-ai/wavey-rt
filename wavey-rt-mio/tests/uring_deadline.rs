@@ -7,6 +7,7 @@
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
+use wavey_rt_mio::os::libc::lab as libc;
 use wavey_rt_mio::uring::{self, Config, Event, Ring, SockId};
 
 const DGRAM: usize = 1200;

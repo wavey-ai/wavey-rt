@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use wavey_rt::{ClientConfig, Listener, MediaLane, Priority, Runtime, Sender, SessionConfig};
+use wavey_rt_mio::os::udp::{self, Buffer};
 
 fn arg(name: &str, default: u64) -> u64 {
     let key = format!("{name}=");
@@ -46,18 +47,13 @@ fn pct(v: &mut [u64], p: f64) -> u64 {
 /// later one, or of a tail repair some 80 ms on: before believing a time,
 /// check that `sink_datagrams` equals `engine_sent` in the output.
 #[cfg(target_os = "linux")]
-fn force_rcvbuf(sock: &socket2::Socket, bytes: i32) {
-    use std::os::fd::AsRawFd;
-    extern "C" {
-        fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
-    }
-    // SAFETY: `val` points at an i32 that outlives the call and `len` is
-    // its size; the descriptor is open. SOL_SOCKET = 1, SO_RCVBUFFORCE = 33.
-    let _ = unsafe { setsockopt(sock.as_raw_fd(), 1, 33, &bytes, 4) };
+fn force_rcvbuf(sock: &UdpSocket, bytes: i32) {
+    use wavey_rt_mio::os::libc::{SOL_SOCKET, SO_RCVBUFFORCE};
+    let _ = udp::set_option(sock, SOL_SOCKET, SO_RCVBUFFORCE, bytes);
 }
 
 #[cfg(not(target_os = "linux"))]
-fn force_rcvbuf(_sock: &socket2::Socket, _bytes: i32) {}
+fn force_rcvbuf(_sock: &UdpSocket, _bytes: i32) {}
 
 /// A loopback socket with a large receive buffer and a thread that spins
 /// on it, recording when the first datagram of each `(conn, frame)` arrived
@@ -73,17 +69,9 @@ struct Sink {
 
 impl Sink {
     fn start(epoch: Instant, conns: usize, frames: usize) -> Self {
-        let sock = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .unwrap();
-        let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = udp::set_buffer_size(&sock, Buffer::Receive, 8 * 1024 * 1024);
         force_rcvbuf(&sock, 512 * 1024 * 1024);
-        sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
-            .unwrap();
-        let sock: UdpSocket = sock.into();
         sock.set_nonblocking(true).unwrap();
         let addr = sock.local_addr().unwrap();
         let first: Arc<Vec<AtomicU64>> =
@@ -444,9 +432,8 @@ fn run_reasm() {
 /// Time spent inside `MeshRelay::step` forwarding one origin to several
 /// edges, everything driven from this thread over loopback.
 fn run_relay() {
-    use mio::{Events, Poll, Token};
     use wavey_rt::mesh::MeshRelay;
-    use wavey_rt_mio::Engine;
+    use wavey_rt_mio::{Engine, Events, Poll, Token};
     let edges_n = arg("edges", 4) as usize;
     let frames = arg("frames", 200) as u32;
     let len = arg("len", 60_000) as usize;
