@@ -20,13 +20,14 @@
 //!                         has to be the same as with them
 //!            seed=N       other losses (thin grid only)
 //!            feedback=on-change  the receiver reports on change only
+//!            repairs=frame-end   the repairs of a frame behind it (`RepairTiming`); /spread: at the sender only
 //!            link=N       a link of N Mbit/s on the way to the receiver (thin grid only)
 //! ```
 
 #[path = "../tests/support/wiresim.rs"]
 mod wiresim;
 
-use wavey_rt_core::{DeliveryMode, FecMode, FeedbackMode, SessionLimits};
+use wavey_rt_core::{DeliveryMode, FecMode, FeedbackMode, RepairTiming, SessionLimits};
 use wiresim::{no_limits, simulate, Drain, Pace, SimCase};
 
 struct Sel {
@@ -90,6 +91,13 @@ fn main() {
     } else {
         FeedbackMode::Steady
     };
+    let repair_timing = match args.iter().find_map(|a| a.strip_prefix("repairs=")) {
+        Some("frame-end") => [RepairTiming::FrameEnd; 2],
+        Some("frame-end/spread") => [RepairTiming::FrameEnd, RepairTiming::Spread],
+        Some("spread/frame-end") => [RepairTiming::Spread, RepairTiming::FrameEnd],
+        None | Some("spread") => [RepairTiming::Spread; 2],
+        Some(r) => panic!("repairs={r}"),
+    };
     // Another draw of the losses (thin grid).
     let seed: u64 = args.iter().find_map(|a| a.strip_prefix("seed=")?.parse().ok()).unwrap_or(0);
     let link_mbps: f64 = args.iter().find_map(|a| a.strip_prefix("link=")?.parse().ok()).unwrap_or(0.0);
@@ -116,6 +124,7 @@ fn main() {
                                         drain,
                                         limits,
                                         feedback,
+                                        repair_timing,
                                         ..SimCase::new(rtt, latency, loss, rate)
                                     };
                                     let Ok(o) = std::panic::catch_unwind(|| {
@@ -160,6 +169,7 @@ fn main() {
                                             link_mbps,
                                             drain,
                                             feedback,
+                                            repair_timing,
                                             ..SimCase::new(rtt, latency.max(6), loss, rate)
                                         };
                                         let Ok(o) = std::panic::catch_unwind(|| simulate(&c, 0x7417_FEED ^ n ^ (seed << 32))) else {
@@ -258,6 +268,7 @@ fn main() {
                                                 drain,
                                                 limits,
                                                 feedback,
+                                                repair_timing,
                                                 ..SimCase::new(rtt, latency, loss, rate)
                                             };
                                             let Ok(o) = std::panic::catch_unwind(|| {
@@ -304,6 +315,7 @@ fn main() {
                                         drain,
                                         limits,
                                         feedback,
+                                        repair_timing,
                                         ..SimCase::new(rtt, latency, loss, rate)
                                     };
                                     let Ok(o) = std::panic::catch_unwind(|| {

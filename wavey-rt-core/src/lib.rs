@@ -27,7 +27,7 @@ pub use fec::{FecDecoder, SourceMeta};
 pub use path::{PathManager, PathPolicy};
 pub use payload::SharedPayload;
 pub use session::{
-    Arrival, DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, OptimizeFor, SendError, Session,
-    SessionConfig, SessionLimits, SessionStats,
+    Arrival, DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, OptimizeFor, RepairTiming,
+    SendError, Session, SessionConfig, SessionLimits, SessionStats,
 };
 pub use wire::{Priority, DEFAULT_MTU_PAYLOAD};

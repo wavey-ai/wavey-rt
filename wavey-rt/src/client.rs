@@ -96,7 +96,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{
-    FecMode, FeedbackMode, OptimizeFor, Priority, SessionConfig, SessionLimits, SessionStats,
+    FecMode, FeedbackMode, OptimizeFor, Priority, RepairTiming, SessionConfig, SessionLimits, SessionStats,
     SharedPayload,
 };
 use wavey_rt_mio::{
@@ -138,6 +138,11 @@ pub struct ClientConfig {
     /// [`FeedbackMode::Steady`]). [`FeedbackMode::OnChange`] saves a sender
     /// that serves many receivers much of its work.
     pub feedback: FeedbackMode,
+    /// Where a [`Sender`] puts the repairs of a frame, and how soon a
+    /// [`Receiver`] asks for what they did not mend (default
+    /// [`RepairTiming::Spread`]). With [`RepairTiming::FrameEnd`] more frames
+    /// are whole when their last packet is in. Best set at both ends.
+    pub repair_timing: RepairTiming,
     /// Optional `SO_REUSEPORT` flag for [`Listener::bind`].
     pub reuse_port: bool,
     /// Most completed frames a [`Receiver`] holds for the application
@@ -227,6 +232,7 @@ impl ClientConfig {
             reassembly_reserve_bytes: FrameReassembler::DEFAULT_RESERVE,
             session_limits: SessionLimits::default(),
             feedback: FeedbackMode::default(),
+            repair_timing: RepairTiming::default(),
             reuse_port: false,
             max_queued_frames: 1_024,
             max_queued_bytes: 64 * 1024 * 1024,
@@ -290,6 +296,12 @@ impl ClientConfig {
         self
     }
 
+    /// Sets where the repairs of a frame go.
+    pub fn with_repair_timing(mut self, timing: RepairTiming) -> Self {
+        self.repair_timing = timing;
+        self
+    }
+
     /// Enables or disables `SO_REUSEPORT` on [`Listener::bind`].
     pub fn with_reuse_port(mut self, reuse_port: bool) -> Self {
         self.reuse_port = reuse_port;
@@ -340,6 +352,7 @@ impl ClientConfig {
         }
         cfg.limits = self.session_limits;
         cfg.feedback = self.feedback;
+        cfg.repair_timing = self.repair_timing;
         cfg
     }
 }

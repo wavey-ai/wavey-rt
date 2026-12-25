@@ -409,6 +409,28 @@ impl HoleTab {
         self.index(key, &h);
     }
 
+    /// Moves the first NAK of the newest holes, up to one that has had its
+    /// own, to `at_us`: to an earlier time, or also to a later one, but no
+    /// more than `later_us` after the hole was found. Returns whether any
+    /// moved.
+    pub fn first_naks_at(&mut self, at_us: u64, later_us: u64) -> bool {
+        let mut moved = false;
+        let mut i = self.v.len();
+        while i > 0 && self.v[i - 1].1.naks_sent == 0 {
+            i -= 1;
+            let (key, h) = &mut self.v[i];
+            let at = at_us.min(h.last_nak_us.max(h.detected_us + later_us));
+            if h.last_nak_us != at {
+                h.last_nak_us = at;
+                let (key, h) = (*key, *h);
+                self.index(key, &h);
+                moved = true;
+            }
+        }
+        self.drop_stale();
+        moved
+    }
+
     /// Returns the list from [`take_due`](Self::take_due); holes from
     /// `unsent` on were not NAKed and stay due.
     pub fn finish_due(&mut self, cand: Vec<(u64, usize)>, unsent: usize) {

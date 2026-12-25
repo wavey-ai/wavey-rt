@@ -1,0 +1,284 @@
+//! Where the repairs of a frame go ([`RepairTiming`]) and how soon the
+//! receiver asks for what they did not mend.
+
+#[path = "support/wiresim.rs"]
+#[allow(dead_code)]
+mod wiresim;
+
+use wavey_rt_core::session::MAX_DATAGRAM_LEN;
+use wavey_rt_core::wire::{
+    CommonHeader, Feedback, FeedbackView, PacketType, RepairHeader, COMMON_HDR_LEN,
+};
+use wavey_rt_core::{DeliveryMode, Priority, RepairTiming, Session, SessionConfig};
+use wiresim::{simulate, SimCase, SimOutcome};
+
+use RepairTiming::{FrameEnd, Spread};
+
+const PAYLOAD: usize = 1_000;
+
+fn session(repair_timing: RepairTiming) -> Session {
+    let mut s = Session::new(SessionConfig {
+        max_bw_bps: 0,
+        fec_window: 48,
+        repair_timing,
+        ..SessionConfig::mesh_video(200_000)
+    });
+    s.seed_rtt_us(90_000);
+    s
+}
+
+/// Tells `tx` that its peer lost this many packets of a million.
+fn report_loss(tx: &mut Session, loss_ppm: u32) {
+    let fb = Feedback {
+        ack_seq: 0,
+        echo_ts_us: u32::MAX,
+        echo_delay_us: 0,
+        sack_bits: 0,
+        loss_ppm,
+        burst_fp8: 256,
+        avail_slots: 1_000,
+        naks: Vec::new(),
+    };
+    let mut d = vec![0u8; 256];
+    let n = fb.encode(&mut d[COMMON_HDR_LEN..]).unwrap();
+    let hdr = CommonHeader {
+        pkt_type: PacketType::Feedback,
+        flags: 0,
+        path_id: 0,
+        payload_len: n as u16,
+        conn_id: 1,
+        seq: 1,
+        timestamp_us: 0,
+    };
+    hdr.encode(&mut d).unwrap();
+    assert!(tx.on_datagram(0, &mut d[..COMMON_HDR_LEN + n]));
+}
+
+fn sent(s: &mut Session, now: u64) -> Vec<Vec<u8>> {
+    let mut buf = [0; MAX_DATAGRAM_LEN];
+    std::iter::from_fn(|| s.poll_transmit(now, &mut buf).map(|(_, n)| buf[..n].to_vec())).collect()
+}
+
+/// The datagrams of frame `id`, `packets` long.
+fn frame(tx: &mut Session, now: u64, id: u32, packets: usize) -> Vec<Vec<u8>> {
+    tx.send_frame(now, id, Priority::Ref, &vec![id as u8; PAYLOAD * packets]);
+    sent(tx, now)
+}
+
+fn is_repair(d: &[u8]) -> bool {
+    CommonHeader::decode(d).unwrap().pkt_type == PacketType::CodedRepair
+}
+
+/// The NAK ranges `rx` sends from `now` to `until`, with the times they left.
+fn asked(rx: &mut Session, mut now: u64, until: u64) -> Vec<(u64, (u32, u32))> {
+    let mut out = Vec::new();
+    while now < until {
+        rx.on_timer(now);
+        for d in sent(rx, now) {
+            if CommonHeader::decode(&d).unwrap().pkt_type == PacketType::Feedback {
+                let naks = FeedbackView::decode(&d[COMMON_HDR_LEN..]).unwrap();
+                out.extend(naks.naks().map(|r| (now, r)));
+            }
+        }
+        now = rx.next_timeout_us(now).map_or(until, |t| t.max(now + 1));
+    }
+    out
+}
+
+/// A sender that knows of 10% loss, and a receiver that has the first frame.
+fn pair(timing: RepairTiming, packets: usize) -> (Session, Session) {
+    let mut max_payload = session(timing);
+    report_loss(&mut max_payload, 100_000);
+    let (mut tx, mut rx) = (max_payload, session(timing));
+    for mut d in frame(&mut tx, 0, 0, packets) {
+        assert!(rx.on_datagram(0, &mut d));
+    }
+    while rx.recv_packet_with(0, |_, _| ()).is_some() {}
+    (tx, rx)
+}
+
+#[test]
+fn spread_is_the_default() {
+    for cfg in [
+        SessionConfig::default(),
+        SessionConfig::mesh_video(80_000),
+        SessionConfig::mesh_audio(80_000),
+        SessionConfig::broadcast_video(80_000),
+    ] {
+        assert_eq!(cfg.repair_timing, Spread);
+    }
+}
+
+#[test]
+fn the_repairs_leave_behind_the_frame_and_are_as_many() {
+    for bytes in [2, 3, 10, 16, 31, 36, 60, 150] {
+        let packets = (PAYLOAD * bytes).div_ceil(1_316);
+        let mut count = [0; 2];
+        for (timing, n) in [Spread, FrameEnd].into_iter().zip(&mut count) {
+            let mut tx = session(timing);
+            report_loss(&mut tx, 100_000);
+            for id in 0..50 {
+                let out = frame(&mut tx, 1_000 * u64::from(id), id, bytes);
+                let sources = out.iter().filter(|d| !is_repair(d)).count();
+                assert_eq!(sources, packets);
+                let repairs = out.len() - sources;
+                *n += repairs;
+                // A window of 48 packets: of longer frames the last 24.
+                let held = if packets <= 48 { packets } else { 24 };
+                let before = out[..out.len() - repairs].iter().rev().take(held);
+                if timing == FrameEnd && packets <= 48 {
+                    assert!(out[sources..].iter().all(|d| is_repair(d)));
+                } else if timing == FrameEnd {
+                    let last = out.iter().rposition(|d| !is_repair(d)).unwrap();
+                    assert!(out[last + 1 - held..=last].iter().all(|d| !is_repair(d)));
+                    assert!(before.count() == held && out.len() - 1 - last > 5);
+                }
+                // Every one behind the frame covers its end.
+                for d in out.iter().rev().take_while(|d| is_repair(d)) {
+                    let h = CommonHeader::decode(d).unwrap();
+                    let r = RepairHeader::decode_with_common(h, d).unwrap();
+                    let end = r.win_base + u32::from(r.win_len);
+                    assert_eq!(end, (id + 1) * packets as u32);
+                }
+            }
+        }
+        let [spread, frame_end] = count;
+        assert!(frame_end <= spread + 1, "{packets} packets: {count:?}");
+        assert!(frame_end * 20 >= spread * 19, "{packets} packets: {count:?}");
+    }
+}
+
+#[test]
+fn as_many_losses_as_repairs_are_mended_wherever_they_are() {
+    for start in 0..13 {
+        let (mut tx, mut rx) = pair(FrameEnd, 16);
+        let out = frame(&mut tx, 41_667, 1, 16);
+        let sources = out.iter().filter(|d| !is_repair(d)).count();
+        let repairs = out.len() - sources;
+        assert_eq!((sources, repairs), (13, 4));
+        for (i, mut d) in out.into_iter().enumerate() {
+            // Four in a row, or, from place 10 on, repairs among them.
+            if !(start..start + repairs).contains(&i) {
+                assert!(rx.on_datagram(50_000, &mut d));
+            }
+        }
+        let mut got = 0;
+        while rx.recv_packet_with(50_000, |_, _| ()).is_some() {
+            got += 1;
+        }
+        assert_eq!(got, sources, "lost from {start}");
+    }
+}
+
+#[test]
+fn the_receiver_asks_once_the_repairs_have_stopped_coming() {
+    for (timing, soonest, latest) in [(FrameEnd, 1_000, 1_000), (Spread, 4_000, 12_000)] {
+        let (mut tx, mut rx) = pair(timing, 16);
+        let out = frame(&mut tx, 41_667, 1, 16);
+        let first = 13;
+        // Three packets, and all repairs but the last: it cannot mend them.
+        let mut lost = Vec::new();
+        let last = out.len() - 1;
+        for (i, mut d) in out.into_iter().enumerate() {
+            let h = CommonHeader::decode(&d).unwrap();
+            let gone = match h.pkt_type {
+                PacketType::SourceData => [3, 11, 12].contains(&(h.seq - first)),
+                _ => i != last,
+            };
+            if gone {
+                lost.extend((h.pkt_type == PacketType::SourceData).then_some(h.seq));
+            } else {
+                assert!(rx.on_datagram(50_000, &mut d));
+            }
+        }
+        let asked = asked(&mut rx, 50_000, 80_000);
+        let mut seqs: Vec<u32> = asked.iter().flat_map(|a| a.1 .0..=a.1 .1).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(seqs, lost, "{timing:?}");
+        let last_first_asked = lost
+            .iter()
+            .map(|s| asked.iter().find(|a| (a.1 .0..=a.1 .1).contains(s)).unwrap().0)
+            .max()
+            .unwrap();
+        let after = last_first_asked - 50_000;
+        assert!((soonest..=latest).contains(&after), "{timing:?}: {after} us");
+    }
+}
+
+#[test]
+fn a_repair_alone_tells_of_a_frame_that_is_lost() {
+    let (mut tx, mut rx) = pair(FrameEnd, 16);
+    let mut repair = frame(&mut tx, 41_667, 1, 16).pop().unwrap();
+    assert!(is_repair(&repair));
+    assert!(rx.on_datagram(50_000, &mut repair));
+    let asked = asked(&mut rx, 50_000, 60_000);
+    assert_eq!(asked[0], (51_000, (13, 25)));
+}
+
+#[test]
+fn slow_repairs_are_waited_for() {
+    // A link that takes 1.5 ms for each packet, and nothing missing in the
+    // end: the receiver must not ask. (It learns the spacing from a frame.)
+    let (mut tx, mut rx) = pair(FrameEnd, 16);
+    let mut requests = 0;
+    for id in 1..20u32 {
+        let at = u64::from(id) * 60_000;
+        for (i, mut d) in frame(&mut tx, at, id, 16).into_iter().enumerate() {
+            let now = at + 10_000 + i as u64 * 1_500;
+            let naks = asked(&mut rx, now - 1_500, now);
+            requests += if id > 1 { naks.len() } else { 0 };
+            let seq = CommonHeader::decode(&d).unwrap().seq;
+            if is_repair(&d) || ![2, 7, 12].contains(&(seq % 13)) {
+                assert!(rx.on_datagram(now, &mut d));
+            }
+            while rx.recv_packet_with(now, |_, _| ()).is_some() {}
+        }
+        let done = at + 10_000 + 17 * 1_500;
+        requests += if id > 1 { asked(&mut rx, done, at + 58_000).len() } else { 0 };
+        assert!(!rx.has_buffered_media());
+    }
+    assert_eq!(requests, 0);
+}
+
+fn total(timing: [RepairTiming; 2], rtt_ms: u64, burst_len: f64) -> [u64; 4] {
+    let mut sum = [0; 4];
+    for seed in 0..24 {
+        let c = SimCase {
+            mode: DeliveryMode::Immediate,
+            repair_timing: timing,
+            burst_len,
+            secs: 10,
+            pace: wiresim::Pace::MeshVideo,
+            // 16 packets a frame.
+            ..SimCase::new(rtt_ms, 200, 10.0, 4.0)
+        };
+        let o: SimOutcome = simulate(&c, 0xF4A3 + seed);
+        assert!(o.delay_mean_us > 0);
+        let extra = o.pkts_rexmit + o.repairs_pro + o.repairs_arq;
+        for (s, v) in sum.iter_mut().zip([o.delay_mean_us, extra, o.frames_bad, o.feedback]) {
+            *s += v;
+        }
+    }
+    sum
+}
+
+/// Every mix of ends works, and `FrameEnd` at the sender is what counts.
+#[test]
+fn frames_come_sooner_with_any_peer() {
+    for (rtt_ms, burst_len) in [(13, 1.0), (90, 1.0), (90, 2.0)] {
+        let owd = rtt_ms * 500;
+        let all = [[Spread; 2], [FrameEnd, Spread], [Spread, FrameEnd], [FrameEnd; 2]]
+            .map(|t| total(t, rtt_ms, burst_len));
+        // What a frame waits on average, beyond the way there.
+        let wait = all.map(|t| t[0] / 24 - owd);
+        println!("rtt {rtt_ms} burst {burst_len}: wait {wait:?} us, {all:?}");
+        // (The first frames are late with both: no repairs before a report.)
+        assert!(wait[1] * 3 < wait[0] * 2 && wait[3] * 3 < wait[0] * 2, "{wait:?}");
+        assert!(wait[2] <= wait[0] * 21 / 20, "{wait:?}");
+        // Of 11,520 packets in ten seconds.
+        let packets = 24 * 240 * 16;
+        assert!(all[3][1] < all[0][1] + packets / 25, "{all:?}");
+        assert!(all[3][2] <= all[0][2] + 2, "{all:?}");
+    }
+}

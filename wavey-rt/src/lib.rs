@@ -85,8 +85,8 @@ mod wake;
 pub use client::{ClientConfig, Listener, ListenerLimits, Receiver, Sender};
 pub use mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 pub use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, OptimizeFor, Priority, SendError,
-    SessionConfig, SessionCrypto, SessionLimits, SessionStats, SharedPayload,
+    DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, OptimizeFor, Priority, RepairTiming,
+    SendError, SessionConfig, SessionCrypto, SessionLimits, SessionStats, SharedPayload,
 };
 pub use wavey_rt_mio::{
     poll_deadline, AdmissionLimits, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
