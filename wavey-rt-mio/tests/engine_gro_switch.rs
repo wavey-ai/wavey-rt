@@ -9,7 +9,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wavey_rt_mio::{Engine, EngineConfig, ShardGroup};
+use wavey_rt_mio::{Engine, EngineConfig, IoBackend, ShardGroup};
 
 /// From here on `setsockopt(.., SOL_UDP, UDP_GRO, ..)` fails with `EPERM`
 /// on the calling thread, and on no other that exists already.
@@ -106,7 +106,9 @@ fn another_thread_turns_gro_on() {
     }
     assert_eq!(helper(), None);
     let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let cfg = EngineConfig::default();
+    let mut cfg = EngineConfig::default();
+    // A ring-backed engine receives without trains.
+    cfg.io = IoBackend::Epoll;
     let (p1, p2, mut p3) = (Poll::new().unwrap(), Poll::new().unwrap(), Poll::new().unwrap());
     let mut e = Engine::bind_with(p1.registry(), Token(0), any, &cfg).unwrap();
     // The shards of a group follow the first of them that wants trains.

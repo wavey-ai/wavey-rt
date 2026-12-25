@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wavey_rt_core::wire::{COMMON_HDR_LEN, HANDSHAKE_PAYLOAD_LEN};
 use wavey_rt_core::{DeliveryMode, FecMode, Priority, SessionConfig};
-use wavey_rt_mio::{Engine, EngineConfig, ShardGroup, UdpGro};
+use wavey_rt_mio::{Engine, EngineConfig, IoBackend, ShardGroup, UdpGro};
 
 fn session_cfg() -> SessionConfig {
     SessionConfig {
@@ -24,6 +24,8 @@ fn session_cfg() -> SessionConfig {
 fn cfg(gro: UdpGro) -> EngineConfig {
     let mut c = EngineConfig::default();
     c.gro = gro;
+    // A ring-backed engine receives without trains.
+    c.io = IoBackend::Epoll;
     c
 }
 

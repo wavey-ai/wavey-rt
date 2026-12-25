@@ -3300,6 +3300,8 @@ mod tests {
             let poll = mio::Poll::new().unwrap();
             let cfg = crate::EngineConfig {
                 gro: crate::UdpGro::On,
+                // A ring-backed engine receives without trains.
+                io: crate::IoBackend::Epoll,
                 ..crate::EngineConfig::default()
             };
             let any = "127.0.0.1:0".parse().unwrap();
