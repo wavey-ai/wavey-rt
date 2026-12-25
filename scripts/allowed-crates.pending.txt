@@ -1,0 +1,8 @@
+# Delete this file when wip/no-deps-os is merged: from then on nothing here can
+# come back unseen. Same columns as allowed-crates.txt.
+mio          mio,rt  *            the event loop
+socket2      mio,rt  *            socket options
+libc         mio     *            system calls
+log          -       *            with mio
+windows-sys  -       *-windows-*  with mio and socket2
+windows-link -       *-windows-*  with windows-sys

@@ -1,0 +1,60 @@
+# The crates that wavey-rt-core, wavey-rt-mio and wavey-rt may bring into a program.
+# scripts/check_dependencies.sh says what the columns are and holds the trees to it;
+# docs/crypto-dependencies.md says who has examined which of them.
+#
+# A new line is the owner's decision: cryptography only, and only if somebody
+# other than its authors has looked at it or there is nothing better.
+#
+# NAME                   BY    WHERE     why
+
+# What wavey-rt-core uses itself.
+aes-gcm                  core  *         AES-256-GCM for CPUs our kernels cannot use, and what the tests compare them with
+libcrux-ml-kem           core  *         ML-KEM-768
+x25519-dalek             core  *         X25519
+subtle                   core  *         comparisons in constant time (curve25519-dalek needs it too)
+zeroize                  core  *         wiping keys (curve25519-dalek needs it too)
+gf256-simd               core  *         our own: the FEC kernels, a copy in third_party
+
+# With aes-gcm.
+aead                     -     *         traits
+aes                      -     *         the block cipher
+block-buffer             -     *         with cipher
+cipher                   -     *         traits
+cmov                     -     *         with ctutils
+cpubits                  -     *         with aes and polyval
+cpufeatures              -     *         with aes, polyval and curve25519-dalek
+crypto-common            -     *         traits
+ctr                      -     *         counter mode
+ctutils                  -     *         comparisons in constant time
+ghash                    -     *         the authenticator
+hybrid-array             -     *         arrays
+inout                    -     *         buffers
+polyval                  -     *         with ghash
+typenum                  -     *         with hybrid-array
+universal-hash           -     *         traits
+
+# With libcrux-ml-kem.
+libcrux-intrinsics       -     *         AVX2 and NEON
+libcrux-platform         -     *         CPU detection
+libcrux-secrets          -     *         types for secrets
+libcrux-sha3             -     *         SHA-3 and SHAKE
+libcrux-traits           -     *         traits
+libc                     -     *         with libcrux-platform; with cpufeatures on aarch64
+rand                     -     *         traits, with libcrux-traits; no generator is built
+rand_core                -     *         traits, with rand and x25519-dalek
+
+# With x25519-dalek.
+curve25519-dalek         -     *         the curve
+cfg-if                   -     *         with curve25519-dalek
+rustc_version            -     *         its build script
+semver                   -     *         with rustc_version
+# These five are for its AVX2 code, which X25519 never runs. A program can leave
+# them out: see "Proc macros on x86-64" in docs/crypto-dependencies.md.
+curve25519-dalek-derive  -     x86_64-*  proc macro
+proc-macro2              -     x86_64-*  with the proc macro
+quote                    -     x86_64-*  with the proc macro
+syn                      -     x86_64-*  with the proc macro
+unicode-ident            -     x86_64-*  with the proc macro
+
+# Random bytes where src/crypto/random.rs does not ask the system itself.
+getrandom                core  *-windows-*,*-freebsd  the system's random numbers
