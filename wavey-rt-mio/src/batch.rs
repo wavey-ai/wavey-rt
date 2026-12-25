@@ -2619,6 +2619,10 @@ mod tests {
 
         type Datagram = (SocketAddr, Vec<u8>);
 
+        /// For what must come, however long the machine takes over it: a busy
+        /// one keeps a thread waiting for seconds. Only a fault gets there.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
         fn socket(ip: &str) -> (mio::net::UdpSocket, SocketAddr) {
             let s = mio::net::UdpSocket::bind(format!("{ip}:0").parse().unwrap()).unwrap();
             force_buffer_sizes(s.as_raw_fd(), 16 << 20, true);
@@ -2664,7 +2668,7 @@ mod tests {
             let mut got = Vec::new();
             let t0 = std::time::Instant::now();
             while got.len() < n || !rx.drained() {
-                assert!(t0.elapsed().as_secs() < 5, "{} of {n} datagrams", got.len());
+                assert!(t0.elapsed() < PATIENCE, "{} of {n} datagrams", got.len());
                 let k = rx.fill(s).unwrap();
                 assert!(k <= BATCH);
                 for i in 0..k {
@@ -2701,11 +2705,51 @@ mod tests {
         fn in_force(s: &mio::net::UdpSocket, rx: &mut RecvBatch) {
             let t0 = std::time::Instant::now();
             while !option(s) {
-                assert!(t0.elapsed().as_secs() < 5);
+                assert!(t0.elapsed() < PATIENCE);
                 rx.advance(s);
                 std::thread::yield_now();
             }
             assert!(rx.gro());
+        }
+
+        /// Repeats `turn`, which sends a row of 40 datagrams and reads it, on
+        /// a batch that watches, until GRO is on. Returns how often.
+        ///
+        /// The verdict is a matter of calls alone, so its place is fixed. Then
+        /// another thread makes room for trains, when the machine lets it:
+        /// till then rows keep coming, and `turn` sees that none is lost.
+        fn turns_until_on(rx: &mut RecvBatch, mut turn: impl FnMut(&mut RecvBatch)) -> usize {
+            let t0 = std::time::Instant::now();
+            let (mut turns, mut whole) = (0, 0);
+            while !rx.gro() {
+                let calls = rx.stats.syscalls;
+                turn(rx);
+                turns += 1;
+                if rx.watching() {
+                    // Two looks 31 calls apart are enough. (A row that came
+                    // in pieces shows less: begin again.)
+                    whole = if rx.stats.syscalls - calls == 1 { whole + 1 } else { 0 };
+                    assert!(whole <= 2 * 31, "no verdict after {turns} rows");
+                }
+                assert!(t0.elapsed() < PATIENCE, "{turns} rows, watching: {}", rx.watching());
+            }
+            assert!(!rx.watching());
+            turns
+        }
+
+        /// Runs `switch`, which returns how many turns it took to turn GRO on,
+        /// until that was under 200, as it is at once unless the machine is
+        /// busy: 200 turns take 10 ms, and the other thread 0.1. If it never
+        /// is, that thread is slow or called late, whatever the machine does.
+        fn soon_enough(mut switch: impl FnMut() -> usize) {
+            let t0 = std::time::Instant::now();
+            loop {
+                let turns = switch();
+                if turns < 200 {
+                    return;
+                }
+                assert!(t0.elapsed() < PATIENCE, "never on within 200 turns, now {turns}");
+            }
         }
 
         /// Blocks until something is queued, so that what was sent before
@@ -2730,7 +2774,7 @@ mod tests {
                 if mem[0] as usize >= bytes {
                     return;
                 }
-                assert!(t0.elapsed().as_secs() < 5);
+                assert!(t0.elapsed() < PATIENCE);
                 std::thread::yield_now();
             }
         }
@@ -2862,7 +2906,7 @@ mod tests {
                     Ok(n) => assert_eq!(n, 0),
                     Err(e) => break e,
                 }
-                assert!(t0.elapsed().as_secs() < 5);
+                assert!(t0.elapsed() < PATIENCE);
             };
             assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
             assert!(!rx.drained());
@@ -3012,7 +3056,7 @@ mod tests {
         /// nothing is lost or mixed up when rows of them turn GRO on.
         #[test]
         fn watching_turns_gro_on_between_two_calls() {
-            for ip in ["127.0.0.1", "[::1]"] {
+            let switch = |ip| {
                 let (s, a) = socket(ip);
                 let mut rx = Box::new(RecvBatch::new());
                 assert!(rx.watch_gro(&s));
@@ -3029,19 +3073,21 @@ mod tests {
                 }
                 assert!(rx.watching() && !rx.gro());
                 // Rows: found within some calls, and trains from then on.
-                let mut calls = 0;
-                while !rx.gro() {
-                    let want = train(&peers[calls % 30], a, 40, 1100, 300, calls as u8);
-                    check(read(&mut rx, &s, 40), want);
-                    calls += 1;
-                    assert!(calls < 200);
-                }
-                assert!(!rx.watching());
+                let mut row = 0;
+                let turns = turns_until_on(&mut rx, |rx| {
+                    let want = train(&peers[row % 30], a, 40, 1100, 300, row as u8);
+                    check(read(rx, &s, 40), want);
+                    row += 1;
+                });
                 in_force(&s, &mut rx);
                 let before = rx.stats.gro_trains;
                 let want = train(&peers[3], a, 40, 1100, 300, 9);
                 check(read(&mut rx, &s, 40), want);
                 assert_eq!(rx.stats.gro_trains - before, 1);
+                turns
+            };
+            for ip in ["127.0.0.1", "[::1]"] {
+                soon_enough(|| switch(ip));
             }
         }
 
@@ -3137,7 +3183,7 @@ mod tests {
             let until_on = |rx: &mut RecvBatch, s: &mio::net::UdpSocket| {
                 let t0 = std::time::Instant::now();
                 while !rx.gro() {
-                    assert!(t0.elapsed().as_secs() < 5);
+                    assert!(t0.elapsed() < PATIENCE);
                     rx.advance(s);
                 }
             };
@@ -3149,7 +3195,7 @@ mod tests {
                 }
                 let t0 = std::time::Instant::now();
                 while !rx.try_disable_gro(&s) {
-                    assert!(t0.elapsed().as_secs() < 5);
+                    assert!(t0.elapsed() < PATIENCE);
                     rx.fill(&s).unwrap();
                 }
                 for k in 0..20 {
