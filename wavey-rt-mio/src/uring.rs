@@ -856,6 +856,9 @@ struct TxState {
     arena: *mut u8,
     arena_cap: usize,
     arena_pos: usize,
+    /// The addresses between which the caller's own memory lies that sends of
+    /// the current batch are read from (`Ring::push_in_place`); 0..0: none.
+    lent: std::ops::Range<usize>,
     slots: *mut MsgSlot,
     slots_cap: u32,
     slots_used: u32,
@@ -923,21 +926,16 @@ impl TxState {
         Ok(start)
     }
 
-    /// Queues one plain datagram already in the arena. The caller checked
-    /// SQ space.
+    /// Queues one plain datagram: `len` bytes at `data`, in the arena or in
+    /// `lent` memory. The caller checked SQ space.
     #[inline]
-    fn queue_send(&mut self, idx: usize, s: TxSock, off: usize, len: usize, addr: usize, alen: u32) {
-        // SAFETY: `off..off+len` (and the address slot) are inside the arena
-        // by `alloc`; the pointers are only stored here.
-        let (data, name) = unsafe {
-            (
-                self.arena.add(off) as u64,
-                if addr == NO_ADDR {
-                    0
-                } else {
-                    self.arena.add(addr) as u64
-                },
-            )
+    fn queue_send(&mut self, idx: usize, s: TxSock, data: *mut u8, len: usize, addr: usize, alen: u32) {
+        let name = if addr == NO_ADDR {
+            0
+        } else {
+            // SAFETY: the address slot is inside the arena by `alloc`; the
+            // pointer is only stored here.
+            unsafe { self.arena.add(addr) as u64 }
         };
         self.push_sqe(Sqe {
             opcode: sys::OP_SEND,
@@ -945,7 +943,7 @@ impl TxState {
             ioprio: 0,
             fd: s.fd,
             off: name,
-            addr: data,
+            addr: data as u64,
             len: len as u32,
             op_flags: (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as u32,
             // A datagram is at most 65,507 bytes: its length in the low
@@ -960,7 +958,7 @@ impl TxState {
         self.sends += 1;
     }
 
-    /// Queues `len` bytes at `off` as a GSO train of `seg`-byte datagrams
+    /// Queues `len` bytes at `data` as a GSO train of `seg`-byte datagrams
     /// (the last may be shorter). Caller checked: `len > seg > 0`, at most
     /// `MAX_GSO_SEGMENTS` segments, and (by `reserve(.., true)`) either a
     /// free slot and one SQ entry, or, for a socket that has GSO switched
@@ -970,7 +968,7 @@ impl TxState {
         &mut self,
         idx: usize,
         s: TxSock,
-        off: usize,
+        data: *mut u8,
         len: usize,
         seg: usize,
         addr: usize,
@@ -982,7 +980,7 @@ impl TxState {
             let mut o = 0;
             while o < len {
                 let n = seg.min(len - o);
-                self.queue_send(idx, s, off + o, n, addr, alen);
+                self.queue_send(idx, s, data.wrapping_add(o), n, addr, alen);
                 o += n;
             }
             return;
@@ -992,7 +990,7 @@ impl TxState {
         self.slot_tags[slot_idx as usize] = self.tag;
         // SAFETY: `slot_idx < slots_cap` (checked by the caller), the slot
         // array lives as long as the ring, and all-zero is a valid `msghdr`.
-        // The slot and the arena bytes it points to stay untouched until the
+        // The slot and the bytes it points to stay untouched until the
         // submit that consumes this SQE has returned (see `Ring::after_enter`).
         let slot = unsafe {
             let slot = self.slots.add(slot_idx as usize);
@@ -1007,7 +1005,7 @@ impl TxState {
             hdr.msg_controllen = 24;
             ptr::addr_of_mut!((*slot).hdr).write(hdr);
             ptr::addr_of_mut!((*slot).iov).write(libc::iovec {
-                iov_base: self.arena.add(off).cast(),
+                iov_base: data.cast(),
                 iov_len: len,
             });
             // cmsghdr { cmsg_len = CMSG_LEN(2) = 18, level, type } + u16.
@@ -1112,6 +1110,45 @@ impl TxState {
         Ok(())
     }
 
+    /// See [`Ring::push_in_place`].
+    ///
+    /// # Safety
+    /// As there.
+    #[inline]
+    unsafe fn push_in_place(
+        &mut self,
+        sock: SockId,
+        dst: SocketAddr,
+        bytes: &[u8],
+        segment: usize,
+    ) -> Result<(), PushError> {
+        let len = bytes.len();
+        if len > MAX_UDP_PAYLOAD {
+            return Err(PushError::TooLarge);
+        }
+        if segment == 0 || len.div_ceil(segment) > MAX_GSO_SEGMENTS {
+            return Err(PushError::InvalidGso);
+        }
+        // Room for the address, and none behind it for the bytes.
+        let buf = self.reserve(sock, Some(dst), 0, len > segment)?;
+        let SendBuf { tx, idx, s, off, addr, alen, .. } = buf;
+        tx.arena_pos = off;
+        // The kernel only reads there.
+        let data = bytes.as_ptr().cast_mut();
+        let start = data as usize;
+        tx.lent = if tx.lent.is_empty() {
+            start..start + len
+        } else {
+            tx.lent.start.min(start)..tx.lent.end.max(start + len)
+        };
+        if len > segment {
+            tx.queue_gso(idx, s, data, len, segment, addr, alen);
+        } else {
+            tx.queue_send(idx, s, data, len, addr, alen);
+        }
+        Ok(())
+    }
+
     fn push_send_gso(
         &mut self,
         sock: SockId,
@@ -1153,7 +1190,9 @@ impl SendBuf<'_> {
         }
         let tx = self.tx;
         tx.arena_pos = self.off + len;
-        tx.queue_send(self.idx, self.s, self.off, len, self.addr, self.alen);
+        // SAFETY: inside the arena, by `alloc`.
+        let data = unsafe { tx.arena.add(self.off) };
+        tx.queue_send(self.idx, self.s, data, len, self.addr, self.alen);
     }
 
     /// Queues the first `len` bytes as one datagram. `len == 0` queues
@@ -1187,7 +1226,9 @@ impl SendBuf<'_> {
         }
         let tx = self.tx;
         tx.arena_pos = self.off + len;
-        tx.queue_gso(self.idx, self.s, self.off, len, segment, self.addr, self.alen);
+        // SAFETY: inside the arena, by `alloc`.
+        let data = unsafe { tx.arena.add(self.off) };
+        tx.queue_gso(self.idx, self.s, data, len, segment, self.addr, self.alen);
         Ok(())
     }
 }
@@ -2178,6 +2219,7 @@ impl Ring {
             arena: arena_map.ptr(),
             arena_cap,
             arena_pos: 0,
+            lent: 0..0,
             slots: slots_map.ptr().cast(),
             slots_cap,
             slots_used: 0,
@@ -2654,6 +2696,28 @@ impl Ring {
         self.tx.push_send_gso(sock, addr, bytes, segment)
     }
 
+    /// Queues `bytes` to `addr` without copying them into the ring's arena: as
+    /// one datagram if they are no longer than `segment`, else as a GSO train
+    /// like [`push_send_gso`](Self::push_send_gso). The kernel reads them
+    /// where they are.
+    ///
+    /// # Safety
+    /// `bytes` must stay in place and unchanged for as long as the kernel, or
+    /// this ring for a train that is refused, may read them: until a submit has
+    /// returned that left [`pending_sqes`](Self::pending_sqes) at 0, or the
+    /// ring is dropped.
+    #[inline]
+    pub(crate) unsafe fn push_in_place(
+        &mut self,
+        sock: SockId,
+        addr: SocketAddr,
+        bytes: &[u8],
+        segment: usize,
+    ) -> Result<(), PushError> {
+        // SAFETY: the caller's.
+        unsafe { self.tx.push_in_place(sock, addr, bytes, segment) }
+    }
+
     /// Reserves `cap` bytes of send memory for `sock` (to `addr`, or the
     /// connected peer for `None`), to be filled in place and committed with
     /// [`SendBuf::commit`] or [`SendBuf::commit_gso`]. No copy, no
@@ -2742,7 +2806,8 @@ impl Ring {
                 done => return done,
             }
         }
-        if self.tx.sq_pending() <= LATE_TIMER_SENDS && self.tx.arena_pos <= LATE_TIMER_BYTES {
+        let bytes = self.tx.arena_pos + self.tx.lent.len();
+        if self.tx.sq_pending() <= LATE_TIMER_SENDS && bytes <= LATE_TIMER_BYTES {
             return self.submit_and_wait(min_complete, Some(left));
         }
         self.submit()?;
@@ -2881,8 +2946,9 @@ impl Ring {
         // call. Memory named by the SQEs being submitted: receive arms name
         // `recvmsg_hdr` and the buffer pool, both alive until `Drop` has
         // cancelled them; sends name the arena and the slot pool, which are
-        // not reused before this call returns, and by then every send has
-        // completed (`MSG_DONTWAIT` forbids the kernel to park it).
+        // not reused before this call returns, or memory that whoever called
+        // `push_in_place` keeps as it is for so long, and by then every send
+        // has completed (`MSG_DONTWAIT` forbids the kernel to park it).
         let rc = unsafe { sys::enter(self.enter_fd, to_submit, min, flags, argp, argsz) };
         #[cfg(test)]
         if let Some(before) = sleeps {
@@ -2924,6 +2990,7 @@ impl Ring {
             if self.tx.sq_pending() == 0 {
                 // Every queued send has completed: its memory is free.
                 self.tx.arena_pos = 0;
+                self.tx.lent = 0..0;
                 self.tx.slots_used = 0;
                 if !self.closing.is_empty() {
                     self.release_closed();
@@ -3005,23 +3072,24 @@ impl Ring {
             // SAFETY: `slot_idx < slots_used`: a slot written by `queue_gso`
             // in the batch that just completed; the arena and slots are not
             // reset before this scan (see `after_enter`).
-            let (base, len, seg, name, namelen) = unsafe {
+            let (data, len, seg, name, namelen) = unsafe {
                 let slot = &*self.tx.slots.add(slot_idx as usize);
                 (
-                    slot.iov.iov_base as usize,
+                    slot.iov.iov_base.cast::<u8>(),
                     slot.iov.iov_len,
                     slot.cmsg[2] as u16 as usize,
                     slot.hdr.msg_name as usize,
                     slot.hdr.msg_namelen,
                 )
             };
-            let arena = self.tx.arena as usize;
+            let (arena, base) = (self.tx.arena as usize, data as usize);
+            let inside = |all: std::ops::Range<usize>| all.start <= base && base + len <= all.end;
             // The slot must be this completion's (same length, inside the
-            // arena): what is queued below is what the slot describes.
+            // arena or the caller's memory): what is queued below is what the
+            // slot describes.
             if seg == 0
                 || len as u32 & 0xffff != (user_data as u32) >> 16
-                || base < arena
-                || base + len > arena + self.tx.arena_cap
+                || !(inside(arena..arena + self.tx.arena_cap) || inside(self.tx.lent.clone()))
             {
                 continue;
             }
@@ -3050,14 +3118,13 @@ impl Ring {
             }
             let resent = segs <= self.tx.sq_free() as usize;
             if resent {
-                let off = base - arena;
                 let addr = if named { name - arena } else { NO_ADDR };
                 // The plain datagrams carry the train's tag.
                 let callers = std::mem::replace(&mut self.tx.tag, tag.unwrap_or(NO_TAG));
                 let mut o = 0;
                 while o < len {
                     let n = seg.min(len - o);
-                    self.tx.queue_send(idx, s, off + o, n, addr, namelen);
+                    self.tx.queue_send(idx, s, data.wrapping_add(o), n, addr, namelen);
                     o += n;
                 }
                 self.tx.tag = callers;
@@ -3835,6 +3902,98 @@ mod tests {
                     }
                     e => panic!("{e:?}"),
                 }
+            }
+        }
+    }
+
+    /// `push_in_place` sends what the caller's memory holds at the submit, no
+    /// copy of it, also when a train is refused and leaves singly, and beside
+    /// sends that were copied.
+    #[test]
+    fn sends_in_place_are_read_where_they_are() {
+        use crate::os::libc::lab as libc;
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let bind = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (peer, plain, refusing) = (bind(), bind(), bind());
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let to = peer.local_addr().unwrap();
+        let on: libc::c_int = 1;
+        // SAFETY: an open socket and an int with its size.
+        let rc = unsafe {
+            libc::setsockopt(
+                refusing.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NO_CHECK,
+                (&raw const on).cast(),
+                4,
+            )
+        };
+        assert_eq!(rc, 0);
+        let mut ring = Ring::new(&Config::default()).unwrap();
+        let a = ring.register_socket(&plain, 0).unwrap();
+        let b = ring.register_socket(&refusing, 0).unwrap();
+        let mut block = vec![0u8; 9_300];
+        let mut buf = [0; 2_000];
+        for round in 1..=3u8 {
+            block.fill(0xEE);
+            if round == 3 {
+                // The ring cuts this socket's trains itself.
+                ring.set_gso(b, false).unwrap();
+            }
+            // A datagram, a train that ends short, and the same two again.
+            let mut want = Vec::new();
+            for (i, id) in [a, b].into_iter().enumerate() {
+                let (one, train) = block[i * 4_650..][..4_650].split_at(1_000);
+                // SAFETY: `block` lives until the submit below, and is
+                // written to only before it.
+                unsafe {
+                    ring.push_in_place(id, to, one, usize::MAX).unwrap();
+                    ring.push_in_place(id, to, train, 800).unwrap();
+                    let segment = ring.push_in_place(id, to, train, 0);
+                    assert!(matches!(segment, Err(PushError::InvalidGso)));
+                    let many = ring.push_in_place(id, to, train, 57);
+                    assert!(matches!(many, Err(PushError::InvalidGso)));
+                }
+                ring.push_send_to(id, to, &[round; 7]).unwrap();
+                let lens = [1_000, 800, 800, 800, 800, 450, 7];
+                want.extend(lens.map(|len| (id, len)));
+            }
+            // Addresses and the copied few bytes, nothing else.
+            assert!(ring.tx.arena_pos < 700, "{}", ring.tx.arena_pos);
+            assert_eq!(ring.tx.lent.len(), block.len());
+            for (i, x) in block.iter_mut().enumerate() {
+                *x = (i * 7) as u8 ^ round;
+            }
+            ring.submit().unwrap();
+            assert_eq!((ring.pending_sqes(), ring.tx.lent.len()), (0, 0));
+            if round != 3 {
+                match ring.completions().next() {
+                    Some(Event::GsoRefused { resent, addr, .. }) => {
+                        assert_eq!((resent, addr), (true, Some(to)));
+                    }
+                    e => panic!("{e:?}"),
+                }
+            }
+            assert!(ring.completions().next().is_none());
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..want.len() {
+                let n = peer.recv(&mut buf).unwrap();
+                got.push(buf[..n].to_vec());
+            }
+            // A refused train arrives behind what was queued after it.
+            let mut at = 0;
+            for (_, len) in want {
+                let d = if len == 7 {
+                    vec![round; 7]
+                } else {
+                    at += len;
+                    block[at - len..at].to_vec()
+                };
+                let i = got.iter().position(|g| *g == d);
+                got.remove(i.unwrap_or_else(|| panic!("round {round}: {len} bytes up to {at}")));
             }
         }
     }

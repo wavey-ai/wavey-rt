@@ -25,8 +25,7 @@ use batch::refusals::{Refusals, GSO_RETRY_US};
 const STAGE_DATAGRAMS: usize = batch::BATCH;
 /// Bytes of datagrams staged between two submits (more than
 /// `STAGE_DATAGRAMS` full ones, for what a full socket leaves behind).
-/// The ring copies them into its own arena of the same size when they
-/// are pushed.
+/// The kernel reads them here; the ring's arena holds the addresses only.
 const STAGE_BYTES: usize = 128 << 10;
 /// Messages (datagrams or trains) staged between two submits. A send's tag
 /// holds its index here in `TAG_INDEX_BITS` bits.
@@ -283,11 +282,12 @@ impl RingTx {
             ring.set_send_tag(tag);
             let mut flushed = false;
             loop {
-                let res = if r.count > 1 {
-                    ring.push_send_gso(sock, Some(r.dst), bytes, r.seg as usize)
-                } else {
-                    ring.push_send_to(sock, r.dst, bytes)
-                };
+                let segment = if r.count > 1 { r.seg.into() } else { usize::MAX };
+                // SAFETY: `buf` is neither freed nor moved while the ring is
+                // there (`RingIo` drops the ring first), and what is in it
+                // up to `pushed` changes only in `settle`, which waits for the
+                // kernel to have taken everything.
+                let res = unsafe { ring.push_in_place(sock, r.dst, bytes, segment) };
                 match res {
                     Ok(()) => {
                         if r.count > 1 && ring.gso_enabled(sock) {
@@ -666,8 +666,8 @@ impl Engine {
             let Some((path, n)) = s.poll_transmit(now, io.tx.slot()) else {
                 break;
             };
-            let dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
             let expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+            let dst = *destination(s, path, &e.peer);
             io.tx.commit(n, dst, idx, e.local_id, expires, now);
         }
         Ok(())
@@ -689,8 +689,8 @@ impl Engine {
         let Some((path, n)) = s.poll_transmit(now, io.tx.slot()) else {
             return Ok(None);
         };
-        let dst = s.paths_mut().peer_of(path).unwrap_or(e.peer);
         let expires = now.saturating_add(s.latency_us().clamp(1, 100_000));
+        let dst = *destination(s, path, &e.peer);
         io.tx.commit(n, dst, idx, e.local_id, expires, now);
         Ok(Some(n))
     }
