@@ -87,7 +87,14 @@ impl Fanout {
         };
         let sink = UdpSocket::bind((any, 0)).unwrap();
         sink.set_nonblocking(true).unwrap();
-        let addr = SocketAddr::new(host, sink.local_addr().unwrap().port());
+        let port = sink.local_addr().unwrap().port();
+        let mut viewer = self.unwatched(SocketAddr::new(host, port));
+        viewer.sink = Some(sink);
+        viewer
+    }
+
+    /// A viewer at `addr`, where nobody looks at what arrives.
+    fn unwatched(&mut self, addr: SocketAddr) -> Viewer {
         let cfg = SessionConfig {
             peer_conn_id: 0x4000_0001,
             latency_us: 1_000_000,
@@ -97,8 +104,11 @@ impl Fanout {
             ..SessionConfig::default()
         };
         let id = self.eng.add_session(addr, cfg, None);
-        let sink = Some(sink);
-        Viewer { sink, addr, id }
+        Viewer {
+            sink: None,
+            addr,
+            id,
+        }
     }
 
     /// One frame to each of `viewers`, in one turn, checked at both ends:
@@ -281,26 +291,39 @@ fn viewers_with_a_small_path_mtu_do_not_cost_others_their_trains_on_ipv6() {
     });
 }
 
-/// Viewers behind an IPsec tunnel, whose route takes no trains (`EIO`), do
-/// not cost others theirs either, although they are served first. (There is
-/// nothing at the tunnel's other end.)
+/// Puts 127.3.0.0/16 behind an IPsec tunnel, a route that takes no trains
+/// (`EIO`). There is nothing at the tunnel's other end. False where the
+/// kernel has no IPsec.
+fn tunnel() -> bool {
+    std::fs::write("/proc/sys/net/ipv4/conf/lo/disable_xfrm", "0").unwrap();
+    let up = ip(
+        "xfrm state add src 127.0.0.1 dst 127.0.0.2 proto esp spi 16 \
+                 mode tunnel enc ecb(cipher_null) - auth digest_null -",
+    ) && ip("xfrm policy add src 127.0.0.1/32 dst 127.3.0.0/16 dir out \
+               tmpl src 127.0.0.1 dst 127.0.0.2 proto esp mode tunnel");
+    if !up {
+        eprintln!("SKIP: no IPsec here");
+    }
+    up
+}
+
+/// Number `k` of the hosts behind the [`tunnel`].
+fn behind(k: u16) -> SocketAddr {
+    let [high, low] = k.to_be_bytes();
+    SocketAddr::from(([127, 3, high, low], 9))
+}
+
+/// Viewers behind a tunnel do not cost others their trains either, although
+/// they are served first.
 #[test]
 fn viewers_behind_a_tunnel_do_not_cost_others_their_trains() {
     in_own_network(|io| {
-        std::fs::write("/proc/sys/net/ipv4/conf/lo/disable_xfrm", "0").unwrap();
-        let tunnel = ip(
-            "xfrm state add src 127.0.0.1 dst 127.0.0.2 proto esp spi 16 \
-                         mode tunnel enc ecb(cipher_null) - auth digest_null -",
-        ) && ip("xfrm policy add src 127.0.0.1/32 dst 127.0.3.0/24 dir out \
-                   tmpl src 127.0.0.1 dst 127.0.0.2 proto esp mode tunnel");
-        if !tunnel {
-            eprintln!("SKIP: no IPsec here");
+        if !tunnel() {
             return;
         }
         for far in [1, 8, 12, 40] {
             let mut f = Fanout::new(io, v4(0, 1));
-            let mut viewers: Vec<_> = (1..=far).map(|k| f.viewer(v4(3, k))).collect();
-            viewers.iter_mut().for_each(|v| v.sink = None);
+            let mut viewers: Vec<_> = (1..=far).map(|k| f.unwatched(behind(k))).collect();
             viewers.extend((1..=20).map(|k| f.viewer(v4(1, k))));
             let everybody: Vec<_> = viewers.iter().collect();
             for frame in 0..3 {
@@ -314,6 +337,62 @@ fn viewers_behind_a_tunnel_do_not_cost_others_their_trains() {
                 assert_eq!(refused, if frame == 0 { far.into() } else { 0 }, "{what}");
                 assert!(st.gso_active, "{what}");
             }
+        }
+    });
+}
+
+/// Nor do they when they come one by one, over more than a second, while
+/// nobody else is there: whoever comes next gets trains.
+#[test]
+fn viewers_behind_a_tunnel_who_come_first_cost_the_next_one_nothing() {
+    in_own_network(|io| {
+        if !tunnel() {
+            return;
+        }
+        let mut f = Fanout::new(io, v4(0, 1));
+        let mut far = Vec::new();
+        for k in 1..=12 {
+            far.push(f.unwatched(behind(k)));
+            let all: Vec<_> = far.iter().collect();
+            let what = format!("{io:?}, {k} behind a tunnel");
+            let (st, in_trains, refused) = f.frame_to(&all, &what);
+            assert_eq!((in_trains, refused), (0, 1), "{what}: {st:?}");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let next = f.viewer(v4(1, 1));
+        let (st, in_trains, _) = f.frame_to(&[&next], "the next one");
+        assert_eq!(in_trains, DATAGRAMS, "{io:?}: {st:?}");
+        assert!(st.gso_active, "{io:?}");
+    });
+}
+
+/// Nor do more of them than the engine can remember, whose trains are
+/// refused again in every frame: the others' trains, which leave in between,
+/// show that this machine can segment.
+#[test]
+fn more_viewers_behind_a_tunnel_than_are_remembered_cost_others_no_trains() {
+    in_own_network(|io| {
+        if !tunnel() {
+            return;
+        }
+        let mut f = Fanout::new(io, v4(0, 1));
+        let mut viewers: Vec<_> = (1..=1_500).map(|k| f.unwatched(behind(k))).collect();
+        viewers.extend((1..=5).map(|k| f.viewer(v4(1, k))));
+        let everybody: Vec<_> = viewers.iter().collect();
+        let t0 = Instant::now();
+        // (A second of nothing but refusals is what turns trains off.)
+        let mut frames = 0;
+        while frames < 4 || t0.elapsed() < Duration::from_millis(1_500) {
+            let what = format!("{io:?}, frame {frames}, {:?}", t0.elapsed());
+            let (st, in_trains, refused) = f.frame_to(&everybody, &what);
+            assert_eq!(in_trains, 5 * DATAGRAMS, "{what}: {st:?}");
+            assert!(st.gso_active, "{what}");
+            assert!(
+                refused >= 100,
+                "{what}: only {refused} refused, all remembered?"
+            );
+            frames += 1;
+            std::thread::sleep(Duration::from_millis(20));
         }
     });
 }

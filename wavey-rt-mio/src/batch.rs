@@ -2263,7 +2263,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     mod linux_gso {
-        use super::super::refusals::GSO_RETRY_US;
+        use super::super::refusals::{GSO_RETRY_US, PLACES};
         use super::*;
         use std::time::Duration;
 
@@ -2498,11 +2498,15 @@ mod tests {
         }
 
         /// A machine that cannot segment for anybody (`EIO`, which no ICMP
-        /// message leads to) stops trying after a while, and tries again
-        /// after `GSO_RETRY_US`. With any other error it never stops.
+        /// message leads to) stops trying after a second with more viewers
+        /// than it can remember, and tries again after `GSO_RETRY_US`. With
+        /// any other error it never stops.
         #[test]
         fn trains_go_off_for_all_only_when_the_machine_cannot_send_them() {
-            let hosts: Vec<_> = (1..=20).map(sink_on).collect();
+            // (One socket is all these hosts; nobody looks at what arrives.)
+            let everywhere = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            let port = everywhere.local_addr().unwrap().port();
+            let host = |k: usize| SocketAddr::from(([127, 1, (k >> 8) as u8, k as u8], port));
             for (errno, stops) in [
                 (libc::EIO, true),
                 (libc::EMSGSIZE, false),
@@ -2510,16 +2514,18 @@ mod tests {
                 (libc::EOPNOTSUPP, false),
             ] {
                 let (sock, mut tx) = sender(true);
-                let mut now = 1_000;
-                for (k, (_, a)) in hosts.iter().enumerate() {
-                    now += 100_000;
+                let refused = |tx: &mut Sender, k: usize, now: u64| {
                     tx.train_errors = vec![errno];
-                    let q: Vec<Packet> = (0..2).map(|i| pkt(*a, 600, i)).collect();
+                    let q: Vec<Packet> = (0..2).map(|i| pkt(host(k), 600, i)).collect();
                     assert_eq!(tx.submit(&sock, &q, now).unwrap(), 2);
                     assert_eq!(tx.last_plan, [1, 1]);
-                    // The eleventh comes a second after the first.
-                    assert_eq!(tx.gso(), !stops || k < 10, "error {errno}, host {k}");
+                    tx.gso()
+                };
+                for k in 0..2 * PLACES {
+                    assert!(refused(&mut tx, k, 1_000), "error {errno}, host {k}");
                 }
+                let now = 1_001_000;
+                assert_eq!(refused(&mut tx, 2 * PLACES, now), !stops, "error {errno}");
                 let (_, a) = sink_on(200);
                 let q: Vec<Packet> = (0..4).map(|i| pkt(a, 600, i)).collect();
                 tx.train_errors.clear();

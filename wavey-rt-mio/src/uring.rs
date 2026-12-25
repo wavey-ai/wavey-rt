@@ -438,7 +438,7 @@ impl SockId {
         (self.0 >> 32) as u32
     }
     #[inline]
-    fn new(idx: usize, gen: u32) -> SockId {
+    pub(crate) fn new(idx: usize, gen: u32) -> SockId {
         SockId(idx as u64 | ((gen as u64) << 32))
     }
 }

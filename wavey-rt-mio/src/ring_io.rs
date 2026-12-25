@@ -351,11 +351,27 @@ impl RingTx {
         }
     }
 
-    /// The ring stopped building trains on the socket.
-    fn note_disabled(&mut self, now: u64) {
-        // Singly for a minute, then trains are asked for again.
-        self.refusals.switch_off(now.saturating_add(GSO_RETRY_US));
-        self.gso_reenable = true;
+    /// What the ring reports about a send (events of any other kind say
+    /// nothing about one).
+    fn note_send(&mut self, ev: Event<'_>, now: u64) {
+        match ev {
+            Event::SendError {
+                errno, bytes, tag, ..
+            } => self.note_error(tag, errno, bytes),
+            Event::GsoRefused {
+                errno, resent, tag, ..
+            } => self.note_refused(tag, errno, resent),
+            Event::GsoDisabled {
+                errno, resent, tag, ..
+            } => {
+                // The ring stopped building trains on the socket: singly
+                // for a minute, then it is asked for them again.
+                self.refusals.switch_off(now.saturating_add(GSO_RETRY_US));
+                self.gso_reenable = true;
+                self.note_refused(tag, errno, resent);
+            }
+            Event::Recv { .. } | Event::RecvError { .. } | Event::Wake => {}
+        }
     }
 
     /// The kernel refused a message as a train. `resent`: the ring queued
@@ -794,18 +810,9 @@ impl Engine {
                     }
                     // Longer than any datagram of ours.
                     Event::Recv { .. } => got += 1,
-                    Event::SendError {
-                        errno, bytes, tag, ..
-                    } => tx.note_error(tag, errno, bytes),
-                    Event::GsoRefused {
-                        errno, resent, tag, ..
-                    } => tx.note_refused(tag, errno, resent),
-                    Event::GsoDisabled {
-                        errno, resent, tag, ..
-                    } => {
-                        tx.note_disabled(now_us);
-                        tx.note_refused(tag, errno, resent);
-                    }
+                    Event::SendError { .. }
+                    | Event::GsoRefused { .. }
+                    | Event::GsoDisabled { .. } => tx.note_send(ev, now_us),
                     Event::RecvError { errno, rearmed, .. } => {
                         if !rearmed && failed.is_none() {
                             *failed = Some(io::Error::from_raw_os_error(errno));
@@ -1122,6 +1129,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use batch::refusals::PLACES;
 
     fn dst(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -1473,13 +1481,57 @@ mod tests {
             assert!(tx.gso_active(now) && tx.trains_to(&healthy, now));
         }
         assert_eq!((tx.stats.gso_rejects, tx.stats.gso_trains), (90, 0));
-        // A machine that cannot segment for anybody stops trying.
-        let mut tx = RingTx::new(true, 250);
-        refuse(&mut tx, 30, &host, libc::EIO, 20);
-        assert!(tx.gso_active(20), "not at the first round");
-        refuse(&mut tx, 1, &|_| host(100), libc::EIO, 2_000_000);
-        assert!(!tx.gso_active(2_000_000));
-        assert!(tx.gso_active(2_000_000 + GSO_RETRY_US));
+        // A machine that cannot segment for anybody (`EIO`) stops trying
+        // after a second with more viewers than it can remember.
+        let host = |k: usize| SocketAddr::from(([127, 1, (k >> 8) as u8, k as u8], 1));
+        for (errno, stops) in [
+            (libc::EIO, true),
+            (libc::EMSGSIZE, false),
+            (libc::EINVAL, false),
+        ] {
+            let mut tx = RingTx::new(true, 250);
+            for round in 0..PLACES / 10 {
+                refuse(&mut tx, 20, &|k| host(20 * round + k), errno, 20);
+                assert!(tx.gso_active(20), "not at the first round");
+            }
+            refuse(&mut tx, 1, &|_| host(2 * PLACES), errno, 2_000_000);
+            assert_eq!(tx.gso_active(2_000_000), !stops, "error {errno}");
+            assert!(tx.gso_active(2_000_000 + GSO_RETRY_US));
+        }
+    }
+
+    /// When the ring says that it splits this socket's trains itself from
+    /// now on, the engine builds none for a minute and then has the ring
+    /// try again. The train it says that of is booked like any other.
+    #[test]
+    fn a_ring_that_gave_up_on_trains_is_asked_again_a_minute_later() {
+        for resent in [true, false] {
+            let mut tx = RingTx::new(true, 250);
+            put(&mut tx, 1000, 1, dst(1), 0);
+            put(&mut tx, 1000, 1, dst(1), 0);
+            assert_eq!(shape(&tx), [(2, 2000)]);
+            tx.pushed = 1;
+            tx.recs[0].flags |= TRAIN;
+            let tag = tx.tag(0);
+            tx.note_send(
+                Event::GsoDisabled {
+                    sock: SockId::new(0, 1),
+                    token: 1,
+                    errno: libc::EOPNOTSUPP,
+                    resent,
+                    tag,
+                },
+                500,
+            );
+            let mut booked = Vec::new();
+            tx.settle(500, |owner, _, sent, lost| booked.push((owner, sent, lost)));
+            assert_eq!(booked, [if resent { (0, 2, 0) } else { (0, 0, 2) }]);
+            assert_eq!(tx.stats.gso_trains, 0);
+            assert!(!tx.gso_active(500) && !tx.gso_active(499 + GSO_RETRY_US));
+            assert!(!tx.trains_to(&dst(9), 500), "to nobody");
+            assert!(tx.gso_active(500 + GSO_RETRY_US));
+            assert!(tx.gso_reenable, "the ring is told then");
+        }
     }
 
     /// Trains are counted when they have left, once, however often a full

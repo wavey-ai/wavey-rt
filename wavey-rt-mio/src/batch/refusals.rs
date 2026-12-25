@@ -14,15 +14,22 @@ use std::net::{IpAddr, Ipv4Addr};
 /// nothing is lost or late (the datagrams leave singly at once).
 pub const GSO_RETRY_US: u64 = 60_000_000;
 
-const SETS: usize = 64;
-const WAYS: usize = 4;
+const SETS: usize = 128;
+/// (Neighbouring addresses spread evenly over the sets, others do not: with
+/// four places to a set, and as many in all, some of 200 scattered hosts
+/// would already push each other out. With eight that begins near 300.)
+const WAYS: usize = 8;
+/// How many hosts can be remembered at a time, at best.
+pub const PLACES: usize = SETS * WAYS;
 
 /// `EIO` means that the route cannot segment, whatever the size: IPsec, or
-/// on older kernels a device without checksum offload. That may hold for
-/// every route of this machine, and with more viewers than the table has
-/// places each of their trains would be refused again and again. So when
-/// this many hosts in a row have refused trains with it...
-const ROUTES_WITHOUT: u32 = 8;
+/// on older kernels a device without checksum offload. As long as there is
+/// a place for every such host, each costs one refused train a minute, and
+/// nothing is gained by looking further. But it may hold for every route of
+/// this machine, and with more viewers than places their trains would be
+/// refused again and again. So when this many hosts in a row have refused
+/// one with `EIO` and pushed out another that was still remembered...
+const PUSHED_OUT: u32 = 8;
 /// ... and that has gone on for this long without one train leaving, nobody
 /// gets trains for [`GSO_RETRY_US`]. (Without a time, viewers behind a
 /// tunnel who are served one after the other would cost all others theirs:
@@ -40,15 +47,15 @@ pub struct Refusals {
     until: u64,
     /// No trains to anybody before this time.
     off_until: u64,
-    /// The hosts in a row that refused with `EIO`: how many, since when,
-    /// and how many trains had left by then.
+    /// The hosts in a row that refused with `EIO` and found no free place:
+    /// how many, since when, and how many trains had left by then.
     without: (u32, u64, u64),
 }
 
 impl Refusals {
     pub fn new() -> Self {
         Self {
-            places: vec![(Ipv4Addr::UNSPECIFIED.into(), 0); SETS * WAYS].into(),
+            places: vec![(Ipv4Addr::UNSPECIFIED.into(), 0); PLACES].into(),
             until: 0,
             off_until: 0,
             without: (0, 0, 0),
@@ -98,15 +105,16 @@ impl Refusals {
             .iter_mut()
             .min_by_key(|(h, until)| (*h != host, *until))
             .expect("a set has places");
+        let pushes_out = !known && now < place.1;
         self.until = now.saturating_add(GSO_RETRY_US);
         *place = (host, self.until);
-        if eio && !known {
+        if eio && pushes_out {
             let (hosts, since, then) = self.without;
             let age = now.saturating_sub(since);
             // (Older than a minute: the same hosts come round again.)
             if hosts == 0 || then != trains || age >= GSO_RETRY_US {
                 self.without = (1, now, trains);
-            } else if hosts + 1 >= ROUTES_WITHOUT && age >= WITHOUT_US {
+            } else if hosts + 1 >= PUSHED_OUT && age >= WITHOUT_US {
                 self.without.0 = 0;
                 self.off_until = self.until;
             } else {
@@ -168,6 +176,33 @@ mod tests {
         assert!(!r.any(t0) && !r.contains(six, t0));
     }
 
+    /// 250 hosts have a place each at any addresses, not only neighbouring
+    /// ones (in a few of these rounds one or two are unlucky).
+    #[test]
+    fn hosts_at_scattered_addresses_are_remembered_too() {
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut random = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..200 {
+            let mut r = Refusals::new();
+            let hosts: Vec<IpAddr> = (0..250)
+                .map(|_| match round % 2 {
+                    0 => IpAddr::V4((random() as u32).into()),
+                    _ => IpAddr::V6((u128::from(random()) << 64 | u128::from(random())).into()),
+                })
+                .collect();
+            for &host in &hosts {
+                r.insert(host, false, 0, 5);
+            }
+            let forgotten = hosts.iter().filter(|&&h| !r.contains(h, 6)).count();
+            assert!(forgotten <= 2, "round {round}: {forgotten} forgotten");
+        }
+    }
+
     /// Hundreds of neighbouring hosts fit. Any number of them changes only
     /// which ones are remembered, never what others get.
     #[test]
@@ -189,20 +224,52 @@ mod tests {
         assert!(!r.off(now));
         assert_eq!(kept(&r, 0..100, now), 0);
         assert_eq!(kept(&r, TOTAL - 100..TOTAL, now), 100);
-        assert_eq!(kept(&r, 0..TOTAL, now), SETS * WAYS);
+        assert_eq!(kept(&r, 0..TOTAL, now), PLACES);
         assert_eq!(kept(&r, TOTAL..TOTAL + 1_000, now), 0);
     }
 
-    /// Off for all only when nothing but refusals comes back, for a second.
+    /// Viewers behind a tunnel cost nobody else his trains while there is a
+    /// place for each, also when they come one by one and nobody else is
+    /// there: the next to come may well be on a path that takes trains.
+    #[test]
+    fn a_tunnel_alone_does_not_turn_trains_off() {
+        for (hosts, apart) in [
+            (1, 0),
+            (8, 200_000),
+            (12, 200_000),
+            (300, 1_000),
+            (900, 50_000),
+        ] {
+            let mut r = Refusals::new();
+            for n in 0..hosts {
+                let now = u64::from(n) * apart;
+                assert!(r.insert(v4(n), true, 0, now));
+                assert!(!r.off(now), "{hosts} hosts, {apart} us apart: off at {n}");
+            }
+        }
+        // The same ones again, every minute.
+        let mut r = Refusals::new();
+        for minute in 0..20 {
+            for n in 0..300 {
+                let now = minute * GSO_RETRY_US + u64::from(n) * 10_000;
+                assert!(r.insert(v4(n), true, 0, now));
+                assert!(!r.off(now));
+            }
+        }
+    }
+
+    /// Off for all only when nothing but refusals comes back, for a second,
+    /// from more hosts than can be remembered.
     #[test]
     fn a_machine_that_cannot_segment_stops_trying() {
         let t0 = 90_000_000;
-        // A thousand viewers, all refused, over and over.
+        const VIEWERS: u32 = 4 * PLACES as u32;
+        // Thousands of viewers, all refused, over and over.
         let mut r = Refusals::new();
         let mut now = t0;
         let mut refused = 0;
         while !r.off(now) {
-            for n in 0..1_000 {
+            for n in 0..VIEWERS {
                 if !r.off(now) && !r.contains(v4(n), now) {
                     r.insert(v4(n), true, 7, now);
                     refused += 1;
@@ -218,20 +285,21 @@ mod tests {
         // The same with an error that ICMP leads to: never.
         let mut r = Refusals::new();
         for round in 0..100 {
-            (0..1_000).for_each(|n| _ = r.insert(v4(n), false, 7, t0 + round * 40_000));
+            (0..VIEWERS).for_each(|n| _ = r.insert(v4(n), false, 7, t0 + round * 40_000));
             assert!(!r.off(t0 + round * 40_000));
         }
     }
 
-    /// Viewers behind a tunnel and others, served in rounds, the tunnel's
-    /// first: from the first frame on the others keep their trains.
+    /// More viewers behind a tunnel than there are places, and others,
+    /// served in rounds, the tunnel's first: from the first frame on the
+    /// others keep their trains.
     #[test]
     fn a_tunnel_does_not_cost_others_their_trains() {
         let mut r = Refusals::new();
         let mut trains = 0;
-        for frame in 0..10_000 {
+        for frame in 0..200 {
             let now = frame * 40_000;
-            for n in 0..300 {
+            for n in 0..4 * PLACES as u32 {
                 if !r.contains(v4(n), now) {
                     r.insert(v4(n), true, trains, now);
                 }
@@ -239,18 +307,5 @@ mod tests {
             }
             trains += 50;
         }
-        // A few hosts that come round every minute are not a row of many.
-        let mut r = Refusals::new();
-        for minute in 0..20 {
-            for n in 0..7 {
-                assert!(r.insert(
-                    v4(n),
-                    true,
-                    0,
-                    minute * GSO_RETRY_US + u64::from(n) * WITHOUT_US
-                ));
-            }
-        }
-        assert!(!r.off(20 * GSO_RETRY_US));
     }
 }
