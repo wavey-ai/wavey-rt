@@ -1357,6 +1357,36 @@ struct ServerOpts {
     /// thread to the last viewer they are for (`fan_*`), on the server's own
     /// clock. Costs an atomic per batch and shard and a clock reading.
     serve_stats: bool,
+    /// `--pin 1` (Linux): shard `w` runs on the `w`-th processor the process
+    /// may use and nowhere else. Without it the kernel now and then wakes two
+    /// shards on one processor, and the second starts when the first is done.
+    pin: bool,
+}
+
+/// Keeps the calling thread on the `w`-th processor (going round) that the
+/// process may run on. Returns whether the kernel agreed.
+fn pin_thread(w: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: an all-zero `cpu_set_t` is an empty set, and both calls get
+        // a valid one with its size; the CPU numbers are below CPU_SETSIZE.
+        unsafe {
+            let mut may: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, size, &mut may) != 0 {
+                return false;
+            }
+            let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &may)).collect();
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpus[w % cpus.len()], &mut one);
+            libc::sched_setaffinity(0, size, &one) == 0
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = w;
+        false
+    }
 }
 
 /// `--join-workers` when the option is not given: one per four shards, at
@@ -2823,6 +2853,7 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         uring_arena_kb: (arg_u64(args, "--uring-arena-kb", 256) as usize).clamp(64, 16 << 10),
         no_uring: arg_u64(args, "--no-uring", 0) != 0,
         serve_stats: arg_u64(args, "--serve-stats", 0) != 0,
+        pin: arg_u64(args, "--pin", 0) != 0,
     };
     let viewers = parse_aud_groups(&aud_spec, contribs, heavy_viewers);
     (o, viewers)
@@ -2843,11 +2874,29 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
 ///   when the two numbers share a factor, a stream's whole audience sits on
 ///   a few shards (with 8 and 8 on a single one), which serve it one viewer
 ///   after the other while the rest idle.
+/// - `dealt`: like `split`, but each stream's viewers are dealt to the shards
+///   one by one instead of in runs. Viewers next to each other in the list
+///   often have a network in common (and so its losses, which cost server
+///   time): `split` gives such a block to one or two shards, this to all.
+///   The price: feedback that arrives together also wakes more shards.
 fn assign_shards(viewers: &[ViewerSpec], workers: usize, shard_mode: &str) -> Vec<Vec<ViewerSpec>> {
     let total = viewers.len();
     let mut shard_viewers: Vec<Vec<ViewerSpec>> = (0..workers).map(|_| Vec::new()).collect();
+    let contribs = viewers.iter().map(|v| v.contrib_id + 1).max().unwrap_or(0);
+    if shard_mode == "dealt" {
+        // Each stream starts at the shard after the one that got the last
+        // viewer of the stream before it, so shard sizes differ by one at
+        // most here too.
+        let mut next = vec![0; contribs + 1];
+        viewers.iter().for_each(|v| next[v.contrib_id + 1] += 1);
+        (0..contribs).for_each(|c| next[c + 1] += next[c]);
+        for v in viewers {
+            shard_viewers[next[v.contrib_id] % workers].push(v.clone());
+            next[v.contrib_id] += 1;
+        }
+        return shard_viewers;
+    }
     if shard_mode == "split" {
-        let contribs = viewers.iter().map(|v| v.contrib_id + 1).max().unwrap_or(0);
         let mut left: Vec<usize> = vec![0; contribs];
         for v in viewers {
             left[v.contrib_id] += 1;
@@ -2983,10 +3032,15 @@ fn run_fanout_server(args: &[String], want_uring: bool) -> String {
                 t0,
                 end_us,
             };
-            shard_handles.push(sc.spawn(move || match poll {
-                ShardIo::Mio(poll) => shard_mio(cx, poll),
-                #[cfg(target_os = "linux")]
-                ShardIo::Uring(ring) => shard_uring(cx, ring),
+            shard_handles.push(sc.spawn(move || {
+                if cx.opts.pin && !pin_thread(cx.w) {
+                    eprintln!("server: shard {} could not be pinned", cx.w);
+                }
+                match poll {
+                    ShardIo::Mio(poll) => shard_mio(cx, poll),
+                    #[cfg(target_os = "linux")]
+                    ShardIo::Uring(ring) => shard_uring(cx, ring),
+                }
             }));
         }
         // The workers end when the last shard has dropped its sender.
@@ -3558,7 +3612,7 @@ mod tests {
     #[test]
     fn server_mio_delivers_with_every_shard_mode() {
         let lab = Lab::default();
-        for mode in ["contiguous", "striped", "split"] {
+        for mode in ["contiguous", "striped", "split", "dealt"] {
             let out = run_lab(&lab, run_server_mio, &format!("--shard-mode {mode}"));
             assert_eq!(jstr(&out.server, "shard_mode"), mode);
             assert_delivered(&out, &lab);
@@ -3658,18 +3712,25 @@ mod tests {
         // shards even to within one viewer.
         for (contribs, n, heavy, workers) in [(3, 100, 0, 7), (5, 3, 0, 4), (16, 33, 9, 8), (1, 10, 0, 3), (7, 500, 130, 6), (4, 0, 0, 4), (2, 9, 0, 1)] {
             let vs = viewers(contribs, n, heavy);
-            let shards = assign_shards(&vs, workers, "split");
-            assert_eq!(shards.len(), workers);
-            let mut all: Vec<usize> = ids(&shards).concat();
-            all.sort_unstable();
-            assert_eq!(all, (0..n).collect::<Vec<_>>());
-            let spread = |v: Vec<usize>| v.iter().max().unwrap() - v.iter().min().unwrap();
-            assert!(spread(shards.iter().map(Vec::len).collect()) <= 1, "{contribs} {n} {heavy} {workers}");
-            let sh = shares(&shards, contribs);
-            for c in 0..contribs {
-                assert!(spread(sh.iter().map(|s| s[c]).collect()) <= 1, "contributor {c} of {contribs} {n} {heavy} {workers}");
+            for mode in ["split", "dealt"] {
+                let shards = assign_shards(&vs, workers, mode);
+                assert_eq!(shards.len(), workers);
+                let mut all: Vec<usize> = ids(&shards).concat();
+                all.sort_unstable();
+                assert_eq!(all, (0..n).collect::<Vec<_>>());
+                let spread = |v: Vec<usize>| v.iter().max().unwrap() - v.iter().min().unwrap();
+                assert!(spread(shards.iter().map(Vec::len).collect()) <= 1, "{contribs} {n} {heavy} {workers}");
+                let sh = shares(&shards, contribs);
+                for c in 0..contribs {
+                    assert!(spread(sh.iter().map(|s| s[c]).collect()) <= 1, "contributor {c} of {contribs} {n} {heavy} {workers}");
+                }
             }
         }
+        // A block of neighbours of one stream: one shard's with `split`,
+        // everybody's when dealt.
+        let block = |mode: &str| -> Vec<usize> { assign_shards(&viewers(1, 256, 0), 8, mode).iter().map(|sv| sv.iter().filter(|v| v.id < 32).count()).collect() };
+        assert_eq!((block("split"), block("dealt")), (vec![32, 0, 0, 0, 0, 0, 0, 0], vec![4; 8]));
+
         // And the server reports what it used.
         let lab = Lab::default();
         let out = run_lab(&lab, run_server_mio, "");

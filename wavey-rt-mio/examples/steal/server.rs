@@ -2,7 +2,7 @@
 //! from busy ones. An experiment, not the default.
 //!
 //! Viewers are assigned to threads as in `split` (`--steal-home` picks
-//! another assignment) and cut into chunks of at most `--steal-chunk` (8)
+//! another assignment) and cut into chunks of at most `--steal-chunk` (2)
 //! viewers of one stream. A chunk owns everything that serves its viewers:
 //! sessions with their timers and keys, the connected sockets, its place in
 //! the streams, the key exchanges on their way back. [`Claims`] sees to it
@@ -26,12 +26,12 @@
 //!   backwards.
 //! - A thread serves its own chunks first and then takes the last chunk of
 //!   the thread with the most of them waiting, if that thread has at least
-//!   `--steal-min` (2) marked or in work. When a batch marks more than one
+//!   `--steal-min` (1) marked or in work. When a batch marks more than one
 //!   chunk of a thread, ingest wakes that many sleeping threads to help.
 //!
 //! **With io_uring** the ring stays with its thread (`SINGLE_ISSUER`,
-//! `DEFER_TASKRUN`: only the thread that created it may enter it), and need
-//! not move: what a thief needs is the chunk, plus a way to send from the
+//! `DEFER_TASKRUN`: one thread submits and enters, others get `EEXIST`), and
+//! need not move: what a thief needs is the chunk, plus a way to send from the
 //! chunk's socket. It would send through its own ring, in which the sockets
 //! of the other threads are registered too: one per thread with the shared
 //! socket model, all of the server's with connected ones. (A viewer must hear
@@ -39,7 +39,9 @@
 //! socket.) Receiving is harder: a multishot receive delivers into the
 //! buffers of the ring it was armed on, so the home thread would have to copy
 //! each datagram into an inbox of a chunk that is away. That is not written:
-//! see the measurements in the commit that added this file for why.
+//! with epoll, where stealing is cheap, dealing every stream's viewers to all
+//! threads beforehand (`--shard-mode dealt`) balances as well or better, at
+//! the price of more wake-ups. The figures are in this file's commits.
 
 #[path = "claims.rs"]
 mod claims;
@@ -66,8 +68,8 @@ pub(super) struct StealOpts {
 impl StealOpts {
     pub(super) fn parse(args: &[String]) -> Self {
         Self {
-            chunk: (arg_u64(args, "--steal-chunk", 8) as usize).clamp(1, 64),
-            min_backlog: arg_u64(args, "--steal-min", 2) as u32,
+            chunk: (arg_u64(args, "--steal-chunk", 2) as usize).clamp(1, 64),
+            min_backlog: arg_u64(args, "--steal-min", 1) as u32,
             home: arg_str(args, "--steal-home", "split"),
         }
     }
@@ -430,7 +432,7 @@ impl Worker<'_> {
 pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]) -> String {
     let so = StealOpts::parse(args);
     let workers = o.workers;
-    assert!(so.home != "steal", "--steal-home: contiguous, striped or split");
+    assert!(so.home != "steal", "--steal-home: contiguous, striped, split or dealt");
     let homes: Vec<Vec<Vec<ViewerSpec>>> = assign_shards(viewers, workers, &so.home).into_iter().map(|v| cut(v, so.chunk)).collect();
 
     let mut tails: Vec<Option<FeedTail>> = (0..o.contribs).map(|_| Some(FeedTail::new())).collect();
@@ -515,6 +517,9 @@ pub(super) fn run_server(args: &[String], o: &ServerOpts, viewers: &[ViewerSpec]
             .map(|(me, poll)| {
                 let join_tx = join_tx.clone();
                 sc.spawn(move || {
+                    if o.pin && !pin_thread(me) {
+                        eprintln!("server: thread {me} could not be pinned");
+                    }
                     let cpu_start = thread_cpu_ms();
                     let mut w =
                         Worker { me, sh, o, join_tx, t0, flusher: GsoFlusher::new(), rxm: RxMulti::new(), steals: 0, pkts: 0, fan_us: Vec::new() };

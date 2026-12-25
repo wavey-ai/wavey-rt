@@ -189,6 +189,12 @@ def server_cmd_for(
         return f"{RUST_BIN} server-mio --shard-mode striped {common}"
     if engine == "rust-mio-split":
         return f"{RUST_BIN} server-mio --shard-mode split {common}"
+    # No scenario lists these two: add them with --variant, e.g.
+    # --variant 'steal=rust-mio-steal:--serve-stats 1'.
+    if engine == "rust-mio-dealt":
+        return f"{RUST_BIN} server-mio --shard-mode dealt {common}"
+    if engine == "rust-mio-steal":
+        return f"{RUST_BIN} server-mio --shard-mode steal {common}"
     if engine == "rust-uring":
         return f"{RUST_BIN} server-uring --shard-mode contiguous {common} {RUST_URING_EXTRA}".rstrip()
     if engine == "rust-uring-striped":
