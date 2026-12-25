@@ -461,7 +461,8 @@ impl MeshRelay {
                 self.upstream = None;
             }
         }
-        if let Some(id) = self.rx_engine.pop_accepted() {
+        // (The last one named is the upstream: `Engine::set_single_listener`.)
+        while let Some(id) = self.rx_engine.pop_accepted() {
             self.upstream = Some(id);
         }
         // The downstream side only consumes control traffic.

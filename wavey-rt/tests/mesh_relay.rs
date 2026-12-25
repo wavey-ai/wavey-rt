@@ -2,9 +2,11 @@
 //! edge intact through the shared-buffer forward path.
 
 use mio::{Events, Poll, Token};
+use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 use wavey_rt::mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 use wavey_rt::Priority;
+use wavey_rt_core::wire::{CommonHeader, HandshakePayload, PacketType, COMMON_HDR_LEN};
 use wavey_rt_mio::Engine;
 
 struct Node {
@@ -112,5 +114,77 @@ fn relay_forwards_one_upstream_to_three_edges_from_shared_runs() {
         let stats = relay.downstream_stats(i).unwrap();
         assert_eq!(stats.enqueue_rejected, 0);
         assert!(stats.pkts_sent >= sent_units);
+    }
+}
+
+/// A stranger that says hello to the relay and answers its ServerHello with
+/// a path probe (which takes no keys) does not keep the upstream out.
+#[test]
+fn a_stranger_does_not_take_the_place_of_the_upstream() {
+    let mut edge = Node::new(true);
+    let mut relay = MeshRelay::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &[edge.eng.local_addr()],
+        MediaLane::Video4k,
+        200,
+    )
+    .unwrap();
+    // A real caller's hello, sent on from an address of the stranger's own.
+    let cfg = MediaLane::Video4k.session_config(200);
+    let trap = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut victim = Node::new(false);
+    victim
+        .eng
+        .connect(Instant::now(), trap.local_addr().unwrap(), cfg.clone());
+    let mut buf = [0u8; 2048];
+    let n = trap.recv(&mut buf).unwrap();
+    trap.set_nonblocking(true).unwrap();
+    trap.send_to(&buf[..n], relay.listen_addr()).unwrap();
+    let mut probes = 0;
+    for _ in 0..200 {
+        relay.step(Duration::from_millis(1)).unwrap();
+        edge.pump();
+        while let Ok(n) = trap.recv(&mut buf) {
+            let h = CommonHeader::decode(&buf[..n]).unwrap();
+            if h.pkt_type != PacketType::Handshake {
+                continue;
+            }
+            let mut probe = [0u8; COMMON_HDR_LEN];
+            CommonHeader {
+                pkt_type: PacketType::PathProbe,
+                flags: 0,
+                path_id: 0,
+                payload_len: 0,
+                conn_id: HandshakePayload::decode(&buf[COMMON_HDR_LEN..n]).unwrap().peer_conn_id,
+                seq: 1_000,
+                timestamp_us: 100,
+            }
+            .encode(&mut probe);
+            trap.send_to(&probe, relay.listen_addr()).unwrap();
+            probes += 1;
+        }
+    }
+    assert!(probes >= 1, "the relay did not answer the stranger");
+
+    // Two upstreams, one after the other: the second after a reset, which
+    // has to let go of the first and not of the stranger.
+    for round in 0..2u32 {
+        let mut origin = Node::new(false);
+        let cid = origin
+            .eng
+            .connect(Instant::now(), relay.listen_addr(), cfg.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut f = 100 * round;
+        while !edge.objs.iter().any(|o| o.payload == [round as u8; 900]) {
+            assert!(Instant::now() < deadline, "upstream {round} was locked out");
+            f += 1;
+            let _ = origin
+                .eng
+                .send_frame(Instant::now(), cid, f, Priority::Ref, &[round as u8; 900]);
+            origin.pump();
+            relay.step(Duration::from_millis(1)).unwrap();
+            edge.pump();
+        }
+        relay.reset_upstream();
     }
 }
