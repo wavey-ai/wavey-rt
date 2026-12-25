@@ -22,9 +22,9 @@ export WAVEY_RT_RESIDUE_LONG=1
 # `lto = false` Cargo still does thin LTO among the units of one crate, so with
 # one unit there is none at all.
 #
-# Not here, because it does leave something: `opt-level` 1 and "s",
-# `lto = "off"` with more than one unit, and a profile (`-Cprofile-use`) without
-# `-Cllvm-args=-disable-preinline`. `pgo.sh` looks at the build with a profile.
+# Not here, because it does leave something: `opt-level` 1 and "s", and
+# `lto = "off"` with more than one unit. The same goes for a profile
+# (`-Cprofile-use`) unless it is made as in `pgo.sh`, which looks at that build.
 #
 # On a Zen 3 `native` fails in `stack_moves.sh`: the AVX-512 open, which that CPU
 # cannot run, then has one move of 64 bytes of received ciphertext.

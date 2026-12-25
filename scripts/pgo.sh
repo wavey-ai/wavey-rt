@@ -86,7 +86,7 @@ crate() { grep -oE 'Cs[0-9A-Za-z]+_13wavey_rt_core' | sort -u; }
 export WAVEY_RT_RESIDUE_LONG=1
 "$residue" --nocapture | grep 'left on the stack'
 "$handshake" > "$out/handshake.log" 2>&1 ||
-  { grep -E '^(thread|test) |goes deeper' "$out/handshake.log"; echo "a handshake leaves something behind"; exit 1; }
+  { grep -E '^(thread|test) |goes deeper' "$out/handshake.log"; echo "handshake_residue.rs FAILED: a handshake may leave a secret behind"; exit 1; }
 echo "a handshake: nothing left behind"
 [ "$(uname -m)" != x86_64 ] || scripts/stack_moves.sh "$residue"
 echo "built in $root/$target/release with RUSTFLAGS='$RUSTFLAGS'"
