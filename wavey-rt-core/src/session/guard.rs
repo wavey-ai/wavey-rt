@@ -8,8 +8,8 @@ use crate::path::MAX_PATHS;
 /// and on how far back a repeated datagram is recognised.
 ///
 /// The defaults are far from what media needs: each field says how far, as
-/// measured over this repository's simulated and real streams (up to 324
-/// Mbit/s, 0 to 45 % loss). Past a bound the session goes on without what was
+/// measured over this repository's simulated and real streams (up to 600
+/// Mbit/s, 0 to 45 % loss, received one by one or in turns of up to 50 ms). Past a bound the session goes on without what was
 /// asked for, as if the datagram had been lost, and works as usual again as
 /// soon as the peer asks for less.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,23 +25,28 @@ pub struct SessionLimits {
     /// can be further behind, but are none of those three anyway.
     pub replay_window: u32,
     /// Row operations of the FEC decoder a peer may cause per millisecond in
-    /// the long run. One is the work of adding one packet, or an equation
-    /// about 64 of them, to another: about 1,100 instructions. They are
-    /// estimated from above before the work is done; repairs that would take
+    /// the long run. One is the work of adding an equation about up to 64
+    /// packets to another: about 1,100 instructions. They are estimated from
+    /// the packets missing before the work is done; repairs that would take
     /// more are dropped, and retransmission heals the loss.
     ///
-    /// Default 16,384, which is about a core: heavy loss at a high rate takes
-    /// that much. Of 8,481 simulated lossy streams none needed more, and 59
-    /// more than 4,096, so a server that does not know its senders can set
-    /// that and lose a little FEC on the worst links.
+    /// Default 4,096. That was seen to be enough for 324 Mbit/s with 25 %
+    /// loss and 30 % repairs over 256 packets, or 600 Mbit/s over 64, and
+    /// half of it for everything else; the most costly of the attacks tried
+    /// (`tests/hostile_session.rs`) got 4.6 billion instructions a second. A server that does not know its senders can set 1,024: enough
+    /// for 4K video with the presets on a link that loses a fifth.
     pub decoder_rows_per_ms: u32,
-    /// Row operations a peer may save up for a burst. Default 131,072; at the
-    /// default rate the most seen was 90,538 (320 packets a frame, 25 %
-    /// loss, 250 ms round trip), and all but 15 streams stayed below 9,700.
+    /// Row operations a peer may save up for a burst. Default 262,144. The
+    /// most seen at the default rate was 206,052, for the first stream above
+    /// after its receiver stood still for 50 ms; with the repairs the
+    /// presets send, 16,968.
     pub decoder_rows_burst: u32,
     /// Row operations for the datagrams of one instant, that is of one turn
-    /// of an engine: what other sessions on the thread may have to wait for.
-    /// Default 16,384, one to two milliseconds; the most seen was 7,168.
+    /// of an engine, for each millisecond since the turn before (at least
+    /// one): what other sessions on the thread may have to wait for. A turn
+    /// that comes late has more to do, so it may take more, up to the burst.
+    /// Default 24,576; the most seen was 18,153, at 600 Mbit/s with 25 %
+    /// loss.
     pub decoder_rows_per_turn: u32,
     /// Memory the FEC decoder may take (bytes). A decoder found to hold more
     /// when a repair arrives is emptied first. Default 3 MiB; the most seen
@@ -77,9 +82,9 @@ impl Default for SessionLimits {
     fn default() -> Self {
         Self {
             replay_window: 4_096,
-            decoder_rows_per_ms: 16_384,
-            decoder_rows_burst: 131_072,
-            decoder_rows_per_turn: 16_384,
+            decoder_rows_per_ms: 4_096,
+            decoder_rows_burst: 262_144,
+            decoder_rows_per_turn: 24_576,
             decoder_bytes: 3 << 20,
             nak_lookups_per_ms: 2_048,
             nak_lookups_burst: 32_768,
@@ -105,33 +110,34 @@ pub enum Arrival {
 }
 
 /// The sequence numbers that have arrived of one kind of datagram on one
-/// path. Those since the last disorder, all in a row, are remembered by
-/// their ends, so that the next one in order costs an addition; those before
-/// are in a bitmap that slides with the newest.
+/// path, counted on past 32 bits. Those since the last disorder, all in a
+/// row, are remembered by their ends, so that the next one in order costs an
+/// addition; those before are in a bitmap that slides with the newest.
 struct Seen {
-    newest: u32,
+    newest: u64,
     /// `run..=newest` have all arrived. After the newest: none has yet.
-    run: u32,
+    run: u64,
     /// The newest that is in `bits`, and never after `run`.
-    noted: u32,
+    noted: u64,
     /// One bit for each sequence number, in place (`seq` modulo the size);
     /// a power of two words, none before the first disorder.
     bits: Box<[u64]>,
 }
 
+/// What sequence number 0 of a session counts as. Not 0, so that one before
+/// it is still a number.
+const FIRST: u64 = 1 << 32;
+
 impl Default for Seen {
     fn default() -> Self {
         Self {
-            newest: 0,
-            run: 1,
-            noted: 0,
+            newest: FIRST - 1,
+            run: FIRST,
+            noted: FIRST,
             bits: Box::default(),
         }
     }
 }
-
-/// Sequence numbers in words: `seq >> 6`, which wraps here.
-const WORDS: u32 = u32::MAX >> 6;
 
 impl Seen {
     /// Words of the bitmap for a window of `packets`.
@@ -141,36 +147,75 @@ impl Seen {
             .div_ceil(64)
     }
 
-    #[inline(always)]
-    fn mark(&mut self, seq: u32, words: usize) -> Arrival {
-        if seq == self.newest.wrapping_add(1) {
-            self.newest = seq;
-            return Arrival::Newest;
-        }
-        self.mark_disorder(seq, words)
+    fn is_empty(&self) -> bool {
+        self.run > self.newest
     }
 
-    #[inline(never)]
-    fn mark_disorder(&mut self, seq: u32, words: usize) -> Arrival {
+    /// Notes `seq` if it is the one after the newest.
+    #[inline(always)]
+    fn follows(&mut self, seq: u32) -> bool {
+        let next = self.newest + 1;
+        if next as u32 == seq {
+            self.newest = next;
+        }
+        next as u32 == seq
+    }
+
+    /// Notes one that is near the newest, as on a path that takes turns with
+    /// another or where neighbours change places, if everything so far is in
+    /// the bitmap.
+    #[inline]
+    fn near(&mut self, seq: u32) -> Option<Arrival> {
+        if self.noted != self.newest || self.bits.is_empty() {
+            return None;
+        }
+        let ahead = i64::from(seq.wrapping_sub(self.newest as u32) as i32);
+        let seq = self.newest.wrapping_add_signed(ahead);
+        if ahead <= 0 {
+            return (ahead.unsigned_abs() as usize <= self.reach()).then(|| self.mark_late(seq));
+        }
+        if ahead > 64 {
+            return None;
+        }
+        if seq >> 6 != self.newest >> 6 {
+            let w = self.word(seq);
+            self.bits[w] = 0;
+        }
+        self.note(seq);
+        (self.newest, self.run, self.noted) = (seq, seq, seq);
+        Some(Arrival::Newest)
+    }
+
+    /// Notes any other.
+    fn mark_disorder(&mut self, seq: u64, words: usize) -> Arrival {
+        if self.is_empty() {
+            (self.newest, self.run, self.noted) = (seq, seq, seq);
+            if !self.bits.is_empty() {
+                self.note(seq);
+            }
+            return Arrival::Newest;
+        }
         if self.bits.is_empty() {
             self.bits = vec![0; words].into_boxed_slice();
-            if self.run == self.newest.wrapping_add(1) {
-                // The very first.
-                (self.newest, self.run, self.noted) = (seq, seq, seq);
-                self.note(seq);
-                return Arrival::Newest;
-            }
             self.noted = self.run;
         }
         self.note_run();
-        let ahead = seq.wrapping_sub(self.newest);
-        if ahead != 0 && ahead < 1 << 31 {
+        if seq > self.newest {
             self.enter(seq);
             (self.newest, self.run, self.noted) = (seq, seq, seq);
             self.note(seq);
             return Arrival::Newest;
         }
-        if ahead.wrapping_neg() as usize > self.reach() || self.noted(seq) {
+        if self.newest - seq > self.reach() as u64 {
+            return Arrival::Unproven;
+        }
+        self.mark_late(seq)
+    }
+
+    /// Notes one within reach behind the newest.
+    #[inline]
+    fn mark_late(&mut self, seq: u64) -> Arrival {
+        if self.noted(seq) {
             return Arrival::Unproven;
         }
         self.note(seq);
@@ -179,29 +224,33 @@ impl Seen {
 
     /// How far behind the newest is still told apart: the word that holds
     /// the newest is only partly behind it.
+    #[inline]
     fn reach(&self) -> usize {
         (self.bits.len() - 1) * 64
     }
 
-    fn word(&self, seq: u32) -> usize {
+    #[inline]
+    fn word(&self, seq: u64) -> usize {
         (seq >> 6) as usize & (self.bits.len() - 1)
     }
 
-    fn note(&mut self, seq: u32) {
+    #[inline]
+    fn note(&mut self, seq: u64) {
         let w = self.word(seq);
         self.bits[w] |= 1 << (seq & 63);
     }
 
-    fn noted(&self, seq: u32) -> bool {
+    #[inline]
+    fn noted(&self, seq: u64) -> bool {
         self.bits[self.word(seq)] & 1 << (seq & 63) != 0
     }
 
     /// Empties the words after that of `noted`, up to that of `seq`: they
     /// hold bits of a window ago.
-    fn enter(&mut self, seq: u32) {
-        let entered = (seq >> 6).wrapping_sub(self.noted >> 6) & WORDS;
-        for i in 1..=(entered as usize).min(self.bits.len()) {
-            let w = ((self.noted >> 6) as usize + i) & (self.bits.len() - 1);
+    fn enter(&mut self, seq: u64) {
+        let (last, end) = (self.noted >> 6, seq >> 6);
+        for w in last + 1..=end.min(last + self.bits.len() as u64) {
+            let w = w as usize & (self.bits.len() - 1);
             self.bits[w] = 0;
         }
     }
@@ -209,31 +258,26 @@ impl Seen {
     /// Brings the bitmap up to date.
     fn note_run(&mut self) {
         self.enter(self.newest);
-        let far = self.newest.wrapping_sub(self.run) as usize > self.reach();
-        let first = if far {
-            self.newest.wrapping_sub(self.reach() as u32)
-        } else {
-            self.run
-        };
-        let (mut at, last) = (first >> 6, self.newest >> 6);
+        let first = self.run.max(self.newest - self.reach() as u64);
+        let last = self.newest >> 6;
         let mut bits = u64::MAX << (first & 63);
-        while at != last {
+        for at in first >> 6..last {
             let w = at as usize & (self.bits.len() - 1);
             self.bits[w] |= bits;
             bits = u64::MAX;
-            at = (at + 1) & WORDS;
         }
-        let w = at as usize & (self.bits.len() - 1);
+        let w = last as usize & (self.bits.len() - 1);
         self.bits[w] |= bits & (u64::MAX >> (63 - (self.newest & 63)));
         (self.run, self.noted) = (self.newest, self.newest);
     }
 
-    fn contains(&self, seq: u32) -> bool {
-        if seq.wrapping_sub(self.run) <= self.newest.wrapping_sub(self.run) {
-            return self.run != self.newest.wrapping_add(1);
+    fn contains(&self, seq: u64) -> bool {
+        if (self.run..=self.newest).contains(&seq) {
+            return true;
         }
         !self.bits.is_empty()
-            && self.newest.wrapping_sub(seq) as usize <= self.reach()
+            && seq < self.newest
+            && self.newest - seq <= self.reach() as u64
             && self.noted(seq)
     }
 }
@@ -250,9 +294,11 @@ pub(super) enum Kind {
 ///
 /// The copies of a packet that go out on two paths share its sequence number
 /// and differ in the path they name, so each path is remembered on its own:
-/// both copies count, and a repeated one does not. Allocates nothing until
-/// a datagram arrives out of order, and then 512 bytes (by default) for each
-/// kind that does on each path.
+/// both copies count, and a repeated one does not. All paths count from the
+/// same start, by the newest that has arrived on any: a path that was idle
+/// while the others went on for billions of packets is behind, not ahead.
+/// Allocates nothing until a datagram arrives out of order, and then 512
+/// bytes (by default) for each kind that does on each path.
 pub(super) struct ReplayGuard {
     words: usize,
     /// In order of appearance. Paths beyond [`MAX_PATHS`], which the path
@@ -271,18 +317,47 @@ impl ReplayGuard {
     /// Notes an authentic datagram.
     #[inline]
     pub fn arrived(&mut self, kind: Kind, path: u8, seq: u32) -> Arrival {
-        match self.paths.first_mut() {
-            Some(p) if p.0 == path => p.1[kind as usize].mark(seq, self.words),
-            _ => self.arrived_elsewhere(kind, path, seq),
+        if let Some(p) = self.paths.first_mut() {
+            if p.0 == path && p.1[kind as usize].follows(seq) {
+                return Arrival::Newest;
+            }
         }
+        self.arrived_elsewhere(kind, path, seq)
     }
 
     #[inline(never)]
     fn arrived_elsewhere(&mut self, kind: Kind, path: u8, seq: u32) -> Arrival {
-        let i = self.index_of(path);
-        self.paths[i].1[kind as usize].mark(seq, self.words)
+        if let Some(p) = self.paths.iter_mut().take(MAX_PATHS).find(|p| p.0 == path) {
+            let seen = &mut p.1[kind as usize];
+            if seen.follows(seq) {
+                return Arrival::Newest;
+            }
+            if let Some(arrival) = seen.near(seq) {
+                return arrival;
+            }
+        }
+        self.arrived_far(kind, path, seq)
     }
 
+    #[inline(never)]
+    fn arrived_far(&mut self, kind: Kind, path: u8, seq: u32) -> Arrival {
+        let i = self.index_of(path);
+        let seq = self.count(kind, seq);
+        self.paths[i].1[kind as usize].mark_disorder(seq, self.words)
+    }
+
+    /// `seq` counted on past 32 bits: the one nearest to the newest of its
+    /// kind on any path.
+    #[inline]
+    fn count(&self, kind: Kind, seq: u32) -> u64 {
+        let of_kind = self.paths.iter().map(|p| &p.1[kind as usize]);
+        match of_kind.filter(|s| !s.is_empty()).map(|s| s.newest).max() {
+            Some(n) => n.wrapping_add_signed(i64::from(seq.wrapping_sub(n as u32) as i32)),
+            None => FIRST + u64::from(seq),
+        }
+    }
+
+    #[inline]
     fn index_of(&mut self, path: u8) -> usize {
         if let Some(i) = self.paths.iter().take(MAX_PATHS).position(|p| p.0 == path) {
             return i;
@@ -297,11 +372,12 @@ impl ReplayGuard {
     /// over another path too.
     #[inline]
     pub fn came_over_another_path(&self, kind: Kind, path: u8, seq: u32) -> bool {
-        self.paths.len() > 1
-            && self
-                .paths
+        self.paths.len() > 1 && {
+            let seq = self.count(kind, seq);
+            self.paths
                 .iter()
                 .any(|p| p.0 != path && p.1[kind as usize].contains(seq))
+        }
     }
 }
 
@@ -311,8 +387,10 @@ pub(super) struct Budget {
     /// In thousandths.
     left: u64,
     at_us: u64,
-    /// Taken at `at_us`.
+    /// Taken at `at_us`, and the whole milliseconds since the time before
+    /// (at least one).
     now: u32,
+    ms: u32,
 }
 
 impl Budget {
@@ -321,17 +399,20 @@ impl Budget {
             left: u64::from(burst) * 1_000,
             at_us: 0,
             now: 0,
+            ms: 1,
         }
     }
 
     /// Takes `cost`, or nothing and returns false. `at_once` bounds what is
-    /// taken at the same `now_us`.
+    /// taken at the same `now_us`, for each millisecond since the last time:
+    /// what arrived in ten milliseconds is ten times as much work.
     #[inline]
     pub fn take(&mut self, now_us: u64, cost: u32, per_ms: u32, burst: u32, at_once: u32) -> bool {
         let since = now_us.saturating_sub(self.at_us);
         if since != 0 {
             self.at_us = now_us;
             self.now = 0;
+            self.ms = (since / 1_000).clamp(1, u32::MAX.into()) as u32;
             self.left = self
                 .left
                 .saturating_add(since.saturating_mul(u64::from(per_ms)))
@@ -339,7 +420,7 @@ impl Budget {
         }
         let now = self.now.saturating_add(cost);
         match self.left.checked_sub(u64::from(cost) * 1_000) {
-            Some(left) if now <= at_once => {
+            Some(left) if now <= at_once.saturating_mul(self.ms) => {
                 (self.left, self.now) = (left, now);
                 true
             }
@@ -363,10 +444,11 @@ mod tests {
             x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
             ((x >> 33) as u32) % n
         };
-        for start in [0u32, 1, 5, 1_000, u32::MAX - 300] {
+        let k = Kind::Source;
+        for start in [0u32, 1, 5, 1_000, 1 << 31, u32::MAX - 300] {
             for reach in [2u32, 70, 300, 5_000] {
-                let mut s = Seen::default();
-                let (words, size) = (Seen::words(256), 256);
+                let mut g = ReplayGuard::new(256);
+                let size = 256;
                 let mut set = HashSet::new();
                 let (mut newest, mut in_order) = (start, 0);
                 for n in 0..20_000 {
@@ -392,19 +474,52 @@ mod tests {
                     } else {
                         Arrival::Late
                     };
+                    let has = |g: &ReplayGuard, seq| {
+                        let seq = g.count(k, seq);
+                        g.paths.first().is_some_and(|p| p.1[0].contains(seq))
+                    };
                     // Beyond the window it may still know a packet of a long
                     // run, but never one that did not arrive.
-                    let (has, known) = (s.contains(seq), n != 0 && set.contains(&seq));
+                    let (known, had) = (n != 0 && set.contains(&seq), has(&g, seq));
                     if newest.wrapping_sub(seq) <= size - 64 {
-                        assert_eq!(has, known, "{start} {reach} {n}");
+                        assert_eq!(had, known, "{start} {reach} {n}");
                     }
-                    assert!(known || !has, "{start} {reach} {n}");
-                    assert_eq!(s.mark(seq, words), want, "{start} {reach} {n}");
+                    assert!(known || !had, "{start} {reach} {n}");
+                    assert_eq!(g.arrived(k, 0, seq), want, "{start} {reach} {n}");
                     set.insert(seq);
                     let other = newest.wrapping_sub(rnd(size - 63));
-                    assert_eq!(s.contains(other), set.contains(&other), "{start} {n}");
-                    assert!(!s.contains(newest.wrapping_add(1 + rnd(300))));
+                    assert_eq!(has(&g, other), set.contains(&other), "{start} {n}");
+                    assert!(!has(&g, newest.wrapping_add(1 + rnd(300))));
                 }
+            }
+        }
+    }
+
+    /// A backup path that is needed after any number of packets on the
+    /// others shows where the peer is, from its first datagram on, and what
+    /// it carried before still does not.
+    #[test]
+    fn a_path_idle_for_billions_of_packets_is_not_a_replay() {
+        for kind in [Kind::Source, Kind::Repair, Kind::Feedback] {
+            for idle in [100u64, 1 << 20, (1 << 31) + 1_000, 3 << 30, 5 << 30] {
+                let mut g = ReplayGuard::new(4_096);
+                for seq in 0..100 {
+                    g.arrived(kind, (seq % 2) as u8, seq);
+                }
+                let mut at = 100;
+                while at < 100 + idle {
+                    at = (at + (1 << 29)).min(100 + idle);
+                    assert_eq!(g.arrived(kind, 0, at as u32), Arrival::Newest);
+                }
+                for seq in at + 1..at + 300 {
+                    assert_eq!(g.arrived(kind, 1, seq as u32), Arrival::Newest, "{idle}");
+                    assert_eq!(g.arrived(kind, 1, seq as u32), Arrival::Unproven);
+                    assert_eq!(g.arrived(kind, 0, seq as u32), Arrival::Newest);
+                }
+                if idle < 1 << 31 {
+                    assert_eq!(g.arrived(kind, 1, 99), Arrival::Unproven);
+                }
+                assert_eq!(g.arrived(kind, 1, at as u32 - 1), Arrival::Late);
             }
         }
     }
@@ -449,6 +564,11 @@ mod tests {
         let mut b = Budget::full(10);
         assert!(b.take(7, 2, 0, 10, 3) && !b.take(7, 2, 0, 10, 3) && b.take(7, 1, 0, 10, 3));
         assert!(!b.take(7, 1, 0, 10, 3) && b.take(8, 3, 0, 10, 3));
+        // After three milliseconds three times that.
+        let mut b = Budget::full(100);
+        assert!(b.take(1_000, 1, 0, 100, 3) && b.take(4_900, 9, 0, 100, 3));
+        assert!(!b.take(4_900, 1, 0, 100, 3) && b.take(5_800, 3, 0, 100, 3));
+        assert!(!b.take(5_800, 1, 0, 100, 3));
         let mut none = Budget::full(u32::MAX);
         for _ in 0..1_000 {
             assert!(none.take(5, 1 << 20, u32::MAX, u32::MAX, u32::MAX));

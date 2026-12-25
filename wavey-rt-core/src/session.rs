@@ -1245,10 +1245,12 @@ pub struct Session {
     /// the first): what an unauthenticated PathProbe may claim.
     rtt_ceiling_us: u32,
     rtt_floor_us: u32,
-    /// Row operations of the FEC decoder, the widest repair window among its
-    /// pending equations and the end of the newest.
+    /// The shortest is only known to be no more than that: no measurement
+    /// has been exact yet.
+    rtt_floor_loose: bool,
+    /// Row operations of the FEC decoder, and the end of the newest window
+    /// among its pending equations.
     decoder_budget: Budget,
-    decoder_widest: u16,
     decoder_end: u32,
     /// What the equations are longer than their windows, in 64 packets.
     decoder_long: u32,
@@ -1354,8 +1356,8 @@ impl Session {
             last_arrival: Arrival::Unproven,
             rtt_ceiling_us: 0,
             rtt_floor_us: 0,
+            rtt_floor_loose: true,
             decoder_budget: Budget::full(limits.decoder_rows_burst),
-            decoder_widest: 0,
             decoder_end: 0,
             decoder_long: 0,
             nak_budget: Budget::full(limits.nak_lookups_burst),
@@ -2881,6 +2883,11 @@ impl Session {
 
     /// Notes a round trip that authentic datagrams show took `us` or less,
     /// and exactly `us` if `exact`.
+    ///
+    /// While the estimate is far too low every packet is asked for again
+    /// before it can be here, and no measurement is exact. So the others
+    /// count as the shortest too until there is one: or a forged probe that
+    /// comes first and says 50 µs would be believed for good.
     #[inline(never)]
     fn note_measured_rtt(&mut self, us: u64, exact: bool) {
         if self.cfg.crypto.is_none() {
@@ -2889,7 +2896,11 @@ impl Session {
         let us = us.clamp(50, 10_000_000) as u32;
         let first = self.rtt_ceiling_us == 0;
         self.rtt_ceiling_us = us.max(self.rtt_ceiling_us - self.rtt_ceiling_us / 4);
-        if exact && (self.rtt_floor_us == 0 || us < self.rtt_floor_us) {
+        if self.rtt_floor_loose && exact {
+            (self.rtt_floor_us, self.rtt_floor_loose) = (us, false);
+        } else if self.rtt_floor_us == 0
+            || (us < self.rtt_floor_us && (exact || self.rtt_floor_loose))
+        {
             self.rtt_floor_us = us;
         }
         if first && !self.agrees_with_measured_rtt(self.rtt.srtt_us()) {
@@ -3122,7 +3133,7 @@ impl Session {
         let rcv_ring = &self.rcv_ring;
         let rcv_slab = &self.rcv_slab;
         let rcv_mask = self.rcv_mask;
-        let expire_floor = self.rcv_start.wrapping_sub(self.fec_keep_back() as u32);
+        let expire_floor = self.fec_floor();
         self.fec_recovered_meta.clear();
         self.fec_recovered_slab.clear();
         let metas = &mut self.fec_recovered_meta;
@@ -3168,16 +3179,20 @@ impl Session {
     }
 
     /// Charges the peer for the work of one repair, if it is about a missing
-    /// packet: a row operation for each packet of its window, one for each
-    /// pending equation that may contain a packet it is about, and one for
-    /// each it may be subtracted from. The last two grow with the number of
-    /// packets the equations are about. False if that is more than the peer
-    /// may still ask for.
+    /// packet. False if that is more than the peer may still ask for.
     ///
-    /// Windows that each begin where the one before ends make every pending
-    /// equation one about the packets of all later ones, so that a single
-    /// datagram can take 100 million instructions. The decoder does not tell
-    /// how long its equations are, but the memory they take shows it.
+    /// The decoder does not tell what it does, so this is a bound from
+    /// above, by the packets missing nearby. No two pending equations begin
+    /// with the same packet and none begins with one that is here, so a
+    /// repair is reduced by no more of them than its window lacks packets.
+    /// It is then subtracted from those that contain its first packet, which
+    /// begin at most a window before it. How long they are goes by the same
+    /// number. What present packets add is a quarter of an operation each.
+    ///
+    /// Windows that each begin where the one before ends can make every
+    /// pending equation one about the packets of all later ones, so that a
+    /// single datagram takes 100 million instructions. The memory they take
+    /// shows it.
     #[inline(never)]
     fn may_decode(&mut self, now_us: u64, rh: &RepairHeader) -> bool {
         let end = rh.win_base.wrapping_add(u32::from(rh.win_len));
@@ -3185,12 +3200,9 @@ impl Session {
             return true; // Nothing is missing: the decoder only looks.
         }
         let mut pending = self.fec_dec.active_pivots() as u32;
-        if pending == 0 {
-            self.decoder_widest = 0;
-        }
         let (mut missing, mut long) = (0, 0);
         if pending != 0 {
-            missing = self.missing_in(rh.win_base, rh.win_len);
+            missing = self.missing_in(rh.win_base, rh.win_len.into());
             if missing == 0 {
                 return true;
             }
@@ -3200,26 +3212,48 @@ impl Session {
                 self.fec_dec.warm_up();
                 pending = 0;
             } else {
-                // 128 KiB are 64 terms for each of the most equations.
+                // 128 KiB are 64 terms for each of 256 equations.
                 long = (held.saturating_sub(most as usize / 2) >> 17) as u32;
             }
         }
         self.decoder_long = long;
-        if pending == 0 || seq_lt(self.decoder_end, end) {
+        let mut rows = u32::from(rh.win_len).div_ceil(4);
+        if pending == 0 {
             self.decoder_end = end;
+        } else {
+            rows += self.rows_about(rh.win_base, missing, pending, missing.min(pending));
+            if seq_lt(self.decoder_end, end) {
+                self.decoder_end = end;
+            }
         }
-        self.decoder_widest = self.decoder_widest.max(rh.win_len);
-        let wide = u32::from(self.decoder_widest - 1) / 64;
-        let rows = u32::from(rh.win_len) + (pending + missing.min(pending)) * (1 + wide + long);
         self.take_rows(now_us, rows)
     }
 
-    /// Packets of a repair window the decoder would have to solve for: none
-    /// if it is about one that is no longer kept.
-    fn missing_in(&self, base: u32, len: u16) -> u32 {
-        let floor = self.rcv_start.wrapping_sub(self.fec_keep_back() as u32);
+    /// Row operations for `reduced` equations and all of the `pending` ones
+    /// that may contain packet `seq`, from which on `missing` are missing.
+    fn rows_about(&self, seq: u32, missing: u32, pending: u32, reduced: u32) -> u32 {
+        let mut near = missing;
+        if pending > missing {
+            let reach = crate::fec::MAX_WINDOW as u32 - 1;
+            let floor = self.fec_floor();
+            let base = seq.wrapping_sub(reach);
+            let base = if seq_lt(base, floor) { floor } else { base };
+            near += self.missing_in(base, (seq.wrapping_sub(base)).min(reach));
+        }
+        (reduced + near.min(pending)) * (1 + near / 64 + self.decoder_long)
+    }
+
+    /// The oldest packet the decoder may still be asked about.
+    fn fec_floor(&self) -> u32 {
+        self.rcv_start.wrapping_sub(self.fec_keep_back() as u32)
+    }
+
+    /// Packets from `base` on the decoder would have to solve for: none if
+    /// that is about one that is no longer kept.
+    fn missing_in(&self, base: u32, len: u32) -> u32 {
+        let floor = self.fec_floor();
         let mut missing = 0;
-        for seq in (0..u32::from(len)).map(|i| base.wrapping_add(i)) {
+        for seq in (0..len).map(|i| base.wrapping_add(i)) {
             let s = &self.rcv_ring[seq as usize & self.rcv_mask];
             if !(s.has_payload() && s.holds(seq)) {
                 if seq_lt(seq, floor) {
@@ -3232,8 +3266,8 @@ impl Session {
     }
 
     /// The same for a source packet the pending equations may contain. The
-    /// packet itself is kept; the equations are not if there is no work left
-    /// to keep them up to date.
+    /// packet itself is kept in any case; without this, equations that
+    /// contain it are of no use until another repair tells of it.
     #[inline(never)]
     fn may_feed_decoder(&mut self, now_us: u64, seq: u32) -> bool {
         if !seq_lt(seq, self.decoder_end) {
@@ -3241,12 +3275,13 @@ impl Session {
             return true;
         }
         let pending = self.fec_dec.active_pivots() as u32;
-        let wide = u32::from(self.decoder_widest.max(1) - 1) / 64;
-        let may = self.take_rows(now_us, pending * (1 + wide + self.decoder_long));
-        if !may {
-            self.fec_dec.clear();
-        }
-        may
+        // A few are not worth looking for the others.
+        let rows = if pending <= 32 {
+            pending * (1 + self.decoder_long)
+        } else {
+            self.rows_about(seq, 1, pending, 0)
+        };
+        self.take_rows(now_us, rows)
     }
 
     #[inline]

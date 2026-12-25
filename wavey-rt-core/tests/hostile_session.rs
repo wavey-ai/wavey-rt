@@ -9,12 +9,12 @@
 mod hostile;
 
 use hostile::{self as w, alloc_calls, live, Counter, Fb};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use wavey_rt_core::fec::{encode_repair, MAX_SYMBOL_LEN};
-use wavey_rt_core::wire::PacketType;
+use wavey_rt_core::wire::{CommonHeader, PacketType, COMMON_HDR_LEN};
 use wavey_rt_core::{
-    DeliveredPacket, FecMode, Priority, Session, SessionConfig, SessionCrypto, SessionLimits,
+    Arrival, DeliveredPacket, FecMode, Priority, Session, SessionConfig, SessionCrypto, SessionLimits,
     SourceMeta,
 };
 
@@ -102,7 +102,123 @@ fn replayed_copies_do_not_move_the_playout_clock() {
         }
         [5, 25, 250].map(|f| late[&f])
     };
-    assert_eq!(run(0, 0), run(15, 0));
+    let clean = run(0, 0);
+    assert_eq!(clean, run(15, 0));
+    // The first came as a retransmission; its copies say they are originals.
+    assert_eq!(run(0, 1), run(15, 1));
+}
+
+/// The retransmit flag is not authenticated: a retransmission that is sent
+/// again as an original is still a repetition.
+#[test]
+fn a_replayed_retransmission_is_no_original() {
+    let (mut rx, k) = session(SessionConfig::default());
+    for seq in [0, 1, 3] {
+        assert!(rx.on_datagram(1_000, &mut source(seq, 1_000, &[1; 100], &k)));
+        assert_eq!(rx.last_arrival(), Arrival::Newest);
+    }
+    let original = source(2, 1_000, &[1; 100], &k);
+    let mut resent = original.clone();
+    resent[0] |= 1;
+    rx.on_datagram(30_000, &mut resent);
+    assert_eq!(rx.last_arrival(), Arrival::Late);
+    rx.on_datagram(31_000, &mut original.clone());
+    assert_eq!(rx.last_arrival(), Arrival::Unproven);
+}
+
+/// What the last Feedback `rx` sends within 100 ms echoes: the sequence
+/// number of a source packet, and when that came.
+fn echo(rx: &mut Session, from: u64, k: Option<&SessionCrypto>) -> (u32, u32) {
+    let mut last = None;
+    for t in (from..from + 100_000).step_by(1_000) {
+        rx.on_timer(t);
+        for mut d in sent(rx, t) {
+            let h = CommonHeader::decode(&d).unwrap();
+            if h.pkt_type != PacketType::Feedback {
+                continue;
+            }
+            let end = COMMON_HDR_LEN + h.payload_len as usize;
+            if let Some(k) = k {
+                let (head, body) = d.split_at_mut(COMMON_HDR_LEN);
+                let (body, tag) = body.split_at_mut(end - COMMON_HDR_LEN);
+                let kind = PacketType::Feedback as u8;
+                let tag = tag[..16].try_into().unwrap();
+                assert!(k.decrypt_in_place(h.conn_id, h.seq, kind, head, body, &tag));
+            }
+            let u32_at = |i: usize| u32::from_be_bytes(d[i..i + 4].try_into().unwrap());
+            let at = COMMON_HDR_LEN + 4;
+            last = Some((u32_at(at), u32_at(at + 4)));
+        }
+    }
+    last.expect("a Feedback")
+}
+
+/// A packet that was overtaken on the way is echoed like any other: the
+/// sender measures the round trip by it. A repeated one is not.
+#[test]
+fn an_overtaken_packet_is_echoed_and_a_repeated_one_is_not() {
+    let run = |encrypted: bool, order: &[u32]| {
+        let (mut rx, k) = session(SessionConfig::default());
+        if !encrypted {
+            rx = Session::new(SessionConfig {
+                local_conn_id: 1,
+                peer_conn_id: 2,
+                ..SessionConfig::default()
+            });
+            rx.paths_mut().add_or_update(0, peer_addr(), 1);
+        }
+        for (i, &seq) in order.iter().enumerate() {
+            let h = w::header(PacketType::SourceData, 0, 1, seq, 1_000);
+            let mut d = w::source(h, (seq, 0, 1), &[1; 100], encrypted.then_some(&k));
+            rx.on_datagram(10_000 + i as u64, &mut d);
+        }
+        echo(&mut rx, 10_000 + order.len() as u64, encrypted.then_some(&k))
+    };
+    for order in [&[0, 1, 2, 3][..], &[0, 1, 3, 2], &[0, 3, 1]] {
+        assert_eq!(run(true, order), run(false, order), "{order:?}");
+        assert_eq!(run(true, order).0, *order.last().unwrap(), "{order:?}");
+    }
+    assert_eq!(run(true, &[0, 1, 2, 3, 1]).0, 3);
+}
+
+/// A backup path that carried media once is idle for billions of packets
+/// and then needed: Feedback has to go out over it.
+#[test]
+fn a_backup_path_is_followed_after_any_time() {
+    for idle in [100_000u32, (1 << 31) + 1_000, 3 << 30] {
+        let (mut rx, k) = session(SessionConfig::default());
+        rx.paths_mut()
+            .add_or_update(1, "192.0.2.2:9000".parse().unwrap(), 1);
+        let mut out = [0u8; 2048];
+        let mut t = 1_000u64;
+        let mut over = [0u32; 2];
+        let mut step = |path: u8, seq: u32, over: &mut [u32; 2]| {
+            t += 1_000;
+            let mut h = w::header(PacketType::SourceData, 0, 1, seq, t as u32);
+            h.path_id = path;
+            let mut d = w::source(h, (seq, 0, 1), &[1; 100], Some(&k));
+            assert!(rx.on_datagram(t, &mut d));
+            // The quiet spell a restart of the receive window asks for.
+            for _ in 0..if seq % 100 == 99 { 400 } else { 1 } {
+                rx.on_timer(t);
+                while let Some((p, _)) = rx.poll_transmit(t, &mut out) {
+                    over[p as usize] += 1;
+                }
+                while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+                t += 1_000;
+            }
+        };
+        for seq in 0..100 {
+            step((seq % 2) as u8, seq, &mut over);
+        }
+        for from in [idle / 2, idle] {
+            (0..100).for_each(|seq| step(0, from + seq, &mut over));
+        }
+        over = [0; 2];
+        (100..600).for_each(|seq| step(1, idle + seq, &mut over));
+        println!("idle for {idle} packets: Feedbacks over each path {over:?}");
+        assert!(over[0] == 0 && over[1] >= 20, "{idle}: {over:?}");
+    }
 }
 
 /// A Feedback that was already taken asks for nothing and says nothing: no
@@ -215,6 +331,50 @@ fn a_feedback_asks_for_each_packet_once() {
         assert!(n <= 2_100, "{n} datagrams for 1,000 packets");
         assert!(s.stats().pkts_rexmit >= 1_000);
     }
+}
+
+/// A packet that was answered with coded repairs alone, which may all be
+/// lost as well, can be asked for again.
+#[test]
+fn a_packet_answered_in_code_can_be_asked_for_again() {
+    let (mut tx, k) = session(SessionConfig {
+        latency_us: 100_000,
+        ..SessionConfig::default()
+    });
+    tx.seed_rtt_us(20_000);
+    for f in 0..32u32 {
+        let t = 1_000 + u64::from(f) * 10;
+        tx.send_frame(t, f, Priority::Ref, &[1; 1_000]).unwrap();
+        sent(&mut tx, t);
+    }
+    let mut rounds = Vec::new();
+    for round in 0..4u32 {
+        let t = 25_000 + u64::from(round) * 23_000;
+        let f = Fb {
+            ack: 8,
+            loss_ppm: 50_000,
+            naks: vec![(8, 11)],
+            ..Fb::default()
+        };
+        let h = w::header(PacketType::Feedback, 0, 1, round + 1, 0);
+        assert!(tx.on_datagram(t, &mut w::feedback(h, &f, Some(&k))));
+        let (mut direct, mut coded) = (0, 0);
+        for t in (t..t + 15_000).step_by(500) {
+            tx.on_timer(t);
+            for d in sent(&mut tx, t) {
+                match CommonHeader::decode(&d).unwrap().pkt_type {
+                    PacketType::SourceData => direct += 1,
+                    PacketType::CodedRepair => coded += 1,
+                    _ => {}
+                }
+            }
+        }
+        rounds.push((direct, coded));
+    }
+    println!("retransmissions and repairs in each round: {rounds:?}");
+    let in_code = rounds.iter().position(|r| r.0 == 0 && r.1 >= 4);
+    let in_code = in_code.expect("a round answered in code alone");
+    assert!(in_code < 3 && rounds[in_code + 1..].iter().all(|r| r.0 + r.1 >= 4));
 }
 
 /// Feedbacks that name the whole send window over and over cost about as
@@ -352,6 +512,55 @@ fn a_forged_probe_does_not_set_an_encrypted_sessions_round_trip() {
     assert!(early.last_srtt.abs_diff(20_000) < 5_000);
 }
 
+/// A probe that says far too little makes a receiver ask again before the
+/// answer can be there, so that it never gets to time one answer to one
+/// question. It has to find out all the same, with its first measurement.
+#[test]
+fn a_forged_low_probe_does_not_pin_the_round_trip() {
+    const RTT: u64 = 200_000;
+    let (mut rx, k) = session(SessionConfig {
+        latency_us: 600_000,
+        fec_mode: FecMode::Off,
+        ..SessionConfig::default()
+    });
+    let mut on_the_way: VecDeque<(u64, u32)> = VecDeque::new();
+    let (mut first, mut lowest) = (None, u32::MAX);
+    for seq in 0..5_000u32 {
+        let t = 1_000 + u64::from(seq) * 1_000;
+        if seq % 20 == 0 {
+            for _ in 0..40 {
+                let h = w::header(PacketType::PathProbe, 0, 1, 50, 1);
+                rx.on_datagram(t, &mut w::bare(h));
+            }
+        }
+        if seq < 100 {
+            assert!(rx.stats().srtt_us <= 40_000);
+        }
+        if seq % 20 == 7 {
+            on_the_way.push_back((t + RTT, seq));
+        } else {
+            rx.on_datagram(t, &mut source(seq, t as u32, &[1; 100], &k));
+        }
+        while on_the_way.front().is_some_and(|p| p.0 <= t) {
+            let (_, seq) = on_the_way.pop_front().unwrap();
+            let mut d = source(seq, t as u32, &[1; 100], &k);
+            d[0] |= 1;
+            rx.on_datagram(t, &mut d);
+            first = first.or(Some(rx.stats().srtt_us));
+        }
+        if first.is_some() {
+            lowest = lowest.min(rx.stats().srtt_us);
+        }
+        rx.on_timer(t);
+        sent(&mut rx, t);
+        while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+    }
+    println!("believed after the first answer {first:?}, at least {lowest} us");
+    // At once, not by and by; and no later probe brings it back down.
+    assert!(first.unwrap().abs_diff(RTT as u32) < 10_000, "{first:?}");
+    assert!(lowest > RTT as u32 * 9 / 10, "{lowest}");
+}
+
 // ----- Memory -----
 
 /// Datagrams that fail authentication leave nothing behind.
@@ -448,6 +657,33 @@ fn receive_memory_is_given_back() {
     }
 }
 
+/// What was taken in advance stays, however long nothing arrives.
+#[test]
+fn memory_taken_in_advance_is_kept() {
+    let (mut rx, k) = session(SessionConfig::default());
+    rx.prealloc_rx();
+    // Of the four chunks one may hold packets of the burst before.
+    let mut dgrams: Vec<Vec<u8>> = (0..256)
+        .map(|seq| source(seq, 1_000, &[1; 1_200], &k))
+        .collect();
+    let burst = |rx: &mut Session, dgrams: &mut [Vec<u8>], t: u64| {
+        let before = alloc_calls();
+        for d in dgrams {
+            assert!(rx.on_datagram(t, d));
+        }
+        let calls = alloc_calls() - before;
+        for t in (t..t + 40_000_000).step_by(50_000) {
+            rx.on_timer(t);
+            sent(rx, t);
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+        }
+        calls
+    };
+    let (first, second) = dgrams.split_at_mut(64);
+    burst(&mut rx, first, 1_000);
+    assert_eq!(burst(&mut rx, second, 50_000_000), 0);
+}
+
 /// A stream whose frames come in very different sizes takes its memory once:
 /// giving memory back must not turn into allocating it again for each large
 /// frame of an ordinary group of pictures.
@@ -505,12 +741,26 @@ fn a_repeated_repair_costs_no_elimination() {
     for seed in 1..=255 {
         s.on_datagram(3_000, &mut noise(seed));
     }
+    // The copy that a bonded sender sends over another path, of each one,
+    // when there would be work left to decode it again.
+    let mut copies = 0;
+    for seed in 1..=255u16 {
+        let mut h = w::header(PacketType::CodedRepair, 1, 1, seed.into(), 1_000);
+        h.path_id = 1;
+        let sym = w::noise(seed.into(), 1_331);
+        let mut d = w::repair(h, (1_000, 256, seed), &sym, Some(&k));
+        copies += c.of(|| {
+            assert!(s.on_datagram(100_000 + u64::from(seed) * 1_000, &mut d));
+        });
+    }
+    println!("copy over another path {}", copies / 255);
+    assert!(copies / 255 <= 5 * honest);
     let one = noise(77);
     let mut again: Vec<u64> = (0..2_000)
         .map(|_| {
             let mut d = one.clone();
             c.of(|| {
-                s.on_datagram(3_000, &mut d);
+                s.on_datagram(400_000, &mut d);
             })
         })
         .collect();
@@ -522,6 +772,19 @@ fn a_repeated_repair_costs_no_elimination() {
     assert!(again[1_999] <= 5 * honest);
 }
 
+/// A source packet of nothing but sevens.
+fn seven(seq: u32) -> Option<(SourceMeta, &'static [u8])> {
+    let meta = SourceMeta {
+        payload_len: 1_316,
+        frame_id: seq,
+        frag_idx: 0,
+        frag_count: 1,
+        timestamp_us: 1_000,
+        flags: 2,
+    };
+    Some((meta, &[7u8; 1_316]))
+}
+
 /// 4,096 repairs for 16 windows of 256 packets that never come, all of a
 /// window at one instant. The mean cost, and the highest of one instant.
 fn repairs_alone(limits: SessionLimits, c: &mut Counter) -> (u64, u64) {
@@ -530,17 +793,6 @@ fn repairs_alone(limits: SessionLimits, c: &mut Counter) -> (u64, u64) {
         ..SessionConfig::default()
     });
     honest_source(c, &mut s, &k);
-    let media = |q: u32| {
-        let meta = SourceMeta {
-            payload_len: 1_316,
-            frame_id: q,
-            frag_idx: 0,
-            frag_count: 1,
-            timestamp_us: 1_000,
-            flags: 2,
-        };
-        Some((meta, &[7u8; 1_316][..]))
-    };
     let (mut total, mut highest, mut n) = (0, 0, 0u32);
     for win in 0..16u32 {
         let (base, now) = (1_000 + win * 256, 3_000 + u64::from(win) * 10_000);
@@ -548,7 +800,7 @@ fn repairs_alone(limits: SessionLimits, c: &mut Counter) -> (u64, u64) {
         for _ in 0..256 {
             n += 1;
             let mut sym = [0u8; MAX_SYMBOL_LEN];
-            let len = encode_repair(base, 256, n as u16, media, &mut sym).unwrap();
+            let len = encode_repair(base, 256, n as u16, seven, &mut sym).unwrap();
             let h = w::header(PacketType::CodedRepair, 1, 1, n, 1_000);
             let mut d = w::repair(h, (base, 256, n as u16), &sym[..len], Some(&k));
             turn += c.of(|| {
@@ -572,7 +824,8 @@ fn repairs_alone_do_not_buy_unlimited_work() {
     let limits = SessionLimits::default();
     let (each, turn) = repairs_alone(limits, &mut c);
     println!("defaults: {each} instructions a repair, {turn} in the longest turn");
-    assert!(turn < 40_000_000, "{turn}");
+    // Ten milliseconds after the last one, with nothing else to do between.
+    assert!(turn < 160_000_000, "{turn}");
     let (each, turn) = repairs_alone(
         SessionLimits {
             decoder_rows_per_ms: 512,
@@ -583,6 +836,234 @@ fn repairs_alone_do_not_buy_unlimited_work() {
     );
     println!("512 rows a ms: {each} instructions a repair, {turn} in the longest turn");
     assert!(turn < 10_000_000 && each < 60_000, "{turn} {each}");
+}
+
+/// A second of 4K video as the mesh sends it, a fifth of it lost in bursts
+/// of about four, to a receiver whose engine takes a turn every `turn_us`
+/// and handles all that has come since at one time. Fragments
+/// delivered, fragments recovered and retransmissions.
+fn video_in_turns(turn_us: u64, limits: SessionLimits) -> (u64, u64, u64) {
+    let base = SessionConfig {
+        limits,
+        ..SessionConfig::mesh_video(60_000)
+    };
+    let (mut rx, k) = session(base.clone());
+    let mut tx = Session::new(SessionConfig {
+        local_conn_id: 2,
+        peer_conn_id: 1,
+        crypto: Some(k),
+        ..base
+    });
+    tx.paths_mut().add_or_update(0, peer_addr(), 1_000);
+    tx.seed_rtt_us(30_000);
+    rx.seed_rtt_us(30_000);
+    // (when, datagram) towards the receiver and back, 15 ms on the way.
+    let (mut there, mut back) = (VecDeque::new(), VecDeque::new());
+    let dice = w::noise(4, 1 << 20);
+    let (mut n, mut bad) = (0, false);
+    let mut lost = || {
+        n += 1;
+        let d = dice[n % dice.len()];
+        bad = if bad { d >= 64 } else { d < 16 };
+        bad
+    };
+    let frame = vec![7; 1_687_500];
+    let mut delivered = 0;
+    for t in (0..1_250_000u64).step_by(100) {
+        if t < 1_000_000 && t % 41_600 == 0 {
+            tx.send_frame(t, (t / 41_600) as u32, Priority::Ref, &frame)
+                .unwrap();
+        }
+        while back.front().is_some_and(|d: &(u64, Vec<u8>)| d.0 <= t) {
+            tx.on_datagram(t, &mut back.pop_front().unwrap().1);
+        }
+        tx.on_timer(t);
+        for d in sent(&mut tx, t) {
+            if !lost() {
+                there.push_back((t + 15_000, d));
+            }
+        }
+        if t % turn_us != 0 {
+            continue;
+        }
+        while there.front().is_some_and(|d: &(u64, Vec<u8>)| d.0 <= t) {
+            rx.on_datagram(t, &mut there.pop_front().unwrap().1);
+        }
+        rx.on_timer(t);
+        for d in sent(&mut rx, t) {
+            back.push_back((t + 15_000, d));
+        }
+        while rx.recv_packet_with(t, |_, _| ()).is_some() {
+            delivered += 1;
+        }
+    }
+    (
+        delivered,
+        rx.stats().pkts_fec_recovered,
+        tx.stats().pkts_rexmit,
+    )
+}
+
+/// The limits are for hostile peers. A receiver whose thread is busy gets
+/// several milliseconds of video at one time, and has to recover its losses
+/// from that as if it had come in one by one.
+#[test]
+fn honest_video_meets_no_limit_whatever_a_turn_takes() {
+    let free = SessionLimits {
+        decoder_rows_per_ms: u32::MAX,
+        decoder_rows_burst: u32::MAX,
+        decoder_rows_per_turn: u32::MAX,
+        ..SessionLimits::default()
+    };
+    for turn_us in [1_000, 5_000, 10_000] {
+        let got = video_in_turns(turn_us, SessionLimits::default());
+        println!("turns of {turn_us} us: delivered, recovered, sent again {got:?}");
+        assert!(got.1 > 3_000, "{turn_us}: {got:?}");
+        assert_eq!(got, video_in_turns(turn_us, free), "{turn_us}");
+    }
+}
+
+/// How a hostile sender may place the windows of its repairs. `n` counts
+/// repairs, `turn` milliseconds; the answer is a window and a seed.
+type Windows = fn(n: u32, turn: u32) -> (u32, u16, u16);
+
+/// One second of `per_ms` repairs a millisecond, none of whose packets ever
+/// come. The instructions of all, and of the most costly turn.
+fn a_second_of_repairs(at: Windows, per_ms: u32, limits: SessionLimits) -> Option<(u64, u64)> {
+    let mut c = Counter::new()?;
+    let (mut s, k) = session(SessionConfig {
+        limits,
+        ..SessionConfig::default()
+    });
+    honest_source(&mut c, &mut s, &k);
+    let (mut total, mut highest, mut n) = (0, 0, 0u32);
+    for turn in 0..1_000u32 {
+        let now = 3_000 + u64::from(turn) * 1_000;
+        let mut cost = 0;
+        for _ in 0..per_ms {
+            n += 1;
+            let (base, len, seed) = at(n, turn);
+            let mut sym = [0u8; MAX_SYMBOL_LEN];
+            let len_sym = encode_repair(base, len, seed, seven, &mut sym).unwrap();
+            let h = w::header(PacketType::CodedRepair, 1, 1, n, 1_000);
+            let mut d = w::repair(h, (base, len, seed), &sym[..len_sym], Some(&k));
+            cost += c.of(|| {
+                s.on_datagram(now, &mut d);
+            });
+        }
+        cost += c.of(|| s.on_timer(now));
+        while s.recv_packet_with(now, |_, _| ()).is_some() {}
+        total += cost;
+        highest = highest.max(cost);
+    }
+    Some((total, highest))
+}
+
+/// Keeping at it buys no more than a fraction of a core, whether the windows
+/// are solved in the end, can never be, or say nothing new; and never more
+/// than it would without limits: refusing some repairs must not keep the
+/// decoder from finishing a window and so make all others dearer.
+#[test]
+fn a_second_of_repairs_costs_bounded_work() {
+    let attacks: [(&str, Windows); 5] = [
+        ("a window for 50 ms", |n, turn| {
+            (1_000 + turn / 50 * 256, 256, n as u16)
+        }),
+        ("a window for 5 ms", |n, turn| {
+            (1_000 + turn / 5 * 256, 256, n as u16)
+        }),
+        ("each begins one later", |n, _| (1_000 + n, 256, n as u16)),
+        ("each begins 100 later", |n, _| {
+            (1_000 + n * 100, 256, n as u16)
+        }),
+        ("255 equations over and over", |n, _| {
+            (1_000, 256, (n % 255) as u16)
+        }),
+    ];
+    let free = SessionLimits {
+        decoder_rows_per_ms: u32::MAX,
+        decoder_rows_burst: u32::MAX,
+        decoder_rows_per_turn: u32::MAX,
+        ..SessionLimits::default()
+    };
+    for (name, at) in attacks {
+        for per_ms in [2, 8, 16, 32] {
+            let limits = SessionLimits::default();
+            let Some((total, highest)) = a_second_of_repairs(at, per_ms, limits) else {
+                return;
+            };
+            let without = a_second_of_repairs(at, per_ms, free).unwrap().0;
+            println!(
+                "{name}, {per_ms} a ms: {} M instructions, {} M in the longest turn; \
+                 without limits {} M",
+                total / 1_000_000,
+                highest / 1_000_000,
+                without / 1_000_000
+            );
+            // 4,096 rows a millisecond, 1,100 instructions each.
+            assert!(total < 5_000_000_000, "{name} {per_ms}: {total}");
+            assert!(highest < 100_000_000, "{name} {per_ms}: {highest}");
+            // Without limits up to 6 G.
+            let solvable = name.starts_with("a window");
+            assert!(!solvable || total < 1_500_000_000, "{name}: {total}");
+            assert!(total < without + without / 8, "{total} against {without}");
+        }
+        // A stricter limit holds for every kind of attack. A row is about
+        // 1,100 instructions, and twice that where refusing most repairs
+        // leaves windows that are chained.
+        let limits = SessionLimits {
+            decoder_rows_per_ms: 512,
+            decoder_rows_burst: 16_384,
+            ..SessionLimits::default()
+        };
+        let total = a_second_of_repairs(at, 32, limits).unwrap().0;
+        println!("{name}, 32 a ms, 512 rows a ms: {} M", total / 1_000_000);
+        // And up to 10,000 for each repair that is opened and refused.
+        assert!(total < 528_000 * 2_500 + 32_000 * 10_000, "{name}: {total}");
+    }
+}
+
+/// The packets that pending equations are about cost as much as repairs do:
+/// each has to be taken out of all of them. They are charged for as well,
+/// and those there is no work left for are received all the same.
+#[test]
+fn sources_for_pending_equations_cost_bounded_work() {
+    let Some(mut c) = Counter::new() else { return };
+    let mut run = |limits| {
+        let (mut s, k) = session(SessionConfig {
+            limits,
+            ..SessionConfig::default()
+        });
+        honest_source(&mut c, &mut s, &k);
+        for n in 0..200u32 {
+            let mut sym = [0u8; MAX_SYMBOL_LEN];
+            let len = encode_repair(1_001 + n, 256, n as u16, seven, &mut sym).unwrap();
+            let h = w::header(PacketType::CodedRepair, 1, 1, n + 1, 1_000);
+            let mut d = w::repair(h, (1_001 + n, 256, n as u16), &sym[..len], Some(&k));
+            s.on_datagram(3_000 + u64::from(n) * 100, &mut d);
+        }
+        let before = s.stats().pkts_recv;
+        // The last ones, which every equation has come to contain.
+        let cost = c.of(|| {
+            for seq in 1_201..1_255 {
+                s.on_datagram(23_000, &mut source(seq, 1_000, &[7; 1_316], &k));
+            }
+        });
+        assert_eq!(s.stats().pkts_recv - before, 54);
+        cost
+    };
+    let free = run(SessionLimits {
+        decoder_rows_per_ms: u32::MAX,
+        decoder_rows_burst: u32::MAX,
+        decoder_rows_per_turn: u32::MAX,
+        ..SessionLimits::default()
+    });
+    let strict = run(SessionLimits {
+        decoder_rows_per_turn: 1_024,
+        ..SessionLimits::default()
+    });
+    println!("54 packets: {free} instructions without limits, {strict} with 1,024 rows a turn");
+    assert!(strict < 3_000_000 && free > 2 * strict, "{strict} of {free}");
 }
 
 /// Repairs whose windows each begin where the one before ends: every pending
