@@ -46,8 +46,8 @@ use wavey_rt_core::wire::{
     HANDSHAKE_PAYLOAD_LEN,
 };
 use wavey_rt_core::{
-    hybrid_encapsulate, DeliveredPacket, FecMode, HybridKeypair, Priority, SendError, Session,
-    SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
+    hybrid_encapsulate, Arrival, DeliveredPacket, FecMode, HybridKeypair, Priority, SendError,
+    Session, SessionConfig, SessionStats, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
 };
 
 /// Wait for readiness or a pacing deadline. Linux Mio rounds positive waits
@@ -284,6 +284,30 @@ impl SlotEntry {
         self.spent = 0;
         self.media_since_us = 0;
         self.closed_since_us = 0;
+    }
+
+    /// Notes what the datagram the session has just taken shows about its
+    /// paths: it came from `from`, which is (`known`) or is not the address
+    /// of the path it names. True if path 0 is now at another address than
+    /// `peer` ([`Engine::move_peer`]).
+    ///
+    /// Only the peer's newest datagram says where it is now: a recorded one
+    /// can be sent again from anywhere. A probe carries no tag and moves
+    /// nothing, but it does show that the path it came over is up: when the
+    /// peer's feedback takes another path, probes are all that path 0
+    /// carries.
+    #[inline(always)]
+    fn follow(&mut self, common: &CommonHeader, from: SocketAddr, known: bool, now: u64) -> bool {
+        let Some(s) = self.session.as_mut() else {
+            return false;
+        };
+        let arrival = s.last_arrival();
+        let moved = arrival == Arrival::Newest;
+        let up = arrival == Arrival::Late || common.pkt_type == PacketType::PathProbe;
+        if moved || (known && up) {
+            s.paths_mut().on_rx(common.path_id, from, now);
+        }
+        moved && common.path_id == 0 && self.peer != from
     }
 
     /// The listener's post-quantum handshake state.
@@ -2495,7 +2519,11 @@ impl Engine {
         let due = if e.unsettled {
             self.unsettled_due(idx, now)
         } else {
-            s.next_timeout_us(now).map(|d| if d <= now { 0 } else { d })
+            let due = match (s.next_timeout_us(now), s.next_receive_reclaim_us()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            due.map(|d| if d <= now { 0 } else { d })
         };
         self.schedule(idx, due);
     }
@@ -3364,35 +3392,25 @@ impl Engine {
                 return;
             }
             if s.on_datagram(now_us, data) {
-                s.paths_mut().on_rx(common.path_id, from, now_us);
-                if common.path_id == 0 && e.peer != from {
-                    // Path 0 moved (NAT rebinding): re-key the hello index
-                    // so a retransmitted hello still finds this session.
-                    let (old, peer_id, listener) = (e.peer, e.peer_id, !e.is_caller);
-                    e.peer = from;
-                    if listener {
-                        self.unindex_listener(idx, old, peer_id);
-                        self.index_listener(idx);
-                    }
+                if e.follow(&common, from, known, now_us) {
+                    self.move_peer(idx, from);
                 }
                 self.schedule(idx, Some(0));
             }
         }
     }
 
-    /// What an accepted datagram on `path` from `from` changes about the
-    /// session's paths (the data path has the same inline).
-    fn touch_path(&mut self, idx: usize, now_us: u64, path: u8, from: SocketAddr) {
+    /// Path 0 of `idx` has moved to `from` (NAT rebinding): re-keys the
+    /// hello index, so that a retransmitted hello still finds this session.
+    #[cold]
+    #[inline(never)]
+    fn move_peer(&mut self, idx: usize, from: SocketAddr) {
         let e = &mut self.slots[idx];
-        let s = e.session.as_mut().unwrap();
-        s.paths_mut().on_rx(path, from, now_us);
-        if path == 0 && e.peer != from {
-            let (old, peer_id, listener) = (e.peer, e.peer_id, !e.is_caller);
-            e.peer = from;
-            if listener {
-                self.unindex_listener(idx, old, peer_id);
-                self.index_listener(idx);
-            }
+        let (old, peer_id, listener) = (e.peer, e.peer_id, !e.is_caller);
+        e.peer = from;
+        if listener {
+            self.unindex_listener(idx, old, peer_id);
+            self.index_listener(idx);
         }
     }
 

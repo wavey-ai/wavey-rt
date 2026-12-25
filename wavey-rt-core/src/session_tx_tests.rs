@@ -291,7 +291,9 @@ fn slab_ring_builds_its_tables_on_first_write_only() {
     slab.write(700, &[9, 8, 7], false);
     assert_eq!(slab.chunks.len(), 16);
     assert_eq!(slab.slice(700, 3), &[9, 8, 7]);
-    slab.prepare_slot_mut(701, 2).copy_from_slice(&[1, 2]);
+    slab.prepare_slot_mut(701, 2)
+        .unwrap()
+        .copy_from_slice(&[1, 2]);
     slab.mark_live(701);
     assert_eq!(slab.live[700 >> 6], 2);
     slab.release(700);
@@ -299,9 +301,21 @@ fn slab_ring_builds_its_tables_on_first_write_only() {
     slab.release(701);
     assert!(slab.chunks[700 >> 6].is_empty() && slab.pool.len() == 1);
 
+    // Room for an empty packet needs no chunk, so there is none to give back;
+    // room for another is given back unless a packet is in the chunk.
+    for len in [0, 5] {
+        assert_eq!(slab.prepare_slot_mut(704, len).unwrap().len(), len);
+        slab.unprepare(704);
+        assert_eq!((slab.in_use, slab.packets, slab.pool.len()), (0, 0, 1));
+    }
+    slab.write(705, &[1], false);
+    slab.prepare_slot_mut(706, 5).unwrap();
+    slab.unprepare(706);
+    assert_eq!((slab.in_use, slab.packets, slab.slice(705, 1)), (1, 1, &[1][..]));
+
     // `prepare_slot_mut` and `prealloc` build the tables as well.
     let mut b = SlabRing::new(64);
-    b.prepare_slot_mut(3, 4).fill(1);
+    b.prepare_slot_mut(3, 4).unwrap().fill(1);
     assert_eq!(b.chunks.len(), 1);
     let mut c = SlabRing::new(256);
     c.prealloc(8);
@@ -925,11 +939,13 @@ fn naks_straddling_the_floor_and_the_sequence_wrap_queue_the_same_retransmission
         (1_000_000, 1_002_047),                         // nowhere near
         (top.wrapping_add(1), top.wrapping_add(9)),     // just past the window
         (floor.wrapping_sub(2_047), floor),             // ends exactly on the floor
+        (floor, floor),                                 // the floor a third time
         (5, 4),                                         // span 2^32: ignored
         (floor, floor.wrapping_add(2_048)),             // span 2049: ignored
     ];
     // What the per-sequence rule selects, in wire order (FEC off: every
-    // eligible sequence is retransmitted directly, repeats included).
+    // eligible sequence is retransmitted directly, repeats included, but no
+    // packet more than twice).
     let mut want = Vec::new();
     for &(lo, hi) in &naks {
         let span = hi.wrapping_sub(lo).wrapping_add(1);
@@ -938,7 +954,8 @@ fn naks_straddling_the_floor_and_the_sequence_wrap_queue_the_same_retransmission
         }
         for off in 0..span {
             let seq = lo.wrapping_add(off);
-            if !seq_lt(seq, floor) && seq_lt(seq, top) {
+            let before = want.iter().filter(|&&s| s == seq).count();
+            if !seq_lt(seq, floor) && seq_lt(seq, top) && before < 2 {
                 want.push(seq);
             }
         }

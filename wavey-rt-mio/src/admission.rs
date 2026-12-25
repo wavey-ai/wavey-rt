@@ -889,15 +889,18 @@ impl Engine {
         } else {
             s.on_datagram(now_us, data)
         };
-        if !ok {
+        // A probe shows that somebody reads what is sent to its address, also
+        // when the session does not believe the round trip it claims.
+        let probe = common.pkt_type == PacketType::PathProbe;
+        if !ok && !probe {
             return;
         }
-        self.touch_path(idx, now_us, common.path_id, from);
+        if ok && self.slots[idx].follow(&common, from, known, now_us) {
+            self.move_peer(idx, from);
+        }
         match self.slots[idx].standing {
             Standing::Silent | Standing::Heard if authentic => self.prove(idx, now_us),
-            Standing::Silent if common.pkt_type == PacketType::PathProbe => {
-                self.hear(idx, now_us);
-            }
+            Standing::Silent if probe => self.hear(idx, now_us),
             _ => {}
         }
         self.schedule(idx, Some(0));

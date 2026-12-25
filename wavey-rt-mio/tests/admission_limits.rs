@@ -164,6 +164,10 @@ impl Raw {
     }
 
     fn probe(&self, to: SocketAddr, conn_id: u32) {
+        self.probe_claiming(to, conn_id, 1_000);
+    }
+
+    fn probe_claiming(&self, to: SocketAddr, conn_id: u32, rtt_us: u32) {
         let mut d = [0u8; COMMON_HDR_LEN];
         CommonHeader {
             pkt_type: PacketType::PathProbe,
@@ -171,7 +175,7 @@ impl Raw {
             path_id: 0,
             payload_len: 0,
             conn_id,
-            seq: 1_000,
+            seq: rtt_us,
             timestamp_us: 100,
         }
         .encode(&mut d);
@@ -786,6 +790,28 @@ fn an_application_can_hear_of_proven_callers_only() {
             caller.step(Duration::from_micros(100));
             e.pop_accepted()
         });
+    });
+}
+
+/// What a probe proves is that its sender reads what is sent to its address.
+/// The session does not believe every round trip a probe claims, and that is
+/// another matter: the caller has been heard from either way.
+#[test]
+fn a_probe_is_heard_whatever_round_trip_it_claims() {
+    on_each_backend(|config| {
+        for claim in [0, 7, 49, 50, 900_000, 9_999_999, 10_000_000, u32::MAX] {
+            let mut lst = Node::listener(&config(AdmissionLimits::default()));
+            lst.eng.set_report_unproven(false);
+            let to = lst.eng.local_addr();
+            let raw = Raw::new(1);
+            raw.hello(to);
+            let id = lst.until("answered", |_| raw.answer());
+            raw.probe_claiming(to, id, claim);
+            assert_eq!(lst.accepted(), id, "{claim} us");
+            assert_eq!(lst.eng.io_stats().sessions_unproven, 0);
+            let believed = lst.eng.stats(id).unwrap().srtt_us;
+            assert!(believed <= 4 * cfg().latency_us as u32, "{believed} us");
+        }
     });
 }
 

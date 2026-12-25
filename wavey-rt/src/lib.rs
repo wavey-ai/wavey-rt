@@ -67,7 +67,7 @@ pub use client::{ClientConfig, Listener, ListenerLimits, Receiver, Sender};
 pub use mesh::{FrameReassembler, MediaLane, MeshRelay, ReassembledObject};
 pub use wavey_rt_core::{
     DeliveredPacket, DeliveryMode, FecMode, OptimizeFor, Priority, SendError, SessionConfig,
-    SessionCrypto, SessionStats, SharedPayload,
+    SessionCrypto, SessionLimits, SessionStats, SharedPayload,
 };
 pub use wavey_rt_mio::{
     poll_deadline, AdmissionLimits, Engine, EngineConfig, EngineStats, ShardMismatch, SocketTuning,
