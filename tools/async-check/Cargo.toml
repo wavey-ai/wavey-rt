@@ -29,3 +29,19 @@ wavey-rt = { path = "../../wavey-rt", default-features = false }
 [profile.release]
 debug = 1
 debug-assertions = true
+
+# Unoptimised, these leave secrets on the stack: docs/crypto-dependencies.md.
+[profile.dev.package.wavey-rt-core]
+opt-level = 2
+[profile.dev.package.gf256-simd]
+opt-level = 2
+[profile.dev.package.secret-bytes]
+opt-level = 3
+[profile.dev.package.keccak-simd]
+opt-level = 3
+[profile.dev.package.ml-kem-simd]
+opt-level = 3
+[profile.dev.package.x25519-simd]
+opt-level = 3
+[profile.dev.package.aes-gcm-simd]
+opt-level = 3
