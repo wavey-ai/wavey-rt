@@ -1146,7 +1146,9 @@ pub struct Session {
     rtt_floor_loose: bool,
     /// Packets the peer may still name in NAK ranges.
     nak_budget: Budget,
-    /// The stream has stopped, and `trim_pool` returned this then.
+    /// What `trim_pool` returned at this session's last look, and at the first
+    /// one since the stream stopped.
+    pool_seen: u32,
     idle_trims: Option<u32>,
 
     // ----- Loss recovery (receiver); all empty unless `lossy` -----
@@ -1349,6 +1351,7 @@ impl Session {
             decoder_long: 0,
             nak_budget: Budget::full(limits.nak_lookups_burst),
             rcv_trim_at_us: u64::MAX,
+            pool_seen: 0,
             idle_trims: None,
         }
     }
@@ -3339,7 +3342,8 @@ impl Session {
     fn release_receive_memory(&mut self, now_us: u64) {
         let hold = self.memory_hold_us();
         self.rcv_trim_at_us = now_us.saturating_add(hold);
-        let trims = rcv_store::trim_pool(now_us, hold);
+        let trims = rcv_store::trim_pool(self.pool_seen);
+        self.pool_seen = trims;
         if now_us.saturating_sub(self.last_insert_us) <= hold {
             self.idle_trims = None;
             return;

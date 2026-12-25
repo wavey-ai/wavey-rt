@@ -67,7 +67,8 @@ pub struct SessionLimits {
     /// the latest after three times that. Default 5 s, so that the memory a
     /// large key frame takes is still there for the next one. `u64::MAX`
     /// keeps it for good. The sessions of a thread share that memory, so the
-    /// shortest time among them applies.
+    /// shortest time among them applies, and what the thread keeps when its
+    /// last session has closed, up to 0.6 MB, stays for the next one.
     pub memory_hold_us: u64,
 }
 

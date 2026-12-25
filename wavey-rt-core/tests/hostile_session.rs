@@ -735,41 +735,85 @@ fn memory_taken_in_advance_is_kept() {
     assert_eq!(burst(&mut rx, second, 50_000_000), 0);
 }
 
+/// `n` streams on one thread, each with 30 frames a second for 60 s and a
+/// frame of 900 packets every 4 s, all at other times. Each has a clock of its
+/// own, `apart` µs ahead of the one before, as the engines of a thread may
+/// have. Allocator calls after the first 21 s.
+fn steady_streams(n: u32, apart: u64) -> u64 {
+    let run = move || {
+        let mut buf = [0u8; 2048];
+        let mut all: Vec<_> = (0..n)
+            .map(|i| (session(SessionConfig::default()), 0u32, u64::from(i) * apart))
+            .collect();
+        let mut late = 0;
+        for f in 0..1_800u32 {
+            for (i, ((rx, k), seq, clock)) in all.iter_mut().enumerate() {
+                let ts = *clock + 1_000 + u64::from(f) * 33_333;
+                let frags = if (f + i as u32 * 7) % 120 == 0 { 900u16 } else { 40 };
+                let mut dgrams: Vec<Vec<u8>> = (0..frags)
+                    .map(|q| {
+                        let h = w::header(PacketType::SourceData, 0, 1, *seq + u32::from(q), ts as u32);
+                        w::source(h, (f, q, frags), &[1; 1_200], Some(k))
+                    })
+                    .collect();
+                *seq += u32::from(frags);
+                let before = alloc_calls();
+                for d in &mut dgrams {
+                    assert!(rx.on_datagram(ts, d));
+                }
+                for t in (ts..ts + 33_333).step_by(3_000) {
+                    rx.on_timer(t);
+                    while rx.poll_transmit(t, &mut buf).is_some() {}
+                    while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+                }
+                // Until then a group may still take a page more than those
+                // before, as its frames begin elsewhere in one.
+                if f > 630 {
+                    late += alloc_calls() - before;
+                }
+            }
+        }
+        late
+    };
+    std::thread::spawn(run).join().unwrap()
+}
+
 /// A stream whose frames come in very different sizes takes its memory once:
 /// giving memory back must not turn into allocating it again for each large
-/// frame of an ordinary group of pictures.
+/// frame of an ordinary group of pictures. Nor must streams that share a
+/// thread, and its spare memory, do that to each other, whether or not they
+/// share a clock.
 #[test]
 fn a_steady_stream_does_not_allocate() {
-    let (mut rx, k) = session(SessionConfig::default());
-    let mut buf = [0u8; 2048];
-    let (mut seq, mut late) = (0u32, 0);
-    // 30 frames a second, a frame of 900 packets every 4 s, 60 s in all.
-    for f in 0..1_800u32 {
-        let ts = 1_000 + u64::from(f) * 33_333;
-        let frags = if f % 120 == 0 { 900u16 } else { 40 };
-        let mut dgrams: Vec<Vec<u8>> = (0..frags)
-            .map(|i| {
-                let h = w::header(PacketType::SourceData, 0, 1, seq + u32::from(i), ts as u32);
-                w::source(h, (f, i, frags), &[1; 1_200], Some(&k))
-            })
-            .collect();
-        seq += u32::from(frags);
-        let before = alloc_calls();
-        for d in &mut dgrams {
-            assert!(rx.on_datagram(ts, d));
-        }
-        for t in (ts..ts + 33_333).step_by(3_000) {
-            rx.on_timer(t);
-            while rx.poll_transmit(t, &mut buf).is_some() {}
-            while rx.recv_packet_with(t, |_, _| ()).is_some() {}
-        }
-        // Until then a group may still take a page more than those before,
-        // as its frames begin elsewhere in one.
-        if ts > 21_000_000 {
-            late += alloc_calls() - before;
-        }
+    for (n, apart) in [(1, 0), (2, 0), (2, 6_000_000), (2, 3_600_000_000), (8, 0), (8, 6_000_000)] {
+        let late = steady_streams(n, apart);
+        println!("{n} streams, clocks {apart} us apart: {late} allocations");
+        // (Of many streams the largest frames coincide now more, now less.)
+        assert!(late <= u64::from(n / 4), "{n} streams, clocks {apart} us apart");
     }
-    assert_eq!(late, 0, "allocations after the first groups of pictures");
+}
+
+/// When the last session of a thread has closed, nobody would come by to free
+/// what it needed: that happens at once, but for a little for the next one.
+#[test]
+fn a_thread_without_sessions_holds_next_to_nothing() {
+    for n in [1u32, 32] {
+        let held = std::thread::spawn(move || {
+            let before = live();
+            let mut all: Vec<_> = (0..n).map(|_| session(SessionConfig::default())).collect();
+            for (rx, k) in &mut all {
+                for seq in 0..4_000 / n.min(8) {
+                    assert!(rx.on_datagram(1_000, &mut source(seq, 1_000, &[1; 1_200], k)));
+                }
+            }
+            let peak = live() - before;
+            drop(all);
+            (peak, live() - before)
+        });
+        let (peak, held) = held.join().unwrap();
+        println!("{n} sessions: {peak} bytes, {held} once all have closed");
+        assert!(peak > 4_500_000 && held < 1 << 20, "{n}: {held} of {peak}");
+    }
 }
 
 // ----- Coded repairs -----
