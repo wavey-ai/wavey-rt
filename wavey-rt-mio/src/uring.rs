@@ -3998,6 +3998,49 @@ mod tests {
         }
     }
 
+    /// A train sent in place waits for a free send slot, or for room for each
+    /// of its datagrams where the ring cuts trains itself, like a copied one.
+    #[test]
+    fn an_in_place_train_waits_for_room() {
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let to = peer.local_addr().unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ring = Ring::new(&Config {
+            sq_entries: 128,
+            send_slots: 2,
+            ..Config::default()
+        })
+        .unwrap();
+        let id = ring.register_socket(&sock, 0).unwrap();
+        let train = [7u8; 1_000];
+        // One entry and one slot for a train; without GSO, two entries, and
+        // taken while there is room for the longest train.
+        for (gso, room) in [(true, 2), (false, (128 - MAX_GSO_SEGMENTS) / 2 + 1)] {
+            ring.set_gso(id, gso).unwrap();
+            let mut taken = 0;
+            let full = loop {
+                assert!(taken <= room, "never full");
+                // SAFETY: `train` never changes and is sent below.
+                match unsafe { ring.push_in_place(id, to, &train, 500) } {
+                    Ok(()) => taken += 1,
+                    Err(e) => break e,
+                }
+            };
+            assert!(full.is_backpressure(), "{full:?}");
+            assert_eq!(taken, room, "GSO {gso}");
+            ring.submit().unwrap();
+            assert_eq!(ring.pending_sqes(), 0);
+            for _ in 0..2 * taken {
+                assert_eq!(peer.recv(&mut [0; 2048]).unwrap(), 500);
+            }
+        }
+    }
+
     #[test]
     fn the_absolute_clock_agrees_with_instant() {
         let c = AbsClock::new().unwrap();

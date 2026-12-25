@@ -1621,3 +1621,111 @@ impl SlotEntry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wavey_rt_core::FecMode;
+
+    /// An engine and a session in it that sends to `peer`; `None` (skip)
+    /// where the kernel has no such interface.
+    fn sender(io: IoBackend, peer: SocketAddr) -> Option<(Engine, u32)> {
+        let cfg = EngineConfig {
+            io,
+            ..EngineConfig::default()
+        };
+        let mut eng = match Engine::open("127.0.0.1:0".parse().unwrap(), &cfg) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                eprintln!("SKIP {io:?}: {e}");
+                return None;
+            }
+            eng => eng.unwrap(),
+        };
+        let id = eng.add_session(
+            peer,
+            SessionConfig {
+                peer_conn_id: 0x4000_0001,
+                latency_us: 5_000,
+                max_bw_bps: 0, // no pacing
+                fec_mode: FecMode::Off,
+                ..SessionConfig::default()
+            },
+            None,
+        );
+        Some((eng, id))
+    }
+
+    fn sink() -> (UdpSocket, SocketAddr) {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let addr = s.local_addr().unwrap();
+        (s, addr)
+    }
+
+    /// A session under a limit has its datagrams staged one by one. They go to
+    /// the path the session chose, as everybody else's do.
+    #[test]
+    fn a_limited_session_uses_the_path_it_chose() {
+        for io in [IoBackend::Epoll, IoBackend::Uring] {
+            let ((first, a), (second, b)) = (sink(), sink());
+            let Some((mut eng, id)) = sender(io, a) else {
+                continue;
+            };
+            assert!(eng.add_path(id, 5, b));
+            let now = Instant::now();
+            let (idx, now_us) = (eng.slot_of(id).unwrap(), eng.now_us(now));
+            // The first path loses most of what it is given.
+            let paths = eng.slots[idx].session.as_mut().unwrap().paths_mut();
+            let lossy = paths.paths()[0].id;
+            paths.update_loss(lossy, 900_000);
+            for unit in 0..8 {
+                eng.send_unit(now, id, unit, 0, 1, Priority::Ref, &[7; 600])
+                    .expect("unit queued");
+            }
+            let mut staged = 0;
+            while eng.stage_one(idx, now_us).unwrap().is_some() {
+                staged += 1;
+            }
+            #[cfg(target_os = "linux")]
+            if eng.ring_mode {
+                eng.ring_flush(now_us).unwrap();
+            }
+            eng.flush_pending(now_us).unwrap();
+            // Until nothing comes for a while. (A ring's work can interrupt a
+            // wait of its thread.)
+            let count = |s: &UdpSocket| {
+                let mut n = 0;
+                loop {
+                    match s.recv(&mut [0; 2048]) {
+                        Ok(_) => n += 1,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break n,
+                    }
+                }
+            };
+            let arrived = (count(&first), count(&second));
+            assert_eq!((staged, arrived), (8, (0, 8)), "{io:?}");
+        }
+    }
+
+    /// What waits for room in the socket is dropped when the session's latency
+    /// is over, whichever way it was staged. (The ring's staging has the same
+    /// test in `ring_io`.)
+    #[test]
+    fn a_queued_datagram_expires_with_the_latency() {
+        let (_sink, peer) = sink();
+        for one_by_one in [false, true] {
+            let (mut eng, id) = sender(IoBackend::Epoll, peer).unwrap();
+            let now = Instant::now();
+            eng.send_unit(now, id, 0, 0, 1, Priority::Ref, &[1; 600])
+                .expect("unit queued");
+            let (idx, now_us) = (eng.slot_of(id).unwrap(), eng.now_us(now));
+            if one_by_one {
+                assert!(eng.stage_one(idx, now_us).unwrap().is_some());
+            } else {
+                eng.stage(idx, now_us).unwrap();
+            }
+            assert_eq!(eng.outbox.deadline(), Some(now_us + 5_000), "{one_by_one}");
+        }
+    }
+}
