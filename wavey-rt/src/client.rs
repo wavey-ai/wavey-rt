@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, OptimizeFor, Priority, SessionConfig, SessionStats};
-use wavey_rt_mio::Engine;
+use wavey_rt_mio::{Engine, Event};
 
 const WAKE_TOKEN: Token = Token(0);
 const SOCK_TOKEN: Token = Token(1);
@@ -270,6 +270,7 @@ impl Sender {
     }
 
     /// Enqueues a frame with an caller-chosen `frame_id` and `priority`.
+    /// Returns `NotConnected` after the peer closed the session.
     pub fn send_frame_with_id(
         &self,
         frame_id: u32,
@@ -385,6 +386,16 @@ fn sender_loop(
         let _ = engine.service(now);
         while engine.recv_any_with(now, |_, _, _| ()).is_some() {}
 
+        // The peer closed the session. The reply left in this pass. The end
+        // of the thread gives `NotConnected` to the next send.
+        if engine.closed(conn_id).is_some() {
+            let _ = hs_tx.try_send(Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "the peer closed the wavey-rt session",
+            )));
+            break;
+        }
+
         if !hs_notified {
             if engine.is_connected(conn_id) {
                 hs_notified = true;
@@ -442,11 +453,12 @@ impl Receiver {
         self.conn_id
     }
 
-    /// Blocks until the next complete frame arrives, or returns an error when closed.
+    /// Blocks until the next complete frame arrives. Returns `UnexpectedEof`
+    /// after the last frame when the listener stops or the peer closes.
     pub fn recv_frame(&self) -> io::Result<ReassembledObject> {
         self.rx
             .recv()
-            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt listener closed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "wavey-rt session closed"))
     }
 
     /// Waits up to `timeout` for the next complete frame.
@@ -456,7 +468,7 @@ impl Receiver {
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "wavey-rt listener closed",
+                "wavey-rt session closed",
             )),
         }
     }
@@ -606,6 +618,14 @@ fn listener_loop(
                 }
             }
         }) {}
+
+        // `Closed` follows when all media of a closed session is read. The
+        // receiver then gets the frames that wait, and after them the end.
+        while let Some(event) = engine.next_event() {
+            if let Event::Closed(cid) = event {
+                peers.remove(&cid);
+            }
+        }
 
         for cid in disconnected {
             peers.remove(&cid);

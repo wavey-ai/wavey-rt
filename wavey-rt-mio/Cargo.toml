@@ -14,8 +14,10 @@ readme = "../README.md"
 description = "Non-blocking Mio UDP engine for wavey-rt (batching, multipath, Feistel slab, indexed timers)"
 
 [dependencies]
+blake3 = "1"
 mio = { version = "1", features = ["net", "os-poll", "os-ext"] }
 socket2 = { version = "0.6", features = ["all"] }
+subtle = "2"
 wavey-rt-core = { version = "0.1.1", path = "../wavey-rt-core" }
 
 [target.'cfg(unix)'.dependencies]

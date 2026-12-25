@@ -247,18 +247,20 @@ impl Sender {
     }
 }
 
+/// The queue of the outgoing interface is full. Other interfaces can still
+/// accept packets.
 #[inline]
-fn is_transient_send_err(e: &io::Error) -> bool {
-    if e.kind() == io::ErrorKind::WouldBlock {
-        return true;
-    }
+fn is_queue_full(_e: &io::Error) -> bool {
     #[cfg(unix)]
-    if e.raw_os_error() == Some(libc::ENOBUFS) {
-        return true;
-    }
+    return _e.raw_os_error() == Some(libc::ENOBUFS);
+    #[cfg(not(unix))]
     false
 }
 
+/// Packets that wait for a full interface queue.
+const MAX_HELD: usize = 256;
+
+#[derive(Clone)]
 pub struct Packet {
     pub bytes: [u8; MAX_DATAGRAM_LEN],
     pub len: usize,
@@ -273,6 +275,8 @@ pub struct Outbox {
     packets: Box<[Packet]>,
     head: usize,
     end: usize,
+    /// Packets to destinations with a full interface queue, in send order.
+    held: Vec<Packet>,
 }
 
 impl Outbox {
@@ -291,6 +295,7 @@ impl Outbox {
             packets,
             head: 0,
             end: 0,
+            held: Vec::new(),
         }
     }
 
@@ -301,7 +306,18 @@ impl Outbox {
         self.end += 1;
     }
     pub fn is_empty(&self) -> bool {
-        self.head == self.end
+        self.head == self.end && self.held.is_empty()
+    }
+    /// The socket accepts no packet for any destination.
+    pub fn is_blocked(&self) -> bool {
+        self.head != self.end
+    }
+    pub fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+    /// Packets of `owner` wait for a full interface queue.
+    pub fn holds(&self, owner: usize) -> bool {
+        self.held.iter().any(|p| p.owner == owner)
     }
     pub fn full(&self) -> bool {
         self.end == BATCH
@@ -309,10 +325,16 @@ impl Outbox {
     pub fn deadline(&self) -> Option<u64> {
         self.packets[self.head..self.end]
             .iter()
+            .chain(&self.held)
             .map(|p| p.expires)
             .min()
     }
 
+    /// Sends the packets. Returns true when none is left. A full interface
+    /// queue delays only the packets to its destinations.
+    ///
+    /// After an error, the failed packet is gone and the last call of
+    /// `account` names it. Call `flush` again for the other packets.
     pub fn flush(
         &mut self,
         now: u64,
@@ -320,7 +342,7 @@ impl Outbox {
         mut account: impl FnMut(&Packet, bool),
     ) -> io::Result<bool> {
         // Retire expired writes anywhere in a blocked batch, keeping FIFO order.
-        if self.head < self.end && self.deadline().is_some_and(|t| t <= now) {
+        if self.deadline().is_some_and(|t| t <= now) {
             let mut keep = self.head;
             for i in self.head..self.end {
                 if self.packets[i].expires <= now {
@@ -333,6 +355,33 @@ impl Outbox {
                 }
             }
             self.end = keep;
+            self.held.retain(|p| {
+                let keep = p.expires > now;
+                if !keep {
+                    account(p, false);
+                }
+                keep
+            });
+        }
+        // One attempt for each destination that waits.
+        let mut full = Vec::new();
+        let mut i = 0;
+        while i < self.held.len() {
+            if full.contains(&self.held[i].dst) {
+                i += 1;
+                continue;
+            }
+            match submit(&self.held[i..=i]) {
+                Ok(0) => return Ok(false),
+                Ok(_) => account(&self.held.remove(i), true),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if is_queue_full(&e) => full.push(self.held[i].dst),
+                Err(e) => {
+                    account(&self.held.remove(i), false);
+                    return Err(e);
+                }
+            }
         }
         while self.head < self.end {
             let pending = &self.packets[self.head..self.end];
@@ -345,7 +394,23 @@ impl Outbox {
                     self.head += n;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if is_transient_send_err(&e) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if is_queue_full(&e) => {
+                    // Later packets to this destination keep their order.
+                    let dst = pending[0].dst;
+                    let mut keep = self.head;
+                    for i in self.head..self.end {
+                        if self.packets[i].dst != dst {
+                            self.packets.swap(keep, i);
+                            keep += 1;
+                        } else if self.held.len() < MAX_HELD {
+                            self.held.push(self.packets[i].clone());
+                        } else {
+                            account(&self.packets[i], false);
+                        }
+                    }
+                    self.end = keep;
+                }
                 Err(e) => {
                     account(&pending[0], false);
                     self.head += 1;
@@ -355,11 +420,14 @@ impl Outbox {
         }
         self.end = 0;
         self.head = 0;
-        Ok(true)
+        Ok(self.held.is_empty())
     }
 
     pub fn cancel(&mut self, owner: usize) {
-        for p in &mut self.packets[self.head..self.end] {
+        for p in self.packets[self.head..self.end]
+            .iter_mut()
+            .chain(&mut self.held)
+        {
             if p.owner == owner {
                 p.expires = 0;
             }
@@ -457,5 +525,42 @@ mod tests {
             .flush(20, |_| Ok(1), |p, ok| outcomes.push((p.id, ok)))
             .unwrap());
         assert_eq!(outcomes, [(7, true)]);
+    }
+
+    /// The interface queue of one destination is full. Packets to other
+    /// destinations leave in the same pass.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_queue_of_one_destination_does_not_hold_the_others() {
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut q = Outbox::new();
+        for id in 0..6 {
+            let p = q.slot();
+            p.id = id;
+            p.dst = addr(1 + (id % 2) as u16);
+            p.expires = 1_000;
+            q.advance();
+        }
+        let mut outcomes = Vec::new();
+        let done = q
+            .flush(
+                1,
+                |p| {
+                    if p[0].dst == addr(1) {
+                        Err(io::Error::from_raw_os_error(libc::ENOBUFS))
+                    } else {
+                        Ok(1)
+                    }
+                },
+                |p, s| outcomes.push((p.id, s)),
+            )
+            .unwrap();
+        assert!(!done);
+        assert_eq!(outcomes, [(1, true), (3, true), (5, true)]);
+        assert!(!q.is_empty());
+        assert!(q
+            .flush(2, |_| Ok(1), |p, s| outcomes.push((p.id, s)))
+            .unwrap());
+        assert_eq!(outcomes[3..], [(0, true), (2, true), (4, true)]);
     }
 }

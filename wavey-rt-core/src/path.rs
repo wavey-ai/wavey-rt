@@ -17,6 +17,11 @@ use std::net::SocketAddr;
 /// Maximum simultaneous WAN paths per session.
 pub const MAX_PATHS: usize = 8;
 
+/// Silence of the current address after which a path with copied packets moves.
+const QUIET_US: u64 = 500_000;
+/// Time in which the earlier address of a path can get the path back.
+const RETURN_US: u64 = 3_000_000;
+
 /// Multipath scheduling policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PathPolicy {
@@ -32,6 +37,18 @@ pub enum PathPolicy {
     FullDuplicate,
 }
 
+/// What the packets of a path show about its address.
+#[derive(Clone, Debug, Default)]
+struct Address {
+    /// Address before the changes of the last 3 s, and the arrival and send
+    /// time of the packet that made the first one.
+    moved: Option<(SocketAddr, u64, u32)>,
+    /// Somebody sent copies of the packets from another address.
+    is_copied: bool,
+    /// Arrival and send time of the newest packet from the current address.
+    heard: Option<(u64, u32)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PathState {
     pub id: u8,
@@ -43,6 +60,7 @@ pub struct PathState {
     pub packets_tx: u64,
     pub packets_rx: u64,
     pub active: bool,
+    address: Address,
 }
 
 impl PathState {
@@ -57,6 +75,7 @@ impl PathState {
             packets_tx: 0,
             packets_rx: 0,
             active: true,
+            address: Address::default(),
         }
     }
 
@@ -106,6 +125,7 @@ impl PathManager {
             p.peer = peer;
             p.active = true;
             p.last_rx_us = now_us;
+            p.address = Address::default();
             return true;
         }
         if self.paths.len() >= MAX_PATHS {
@@ -128,6 +148,50 @@ impl PathManager {
         } else {
             self.add_or_update(path_id, from, now_us);
         }
+    }
+
+    /// Handles a packet that passed the authentication. The peer sent it at
+    /// `sent_us` of its own clock. `is_newest` is false for a packet that is
+    /// older than another one of its type, and for a copy.
+    ///
+    /// The newest packet from a new address moves the path at once. That packet
+    /// can be a copy from somebody else that arrived first. The packet itself
+    /// then comes from the earlier address and moves the path back, for 3 s at
+    /// most after the change. After that, the path moves only when its address
+    /// has sent nothing new for 500 ms.
+    pub fn on_authentic_rx(
+        &mut self,
+        path_id: u8,
+        from: SocketAddr,
+        now_us: u64,
+        sent_us: u32,
+        is_newest: bool,
+    ) {
+        if let Some(p) = self.paths.iter_mut().find(|p| p.id == path_id) {
+            let age = |other: u32| sent_us.wrapping_sub(other) as i32;
+            let a = &mut p.address;
+            a.moved = a.moved.filter(|&(_, at, _)| now_us < at + RETURN_US);
+            let is_quiet = a.heard.is_none_or(|(at, _)| now_us >= at + QUIET_US);
+            let is_new = if p.peer == from {
+                // An old packet can come again at any time.
+                a.heard.is_none_or(|(_, sent)| age(sent) > 0)
+            } else if matches!(a.moved, Some((old, _, sent)) if old == from && age(sent) >= 0) {
+                a.moved = None;
+                a.is_copied |= !is_newest;
+                true
+            } else if is_newest && (!a.is_copied || is_quiet) {
+                a.moved.get_or_insert((p.peer, now_us, sent_us));
+                true
+            } else {
+                return;
+            };
+            if is_new {
+                a.heard = Some((now_us, sent_us));
+            }
+        } else if !is_newest {
+            return;
+        }
+        self.on_rx(path_id, from, now_us);
     }
 
     pub fn update_rtt(&mut self, path_id: u8, rtt_us: u64) {
@@ -231,5 +295,126 @@ impl PathManager {
             })
             .map(|idx| self.paths[idx].id);
         (p0, p1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000;
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, 1], port))
+    }
+
+    /// One path with the address 1. The sender clock starts before its wrap.
+    struct Path(PathManager);
+
+    impl Path {
+        fn new() -> Self {
+            let mut m = PathManager::new(PathPolicy::BestPath);
+            m.add_or_update(0, addr(1), 0);
+            Self(m)
+        }
+        /// A packet that left at `sent` arrives at `now`.
+        fn rx(&mut self, port: u16, now: u64, sent: u64, is_newest: bool) -> u16 {
+            let ts = (sent as u32).wrapping_sub(100_000);
+            let m = &mut self.0;
+            m.on_authentic_rx(0, addr(port), now, ts, is_newest);
+            m.peer_of(0).unwrap().port()
+        }
+    }
+
+    #[test]
+    fn a_new_address_of_the_peer_moves_the_path_at_once() {
+        let mut p = Path::new();
+        for t in 1..100 {
+            assert_eq!(p.rx(1, t * MS, t * MS, true), 1);
+        }
+        assert_eq!(p.rx(2, 100 * MS, 100 * MS, true), 2);
+        // Packets that left before the change arrive late.
+        assert_eq!(p.rx(1, 101 * MS, 98 * MS, false), 2);
+        assert_eq!(p.rx(1, 102 * MS, 99 * MS, false), 2);
+        // A recorded packet from the earlier address comes too late.
+        for t in 103..3_200 {
+            assert_eq!(p.rx(2, t * MS, t * MS, true), 2);
+        }
+        assert_eq!(p.rx(1, 3_200 * MS, 3_190 * MS, false), 2);
+        // The peer goes back, and then to a third address.
+        assert_eq!(p.rx(1, 3_201 * MS, 3_201 * MS, true), 1);
+        assert_eq!(p.rx(3, 3_202 * MS, 3_202 * MS, true), 3);
+    }
+
+    #[test]
+    fn copies_that_arrive_first_do_not_hold_the_path() {
+        // The interval of the packets, and how early the copies are.
+        for (every, lead) in [(5, 1), (5, 14), (250, 14), (900, 30)] {
+            let mut p = Path::new();
+            let mut away = 0;
+            for t in 0..20_000u64 {
+                if t % every == 0 && t > 0 && t < 19_000 {
+                    p.rx(9, t * MS, t * MS, true);
+                }
+                if t >= lead && (t - lead) % every == 0 && t > lead {
+                    let sent = (t - lead) * MS;
+                    assert_eq!(p.rx(1, t * MS, sent, false), 1, "{every} {lead} {t}");
+                }
+                away += u64::from(p.0.peer_of(0) != Some(addr(1)));
+            }
+            // Below the limit of 500 ms, only the first copy has an effect.
+            let limit = if every < 500 { lead } else { 21 * lead };
+            assert!(away <= limit, "{every} {lead}: {away} ms");
+        }
+    }
+
+    #[test]
+    fn a_path_with_copied_packets_moves_after_silence() {
+        let mut p = Path::new();
+        p.rx(1, MS, MS, true);
+        assert_eq!(p.rx(9, 5 * MS, 5 * MS, true), 9);
+        assert_eq!(p.rx(1, 6 * MS, 5 * MS, false), 1);
+        // The peer gets the address 2. A recorded packet does not hold the old one.
+        for t in (10..505).step_by(5) {
+            assert_eq!(p.rx(2, t * MS, t * MS, true), 1);
+            assert_eq!(p.rx(1, t * MS, 4 * MS, false), 1);
+        }
+        assert_eq!(p.rx(2, 510 * MS, 510 * MS, true), 2);
+        assert_eq!(p.rx(1, 511 * MS, 4 * MS, false), 2);
+    }
+
+    #[test]
+    fn copies_from_several_addresses_do_not_hold_the_path() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for run in 0..200 {
+            let every = [2, 5, 20, 250][run % 4];
+            let mut packets = Vec::new();
+            for i in 0..5_000 / every {
+                let sent = i * every;
+                packets.push((sent + 20 + rng(10), 1, sent));
+                for _ in 0..rng(3) {
+                    packets.push((sent + rng(200), 5 + rng(3) as u16, sent));
+                }
+            }
+            packets.sort_unstable();
+            let mut p = Path::new();
+            let (mut newest, mut last, mut away) = (0, 0, 0);
+            for (now, port, sent) in packets {
+                if p.0.peer_of(0) != Some(addr(1)) {
+                    away += now - last;
+                }
+                last = now;
+                p.rx(port, now * MS, sent * MS, sent > newest);
+                newest = newest.max(sent);
+            }
+            // The path is away from the first copy to the packet itself.
+            assert!(away <= 60, "run {run}: {away} ms");
+        }
     }
 }

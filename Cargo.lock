@@ -585,9 +585,11 @@ dependencies = [
 name = "wavey-rt-mio"
 version = "0.1.1"
 dependencies = [
+ "blake3",
  "libc",
  "mio",
  "socket2",
+ "subtle",
  "wavey-rt-core",
 ]
 

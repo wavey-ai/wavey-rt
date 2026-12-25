@@ -6,6 +6,7 @@
 //! - `CodedRepair` header: **24 bytes** (+ `win_base`, `win_len`, `seed`).
 //! - `Feedback`: cumulative ACK + 64-bit SACK bitmap + loss/burst telemetry +
 //!   up to 64 NAK ranges in one UDP datagram.
+//! - `Close`: a reason code and the end of the sender's sequence.
 
 use crate::fec::SourceMeta;
 
@@ -420,6 +421,36 @@ impl HandshakePayload {
             fec_enabled: (caps & 1) != 0,
             encrypted: (caps & 2) != 0,
             peer_conn_id: u32::from_be_bytes([buf[72], buf[73], buf[74], buf[75]]),
+        })
+    }
+}
+
+/// `Close` payload. Bit 0 of the flags marks an answer to a `Close`.
+/// Later revisions can add fields after these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosePayload {
+    pub reason: u16,
+    /// Sequence number after the last source packet of the sender.
+    pub end_seq: u32,
+}
+
+/// Reason (2 bytes), two reserved zero bytes, and `end_seq` (4 bytes).
+pub const CLOSE_PAYLOAD_LEN: usize = 8;
+
+impl ClosePayload {
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let out = out.get_mut(..CLOSE_PAYLOAD_LEN)?;
+        out[0..2].copy_from_slice(&self.reason.to_be_bytes());
+        out[2..4].fill(0);
+        out[4..8].copy_from_slice(&self.end_seq.to_be_bytes());
+        Some(CLOSE_PAYLOAD_LEN)
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        let buf = buf.get(..CLOSE_PAYLOAD_LEN)?;
+        Some(Self {
+            reason: u16::from_be_bytes([buf[0], buf[1]]),
+            end_seq: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
         })
     }
 }

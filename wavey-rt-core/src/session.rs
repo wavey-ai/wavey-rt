@@ -3,8 +3,10 @@
 //! - Instant frame-tail loss detection via `frag_count` (eliminates SRT's 41.7 ms tail blind spot)
 //! - Closed-loop Adaptive Sliding-Window Convolutional RLNC FEC + Coded ARQ
 //! - Redundant sub-holdoff NAKs + asymmetric RTT readouts + 1-second min-delay crystal drift
-//! - AES-128-GCM with preconfigured directional keys
+//! - AES-256-GCM with preconfigured directional keys
 //! - Native Connection-ID multipath bonding & zero-copy `recv_with` delivery
+//! - Optional unordered delivery with a deadline for each missing packet
+//! - An authenticated Close packet with a reason
 
 use crate::crypto::{SessionCrypto, AEAD_TAG_LEN};
 use crate::fec::{encode_repair, seq_lt, FecDecoder, SourceMeta, MAX_PAYLOAD_LEN, MAX_SYMBOL_LEN};
@@ -12,8 +14,8 @@ use crate::pacer::{Pacer, DEFAULT_QUANTUM_US};
 use crate::path::{PathManager, PathPolicy};
 use crate::rtt::{PlayoutClock, RttEstimator};
 use crate::wire::{
-    CommonHeader, Feedback, PacketType, Priority, RepairHeader, SourceHeader, COMMON_HDR_LEN,
-    DEFAULT_MTU_PAYLOAD, MAX_FEEDBACK_NAKS, MEDIA_HDR_LEN,
+    ClosePayload, CommonHeader, Feedback, PacketType, Priority, RepairHeader, SourceHeader,
+    CLOSE_PAYLOAD_LEN, COMMON_HDR_LEN, DEFAULT_MTU_PAYLOAD, MAX_FEEDBACK_NAKS, MEDIA_HDR_LEN,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -124,6 +126,15 @@ const TAIL_GRACE_US: u64 = 4_000;
 const MIN_RENAK_US: u64 = 4_000;
 /// Maximum pending proactive/reactive repairs queued.
 const MAX_PENDING_REPAIRS: usize = 512;
+/// Unread ranges of lost packets that the session keeps.
+const MAX_GIVEN_UP_RANGES: usize = 1_024;
+/// Copies of a Close packet that a peer does not answer.
+const CLOSE_COPIES: u8 = 5;
+/// Limit for the latency in the times of a close. The peer can raise the
+/// latency in the handshake, and a closed session must end.
+const MAX_LINGER_US: u64 = 10_000_000;
+/// Time for the application to read the last reports of lost packets.
+const REPORT_WAIT_US: u64 = 1_000_000;
 
 /// Receiver packet release policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,6 +200,59 @@ pub enum SendError {
     InvalidFragment,
     Full,
     UnknownConnection,
+    /// One endpoint closed the session.
+    Closed,
+}
+
+/// Why an endpoint closed a session. The wire carries the 16-bit code.
+///
+/// Codes from [`APPLICATION`](Self::APPLICATION) up belong to the application.
+/// The transport reserves the codes below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CloseReason(pub u16);
+
+impl CloseReason {
+    /// The application has no more data.
+    pub const NORMAL: Self = Self(0);
+    /// The host or the process stops.
+    pub const GOING_AWAY: Self = Self(1);
+    /// The peer has no permission for this session.
+    pub const UNAUTHORIZED: Self = Self(2);
+    /// The endpoint heard nothing from the peer for too long.
+    pub const TIMEOUT: Self = Self(3);
+    /// First application code.
+    pub const APPLICATION: Self = Self(0x100);
+}
+
+/// The endpoint that closed a session first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseOrigin {
+    Local,
+    Peer,
+}
+
+/// Closed state of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseInfo {
+    pub origin: CloseOrigin,
+    pub reason: CloseReason,
+    /// Local clock (µs) at the call to `close` or at the receipt of the packet.
+    pub at_us: u64,
+}
+
+/// Inclusive range of source sequence numbers. It can cross the 32-bit wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeqRange {
+    pub first: u32,
+    pub last: u32,
+}
+
+impl SeqRange {
+    /// Number of packets in the range.
+    #[inline]
+    pub const fn count(&self) -> u32 {
+        self.last.wrapping_sub(self.first).wrapping_add(1)
+    }
 }
 
 /// Configuration for a [`Session`].
@@ -220,7 +284,15 @@ pub struct SessionConfig {
     pub protect_critical_frames: bool,
     /// Multipath scheduling policy.
     pub path_policy: PathPolicy,
-    /// Optional established AES-128-GCM session crypto (`None` = cleartext).
+    /// Delivers each received packet at once, in arrival order. The default is
+    /// `false`: the receiver delivers in sequence order.
+    ///
+    /// The option applies to packets that this endpoint receives. The peer
+    /// needs no setting for it, and the handshake does not carry it.
+    /// `delivery_mode` still selects the sender's FEC policy and must match
+    /// the peer. See [`Session::pop_given_up`] for the packets that never came.
+    pub unordered_delivery: bool,
+    /// Optional established AES-256-GCM session crypto (`None` = cleartext).
     pub crypto: Option<SessionCrypto>,
 }
 
@@ -239,12 +311,19 @@ impl Default for SessionConfig {
             fec_window: 32,
             protect_critical_frames: true,
             path_policy: PathPolicy::BestPath,
+            unordered_delivery: false,
             crypto: None,
         }
     }
 }
 
 impl SessionConfig {
+    /// Sets [`unordered_delivery`](Self::unordered_delivery).
+    pub fn with_unordered_delivery(mut self, on: bool) -> Self {
+        self.unordered_delivery = on;
+        self
+    }
+
     /// Applies a high-level [`OptimizeFor`] profile (`Latency`, `Stability`, or `Auto`).
     pub fn with_optimize_for(mut self, target: OptimizeFor) -> Self {
         match target {
@@ -354,6 +433,21 @@ pub struct SessionStats {
     pub rttvar_us: u32,
     pub loss_ppm: u32,
     pub burst_fp8: u16,
+    /// False until the session has its first RTT sample. `srtt_us` and
+    /// `rttvar_us` hold default values until then.
+    pub rtt_measured: bool,
+    /// Newest RTT sample.
+    pub rtt_last_us: u32,
+    /// Smallest RTT sample.
+    pub rtt_min_us: u32,
+    /// Packets whose original did not arrive in time: the sum of
+    /// `pkts_fec_recovered`, `pkts_rexmit_recovered` and `pkts_dropped`.
+    pub pkts_lost: u64,
+    /// Received packets whose accepted copy was a retransmission.
+    pub pkts_rexmit_recovered: u64,
+    /// Local clock (µs) at the newest packet that proves that the peer is
+    /// alive. See [`Session::last_authenticated_rx_us`].
+    pub last_authenticated_rx_us: Option<u64>,
 }
 
 /// A flat power-of-2 ring slot for the sender (payload lives in `snd_slab`).
@@ -389,7 +483,10 @@ impl SndSlot {
 struct RcvSlot {
     occupied: bool,
     has_payload: bool,
+    /// Unordered delivery: the receiver gave this packet up.
     dropped: bool,
+    /// Unordered delivery: the packet is delivered or given up.
+    done: bool,
     seq: u32,
     data_len: u16,
     meta: SourceMeta,
@@ -406,6 +503,7 @@ impl RcvSlot {
             occupied: false,
             has_payload: false,
             dropped: false,
+            done: false,
             seq: 0,
             data_len: 0,
             meta: SourceMeta::default(),
@@ -436,9 +534,108 @@ struct Hole {
     end: u64,
     detected_us: u64,
     last_nak_us: u64,
+    /// Deadline of the first packet in the range.
     deadline_us: i64,
+    /// Added for each later packet. Zero in ordered delivery.
+    deadline_step_us: i64,
     naks_sent: u16,
     is_outage: bool,
+}
+
+impl Hole {
+    #[inline]
+    fn deadline_at(&self, start: u64, key: u64) -> i64 {
+        self.deadline_us + (key - start) as i64 * self.deadline_step_us
+    }
+
+    /// First key with a deadline at `t` or later, or `end + 1`.
+    #[inline]
+    fn first_due_from(&self, start: u64, t: i64) -> u64 {
+        let short = t - self.deadline_us;
+        if short <= 0 {
+            start
+        } else if self.deadline_step_us == 0 {
+            self.end + 1
+        } else {
+            let n = (short as u64).div_ceil(self.deadline_step_us as u64);
+            start.saturating_add(n).min(self.end + 1)
+        }
+    }
+}
+
+/// The received packet with the highest sequence number.
+#[derive(Clone, Copy, Debug)]
+struct NewestSource {
+    seq: u32,
+    timestamp_us: u32,
+    /// Fragments of its frame that follow it.
+    rest: u32,
+    single: bool,
+}
+
+/// Packets that measure the send interval, at least.
+const INTERVAL_PKTS: u32 = 8;
+
+/// Average interval of single-packet frames in a dense stream.
+///
+/// Several streams can send almost at the same time, so many intervals can be
+/// much shorter than the others. One measurement thus covers at least eight
+/// packets, the time of the shortest pause, and four times the longest interval.
+#[derive(Clone, Copy, Debug, Default)]
+struct SendInterval {
+    /// The last average and its longest interval (µs).
+    known: Option<(i64, i64)>,
+    count: u32,
+    sum_us: u64,
+    longest_us: u32,
+}
+
+impl SendInterval {
+    /// Adds the interval between two packets in sequence. A pause is longer
+    /// than `pause_us` and starts a new measurement. Two pauses in sequence
+    /// show that the stream is not dense.
+    fn add(&mut self, gap_us: u32, pause_us: u64) {
+        let is_pause = u64::from(gap_us) > pause_us;
+        if !is_pause {
+            self.count += 1;
+            self.sum_us += u64::from(gap_us);
+            self.longest_us = self.longest_us.max(gap_us);
+            let time = pause_us.max(4 * u64::from(self.longest_us));
+            if self.count < INTERVAL_PKTS || self.sum_us < time {
+                return;
+            }
+        }
+        let known = if is_pause && self.count == 0 {
+            None
+        } else if is_pause {
+            self.known
+        } else {
+            self.average()
+        };
+        *self = Self {
+            known,
+            ..Self::default()
+        };
+    }
+
+    fn average(&self) -> Option<(i64, i64)> {
+        let average = self.sum_us.checked_div(u64::from(self.count))?;
+        (self.longest_us > 0).then_some((average.max(1) as i64, i64::from(self.longest_us)))
+    }
+
+    /// The average and the longest interval, or `None` without a dense stream.
+    fn get(&self) -> Option<(i64, i64)> {
+        self.known.or_else(|| self.average())
+    }
+}
+
+/// Close packets that this endpoint still has to send.
+#[derive(Clone, Copy, Debug)]
+struct PendingClose {
+    copies: u8,
+    due_us: u64,
+    /// Queued media can delay the first copy up to this time.
+    flush_by_us: u64,
 }
 
 /// Complete sans-I/O `wavey-rt` session.
@@ -560,6 +757,45 @@ pub struct Session {
     /// without per-packet heap allocations.
     fec_recovered_meta: Vec<(u32, SourceMeta, usize, usize)>,
     fec_recovered_slab: Vec<u8>,
+
+    // ----- Unordered delivery -----
+    /// Accepted packets that the application has not read.
+    arrivals: VecDeque<u32>,
+    given_up: VecDeque<SeqRange>,
+    newest_source: Option<NewestSource>,
+    send_interval: SendInterval,
+    /// Earliest deadline in `holes`. The real value can be later.
+    holes_expiry_us: i64,
+    expired_scratch: Vec<(u64, u64)>,
+
+    // ----- Liveness and close -----
+    newest_rx: bool,
+    /// Newest sequence number of each control counter, to find replays.
+    newest_repair: Option<u32>,
+    newest_feedback: Option<u32>,
+    newest_close: Option<u32>,
+    closed: Option<CloseInfo>,
+    pending_close: Option<PendingClose>,
+    close_seq: u32,
+    close_answered: bool,
+    /// Latest time at which this endpoint still has a duty to the peer.
+    linger_until_us: u64,
+    /// Sequence number after the last packet of a peer that closed.
+    peer_end_seq: u32,
+    /// The peer closed, and packets from this one on have no place in the
+    /// window. The session refuses them.
+    lost_tail: Option<u32>,
+    lost_tail_open: bool,
+}
+
+/// Records a control sequence number. Returns false for a replay.
+#[inline]
+fn is_new(newest: &mut Option<u32>, seq: u32) -> bool {
+    let new = newest.is_none_or(|n| seq_lt(n, seq));
+    if new {
+        *newest = Some(seq);
+    }
+    new
 }
 
 impl Session {
@@ -654,6 +890,24 @@ impl Session {
             naks_scratch: Vec::with_capacity(MAX_FEEDBACK_NAKS),
             fec_recovered_meta: Vec::with_capacity(16),
             fec_recovered_slab: Vec::with_capacity(4 * MAX_PAYLOAD_LEN),
+            arrivals: VecDeque::new(),
+            given_up: VecDeque::new(),
+            newest_source: None,
+            send_interval: SendInterval::default(),
+            holes_expiry_us: i64::MAX,
+            expired_scratch: Vec::new(),
+            newest_rx: false,
+            newest_repair: None,
+            newest_feedback: None,
+            newest_close: None,
+            closed: None,
+            pending_close: None,
+            close_seq: 1,
+            close_answered: false,
+            linger_until_us: 0,
+            peer_end_seq: 0,
+            lost_tail: None,
+            lost_tail_open: false,
         }
     }
 
@@ -731,7 +985,357 @@ impl Session {
         s.rttvar_us = self.rtt.rttvar_us();
         s.loss_ppm = self.rcv_loss_ppm.max(self.peer_loss_ppm);
         s.burst_fp8 = self.rcv_burst_fp8.max(self.peer_burst_fp8);
+        s.pkts_lost = s.pkts_fec_recovered + s.pkts_rexmit_recovered + s.pkts_dropped;
+        s.rtt_measured = self.rtt.is_measured();
+        s.rtt_last_us = self.rtt.last_sample_us();
+        s.rtt_min_us = self.rtt.min_rtt_us();
         s
+    }
+
+    /// Local clock (µs) at the newest packet that proves that the peer is
+    /// alive, or `None` before the first one.
+    ///
+    /// Media, repairs, feedback and Close packets count after their tag passes.
+    /// A replayed packet does not count, and neither does a `PathProbe`, which
+    /// has no tag. In a cleartext session the value follows each new packet
+    /// that passes the format checks.
+    #[inline]
+    pub fn last_authenticated_rx_us(&self) -> Option<u64> {
+        self.stats.last_authenticated_rx_us
+    }
+
+    /// True if the last datagram passed the authentication and has the newest
+    /// sequence number of its type.
+    ///
+    /// Only such a datagram can show a new address of the peer. An attacker can
+    /// send an old datagram again from another address.
+    #[inline]
+    pub fn is_newest_rx(&self) -> bool {
+        self.newest_rx
+    }
+
+    /// Takes the next range of packets that the receiver gave up. The ranges
+    /// come from [`SessionConfig::unordered_delivery`] and are in the order of
+    /// their deadlines. Neighboring ranges that wait here become one range.
+    ///
+    /// The session delivers each source packet once, or it reports it here. A
+    /// later packet or a Close shows that a packet is missing. The end of a
+    /// stream without a Close can thus be lost with no report.
+    ///
+    /// The deadline is `latency_us` after the send time. The session estimates
+    /// the send time of a missing packet from the received packets around it.
+    /// Where a pause makes the send time uncertain, it uses the later time.
+    ///
+    /// The session finds the end of a deadline in `on_timer` or in
+    /// `recv_packet_with`. A packet that arrives before that call is received,
+    /// also when its deadline has passed.
+    ///
+    /// `SessionStats::pkts_dropped` counts the packets. The session keeps the
+    /// newest 1,024 ranges.
+    pub fn pop_given_up(&mut self) -> Option<SeqRange> {
+        self.given_up.pop_front()
+    }
+
+    // =========================================================================
+    // CLOSE
+    // =========================================================================
+
+    /// Closes the session and tells the peer why. Returns false if one of the
+    /// endpoints closed it before.
+    ///
+    /// The session refuses new media from this point. It first sends the media
+    /// that is queued, for `latency_us` at most, and then the Close packet. It
+    /// sends the packet again until the peer answers, five times at most. In a
+    /// close, a latency of more than 10 s counts as 10 s.
+    ///
+    /// Continue to service the session until
+    /// [`is_close_complete`](Self::is_close_complete) returns true. The peer
+    /// can still request repairs in that time.
+    pub fn close(&mut self, now_us: u64, reason: CloseReason) -> bool {
+        if self.closed.is_some() {
+            return false;
+        }
+        self.closed = Some(CloseInfo {
+            origin: CloseOrigin::Local,
+            reason,
+            at_us: now_us,
+        });
+        self.pending_close = Some(PendingClose {
+            copies: CLOSE_COPIES,
+            due_us: now_us,
+            flush_by_us: now_us.saturating_add(self.linger_us()),
+        });
+        true
+    }
+
+    /// Closes the session as [`close`](Self::close) does, and discards the
+    /// media that is queued. The peer can request no repairs.
+    pub fn abort(&mut self, now_us: u64, reason: CloseReason) -> bool {
+        self.drop_unsent();
+        self.release_sent();
+        self.close(now_us, reason)
+    }
+
+    /// Sends the Close packet again, five times at most. Call it when the peer
+    /// gets the keys of this session after the close, because it could not
+    /// read the earlier copies.
+    pub fn repeat_close(&mut self, now_us: u64) {
+        let is_local = matches!(self.closed, Some(c) if c.origin == CloseOrigin::Local);
+        if is_local && !self.close_answered && self.pending_close.is_none() {
+            self.pending_close = Some(PendingClose {
+                copies: CLOSE_COPIES,
+                due_us: now_us,
+                flush_by_us: now_us,
+            });
+        }
+    }
+
+    /// The reason and the origin of the close, or `None` for an open session.
+    ///
+    /// Packets that arrived before the close stay readable.
+    #[inline]
+    pub fn closed(&self) -> Option<CloseInfo> {
+        self.closed
+    }
+
+    /// True when a closed session has no more work and can be removed.
+    ///
+    /// After a local close, the peer has answered and has all media, or the
+    /// time for both has passed. After a close by the peer, the application
+    /// has read all packets, and each missing packet has a report. The session
+    /// waits 1 s at most for the application to read the reports.
+    pub fn is_close_complete(&self, now_us: u64) -> bool {
+        let Some(info) = self.closed else {
+            return false;
+        };
+        match info.origin {
+            CloseOrigin::Local => {
+                self.pending_close.is_none()
+                    && (now_us >= self.linger_until_us
+                        || self.close_answered && self.snd_first == self.snd_next_seq)
+            }
+            CloseOrigin::Peer => {
+                self.ctrl_queue.is_empty()
+                    && self.buffered == 0
+                    && self.holes.is_empty()
+                    && !self.lost_tail_open
+                    && (self.given_up.is_empty() || now_us >= self.report_until_us())
+            }
+        }
+    }
+
+    #[inline]
+    fn linger_us(&self) -> u64 {
+        self.cfg.latency_us.min(MAX_LINGER_US)
+    }
+
+    #[inline]
+    fn report_until_us(&self) -> u64 {
+        self.linger_until_us.saturating_add(REPORT_WAIT_US)
+    }
+
+    /// Queues the next Close copy when it is due.
+    fn pump_close(&mut self, now_us: u64) {
+        let Some(mut p) = self.pending_close else {
+            return;
+        };
+        let unsent = self.snd_next_new != self.snd_next_seq;
+        if now_us < p.due_us || unsent && now_us < p.flush_by_us {
+            return;
+        }
+        self.drop_unsent();
+        let srtt = self.rtt.srtt_us() as u64;
+        let wait = (srtt + 4 * self.rtt.rttvar_us() as u64).clamp(20_000, 250_000);
+        if p.copies == CLOSE_COPIES {
+            self.linger_until_us = now_us.saturating_add(self.linger_us());
+        }
+        self.linger_until_us = self.linger_until_us.max(now_us + wait);
+        p.copies -= 1;
+        p.due_us = now_us + wait;
+        self.pending_close = (p.copies > 0).then_some(p);
+        let reason = self.closed.map_or(CloseReason::NORMAL, |c| c.reason);
+        self.queue_close(now_us, reason, false);
+    }
+
+    fn queue_close(&mut self, now_us: u64, reason: CloseReason, reply: bool) {
+        let tag_len = if self.cfg.crypto.is_some() {
+            AEAD_TAG_LEN
+        } else {
+            0
+        };
+        let mut buf = self.ctrl_spare.pop().unwrap_or_default();
+        buf.clear();
+        buf.resize(COMMON_HDR_LEN + CLOSE_PAYLOAD_LEN + tag_len, 0);
+        let (path_id, _) = self.paths.select_paths(Priority::Audio, now_us);
+        let hdr = CommonHeader {
+            pkt_type: PacketType::Close,
+            flags: u8::from(reply),
+            path_id,
+            payload_len: CLOSE_PAYLOAD_LEN as u16,
+            conn_id: self.cfg.peer_conn_id,
+            seq: self.close_seq,
+            timestamp_us: now_us as u32,
+        };
+        self.close_seq = self.close_seq.wrapping_add(1);
+        hdr.encode(&mut buf);
+        ClosePayload {
+            reason: reason.0,
+            end_seq: self.snd_next_new,
+        }
+        .encode(&mut buf[COMMON_HDR_LEN..]);
+        if let Some(crypto) = &self.cfg.crypto {
+            let (aad, body) = buf.split_at_mut(COMMON_HDR_LEN);
+            let (body, tag) = body.split_at_mut(CLOSE_PAYLOAD_LEN);
+            tag.copy_from_slice(&crypto.encrypt_in_place(
+                hdr.conn_id,
+                hdr.seq,
+                PacketType::Close as u8,
+                aad,
+                body,
+            ));
+        }
+        self.ctrl_queue.push_back((path_id, buf));
+    }
+
+    fn on_close(&mut self, now_us: u64, common: CommonHeader, dgram: &mut [u8]) -> bool {
+        let plen = common.payload_len as usize;
+        let tag_len = if self.cfg.crypto.is_some() {
+            AEAD_TAG_LEN
+        } else {
+            0
+        };
+        if COMMON_HDR_LEN + plen + tag_len > dgram.len() {
+            return false;
+        }
+        let (aad, body) = dgram.split_at_mut(COMMON_HDR_LEN);
+        let (body, rest) = body.split_at_mut(plen);
+        if let Some(crypto) = &self.cfg.crypto {
+            let mut tag = [0u8; AEAD_TAG_LEN];
+            tag.copy_from_slice(&rest[..AEAD_TAG_LEN]);
+            if !crypto.decrypt_in_place(
+                self.cfg.local_conn_id,
+                common.seq,
+                PacketType::Close as u8,
+                aad,
+                body,
+                &tag,
+            ) {
+                return false;
+            }
+        }
+        let Some(close) = ClosePayload::decode(body) else {
+            return false;
+        };
+        if !is_new(&mut self.newest_close, common.seq) {
+            return true;
+        }
+        self.stats.last_authenticated_rx_us = Some(now_us);
+        self.newest_rx = true;
+        if common.flags & 1 != 0 {
+            // The peer answers a Close from this endpoint.
+            if matches!(self.closed, Some(c) if c.origin == CloseOrigin::Local) {
+                self.close_answered = true;
+                self.pending_close = None;
+            }
+            return true;
+        }
+        match self.closed {
+            None => {
+                self.closed = Some(CloseInfo {
+                    origin: CloseOrigin::Peer,
+                    reason: CloseReason(close.reason),
+                    at_us: now_us,
+                });
+                self.drop_unsent();
+                self.release_sent();
+                self.peer_end_seq = close.end_seq;
+                self.linger_until_us = now_us.saturating_add(self.linger_us());
+                self.find_lost_tail(now_us, close.end_seq);
+            }
+            // Both endpoints closed. The peer needs no more copies from here.
+            Some(c) if c.origin == CloseOrigin::Local => {
+                self.close_answered = true;
+                self.pending_close = None;
+                let end = now_us.saturating_add(self.linger_us());
+                self.linger_until_us = self.linger_until_us.max(end);
+            }
+            Some(_) => {}
+        }
+        self.queue_close(now_us, CloseReason(close.reason), true);
+        true
+    }
+
+    /// The end of the stream shows which last packets are missing. They have
+    /// the full latency from now on, because the sender can send the Close long
+    /// after the last packet.
+    fn find_lost_tail(&mut self, now_us: u64, end_seq: u32) {
+        let deadline = self.linger_until_us as i64;
+        // The other deadlines come from timestamps, which can be wrong.
+        for (&start, h) in &mut self.holes {
+            if h.deadline_at(start, h.end) > deadline {
+                h.deadline_us = deadline;
+                h.deadline_step_us = 0;
+            }
+        }
+        self.holes_expiry_us = self.holes_expiry_us.min(deadline);
+        self.holes_due_dirty = true;
+        if !self.rcv_init {
+            if !seq_lt(self.rcv_start, end_seq) {
+                return;
+            }
+            self.init_receiver(now_us);
+        }
+        let mut first = self.rcv_highest.wrapping_add(1);
+        if !seq_lt(first, end_seq) {
+            return;
+        }
+        if self.buffered == 0 && self.is_far(end_seq) {
+            self.restart_window_near(end_seq);
+            first = self.rcv_start;
+        }
+        let missing = end_seq.wrapping_sub(first);
+        let used = first.wrapping_sub(self.rcv_start);
+        let count = missing.min((self.rcv_ring.len() as u32).saturating_sub(used));
+        if count > 0 {
+            self.record_loss_gap(now_us, first, count, deadline, None);
+            self.rcv_highest = first.wrapping_add(count - 1);
+        }
+        self.tail_armed = false;
+        self.tail_deadline_us = u64::MAX;
+        if count < missing {
+            self.lost_tail = Some(first.wrapping_add(count));
+            self.lost_tail_open = true;
+        }
+    }
+
+    /// Discards queued media that was never sent.
+    fn drop_unsent(&mut self) {
+        while self.snd_next_seq != self.snd_next_new {
+            self.snd_next_seq = self.snd_next_seq.wrapping_sub(1);
+            self.release_send_slot(self.snd_next_seq);
+        }
+    }
+
+    /// Discards sent media and every repair that waits.
+    fn release_sent(&mut self) {
+        while self.snd_first != self.snd_next_new {
+            self.release_send_slot(self.snd_first);
+            self.snd_first = self.snd_first.wrapping_add(1);
+        }
+        self.snd_tail_open = false;
+        self.snd_rexmit.clear();
+        self.snd_copies.clear();
+        self.snd_reactive_repairs.clear();
+        self.snd_proactive_repairs.clear();
+        self.duplicate.1.clear();
+    }
+
+    fn release_send_slot(&mut self, seq: u32) {
+        let idx = (seq as usize) & self.snd_mask;
+        if self.snd_ring[idx].occupied {
+            self.snd_ring[idx].occupied = false;
+            self.snd_slab.release(idx);
+        }
     }
 
     // =========================================================================
@@ -741,7 +1345,8 @@ impl Session {
     /// Queues a complete video or audio frame, automatically fragmenting it
     /// into `SourceData` packets carrying `(frame_id, frag_idx, frag_count,
     /// priority)`. Returns the number of fragments queued, or `None` if the
-    /// send buffer lacks space or the frame exceeds 65535 fragments.
+    /// send buffer lacks space, the frame exceeds 65535 fragments, or the
+    /// session is closed.
     pub fn send_frame(
         &mut self,
         now_us: u64,
@@ -749,6 +1354,9 @@ impl Session {
         priority: Priority,
         payload: &[u8],
     ) -> Option<usize> {
+        if self.closed.is_some() {
+            return None;
+        }
         let mtu = self.cfg.max_payload;
         let frag_count = payload.len().max(1).div_ceil(mtu);
         if frag_count > u16::MAX as usize {
@@ -821,6 +1429,9 @@ impl Session {
         priority: Priority,
         payload: &[u8],
     ) -> Result<u32, SendError> {
+        if self.closed.is_some() {
+            return Err(SendError::Closed);
+        }
         if payload.len() > self.cfg.max_payload {
             return Err(SendError::TooLarge);
         }
@@ -1131,13 +1742,14 @@ impl Session {
     /// returning `Some((path_id, written_len))`.
     ///
     /// Order:
-    /// 1. Urgent control packets (`Feedback` / `PathProbe`) — unpaced.
+    /// 1. Urgent control packets (`Feedback` / `PathProbe` / `Close`) — unpaced.
     /// 2. Reactive coded ARQ repairs & direct retransmissions — paced, zero-quantum wake.
     /// 3. Last-chance retransmission copies — paced, zero-quantum wake.
     /// 4. Proactive sliding-window FEC symbols — paced.
     /// 5. New `SourceData` packets — paced.
     pub fn poll_transmit(&mut self, now_us: u64, out: &mut [u8]) -> Option<(u8, usize)> {
-        // 1. Control queue (Feedback / Probes): never delayed by media pacer.
+        self.pump_close(now_us);
+        // 1. Control queue (Feedback / Probes / Close): never delayed by media pacer.
         if self
             .ctrl_queue
             .front()
@@ -1473,6 +2085,7 @@ impl Session {
 
     /// Processes one incoming UDP datagram at `now_us` (decrypts in place).
     pub fn on_datagram(&mut self, now_us: u64, dgram: &mut [u8]) -> bool {
+        self.newest_rx = false;
         let Some(common) = CommonHeader::decode(dgram) else {
             return false;
         };
@@ -1490,7 +2103,8 @@ impl Session {
                 }
                 true
             }
-            PacketType::Handshake | PacketType::Close => true,
+            PacketType::Close => self.on_close(now_us, common, dgram),
+            PacketType::Handshake => true,
         }
     }
 
@@ -1550,6 +2164,7 @@ impl Session {
             }
         }
 
+        self.newest_rx = !self.rcv_init || seq_lt(self.rcv_highest, seq);
         let is_rexmit = sh.is_retransmitted();
         if !is_rexmit {
             self.last_echo_ts_us = common.seq;
@@ -1580,7 +2195,6 @@ impl Session {
         let cached_belated = !inserted
             && !decrypted_in_slab
             && self.rcv_init
-            && seq_lt(seq, self.rcv_start)
             && self.cache_belated_for_fec(
                 seq,
                 meta,
@@ -1601,23 +2215,19 @@ impl Session {
             } else {
                 &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen]
             };
-            self.fec_dec.on_source_received(
-                seq,
-                meta,
-                plain_ref,
-                |rseq, rmeta, rpay| {
+            self.fec_dec
+                .on_source_received(seq, meta, plain_ref, |rseq, rmeta, rpay| {
                     let off = slab.len();
                     slab.extend_from_slice(rpay);
                     metas.push((rseq, rmeta, off, rpay.len()));
-                },
-            );
+                });
             let metas = std::mem::take(&mut self.fec_recovered_meta);
             let slab = std::mem::take(&mut self.fec_recovered_slab);
             for &(rseq, rmeta, off, len) in &metas {
                 let rpay = &slab[off..off + len];
                 if self.insert_rcv_packet(now_us, rseq, rmeta, rpay, true, false) {
                     self.stats.pkts_fec_recovered += 1;
-                } else if self.rcv_init && seq_lt(rseq, self.rcv_start) {
+                } else if self.rcv_init {
                     self.cache_belated_for_fec(rseq, rmeta, rpay, true, false);
                 }
             }
@@ -1668,6 +2278,10 @@ impl Session {
         if !(1..=crate::fec::MAX_WINDOW as u16).contains(&rh.win_len) {
             return false;
         }
+        if is_new(&mut self.newest_repair, common.seq) {
+            self.stats.last_authenticated_rx_us = Some(now_us);
+            self.newest_rx = true;
+        }
         if !rh.is_reactive() {
             if self.last_proactive_repair_us > 0 {
                 let dt = now_us.saturating_sub(self.last_proactive_repair_us);
@@ -1714,7 +2328,7 @@ impl Session {
             let rpay = &slab[off..off + len];
             if self.insert_rcv_packet(now_us, rseq, rmeta, rpay, true, false) {
                 self.stats.pkts_fec_recovered += 1;
-            } else if self.rcv_init && seq_lt(rseq, self.rcv_start) {
+            } else if self.rcv_init {
                 // Cache belatedly-solved packets so subsequent repairs covering
                 // the same window subtract them in O(1) without poisoning!
                 self.cache_belated_for_fec(rseq, rmeta, rpay, true, false);
@@ -1774,7 +2388,13 @@ impl Session {
             );
         }
         if key < hole.end {
-            self.holes.insert(key + 1, hole);
+            self.holes.insert(
+                key + 1,
+                Hole {
+                    deadline_us: hole.deadline_at(start, key + 1),
+                    ..hole
+                },
+            );
         }
         self.holes_due_dirty = true;
         Some(hole)
@@ -1785,6 +2405,8 @@ impl Session {
         (self.cfg.fec_window as usize).min(self.rcv_ring.len() / 4)
     }
 
+    /// Stores a packet that is past delivery, so that the FEC decoder can use
+    /// it. Rejects a packet that the receive window still handles.
     fn cache_belated_for_fec(
         &mut self,
         seq: u32,
@@ -1794,12 +2416,15 @@ impl Session {
         retransmitted: bool,
     ) -> bool {
         let age = self.rcv_start.wrapping_sub(seq) as usize;
-        if age == 0 || age > self.fec_keep_back() {
-            return false;
-        }
+        let recent = (1..=self.fec_keep_back()).contains(&age);
         let idx = (seq as usize) & self.rcv_mask;
         let slot = &mut self.rcv_ring[idx];
-        if slot.occupied && !seq_lt(slot.seq, seq) {
+        // A given-up packet can stay in the window behind unread packets.
+        let given_up = slot.occupied && slot.dropped && slot.seq == seq;
+        if !recent && (!given_up || seq_lt(seq, self.rcv_start)) {
+            return false;
+        }
+        if slot.occupied && !given_up && !seq_lt(slot.seq, seq) {
             return false;
         }
         let was_live = slot.has_payload;
@@ -1898,6 +2523,19 @@ impl Session {
         )
     }
 
+    fn init_receiver(&mut self, now_us: u64) {
+        self.rcv_init = true;
+        self.rcv_reclaim_seq = self.rcv_start;
+        self.rcv_highest = self.rcv_start.wrapping_sub(1);
+        self.win_start_us = now_us;
+    }
+
+    /// True if `seq` is in the second half of the receive window or after it.
+    #[inline]
+    fn is_far(&self, seq: u32) -> bool {
+        seq.wrapping_sub(self.rcv_start) as usize >= self.rcv_ring.len() / 2
+    }
+
     fn insert_rcv_packet_impl(
         &mut self,
         now_us: u64,
@@ -1916,13 +2554,10 @@ impl Session {
             return false;
         }
         if !self.rcv_init {
-            self.rcv_init = true;
-            self.rcv_reclaim_seq = self.rcv_start;
-            self.rcv_highest = self.rcv_start.wrapping_sub(1);
-            self.win_start_us = now_us;
-            if fec_recovered || retransmitted {
-                self.playout.observe(now_us, meta.timestamp_us);
-            }
+            self.init_receiver(now_us);
+        }
+        if !self.playout.is_initialized() {
+            self.playout.observe(now_us, meta.timestamp_us);
         }
         self.flush_pending_fec_losses(now_us);
 
@@ -1954,49 +2589,48 @@ impl Session {
             self.stats.pkts_belated += 1;
             return false;
         }
-        let off = seq.wrapping_sub(self.rcv_start) as usize;
-        // With no playable data left, retire a stale window in constant time.
+        if self.lost_tail.is_some_and(|first| !seq_lt(seq, first)) {
+            self.stats.out_of_window += 1;
+            return false;
+        }
+        // With no playable data left, retire a stale window at once.
         // Leave headroom for new originals while the first gap is pending.
-        if off >= self.rcv_ring.len() / 2
+        // The local clock stops while the host sleeps. A sender timestamp that
+        // is ahead of it shows the same quiet period.
+        if self.is_far(seq)
             && self.buffered == 0
             && !fec_recovered
-            && now_us.saturating_sub(self.last_insert_us) >= self.cfg.latency_us
+            && (!self.cfg.unordered_delivery || seq_lt(self.rcv_highest, seq))
+            && (now_us.saturating_sub(self.last_insert_us) >= self.cfg.latency_us
+                || self.playout.is_early_step(now_us, meta.timestamp_us))
         {
-            self.stats.pkts_dropped += off as u64;
-            self.holes.clear();
-            self.holes_max_key = 0;
-            self.holes_min_due_us = u64::MAX;
-            self.holes_due_dirty = false;
-            self.nak_copies.clear();
-            self.pending_fec_losses.clear();
-            self.fec_dec.clear();
-            self.tail_armed = false;
-            self.rcv_start = seq;
-            self.rcv_reclaim_seq = seq;
-            self.rcv_contig = seq;
-            self.rcv_highest = seq.wrapping_sub(1);
-            self.rcv_unwrap_base_seq = seq;
-            self.rcv_unwrap_base_u64 = 1u64 << 32;
-            for (ci, &live) in self.rcv_slab.live.iter().enumerate() {
-                if live > 0 {
-                    let base = ci << CHUNK_SHIFT;
-                    for s in &mut self.rcv_ring[base..base + CHUNK_SLOTS] {
-                        s.has_payload = false;
-                    }
-                }
-            }
-            self.rcv_slab.clear_all();
-            self.fb_pending_immediate = true;
-        } else if off >= self.rcv_ring.len() {
+            self.restart_window_near(seq);
+        } else if seq.wrapping_sub(self.rcv_start) as usize >= self.rcv_ring.len() {
             self.stats.out_of_window += 1;
+            if !fec_recovered {
+                self.stats.last_authenticated_rx_us = Some(now_us);
+            }
             return false;
         }
         let idx = (seq as usize) & self.rcv_mask;
         let slot = &mut self.rcv_ring[idx];
         if slot.occupied && slot.seq == seq {
-            self.stats.pkts_dup += 1;
+            if slot.dropped {
+                self.stats.pkts_belated += 1;
+            } else {
+                self.stats.pkts_dup += 1;
+            }
             return false;
         }
+        if !fec_recovered {
+            self.stats.last_authenticated_rx_us = Some(now_us);
+        }
+        self.stats.pkts_rexmit_recovered += u64::from(retransmitted);
+        self.playout.accept(
+            now_us,
+            meta.timestamp_us,
+            meta.frag_idx == 0 && !fec_recovered && !retransmitted,
+        );
         let was_live = slot.has_payload;
         if let Some(p) = payload {
             self.rcv_slab.write(idx, p, was_live);
@@ -2008,6 +2642,7 @@ impl Session {
         self.buffered += 1;
         self.last_insert_us = now_us;
         slot.dropped = false;
+        slot.done = false;
         slot.seq = seq;
         slot.data_len = plen as u16;
         slot.meta = meta;
@@ -2016,6 +2651,9 @@ impl Session {
         slot.fec_loss_confirmed = false;
         slot.retransmitted = retransmitted;
         slot.hole_detected_us = 0;
+        if self.cfg.unordered_delivery {
+            self.arrivals.push_back(seq);
+        }
 
         // Update frame-tail expectation from `frag_count` (instant tail-loss detection!).
         // Refresh `tail_deadline_us` as packets of the frame keep arriving so we
@@ -2092,9 +2730,13 @@ impl Session {
             let expected_next = self.rcv_highest.wrapping_add(1);
             if seq != expected_next {
                 let gap = seq.wrapping_sub(expected_next);
-                self.record_loss_gap(now_us, expected_next, gap, meta.timestamp_us);
+                let deadline = self.repair_deadline_us(meta.timestamp_us);
+                self.record_loss_gap(now_us, expected_next, gap, deadline, Some(meta));
             } else {
                 self.record_loss_stats(now_us, 1, 0);
+            }
+            if self.cfg.unordered_delivery {
+                self.note_newest_source(seq, meta);
             }
             self.rcv_highest = seq;
             if self.tail_armed && !seq_lt(self.rcv_highest, self.expected_tail_seq) {
@@ -2103,14 +2745,124 @@ impl Session {
             }
         }
 
-        // Advance contiguous ACK point.
+        self.advance_contig();
+        true
+    }
+
+    /// Moves an empty receive window so that the packet `next` has a place in
+    /// it. Ordered delivery continues with `next`. Unordered delivery keeps the
+    /// newest missing packets before `next`, because a repair can still bring
+    /// them.
+    fn restart_window_near(&mut self, next: u32) {
+        let mut first = next;
+        if self.cfg.unordered_delivery {
+            let unseen = self.rcv_highest.wrapping_add(1);
+            first = next.wrapping_sub(self.rcv_ring.len() as u32 / 2 - 1);
+            if seq_lt(first, unseen) {
+                first = unseen;
+            }
+        }
+        self.restart_window(first);
+    }
+
+    /// Moves an empty receive window to `seq` and gives up all packets before it.
+    fn restart_window(&mut self, seq: u32) {
+        if self.cfg.unordered_delivery {
+            for (key, hole) in std::mem::take(&mut self.holes) {
+                self.report_given_up(self.seq_of(key), (hole.end - key + 1) as u32);
+            }
+            let unseen = self.rcv_highest.wrapping_add(1);
+            self.report_given_up(unseen, seq.wrapping_sub(unseen));
+            self.holes_expiry_us = i64::MAX;
+        } else {
+            self.stats.pkts_dropped += u64::from(seq.wrapping_sub(self.rcv_start));
+        }
+        self.holes.clear();
+        self.holes_max_key = 0;
+        self.holes_min_due_us = u64::MAX;
+        self.holes_due_dirty = false;
+        self.nak_copies.clear();
+        self.pending_fec_losses.clear();
+        self.fec_dec.clear();
+        self.tail_armed = false;
+        self.rcv_start = seq;
+        self.rcv_reclaim_seq = seq;
+        self.rcv_contig = seq;
+        self.rcv_highest = seq.wrapping_sub(1);
+        self.rcv_unwrap_base_seq = seq;
+        self.rcv_unwrap_base_u64 = 1u64 << 32;
+        // A later jump can return to old sequence numbers. A slot that still
+        // holds one would show a packet without a payload.
+        self.rcv_ring.fill(RcvSlot::empty());
+        self.rcv_slab.clear_all();
+        self.fb_pending_immediate = true;
+    }
+
+    /// Advances the contiguous ACK point.
+    #[inline]
+    fn advance_contig(&mut self) {
         while {
             let s = &self.rcv_ring[(self.rcv_contig as usize) & self.rcv_mask];
             s.occupied && s.seq == self.rcv_contig
         } {
             self.rcv_contig = self.rcv_contig.wrapping_add(1);
         }
-        true
+    }
+
+    fn note_newest_source(&mut self, seq: u32, meta: SourceMeta) {
+        let single = meta.frag_count == 1;
+        if let Some(p) = self.newest_source {
+            if single && p.single && seq == p.seq.wrapping_add(1) {
+                let gap = meta.timestamp_us.wrapping_sub(p.timestamp_us);
+                // After a longer interval, a denser stream can start. An even
+                // interval would make its missing packets too old.
+                self.send_interval.add(gap, self.cfg.latency_us / 4);
+            }
+        }
+        self.newest_source = Some(NewestSource {
+            seq,
+            timestamp_us: meta.timestamp_us,
+            rest: u32::from(meta.frag_count - 1 - meta.frag_idx),
+            single,
+        });
+    }
+
+    /// Estimates when the sender sent `count` missing packets from `first` on.
+    /// `next` is the packet that ended the gap, and `next_ts` its send time.
+    ///
+    /// Each part holds a packet count, the age of its first packet relative to
+    /// `next_ts`, and the interval between its packets. Fragments have the
+    /// send time of their frame. Single-packet frames of a dense stream have
+    /// even intervals. With several streams, the last packets can have the same
+    /// send time as `next`. Where the send time is unknown, the estimate is
+    /// `next_ts`, which is the latest possible time.
+    fn missing_send_times(&self, first: u32, count: u32, next: SourceMeta) -> [(u32, i64, i64); 3] {
+        let Some(p) = self.newest_source else {
+            return [(count, 0, 0), (0, 0, 0), (0, 0, 0)];
+        };
+        let span = next.timestamp_us.wrapping_sub(p.timestamp_us);
+        let span = if span > u32::MAX / 2 { 0 } else { span };
+        let known = first.wrapping_sub(p.seq).wrapping_sub(1);
+        let tail = p.rest.saturating_sub(known).min(count);
+        let rest = count - tail;
+        let is_single = p.single && next.frag_count == 1;
+        let (step, together) = match self.send_interval.get().filter(|_| is_single) {
+            Some((interval, longest)) => {
+                let even = i64::from(span) / (i64::from(known) + i64::from(count) + 1);
+                // A longer average shows a pause. The missing packets then
+                // belong to the start of the new part.
+                let step = if even > interval * 2 { interval } else { even };
+                let same = (longest - interval + step / 2).checked_div(step);
+                (step, same.unwrap_or(0) as u32)
+            }
+            None => (0, 0),
+        };
+        let whole = rest.saturating_sub(u32::from(next.frag_idx).max(together));
+        [
+            (tail, i64::from(span), 0),
+            (whole, i64::from(whole) * step, step),
+            (rest - whole, 0, 0),
+        ]
     }
 
     #[inline]
@@ -2137,7 +2889,24 @@ impl Session {
         }
     }
 
-    fn record_loss_gap(&mut self, now_us: u64, first_missing: u32, count: u32, ref_ts32: u32) {
+    /// Repair deadline of a packet with sender timestamp `ts32`.
+    #[inline]
+    fn repair_deadline_us(&self, ts32: u32) -> i64 {
+        let timed =
+            !self.cfg.unordered_delivery && self.cfg.delivery_mode != DeliveryMode::Immediate;
+        self.playout.repair_deadline_us(ts32, timed)
+    }
+
+    /// Records missing packets. `next` is the packet that showed the gap, and
+    /// `deadline` is the repair deadline at its send time.
+    fn record_loss_gap(
+        &mut self,
+        now_us: u64,
+        first_missing: u32,
+        count: u32,
+        deadline: i64,
+        next: Option<SourceMeta>,
+    ) {
         let count = count.min(self.rcv_ring.len() as u32);
         // A single contiguous outage exceeding the FEC sliding window cannot be
         // healed by proactive RLNC (only ARQ can heal a multi-10ms blackout).
@@ -2159,7 +2928,6 @@ impl Session {
             }
         }
 
-        let deadline = self.playout.delivery_time_us(ref_ts32);
         // When proactive sliding-window FEC is actively arriving, hold the
         // initial NAK for a brief grace window so in-band repair symbols can
         // heal the hole at 0 RTT without sending a premature NAK!
@@ -2173,7 +2941,7 @@ impl Session {
             let rttvar = self.rtt.rttvar_us() as u64;
             let arq_slack = (deadline - now_us as i64) - (srtt as i64 + 2 * rttvar as i64 + 6_000);
             let gap = self.proactive_repair_gap_us;
-            if self.cfg.delivery_mode == DeliveryMode::Immediate {
+            if self.cfg.delivery_mode == DeliveryMode::Immediate || self.cfg.unordered_delivery {
                 // Immediate mode: wait just long enough for the next in-flight
                 // proactive repair (sub-ms for 4K video, ~6-8 ms for 1 ms audio)
                 // so FEC misses trigger ARQ as fast as possible!
@@ -2197,23 +2965,37 @@ impl Session {
         let hold_us = reorder_wait.max(fec_wait);
         let first_nak_at = now_us + hold_us;
         let first_key = self.unwrap_rcv_seq(first_missing);
-        // The sender accepts at most 2048 sequences per NAK range.
-        for i in (0..count).step_by(2048) {
-            let end_k = first_key + u64::from((i + 2048).min(count) - 1);
-            if end_k > self.holes_max_key {
-                self.holes_max_key = end_k;
+        // Ordered delivery holds later packets, so one deadline covers the gap.
+        let parts = match next {
+            Some(next) if self.cfg.unordered_delivery => {
+                self.missing_send_times(first_missing, count, next)
             }
-            self.holes.insert(
-                first_key + u64::from(i),
-                Hole {
-                    end: end_k,
-                    detected_us: now_us,
-                    last_nak_us: first_nak_at,
-                    deadline_us: deadline,
-                    naks_sent: 0,
-                    is_outage,
-                },
-            );
+            _ => [(count, 0, 0), (0, 0, 0), (0, 0, 0)],
+        };
+        let mut key = first_key;
+        for (len, age, step) in parts {
+            // The sender accepts at most 2048 sequences per NAK range.
+            for i in (0..len).step_by(2048) {
+                let end_k = key + u64::from((i + 2048).min(len) - 1);
+                if end_k > self.holes_max_key {
+                    self.holes_max_key = end_k;
+                }
+                let deadline_us = deadline - age + i64::from(i) * step;
+                self.holes_expiry_us = self.holes_expiry_us.min(deadline_us);
+                self.holes.insert(
+                    key + u64::from(i),
+                    Hole {
+                        end: end_k,
+                        detected_us: now_us,
+                        last_nak_us: first_nak_at,
+                        deadline_us,
+                        deadline_step_us: step,
+                        naks_sent: 0,
+                        is_outage,
+                    },
+                );
+            }
+            key += u64::from(len);
         }
         if hold_us == 0 {
             self.fb_pending_immediate = true;
@@ -2343,6 +3125,10 @@ impl Session {
             return false;
         };
         self.stats.feedback_recv += 1;
+        if is_new(&mut self.newest_feedback, common.seq) {
+            self.stats.last_authenticated_rx_us = Some(now_us);
+            self.newest_rx = true;
+        }
 
         // Karn-clean wire RTT measurement using the sender's exact wire
         // departure timestamp for the echoed non-retransmitted sequence!
@@ -2603,6 +3389,14 @@ impl Session {
             self.tail_deadline_us = u64::MAX;
             if seq_lt(self.rcv_highest, self.expected_tail_seq) {
                 let first_miss = self.rcv_highest.wrapping_add(1);
+                if self.cfg.unordered_delivery {
+                    // A fragment count can be wrong. A packet after the window
+                    // has no slot.
+                    let end = self.rcv_start.wrapping_add(self.rcv_mask as u32);
+                    if seq_lt(end, self.expected_tail_seq) {
+                        self.expected_tail_seq = end;
+                    }
+                }
                 let count = self
                     .expected_tail_seq
                     .wrapping_sub(first_miss)
@@ -2610,16 +3404,16 @@ impl Session {
                 let ref_ts = self.rcv_ring[(self.rcv_highest as usize) & self.rcv_mask]
                     .meta
                     .timestamp_us;
-                let deadline = self.playout.delivery_time_us(ref_ts).max(0) as u64;
+                let deadline = self.repair_deadline_us(ref_ts);
                 // Large tails may still be in flight. Defer declaring them until playout.
-                if count > 16 && now_us < deadline {
+                if count > 16 && (now_us as i64) < deadline {
                     self.tail_armed = true;
-                    self.tail_deadline_us = deadline;
+                    self.tail_deadline_us = deadline as u64;
                 } else if count as usize <= self.rcv_ring.len() {
                     if count <= 16 {
                         self.stats.tail_naks_triggered += u64::from(count);
                     }
-                    self.record_loss_gap(now_us, first_miss, count, ref_ts);
+                    self.record_loss_gap(now_us, first_miss, count, deadline, None);
                     self.rcv_highest = self.expected_tail_seq;
                 }
             }
@@ -2627,6 +3421,12 @@ impl Session {
 
         self.flush_pending_fec_losses(now_us);
         self.expire_head(now_us);
+        if self.lost_tail_open && now_us >= self.linger_until_us {
+            self.lost_tail_open = false;
+            if let Some(first) = self.lost_tail {
+                self.report_given_up(first, self.peer_end_seq.wrapping_sub(first));
+            }
+        }
 
         // 3. Flush due sub-holdoff redundant NAK copies.
         if self
@@ -2673,7 +3473,7 @@ impl Session {
     }
 
     #[inline]
-    fn hole_due_us(&self, h: &Hole, iv: u64) -> u64 {
+    fn hole_due_us(&self, start: u64, h: &Hole, iv: u64) -> u64 {
         if h.naks_sent == 0 {
             let rw = self.reorder_wait_us();
             if rw > 0 {
@@ -2682,7 +3482,7 @@ impl Session {
                 h.last_nak_us
             }
         } else {
-            let left = (h.deadline_us - h.last_nak_us as i64).max(0) as u64;
+            let left = (h.deadline_at(start, h.end) - h.last_nak_us as i64).max(0) as u64;
             let srtt = self.rtt.srtt_us() as u64;
             // On tight budgets (e.g. 1.5x RTT), `left / 3` can exceed remaining
             // actionable slack `left - srtt`, preventing NAK #2 from ever firing
@@ -2719,9 +3519,9 @@ impl Session {
             return;
         }
         let mut best = u64::MAX;
-        for h in self.holes.values() {
-            let due = self.hole_due_us(h, iv);
-            if now_us.max(due) as i64 + min_rtt <= h.deadline_us && due < best {
+        for (&k, h) in &self.holes {
+            let due = self.hole_due_us(k, h, iv);
+            if now_us.max(due) as i64 + min_rtt <= h.deadline_at(k, h.end) && due < best {
                 best = due;
             }
         }
@@ -2798,7 +3598,8 @@ impl Session {
             for _pkt in 0..4 {
                 naks.clear();
                 for (&k, h) in self.holes.iter_mut() {
-                    if now_us as i64 + min_rtt > h.deadline_us {
+                    let deadline = h.deadline_at(k, h.end);
+                    if now_us as i64 + min_rtt > deadline {
                         continue; // Hopeless: cannot arrive before TSBPD playout.
                     }
                     let due_at = if h.naks_sent == 0 {
@@ -2808,7 +3609,7 @@ impl Session {
                             h.last_nak_us
                         }
                     } else {
-                        let left = (h.deadline_us - h.last_nak_us as i64).max(0) as u64;
+                        let left = (deadline - h.last_nak_us as i64).max(0) as u64;
                         let slack = left.saturating_sub(srtt);
                         let tight_cap = if tight_budget && slack > MIN_RENAK_US {
                             (slack / 2).max(MIN_RENAK_US)
@@ -2821,16 +3622,18 @@ impl Session {
                     if now_us < due_at {
                         continue;
                     }
-                    let seq = self
-                        .rcv_unwrap_base_seq
-                        .wrapping_add((k.wrapping_sub(self.rcv_unwrap_base_u64)) as u32);
-                    let count = (h.end - k + 1) as u32;
                     if naks.len() == MAX_FEEDBACK_NAKS {
                         break;
                     }
                     if h.naks_sent == 0 && !h.is_outage {
-                        self.win_net_lost += count as i32;
+                        self.win_net_lost += (h.end - k + 1) as i32;
                     }
+                    // Request only the packets that can still arrive in time.
+                    let from = h.first_due_from(k, now_us as i64 + min_rtt);
+                    let seq = self
+                        .rcv_unwrap_base_seq
+                        .wrapping_add((from.wrapping_sub(self.rcv_unwrap_base_u64)) as u32);
+                    let count = (h.end - from + 1) as u32;
                     h.last_nak_us = now_us;
                     h.naks_sent = h.naks_sent.saturating_add(1);
                     if tight_copy {
@@ -2873,6 +3676,20 @@ impl Session {
         self.queue_feedback_packet(now_us, &[]);
     }
 
+    /// Queues one feedback packet for an idle session. It carries no media.
+    ///
+    /// The packet passes the authentication of the peer. It proves that this
+    /// endpoint is alive and has the session keys, and the peer learns the
+    /// current address from it. A peer needs no support for it, because it is
+    /// a normal feedback packet.
+    ///
+    /// The call has no effect while eight control packets wait.
+    pub fn queue_keepalive(&mut self, now_us: u64) {
+        if self.ctrl_queue.len() < 8 {
+            self.emit_feedback(now_us, self.fb_pending_immediate);
+        }
+    }
+
     fn queue_feedback_packet(&mut self, now_us: u64, naks: &[(u32, u32)]) {
         // Build 64-bit SACK bitmap for `rcv_contig + 1 ..= rcv_contig + 64`
         // (skipping the 64-slot ring scan entirely on contiguous clean reception).
@@ -2909,9 +3726,14 @@ impl Session {
         let Some(body_len) = Feedback::encode_parts(
             self.rcv_contig,
             self.last_echo_ts_us,
-            now_us
-                .saturating_sub(self.last_echo_rx_us)
-                .min(u32::MAX as u64) as u32,
+            if self.rcv_init {
+                now_us
+                    .saturating_sub(self.last_echo_rx_us)
+                    .min(u32::MAX as u64) as u32
+            } else {
+                // Nothing to echo. This delay gives the peer no RTT sample.
+                u32::MAX
+            },
             sack,
             self.rcv_loss_ppm,
             self.rcv_burst_fp8,
@@ -2985,6 +3807,10 @@ impl Session {
         if self.holes.is_empty() {
             return;
         }
+        if self.cfg.unordered_delivery {
+            self.give_up_expired(now_us);
+            return;
+        }
         let mut advanced = false;
         while let Some((&first, h)) = self.holes.first_key_value() {
             if h.deadline_us > now_us as i64 {
@@ -3010,12 +3836,110 @@ impl Session {
             // Acknowledge expired gaps even if media has stopped arriving.
             self.fb_pkts_since = self.fb_pkts_since.max(1);
             self.rcv_contig = self.rcv_start;
-            loop {
-                let s = &self.rcv_ring[self.rcv_contig as usize & self.rcv_mask];
-                if !s.occupied || s.seq != self.rcv_contig {
-                    break;
+            self.advance_contig();
+            self.fec_dec
+                .evict_before(self.rcv_start.wrapping_sub(self.fec_keep_back() as u32));
+            self.reclaim_rcv_chunks();
+        }
+    }
+
+    #[inline]
+    fn seq_of(&self, key: u64) -> u32 {
+        self.rcv_unwrap_base_seq
+            .wrapping_add(key.wrapping_sub(self.rcv_unwrap_base_u64) as u32)
+    }
+
+    fn report_given_up(&mut self, first: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.stats.pkts_dropped += u64::from(count);
+        if !self.cfg.unordered_delivery {
+            return;
+        }
+        let last = first.wrapping_add(count - 1);
+        match self.given_up.back_mut() {
+            Some(r) if r.last.wrapping_add(1) == first => r.last = last,
+            _ => {
+                if self.given_up.len() == MAX_GIVEN_UP_RANGES {
+                    self.given_up.pop_front();
                 }
-                self.rcv_contig = self.rcv_contig.wrapping_add(1);
+                self.given_up.push_back(SeqRange { first, last });
+            }
+        }
+    }
+
+    /// Unordered delivery: closes each missing packet whose deadline passed.
+    /// Every range in `holes` lies in the receive window.
+    fn give_up_expired(&mut self, now_us: u64) {
+        let now = now_us as i64;
+        if now < self.holes_expiry_us {
+            return;
+        }
+        let mut expired = std::mem::take(&mut self.expired_scratch);
+        self.holes_expiry_us = i64::MAX;
+        for (&key, h) in &self.holes {
+            let open = h.first_due_from(key, now + 1);
+            if open > key {
+                expired.push((key, open));
+            }
+            if open <= h.end {
+                self.holes_expiry_us = self.holes_expiry_us.min(h.deadline_at(key, open));
+            }
+        }
+        let any = !expired.is_empty();
+        for (key, open) in expired.drain(..) {
+            let Some(h) = self.holes.remove(&key) else {
+                continue;
+            };
+            if open <= h.end {
+                let deadline_us = h.deadline_at(key, open);
+                self.holes.insert(open, Hole { deadline_us, ..h });
+            }
+            let (first, count) = (self.seq_of(key), (open - key) as u32);
+            if h.naks_sent == 0 && !h.is_outage {
+                self.win_net_lost += count as i32;
+            }
+            for i in 0..count {
+                let seq = first.wrapping_add(i);
+                let idx = (seq as usize) & self.rcv_mask;
+                debug_assert!(seq.wrapping_sub(self.rcv_start) as usize <= self.rcv_mask);
+                if self.rcv_ring[idx].has_payload {
+                    self.rcv_slab.release(idx);
+                }
+                self.rcv_ring[idx] = RcvSlot {
+                    occupied: true,
+                    dropped: true,
+                    done: true,
+                    seq,
+                    ..RcvSlot::empty()
+                };
+            }
+            self.report_given_up(first, count);
+        }
+        self.expired_scratch = expired;
+        if any {
+            self.holes_due_dirty = true;
+            // Acknowledge expired gaps even if media has stopped arriving.
+            self.fb_pkts_since = self.fb_pkts_since.max(1);
+            self.advance_contig();
+            self.advance_past_done();
+        }
+    }
+
+    /// Unordered delivery: moves the window start past completed packets.
+    fn advance_past_done(&mut self) {
+        let from = self.rcv_start;
+        loop {
+            let s = &self.rcv_ring[(self.rcv_start as usize) & self.rcv_mask];
+            if !(s.occupied && s.done && s.seq == self.rcv_start) {
+                break;
+            }
+            self.rcv_start = self.rcv_start.wrapping_add(1);
+        }
+        if self.rcv_start != from {
+            if seq_lt(self.rcv_contig, self.rcv_start) {
+                self.rcv_contig = self.rcv_start;
             }
             self.fec_dec
                 .evict_before(self.rcv_start.wrapping_sub(self.fec_keep_back() as u32));
@@ -3039,6 +3963,9 @@ impl Session {
 
     /// Borrows the next deliverable media packet directly from the receive
     /// ring without copying (dropping expired holes past TSBPD playout).
+    ///
+    /// With [`SessionConfig::unordered_delivery`], each accepted packet is
+    /// deliverable at once.
     pub fn recv_packet_with<R>(
         &mut self,
         now_us: u64,
@@ -3049,13 +3976,19 @@ impl Session {
         }
         self.flush_pending_fec_losses(now_us);
         self.expire_head(now_us);
-        let idx = (self.rcv_start as usize) & self.rcv_mask;
+        let unordered = self.cfg.unordered_delivery;
+        let head = if unordered {
+            *self.arrivals.front()?
+        } else {
+            self.rcv_start
+        };
+        let idx = (head as usize) & self.rcv_mask;
         let head_present = {
             let s = &self.rcv_ring[idx];
-            s.occupied && s.seq == self.rcv_start && !s.dropped
+            s.occupied && s.seq == head && !s.dropped
         };
         if head_present {
-            let immediate = self.is_immediate_now();
+            let immediate = unordered || self.is_immediate_now();
             let s = &self.rcv_ring[idx];
             let due = self.playout.delivery_time_us(s.meta.timestamp_us);
             if !immediate && (now_us as i64) < due {
@@ -3078,6 +4011,12 @@ impl Session {
             };
             let ret = f(info, self.rcv_slab.slice(idx, plen));
             self.buffered -= 1;
+            if unordered {
+                self.arrivals.pop_front();
+                self.rcv_ring[idx].done = true;
+                self.advance_past_done();
+                return Some(ret);
+            }
             // Keep `s.occupied = true` and `s.seq` intact in the circular ring so
             // sliding-window RLNC repairs spanning across `rcv_start` can still
             // subtract already-delivered packets in O(1)! Payload chunks past
@@ -3100,6 +4039,9 @@ impl Session {
         let mut t: Option<u64> = None;
         let mut min = |v: u64| t = Some(t.map_or(v, |cur| cur.min(v)));
 
+        if self.cfg.unordered_delivery && self.buffered > 0 {
+            return Some(now_us);
+        }
         if self.is_immediate_now() && self.buffered > 0 {
             let head = &self.rcv_ring[self.rcv_start as usize & self.rcv_mask];
             if head.occupied && head.seq == self.rcv_start && !head.dropped {
@@ -3132,6 +4074,17 @@ impl Session {
         } else if let Some(due) = self.snd_tail_probe_due_us() {
             min(self.pacer.earliest_send_us(now_us).max(due));
         }
+        if let Some(p) = self.pending_close {
+            let unsent = self.snd_next_new != self.snd_next_seq;
+            min(if unsent { p.flush_by_us } else { p.due_us });
+        } else if self.closed.is_some() && !self.is_close_complete(now_us) {
+            for t in [self.linger_until_us, self.report_until_us()] {
+                if now_us < t {
+                    min(t);
+                    break;
+                }
+            }
+        }
         if self.tail_armed {
             min(self.tail_deadline_us);
         }
@@ -3156,9 +4109,9 @@ impl Session {
                         min(self.holes_min_due_us);
                     }
                 } else {
-                    for h in self.holes.values() {
-                        let due = self.hole_due_us(h, iv);
-                        if now_us.max(due) as i64 + min_rtt <= h.deadline_us {
+                    for (&k, h) in &self.holes {
+                        let due = self.hole_due_us(k, h, iv);
+                        if now_us.max(due) as i64 + min_rtt <= h.deadline_at(k, h.end) {
                             min(due);
                         }
                     }
@@ -3167,7 +4120,11 @@ impl Session {
             // Next delivery deadline (immediate when head is ready in Immediate mode).
             let idx = (self.rcv_start as usize) & self.rcv_mask;
             let s = &self.rcv_ring[idx];
-            if s.occupied && !s.dropped && s.seq == self.rcv_start {
+            if self.cfg.unordered_delivery {
+                if !self.holes.is_empty() {
+                    min(self.holes_expiry_us.max(0) as u64);
+                }
+            } else if s.occupied && !s.dropped && s.seq == self.rcv_start {
                 min(self.playout.delivery_time_us(s.meta.timestamp_us).max(0) as u64);
             } else if let Some(h) = self.holes.values().next() {
                 min(h.deadline_us.max(0) as u64);

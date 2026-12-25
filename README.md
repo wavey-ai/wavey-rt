@@ -392,6 +392,65 @@ cargo run --release --example live_ts -- rx --listen 0.0.0.0:9200 --latency-ms 1
 cargo run --release --example live_ts -- tx --dest <RX_IP>:9200 --ts clip.ts --idx clip.ts.idx --latency-ms 105
 ```
 
+#### Unordered delivery, close and health (`wavey-rt-core`)
+
+These calls belong to the Rust `Session`. A peer that uses default options needs no change. The Blood port accepts a `Close` packet and ignores it. See sections 1.1, 1.2, 5 and 6 of the [protocol notes](docs/PROTOCOL.md).
+
+```rust
+use wavey_rt_core::{CloseReason, Session, SessionConfig};
+
+// The receiver delivers each packet when it arrives or is repaired.
+let cfg = SessionConfig::mesh_audio(100_000).with_unordered_delivery(true);
+let mut session = Session::new(cfg);
+
+// Sequence ranges that the receiver gave up at their deadlines.
+while let Some(range) = session.pop_given_up() {
+    println!("lost {} to {}", range.first, range.last);
+}
+
+// RTT, repair and loss figures, and the time of the last authenticated packet.
+let stats = session.stats();
+println!("{} us, {} lost, {:?}", stats.srtt_us, stats.pkts_lost, stats.last_authenticated_rx_us);
+
+// The peer reports the reason. Service the session until the close is complete.
+session.close(now_us, CloseReason::NORMAL);
+```
+
+#### Room key, events and limits (`wavey-rt-mio`)
+
+These options belong to the Rust `Engine`. With default options, the handshake bytes and the sessions are equal to earlier revisions. See sections 7 and 8 of the [protocol notes](docs/PROTOCOL.md).
+
+```rust
+use std::time::Duration;
+use wavey_rt_mio::{Event, Lifecycle, RoomKeys};
+
+// Only nodes with both keys connect. This node has 16 open sessions at most.
+engine.set_room(Some(RoomKeys { psk, hello }), 16);
+engine.set_listen_config(RoomKeys::session_config(5_000));
+
+// A peer that is silent for 5 s is lost. The keepalive holds an idle session open.
+engine.set_lifecycle(Lifecycle {
+    connect_timeout: Some(Duration::from_secs(3)),
+    idle_timeout: Some(Duration::from_secs(5)),
+    keepalive: Some(Duration::from_secs(1)),
+});
+
+let id = engine.connect(now, peer, RoomKeys::session_config(40_000));
+engine.service(now)?;
+while let Some(event) = engine.next_event() {
+    match event {
+        Event::Connected(id) => println!("{id} is open"),
+        Event::Refused(id, why) => println!("{id} refused: {why:?}"),
+        Event::ConnectFailed(id, why) => println!("{id} failed: {why:?}"),
+        Event::ClosedByPeer(id, reason) => println!("{id} closed: {reason:?}"),
+        Event::PeerLost(id) => println!("{id} is lost"),
+        _ => {}
+    }
+}
+```
+
+`Engine::from_socket` uses a socket that the application bound. `send_raw` and `next_raw` carry STUN and hole-punch packets on it. The SDK `Sender` and `Receiver` stop when the peer closes the session. `Runtime` removes that peer. `MeshRelay` keeps its origin until `reset_upstream`.
+
 ### Pure Blood (`wavey-rt-blood/`, Experimental / Research)
 
 The full `io_uring` + `UdpBatch` + `open_into` WAN build uses `BLOOD_STD_STORE` sealed from [`wavey-ai/blood@perf/wavey-rt-beat-rust`](https://github.com/wavey-ai/blood/tree/perf/wavey-rt-beat-rust) (see [`wavey-rt-blood/README.md`](wavey-rt-blood/README.md) for build steps):

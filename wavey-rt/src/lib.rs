@@ -12,6 +12,8 @@ pub use wavey_rt_core::{
 };
 pub use wavey_rt_mio::{poll_deadline, Engine};
 
+use wavey_rt_mio::Event;
+
 use mio::{Events, Poll, Token, Waker};
 use std::io;
 use std::net::SocketAddr;
@@ -159,6 +161,7 @@ impl Runtime {
     }
 
     /// Adds a session to shard `shard_idx` and returns its assigned `conn_id`.
+    /// The shard removes the session when the peer closes it.
     pub fn add_session(&self, shard_idx: usize, peer: SocketAddr, cfg: SessionConfig) -> u32 {
         let s = &self.shards[shard_idx % self.shards.len()];
         let (reply, id) = sync_channel(1);
@@ -325,6 +328,11 @@ fn shard_loop(
         // deadline so an unread packet cannot keep the shard awake.
         let now = Instant::now();
         while engine.recv_any_with(now, |_, _, _| ()).is_some() {}
+        while let Some(event) = engine.next_event() {
+            if let Event::ClosedByPeer(id, _) = event {
+                active_ids.retain(|&cid| cid != id);
+            }
+        }
         if processed < COMMANDS_PER_TURN {
             let wait = engine
                 .next_timeout(Instant::now())

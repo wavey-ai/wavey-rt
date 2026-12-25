@@ -276,7 +276,9 @@ impl FrameReassembler {
 }
 
 /// Forward one upstream to independent downstream sessions without waiting
-/// for complete frames. Call reset_upstream when replacing the origin.
+/// for complete frames. Call reset_upstream when replacing the origin. The
+/// relay refuses other origins until then, also when the origin closed its
+/// session.
 pub struct MeshRelay {
     poll: Poll,
     events: Events,
@@ -373,6 +375,8 @@ impl MeshRelay {
         let now = Instant::now();
         self.rx_engine.service(now)?;
         self.tx_engine.service(now)?;
+        // A closed session keeps its place while its event is unread.
+        // reset_upstream frees the place.
         if let Some(id) = self.rx_engine.pop_accepted() {
             self.upstream = Some(id);
         }
@@ -435,6 +439,7 @@ impl MeshRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wavey_rt_core::CloseReason;
 
     fn fragment(conn_id: u32, frag_idx: u16) -> DeliveredPacket {
         DeliveredPacket {
@@ -626,6 +631,87 @@ mod tests {
         }
         assert!(tx.is_connected(two));
         assert_ne!(relay.upstream.unwrap(), first);
+    }
+
+    /// Serves the relay and its two neighbors until `done`.
+    fn serve(
+        relay: &mut MeshRelay,
+        up: &mut Engine,
+        edge: &mut Engine,
+        mut done: impl FnMut(&mut MeshRelay, &mut Engine, &mut Engine) -> bool,
+    ) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done(relay, up, edge) {
+            assert!(Instant::now() < end, "no result");
+            up.service(Instant::now()).unwrap();
+            relay.step(Duration::from_millis(1)).unwrap();
+            edge.service(Instant::now()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_origin_that_closes_keeps_the_relay_until_a_reset() {
+        let p = Poll::new().unwrap();
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let cfg = MediaLane::AudioPcm24.session_config(40);
+        let mut edge = Engine::bind(p.registry(), Token(4), bind, false).unwrap();
+        edge.set_listen_config(cfg.clone());
+        let to = [edge.local_addr()];
+        let mut relay = MeshRelay::bind(bind, &to, MediaLane::AudioPcm24, 40).unwrap();
+        let mut up = Engine::bind(p.registry(), Token(5), bind, false).unwrap();
+        let mut frames = FrameReassembler::new(8);
+        let mut objects = Vec::new();
+        let mut packets = 0;
+        let mut read = |edge: &mut Engine| {
+            let now = Instant::now();
+            while edge
+                .recv_any_with(now, |_, meta, data| {
+                    packets += 1;
+                    objects.extend(frames.push(meta, data).map(|o| o.payload));
+                })
+                .is_some()
+            {}
+            (packets, objects.clone())
+        };
+        let send = |up: &mut Engine, id, parts: std::ops::Range<u16>, byte: u8| {
+            for i in parts {
+                up.send_unit(Instant::now(), id, 5, i, 3, Priority::Audio, &[byte; 10])
+                    .unwrap();
+            }
+        };
+        // The first origin leaves in the middle of frame 5.
+        let one = up.connect(Instant::now(), relay.listen_addr(), cfg.clone());
+        serve(&mut relay, &mut up, &mut edge, |r, up, _| {
+            up.is_connected(one) && r.all_downstream_connected()
+        });
+        send(&mut up, one, 0..2, b'A');
+        up.close(Instant::now(), one, CloseReason::GOING_AWAY);
+        serve(&mut relay, &mut up, &mut edge, |_, up, edge| {
+            read(edge).0 == 2 && up.closed(one).is_none()
+        });
+        let first = relay.upstream.unwrap();
+        assert!(relay.rx_engine.closed(first).is_some());
+        // The next origin waits for the reset, and the relay does not spin.
+        let two = up.connect(Instant::now(), relay.listen_addr(), cfg);
+        let end = Instant::now() + Duration::from_millis(150);
+        serve(&mut relay, &mut up, &mut edge, |_, _, _| {
+            Instant::now() > end
+        });
+        assert!(!up.is_connected(two));
+        assert_eq!(relay.upstream, Some(first));
+        let wait = relay.rx_engine.next_timeout(Instant::now());
+        assert!(wait.is_none_or(|w| !w.is_zero()));
+        relay.reset_upstream();
+        serve(&mut relay, &mut up, &mut edge, |r, up, _| {
+            up.is_connected(two) && r.all_downstream_connected()
+        });
+        assert!(relay.rx_engine.stats(first).is_none());
+        send(&mut up, two, 0..3, b'B');
+        serve(&mut relay, &mut up, &mut edge, |_, _, edge| {
+            read(edge).0 == 5
+        });
+        // Frame 5 of the second origin has none of the earlier bytes.
+        assert_eq!(read(&mut edge).1, [vec![b'B'; 30]]);
     }
 
     #[test]
