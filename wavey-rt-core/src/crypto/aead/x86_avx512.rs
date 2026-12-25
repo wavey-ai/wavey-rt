@@ -18,10 +18,14 @@
 //! * **The block of lengths rides in an empty lane** as well.
 //! * **Partial vectors are loaded and stored with a byte mask.** The processor
 //!   does not access the bytes that the mask leaves out, not even to fault on
-//!   them (tested against inaccessible pages). It does so slowly if they are in
-//!   a page that is not mapped, though: about 620 cycles for each such load or
-//!   store on Zen 5. That takes a buffer whose last vector would reach across
-//!   the end of its mapping.
+//!   them (tested against inaccessible pages). It is slow, though, if the
+//!   64 bytes reach into a page that it could not have accessed: one that is
+//!   not mapped, or not present because nothing has touched it yet, or, for a
+//!   store, one that has not been written yet or is read-only. That costs
+//!   hundreds of cycles for each such load or store on Zen 5, and again on the
+//!   next call, because the masked access does not bring the page in. It takes
+//!   a buffer that ends less than 64 bytes before such a page: at the end of a
+//!   mapping, or in fresh memory of which the next page is still unused.
 //!
 //!   A load also waits, some 30 cycles, if it covers several stores that are
 //!   still in flight: bytes copied into place just before the call. Loading 48
@@ -58,11 +62,11 @@ use core::arch::x86_64::*;
 /// mode. (Not GHASH: this kernel keeps something else in `KeyData::hx`.)
 type Generic = Vaes256<true>;
 
-/// Compiles functions with this kernel's CPU features. Everything else in this
-/// file is `#[inline(always)]` and so becomes a part of one of them. A function
-/// or a closure that is neither may stay on its own and without the features:
-/// then each intrinsic in it is a call with its operands in memory, powers of
-/// the hash key included.
+/// Compiles functions with this kernel's CPU features. Every other function in
+/// this file is `#[inline(always)]` and so becomes a part of one of them. One
+/// that is neither, or a closure that works on wide vectors, may stay on its
+/// own and without the features: then each intrinsic in it is a call with its
+/// operands in memory, powers of the hash key included.
 macro_rules! with_features {
     ($($function:item)*) => {$(
         #[target_feature(enable = "sse2,ssse3,sse4.1,aes,pclmulqdq,avx,avx2,bmi2")]
@@ -78,14 +82,14 @@ const BYTES: usize = 64;
 /// Vectors per chunk.
 const VECTORS: usize = 8;
 /// Bytes per chunk.
-const CHUNK: usize = VECTORS * BYTES;
+pub(super) const CHUNK: usize = VECTORS * BYTES;
 /// Vectors of a group whose powers are the table `KeyData::h`.
 const GROUP: usize = POWERS / LANES;
 /// The most data that [`last`] takes, 560 bytes: nine vectors less the lane of
 /// the tag's counter block. A longer message gives a chunk to the loop and
 /// keeps more than 48 bytes, at least four blocks, for the end: the GHASH
 /// state after a chunk needs that many (see `ghash`).
-const LAST: usize = CHUNK + BYTES - 16;
+pub(super) const LAST: usize = CHUNK + BYTES - 16;
 
 // What this kernel keeps in a key besides the round keys:
 //

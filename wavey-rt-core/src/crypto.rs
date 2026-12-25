@@ -54,7 +54,7 @@ pub const AEAD_TAG_LEN: usize = 16;
 pub const AEAD_BACKEND: &str = "wavey-rt-gcm";
 
 /// Name of the AES-256-GCM kernel this process uses: on x86_64
-/// `"vaes-vpclmulqdq-avx512"` (AMD Zen 4 and later),
+/// `"vaes-vpclmulqdq-avx512"` (AMD Zen 5),
 /// `"vaes-vpclmulqdq-avx2"` (AMD Zen 3, Intel Ice Lake and later),
 /// `"vaes-avx2"`, `"aesni-avx"` or `"aesni"`, on aarch64 `"neon-aes"`, or
 /// `"portable"` (RustCrypto `aes-gcm`) where none of those is supported by
@@ -64,8 +64,8 @@ pub const AEAD_BACKEND: &str = "wavey-rt-gcm";
 /// environment variable `WAVEY_RT_AEAD=<name>` (ignored if the CPU cannot run
 /// that kernel or the kernel fails its self-test). Only behind that variable:
 /// `"neon-aes-eor3"`, which is `"neon-aes"` with the three-way XOR of
-/// FEAT_SHA3, and `"vaes-vpclmulqdq-avx512"` on processors not made by AMD,
-/// where it has not been measured.
+/// FEAT_SHA3, and `"vaes-vpclmulqdq-avx512"` on the other processors that can
+/// run it (AMD Zen 4, Intel Ice Lake and later), where it has not been measured.
 pub fn aead_kernel() -> &'static str {
     aead::selected().name()
 }
