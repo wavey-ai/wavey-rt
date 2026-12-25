@@ -193,7 +193,8 @@ mod tests {
     /// real writer leaves between publications, only much shorter.
     #[test]
     fn readers_never_see_a_torn_snapshot() {
-        const READS: u64 = 2_000;
+        const READS: u64 = if cfg!(miri) { 50 } else { 2_000 };
+        const PUBLICATIONS: u64 = if cfg!(miri) { 500 } else { 200_000 };
         let cell = Arc::new(StatsCell::new());
         let stop = Arc::new(AtomicBool::new(false));
         let reads: Arc<[AtomicU64; 3]> = Arc::new([const { AtomicU64::new(0) }; 3]);
@@ -216,7 +217,7 @@ mod tests {
             .collect();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut n = 1u64;
-        while n < 200_000 || reads.iter().any(|r| r.load(SeqCst) < READS) {
+        while n < PUBLICATIONS || reads.iter().any(|r| r.load(SeqCst) < READS) {
             n += 1;
             cell.publish(&stats(n));
             for _ in 0..16 {

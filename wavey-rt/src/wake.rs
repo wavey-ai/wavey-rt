@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn no_wake_up_is_lost_under_contention_and_sleeps_cost_one_wake_each() {
         const PRODUCERS: u64 = 8;
-        const PER: u64 = 1_250;
+        const PER: u64 = if cfg!(miri) { 40 } else { 1_250 };
         let mut poll = Poll::new().unwrap();
         let gate = Arc::new(WakeGate::new(Arc::new(
             Waker::new(poll.registry(), Token(0)).unwrap(),
@@ -227,7 +227,10 @@ mod tests {
             "{} waker writes for {arms} sleeps",
             gate.wakes()
         );
-        assert!(parks > 0, "the consumer never slept: the test did not test");
+        assert!(
+            parks > 0 || cfg!(miri),
+            "the consumer never slept: the test did not test"
+        );
         assert!(
             worst < Duration::from_secs(5),
             "an item waited {worst:?}"
