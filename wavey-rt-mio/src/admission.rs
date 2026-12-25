@@ -42,9 +42,19 @@
 //! releases that lack this file never notice that a session of theirs has
 //! gone. So time alone does not remove a `Heard` session unless the
 //! application asks for it ([`AdmissionLimits::heard_timeout`]); it gives
-//! way when its place is needed.
+//! way when its place is needed ([`waiting`] says which one).
+//!
+//! Such a caller of an earlier release looks like nobody at all when its one
+//! probe was lost. It stays `Silent`, and the same holds for that: only media
+//! that goes unanswered shows that nobody is there. What a hello with a false
+//! address leaves behind is therefore a session until the table is full, and
+//! then the first to go. It can fill a quarter of the table: callers whose
+//! probe was lost are never that many.
+
+mod waiting;
 
 use super::*;
+use waiting::Waiting;
 use wavey_rt_core::SessionCrypto;
 
 /// Limits on what a hello alone can make an engine do
@@ -57,23 +67,33 @@ use wavey_rt_core::SessionCrypto;
 #[non_exhaustive]
 pub struct AdmissionLimits {
     /// Most sessions accepted from hellos that the engine holds at once.
-    /// At the limit the oldest session whose peer never sent an
-    /// authenticated datagram makes room; if there is none, the hello is
-    /// not answered and its caller tries again
+    /// At the limit one whose peer never sent an authenticated datagram
+    /// makes room: the oldest that has not been heard from at all, or else
+    /// one from the address that has the most of them (an IPv6 /48 counts
+    /// as one address), the oldest first. If there is none, or if the new
+    /// caller's address has more sessions than that one, the hello is not
+    /// answered and its caller tries again
     /// ([`EngineStats::hello_no_room`]). Sessions of
-    /// [`Engine::add_session`] and [`Engine::connect`] do not count.
-    /// Default 65,536.
+    /// [`Engine::add_session`] and [`Engine::connect`] do not count. An idle
+    /// session takes 6 to 8 KB. Default 65,536.
     pub max_sessions: usize,
-    /// Most sessions at once whose caller has not been heard from at all
-    /// (normally one round trip's worth of new callers). At the limit the
-    /// oldest makes room if it has been silent for a second; otherwise the
-    /// hello is not answered and its caller tries again in 50 ms. Default
-    /// 1,024.
+    /// Most new callers at once that have not been heard from at all
+    /// (normally one round trip's worth of them). One that has been silent
+    /// for a second does not count any more: it goes if it was sent media
+    /// and did not answer, and otherwise stays, as its first datagram may
+    /// have been lost and releases before this one send that only once. Of
+    /// those that stay there are [`max_sessions`](Self::max_sessions) / 4 at
+    /// most, and the oldest makes room. While all are newer than a second, a
+    /// hello is not answered and its caller tries again in 50 ms, so this
+    /// many new callers are let in per second at least. Default 1,024.
     pub max_unproven: usize,
-    /// How long a session may wait for the first datagram of its caller
-    /// before the engine removes it ([`Engine::pop_expired`]). A session
-    /// that nothing has been sent to has asked nothing of its caller and
-    /// waits ten times as long. Default 30 s. `Duration::MAX`: for ever.
+    /// How long media may go to a session with nothing at all coming back
+    /// from its caller, ever, before the engine removes it
+    /// ([`Engine::pop_expired`]); ten times as long if none could be sent
+    /// ([`unproven_media_total`](Self::unproven_media_total)). A session
+    /// that there was no media for has asked nothing of its caller, and goes
+    /// only when [`heard_timeout`](Self::heard_timeout) is over as well.
+    /// Default 30 s. `Duration::MAX`: never.
     pub unproven_timeout: Duration,
     /// How long a session may wait, once its caller has been heard from,
     /// for the first datagram that verifies under its keys, before the
@@ -81,11 +101,10 @@ pub struct AdmissionLimits {
     /// `Duration::MAX`, for ever: a caller that has connected and waits for
     /// a stream to begin sends nothing, so it cannot be told from one that
     /// has left, and it would not learn that its session is gone. (Such a
-    /// session takes about 6 KiB, and the oldest gives way when
-    /// [`max_sessions`](Self::max_sessions) is reached.) Where every caller
-    /// sends media soon after it connects, set it to a little more than the
-    /// longest pause before that: callers that connect and stay silent then
-    /// go by themselves.
+    /// session gives way when [`max_sessions`](Self::max_sessions) is
+    /// reached.) Where every caller sends media soon after it connects, set
+    /// it to a little more than the longest pause before that: callers that
+    /// connect and stay silent then go by themselves.
     pub heard_timeout: Duration,
     /// Bytes of datagrams a session may be sent before its caller has been
     /// heard from. It exists so that a viewer's first frame is on its way
@@ -109,7 +128,13 @@ pub struct AdmissionLimits {
     /// coming back before the engine takes the peer for gone and removes
     /// the session ([`Engine::pop_expired`]). A receiver answers media
     /// within 10 ms. Time in which nothing is sent does not count: a quiet
-    /// session stays for ever. Default 120 s. `Duration::MAX`: never.
+    /// session stays for ever.
+    ///
+    /// Default 120 s. A receiver whose link was down for longer while the
+    /// stream went on gets nothing more when it is back, and neither side's
+    /// application is told by the protocol: it has to connect again when
+    /// media stays away. `Duration::MAX` never gives a peer up, and goes on
+    /// sending to every one that has left.
     pub peer_timeout: Duration,
     /// Longest latency the engine lets a hello ask for. A listener does not
     /// answer a hello that asks for more
@@ -137,8 +162,8 @@ impl Default for AdmissionLimits {
 /// A silent session is not removed to make room before this age: a genuine
 /// caller's first datagram takes one round trip.
 const EVICT_AGE_US: u64 = 1_000_000;
-/// A session that was sent nothing, and the share of the media budget of a
-/// session that never answered, last this many times the timeout.
+/// A session whose media could not be sent, and the share of the media budget
+/// of a session that never answered, last this many times the timeout.
 const LONG: u64 = 10;
 /// The latter no longer than this, also where sessions never time out.
 const DEBT_MAX_US: u64 = 3_600_000_000;
@@ -198,8 +223,8 @@ pub(crate) enum Standing {
 }
 
 /// `(when, slot, session id)`: the queues are in order of time because each
-/// is filled with one constant delay. An entry whose session has moved on
-/// is skipped when it comes up.
+/// is filled as things happen, or with one constant delay. An entry whose
+/// session has moved on is skipped when it comes up.
 type Watch = (u64, u32, u32);
 
 /// Admission state of one engine.
@@ -207,18 +232,30 @@ pub(crate) struct Admission {
     limits: AdmissionLimits,
     unproven_us: u64,
     heard_us: u64,
+    /// How long a caller may be silent that there was no media for, and how
+    /// many callers may be.
+    quiet_us: u64,
+    most_silent: usize,
     look_us: u64,
     /// [`Engine::set_accepting`].
     accepting: bool,
     /// [`Engine::set_report_unproven`].
     report_unproven: bool,
     /// Live sessions accepted from hellos, and those of them that are
-    /// `Silent` and `Heard`.
+    /// `Silent` and `Heard`; and the new ones among the silent, which count
+    /// against `max_unproven`.
     sessions: usize,
     silent: usize,
     heard: usize,
-    silent_q: VecDeque<Watch>,
+    fresh: usize,
+    /// Silent sessions with the time they were accepted: the new ones, and
+    /// before them those that do not count as new any more.
+    fresh_q: VecDeque<Watch>,
+    quiet_q: VecDeque<Watch>,
+    /// Those that there was media for.
+    asked_q: VecDeque<Watch>,
     heard_q: VecDeque<Watch>,
+    waiting: Waiting,
     patrol_q: VecDeque<Watch>,
     /// Of `unproven_media_total`: in use, and when shares of sessions that
     /// never answered come back.
@@ -260,18 +297,26 @@ fn micros(d: Duration) -> u64 {
 
 impl Admission {
     pub(crate) fn new(limits: &AdmissionLimits) -> Self {
+        let unproven_us = micros(limits.unproven_timeout).max(1);
+        let heard_us = micros(limits.heard_timeout).max(1);
         Self {
             limits: *limits,
-            unproven_us: micros(limits.unproven_timeout).max(1),
-            heard_us: micros(limits.heard_timeout).max(1),
+            unproven_us,
+            heard_us,
+            quiet_us: heard_us.max(unproven_us),
+            most_silent: (limits.max_sessions / 4).max(limits.max_unproven),
             look_us: (micros(limits.peer_timeout) / u64::from(STRIKES)).max(1),
             accepting: true,
             report_unproven: true,
             sessions: 0,
             silent: 0,
             heard: 0,
-            silent_q: VecDeque::new(),
+            fresh: 0,
+            fresh_q: VecDeque::new(),
+            quiet_q: VecDeque::new(),
+            asked_q: VecDeque::new(),
             heard_q: VecDeque::new(),
+            waiting: Waiting::new(),
             patrol_q: VecDeque::new(),
             pool_used: 0,
             debts: VecDeque::new(),
@@ -312,7 +357,9 @@ impl Admission {
 
     fn rearm(&mut self) {
         let front = |q: &VecDeque<Watch>| q.front().map_or(u64::MAX, |w| w.0);
-        self.wake_at = front(&self.silent_q)
+        let silent = front(&self.quiet_q).min(front(&self.fresh_q));
+        self.wake_at = front(&self.asked_q)
+            .min(silent.saturating_add(self.quiet_us))
             .min(front(&self.heard_q))
             .min(self.answers_due());
         self.check_at = self
@@ -933,6 +980,9 @@ impl Engine {
                 let e = &mut self.slots[idx];
                 if e.closed_since_us == 0 && e.session.as_ref().unwrap().has_tx_work() {
                     e.closed_since_us = now_us.max(1);
+                    if e.media_since_us == 0 {
+                        self.expect_answer(idx, now_us);
+                    }
                 }
                 break;
             }
@@ -940,13 +990,16 @@ impl Engine {
                 break;
             };
             let e = &mut self.slots[idx];
-            e.closed_since_us = 0;
+            let held_up = std::mem::take(&mut e.closed_since_us) != 0;
             e.spent += n as u64;
-            if e.media_since_us == 0 {
-                e.media_since_us = now_us.max(1);
-            }
             if e.standing == Standing::Silent {
                 self.adm.pool_used += n as u64;
+            }
+            if e.media_since_us == 0 {
+                e.media_since_us = now_us.max(1);
+                if !held_up {
+                    self.expect_answer(idx, now_us);
+                }
             }
         }
         if is_caller {
@@ -1072,8 +1125,9 @@ impl Engine {
         }
     }
 
-    /// Whether a first hello may go on to a key exchange or a session.
-    pub(crate) fn may_admit(&mut self, now_us: u64) -> bool {
+    /// Whether a first hello, from `from`, may go on to a key exchange or a
+    /// session.
+    pub(crate) fn may_admit(&mut self, now_us: u64, from: SocketAddr) -> bool {
         let pending = self.hello_pending.len();
         if !self.adm.accepting {
             self.adm.stats.no_room += 1;
@@ -1093,7 +1147,7 @@ impl Engine {
                 return false;
             }
         }
-        let room = self.make_room(now_us, pending);
+        let room = self.make_room(now_us, pending, from);
         self.adm.stats.no_room += u64::from(!room);
         room
     }
@@ -1106,25 +1160,30 @@ impl Engine {
         self.listener_sessions != self.adm.silent + self.adm.heard
     }
 
-    /// Makes room for one more session beside `pending` that are on their
-    /// way.
-    fn make_room(&mut self, now_us: u64, pending: usize) -> bool {
+    /// Makes room for one more session, for a caller at `from`, beside
+    /// `pending` that are on their way.
+    fn make_room(&mut self, now_us: u64, pending: usize, from: SocketAddr) -> bool {
         if self.single_listener {
             // Two at least: the one the application goes by, and another.
             let most = self.adm.limits.max_unproven.clamp(2, SINGLE_CANDIDATES);
             while self.adm.silent + self.adm.heard + pending >= most {
-                if !self.evict_silent(now_us) && !self.evict_heard(now_us) {
+                if !self.evict_silent(now_us) && !self.evict_heard(now_us, from) {
                     return false;
                 }
             }
         }
-        while self.adm.silent + pending >= self.adm.limits.max_unproven {
+        while self.adm.fresh + pending >= self.adm.limits.max_unproven {
+            if !self.retire_fresh(now_us) {
+                return false;
+            }
+        }
+        while self.adm.silent + pending >= self.adm.most_silent {
             if !self.evict_silent(now_us) {
                 return false;
             }
         }
         while self.adm.sessions + pending >= self.adm.limits.max_sessions {
-            if !self.evict_silent(now_us) && !self.evict_heard(now_us) {
+            if !self.evict_silent(now_us) && !self.evict_heard(now_us, from) {
                 return false;
             }
         }
@@ -1133,11 +1192,11 @@ impl Engine {
 
     /// `accept_hello` asks again: things may have changed since the hello
     /// was taken in.
-    pub(crate) fn may_accept(&mut self, now_us: u64) -> bool {
+    pub(crate) fn may_accept(&mut self, now_us: u64, from: SocketAddr) -> bool {
         if self.single_listener && self.single_taken() {
             return false;
         }
-        let room = self.adm.accepting && self.make_room(now_us, 0);
+        let room = self.adm.accepting && self.make_room(now_us, 0, from);
         self.adm.stats.no_room += u64::from(!room);
         room
     }
@@ -1177,7 +1236,8 @@ impl Engine {
             .iter()
             .find(|&&(_, i, id)| self.slots[i as usize].is_now(id, Standing::Heard));
         let next = heard.or_else(|| {
-            self.adm.silent_q.iter().find(|&&(_, i, id)| {
+            let quiet = self.adm.quiet_q.iter().chain(&self.adm.fresh_q);
+            quiet.chain(&self.adm.asked_q).find(|&&(_, i, id)| {
                 self.adm.report_unproven && self.slots[i as usize].is_now(id, Standing::Silent)
             })
         });
@@ -1195,10 +1255,17 @@ impl Engine {
         // For a listener's session: when it was accepted.
         e.last_hs_us = now_us;
         let id = e.local_id;
+        e.fresh = true;
         self.adm.sessions += 1;
         self.adm.silent += 1;
-        let due = now_us.saturating_add(self.adm.unproven_us);
-        self.adm.silent_q.push_back((due, idx as u32, id));
+        self.adm.fresh += 1;
+        if self.adm.fresh_q.len() > 2 * self.adm.fresh + 64 {
+            let slots = &self.slots;
+            self.adm
+                .fresh_q
+                .retain(|&(_, i, id)| slots[i as usize].is_now(id, Standing::Silent));
+        }
+        self.adm.fresh_q.push_back((now_us, idx as u32, id));
         self.adm.rearm();
         // One place: the application hears of the first candidate, as it
         // always did, and of another only if that one shows more.
@@ -1210,12 +1277,36 @@ impl Engine {
         }
     }
 
+    /// There is media for silent session `idx`, for the first time.
+    fn expect_answer(&mut self, idx: usize, now_us: u64) {
+        let e = &self.slots[idx];
+        if e.standing == Standing::Silent {
+            let due = now_us.saturating_add(self.adm.unproven_us);
+            let id = e.local_id;
+            if self.adm.asked_q.len() > 2 * self.adm.silent + 64 {
+                let slots = &self.slots;
+                self.adm
+                    .asked_q
+                    .retain(|&(_, i, id)| slots[i as usize].is_now(id, Standing::Silent));
+            }
+            self.adm.asked_q.push_back((due, idx as u32, id));
+            self.adm.rearm();
+        }
+    }
+
+    /// Slot `idx` is not `Silent` any more, or does not count as new.
+    fn not_fresh(&mut self, idx: usize) {
+        self.adm.fresh -= usize::from(std::mem::take(&mut self.slots[idx].fresh));
+    }
+
     /// The caller of `idx` reads what is sent to its address.
     fn hear(&mut self, idx: usize, now_us: u64) {
+        self.not_fresh(idx);
         let e = &mut self.slots[idx];
         e.standing = Standing::Heard;
         e.closed_since_us = 0;
         let id = e.local_id;
+        self.adm.waiting.heard(idx as u32, e.peer);
         self.adm.pool_used -= e.spent;
         self.adm.silent -= 1;
         self.adm.heard += 1;
@@ -1242,7 +1333,9 @@ impl Engine {
 
     /// The caller of `idx` holds the session's keys: nothing is open.
     fn prove(&mut self, idx: usize, now_us: u64) {
+        self.not_fresh(idx);
         let e = &mut self.slots[idx];
+        self.adm.waiting.proven(idx as u32, e.peer);
         let was = std::mem::replace(&mut e.standing, Standing::Proven);
         e.unsettled = false;
         e.closed_since_us = 0;
@@ -1271,11 +1364,13 @@ impl Engine {
         self.adm.patrol_q.push_back((due, idx as u32, e.local_id));
         // Entries of sessions that have been heard are at the front in the
         // ordinary case: the engine need not wake for them.
-        while let Some(&(_, i, id)) = self.adm.silent_q.front() {
-            if self.slots[i as usize].is_now(id, Standing::Silent) {
-                break;
+        for q in [&mut self.adm.asked_q, &mut self.adm.fresh_q] {
+            while let Some(&(_, i, id)) = q.front() {
+                if self.slots[i as usize].is_now(id, Standing::Silent) {
+                    break;
+                }
+                q.pop_front();
             }
-            self.adm.silent_q.pop_front();
         }
         self.adm.rearm();
     }
@@ -1294,45 +1389,86 @@ impl Engine {
         }
     }
 
-    fn evict_silent(&mut self, now_us: u64) -> bool {
-        while let Some(&(_, i, id)) = self.adm.silent_q.front() {
-            let e = &self.slots[i as usize];
-            if e.is_now(id, Standing::Silent) {
-                if now_us.saturating_sub(e.last_hs_us) < EVICT_AGE_US {
-                    return false;
+    /// The silent session that has been there longest, and since when.
+    fn oldest_silent(&mut self) -> Option<(u64, usize)> {
+        for q in [&mut self.adm.quiet_q, &mut self.adm.fresh_q] {
+            while let Some(&(since, i, id)) = q.front() {
+                if self.slots[i as usize].is_now(id, Standing::Silent) {
+                    return Some((since, i as usize));
                 }
+                q.pop_front();
+            }
+        }
+        None
+    }
+
+    /// The oldest of the new callers does not count as one any longer if a
+    /// genuine one would have been heard by now. It goes if there was media
+    /// for it all the same: with a stream under way every session of a hello
+    /// that nobody stands behind would otherwise be served for
+    /// `unproven_timeout`.
+    fn retire_fresh(&mut self, now_us: u64) -> bool {
+        while let Some(&(since, i, id)) = self.adm.fresh_q.front() {
+            let e = &self.slots[i as usize];
+            if !e.is_now(id, Standing::Silent) {
+                self.adm.fresh_q.pop_front();
+                continue;
+            }
+            if now_us.saturating_sub(since) < EVICT_AGE_US {
+                return false;
+            }
+            self.adm.fresh_q.pop_front();
+            if e.unanswered_us(now_us) >= EVICT_AGE_US / 2 {
                 self.adm.stats.evicted += 1;
                 self.expire(i as usize);
                 return true;
             }
-            self.adm.silent_q.pop_front();
+            self.not_fresh(i as usize);
+            if self.adm.quiet_q.len() > 2 * (self.adm.silent - self.adm.fresh) + 64 {
+                let slots = &self.slots;
+                self.adm
+                    .quiet_q
+                    .retain(|&(_, i, id)| slots[i as usize].is_now(id, Standing::Silent));
+            }
+            self.adm.quiet_q.push_back((since, i, id));
+            return true;
         }
         false
     }
 
-    fn evict_heard(&mut self, now_us: u64) -> bool {
-        // The oldest; the one a single-place listener goes by last of all.
-        let mut oldest = None;
-        let mut at = 0;
-        while let Some(&(_, i, id)) = self.adm.heard_q.get(at) {
-            if !self.slots[i as usize].is_now(id, Standing::Heard) {
-                self.adm.heard_q.remove(at);
-                continue;
-            }
-            oldest = Some(i as usize);
-            if id != self.adm.single_reported {
+    fn evict_silent(&mut self, now_us: u64) -> bool {
+        // First one that did not answer when there was media for it.
+        let mut goes = None;
+        while let Some(&(_, i, id)) = self.adm.asked_q.front() {
+            let e = &self.slots[i as usize];
+            if e.is_now(id, Standing::Silent) {
+                goes = (e.unanswered_us(now_us) >= EVICT_AGE_US).then_some(i as usize);
                 break;
             }
-            at += 1;
+            self.adm.asked_q.pop_front();
         }
-        let Some(i) = oldest else {
+        let old = |&(since, _): &(u64, usize)| now_us.saturating_sub(since) >= EVICT_AGE_US;
+        let Some(i) = goes.or_else(|| self.oldest_silent().filter(old).map(|o| o.1)) else {
             return false;
         };
-        if now_us.saturating_sub(self.slots[i].last_hs_us) < EVICT_AGE_US {
+        self.adm.stats.evicted += 1;
+        self.expire(i);
+        true
+    }
+
+    /// Room for a caller at `from` in the place of one that has been heard;
+    /// the one a single-place listener goes by last of all.
+    fn evict_heard(&mut self, now_us: u64, from: SocketAddr) -> bool {
+        let by = self.adm.single_reported;
+        let last = |i: u32| by != 0 && self.slots[i as usize].local_id == by;
+        let Some(i) = self.adm.waiting.gives_way(from, last) else {
+            return false;
+        };
+        if now_us.saturating_sub(self.slots[i as usize].last_hs_us) < EVICT_AGE_US {
             return false;
         }
         self.adm.stats.evicted += 1;
-        self.expire(i);
+        self.expire(i as usize);
         true
     }
 
@@ -1354,6 +1490,8 @@ impl Engine {
 
     /// Slot `idx` is about to lose its session: takes it off the books.
     pub(crate) fn unadmit(&mut self, idx: usize) {
+        self.not_fresh(idx);
+        self.adm.waiting.gone(idx as u32);
         let e = &mut self.slots[idx];
         e.unsettled = false;
         e.opening = None;
@@ -1399,26 +1537,38 @@ impl Engine {
             self.adm.pool_used -= bytes;
         }
         for _ in 0..PER_PASS {
-            let Some(&(_, i, id)) = self.adm.silent_q.front().filter(|w| w.0 <= now_us) else {
+            let Some(&(_, i, id)) = self.adm.asked_q.front().filter(|w| w.0 <= now_us) else {
                 break;
             };
-            self.adm.silent_q.pop_front();
+            self.adm.asked_q.pop_front();
             let e = &self.slots[i as usize];
             if !e.is_now(id, Standing::Silent) {
                 continue;
             }
             let wait = self.adm.unproven_us;
-            let over = if e.media_since_us == 0 {
-                now_us.saturating_sub(e.last_hs_us) >= wait.saturating_mul(LONG)
-            } else {
-                // Media that has only just gone out is still being
-                // answered: such a session gets the time once more.
-                now_us.saturating_sub(e.media_since_us) >= wait / 2
-            };
-            if over {
+            let most = wait.saturating_mul(if e.media_since_us == 0 { LONG } else { 1 });
+            if e.unanswered_us(now_us) >= most {
                 self.expire(i as usize);
             } else {
-                self.adm.silent_q.push_back((now_us.saturating_add(wait), i, id));
+                self.adm.asked_q.push_back((now_us.saturating_add(wait), i, id));
+            }
+        }
+        let quiet_end = self.adm.quiet_us != u64::MAX;
+        for _ in 0..if quiet_end { PER_PASS } else { 0 } {
+            let Some((since, i)) = self.oldest_silent() else {
+                break;
+            };
+            if since.saturating_add(self.adm.quiet_us) > now_us {
+                break;
+            }
+            if self.slots[i].unanswered_us(now_us) == 0 {
+                self.expire(i);
+            } else {
+                // `asked_q` has it, and its time is not over.
+                self.not_fresh(i);
+                if self.adm.quiet_q.pop_front().is_none() {
+                    self.adm.fresh_q.pop_front();
+                }
             }
         }
         for _ in 0..PER_PASS {
@@ -1463,5 +1613,14 @@ impl SlotEntry {
     /// The slot still holds session `id`, in this standing.
     fn is_now(&self, id: u32, standing: Standing) -> bool {
         self.local_id == id && self.standing == standing && self.session.is_some()
+    }
+
+    /// How long ago media first went to a silent session, or was to go and was
+    /// held up; 0 if there was none.
+    fn unanswered_us(&self, now_us: u64) -> u64 {
+        match (self.media_since_us, self.closed_since_us) {
+            (0, 0) => 0,
+            (0, since) | (since, _) => now_us.saturating_sub(since).max(1),
+        }
     }
 }

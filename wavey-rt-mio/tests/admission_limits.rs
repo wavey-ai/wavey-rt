@@ -122,8 +122,13 @@ struct Raw {
 
 impl Raw {
     fn new(own: u32) -> Self {
+        Self::on(&socket(), own)
+    }
+
+    /// One of several callers that share a socket.
+    fn on(sock: &UdpSocket, own: u32) -> Self {
         Self {
-            sock: socket(),
+            sock: sock.try_clone().unwrap(),
             kp: HybridKeypair::generate(),
             own,
         }
@@ -264,12 +269,23 @@ fn a_silent_session_gets_its_share_and_goes() {
     });
 }
 
-/// The engine wakes for the removal by itself: `next_timeout` names it.
+/// The engine wakes for the removal by itself: `next_timeout` names it. A
+/// session that nothing was sent to goes only if the application wants
+/// callers that say nothing to go.
 #[test]
 fn the_engine_asks_to_be_woken_for_the_removal() {
     on_each_backend(|config| {
         let mut l = AdmissionLimits::default();
         l.unproven_timeout = Duration::from_secs(2);
+        let mut lst = Node::listener(&config(l));
+        Raw::new(5).hello(lst.eng.local_addr());
+        let id = lst.accepted();
+        lst.take_in();
+        assert_eq!(lst.eng.next_timeout(lst.now), None);
+        lst.step(Duration::from_secs(1_000_000));
+        assert!(lst.eng.is_connected(id));
+
+        l.heard_timeout = Duration::from_secs(20);
         let mut lst = Node::listener(&config(l));
         let raw = Raw::new(5);
         raw.hello(lst.eng.local_addr());
@@ -282,9 +298,8 @@ fn the_engine_asks_to_be_woken_for_the_removal() {
             assert!(wakes < 200, "woken again and again");
             lst.step(wait.max(Duration::from_micros(1)));
         }
-        // Nothing was sent to it, so it had ten times the timeout.
         let after = (lst.now - start).as_secs_f64();
-        assert!((19.0..=23.0).contains(&after), "{after} s, {wakes} wakes");
+        assert!((19.0..=21.0).contains(&after), "{after} s, {wakes} wakes");
         assert_eq!(lst.eng.next_timeout(lst.now), None);
     });
 }
@@ -726,6 +741,244 @@ fn a_full_table_gives_the_places_of_silent_sessions_away() {
     });
 }
 
+/// The answers that wait at `sock`: the caller's id and the listener's.
+fn answers(sock: &UdpSocket) -> Vec<(u32, u32)> {
+    let mut buf = [0u8; 2048];
+    let mut all = Vec::new();
+    while let Ok(n) = sock.recv(&mut buf) {
+        let h = CommonHeader::decode(&buf[..n]).unwrap();
+        if h.pkt_type == PacketType::Handshake {
+            let body = HandshakePayload::decode(&buf[COMMON_HDR_LEN..n]).unwrap();
+            all.push((h.conn_id, body.peer_conn_id));
+        }
+    }
+    all
+}
+
+/// Callers of earlier releases send their path probe once. Those whose probe
+/// was lost say nothing more, think they are connected and never ask again:
+/// they are there when the stream begins, after any time, and however many
+/// others have said hello since.
+#[test]
+fn callers_whose_only_probe_was_lost_are_served() {
+    on_each_backend(|config| {
+        for (callers, wait) in [(3u32, Duration::from_secs(4 * 3_600)), (2_500, ms(0))] {
+            let mut lst = Node::listener(&config(AdmissionLimits::default()));
+            let to = lst.eng.local_addr();
+            let sock = socket();
+            let mut ids = Vec::new();
+            let mut own = 0;
+            // Two milliseconds apart: over a thousand are silent at a time.
+            while own < callers {
+                own += 1;
+                Raw::on(&sock, own).hello(to);
+                let start = Instant::now();
+                loop {
+                    lst.step(ms(2));
+                    let new = answers(&sock);
+                    ids.extend(new.iter().map(|a| a.1));
+                    if new.iter().any(|a| a.0 == own) {
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(10), "caller {own}");
+                    if lst.eng.io_stats().hello_no_room != 0 {
+                        // As a caller does after 50 ms.
+                        Raw::on(&sock, own).hello(to);
+                    }
+                }
+            }
+            let minute = Duration::from_secs(60);
+            for _ in 0..wait.as_secs() / 60 {
+                lst.step(minute);
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            assert!(ids.len() >= callers as usize);
+            let there = |lst: &Node| ids.iter().filter(|&&i| lst.eng.is_connected(i)).count();
+            assert_eq!(there(&lst), ids.len(), "of {callers} after {wait:?}");
+            assert_eq!(lst.eng.pop_expired(), None);
+            // The stream begins: it is on its way to each of them.
+            for chunk in ids.chunks(50) {
+                for &id in chunk {
+                    let sent = lst.eng.send_unit(lst.now, id, 1, 0, 1, Priority::Ref, b"media");
+                    assert!(sent.is_some());
+                }
+                lst.step(ms(1));
+                lst.step(ms(1));
+            }
+            let sent = ids.iter().filter_map(|&i| lst.eng.stats(i));
+            assert_eq!(sent.filter(|s| s.wire_sent > 0).count(), ids.len());
+        }
+    });
+}
+
+/// With a stream under way everybody is sent media at once, and a caller that
+/// says nothing to that for a second is not kept when others want in.
+#[test]
+fn a_stream_under_way_is_not_sent_to_ever_more_silent_sessions() {
+    on_each_backend(|config| {
+        let mut l = AdmissionLimits::default();
+        l.max_unproven = 8;
+        let mut lst = Node::listener(&config(l));
+        let to = lst.eng.local_addr();
+        let sock = socket();
+        let mut most = 0;
+        for own in 1..=100 {
+            Raw::on(&sock, own).hello(to);
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_micros(200));
+                while let Some(id) = lst.eng.pop_accepted() {
+                    let _ = lst.eng.send_unit(lst.now, id, 1, 0, 1, Priority::Ref, b"media");
+                }
+                lst.step(ms(50));
+            }
+            most = most.max(lst.eng.io_stats().sessions_accepted);
+        }
+        let st = lst.eng.io_stats();
+        println!("{most} sessions at most, {} evicted", st.sessions_evicted);
+        assert!(most <= 8, "{most} sessions");
+        assert!(st.sessions_evicted > 50);
+    });
+}
+
+/// Hellos with false addresses get a quarter of the table and no more, and
+/// the callers that have been heard keep theirs.
+#[test]
+fn hellos_nobody_stands_behind_get_a_part_of_the_table() {
+    on_each_backend(|config| {
+        let mut l = AdmissionLimits::default();
+        (l.max_sessions, l.max_unproven) = (64, 4);
+        let mut lst = Node::listener(&config(l));
+        let to = lst.eng.local_addr();
+        let honest: Vec<_> = (0..40)
+            .map(|own| {
+                let raw = Raw::new(own + 1);
+                raw.hello(to);
+                let id = lst.until("answered", |_| raw.answer());
+                raw.probe(to, id);
+                lst.take_in();
+                id
+            })
+            .collect();
+        let sock = socket();
+        for own in 1..=150 {
+            Raw::on(&sock, own).hello(to);
+            lst.take_in();
+            lst.step(ms(300));
+        }
+        let st = lst.eng.io_stats();
+        assert_eq!((st.sessions_accepted, st.sessions_unproven), (56, 16));
+        assert!(st.sessions_evicted > 100, "{}", st.sessions_evicted);
+        assert!(honest.iter().all(|&i| lst.eng.is_connected(i)));
+    });
+}
+
+/// A listener at the first address and sockets at others: Linux has all of
+/// 127/8, other systems one address.
+fn socket_at(last: u8) -> UdpSocket {
+    let ip = if cfg!(target_os = "linux") { last } else { 1 };
+    let s = UdpSocket::bind(SocketAddr::from(([127, 0, 0, ip], 0))).unwrap();
+    s.set_nonblocking(true).unwrap();
+    s
+}
+
+/// One stranger who fills the table, however fast and with however many
+/// sessions, takes the places of no others: neither of those who came before
+/// and wait for a stream, nor of those who come while he does it.
+#[test]
+fn a_stranger_who_fills_the_table_pushes_out_only_himself() {
+    on_each_backend(|config| {
+        // From one socket; and from a hundred, where the others are at
+        // addresses of their own.
+        let sockets = if cfg!(target_os = "linux") { vec![1, 100] } else { vec![1] };
+        for sockets in sockets {
+            let mut l = AdmissionLimits::default();
+            l.max_sessions = 64;
+            let mut lst = Node::listener(&config(l));
+            let to = lst.eng.local_addr();
+            let join = |lst: &mut Node, sock: &UdpSocket, own: u32| {
+                let raw = Raw::on(sock, own);
+                raw.hello(to);
+                let start = Instant::now();
+                loop {
+                    lst.step(ms(30));
+                    std::thread::sleep(Duration::from_micros(20));
+                    if let Some(a) = answers(sock).iter().find(|a| a.0 == own) {
+                        raw.probe(to, a.1);
+                        lst.step(ms(1));
+                        return a.1;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5), "{own} is not let in");
+                }
+            };
+            let mut honest = Vec::new();
+            let mut crowd: Vec<u32> = Vec::new();
+            for n in 0..8 {
+                honest.push(join(&mut lst, &socket_at(10 + n), 1));
+            }
+            let his: Vec<_> = (0..sockets).map(|_| socket_at(2)).collect();
+            for own in 1..=600u32 {
+                crowd.push(join(&mut lst, &his[own as usize % sockets], own));
+                if own % 100 == 0 {
+                    honest.push(join(&mut lst, &socket_at(100 + (own / 100) as u8), 1));
+                }
+            }
+            let there = |ids: &[u32]| ids.iter().filter(|&&i| lst.eng.is_connected(i)).count();
+            let st = lst.eng.io_stats();
+            println!("{sockets} sockets: {} of the others, {} of his", there(&honest), there(&crowd));
+            assert_eq!(there(&honest), 14, "of those who waited");
+            assert_eq!((st.sessions_accepted, st.sessions_unproven), (64, 0));
+        }
+    });
+}
+
+/// Nor does it help him to go through with the key exchange and send
+/// something: that keeps the places he has, and gets him no more of others.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_stranger_who_proves_himself_takes_no_places_from_others() {
+    on_each_backend(|config| {
+        let mut l = AdmissionLimits::default();
+        l.max_sessions = 16;
+        let mut lst = Node::listener(&config(l));
+        let to = lst.eng.local_addr();
+        let mut honest = Vec::new();
+        for n in 0..6 {
+            let sock = socket_at(10 + n);
+            let raw = Raw::on(&sock, 1);
+            raw.hello(to);
+            let id = lst.until("answered", |_| raw.answer());
+            raw.probe(to, id);
+            lst.take_in();
+            honest.push(id);
+        }
+        lst.step(ms(5_000));
+        let mut his = Node::caller(&config(AdmissionLimits::default()));
+        let mut connected = 0;
+        for _ in 0..30 {
+            let c = his.eng.connect(his.now, to, cfg());
+            let _ = his.eng.send_unit(his.now, c, 1, 0, 1, Priority::Ref, b"media");
+            for _ in 0..300 {
+                his.step(Duration::from_micros(200));
+                lst.step(Duration::from_micros(200));
+                std::thread::sleep(Duration::from_micros(20));
+            }
+            connected += u32::from(his.eng.is_connected(c));
+            his.eng.remove_session(c);
+            lst.step(ms(2_000));
+        }
+        assert_eq!(connected, 10);
+        assert!(honest.iter().all(|&i| lst.eng.is_connected(i)));
+        // Somebody else still gets in, for the oldest of those who wait.
+        let sock = socket_at(30);
+        let raw = Raw::on(&sock, 1);
+        raw.hello(to);
+        lst.until("answered", |_| raw.answer());
+        assert_eq!(honest.iter().filter(|&&i| lst.eng.is_connected(i)).count(), 5);
+        assert!(!lst.eng.is_connected(honest[0]));
+    });
+}
+
 /// `set_accepting(false)`: new callers wait, those there already stay.
 #[test]
 fn a_listener_can_stop_accepting_and_resume() {
@@ -779,7 +1032,7 @@ fn an_application_can_hear_of_proven_callers_only() {
         for _ in 0..60 {
             lst.step(ms(100));
         }
-        assert_eq!(lst.eng.io_stats().sessions_expired, 1);
+        assert_eq!(lst.eng.io_stats().sessions_unproven, 1);
         assert_eq!(lst.eng.pop_accepted(), None);
         assert_eq!(lst.eng.pop_expired(), None, "nobody was told of the ghost");
         assert!(lst.eng.is_connected(id));
@@ -979,7 +1232,14 @@ fn shards_and_the_handshake_worker_apply_the_limits() {
             }
             let at_once = total(&nodes);
             assert!((12..=32).contains(&at_once), "{at_once} at once");
-            // They go, and a real caller on any shard stays.
+            // Media nobody answers makes them go, and a real caller on any
+            // shard stays.
+            for n in &mut nodes {
+                while let Some(id) = n.eng.pop_accepted() {
+                    let sent = n.eng.send_unit(n.now, id, 1, 0, 1, Priority::Ref, b"media");
+                    assert!(sent.is_some());
+                }
+            }
             let mut callers = Node::caller(&config(AdmissionLimits::default()));
             let mut ids = Vec::new();
             for _ in 0..40 {
@@ -987,7 +1247,6 @@ fn shards_and_the_handshake_worker_apply_the_limits() {
             }
             assert_eq!(total(&nodes), 0, "worker {worker}");
             for n in &mut nodes {
-                while n.eng.pop_accepted().is_some() {}
                 while n.eng.pop_expired().is_some() {}
             }
             for _ in 0..12 {

@@ -172,6 +172,8 @@ struct SlotEntry {
     /// connected and confirmed.
     unsettled: bool,
     standing: Standing,
+    /// `Silent`, and counts as a new caller.
+    fresh: bool,
     /// [`Engine::pop_accepted`] has returned this session or will; and it
     /// has, and will or did once more (a single-place listener).
     told: bool,
@@ -254,6 +256,7 @@ impl SlotEntry {
             is_caller: false,
             unsettled: false,
             standing: Standing::Own,
+            fresh: false,
             told: false,
             told_again: false,
             last_hs_us: 0,
@@ -3039,7 +3042,7 @@ impl Engine {
             }
             None => {}
         }
-        if !self.may_admit(now_us) {
+        if !self.may_admit(now_us, key.0) {
             return;
         }
         if self.hello_pending.len() >= self.hello_queue_cap {
@@ -3114,7 +3117,7 @@ impl Engine {
         };
         if template.crypto.is_none() != pqc.is_some()
             || self.hello_index.contains_key(&key)
-            || !self.may_accept(now_us)
+            || !self.may_accept(now_us, from)
         {
             return;
         }
