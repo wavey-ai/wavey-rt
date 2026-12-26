@@ -10,14 +10,15 @@
 //! made. For an engine that sends back what it receives these were nearly all
 //! of its slowest packets.
 //!
-//! With [`Engine::set_arrivals_among_reports`] a pass serves the sessions whose deadline has come in portions, the
-//! earliest first. If those of a portion had nothing to do but report and
-//! there are more, it looks whether something has arrived. If not, it goes on:
-//! nothing is different then but for the look, which is one short system call
-//! for [`PORTION`] reports or more. If so, it ends and leaves the others where
-//! they are. The next pass follows without a sleep, reads the datagram and
-//! leaves them once more, so that the application has it at once. The one
-//! after that goes on with the reports.
+//! With [`Engine::set_arrivals_among_reports`] a pass serves the sessions
+//! whose deadline has come in portions, the earliest first. If those of a
+//! portion had nothing to do but report and there are more, it looks whether
+//! something has arrived. If not, it goes on: nothing is different then but
+//! for the look, which is one short system call for [`PORTION`] reports or
+//! more. If so, it ends and leaves the others where they are. The next pass
+//! follows without a sleep, reads the datagram and leaves them once more, so
+//! that the application has it at once. The one after that goes on with the
+//! reports.
 //!
 //! It is not the default because the smaller batches cost thread time where
 //! packets are sent back: about half of what the kept timer (see `alarm`)
@@ -62,10 +63,11 @@ impl Engine {
     /// sessions whose packets are sent back, 12,800 packets/s: 5.0% more
     /// thread time (3.5 to 7.3), p99 of the delay 7 µs earlier (1 to 18),
     /// p99.9 45 µs earlier (24 to 92). 512 sessions of audio: no more thread
-    /// time (-3.5 to +6.4%), p99 1.0 ms earlier (0.17 to 1.09). An engine that
-    /// hands what it receives to an application (`erecv`) gains nothing: p99.9
-    /// was 10 µs later (3 to 50) in one comparison and no different in
-    /// another. Nor does a server's fan-out.
+    /// time (-3.5 to +6.4%), and the p99 stays below 0.8 ms (96 runs of 3 s).
+    /// Without it that is so in little more than half of the runs; in 57 of
+    /// 128 it was 1.2 to 3.1 ms. An engine that hands what it receives to an
+    /// application (`erecv`) gains nothing: p99.9 was 10 µs later (3 to 50) in
+    /// one comparison and no different in others. Nor does a server's fan-out.
     pub fn set_arrivals_among_reports(&mut self, on: bool) {
         self.portions = on;
         self.left &= on;

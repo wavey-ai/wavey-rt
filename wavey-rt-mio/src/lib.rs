@@ -3756,6 +3756,10 @@ impl Engine {
         while let Some(i) = self.work.pop_front() {
             self.schedule(i, Some(0));
         }
+        // (Those behind the portion that was being served, see `portion`.)
+        if let Some(&(due, _)) = self.deadlines.first() {
+            self.held.pass_leaves(due);
+        }
         Err(e)
     }
 

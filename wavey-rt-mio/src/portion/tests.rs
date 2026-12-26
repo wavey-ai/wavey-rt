@@ -290,3 +290,83 @@ fn media_of_those_that_were_left_is_found() {
     side.pass(now);
     assert_eq!((side.waiting(now), side.take(now)), (0, 1));
 }
+
+/// The same if the pass broke off with an error among the first portion.
+#[test]
+fn media_behind_a_portion_that_failed_is_found() {
+    let mut side = Side::new(IoBackend::Epoll);
+    side.add(PORTION, DeliveryMode::Immediate, 40_000);
+    side.add(5, DeliveryMode::Tsbpd, REPORT_US + 300);
+    side.all_receive();
+    assert_eq!(side.take(T0), PORTION);
+    let now = T0 + REPORT_US + PUT_OFF_US;
+    side.eng.collect_asked(now);
+    assert!(side.eng.collect_timers(now, PORTION));
+    let first = side.eng.work.pop_front().unwrap();
+    side.eng.end_pass(first, io::ErrorKind::Other.into()).unwrap_err();
+    assert_eq!((side.waiting(now), side.take(now)), (5, 5));
+    assert_eq!(side.wait(now), Some(Duration::ZERO));
+    side.pass(now);
+    assert_eq!((side.waiting(now), side.take(now)), (0, 0));
+}
+
+/// Once a session of the portion holds media everybody is served.
+#[test]
+fn held_media_in_a_portion_lets_everybody_be_served() {
+    for hold in [0, PORTION / 2] {
+        let mut side = Side::new(IoBackend::Epoll);
+        side.add(MANY - hold, DeliveryMode::Immediate, 40_000);
+        // Their playout time is a little before the reports are due.
+        side.add(hold, DeliveryMode::Tsbpd, REPORT_US - 300);
+        side.all_receive();
+        assert_eq!(side.take(T0), MANY - hold);
+        let now = T0 + REPORT_US;
+        assert_eq!(side.waiting(now), MANY);
+        side.pass_and_arrival(now);
+        let left = if hold == 0 { MANY - PORTION } else { 0 };
+        assert_eq!(side.waiting(now), left, "{hold} hold media");
+    }
+}
+
+/// What the look goes by, apart from the socket: nobody is left while the
+/// kernel takes no datagrams, and a rest that the last read has left counts as
+/// arrived.
+#[test]
+fn a_blocked_socket_and_an_unread_rest() {
+    let mut side = Side::reporting(IoBackend::Epoll);
+    let now = T0 + REPORT_US;
+    let portion = side.eng.portion();
+    assert_eq!(side.eng.next_portion(now, portion), Some(portion));
+    side.eng.read_again = true;
+    assert_eq!(side.eng.next_portion(now, portion), None);
+    side.eng.blocked = true;
+    assert_eq!(side.eng.next_portion(now, portion), Some(usize::MAX));
+}
+
+/// An engine that is told to stop it forgets what it has left.
+#[test]
+fn switched_off_it_leaves_nothing() {
+    let mut side = Side::reporting(IoBackend::Epoll);
+    let now = T0 + REPORT_US;
+    side.pass_and_arrival(now);
+    assert!(side.eng.left && side.waiting(now) != 0);
+    side.eng.set_arrivals_among_reports(false);
+    assert!(!side.eng.left);
+    side.pass_and_arrival(now);
+    assert_eq!(side.waiting(now), 0);
+}
+
+/// An error that the look takes from the socket is reported by the pass.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_error_found_by_the_look_is_reported() {
+    let mut side = Side::reporting(IoBackend::Epoll);
+    let now = T0 + REPORT_US;
+    let gone = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr();
+    side.eng.sock.connect(gone.unwrap()).unwrap();
+    side.eng.sock.send(&[1]).unwrap();
+    let portion = side.eng.portion();
+    assert_eq!(side.eng.next_portion(now, portion), None);
+    let e = side.eng.send_error.take().expect("the error is kept");
+    assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+}
