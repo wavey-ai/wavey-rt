@@ -189,6 +189,9 @@ impl Session {
             }
             return 0;
         }
+        if rate_ppm < MANY_PPM || now_us < d.next_us {
+            return rate_ppm;
+        }
         // Whether the loss may be one that has passed, or one of long frames.
         let min_us = self.rtt.min_rtt_us();
         let queue_us = self.rtt.srtt_us().saturating_sub(min_us);
@@ -201,10 +204,8 @@ impl Session {
         let loss = u64::from(self.peer_loss_ppm);
         let due = u64::from(d.told) * loss * loss / 1_000_000_000_000;
         let silent = due >= if gone || d.calm { 8 } else { 64 };
-        if rate_ppm >= MANY_PPM
-            && (gone || long)
+        if (gone || long)
             && silent
-            && now_us >= d.next_us
             && Priority::from_flags(meta.flags).0 != Priority::Audio
             && self.cfg.latency_us >= 2 * u64::from(self.rtt.srtt_us()) + 20_000
         {
