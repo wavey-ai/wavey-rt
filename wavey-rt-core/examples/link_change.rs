@@ -153,11 +153,14 @@ fn steps() {
 /// the others it is.
 const VIDEO: [(&str, f64, usize); 2] = [("4 Mbit/s", 4.0, 6), ("1 Mbit/s", 1.0, 10)];
 
+/// A stream, given how it is configured.
+type Case = Box<dyn Fn(SessionConfig) -> LinkCase>;
+
 /// A link that loses `loss` of the packets, `burst` in a row on average, and
 /// does not change.
 fn plain(losses: &[(f64, f64)], secs: u64, seeds: u64, jitter_us: u64, keys: bool) {
     println!("nothing changes. media + others (%) reports | delay p50 p95 p99");
-    let mut streams: Vec<(&str, Box<dyn Fn(SessionConfig) -> LinkCase>)> = Vec::new();
+    let mut streams: Vec<(&str, Case)> = Vec::new();
     for (name, interval_us, bytes) in STREAMS {
         let frames = (secs * S / interval_us) as u32;
         let case = move |cfg| LinkCase::new(cfg, interval_us, bytes, frames);
