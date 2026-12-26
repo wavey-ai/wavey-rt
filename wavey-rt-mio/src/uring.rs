@@ -27,6 +27,11 @@
 //!   the next `io_uring_enter`, which is also the next wait, so nothing is
 //!   delayed. (Linux 6.8 keeps a multishot alive when the completion queue
 //!   fills and holds the overflow itself.)
+//! * **Trains received whole** ([`Ring::arm_recv_trains`]): datagrams that
+//!   the kernel has joined (`UDP_GRO`) arrive as one message, in buffers of
+//!   their own that messages of any length share
+//!   (`IOU_PBUF_RING_INC`), and are handed out one at a time, still where the
+//!   kernel put them.
 //! * **Send**: `IORING_OP_SEND` (with `addr2` for unconnected sockets) and
 //!   `IORING_OP_SENDMSG` carrying an inline `UDP_SEGMENT` control message for
 //!   GSO trains: no `setsockopt`. Every send SQE carries `MSG_DONTWAIT`,
@@ -194,6 +199,7 @@ mod kept;
 mod many;
 mod quiet;
 mod sys;
+mod trains;
 mod watch;
 
 #[cfg(target_endian = "big")]
@@ -217,6 +223,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use sys::{Cqe, Mmap, Sqe};
+use trains::Arrived;
+pub use trains::TRAIN_BUFFERS;
 
 /// Largest UDP payload (IPv4): 65,535 - 20 - 8.
 pub const MAX_UDP_PAYLOAD: usize = 65_507;
@@ -236,6 +244,8 @@ const NAME_CAP: usize = 28;
 const BGID: u16 = 0;
 const ADDR_SPACE: usize = 32;
 const NO_BUF: u32 = u32::MAX;
+/// `RxState::held`: a datagram of a message in `RxState::trains`.
+const HELD_TRAIN: u32 = NO_BUF - 1;
 const NO_ADDR: usize = usize::MAX;
 
 // user_data: kind(8) | generation, low 8 bits | socket index(16) | aux(32)
@@ -251,6 +261,7 @@ const K_WAKE: u64 = 6;
 const K_INTERNAL: u64 = 7;
 const K_POLL: u64 = 8;
 const K_ALARM: u64 = 9;
+const K_TRAIN: u64 = 10;
 
 #[inline]
 fn ud(kind: u64, idx: usize, gen: u32, aux: u32) -> u64 {
@@ -295,6 +306,8 @@ const WANT_RECV: u8 = 1;
 const WANT_RECVMSG: u8 = 2;
 /// Readiness only ([`Ring::watch`]).
 const WANT_POLL: u8 = 3;
+/// [`Ring::arm_recv_trains`].
+const WANT_TRAIN: u8 = 4;
 
 /// The next [`thread_mark`]; 0 is "no thread".
 static NEXT_THREAD_MARK: AtomicU64 = AtomicU64::new(1);
@@ -530,7 +543,8 @@ pub enum Event<'a> {
         addr: Option<SocketAddr>,
         data: &'a mut [u8],
         /// The datagram was longer than the buffer (one that fills it
-        /// exactly is not truncated).
+        /// exactly is not truncated), or it is a train that cannot be taken
+        /// apart ([`Ring::arm_recv_trains`]).
         truncated: bool,
     },
     /// A send failed. `errno` is the kernel's error (`EAGAIN` when the
@@ -1324,8 +1338,10 @@ struct RxState {
     bdirty: bool,
     /// Legacy mode: buffers waiting for a `PROVIDE_BUFFERS` SQE.
     legacy_pending: Vec<u16>,
-    /// Buffer lent out by the last `Event::Recv`.
+    /// Buffer lent out by the last `Event::Recv`, or `HELD_TRAIN`.
     held: u32,
+    /// For sockets that receive trains.
+    trains: Option<Box<trains::Trains>>,
     socks: Box<[RxSock]>,
     /// Sockets whose multishot receive must be (re-)armed.
     rearm: Vec<u16>,
@@ -1392,13 +1408,14 @@ impl RxState {
     #[inline]
     fn publish(&mut self) {
         if self.held != NO_BUF {
-            let bid = self.held as u16;
-            self.held = NO_BUF;
-            self.recycle(bid);
+            self.put_down();
         }
         // SAFETY: `cq_khead` points into the ring mapping; we are the only
         // writer of the CQ head.
         unsafe { (*self.cq_khead).store(self.cq_head, Ordering::Release) };
+        if let Some(t) = self.trains.as_mut() {
+            t.publish();
+        }
         if self.bdirty {
             self.bdirty = false;
             // SAFETY: the buffer ring's tail is the `u16` at byte 14 of its
@@ -1413,6 +1430,19 @@ impl RxState {
                     .cast::<AtomicU16>();
                 (*tail).store(self.btail, Ordering::Release);
             }
+        }
+    }
+
+    /// The datagram lent out last is no longer in use. What is left of its
+    /// train stays.
+    #[inline]
+    fn put_down(&mut self) {
+        if self.held != HELD_TRAIN {
+            let bid = self.held as u16;
+            self.held = NO_BUF;
+            self.recycle(bid);
+        } else if !self.train_goes_on() {
+            self.train_over();
         }
     }
 
@@ -1462,7 +1492,9 @@ pub struct Completions<'r> {
 impl Completions<'_> {
     /// Completions waiting, as of a look at the kernel's end of the queue.
     pub(crate) fn waiting(&mut self) -> usize {
-        self.rx.refresh_tail() as usize
+        let n = self.rx.refresh_tail() as usize;
+        self.rx.look_at_trains();
+        n
     }
 
     /// The connection id (bytes 4 to 8) in the datagram that completion `k`
@@ -1478,6 +1510,9 @@ impl Completions<'_> {
         // SAFETY: as in `next`: the entry lies in `head..tail`.
         let cqe = unsafe { *rx.cqes.add((rx.cq_head.wrapping_add(k as u32) & rx.cq_mask) as usize) };
         let bid = cqe.flags >> sys::CQE_BUFFER_SHIFT;
+        if cqe.user_data >> 56 == K_TRAIN {
+            return Some(rx.train_conn_id(cqe));
+        }
         if cqe.user_data >> 56 != K_RECVMSG
             || cqe.flags & sys::CQE_F_BUFFER == 0
             || cqe.res < (RECVMSG_OVERHEAD + 8) as i32
@@ -1494,12 +1529,34 @@ impl Completions<'_> {
 
     /// The next completion, or `None` when the queue is empty.
     #[allow(clippy::should_implement_trait)]
+    #[inline]
     pub fn next(&mut self) -> Option<Event<'_>> {
+        if self.rx.held == HELD_TRAIN {
+            if self.rx.train_goes_on() {
+                return self.rx.next_of_train();
+            }
+            self.rx.train_over();
+        }
+        self.next_completion()
+    }
+
+    /// What follows the datagram that [`next`](Self::next) has just returned
+    /// in its train ([`Ring::arm_recv_trains`]), in one piece, and the length
+    /// of each datagram in it; the last may be shorter. They come from the
+    /// same address on the same socket, and `next` goes on behind them.
+    ///
+    /// `None` if nothing does, or if the kernel cut the message short.
+    ///
+    /// For a loop over many datagrams that has no use for an [`Event`] of
+    /// each, or that sends the train on as one.
+    pub fn rest_of_train(&mut self) -> Option<(&mut [u8], usize)> {
+        self.rx.rest_of_train()
+    }
+
+    fn next_completion(&mut self) -> Option<Event<'_>> {
         let rx = &mut *self.rx;
         if rx.held != NO_BUF {
-            let bid = rx.held as u16;
-            rx.held = NO_BUF;
-            rx.recycle(bid);
+            rx.put_down();
         }
         loop {
             if rx.cq_head == rx.cq_tail && rx.refresh_tail() == 0 {
@@ -1626,6 +1683,13 @@ impl Completions<'_> {
                         truncated,
                     });
                 }
+                K_TRAIN => match rx.train_arrived(Cqe { user_data, res, flags }) {
+                    Arrived::Nothing => continue,
+                    Arrived::Message => return rx.next_of_train(),
+                    Arrived::Failed { sock, token, errno, rearmed } => {
+                        return Some(Event::RecvError { sock, token, errno, rearmed })
+                    }
+                },
                 K_SEND | K_SEND_GSO | K_GSO_RESENT => {
                     // Taken even when the event is not delivered, to keep
                     // the addresses in step with their completions.
@@ -1971,6 +2035,8 @@ pub struct Ring {
     many: Box<many::Many>,
     /// See [`Ring::submit_and_wait_until`].
     kept: kept::Kept,
+    /// See [`Ring::set_train_buffers`].
+    train_buffers: (u32, u32),
     /// See [`Ring::submit_and_wait_quiet`].
     quiet: quiet::Quiet,
     quiet_waits: u64,
@@ -2249,6 +2315,7 @@ impl Ring {
             bdirty: false,
             legacy_pending: Vec::with_capacity(buf_count as usize),
             held: NO_BUF,
+            trains: None,
             socks: vec![
                 RxSock {
                     token: 0,
@@ -2322,6 +2389,7 @@ impl Ring {
             other_syscalls,
             many: many::Many::new(),
             kept: kept::Kept::default(),
+            train_buffers: TRAIN_BUFFERS,
             sqes_consumed: 0,
             arms: 0,
             gso_fallbacks: 0,
@@ -2509,6 +2577,8 @@ impl Ring {
         self.tx.socks[idx].flags = 0;
         let s = &mut self.rx.socks[idx];
         s.state = RX_CLOSING;
+        self.rx.drop_train_of(sock);
+        let s = &mut self.rx.socks[idx];
         match s.arm {
             ARM_ARMED => self.cancels.push(idx as u16),
             // A listed socket is skipped by housekeeping (state != ACTIVE).
@@ -2860,7 +2930,10 @@ impl Ring {
         self.skip_alarm();
         self.rx.publish();
         let mut min = min_complete.min(self.rx.cq_entries);
-        if matches!(timeout, Some(d) if d.is_zero()) || self.alarm_is_over() {
+        if matches!(timeout, Some(d) if d.is_zero())
+            || self.alarm_is_over()
+            || self.rx.train_begun()
+        {
             min = 0;
         }
         self.send_many(min);
@@ -2868,20 +2941,21 @@ impl Ring {
         if to_submit == 0 {
             let ready = self.rx.refresh_tail();
             if ready >= min.max(1) {
-                return Ok(ready as usize);
+                return Ok(self.ready());
             }
             if min == 0 {
                 // SAFETY: `sq_kflags` points into the ring mapping.
                 let kflags = unsafe { (*self.sq_kflags).load(Ordering::Relaxed) };
                 if kflags & (sys::SQ_TASKRUN | sys::SQ_CQ_OVERFLOW) == 0 {
-                    return Ok(ready as usize);
+                    return Ok(self.ready());
                 }
             }
         }
         let rc = self.enter_timed(to_submit, min, timeout, timer);
         self.after_enter(rc)?;
         self.skip_alarm();
-        Ok(self.rx.refresh_tail() as usize)
+        self.rx.refresh_tail();
+        Ok(self.ready())
     }
 
     fn enter(&mut self, to_submit: u32, min: u32, timeout: Option<Duration>) -> i32 {
@@ -3312,6 +3386,7 @@ impl Ring {
             let kind = match s.want {
                 WANT_RECV => K_RECV,
                 WANT_POLL => K_POLL,
+                WANT_TRAIN => K_TRAIN,
                 _ => K_RECVMSG,
             };
             self.tx.push_sqe(Sqe {
@@ -3373,8 +3448,12 @@ impl Ring {
                 return Ok(false);
             }
             self.rx.rearm.pop();
-            if s.want == WANT_POLL {
-                self.push_watch(idx, s.gen);
+            if s.want == WANT_POLL || s.want == WANT_TRAIN {
+                if s.want == WANT_POLL {
+                    self.push_watch(idx, s.gen);
+                } else {
+                    self.push_train_recv(idx, s.gen);
+                }
                 self.rx.socks[idx].arm = ARM_ARMED;
                 self.rx.multishots += 1;
                 self.arms += 1;
@@ -3433,10 +3512,11 @@ impl Ring {
         (Completions { rx: &mut self.rx }, Tx { tx: &mut self.tx })
     }
 
-    /// Completions in the queue (as of the last submit or iteration).
+    /// Completions in the queue (as of the last submit or iteration). A train
+    /// that was not taken to its end is one more.
     #[inline]
     pub fn ready(&self) -> usize {
-        self.rx.cq_tail.wrapping_sub(self.rx.cq_head) as usize
+        self.rx.cq_tail.wrapping_sub(self.rx.cq_head) as usize + self.rx.train_begun() as usize
     }
 
     /// True when the kernel has work that only an `io_uring_enter` will
@@ -3617,7 +3697,7 @@ impl Ring {
             let sqe = unsafe { &*self.tx.sqes.add((pos & self.tx.sq_mask) as usize) };
             if matches!(
                 sqe.user_data >> 56,
-                K_RECV | K_RECVMSG | K_WAKE | K_POLL | K_ALARM
+                K_RECV | K_RECVMSG | K_TRAIN | K_WAKE | K_POLL | K_ALARM
             ) {
                 self.rx.multishots = self.rx.multishots.saturating_sub(1);
             }
@@ -3720,6 +3800,7 @@ impl Ring {
         self.rx.refresh_tail();
         self.rx.cq_head = self.rx.cq_tail;
         self.rx.held = NO_BUF;
+        self.rx.trains = None;
         self.shut = true;
         self.live = false;
         Ok(())
@@ -3785,6 +3866,9 @@ impl Drop for Ring {
             .flatten()
             {
                 m.leak();
+            }
+            if let Some(t) = self.rx.trains.take() {
+                t.leak();
             }
             std::mem::forget(std::mem::replace(
                 &mut self.recvmsg_hdr,
@@ -3925,6 +4009,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The same where messages lie one behind the other and can be trains: the
+    /// id read ahead is that of a message's first datagram, also after some
+    /// of the queue has been taken.
+    #[test]
+    fn ids_read_ahead_are_those_of_the_trains() {
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ring = Ring::new(&Config::default()).unwrap();
+        let id = ring.register_socket(&sock, 0).unwrap();
+        if !ring.arm_recv_trains(id, &sock).unwrap() {
+            eprintln!("SKIP: no trains on this kernel");
+            return;
+        }
+        ring.submit().unwrap();
+        // (length of a datagram, datagrams)
+        let sent = [(100, 1), (1200, 5), (7, 1), (40, 60), (1200, 1), (8, 2), (900, 40)];
+        for (i, &(len, n)) in sent.iter().enumerate() {
+            let seg: libc::c_int = len as _;
+            // SAFETY: plain setsockopt with a live int.
+            let rc = unsafe {
+                libc::setsockopt(peer.as_raw_fd(), sys::SOL_UDP, 103, (&raw const seg).cast(), 4)
+            };
+            assert_eq!(rc, 0);
+            let d: Vec<u8> = (0..len * n).map(|b| (b * 7 + i * 31 + 1) as u8).collect();
+            peer.send_to(&d, sock.local_addr().unwrap()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = 0;
+        while seen < sent.len() {
+            assert!(Instant::now() < deadline, "{seen} messages");
+            ring.submit_and_wait(1, Some(Duration::from_millis(20))).unwrap();
+            let mut cq = ring.completions();
+            let n = cq.waiting();
+            let ahead: Vec<_> = (0..n).map(|k| cq.conn_id(k).unwrap()).collect();
+            for (k, want) in ahead.into_iter().enumerate() {
+                assert_eq!(cq.conn_id(0), Some(want), "message {k} of {n}");
+                let (len, count) = sent[seen];
+                for i in 0..count {
+                    let Some(Event::Recv { data, .. }) = cq.next() else {
+                        panic!("message {seen}, datagram {i}");
+                    };
+                    assert_eq!(data.len(), len);
+                    if i == 0 {
+                        let id = data.get(4..8);
+                        let id = id.map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
+                        assert_eq!(want, id, "message {seen}");
+                    }
+                }
+                seen += 1;
+            }
+        }
+        assert_eq!(ring.trains().0, 4);
     }
 
     #[test]
