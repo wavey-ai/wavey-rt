@@ -378,9 +378,11 @@ impl RxState {
             flags,
         } = cqe;
         let idx = ((user_data >> 32) & 0xffff) as usize;
-        let (Some(t), Some(s)) = (self.trains.as_mut(), self.socks.get(idx)) else {
+        let (Some(t), Some(s)) = (self.trains.as_mut(), self.socks.get_mut(idx)) else {
             return Arrived::Nothing;
         };
+        s.fed |= flags & sys::CQE_F_BUFFER != 0;
+        let s = *s;
         let known = s.gen as u8 == (user_data >> 48) as u8;
         let sock = SockId::new(idx, s.gen);
         let token = s.token;
@@ -495,8 +497,11 @@ impl Ring {
     /// [`Config::recv_buffers`], made by the first call. The kernel puts
     /// messages into them one behind the other, and memory becomes resident
     /// as it is used; before Linux 7.1 each message takes a buffer of 64 KiB.
-    /// When a caller does not keep up they run out, and what arrives waits in
-    /// the sockets; sockets armed in the other ways are not affected.
+    ///
+    /// When a caller does not keep up the buffers run out, and what arrives
+    /// waits in the sockets. Those that have more waiting than the buffers
+    /// hold then take turns; sockets armed in the other ways have buffers of
+    /// their own and are not affected.
     ///
     /// `socket` is the one that was registered as `sock` (a ring with
     /// [`Config::fixed_files`] has no descriptor of its own to set the option

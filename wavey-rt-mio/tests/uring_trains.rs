@@ -373,6 +373,86 @@ fn a_slow_caller_loses_nothing_and_stops_nobody_else() {
     }
 }
 
+/// Sockets that always have more waiting than all buffers hold take turns, and
+/// one that gets a datagram now and then does not wait behind them for ever.
+#[test]
+fn sockets_with_too_much_to_take_take_turns() {
+    const FLOODED: usize = 5;
+    const QUIET: usize = 2;
+    let few = Config {
+        recv_buffers: 16,
+        ..Config::default()
+    };
+    // Trains in each shape of the buffers, and the ring's ordinary receive.
+    for shape in SHAPES.map(Some).into_iter().chain([None]) {
+        let Some(mut ring) = ring_with(&few) else {
+            return;
+        };
+        if let Some((count, bytes)) = shape {
+            ring.set_train_buffers(count, bytes);
+        }
+        let socks: Vec<_> = (0..=FLOODED).map(|_| udp()).collect();
+        let from = udp();
+        let one = vec![7; 61_600];
+        let train = |to: &UdpSocket| {
+            from.send_to(&one, to.local_addr().unwrap()).unwrap();
+        };
+        set(&from, libc::SOL_UDP, UDP_SEGMENT, 1400);
+        for (i, s) in socks.iter().enumerate() {
+            let id = ring.register_socket(s, i as u64).unwrap();
+            if shape.is_some() {
+                assert!(ring.arm_recv_trains(id, s).unwrap());
+            } else {
+                ring.arm_recv_from(id).unwrap();
+            }
+            // More than the largest of these pools.
+            (0..12 * usize::from(i != QUIET)).for_each(|_| train(s));
+        }
+        let caller = udp();
+        // Datagrams taken and not yet replaced, and the turn since when a
+        // socket has waited for its next.
+        let mut owed = [0; FLOODED + 1];
+        let mut since = [0; FLOODED + 1];
+        let mut called = false;
+        for turn in 1..=300 {
+            if !called {
+                let to = socks[QUIET].local_addr().unwrap();
+                caller.send_to(&[1; 9], to).unwrap();
+                since[QUIET] = turn;
+                called = true;
+            }
+            ring.submit_and_wait(0, None).unwrap();
+            let mut cq = ring.completions();
+            while let Some(ev) = cq.next() {
+                let Event::Recv { token, data, .. } = ev else {
+                    panic!("{ev:?}")
+                };
+                let i = token as usize;
+                assert_eq!(data.len(), if i == QUIET { 9 } else { 1400 });
+                owed[i] += 1;
+                since[i] = turn;
+                called &= i != QUIET;
+            }
+            for i in 0..=FLOODED {
+                if i != QUIET {
+                    while owed[i] >= 44 {
+                        train(&socks[i]);
+                        owed[i] -= 44;
+                    }
+                } else if !called {
+                    continue;
+                }
+                assert!(
+                    turn - since[i] <= 2 * FLOODED,
+                    "{shape:?}: socket {i} waits since turn {} of {turn}, all: {since:?}",
+                    since[i],
+                );
+            }
+        }
+        assert!(ring.stats().enobufs > 100, "{:?}", ring.stats());
+    }
+}
+
 /// Sockets leave with trains half taken and with trains that nobody has
 /// looked at: all buffers come back, and nobody sees another's datagrams.
 #[test]

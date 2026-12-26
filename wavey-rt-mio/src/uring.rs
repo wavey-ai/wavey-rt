@@ -1319,6 +1319,8 @@ struct RxSock {
     state: u8,
     want: u8,
     arm: u8,
+    /// The receive has brought something since it was armed.
+    fed: bool,
 }
 
 struct RxState {
@@ -1345,7 +1347,8 @@ struct RxState {
     /// For sockets that receive trains.
     trains: Option<Box<trains::Trains>>,
     socks: Box<[RxSock]>,
-    /// Sockets whose multishot receive must be (re-)armed.
+    /// Sockets whose multishot receive must be (re-)armed, in the order in
+    /// which it ended (see [`Ring::queue_receives`]).
     rearm: Vec<u16>,
     /// Destinations of the refused trains in the queue, oldest first (one
     /// per `K_GSO_RESENT` completion flagged `RESENT_HAS_ADDR`).
@@ -1690,14 +1693,16 @@ impl Completions<'_> {
             let idx = ((user_data >> 32) & 0xffff) as usize;
             match kind {
                 K_RECV | K_RECVMSG => {
-                    let Some(s) = rx.socks.get(idx).copied() else {
+                    let Some(s) = rx.socks.get_mut(idx) else {
                         continue;
                     };
                     let bid = if flags & sys::CQE_F_BUFFER != 0 {
+                        s.fed = true;
                         flags >> sys::CQE_BUFFER_SHIFT
                     } else {
                         NO_BUF
                     };
+                    let s = *s;
                     let stale = s.gen as u8 != gen;
                     let mut rearmed = false;
                     if flags & sys::CQE_F_MORE == 0 && !stale {
@@ -2346,6 +2351,7 @@ impl Ring {
                     state: RX_FREE,
                     want: WANT_NONE,
                     arm: ARM_IDLE,
+                    fed: false,
                 };
                 max_socks
             ]
@@ -2542,6 +2548,7 @@ impl Ring {
             state: RX_ACTIVE,
             want: WANT_NONE,
             arm: ARM_IDLE,
+            fed: false,
         };
         Ok(SockId::new(idx, gen))
     }
@@ -2679,6 +2686,7 @@ impl Ring {
                 state: RX_FREE,
                 want: WANT_NONE,
                 arm: ARM_IDLE,
+                fed: false,
             };
             self.tx.socks[idx] = TxSock::new(-1, gen, 0);
             self.free_socks.push(idx as u16);
@@ -3477,63 +3485,88 @@ impl Ring {
             }
             self.push_alarm(timer);
         }
-        while let Some(&idx) = self.rx.rearm.last() {
-            let idx = idx as usize;
-            let s = self.rx.socks[idx];
-            if s.state != RX_ACTIVE || s.arm != ARM_LISTED || s.want == WANT_NONE {
-                self.rx.rearm.pop();
-                continue;
-            }
-            if self.tx.sq_free() == 0 {
-                return Ok(false);
-            }
-            self.rx.rearm.pop();
-            if s.want == WANT_POLL || s.want == WANT_TRAIN {
-                if s.want == WANT_POLL {
-                    self.push_watch(idx, s.gen);
-                } else {
-                    self.push_train_recv(idx, s.gen);
+        Ok(self.queue_receives())
+    }
+
+    /// Arms the listed receives again; false when it ran out of SQ entries.
+    ///
+    /// When the buffers have run out, all of these receives ended for want of
+    /// one, and the first few to be armed take what has come back since: one
+    /// socket with enough waiting takes all of it. So those that got nothing
+    /// the last time come first, the one that has waited longest at their
+    /// head, and those that got something behind them. Sockets that always
+    /// have more then take turns, and none waits for more than a turn of each
+    /// of the others.
+    fn queue_receives(&mut self) -> bool {
+        for fed in [false, true] {
+            for k in 0..self.rx.rearm.len() {
+                let idx = self.rx.rearm[k] as usize;
+                let s = self.rx.socks[idx];
+                if s.state != RX_ACTIVE || s.arm != ARM_LISTED || s.want == WANT_NONE {
+                    continue;
                 }
-                self.rx.socks[idx].arm = ARM_ARMED;
+                if s.fed != fed {
+                    continue;
+                }
+                if self.tx.sq_free() == 0 {
+                    // The rest at the next call, in this order.
+                    let socks = &self.rx.socks;
+                    self.rx
+                        .rearm
+                        .retain(|&idx| socks[idx as usize].arm == ARM_LISTED);
+                    return false;
+                }
+                self.push_receive(idx, s);
+                let s = &mut self.rx.socks[idx];
+                (s.arm, s.fed) = (ARM_ARMED, false);
                 self.rx.multishots += 1;
                 self.arms += 1;
-                continue;
             }
-            // RECV: `MSG_TRUNC` asks for the datagram's real length as the
-            // result, which is how a cut one is told from one that fills
-            // the buffer exactly. (RECVMSG reports `MSG_TRUNC` by itself.)
-            let (opcode, kind, addr, len, msg_flags) = if s.want == WANT_RECV {
-                (sys::OP_RECV, K_RECV, 0, 0, libc::MSG_TRUNC as u32)
-            } else {
-                (
-                    sys::OP_RECVMSG,
-                    K_RECVMSG,
-                    ptr::from_ref(&*self.recvmsg_hdr) as u64,
-                    1,
-                    0,
-                )
-            };
-            self.tx.push_sqe(Sqe {
-                opcode,
-                flags: self.tx.file_flag | sys::IOSQE_BUFFER_SELECT,
-                ioprio: sys::RECV_MULTISHOT,
-                fd: self.tx.socks[idx].fd,
-                off: 0,
-                addr,
-                len,
-                op_flags: msg_flags,
-                user_data: ud(kind, idx, s.gen, 0),
-                buf_group: BGID,
-                personality: 0,
-                addr_len: 0,
-                addr3: 0,
-                pad2: 0,
-            });
-            self.rx.socks[idx].arm = ARM_ARMED;
-            self.rx.multishots += 1;
-            self.arms += 1;
         }
-        Ok(true)
+        self.rx.rearm.clear();
+        true
+    }
+
+    /// Queues the receive (or watch) of socket `idx`; there is room.
+    fn push_receive(&mut self, idx: usize, s: RxSock) {
+        if s.want == WANT_POLL || s.want == WANT_TRAIN {
+            if s.want == WANT_POLL {
+                self.push_watch(idx, s.gen);
+            } else {
+                self.push_train_recv(idx, s.gen);
+            }
+            return;
+        }
+        // RECV: `MSG_TRUNC` asks for the datagram's real length as the
+        // result, which is how a cut one is told from one that fills
+        // the buffer exactly. (RECVMSG reports `MSG_TRUNC` by itself.)
+        let (opcode, kind, addr, len, msg_flags) = if s.want == WANT_RECV {
+            (sys::OP_RECV, K_RECV, 0, 0, libc::MSG_TRUNC as u32)
+        } else {
+            (
+                sys::OP_RECVMSG,
+                K_RECVMSG,
+                ptr::from_ref(&*self.recvmsg_hdr) as u64,
+                1,
+                0,
+            )
+        };
+        self.tx.push_sqe(Sqe {
+            opcode,
+            flags: self.tx.file_flag | sys::IOSQE_BUFFER_SELECT,
+            ioprio: sys::RECV_MULTISHOT,
+            fd: self.tx.socks[idx].fd,
+            off: 0,
+            addr,
+            len,
+            op_flags: msg_flags,
+            user_data: ud(kind, idx, s.gen, 0),
+            buf_group: BGID,
+            personality: 0,
+            addr_len: 0,
+            addr3: 0,
+            pad2: 0,
+        });
     }
 
     // ---- completions ------------------------------------------------------
