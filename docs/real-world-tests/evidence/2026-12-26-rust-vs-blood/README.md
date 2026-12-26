@@ -40,7 +40,7 @@ Mean change over the cases, 95% interval in brackets. Negative means that the fi
 | Rust with `epoll` against Rust of 23 December | −34.5% (−35.6 to −33.5) | −20.1% (−23.6 to −16.3) |
 | Rust with `epoll` against Blood with `io_uring` | −20.4% (−21.6 to −19.2) | −20.6% (−23.8 to −17.2) |
 | Rust with `epoll` against Blood with its pool | −31.3% (−32.4 to −30.2) | not run |
-| Rust with `io_uring`, default settings, against Blood with `io_uring` | +1.4% (+0.2 to +2.7) | −12.3% (−15.6 to −8.8) |
+| Rust with `io_uring` against Blood with `io_uring` (fan-out: each viewer's packets sent at once, `--uring-batch-kb 0`) | +1.4% (+0.2 to +2.7) | −12.3% (−15.6 to −8.8) |
 | Rust with `io_uring` and batches of 256 kB against Blood with `io_uring` | −33.1% (−34.0 to −32.1) | not run |
 
 | p99 of the delay | Fan-out (9 cases) | Point to point (12 cases) |
@@ -89,8 +89,10 @@ not from what we did in between. Those changes were mostly meant for the library
 - **Point to point, slowest 1%.** On 25 December ours came 19% later than those of the Rust of 23 December. Now
   they come 39% sooner. The two fixes for late packets and the corrected way of losing packets both have a part in
   that; the run cannot tell how much.
-- **Our `io_uring` server with its default settings.** It used 12% more CPU than Blood's, now 1.4%. (Our default is
-  `epoll`.)
+- **Our `io_uring` server that sends each viewer's packets at once.** It used 12% more CPU than Blood's, now 1.4%.
+  (Our default is `epoll`. This page first called these the default settings of the `io_uring` server. They were
+  asked for, in both runs; its defaults held back single packets of up to 8 kB in all. Since then it holds
+  256 kB, as in the last line of the first table.)
 - **Our own loop against tokio.** The same server used 4% less CPU waiting on tokio. Now it uses 4.6% less
   waiting on our loop (3.2 to 6.1).
 - **`s1_loss5`, frames in time.** Ours 98.2%, Blood's 99.0%. On 25 December it was the other way round, 99.0%

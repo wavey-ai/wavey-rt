@@ -1670,6 +1670,8 @@ const DEFAULT_SHARD_MODE: &str = "split";
 /// 48 kB they saved server-uring 13% to 15%, but came later: 0.06 +- 0.04 ms
 /// for 512 viewers of 4 Mbit/s, 0.17 +- 0.11 ms for 1,280 of 3 Mbit/s, at the
 /// median. An option where CPU matters more than a tenth of a millisecond.
+/// (Larger labs did not confirm that they come later, so server-uring holds
+/// them now: `fanout/ring_hold.rs`.)
 ///
 /// Other platforms are not measured and hold nothing.
 const DEFAULT_HOLD: Hold =
@@ -2683,12 +2685,11 @@ fn make_rings(o: &ServerOpts, shard_viewers: &[Vec<ViewerSpec>]) -> Result<Vec<(
 /// pays an `epoll_pwait2` and a `recvmmsg` per ready socket, a turn that
 /// only has feedback to take costs that one call. Trains are built in the
 /// ring's send arena (no copy) and submitted by the rule `shard_mio` sends
-/// by ([`DEFAULT_HOLD`]; one shard alone holds more, see
-/// `fanout/ring_hold.rs`), but not at the end of every step, which would cost
-/// a call each time: what the answers and the batches leave queued waits for
-/// the trains of the viewers with feedback, within the same limits. Before
-/// the timer sweep it is submitted; what is queued when the turn ends leaves
-/// with the wait.
+/// by, with larger limits (`fanout/ring_hold.rs`), but not at the end of every
+/// step, which would cost a call each time: what the answers and the batches
+/// leave queued waits for the trains of the viewers with feedback, within the
+/// same limits. Before the timer sweep it is submitted; what is queued when
+/// the turn ends leaves with the wait.
 ///
 /// Two socket models (`--uring-sock`). `shared`, the default, uses one
 /// unconnected socket per shard, names the viewer in every send and finds
@@ -4690,7 +4691,7 @@ pub(crate) mod tests {
     #[test]
     fn server_uring_that_holds_trains_enters_the_ring_once_per_turn() {
         let lab = Lab { viewers: 16, shards: 2, ..Lab::default() };
-        for hold in ["--hold-trains 64 --hold-kb 256 --hold-pkts 64", "--uring-batch-kb 256"] {
+        for hold in ["", "--hold-trains 64 --hold-kb 256 --hold-pkts 64", "--uring-batch-kb 256"] {
             let out = run_lab(&lab, run_server_uring, hold);
             assert_delivered(&out, &lab);
             if uring_datapath() == "io_uring" {
@@ -4699,6 +4700,10 @@ pub(crate) mod tests {
                 let (enters, turns, mid) = (jnum(&out.server, "ring_enters"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
                 let sweeps = ((lab.secs + 2) * 1_000_000 / SWEEP_US * lab.shards as u64) as f64;
                 assert!(mid <= sweeps, "{mid} submits within turns, {sweeps} sweeps: {}", out.server);
+                // Two or three datagrams a viewer and frame: each would leave
+                // by itself if only single ones were held.
+                let trains = lab.fps * lab.secs * lab.viewers as u64;
+                assert!(mid < trains as f64 / 2.0, "{mid} submits within turns, {trains} trains: {}", out.server);
                 assert!(enters <= turns + mid + 2.0 * lab.shards as f64, "{enters} enters in {turns} turns: {}", out.server);
                 // What a turn holds for its wait leaves in one call before it.
                 let calls = jnum(&out.server, "syscalls");

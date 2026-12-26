@@ -1,5 +1,7 @@
 use super::*;
 use crate::{EngineConfig, IoBackend};
+#[cfg(target_os = "linux")]
+use crate::Poll;
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
@@ -25,7 +27,10 @@ impl Side {
             io,
             ..EngineConfig::default()
         };
-        let mut eng = Engine::open("127.0.0.1:0".parse().unwrap(), &cfg).unwrap();
+        Self::told(Engine::open("127.0.0.1:0".parse().unwrap(), &cfg).unwrap())
+    }
+
+    fn told(mut eng: Engine) -> Self {
         eng.set_arrivals_among_reports(Some(true));
         Self {
             eng,
@@ -73,11 +78,14 @@ impl Side {
     }
 
     fn with(sessions: usize, io: IoBackend) -> Self {
-        let mut side = Self::new(io);
-        side.add(sessions, DeliveryMode::Immediate, 40_000);
-        side.all_receive();
-        assert_eq!(side.take(T0), sessions);
-        side
+        Self::new(io).with_reports(sessions)
+    }
+
+    fn with_reports(mut self, sessions: usize) -> Self {
+        self.add(sessions, DeliveryMode::Immediate, 40_000);
+        self.all_receive();
+        assert_eq!(self.take(T0), sessions);
+        self
     }
 
     /// A packet of session `k`, sent at `us`.
@@ -202,13 +210,27 @@ fn by_default_nothing_is_left() {
 /// being told, and not once one of them has gone: also in the middle of a round.
 #[test]
 fn by_itself_from_many_sessions_on() {
+    by_itself_on(IoBackend::Epoll);
+}
+
+/// The same on a ring.
+#[cfg(target_os = "linux")]
+#[test]
+fn by_itself_from_many_sessions_on_a_ring() {
+    match crate::uring::probe() {
+        Ok(_) => by_itself_on(IoBackend::Uring),
+        Err(e) => eprintln!("SKIP: {e}"),
+    }
+}
+
+fn by_itself_on(io: IoBackend) {
     let mut now = T0 + REPORT_US;
-    let mut side = Side::with(BY_ITSELF - 1, IoBackend::Epoll);
+    let mut side = Side::with(BY_ITSELF - 1, io);
     side.decides_itself();
     side.pass_and_arrival(now);
     assert_eq!(side.waiting(now), 0, "one too few");
 
-    let mut side = Side::with(BY_ITSELF, IoBackend::Epoll);
+    let mut side = Side::with(BY_ITSELF, io);
     side.decides_itself();
     let left = BY_ITSELF - side.eng.portion();
     side.pass_and_arrival(now);
@@ -346,11 +368,53 @@ fn media_to_send_is_not_put_off() {
     assert_eq!(side.waiting(us), 0);
 }
 
-/// What arrives at a ring need not show in the socket: such an engine makes
-/// all its reports in one pass.
+/// The engines on io_uring: one that waits in its ring, which watches the
+/// socket, and one in a caller's poll, whose ring receives.
+#[cfg(target_os = "linux")]
+fn on_rings(mut test: impl FnMut(Side)) {
+    if let Err(e) = crate::uring::probe() {
+        eprintln!("SKIP: {e}");
+        return;
+    }
+    test(Side::reporting(IoBackend::Uring));
+    let poll = Poll::new().unwrap();
+    let cfg = EngineConfig {
+        io: IoBackend::Uring,
+        ..EngineConfig::default()
+    };
+    let at = "127.0.0.1:0".parse().unwrap();
+    let eng = Engine::bind_with(&poll, 0usize, at, &cfg).unwrap();
+    test(Side::told(eng).with_reports(MANY));
+}
+
+/// What `a_datagram_waits_for_one_portion` says of the poller, on a ring.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_ring_leaves_nothing() {
+fn a_datagram_waits_for_one_portion_on_a_ring() {
+    on_rings(|mut side| {
+        let now = T0 + REPORT_US;
+        let mut left = MANY;
+        while left > PORTION {
+            side.pass_and_arrival(now);
+            left -= PORTION;
+            assert_eq!(side.waiting(now), left);
+            assert_eq!((side.take(now), side.wait(now)), (0, Some(Duration::ZERO)));
+            side.pass(now);
+            assert_eq!((side.take(now), side.waiting(now)), (1, left));
+            assert_eq!(side.wait(now), Some(Duration::ZERO));
+        }
+        side.pass(now);
+        assert_eq!(side.waiting(now), 0);
+        assert_eq!(side.waiting(now + REPORT_US), MANY);
+    });
+}
+
+/// A turn on a ring makes a pass before it reads. After one that has left
+/// reports that pass makes none, however late they are: the turn returns with
+/// what they were left for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_turn_on_a_ring_reads_before_it_goes_on_with_the_reports() {
     if let Err(e) = crate::uring::probe() {
         eprintln!("SKIP: {e}");
         return;
@@ -358,14 +422,70 @@ fn a_ring_leaves_nothing() {
     let mut side = Side::reporting(IoBackend::Uring);
     let now = T0 + REPORT_US;
     side.pass_and_arrival(now);
-    assert_eq!(side.waiting(now), 0);
+    side.eng.run_pass(now + PUT_OFF_US + 1).unwrap();
+    assert_eq!(side.waiting(now), MANY - PORTION, "not read yet");
+    let before = side.eng.io_stats().send_packets;
+    // (The first portion of them left with the pass above, but for the submit.)
+    side.eng.epoch = Instant::now() - Duration::from_micros(now);
+    let start = side.at(now);
+    let turn = side.eng.turn(start, None).unwrap();
+    let late = start.elapsed() > Duration::from_micros(PUT_OFF_US);
+    let made = side.eng.io_stats().send_packets - before;
+    assert_eq!(turn.datagrams, 1);
+    assert!(made == PORTION as u64 || late, "{made} reports");
+}
+
+/// What a look at a ring goes by: nothing while the kernel has not marked it,
+/// the socket if it has (the mark outlives a read), and what a submit in the
+/// middle of the pass has taken in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_look_at_a_ring() {
+    on_rings(|mut side| {
+        let now = T0 + REPORT_US;
+        let watches = side.eng.ring.as_ref().unwrap().watches;
+        assert_eq!(side.eng.first_portion(), PORTION);
+        assert_eq!(side.eng.ring_look(), Some(false));
+        side.arrives(now);
+        assert_eq!(side.eng.ring_look(), None);
+        assert!(side.eng.something_arrived());
+        if watches {
+            side.eng.rx_ready = true;
+            side.eng.read_socket(now).unwrap();
+            assert_eq!(side.eng.ring_look(), None, "the mark is still there");
+            assert!(!side.eng.something_arrived());
+            side.arrives(now);
+        }
+        // As the submit of a full batch does it.
+        side.eng.ring_enter(now, Some(Duration::ZERO)).unwrap();
+        side.eng.ring_harvest(now, &mut None);
+        assert!(side.eng.something_arrived());
+        assert_eq!(side.eng.next_portion(now, PORTION), None);
+        side.pass(now);
+        assert_eq!(side.eng.first_portion(), PORTION);
+        assert_eq!(side.eng.ring_look(), Some(false));
+    });
 }
 
 /// Media whose playout time has come is handed over although the pass has left
 /// its session to the next one.
 #[test]
 fn media_of_those_that_were_left_is_found() {
-    let mut side = Side::new(IoBackend::Epoll);
+    media_is_found(IoBackend::Epoll, |_, _| ());
+}
+
+/// The same on a ring, after the pass that comes before the read.
+#[cfg(target_os = "linux")]
+#[test]
+fn media_of_those_that_were_left_twice_is_found() {
+    match crate::uring::probe() {
+        Ok(_) => media_is_found(IoBackend::Uring, |side, now| side.eng.run_pass(now).unwrap()),
+        Err(e) => eprintln!("SKIP: {e}"),
+    }
+}
+
+fn media_is_found(io: IoBackend, before_the_read: impl Fn(&mut Side, u64)) {
+    let mut side = Side::new(io);
     side.add(PORTION, DeliveryMode::Immediate, 40_000);
     const HOLD: usize = 5;
     side.add(HOLD, DeliveryMode::Tsbpd, REPORT_US + 300);
@@ -373,6 +493,7 @@ fn media_of_those_that_were_left_is_found() {
     assert_eq!(side.take(T0), PORTION);
     let now = T0 + REPORT_US + PUT_OFF_US;
     side.pass_and_arrival(now);
+    before_the_read(&mut side, now);
     assert_eq!(side.waiting(now), HOLD, "they come after the portion");
     assert_eq!(side.take(now), HOLD);
     // The pass that reads, and the one that goes on.

@@ -39,8 +39,13 @@ mod watch_tests;
 /// Datagrams staged before they are submitted in the middle of a pass:
 /// the epoll backend's send batch. A larger figure saves enters in a pass
 /// that serves many sessions, and makes the first of them wait for the
-/// rest to be sealed (measured at 64 sessions with 256 KiB staged per
-/// submit: about 40 microseconds on the median frame).
+/// rest to be sealed. Measured on Zen 5 with a frame of 8 datagrams for
+/// every session at one instant (`Engine::open`, loopback, 12 pairs of
+/// runs): 256 kB took 7 to 13% less CPU time from 64 sessions on and
+/// brought the p99 forward, but with 16 the median came 15 microseconds
+/// later (12 to 24). 64 kB took 17 to 19% more from 64 on. With large
+/// batches only behind the third of a pass, 64 sessions took 9% less and
+/// their median came 23 microseconds later (8 to 36; 24 pairs).
 const STAGE_DATAGRAMS: usize = batch::BATCH;
 /// Bytes of datagrams staged between two submits (more than
 /// `STAGE_DATAGRAMS` full ones, for what a full socket leaves behind).
@@ -593,6 +598,8 @@ pub(crate) struct RingIo {
     pub enters: u64,
     /// Datagrams received through the ring so far.
     pub datagrams: u64,
+    /// The same when the pass began ([`Engine::ring_first_look`]).
+    before_pass: u64,
     /// The ring watches the socket and the engine reads it; else the ring
     /// receives. (See the module docs.)
     pub watches: bool,
@@ -654,6 +661,7 @@ impl RingIo {
             woken: false,
             enters: 0,
             datagrams: 0,
+            before_pass: 0,
             watches: own_wait,
             trains,
             yielded: false,
@@ -827,7 +835,7 @@ impl Engine {
     /// the kernel holds nothing): submits what is staged and waits.
     /// `wait`: `Some(0)` does not wait, `None` waits without limit. What is
     /// kept for a full socket stays (`ring_send_in_order` offers it).
-    fn ring_enter(&mut self, now_us: u64, wait: Option<Duration>) -> io::Result<()> {
+    pub(crate) fn ring_enter(&mut self, now_us: u64, wait: Option<Duration>) -> io::Result<()> {
         let most = if self.blocked { 0 } else { usize::MAX };
         self.ring_push_enter(now_us, most, wait)
     }
@@ -933,7 +941,7 @@ impl Engine {
 
     /// Handles every completion the ring holds: datagrams, failed sends,
     /// wakes. Returns the number of datagrams.
-    fn ring_harvest(&mut self, now_us: u64, failed: &mut Option<io::Error>) -> usize {
+    pub(crate) fn ring_harvest(&mut self, now_us: u64, failed: &mut Option<io::Error>) -> usize {
         // Out of `self` while datagram handlers borrow the engine. Nothing
         // they call sends (output is staged by the pass that follows).
         let Some(mut io) = self.ring.take() else {
@@ -1037,6 +1045,7 @@ impl Engine {
             }
             return Ok((self.ring_read() - read0) as usize);
         }
+        self.unread = false;
         if last == 0 || !io.yielded {
             return Ok(0);
         }
@@ -1105,6 +1114,31 @@ impl Engine {
             self.send_error.get_or_insert(e);
         }
         Ok(())
+    }
+
+    /// A pass begins that looks for arrivals among its reports.
+    pub(crate) fn ring_first_look(&mut self) {
+        if let Some(io) = self.ring.as_mut() {
+            io.before_pass = io.datagrams;
+        }
+    }
+
+    /// Whether something has arrived since then, as far as the ring shows it
+    /// without a system call. `None`: ask the socket (always, without a ring).
+    ///
+    /// The kernel marks the ring when its watch or its receive has something
+    /// to do, and does it at the next enter; until then the datagram lies in
+    /// the socket. No mark: nothing came. A mark can be older than the last
+    /// read, or for a wake. (Without `DEFER_TASKRUN` any system call can have
+    /// received the datagram: then its completion is there.)
+    pub(crate) fn ring_look(&mut self) -> Option<bool> {
+        let io = self.ring.as_mut()?;
+        // Taken in by a submit in the middle of the pass, or about to be.
+        if io.datagrams != io.before_pass || io.ring.0.completions().waiting() != 0 {
+            return Some(true);
+        }
+        let marked = io.ring.0.kernel_has_work() || (io.watches && self.rx_ready);
+        (!marked).then_some(false)
     }
 
     fn ring_watches(&self) -> bool {
