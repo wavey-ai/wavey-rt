@@ -3855,7 +3855,15 @@ impl Session {
             }
         }
 
-        let deadline = self.playout.delivery_time_us(ref_ts32);
+        // (The timestamp is the peer's word. One from the future does not keep the
+        // gap open, and this side asking, for longer than a second more.)
+        let latest = now_us
+            .saturating_add(self.latency_us())
+            .saturating_add(1_000_000);
+        let deadline = self
+            .playout
+            .delivery_time_us(ref_ts32)
+            .min(i64::try_from(latest).unwrap_or(i64::MAX));
         // When proactive sliding-window FEC is actively arriving, hold the
         // initial NAK for a brief grace window so in-band repair symbols can
         // heal the hole at 0 RTT without sending a premature NAK!

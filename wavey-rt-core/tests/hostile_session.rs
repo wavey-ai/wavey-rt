@@ -490,6 +490,51 @@ fn a_feedback_gets_a_packet_twice_at_most() {
     }
 }
 
+/// A gap in front of a packet that says it is from the future is asked for as long
+/// as one in front of any other, and a second more. Its time to play may be half an
+/// hour away.
+#[test]
+fn a_gap_before_a_packet_from_the_future_is_given_up() {
+    let run = |ahead_us: u32, mode| {
+        let (mut rx, k) = session(SessionConfig {
+            delivery_mode: mode,
+            ..SessionConfig::default()
+        });
+        rx.seed_rtt_us(10_000);
+        let mut t = 1_000_000;
+        for seq in 0..100 {
+            t += 1_000;
+            rx.on_datagram(t, &mut source(seq, t as u32, &[1; 100], &k));
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+        }
+        for n in 0..256 {
+            let ts = (t as u32).wrapping_add(ahead_us);
+            rx.on_datagram(t, &mut source(101 + 2 * n, ts, &[], &k));
+        }
+        let (start, end) = (t, t + 60_000_000);
+        let (mut reports, mut last) = (0, start);
+        while t < end {
+            rx.on_timer(t);
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+            // (Those that name nothing go on while a packet waits for its time.)
+            let names = |d: &Vec<u8>| CommonHeader::decode(d).unwrap().payload_len > 28;
+            let n = sent(&mut rx, t).iter().filter(|d| names(d)).count();
+            if n != 0 {
+                (reports, last) = (reports + n, t);
+            }
+            t = rx.next_timeout_us(t).unwrap_or(end).max(t + 1);
+        }
+        (reports, last - start)
+    };
+    for mode in [DeliveryMode::Tsbpd, DeliveryMode::Immediate] {
+        for ahead_us in [0, 1_000_000, 60_000_000, 2_100_000_000] {
+            let (reports, us) = run(ahead_us, mode);
+            println!("{mode:?}, {ahead_us} us ahead: {reports} reports in {} ms", us / 1_000);
+            assert!(us < 1_200_000 && reports < 1_500, "{ahead_us}: {reports} in {us} us");
+        }
+    }
+}
+
 /// Repairs whose packets are acknowledged before they leave come to nothing,
 /// all of them in one call: the session does not ask to be served again for
 /// each.
