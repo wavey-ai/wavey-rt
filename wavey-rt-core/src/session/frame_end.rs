@@ -33,6 +33,15 @@ const QUIET_MAX_US: u64 = 8_000;
 /// How long a packet missing in the middle of a frame may wait for the end of
 /// it (µs). (Silence before that ends the wait: `TAIL_GRACE_US`.)
 const FRAME_WAIT_US: u64 = 25_000;
+/// The most packets a repair covers if `fec_window` is smaller. A receiver
+/// keeps 64 packets more behind the first missing one than its own
+/// `fec_window`, and that is 32 or more in every preset.
+const TWO_FRAMES: u16 = 96;
+/// Repairs of a longer frame cover no more than `fec_window`. Such a frame has
+/// many repairs, and one over twice the packets takes a receiver more than
+/// twice the work: at 25% loss and 400 Mbit/s so much that the limits on what
+/// a peer may cost ([`SessionLimits`](super::SessionLimits)) made frames late.
+const LONG_FRAME: u16 = 512;
 
 /// Where the repairs of a frame go that are sent ahead of any request
 /// ([`SessionConfig::repair_timing`](super::SessionConfig::repair_timing)).
@@ -51,13 +60,17 @@ pub enum RepairTiming {
     Spread,
     /// Behind the last packet of the frame. As many as with `Spread`, but each
     /// one mends any loss of the frame, so that more frames are complete when
-    /// the last packet is in, instead of a round trip or a frame later. (Of a
-    /// frame of more packets than
-    /// [`fec_window`](super::SessionConfig::fec_window) this holds for the
-    /// last quarter of a window, or half of one from 25 repairs per 100
-    /// packets on; up to there the repairs leave as with `Spread`. Without
-    /// [`DeliveryMode::Immediate`] frames of more than two thirds of a window
-    /// are sent as with `Spread`.)
+    /// the last packet is in, instead of a round trip or a frame later.
+    ///
+    /// With [`DeliveryMode::Immediate`] each also covers the frame before, as
+    /// far as the receiver has not acknowledged it: up to twice
+    /// [`fec_window`](super::SessionConfig::fec_window), and no more than 96
+    /// packets if `fec_window` is smaller. (The repairs of a frame of more than
+    /// 512 packets cover `fec_window`.) Of a frame of more than two thirds of
+    /// what a repair covers, only the last quarter keeps its repairs back, or the last half
+    /// from 25 repairs per 100 packets on; up to there they leave as with
+    /// `Spread`. With playout-time delivery frames of more than two thirds of
+    /// `fec_window` are sent as with `Spread`.
     ///
     /// A receiver with `FrameEnd` and [`DeliveryMode::Immediate`] also asks
     /// for what is still missing about 1 ms after the last repair of the
@@ -71,11 +84,32 @@ impl Session {
         self.cfg.repair_timing == RepairTiming::FrameEnd
     }
 
+    /// How many packets a repair covers that is sent for a frame of `count`:
+    /// with `FrameEnd` and immediate delivery the frame and the one before it,
+    /// where that takes no more than twice `fec_window` and the frame is not
+    /// longer than `LONG_FRAME`.
+    ///
+    /// Over a round trip longer than the time between two frames nothing else
+    /// can still mend the frame before when this one comes. With `Spread` the
+    /// repairs early in a frame do that. Behind the frame a window of
+    /// `fec_window` no longer reaches back far enough. (At emission the window
+    /// loses what the receiver has acknowledged by then: on a short way, and
+    /// without loss, it covers no more for this.)
+    #[inline]
+    pub(super) fn repair_window(&self, count: u16) -> u16 {
+        let window = self.cfg.fec_window;
+        if !self.asks_at_frame_end() || count > LONG_FRAME {
+            return window;
+        }
+        let most = TWO_FRAMES.min(window.saturating_mul(2)).max(window);
+        count.saturating_mul(2).clamp(window, most)
+    }
+
     /// How many of the last packets of a frame of `count` share the repairs
-    /// behind it: all if one repair covers them. Behind a longer frame a repair
-    /// no longer covers the first packets, so every repair kept back is one
-    /// less for them. With few repairs that costs more than it gains, and only
-    /// a quarter of a window keeps them back, not half.
+    /// behind it: all up to two thirds of the window of a repair. Behind a
+    /// longer frame a repair covers less and less of what came before, so every
+    /// repair kept back is one less for that. With few repairs that costs more
+    /// than it gains, and only a quarter of a window keeps them back, not half.
     ///
     /// With playout-time delivery and no time to ask, the repairs of the next
     /// frame are the last help, if they leave early in it and their window
@@ -83,13 +117,11 @@ impl Session {
     /// lost without that as better places save, or more: none is kept back.
     #[inline]
     fn tail_len(&self, count: u16, rate_ppm: u32) -> u16 {
-        let window = self.cfg.fec_window;
-        if self.cfg.delivery_mode != DeliveryMode::Immediate
-            && u32::from(count) * 3 > u32::from(window) * 2
-        {
-            0
-        } else if count <= window {
+        let window = self.repair_window(count);
+        if u32::from(count) * 3 <= u32::from(window) * 2 {
             count
+        } else if self.cfg.delivery_mode != DeliveryMode::Immediate {
+            0
         } else if rate_ppm < 250_000 {
             window.div_ceil(4)
         } else {
@@ -138,15 +170,17 @@ impl Session {
             if self.snd_proactive_repairs.len() >= MAX_PENDING_REPAIRS {
                 break;
             }
-            self.queue_proactive_repair(now_us, last_sent_seq, prio);
+            self.queue_proactive_repair(now_us, last_sent_seq, meta, prio);
         }
     }
 
-    /// Queues a repair over the newest packets that are sent and not too old.
+    /// Queues a repair over the newest packets that are sent and not too old,
+    /// for the frame that `last_sent_seq` belongs to.
     pub(super) fn queue_proactive_repair(
         &mut self,
         now_us: u64,
         last_sent_seq: u32,
+        meta: SourceMeta,
         priority: Priority,
     ) {
         let max_age_us = if self.cfg.latency_us > 0 {
@@ -158,7 +192,9 @@ impl Session {
             u64::MAX
         };
         let avail = last_sent_seq.wrapping_sub(self.snd_first).wrapping_add(1) as usize;
-        let mut w = (self.cfg.fec_window as usize).min(avail).max(1);
+        let mut w = usize::from(self.repair_window(meta.frag_count))
+            .min(avail)
+            .max(1);
         let mut win_base = last_sent_seq.wrapping_sub((w - 1) as u32);
         // Time-bound the sliding window so proactive repairs never mix in
         // already-expired source packets (prevents window poisoning on low-rate
@@ -193,6 +229,21 @@ impl Session {
         self.repairs_at_frame_end() && self.cfg.delivery_mode == DeliveryMode::Immediate
     }
 
+    /// Whether the sender sends repairs ahead of any request, as far as this
+    /// receiver can tell: the last one is not long ago. If they come behind a
+    /// frame, it is a whole frame interval old when the next frame begins: at
+    /// 10 frames a second, 100 ms.
+    #[inline]
+    pub(super) fn expects_repairs(&self, now_us: u64) -> bool {
+        let recent_us = if self.asks_at_frame_end() {
+            250_000
+        } else {
+            100_000
+        };
+        self.last_proactive_repair_us > 0
+            && now_us.saturating_sub(self.last_proactive_repair_us) < recent_us
+    }
+
     /// The last packet of a frame of several, or a repair that covers the
     /// packets up to `end`, has been taken in. If they end the frame, only its
     /// (other) repairs are still to come: what is missing is asked for once
@@ -220,7 +271,14 @@ impl Session {
             // for lost when the repairs stop, not after `TAIL_GRACE_US`.
             self.tail_deadline_us = now_us + quiet;
         }
-        if self.has_holes() && self.holes.first_naks_at(now_us + quiet, FRAME_WAIT_US) {
+        // Without repairs on the way there is nothing to wait for: sooner than
+        // it would have asked, but not later.
+        let wait = if self.expects_repairs(now_us) {
+            FRAME_WAIT_US
+        } else {
+            0
+        };
+        if self.has_holes() && self.holes.first_naks_at(now_us + quiet, wait) {
             self.holes_due_dirty = true;
         }
     }

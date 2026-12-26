@@ -10,7 +10,7 @@
 #[path = "support/wiresim.rs"]
 mod wiresim;
 
-use wavey_rt_core::{DeliveryMode, FecMode, SessionLimits};
+use wavey_rt_core::{DeliveryMode, FecMode, RepairTiming, SessionLimits};
 use wiresim::{no_limits, simulate, Pace, SimCase};
 
 fn bad_frames(c: &SimCase, seeds: std::ops::Range<u64>) -> u64 {
@@ -100,6 +100,7 @@ fn the_limits_on_hostile_work_change_no_honest_stream() {
 /// with the rate, and so does what the decoder has to do. (A limit by time
 /// alone made half to nearly all frames of these late.) A receiver that takes
 /// a turn every millisecond has the losses of a whole frame to recover in one.
+/// Nor does it matter where the repairs of a frame leave.
 #[test]
 fn nor_does_a_stream_that_is_faster() {
     let video = SimCase {
@@ -133,24 +134,33 @@ fn nor_does_a_stream_that_is_faster() {
                 ..video
             },
         ),
+        (
+            "mesh video, 100 Mbit/s",
+            SimCase {
+                rate_mbps: 100.0,
+                ..video
+            },
+        ),
     ];
     std::thread::scope(|s| {
-        for (name, case) in cases {
+        let timings = [RepairTiming::Spread, RepairTiming::FrameEnd];
+        for ((name, case), timing) in cases.iter().flat_map(|c| timings.map(|t| (c, t))) {
             s.spawn(move || {
                 let run = |limits| {
                     let case = SimCase {
                         secs: 1,
                         limits,
-                        ..case
+                        repair_timing: [timing; 2],
+                        ..*case
                     };
                     simulate(&case, 7)
                 };
                 let (with, without) = (run(SessionLimits::default()), run(no_limits()));
                 println!(
-                    "{name}: {} of {} late, {} without limits",
+                    "{name}, {timing:?}: {} of {} late, {} without limits",
                     with.frames_bad, with.frames_total, without.frames_bad
                 );
-                assert_eq!(with, without, "{name}");
+                assert_eq!(with, without, "{name}, {timing:?}");
             });
         }
     });
