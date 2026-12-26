@@ -4086,9 +4086,15 @@ mod tests {
 
     /// The same where messages lie one behind the other and can be trains: the
     /// id read ahead is that of a message's first datagram, also after some
-    /// of the queue has been taken.
+    /// of the queue has been taken. With buffers that messages share, and with
+    /// one for each.
     #[test]
     fn ids_read_ahead_are_those_of_the_trains() {
+        ids_of_trains(TRAIN_BUFFERS);
+        ids_of_trains((8, 0));
+    }
+
+    fn ids_of_trains((count, bytes): (u32, u32)) {
         if let Err(e) = probe() {
             eprintln!("SKIP: {e}");
             return;
@@ -4096,6 +4102,7 @@ mod tests {
         let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut ring = Ring::new(&Config::default()).unwrap();
+        ring.set_train_buffers(count, bytes);
         let id = ring.register_socket(&sock, 0).unwrap();
         if !ring.arm_recv_trains(id, &sock).unwrap() {
             eprintln!("SKIP: no trains on this kernel");

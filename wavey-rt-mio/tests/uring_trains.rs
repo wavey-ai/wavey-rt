@@ -27,6 +27,12 @@ fn ring_with(cfg: &Config) -> Option<Ring> {
 /// Linux 7.1), and few that are shared.
 const SHAPES: [(u32, u32); 3] = [TRAIN_BUFFERS, (8, 0), (2, 80 << 10)];
 
+/// The ring has not many more buffers for trains than it was told to make. (Those
+/// meant to be shared become 64 where the kernel cannot do that.)
+fn are_few(ring: &Ring, (_, bytes): (u32, u32)) -> bool {
+    bytes == 0 || ring.train_buffers_shared()
+}
+
 /// A ring for each shape of the buffers.
 fn rings() -> impl Iterator<Item = Ring> {
     SHAPES.iter().filter_map(|&(count, bytes)| {
@@ -331,7 +337,7 @@ fn the_rest_of_a_train_in_one_piece() {
 /// the socket, and a socket armed the other way still receives.
 #[test]
 fn a_slow_caller_loses_nothing_and_stops_nobody_else() {
-    for mut ring in rings() {
+    for (mut ring, shape) in rings().zip(SHAPES) {
         let (sock, other) = (udp(), udp());
         let to = sock.local_addr().unwrap();
         let mut s = [Sender::new(udp(), to, 1)];
@@ -366,7 +372,9 @@ fn a_slow_caller_loses_nothing_and_stops_nobody_else() {
                 }
             }
         }
-        assert!(ring.stats().enobufs > 0, "{:?}", ring.stats());
+        if are_few(&ring, shape) {
+            assert!(ring.stats().enobufs > 0, "{:?}", ring.stats());
+        }
         // And it goes on.
         s[0].one(50);
         take_all(&mut ring, id, &mut s, usize::MAX);
@@ -449,7 +457,9 @@ fn sockets_with_too_much_to_take_take_turns() {
                 );
             }
         }
-        assert!(ring.stats().enobufs > 100, "{:?}", ring.stats());
+        if shape.is_none_or(|shape| are_few(&ring, shape)) {
+            assert!(ring.stats().enobufs > 100, "{:?}", ring.stats());
+        }
     }
 }
 

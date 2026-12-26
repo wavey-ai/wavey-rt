@@ -11,7 +11,7 @@
 //! what a message needs (`IOU_PBUF_RING_INC`): messages lie one behind the
 //! other, and a buffer comes back once there is no room in it for the longest
 //! one (`min_left`, Linux 7.1). Where the kernel cannot do that, each message
-//! gets a buffer for the longest.
+//! gets a buffer for the longest, and there are more of them.
 //!
 //! The kernel does not say where in a buffer a message begins. It is where
 //! the one before it in that buffer ended, in the order of the completions:
@@ -30,6 +30,16 @@ const TRAIN_BGID: u16 = 1;
 /// each of them 42 to 49% less CPU time a datagram than without trains at
 /// 3 million a second, and the datagrams' delays the same.
 pub const TRAIN_BUFFERS: (u32, u32) = (4, 128 << 10);
+/// How many buffers there are at least where messages cannot share them. A
+/// ring that runs out has to arm its receives again, and a lone datagram
+/// takes a whole buffer here.
+///
+/// CPU time for a datagram against [`Ring::arm_recv_from`], 64 peers that send
+/// 160 bytes at a time, 3 million a second (Zen 5, Linux 7.3 with buffers that
+/// are not shared, 32 runs a side): the same with 64 and 128 buffers (-2 to
+/// +2%), 1% more with 32 (-1 to +3), 15% with 16 (+12 to +17). Trains cost the
+/// same with each of these.
+const SINGLE_BUFFERS: u32 = 64;
 /// Room for the segment size: `CMSG_LEN(4)`. With the reply header and the
 /// address that makes 64 bytes ahead of the datagrams.
 const CONTROL: usize = 20;
@@ -93,8 +103,14 @@ impl Trains {
         if kind == BufferKind::Legacy {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let entries = Mmap::anon(count as usize * std::mem::size_of::<sys::BufEntry>())?;
-        let register = |flags: u16, resv: [u64; 3]| {
+        let share = len as usize > LONGEST;
+        let single = if share {
+            count.max(SINGLE_BUFFERS)
+        } else {
+            count
+        };
+        let entries = Mmap::anon(single as usize * std::mem::size_of::<sys::BufEntry>())?;
+        let register = |count: u32, flags: u16, resv: [u64; 3]| {
             let reg = sys::BufReg {
                 ring_addr: entries.ptr() as u64,
                 ring_entries: count,
@@ -111,23 +127,23 @@ impl Trains {
         // refuse one that is not zero. The few that have this check the wrong
         // way round, another `BufferKind`, would accept it and not know it.)
         let joined = kind == BufferKind::Ring
-            && len as usize > LONGEST
-            && register(sys::PBUF_RING_INC, [LONGEST as u64, 0, 0]) == 0;
-        let (len, stride) = if joined {
-            (len, len)
+            && share
+            && register(count, sys::PBUF_RING_INC, [LONGEST as u64, 0, 0]) == 0;
+        let (count, len, stride) = if joined {
+            (count, len, len)
         } else {
             let resv = if kind == BufferKind::Ring {
                 [0; 3]
             } else {
                 [0, 0, 1]
             };
-            let rc = register(0, resv);
+            let rc = register(single, 0, resv);
             if rc < 0 {
                 return Err(io::Error::from_raw_os_error(-rc));
             }
             // (An odd number of cache lines more, so that the buffers do not
             // all begin at the same place of a page.)
-            (LONGEST as u32, LONGEST as u32 + 21 * 64)
+            (single, LONGEST as u32, LONGEST as u32 + 21 * 64)
         };
         let pool = Mmap::anon(count as usize * stride as usize)?;
         pool.small_pages();
@@ -494,9 +510,13 @@ impl Ring {
     /// says how many did.
     ///
     /// The ring's sockets with trains share buffers apart from
-    /// [`Config::recv_buffers`], made by the first call. The kernel puts
-    /// messages into them one behind the other, and memory becomes resident
-    /// as it is used; before Linux 7.1 each message takes a buffer of 64 KiB.
+    /// [`Config::recv_buffers`], made by the first call: 512 KiB, into which
+    /// the kernel puts messages one behind the other. Before Linux 7.1 it
+    /// cannot: each message, a lone datagram too, takes a buffer of 64 KiB for
+    /// itself. There are 64 of these, and of their 4 MiB as much becomes
+    /// resident as the messages fill: with datagrams of up to 1,200 bytes
+    /// less than the ring's other buffers take, with trains of 64 KB nearly
+    /// all of it.
     ///
     /// When a caller does not keep up the buffers run out, and what arrives
     /// waits in the sockets. Those that have more waiting than the buffers
@@ -527,7 +547,9 @@ impl Ring {
     ///
     /// The kernel leaves a buffer for the next one when it has less than
     /// 65,600 bytes left, room for the longest message; buffers no longer
-    /// than that hold one message each.
+    /// than that hold one message each. Where it cannot put several messages
+    /// into one buffer (before Linux 7.1), those that were meant for several
+    /// become at least 64 for one message each.
     pub fn set_train_buffers(&mut self, count: u32, bytes: u32) {
         self.train_buffers = (
             count.clamp(1, 32_768).next_power_of_two(),
