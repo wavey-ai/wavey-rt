@@ -1163,7 +1163,9 @@ pub fn middle(data: &[u8], c: &mut Option<Counter>) -> Report {
     // The playout clock goes by the first 16 frames. Held up on the way they make the
     // stream play later by as much, for long after: so most links begin well, and the
     // others are asked for less.
-    let late = if i.rarely(4) { 280_000 } else { 5_000 };
+    // (A datagram is held up for 262 ms at most, and may be one that is sent again half a
+    // second after the first time.)
+    let late = if i.rarely(4) { 780_000 } else { 5_000 };
     if late == 5_000 {
         for _ in 0..200 {
             l.step(c, &mut |l: &mut Link, to, d| l.send(to, 0, d));
@@ -1202,7 +1204,8 @@ pub fn middle(data: &[u8], c: &mut Option<Counter>) -> Report {
     // One second to come round, half a second that has to be as if nothing had been.
     let settled = l.now + 1_000_000;
     let end = settled + 500_000;
-    while l.now < end + 400_000 {
+    let played = end + l.ends[0].s.latency_us() + OWD + late;
+    while l.now < played + 100_000 {
         l.step(c, &mut |l: &mut Link, to, d| l.send(to, 0, d));
     }
     l.arrived(settled, end, late);
