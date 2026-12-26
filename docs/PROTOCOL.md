@@ -108,7 +108,7 @@ The limit does not find every queue: viewers behind one link are a queue for eac
 With `RepairTiming::FrameEnd` they leave behind the last packet of the frame, and each can mend any loss in it.
 With immediate delivery each of them also covers up to five frames before, as far as the receiver has not acknowledged them: up to twice `fec_window`, and no more than 96 packets if `fec_window` is smaller. So the repairs of the next frames can complete a frame that lost more than its own can mend, such as a keyframe whose end did not fit the queue of the link. (The repairs of a frame of more than 200 packets cover `fec_window`: wider ones cost the server more than they save. So do those of a frame of one packet.)
 Where less than half of what is not acknowledged of a frame more than twice as long would be covered, a repair covers no more than `fec_window` or two frames. With a small part of a keyframe it could have more missing packets in it than the others can make up for, and then mend nothing of its own frame either. But two frames it covers in any case: where a link only loses packets that is the last help for the end of a keyframe. (Simulated on 26 December 2026, 686,400 keyframes of 96 to 360 packets, 2 to 20% loss. Lost for good: 747, or 1,841 if a repair covers nothing of such a keyframe. While all repairs covered two frames at most it was 826.)
-More covered packets are more work for the sender, which is not measured in CPU time. (Simulated, 2 and 5% single losses, round trips of 40 to 200 ms, no keyframes.) With 60 frames of 16 to 30 packets a second a repair covers 75 to 94 packets on average, and 48 to 60 while it reached back one frame. That makes 14 to 17 covered packets for each packet of media instead of 9 to 11, and 9 with `Spread`. With 24 frames a second it is 9 to 14 instead of 8 to 11, and 7 to 8 with `Spread`.
+More covered packets are more work. On real sockets (26 December 2026, network namespaces, a `fec_window` of 48, 95% intervals) the server needed 3.4% more CPU time (1.8 to 5.1) with 60 frames of 16 packets a second than while a repair reached back one frame, and the viewers 3.2% (1.3 to 5.2): next to nothing at a round trip of 40 ms and about 7% at 90. With 24 frames a second it was 1.5% (-0.6 to 3.8). (Simulated, 2 and 5% single losses, round trips of 40 to 200 ms, no keyframes.) With 60 frames of 16 to 30 packets a second a repair covers 75 to 94 packets on average, and 48 to 60 while it reached back one frame. That makes 14 to 17 covered packets for each packet of media instead of 9 to 11, and 9 with `Spread`. With 24 frames a second it is 9 to 14 instead of 8 to 11, and 7 to 8 with `Spread`.
 Of a frame of more than two thirds of what a repair covers, only the last quarter keeps its repairs back, or the last half from 25 repairs per 100 packets on.
 The rates above are set by what a receiver reports whose sender spreads the repairs, and that is less than what is lost: a repair in the middle of a burst takes the place of a packet, and one right behind it can mend a loss before it is counted. With all repairs behind the frame the receiver reports every loss at its full length. So for frames of 8 packets or more the sender takes up to a twentieth off the loss and three tenths off the burst beyond its first packet. At the same loss it then sends about as many repairs as with `Spread`.
 If the budget leaves no time to ask for a lost frame once the next one arrives, the repairs of a frame of 2 to 15 packets leave as with `Spread`: they are the last help for the frame before, and one burst could take them all. That needs losses in bursts, of 1.5 packets or more on average. Single losses take one repair as well as another, and all repairs stay behind the frame. So they do with 40 repairs per 100 packets or more, for one burst does not take so many.
@@ -148,8 +148,30 @@ If only the sender has the setting, as many frames are saved, and on links with 
 
 On real network cards, with both ends set to it, `FrameEnd` had [51% fewer late frames than Blood's pool server](real-world-tests/evidence/2026-12-26-frame-end/README.md). That run was made before repairs covered more than one frame before their own.
 
-`Spread` stays the default. In two cases `FrameEnd` is worse (same day and processor):
+With the code as it is now and the library's engine, half of the viewers with 2 to 15% single losses, 24 frames of 16 to 48 packets a second and round trips of 40 and 90 ms, 2.84% of the frames of those viewers were late with `Spread` and 1.27% with `FrameEnd` (26 December 2026, network namespaces, 140 pairs of runs, difference 1.29 to 1.85 points). The server needed 8.7% less CPU time and the viewers 13.2%, and as many packets were sent. The gain is the sender's: at 5% loss 1.84% were late with `Spread`, 0.82% if only the sender had the setting, 0.71% with both and 1.91% if only the receivers had it.
 
+`Spread` stays the default. In four cases `FrameEnd` is worse (same day, network namespaces):
+
+- Keyframes that do not fit the queue of the link, with a `fec_window` of 48 or 64 (the preset `mesh_video`). How long the queue lasts does not tell: 32 kB at 10 Mbit/s (26 ms) does great harm, 64 kB at 40 Mbit/s (13 ms) none. It takes a queue that holds less than about half of a keyframe, but that alone does not tell either, see 40 Mbit/s. Of the keyframes in the five seconds after a link was too narrow for two, lost for good (`link_real`, keyframes six times as long as the other frames, round trip 90 ms, budget 200 ms):
+
+  | `fec_window`, keyframe, link | Queue | Share of a keyframe | `Spread` | `FrameEnd` | Difference in points (95%) |
+  |---|---|---|---|---|---|
+  | 64, 103 kB, 20 Mbit/s | 24 kB | 23% | 33.2% | 100% | 60.8 to 72.5 |
+  | | 32 kB | 31% | 13.7% | 53.8% | 35.5 to 44.9 |
+  | | 40 kB | 39% | 4.2% | 7.2% | -0.1 to 6.2 |
+  | | 48 kB | 47% | 1.1% | 0.3% | -1.9 to 0.3 |
+  | 64, 103 kB, 10 Mbit/s | 32 kB | 31% | 18.3% | 97.1% | 72.3 to 84.4 |
+  | | 40 kB | 39% | 2.5% | 16.7% | 5.8 to 22.5 |
+  | 64, 103 kB, 40 Mbit/s | 24 kB | 23% | 94.6% | 65.8% | -37.9 to -20.4 |
+  | | 32 kB | 31% | 6.9% | 9.2% | -1.5 to 6.0 |
+  | 64, 310 kB, 60 Mbit/s | 160 kB | 52% | 46.7% | 68.6% | 13.6 to 29.7 |
+  | | 240 kB | 77% | 7.8% | 17.2% | -1.7 to 20.0 |
+  | | 320 kB | 103% | 1.1% | 0.6% | -1.7 to 0.0 |
+  | 48, 103 kB, 20 Mbit/s | 32 kB | 31% | 31.0% | 68.8% | 31.2 to 44.1 |
+  | | 40 kB | 39% | 28.6% | 24.4% | -13.3 to 4.7 |
+
+  With a `fec_window` of 32 both lose nearly all of them with 32 and 40 kB. At 10 Mbit/s, and with the keyframes of 310 kB, `FrameEnd` lost more of them before the link became too narrow as well.
+- Many viewers served at the same moment through a queue that is counted in packets. `fanout_bench` with 128 viewers, 48 packets a frame and 15% loss overflowed the 1,000 packets that Linux holds for each processor (`net.core.netdev_max_backlog`): 7 to 8% of the packets were lost there and 0.3% with `Spread`, and 15 to 17% of the frames were late and 0.5%. With at most 18,000 bytes a train it was still 4.6 and 11%. The library's engine lost none in the same case and had fewer late frames, 0.5% and not 1.4%.
 - A server that limits its rate on its own card, with a `tbf` whose burst is smaller than a frame and its repairs. The kernel cuts a train of packets (GSO) that is longer than the burst into single packets, and lets shorter ones pass whole. The trains of `Spread` are shorter, as its repairs leave between the packets. The length of the trains is up to the program that sends, and shorter ones cure this for the viewers. `fanout_bench server-mio --max-train 18000` limits them to 18,000 bytes. With a burst of 20 kB, 4 viewers, 5% loss and a round trip of 40 ms (7 to 10 runs of 3 seconds a side, medians in ms of CPU time):
 
   | Packets a frame, limit | Who | `Spread` | `Spread`, short trains | `FrameEnd` | `FrameEnd`, short trains |

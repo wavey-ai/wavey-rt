@@ -164,18 +164,23 @@ Not in the rule; as built where a mean over cases is given.
   delay that all frames share. From the contributor's stamp to the whole frame the median was between 2.9 ms sooner
   and 0.02 ms later than with `Spread`, for each case and region (median of the eight pairs).
 - **Longer bursts.** In `F4`, which has frames of 48 packets, the machine of the viewers in Washington dropped 132 to 367
-  packets in each run with `FrameEnd` because a socket's buffer was full, 1,959 of the 23 million that the server sent.
-  With `Spread` it was 0 to 4 a run, with Blood none. The figures above contain these losses.
+  buffers in each run with `FrameEnd` because a socket was full, 1,959 in all; the server sent 23 million packets.
+  With `Spread` it was 0 to 4 a run, with Blood none. The figures above contain these losses. (Corrected later the same
+  day: this page called them packets. The kernel can join several packets into one such buffer, so more may have been
+  lost.) The lab's viewer asks for only 128 KiB a socket, and `FrameEnd` sends a frame and its repairs in one go. On a
+  virtual link the same viewer dropped 138 buffers with 64 KiB and none with 128 (six runs each); the library's own
+  client dropped none with 64 KiB, 128 KiB or its default.
 - **Lost for good** were 79 to 92 of the 11.8 million frames of each server.
 
 ## Why it is not the default
 
-[PROTOCOL.md](../../../PROTOCOL.md#3-recovery-and-pacing) has three cases in which `FrameEnd` is worse than `Spread`, or not
-shown to be as good. None of them was set up in this run:
+[PROTOCOL.md](../../../PROTOCOL.md#3-recovery-and-pacing) has four cases in which `FrameEnd` is worse than `Spread`. None of
+them was set up in this run:
 
+- keyframes that do not fit the queue of the link, with a `fec_window` of 48 or 64: many more are lost for good;
+- many viewers served at the same moment through a queue that is counted in packets;
 - a server that limits its own rate on its card, with a burst smaller than a frame and its repairs;
-- a limit in the middle of the path that leaves some room: the typical frame then comes later;
-- small frames on a link that is nearly full.
+- a limit in the middle of the path that leaves some room: the typical frame then comes later.
 
 Both ends can be set by themselves and nothing is negotiated. But a viewer without the setting asks for packets too
 early where a frame and its repairs take more than about 4 ms. So give it to the viewers first.
