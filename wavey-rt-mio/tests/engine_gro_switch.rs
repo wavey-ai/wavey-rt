@@ -72,6 +72,19 @@ fn setsockopt(s: &impl AsRawFd, name: libc::c_int, value: libc::c_int) -> std::i
     }
 }
 
+/// How many descriptors this process may have; those it has stay. Returns the
+/// limit before.
+fn limit_descriptors(to: libc::rlim_t) -> libc::rlim_t {
+    // SAFETY: plain data, for which zeros are valid, live for both calls.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+        let before = std::mem::replace(&mut limit.rlim_cur, to);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
+        before
+    }
+}
+
 /// The thread that turns the option on, by its name.
 fn helper() -> Option<i32> {
     std::fs::read_dir("/proc/self/task").unwrap().find_map(|t| {
@@ -144,6 +157,10 @@ fn another_thread_turns_gro_on() {
     }
     let refused = setsockopt(&src, 104, 0).unwrap_err();
     assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+    // Nor does an I/O thread make a descriptor for it: the kernel may have to
+    // enlarge the process's table first, and that takes milliseconds.
+    let limit = limit_descriptors(0);
+    assert!(src.try_clone().is_err());
     let to = e.local_addr();
     until_trains(&src, &mut e, to, 7);
     until_trains(&src, &mut s0, group.local_addr(), 2);
@@ -159,6 +176,7 @@ fn another_thread_turns_gro_on() {
     assert_eq!(s1.io_stats().recv_packets, 0);
     s1.set_rx_gating(false);
     until_trains(&src, &mut s1, group.local_addr(), 3);
+    limit_descriptors(limit);
     // The thread goes with the last engine.
     drop((e, s0));
     assert_eq!(helper(), Some(thread));
