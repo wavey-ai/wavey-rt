@@ -2,7 +2,7 @@
 
 The lab measured Rust at `c2f7d10`. These changes came later, on 25 and 26 December. The figures here were
 taken one change at a time and not against Blood. [The run of 26 December](../2026-12-26-rust-vs-blood/README.md)
-compared the state with all of them but the last two (`fc5fbb7`) with Blood, but only in the lab's own programs: options that are
+compared the state with all of them but the last three (`fc5fbb7`) with Blood, but only in the lab's own programs: options that are
 off by default, and what concerns the library's `Engine`, `Runtime` and `Listener`, were not part of it. The
 commit messages have the details.
 
@@ -24,6 +24,7 @@ commit messages have the details.
 | The same option: no more repairs than with `Spread`, requests in time for short budgets, and wide repairs only for frames of up to 200 packets (`wip/frame-end2`) | One Zen 5 machine at a time, virtual links, 26 December, 10 runs a side | 40-packet frames, a round trip of 40 ms, 8% loss in bursts of 4: late frames 10.2% → 1.5%. Over viewers with no loss, 5%, 10% and these the server needs 36% less CPU and the viewers 39% less. On a link of 80 Mbit/s that is nearly full 21% → 1.6%, where it had made more frames late before. Still an option: two cases are left, see [PROTOCOL.md](../../../PROTOCOL.md) |
 | The same option together with the row on grown round trips (`wip/merge-rules`, `54ee664`) | Real sockets, 26 December, 12 runs a side, long keyframes over a queue of 32 kB, a round trip of 80 ms | Frames over their budget: 5 → 0 of 216, and the slowest 5% took 174 → 133 ms. The price: 111 → 193 packets more per 100, as repeats alone do not fit that queue. `Spread`, the default, sends exactly what it sent before |
 | Newer than the run of 26 December as well: from 512 sessions on, an engine on epoll looks for arrivals while it makes the reports of many sessions, by itself (`Engine::set_arrivals_among_reports`, `6f604eb`, `ec06030`, `353cc6c`) | Two Zen 5 machines, both ends in one process over loopback, 26 December | 512 sessions of audio: runs of 3 s with a p99 above 0.8 ms 24 → 0 of 68, CPU +0.2% (-2.6 to +4.8). 1,024: p99 2.3 ms earlier (2.0 to 2.6). Below 512 it is an option, because it costs CPU there: with 384 sessions 6.9% (1.7 to 10.4). Fan-out to 1,024 viewers of one engine: no difference shown. Not cured: from 384 sessions that send back what they receive, and from 1,024 of audio, some runs still have such a p99 |
+| Newer than that run as well: an engine on `io_uring` does the same from 512 sessions on (`wip/ring-late`) | Two Zen 5 machines, both ends in one process over loopback, 26 December, 30 or 60 pairs of runs | Runs of 3 s with a p99 above 0.8 ms: 512 sessions of audio 24 → 0 of 60, 1,024 of them 24 → 4 of 30 (p99 3.2 ms earlier, 2.3 to 4.0), 512 that send back 37 → 13 of 60. The price: the engine's thread takes 4.2% more time for audio (1.9 to 6.8) and 1.7% for what is sent back (0.4 to 3.1); the cycles of all processors together did not change |
 | Newer than that run as well: `wavey-rt-mio` builds and runs on 32-bit and big-endian Linux, with epoll (`wip/linux-32bit`, `fdd0736`) | 32-bit x86 on a real machine; ARMv7, s390x and POWER only emulated | All tests pass on 32-bit x86. The machine code for 64-bit x86 and ARM did not change |
 
 ## Packets held for a playout time
@@ -70,7 +71,7 @@ What became worse:
 - **The `Engine` that sends each packet back has a later tail on epoll.** A second set of builds and runs
   confirmed it: about 15 µs later at p99 (129 → 145 µs) and 36 µs at p99.9. About half of the 15 µs is the
   price of keeping one kernel timer instead of setting it anew, which also saves most of the CPU time. The
-  cause of the rest is not known. `Engine::set_arrivals_among_reports` (last but one in the list above) brings the
+  cause of the rest is not known. `Engine::set_arrivals_among_reports` (third from the end in the list above) brings the
   p99 41 µs and the p99.9 102 µs forward here, for 3.8% more CPU time; with so few sessions it is an option.
 - An `Engine` on epoll that receives with 5% loss and delivers at once took 6 to 8% more CPU time. It shortened
   its thread's timer slack for packets that only waited behind a missing one. That is fixed (`6be64b9`):

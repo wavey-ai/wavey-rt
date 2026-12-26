@@ -34,8 +34,10 @@
 //! no datagrams at the moment. So an engine that cannot keep up, or whose
 //! application takes long between two passes, serves as many as before.
 //!
-//! An engine on io_uring does none of this. What arrives there need not show
-//! in the socket, and to ask the ring is to send what is ready.
+//! On io_uring it is the same, and the look costs less: the kernel marks the
+//! ring when something arrives, so the socket is asked only if there is a mark
+//! (see `Engine::ring_look`). A turn on a ring makes a pass before it reads.
+//! If the last one has left reports, that pass leaves them as well.
 
 use crate::Engine;
 use std::io;
@@ -54,7 +56,9 @@ const PORTIONS: usize = 8;
 /// of the numbers that were measured (64, 128, 192, 256, 384, 448, 512 and more)
 /// from which on the tail gains and no cost was found. The tail gains from 192 on,
 /// but with 384 sessions of audio that took the thread 6 to 7% more time and with
-/// 448 3%. (From 512 on up to 4% is not excluded.)
+/// 448 3%. (From 512 on up to 4% is not excluded.) On io_uring it takes the thread
+/// 2 to 6% more from there on too, for more that it cures: see
+/// [`Engine::set_arrivals_among_reports`].
 const BY_ITSELF: usize = 512;
 
 /// Nobody who is later than this (µs) is left to another pass.
@@ -63,9 +67,9 @@ const PUT_OFF_US: u64 = 1_000;
 impl Engine {
     /// Whether a datagram that arrives while this engine makes the reports of
     /// many sessions is read among them (`Some(true)`) or after the last one
-    /// (`Some(false)`). A choice between the slowest packets and the processor;
-    /// without effect on io_uring. `None`, the default, leaves it to the
-    /// engine: among them while it has 512 sessions or more.
+    /// (`Some(false)`). A choice between the slowest packets and the processor.
+    /// `None`, the default, leaves it to the engine: among them while it has 512
+    /// sessions or more.
     ///
     /// Measured on two Zen 5 servers over loopback, both ends in one process
     /// on epoll, medians of the paired differences with 95% intervals. Without
@@ -93,9 +97,25 @@ impl Engine {
     /// p99 29 µs and p99.9 84 µs earlier, +3.9%. With 8 it does nothing. An
     /// engine that hands what it receives from 64 sessions to an application
     /// gains nothing.
+    ///
+    /// On io_uring it gains more and has a price. The same load, 30 or 60 pairs of
+    /// runs; those with a p99 above 0.8 ms without and with it: 512 sessions of
+    /// audio 24 and 0 of 60, 768 of them 26 and 0 of 30 (p99 2.5 ms earlier, 1.9
+    /// to 2.9), 1,024 of them 24 and 4 of 30 (3.2 ms, 2.3 to 4.0); sent back, 512
+    /// sessions 37 and 13 of 60 (0.67 ms, 0.03 to 0.95). From 512 sessions on the
+    /// thread's time is 4.2% more for audio (1.9 to 6.8; with 512 of them 5.8%, 1.3
+    /// to 10.0) and 1.7% for what is sent back (0.4 to 3.1). (Probably since packets
+    /// that wait are read together: in most series the runs with late ones took the
+    /// thread less time.) The cycles of all processors at work did not change
+    /// (-0.0%, -0.5 to +1.2; -0.2%, -1.1 to +0.2). 256 sessions of audio: 10 and 0
+    /// of 30 runs; 384 of them 21 and 0 of 60, thread time +3.1% (-0.3 to +7.6).
+    /// In an engine that waits in its caller's poll, 512 sessions: audio 19 and 1 of
+    /// 40, thread time +2.6% (-0.1 to +5.4); sent back 29 and 13 of 40, +3.6% (1.3
+    /// to 5.2).
     pub fn set_arrivals_among_reports(&mut self, on: Option<bool>) {
         self.portions = on;
         self.left &= self.among_reports();
+        self.unread &= self.left;
     }
 
     /// What was asked for, or else whether there are [`BY_ITSELF`] sessions. (That
@@ -109,12 +129,18 @@ impl Engine {
     /// How many of the sessions whose deadline has come a pass serves first.
     #[inline]
     pub(crate) fn first_portion(&mut self) -> usize {
-        let left = std::mem::take(&mut self.left);
-        if self.ring_mode || !self.among_reports() {
+        let (left, unread) = (std::mem::take(&mut self.left), self.unread);
+        self.unread = false;
+        if !self.among_reports() {
             usize::MAX
         } else if left {
+            // (A turn on a ring makes a pass before it reads. That one leaves
+            // them as well.)
+            (self.left, self.unread) = (unread, unread);
             0
         } else {
+            #[cfg(target_os = "linux")]
+            self.ring_first_look();
             self.portion()
         }
     }
@@ -140,6 +166,10 @@ impl Engine {
     /// (They stay in `Engine::deadlines`, so `next_timeout` is zero.)
     pub(crate) fn next_portion(&mut self, now: u64, portion: usize) -> Option<usize> {
         let &(due, _) = self.deadlines.first()?;
+        if portion == 0 && self.unread {
+            self.held.pass_leaves(due);
+            return None;
+        }
         if self.blocked || now.saturating_sub(due) > PUT_OFF_US {
             return Some(usize::MAX);
         }
@@ -150,7 +180,7 @@ impl Engine {
             // The next pass reads it, also if the caller does not poll for a
             // wait of zero.
             self.rx_ready = true;
-            self.left = true;
+            (self.left, self.unread) = (true, true);
         }
         self.held.pass_leaves(due);
         None
@@ -159,6 +189,10 @@ impl Engine {
     fn something_arrived(&mut self) -> bool {
         if self.read_again {
             return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(arrived) = self.ring_look() {
+            return arrived;
         }
         match self.sock.peek_from(&mut [0]) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,

@@ -483,6 +483,8 @@ pub struct Engine {
     due_now_live: usize,
     /// The last pass has left reports to this one (see `portion`).
     left: bool,
+    /// What it left them for has not been read yet.
+    unread: bool,
     /// [`Engine::set_arrivals_among_reports`].
     portions: Option<bool>,
     work: VecDeque<usize>,
@@ -2190,6 +2192,7 @@ impl Engine {
             due_now: VecDeque::new(),
             due_now_live: 0,
             left: false,
+            unread: false,
             portions: None,
             work: VecDeque::new(),
             mix: ahead::Mix::default(),
@@ -4020,6 +4023,7 @@ impl Engine {
     /// Reads the socket if there may be something in it, and keeps it in step
     /// with its group's `UDP_GRO`.
     fn read_socket(&mut self, now_us: u64) -> io::Result<()> {
+        self.unread = false;
         let shard = self.shard.is_some();
         let mut res = Ok(());
         if (shard && self.follow_gro(now_us)) || self.rx_ready || !self.rx_gated {
