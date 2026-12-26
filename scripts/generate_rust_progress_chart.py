@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Draws docs/charts/rust-progress-fanout-cpu.svg, the first chart of the README, from
-docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/runs.csv. Every number in it
-is computed from that file: medians of the three runs of a case."""
+docs/real-world-tests/evidence/2026-12-26-rust-vs-blood/runs.csv. Every number in it
+is computed from that file: medians of the six runs of a case."""
 import csv
 import statistics
 from collections import defaultdict
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-RUNS = REPO / "docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/runs.csv"
+RUNS = REPO / "docs/real-world-tests/evidence/2026-12-26-rust-vs-blood/runs.csv"
 OUT = REPO / "docs/charts/rust-progress-fanout-cpu.svg"
 
 CASES = [
     ("F1-256v-hetero", "256 viewers"),
     ("F2-512v-2region-hetero", "512, two regions"),
-    ("F4-512v-skew-15pct", "512, uneven, 5% loss"),
+    ("F4-512v-skew-15pct", "512, uneven, 15% loss"),
     ("F5-512v-pq-churn", "512, constant new keys"),
     ("F6-16c-512v-lossy-m2m", "512, 16 sources, loss"),
     ("F3a-1024v-hetero", "1,024 viewers"),
@@ -26,11 +26,11 @@ CASES = [
 ENGINES = [
     ("orig", "Rust, 23 December", "#64748b"),
     ("blood-uring", "Blood (io_uring)", "#0891b2"),
-    ("final-epoll", "Rust, 25 December", "#ea580c"),
+    ("final-epoll", "Rust, 26 December", "#ea580c"),
 ]
 W, LEFT, RIGHT, TOP = 1040, 250, 850, 150
 BAR, GAP, ROW = 10, 2, 50
-AXIS_MAX = 30  # seconds
+AXIS_MAX = 35  # seconds
 
 
 def main() -> None:
@@ -45,7 +45,7 @@ def main() -> None:
     o = []
     say = o.append
     label = ("CPU time of the fan-out server in nine cases, from 256 to 2,048 viewers: Rust on "
-             "25 December used less than Blood and less than Rust on 23 December in every one")
+             "26 December used less than Blood and less than Rust on 23 December in every one")
     say(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {height}" width="{W}" height="{height}" '
         f'role="img" aria-label="{label}">')
     say('<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif}'
@@ -60,7 +60,7 @@ def main() -> None:
         say(f'<rect x="{lx}" y="92" width="14" height="14" rx="3" fill="{colour}"/>')
         say(f'<text x="{lx + 21}" y="104" fill="#e2e8f0" font-size="14">{name}</text>')
         lx += 50 + 7.1 * len(name)
-    say(f'<text x="{W - 32}" y="{TOP - 30}" fill="#e2e8f0" font-size="13" text-anchor="end">Rust, 25 December,</text>')
+    say(f'<text x="{W - 32}" y="{TOP - 30}" fill="#e2e8f0" font-size="13" text-anchor="end">Rust, 26 December,</text>')
     say(f'<text x="{W - 32}" y="{TOP - 13}" fill="#e2e8f0" font-size="13" text-anchor="end">against Blood</text>')
     for s in range(0, AXIS_MAX + 1, 5):
         say(f'<line x1="{x(s):.1f}" y1="{TOP}" x2="{x(s):.1f}" y2="{bottom}" stroke="#1e293b"/>')
@@ -79,8 +79,8 @@ def main() -> None:
         shown = f"{change:+.0f}%".replace("-", "\u2212")
         say(f'<text class="n" x="{W - 32}" y="{y + 22:.1f}" fill="#f8fafc" font-size="15" font-weight="600" '
             f'text-anchor="end">{shown}</text>')
-    say(f'<text x="32" y="{bottom + 46}" fill="#94a3b8" font-size="12">Medians of three runs, 25 December 2026, '
-        '3 Linodes with 8 dedicated CPUs each (EPYC 9845). Rust waits with epoll, its default; percentages compare the medians.</text>')
+    say(f'<text x="32" y="{bottom + 46}" fill="#94a3b8" font-size="12">Medians of six runs, 26 December 2026, '
+        '6 Linodes with 8 dedicated CPUs each (EPYC 9845). Rust waits with epoll, its default; percentages compare the medians.</text>')
     say("</svg>")
     OUT.write_text("\n".join(o) + "\n")
     for case, _ in CASES:

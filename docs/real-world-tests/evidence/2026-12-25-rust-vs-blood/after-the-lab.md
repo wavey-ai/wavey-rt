@@ -1,8 +1,10 @@
 # Changed after the lab run
 
-The lab measured Rust at `c2f7d10`. These changes came later, on 25 and 26 December.
-**None of them has been measured against Blood**; that needs another run between regions. The commit
-messages have the details.
+The lab measured Rust at `c2f7d10`. These changes came later, on 25 and 26 December. The figures here were
+taken one change at a time and not against Blood. [The run of 26 December](../2026-12-26-rust-vs-blood/README.md)
+compared the state with all of them (`fc5fbb7`) with Blood, but only in the lab's own programs: options that are
+off by default, and what concerns the library's `Engine`, `Runtime` and `Listener`, were not part of it. The
+commit messages have the details.
 
 | Change | Measured where | Result |
 |---|---|---|

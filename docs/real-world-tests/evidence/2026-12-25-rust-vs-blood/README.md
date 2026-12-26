@@ -1,6 +1,9 @@
 # Rust against Blood, 25 December 2026
 
-What the figures in the README's "Where things stand" are taken from.
+> **Repeated on [26 December](../2026-12-26-rust-vs-blood/README.md)** with newer programs, twice as many runs and packets
+> lost as stated. The main README now has the figures of that run.
+
+What the README's "Where things stand" of 25 December was taken from.
 
 | File | What |
 |---|---|
