@@ -101,25 +101,53 @@ The ceiling is 160 repairs per 100 originals. See `Session::target_proactive_fec
 
 Where these repairs go within a frame is the sender's choice, and a receiver takes them in any order.
 By default (`RepairTiming::Spread`) one leaves as soon as the rate calls for it, so some leave in the middle of a frame and cannot mend a loss behind them.
-With `RepairTiming::FrameEnd` as many leave behind the last packet of the frame, and each can mend any loss in it.
-With immediate delivery each of them also covers the frame before, as far as the receiver has not acknowledged it: up to twice `fec_window`, and no more than 96 packets if `fec_window` is smaller. So the repairs of the next frame can complete a frame that lost more than its own can mend. (The repairs of a frame of more than 512 packets cover `fec_window`.) Of a frame of more than two thirds of what a repair covers, only the last quarter keeps its repairs back, or the last half from 25 repairs per 100 packets on.
+With `RepairTiming::FrameEnd` they leave behind the last packet of the frame, and each can mend any loss in it.
+With immediate delivery each of them also covers the frame before, as far as the receiver has not acknowledged it: up to twice `fec_window`, and no more than 96 packets if `fec_window` is smaller. So the repairs of the next frame can complete a frame that lost more than its own can mend. (The repairs of a frame of more than 200 packets cover `fec_window`: wider ones cost the server more than they save.) Of a frame of more than two thirds of what a repair covers, only the last quarter keeps its repairs back, or the last half from 25 repairs per 100 packets on.
+The rates above are set by what a receiver reports whose sender spreads the repairs, and that is less than what is lost: a repair in the middle of a burst takes the place of a packet, and one right behind it can mend a loss before it is counted. With all repairs behind the frame the receiver reports every loss at its full length. So for frames of 8 packets or more the sender takes up to a twentieth off the loss and three tenths off the burst beyond its first packet. At the same loss it then sends about as many repairs as with `Spread`.
+If the budget leaves no time to ask for a lost frame once the next one arrives, the repairs of a frame of 2 to 15 packets leave as with `Spread`: they are the last help for the frame before, and one burst could take them all.
 With playout-time delivery, frames of more than two thirds of the window are sent as with `Spread`: with no time for a request, the repairs of the next frame are their last help, and those reach back only if they leave early.
 A frame whose last packet the sender never gets, as in a relay, gets no repairs, and no more than one frame's worth is carried over to the next.
 A repair covers only packets that have been sent. So it also tells a receiver that they were, and, if its window ends with the frame, that nothing of the frame follows but other repairs.
-A receiver with `RepairTiming::FrameEnd` and immediate delivery uses that: it asks for what is missing about 1 ms after the last repair of a frame, or 8 ms at most where they arrive slowly. If the end of a frame and all its repairs are lost, it asks after 4 ms of silence. Where packets overtake each other by more than about 6 ms it does not wait for the end of a frame.
+A receiver with `RepairTiming::FrameEnd` and immediate delivery uses that: it asks for what is missing about 1 ms after the last repair of a frame, or 8 ms at most where they arrive slowly. If the end of a frame and all its repairs are lost, it asks after 4 ms of silence. What is missing of an earlier frame it asks for at once if the answer would come less than 25 ms before the playout time. In a session that carries only frames of one packet, as audio, both settings send the same. Audio between video frames is affected, see below. Where packets overtake each other by more than about 6 ms it does not wait for the end of a frame.
 Neither setting is negotiated and either works with any peer. Where a frame and its repairs take more than about 4 ms, on a slow link or because the sender spreads the frame over time, a receiver without the setting asks before all repairs are there, which costs resends that were not needed. Give such receivers the setting first.
 
-Measured with 256 viewers, 16-packet frames and 24 frames a second, each side with the same setting: at a 90 ms round trip and 10% loss, 7.5% of the frames came more than half a frame interval late with `Spread` and 1.6% with `FrameEnd`; at 13 ms, 1.8% and 0.15%.
-Without loss the two send the same packets. Frames of 2 to 5 packets gain little at a long round trip.
-With 40-packet frames, a 90 ms round trip and 8% loss in bursts of 4, 10% of the frames were late with `Spread` and 1.2% with `FrameEnd`; the slowest 1% took 47 and 42 ms or longer. (10 runs of each, all viewers reporting on change, EPYC 9845, 26 December 2026.)
-There `FrameEnd` sent 5% more packets, and up to 10% more in the simulator, at 10% loss in bursts of 4: its receiver sees such bursts as they are and reports more loss, and the sender answers with more repairs.
-`Spread` stays the default, because `FrameEnd` is not better everywhere (same day and processor):
+Measured with 24 frames a second, a latency budget of 200 ms and both ends with the same setting, `Spread` → `FrameEnd`. Late means more than half a frame interval. A quarter of the viewers each had no loss, 5%, 10%, and 8% in bursts of 4 on average. Round trip 40 ms, no limit on the rate, 10 runs of 4 seconds a side: the late frames of all runs, and medians of the rest (EPYC 9845, 26 December 2026):
 
-- Frames of 2 to 5 packets, and audio, are about as often late with either.
-- With 330-packet frames the server needs 3 to 5% more CPU under loss. At 16 to 40 packets it needs 17 to 22% less.
-- On a link of 100 Mbit/s that was not full, with 5% loss, the viewers needed 22% more CPU. Without a limit on the rate they need less.
-- On a link that the stream and its repairs nearly fill, the extra packets do harm. With 4 viewers and 10% loss in bursts of 4, 25% of the frames were late at 80 Mbit/s and 13% with `Spread`; at 92 Mbit/s it was 0.7% and 12%.
-- All of this was measured with a latency budget of 200 ms. With budgets of about 1.4 to 1.75 round trips, the simulator lost more small frames for good (2.0 and 1.5% of 4-packet frames at 5% loss in bursts).
+| Packets a frame | Viewers | Late at 5% | Late at 10% | Late at 8% in bursts | Slowest 1%, in bursts (ms) | CPU of the server (ms) | CPU of the viewers (ms) |
+|---|---|---|---|---|---|---|---|
+| 2 | 192 | 0.77 → 0.86% | 3.23 → 3.07% | 12.7 → 11.5% | 87.5 → 84.7 | 341 → 335 | 450 → 454 |
+| 5 | 128 | 2.27 → 2.30% | 5.23 → 4.74% | 13.3 → 10.9% | 84.7 → 84.2 | 326 → 300 | 426 → 387 |
+| 16 | 96 | 2.57 → 1.10% | 6.08 → 1.74% | 14.9 → 7.0% | 47.6 → 43.7 | 535 → 342 | 627 → 414 |
+| 40 | 48 | 0.79 → 0.14% | 1.81 → 0.07% | 10.2 → 1.5% | 44.3 → 42.2 | 614 → 395 | 675 → 411 |
+| 120 | 20 | 0.33 → 0.17% | 1.77 → 0.03% | 11.5 → 2.5% | 43.0 → 41.9 | 761 → 683 | 810 → 692 |
+| 330 | 8 | 0.58 → 0.33% | 2.25 → 0.08% | 10.8 → 8.1% | 38.4 → 47.0 | 905 → 860 | 903 → 842 |
+
+Without loss one frame of 330 packets was late with `FrameEnd` and none with `Spread`. At round trips of 13 and 90 ms, and for the late frames also behind a link with room for the stream and 90% more, the picture is the same. (Behind such a link the typical frame comes later, see below.) The number of packets was the same within 3%.
+On links that the stream and its repairs nearly fill `FrameEnd` helps most, as fewer packets have to be sent again: with 4 viewers, 40-packet frames and 10% loss in bursts of 4, 21% of the frames were late at 80 Mbit/s and 1.6% with `FrameEnd`; at 72 Mbit/s 76% and 43%.
+`Spread` stays the default. In three cases `FrameEnd` is worse, or not shown to be as good (same day and processor):
+
+- A server that limits its rate on its own card, with a `tbf` whose burst is smaller than a frame and its repairs. The kernel cuts a train of packets (GSO) that is longer than the burst into single packets, and lets shorter ones pass whole. The trains of `Spread` are shorter, as its repairs leave between the packets. The length of the trains is up to the program that sends, and shorter ones cure this for the viewers. `fanout_bench server-mio --max-train 18000` limits them to 18,000 bytes. With a burst of 20 kB, 4 viewers, 5% loss and a round trip of 40 ms (7 to 10 runs of 3 seconds a side, medians in ms of CPU time):
+
+  | Packets a frame, limit | Who | `Spread` | `Spread`, short trains | `FrameEnd` | `FrameEnd`, short trains |
+  |---|---|---|---|---|---|
+  | 16, 40 Mbit/s | viewers | 86 | 88 | 85 | 83 |
+  | | server | 102 | 101 | 101 | 98 |
+  | 40, 100 Mbit/s | viewers | 114 | 113 | 136 | 94 |
+  | | server | 112 | 114 | 110 | 107 |
+  | 120, 300 Mbit/s | viewers | 208 | 198 | 231 | 192 |
+  | | server | 156 | 154 | 172 | 165 |
+
+  Short trains are not for every server: without a limit on the rate (40 packets, 48 viewers) the server needed 309 ms with `FrameEnd`, 348 with short trains, and 471 with `Spread`. The engines of `wavey-rt-mio` and `wavey-rt` have no such setting yet.
+- Behind a limit in the middle of the path that leaves room for the stream and 90% more, the typical frame of a viewer without loss comes later. For 40 packets a frame, from the stamp of the contributor to the whole frame at the viewer, the median was 1.46 ms with `Spread` and 2.22 with `FrameEnd` (8 runs a side, ranges 1.30 to 1.51 and 2.03 to 2.30). The slowest 5% and 1% came at most 0.3 ms later. The length of the trains is most of the reason: with at most 18,000 bytes a train it was 1.60 ms. (Probably a frame waits behind the long trains for other viewers.) Counted from each viewer's quickest frame the median rose from 0.31 to 0.68 ms with 16 packets a frame and from 0.57 to 1.39 with 40, and by 0.2 ms or less with 2, 5 and 120 packets (10 runs a side).
+- Frames of 8 packets on a link that is nearly full (16 Mbit/s for 4 viewers, 10% loss in bursts of 4). In most runs fewer frames were late, 13% against 17% at the median. But a queue that did not drain made more than 40% late in 6 of 42 runs, and in 2 of 42 with `Spread`. That may be chance.
+
+Other differences:
+
+- Frames of 330 packets with loss in bursts: fewer are late, but at a round trip of 40 ms the slowest 1% come up to 9 ms later. The server needs 3% more CPU at 13 ms, which is within the spread of the runs, and 3 to 5% less at 40 and 90 ms.
+- Frames of 2 to 5 packets gain little, and audio in a session of its own nothing.
+- Audio between video frames of the same session, a packet every 20 ms: in the simulator, with 10% single losses and video frames of 60, 1, 1, 1 and 12 packets in turn, 10.5% of the audio packets came more than 10 ms late with either setting at a round trip of 5 ms, 11.7% and with `FrameEnd` 11.1% at 13 ms, 14.4% and 12.8% at 40 ms (200,000 packets a case). In another simulator there were patterns in which it was worse, by one percentage point at most: 9.2% and 10.2% for the same frames at 5 ms, and 32.7% and 33.6% for frames of 60 and then 23 times 4 packets on a link of 6 Mbit/s at 40 ms.
+- In the simulator, where a link drops nothing however long its queue is, frames of 8 and 12 packets on a link that is too narrow were lost for good about twice as often: 3.5% against 1.7% of the 8-packet frames at 3.6 Mbit/s and 5% loss, 4.0% against 2.2% of the 12-packet frames at 5.4 Mbit/s and 8%, both in bursts of 4. With a queue of at most 125 ms they were not.
+- With budgets of 1.3 to 1.75 round trips about as many frames or fewer are lost for good as with `Spread` (simulator, 5% loss in bursts of 4, 2 to 64 packets).
 
 The loss estimate is an average over seconds, so after a link that was too narrow for a while it is still high.
 Repairs can then cause the loss they are for: a keyframe fits the queue of the link, a keyframe with its repairs does not.

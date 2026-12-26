@@ -588,6 +588,8 @@ pub(crate) struct GsoFlusher {
     /// (`Session::next_timeout_us`); a caller that does not come back then
     /// leaves the rest to its next timer sweep.
     capped: bool,
+    /// No train is longer than this (`--max-train`).
+    max_train: usize,
 }
 
 impl GsoFlusher {
@@ -599,7 +601,7 @@ impl GsoFlusher {
     /// Trains may wait for each other: the caller ends every round of
     /// flushes with `out.release()`.
     fn holding(hold: Hold) -> Self {
-        Self { out: HeldTrains::new(hold), capped: false }
+        Self { out: HeldTrains::new(hold), capped: false, max_train: MAX_GSO_BYTES }
     }
 
     /// Sends (or holds, see [`GsoFlusher::holding`]) what `sess` has for
@@ -648,7 +650,7 @@ impl GsoFlusher {
         let mut rem = max_pkts;
         let mut drained = false;
         while rem > 0 {
-            if pos + MAX_DATAGRAM_LEN > MAX_GSO_BYTES && batch_pkts > 0 {
+            if pos + MAX_DATAGRAM_LEN > self.max_train && batch_pkts > 0 {
                 if self.out.push(fd, pos, seg_len, batch_pkts, 0).is_err() {
                     return (tot_pkts, tot_bytes);
                 }
@@ -1502,6 +1504,11 @@ struct ServerOpts {
     repairs: RepairTiming,
     encrypt: bool,
     use_gso: bool,
+    /// `--max-train N` (`server-mio` only): a GSO train has at most N bytes.
+    /// For a server with a rate limit on its own card: a `tbf` cuts a train
+    /// that is longer than its burst into single packets, which costs the
+    /// viewers more than shorter trains cost the server.
+    max_train: usize,
     /// `--continue-capped 1`: a flush that stops at its packet cap is
     /// continued as soon as the session's pacer allows (see
     /// [`ShardState::mark_cont`]). Off by default, by measurement: with it
@@ -2089,7 +2096,9 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
         let hold = cx.opts.hold;
         let st = ShardState::new(std::mem::take(&mut cx.viewers), &cx.opts);
         let socks = st.specs.iter().enumerate().map(|(k, v)| watch(k, bind_connected_std_udp(v.addr, SOCK_BUF_VIEWER))).collect();
-        Self { cx, st, socks, flusher: GsoFlusher::holding(hold), rxm: RxMulti::new(), next_sweep_us: SWEEP_US, fan_us: Vec::new(), cpu_start, waited_us: 0, asked_us: 0 }
+        let mut flusher = GsoFlusher::holding(hold);
+        flusher.max_train = cx.opts.max_train;
+        Self { cx, st, socks, flusher, rxm: RxMulti::new(), next_sweep_us: SWEEP_US, fan_us: Vec::new(), cpu_start, waited_us: 0, asked_us: 0 }
     }
 
     /// How long the shard may wait before its next turn (µs; 0: look for
@@ -3281,6 +3290,7 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         repairs: parse_repairs(args),
         encrypt: arg_u64(args, "--encrypt", 1) != 0,
         use_gso: arg_u64(args, "--gso", 1) != 0,
+        max_train: (arg_u64(args, "--max-train", MAX_GSO_BYTES as u64) as usize).min(MAX_GSO_BYTES),
         continue_capped: arg_u64(args, "--continue-capped", 0) != 0,
         join_workers: arg_u64(args, "--join-workers", default_join_workers(workers) as u64) as usize,
         uring_shared_sock: match arg_str(args, "--uring-sock", "shared").as_str() {

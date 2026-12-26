@@ -411,15 +411,17 @@ impl HoleTab {
 
     /// Moves the first NAK of the newest holes, up to one that has had its
     /// own, to `at_us`: to an earlier time, or also to a later one, but no
-    /// more than `later_us` after the hole was found. Returns whether any
-    /// moved.
+    /// more than `later_us` after the hole was found, and not if it was to be
+    /// asked for as soon as it was found. Returns whether any moved.
     pub fn first_naks_at(&mut self, at_us: u64, later_us: u64) -> bool {
         let mut moved = false;
         let mut i = self.v.len();
         while i > 0 && self.v[i - 1].1.naks_sent == 0 {
             i -= 1;
             let (key, h) = &mut self.v[i];
-            let at = at_us.min(h.last_nak_us.max(h.detected_us + later_us));
+            let waits = h.last_nak_us > h.detected_us;
+            let latest = h.detected_us + if waits { later_us } else { 0 };
+            let at = at_us.min(h.last_nak_us.max(latest));
             if h.last_nak_us != at {
                 h.last_nak_us = at;
                 let (key, h) = (*key, *h);
@@ -503,7 +505,8 @@ mod tests {
             let mut moved = false;
             for h in self.0.values_mut().rev().take_while(|h| h.naks_sent == 0) {
                 let was = h.last_nak_us;
-                if at < was || later > 0 {
+                // One that is asked for at once does not move to a later time.
+                if at < was || (later > 0 && was > h.detected_us) {
                     h.last_nak_us = at.min(was.max(h.detected_us + later));
                 }
                 moved |= h.last_nak_us != was;
@@ -768,18 +771,20 @@ mod tests {
             (2, h(0, 40, 1)),
             (3, h(5, 90, 0)),
             (4, h(8, 20, 0)),
+            (5, h(12, 12, 0)),
         ] {
             t.insert(key, Hole { end: key, ..hole });
         }
         let first = |t: &HoleTab| t.iter().map(|(_, h)| h.last_nak_us).collect::<Vec<_>>();
         // Earlier, but not later, and none before one that was asked for.
         assert!(t.first_naks_at(60, 0));
-        assert_eq!(first(&t), [50, 40, 60, 20]);
-        // Later, up to 40 after they were found.
+        assert_eq!(first(&t), [50, 40, 60, 20, 12]);
+        // Later, up to 40 after they were found, but not the last one, which
+        // was to be asked for at once.
         assert!(t.first_naks_at(47, 40));
-        assert_eq!(first(&t), [50, 40, 47, 47]);
+        assert_eq!(first(&t), [50, 40, 47, 47, 12]);
         assert!(t.first_naks_at(100, 40));
-        assert_eq!(first(&t), [50, 40, 47, 48]);
+        assert_eq!(first(&t), [50, 40, 47, 48, 12]);
         assert!(!t.first_naks_at(100, 40));
     }
 

@@ -10,7 +10,8 @@
 //! The first is the sender's. A repair covers what was sent before it, so one
 //! that leaves in the middle of a frame is lost on the second half. With
 //! `FrameEnd` the repairs of a frame leave behind its last packet and any of
-//! them mends any loss. Their number stays the same.
+//! them mends any loss. At the same loss there are about as many of them
+//! ([`Session::repair_rate_ppm`]).
 //!
 //! The second is the receiver's. A repair names the newest packet it covers:
 //! that packet has been sent, whether it arrived or not, and if it ends the
@@ -21,7 +22,10 @@
 //! spreads its repairs, many of those are on their way or mended at once, and
 //! the higher loss it would report calls for more repairs.)
 
-use super::{DeliveryMode, PendingRepair, Priority, Session, SourceMeta, MAX_PENDING_REPAIRS};
+use super::rcv_slot::Slot;
+use super::{
+    DeliveryMode, PendingRepair, Priority, Session, SourceMeta, MAX_PENDING_REPAIRS, NO_LOSS_PPM,
+};
 use crate::fec::seq_lt;
 
 /// A frame is over when nothing of it has come for this long (µs), if its
@@ -38,17 +42,27 @@ const FRAME_WAIT_US: u64 = 25_000;
 /// `fec_window`, and that is 32 or more in every preset.
 const TWO_FRAMES: u16 = 96;
 /// Repairs of a longer frame cover no more than `fec_window`. Such a frame has
-/// many repairs, and one over twice the packets takes a receiver more than
-/// twice the work: at 25% loss and 400 Mbit/s so much that the limits on what
-/// a peer may cost ([`SessionLimits`](super::SessionLimits)) made frames late.
-const LONG_FRAME: u16 = 512;
+/// many repairs, and a wider one takes the sender more work. Measured with 5%
+/// loss and 8% in bursts of 4 (EPYC 9845, 26 December 2026): with 96 packets a
+/// repair the server needed as much as with `Spread` at 200 packets a frame
+/// and 4% more at 330, with 64 packets a repair 1 to 4% less than `Spread` at
+/// 330. (Of still longer frames the receiver has more work than
+/// [`SessionLimits`](super::SessionLimits) allows a peer to cause.)
+const LONG_FRAME: u16 = 200;
+/// From so many packets a frame on `Spread` puts repairs between them often
+/// enough to change what the receiver reports ([`Session::repair_rate_ppm`]).
+const MIXED_FRAME: u16 = 8;
+/// Frames of fewer packets are often lost whole, and then the repairs of the
+/// next one can be the last help
+/// ([`Session::is_last_help_for_frame_before`]).
+const SHORT_FRAME: u16 = 16;
 
 /// Where the repairs of a frame go that are sent ahead of any request
 /// ([`SessionConfig::repair_timing`](super::SessionConfig::repair_timing)).
 ///
 /// Each end decides for itself and nothing is negotiated: either end works
-/// with a peer of any release and any setting. Frames of one packet, audio
-/// for instance, are sent and recovered the same way with both.
+/// with a peer of any release and any setting. A session that carries only
+/// frames of one packet, audio for instance, sends the same with both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RepairTiming {
@@ -58,15 +72,15 @@ pub enum RepairTiming {
     /// works on parts of a frame.
     #[default]
     Spread,
-    /// Behind the last packet of the frame. As many as with `Spread`, but each
-    /// one mends any loss of the frame, so that more frames are complete when
+    /// Behind the last packet of the frame. About as many as with `Spread`, but
+    /// each one mends any loss of the frame, so that more frames are complete when
     /// the last packet is in, instead of a round trip or a frame later.
     ///
     /// With [`DeliveryMode::Immediate`] each also covers the frame before, as
     /// far as the receiver has not acknowledged it: up to twice
     /// [`fec_window`](super::SessionConfig::fec_window), and no more than 96
     /// packets if `fec_window` is smaller. (The repairs of a frame of more than
-    /// 512 packets cover `fec_window`.) Of a frame of more than two thirds of
+    /// 200 packets cover `fec_window`.) Of a frame of more than two thirds of
     /// what a repair covers, only the last quarter keeps its repairs back, or the last half
     /// from 25 repairs per 100 packets on; up to there they leave as with
     /// `Spread`. With playout-time delivery frames of more than two thirds of
@@ -118,7 +132,7 @@ impl Session {
     #[inline]
     fn tail_len(&self, count: u16, rate_ppm: u32) -> u16 {
         let window = self.repair_window(count);
-        if u32::from(count) * 3 <= u32::from(window) * 2 {
+        if self.holds_whole_frame(count) {
             count
         } else if self.cfg.delivery_mode != DeliveryMode::Immediate {
             0
@@ -127,6 +141,69 @@ impl Session {
         } else {
             window.div_ceil(2)
         }
+    }
+
+    #[inline]
+    fn holds_whole_frame(&self, count: u16) -> bool {
+        u32::from(count) * 3 <= u32::from(self.repair_window(count)) * 2
+    }
+
+    /// How many repairs per million packets go with a frame of `count`.
+    ///
+    /// The rates are set by what a receiver reports whose sender spreads the
+    /// repairs, and that is less than what is lost. Repairs between the
+    /// packets of a frame are part of its bursts, so fewer of its own packets
+    /// are missing in a row, and one right behind a lost packet can mend it
+    /// before the receiver counts it. When all repairs leave behind the frame,
+    /// the receiver sees every loss at its full length, and the sender would
+    /// answer with up to a fifth more repairs. On a link that is nearly full
+    /// they are lost too, and call for more still. So take off what the
+    /// receiver would not have seen: in the simulator 2 to 15% of the loss and
+    /// a fifth to a quarter of a burst beyond its first packet. (A little more
+    /// is taken off the burst, for as many packets as with `Spread` or fewer.)
+    #[inline]
+    pub(super) fn repair_rate_ppm(&self, priority: Priority, count: u16) -> u32 {
+        let rate_ppm = self.target_proactive_fec_ppm(priority);
+        if rate_ppm == 0 || count < MIXED_FRAME || !self.asks_at_frame_end() {
+            return rate_ppm;
+        }
+        // Of a longer frame only the end is like that.
+        let held = u32::from(self.tail_len(count, rate_ppm)) * 256 / u32::from(count);
+        let (loss, burst) = (self.peer_loss_ppm, self.peer_burst_fp8);
+        let beyond = u32::from(burst.saturating_sub(256));
+        let burst = burst - (beyond * 3 / 10 * held / 256) as u16;
+        let loss = loss - loss / 20 * held / 256;
+        self.proactive_fec_ppm(priority, loss.max(NO_LOSS_PPM), burst)
+    }
+
+    /// Whether the repairs of this frame are the last that can still complete
+    /// the frame before it: that one is not acknowledged and still of use, but
+    /// if the receiver asks when this frame arrives, it gets no answer
+    /// (`late_limit_us`). Then they had better not leave all together, where
+    /// one burst takes them all. That counts for frames of a few packets,
+    /// which are often lost whole; a longer one loses less with its repairs
+    /// behind it also here. (The budget is then longer than the time between
+    /// two frames, by less than three quarters of a round trip.) It goes by
+    /// when the two frames were handed over, so the pacer has no say in it.
+    pub(super) fn is_last_help_for_frame_before(
+        &self,
+        last_sent_seq: u32,
+        meta: SourceMeta,
+    ) -> bool {
+        if !(2..SHORT_FRAME).contains(&meta.frag_count) || !self.asks_at_frame_end() {
+            return false;
+        }
+        // (What is acknowledged or given up is no longer in `snd`.)
+        let before = last_sent_seq.wrapping_sub(u32::from(meta.frag_idx) + 1);
+        let origin_us = |seq: u32| {
+            let slot = self.snd.get(seq as usize & self.snd_mask);
+            slot.filter(|s| s.seq == seq).map(|s| s.origin_us)
+        };
+        let (Some(before), Some(this)) = (origin_us(before), origin_us(last_sent_seq)) else {
+            return false;
+        };
+        let age = this.saturating_sub(before);
+        age < self.cfg.latency_us && age + u64::from(self.rtt.srtt_us()) > self.late_limit_us()
     }
 
     /// Whether the repairs this packet calls for wait for the end of its
@@ -235,7 +312,7 @@ impl Session {
     /// 10 frames a second, 100 ms.
     #[inline]
     pub(super) fn expects_repairs(&self, now_us: u64) -> bool {
-        let recent_us = if self.asks_at_frame_end() {
+        let recent_us = if self.asks_at_frame_end() && self.newest_frame_has_end() {
             250_000
         } else {
             100_000
@@ -249,7 +326,7 @@ impl Session {
     /// (other) repairs are still to come: what is missing is asked for once
     /// they have stopped.
     pub(super) fn note_frame_end(&mut self, now_us: u64, end: u32) {
-        if !self.asks_at_frame_end() {
+        if !self.asks_at_frame_end() || !self.newest_frame_has_end() {
             return;
         }
         if self.frame_repair_end == end {
@@ -283,6 +360,13 @@ impl Session {
         }
     }
 
+    /// Whether the newest frame has several packets. One of a single packet,
+    /// as audio, has no end to wait for, and its repairs come at any time.
+    #[inline]
+    fn newest_frame_has_end(&self) -> bool {
+        self.newest_frame_seq != self.expected_tail_seq
+    }
+
     /// Whether packets overtake each other so widely that a frame still comes
     /// in behind its repairs. Then a repair says nothing about its end, and
     /// each one would put a request off once more.
@@ -301,10 +385,108 @@ impl Session {
     /// How long a packet that is missing from `first` on waits for the end of
     /// its frame before it is asked for, if the repairs that can mend it leave
     /// there.
-    pub(super) fn frame_wait_us(&self, first: u32) -> Option<u64> {
+    pub(super) fn frame_wait_us(&self, now_us: u64, first: u32) -> Option<u64> {
+        if !self.asks_at_frame_end() {
+            return None;
+        }
+        if self.is_too_late_to_wait(now_us, first) {
+            return Some(0);
+        }
         let to_end = self.expected_tail_seq.wrapping_sub(first);
         let waits = self.tail_armed && to_end < u32::from(self.cfg.fec_window);
-        (waits && self.asks_at_frame_end() && !self.repairs_overtake_frames())
-            .then_some(FRAME_WAIT_US)
+        (waits && !self.repairs_overtake_frames()).then_some(FRAME_WAIT_US)
+    }
+
+    /// Whether packets are missing from a frame before the newest one, and to
+    /// wait for the end of the newest could cost them the last request that is
+    /// still answered. A frame that is lost whole shows only when the next one
+    /// begins, and by then its time may be nearly over: with a budget of 70 ms,
+    /// 24 frames a second and a 40 ms round trip a request 1 ms later came too
+    /// late. How old the frame is the receiver cannot know, only that it is
+    /// newer than the last packet that arrived before it.
+    fn is_too_late_to_wait(&self, now_us: u64, first: u32) -> bool {
+        if !self.newest_frame_has_end() || !seq_lt(first, self.newest_frame_seq) {
+            return false;
+        }
+        let Some(last) = self.rcv.slot(self.rcv_highest) else {
+            return false;
+        };
+        let due_us = self.playout.delivery_time_us(last.timestamp_us());
+        let answered_us = (now_us + u64::from(self.rtt.srtt_us())) as i64;
+        due_us - answered_us < FRAME_WAIT_US as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::SessionConfig;
+    use super::*;
+
+    /// The rate for a frame of `count` after a report of this loss (packets
+    /// of a million) and mean burst (packets).
+    fn rate(timing: RepairTiming, count: u16, loss_ppm: u32, burst: u16) -> u32 {
+        let mut s = Session::new(SessionConfig {
+            fec_window: 48,
+            repair_timing: timing,
+            delivery_mode: DeliveryMode::Immediate,
+            ..SessionConfig::mesh_video(200_000)
+        });
+        s.peer_loss_ppm = loss_ppm;
+        s.peer_burst_fp8 = burst * 256;
+        s.repair_rate_ppm(Priority::Ref, count)
+    }
+
+    /// Single losses at 5%: 2.4 repairs for each packet lost and 4.8% on top.
+    /// Of a frame that is held back as a whole a twentieth of the loss is
+    /// taken off, of a longer one in proportion to the part held back.
+    #[test]
+    fn a_twentieth_is_taken_off_the_loss_as_far_as_the_frame_is_held_back() {
+        use RepairTiming::{FrameEnd, Spread};
+        for count in [2, 8, 40, 330] {
+            assert_eq!(rate(Spread, count, 50_000, 1), 168_000, "{count}");
+        }
+        for (count, loss_ppm) in [
+            (7, 50_000),
+            (8, 47_500),
+            (16, 47_500),
+            (40, 47_500),
+            (64, 47_500),
+            // Held back: the last 24 of 120, and the last 12 of 330.
+            (120, 50_000 - 2_500 * 51 / 256),
+            (330, 50_000 - 2_500 * 9 / 256),
+        ] {
+            let want = loss_ppm * 240 / 100 + 48_000;
+            assert_eq!(rate(FrameEnd, count, 50_000, 1), want, "{count}");
+        }
+    }
+
+    /// Bursts of 4 at 2%: three tenths of what is beyond the first packet are
+    /// taken off, again in proportion to the part held back.
+    #[test]
+    fn three_tenths_are_taken_off_a_burst_as_far_as_the_frame_is_held_back() {
+        use RepairTiming::{FrameEnd, Spread};
+        let want = |loss_ppm: u32, beyond_fp8: u32| {
+            loss_ppm * 240 / 100 + 48_000 + beyond_fp8 * loss_ppm / 192
+        };
+        for count in [2, 8, 40, 330] {
+            assert_eq!(rate(Spread, count, 20_000, 4), want(20_000, 768), "{count}");
+        }
+        for (count, held) in [(8, 256), (40, 256), (64, 256), (120, 51), (330, 9)] {
+            let loss_ppm = 20_000 - 1_000 * held / 256;
+            let beyond = 768 - 230 * held / 256;
+            let got = rate(FrameEnd, count, 20_000, 4);
+            assert_eq!(got, want(loss_ppm, beyond), "{count}");
+        }
+    }
+
+    /// A loss of 0.1% or more is answered. What is taken off must not hide
+    /// one that is just above that.
+    #[test]
+    fn a_loss_just_above_the_threshold_still_brings_repairs() {
+        use RepairTiming::FrameEnd;
+        for loss_ppm in [1_000, 1_020, 1_052] {
+            assert_eq!(rate(FrameEnd, 40, loss_ppm, 1), 50_400, "{loss_ppm}");
+        }
+        assert_eq!(rate(FrameEnd, 40, 999, 1), 0);
     }
 }
