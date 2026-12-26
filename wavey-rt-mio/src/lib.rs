@@ -429,6 +429,7 @@ pub struct Engine {
     ready: VecDeque<usize>,
     /// The others that have some.
     held: Held,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     punctual: Punctual,
     /// Future deadlines, `(due, slot)`: one entry per slot at most.
     deadlines: BTreeSet<(u64, usize)>,

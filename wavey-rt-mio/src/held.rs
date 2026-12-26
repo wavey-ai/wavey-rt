@@ -90,6 +90,7 @@ impl Media {
 pub(crate) struct Held {
     count: usize,
     /// There is or was a session that delivers at a playout time.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     playout: bool,
     /// No session that waits has an earlier deadline.
     from: u64,
@@ -121,6 +122,7 @@ impl Held {
     /// Whether playout times matter here. With immediate delivery in all
     /// sessions media waits only behind a missing packet, and the end of that
     /// wait is no time that anybody asked for.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn for_playout(&self) -> bool {
         self.playout
