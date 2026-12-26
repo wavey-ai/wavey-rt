@@ -51,9 +51,10 @@ const PORTION: usize = 8;
 const PORTIONS: usize = 8;
 
 /// From so many sessions on an engine does it without being told: the smallest
-/// of the numbers that were measured (64, 128, 192, 256, 384, 512 and more) from
-/// which on the tail gains and the processor does not pay. The tail gains from
-/// 192 on, but with 384 sessions of audio that took the thread 6% more time.
+/// of the numbers that were measured (64, 128, 192, 256, 384, 448, 512 and more)
+/// from which on the tail gains and no cost was found. The tail gains from 192 on,
+/// but with 384 sessions of audio that took the thread 6 to 7% more time and with
+/// 448 3%. (From 512 on up to 4% is not excluded.)
 const BY_ITSELF: usize = 512;
 
 /// Nobody who is later than this (µs) is left to another pass.
@@ -76,15 +77,18 @@ impl Engine {
     /// p99 0.33 ms earlier (0.03 to 0.60), thread time +0.7% (-3.4 to +4.3).
     /// With more it matters more: 1,024 of audio p99 2.3 ms earlier (2.0 to
     /// 2.6), thread time +2.1% (-1.9 to +6.7); 768 that send back p99 1.8 ms
-    /// earlier (1.2 to 2.5), +2.2% (-0.6 to +3.5). A server's fan-out to 512
-    /// and to 1,536 viewers: no difference outside chance in its thread time
-    /// (0.0%, -1.1 to +12.6; +0.1%, -2.4 to +3.1) or in the p99.
+    /// earlier (1.2 to 2.5), +2.2% (-0.6 to +3.5). Fan-out to 1,024 viewers of
+    /// one engine, 24 frames/s of 10 kB (`engine_fan`) and 50 of 160 B
+    /// (`runtime_fan`): no difference outside chance in the server's thread time
+    /// (-1.3%, -4.6 to +3.6; +1.2%, -2.6 to +4.5) or in the p99.
     ///
     /// With fewer sessions it is worth asking for if the slowest packets count
     /// more than the processor. Audio, runs with a p99 above 0.8 ms without and
     /// with it, and thread time: 192 sessions 4 and 0 of 32, +3.8% (-1.7 to
     /// +12.7); 256 sessions 14 and 0 of 32, +3.8% (-2.0 to +7.5); 384 sessions
-    /// 29 and 0 of 68, +6.1% (+1.7 to +11.3). Sent back: 256 sessions 9 and 0
+    /// 29 and 0 of 68, +6.1% (+1.7 to +11.3). (Again, 96 pairs each: 384 sessions
+    /// 78 and 0, +6.9%, +1.7 to +10.4; 448 sessions 83 and 0, p99 1.6 ms earlier,
+    /// +3.4%, +1.0 to +7.5.) Sent back: 256 sessions 9 and 0
     /// of 32, +5.7% (+0.1 to +9.0); 64 sessions with 12,800 packets/s in all,
     /// p99 29 µs and p99.9 84 µs earlier, +3.9%. With 8 it does nothing. An
     /// engine that hands what it receives from 64 sessions to an application
