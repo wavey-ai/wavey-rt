@@ -290,6 +290,15 @@ impl Fe {
         x
     }
 
+    /// 1/self, and zero for zero, in constant time, by the division steps of
+    /// `inverse.rs`: less time than [`Fe::invert`] on Zen 3 and Zen 5, and fewer
+    /// instructions on those and on AArch64 (25 December 2026; the time on an ARM
+    /// processor was not measured). [`Fe::invert`] is a `const fn`, for the table.
+    #[inline(always)]
+    pub(crate) fn inverse(&self) -> Self {
+        Self::from_words(&crate::inverse::invert(&self.to_words()))
+    }
+
     /// 1/self, and zero for zero: self^(p - 2), with p - 2 = 2^255 - 21.
     ///
     /// The chain of squarings and multiplications is the usual one for this p, as in

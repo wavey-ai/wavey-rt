@@ -7,8 +7,7 @@
 
 use std::hint::black_box;
 use std::time::Instant;
-use x25519_simd::kernel::{shared_secret, Kernel};
-use x25519_simd::public_key;
+use x25519_simd::kernel::{public_key, shared_secret, Kernel};
 
 type Call = Box<dyn Fn(&[u8; 32], &[u8; 32], &mut [u8; 32])>;
 
@@ -18,11 +17,14 @@ fn main() {
     let rounds: usize = args.next().map_or(400, |n| n.parse().expect("a number"));
     let secret = [0x5a; 32];
     let mut peer = [0; 32];
-    public_key(&[0x33; 32], &mut peer);
-    let mut calls: Vec<(String, Call)> = vec![(
-        "public_key".into(),
-        Box::new(|k, _, out| public_key(k, out)),
-    )];
+    x25519_simd::public_key(&[0x33; 32], &mut peer);
+    let mut calls: Vec<(String, Call)> = Vec::new();
+    for kernel in Kernel::available() {
+        calls.push((
+            format!("public_key {kernel:?}"),
+            Box::new(move |k, _, out| public_key(kernel, k, out)),
+        ));
+    }
     for kernel in Kernel::available() {
         calls.push((
             format!("shared_secret {kernel:?}"),

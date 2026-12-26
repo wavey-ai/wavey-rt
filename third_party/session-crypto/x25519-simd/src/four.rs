@@ -36,4 +36,20 @@ pub(crate) trait Four: Copy {
     fn alternate(self, a: Self::Loose, b: Self::Loose) -> Self::Loose;
     /// `yes` or `no`, in constant time.
     fn select(self, mask: Mask, yes: Self::Loose, no: Self::Loose) -> Self::Loose;
+
+    // What the multiples of the base point need besides (`crate::edwards`).
+
+    /// The same numbers, as a multiplication gives them.
+    fn tight(self, a: Self::Loose) -> Self::Tight;
+    /// Lane `P >> 2·i & 3` of `a` in lane i: [`crate::lanes::Lanes::permute`].
+    fn permute<const P: i32>(self, a: Self::Loose) -> Self::Loose;
+    /// The same for the other kind.
+    fn permute_tight<const P: i32>(self, a: Self::Tight) -> Self::Tight;
+    /// Lane i of `b` where bits 2·i and 2·i + 1 of `M` are set, of `a` where they are
+    /// clear: [`crate::lanes::Lanes::blend`].
+    fn blend<const M: i32>(self, a: Self::Loose, b: Self::Loose) -> Self::Loose;
+    /// The same for the other kind.
+    fn blend_tight<const M: i32>(self, a: Self::Tight, b: Self::Tight) -> Self::Tight;
+    /// Row `index` of `table`, or zeroes if there is none: all of the table is read.
+    fn select_row(self, table: &[[u64; 12]; 8], index: u64) -> [u64; 12];
 }

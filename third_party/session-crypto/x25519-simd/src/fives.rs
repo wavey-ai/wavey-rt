@@ -247,4 +247,29 @@ impl<W: Words> Four for Fives<W> {
         let mask = W::mask(self.0, mask);
         FiveLimbs(limbs!(I => no.0[I].or_if(yes.0[I], mask)))
     }
+
+    #[inline(always)]
+    fn tight(self, a: FiveLimbs<W>) -> FiveLimbs<W> {
+        a
+    }
+    #[inline(always)]
+    fn permute<const P: i32>(self, a: FiveLimbs<W>) -> FiveLimbs<W> {
+        FiveLimbs(limbs!(I => a.0[I].permute::<P>()))
+    }
+    #[inline(always)]
+    fn permute_tight<const P: i32>(self, a: FiveLimbs<W>) -> FiveLimbs<W> {
+        self.permute::<P>(a)
+    }
+    #[inline(always)]
+    fn blend<const M: i32>(self, a: FiveLimbs<W>, b: FiveLimbs<W>) -> FiveLimbs<W> {
+        FiveLimbs(limbs!(I => a.0[I].blend::<M>(b.0[I])))
+    }
+    #[inline(always)]
+    fn blend_tight<const M: i32>(self, a: FiveLimbs<W>, b: FiveLimbs<W>) -> FiveLimbs<W> {
+        self.blend::<M>(a, b)
+    }
+    #[inline(always)]
+    fn select_row(self, table: &[[u64; 12]; 8], index: u64) -> [u64; 12] {
+        W::select_row(self.0, table, index)
+    }
 }

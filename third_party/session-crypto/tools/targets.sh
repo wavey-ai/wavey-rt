@@ -11,7 +11,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 TARGETS=${TARGETS:-"
   x86_64-unknown-linux-gnu x86_64-unknown-linux-musl i686-unknown-linux-gnu
-  aarch64-unknown-linux-gnu aarch64-unknown-linux-musl
+  aarch64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-unknown-linux-ohos
   riscv64gc-unknown-linux-gnu loongarch64-unknown-linux-gnu powerpc64le-unknown-linux-gnu
   aarch64-linux-android x86_64-linux-android armv7-linux-androideabi i686-linux-android
   aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-tvos

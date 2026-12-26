@@ -24,10 +24,20 @@ fn xor5(a: V, b: V, c: V, d: V, e: V) -> V {
     veor3q_u64(veor3q_u64(a, b, c), d, e)
 }
 
+/// Not measured on Arm: as it was, with `rax1` for theta.
+const REORDERED: bool = false;
+
 #[target_feature(enable = "neon,sha3")]
 #[inline]
 fn theta(c: V, d: V) -> V {
     vrax1q_u64(c, d)
+}
+
+/// Only for the form of the round that is not used here.
+#[target_feature(enable = "neon,sha3")]
+#[inline]
+fn rol1(d: V) -> V {
+    vrax1q_u64(vdupq_n_u64(0), d)
 }
 
 /// `xar` rotates to the right, by `L`.
@@ -54,5 +64,5 @@ fn splat(rc: u64) -> V {
 #[target_feature(enable = "neon,sha3")]
 #[inline(never)]
 pub(super) fn x2<const USED: usize>(flat: &mut [u64], stride: usize, j: usize) {
-    kernel!(2, splat, flat, stride, j);
+    kernel!(2, USED, splat, flat, stride, j);
 }

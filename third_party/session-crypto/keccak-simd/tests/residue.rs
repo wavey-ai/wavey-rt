@@ -305,7 +305,34 @@ fn streams<const RATE: usize, const N: usize, const L: usize, const T: usize, co
         report.wiped_all(&what("squeeze, short"), AFTER_COPYING, || {
             batch.squeeze(few.each_mut());
         });
+        short_words::<RATE, N, 24>(report);
+        short_words::<RATE, N, 128>(report);
     }
+}
+
+/// Whole words from the middle of a block, and all in the same one: they are only copied,
+/// for up to eight states either state by state (24 bytes) or word by word (128).
+fn short_words<const RATE: usize, const N: usize, const M: usize>(report: &mut Report) {
+    let what = |what: &str| format!("XofBatch<{RATE}, {N}>::squeeze, 8 bytes, then {M}{what}");
+    let (mut first, mut out) = (Box::new([[0; 8]; N]), Box::new([[0; M]; N]));
+    let mut batch = Box::new(XofBatch::<RATE, N>::new());
+    report.nothing_left(&what(""), |s| {
+        batch.start([part::<32>(s, 0); N]);
+        batch.squeeze(first.each_mut());
+        batch.squeeze(out.each_mut());
+    });
+    // One for each time that `deeper_than_wiped` makes the call.
+    let mut batches: [_; 5] = from_fn(|_| {
+        let mut batch = Box::new(XofBatch::<RATE, N>::new());
+        batch.start([&[1]; N]);
+        batch.squeeze(first.each_mut());
+        batch
+    });
+    let mut batches = batches.iter_mut();
+    report.wiped_all(&what(", depth"), AFTER_COPYING, || {
+        let batch = batches.next().expect("a batch for each call");
+        batch.squeeze(out.each_mut());
+    });
 }
 
 /// The functions for a whole batch, of inputs of `L` bytes.

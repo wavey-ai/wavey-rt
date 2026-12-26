@@ -25,7 +25,7 @@ mod linux {
     use std::process::Command;
     use test_support::trace::{between_marks, Trace};
     use test_support::{hex, unhex};
-    use x25519_simd::kernel::{shared_secret, Kernel};
+    use x25519_simd::kernel::{self, shared_secret, Kernel};
     use x25519_simd::public_key;
 
     /// The first argument of the program that is traced.
@@ -56,6 +56,9 @@ mod linux {
                 return Box::new(move |k, u, out| {
                     let _ = black_box(shared_secret(kernel, k, u, out));
                 });
+            }
+            if name == format!("public_key {kernel:?}") {
+                return Box::new(move |k, _, out| kernel::public_key(kernel, k, out));
             }
         }
         match name {
@@ -161,6 +164,7 @@ mod linux {
         let kernels = Kernel::available();
         let mut names = vec![("public_key".to_string(), PEER)];
         for kernel in &kernels {
+            names.push((format!("public_key {kernel:?}"), PEER));
             names.push((format!("shared_secret {kernel:?}"), PEER));
         }
         // One is enough: it is the same code until the ladder has ended.
@@ -183,7 +187,7 @@ mod linux {
         }
         for missing in [Kernel::Ifma, Kernel::Avx2] {
             if !kernels.contains(&missing) {
-                println!("trace: SKIPPED: this processor cannot run the {missing:?} ladder");
+                println!("trace: SKIPPED: this processor cannot run the {missing:?} kernel");
             }
         }
         assert!(!failed, "the compiled code depends on the secret");
