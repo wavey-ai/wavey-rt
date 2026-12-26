@@ -24,12 +24,13 @@
 //! spreads its repairs, many of those are on their way or mended at once, and
 //! the higher loss it would report calls for more repairs.)
 
-use super::change::MANY_PPM;
+use super::change::{MANY_PPM, QUEUE_US};
 use super::rcv_slot::Slot;
 use super::{
-    DeliveryMode, PendingRepair, Priority, Session, SourceMeta, MAX_PENDING_REPAIRS, NO_LOSS_PPM,
+    DeliveryMode, FecMode, PendingRepair, Priority, Session, SourceMeta, MAX_PENDING_REPAIRS,
+    NO_LOSS_PPM,
 };
-use crate::fec::seq_lt;
+use crate::fec::{seq_lt, MAX_WINDOW};
 
 /// A frame is over when nothing of it has come for this long (µs), if its
 /// last packet or a repair that covers it was seen.
@@ -44,6 +45,13 @@ const FRAME_WAIT_US: u64 = 25_000;
 /// keeps 64 packets more behind the first missing one than its own
 /// `fec_window`, and that is 32 or more in every preset.
 const TWO_FRAMES: u16 = 96;
+/// So many packets more than its own `fec_window` a receiver keeps behind the
+/// first missing one (`fec_keep_back`): while a queue shows a repair covers as
+/// many ([`Session::shows_queue`]). One with a smaller `fec_window` than the
+/// sender's keeps fewer. But the repair begins at the first packet that is not
+/// acknowledged, and behind a queue that is the first missing one, or close to
+/// it: with 32 at the receiver and 64 at the sender as much is saved.
+const KEPT_BEHIND: u16 = 64;
 /// A repair covers no more than so many frames before its own, except as far
 /// as `fec_window` reaches. In a queue that never drains older ones are
 /// already given up, and what is missing of them is only in the way.
@@ -112,6 +120,14 @@ pub enum RepairTiming {
     /// `Spread`. With playout-time delivery frames of more than two thirds of
     /// `fec_window` are sent as with `Spread`.
     ///
+    /// While the link seems to drop what does not fit its queue it is
+    /// different, for the sake of keyframes: the reports call for 40 or more
+    /// repairs per 100 packets, and the round trip is 2 ms or more above the
+    /// shortest one. Then each covers up to `fec_window` and 64 packets, also of
+    /// a long frame before. A frame of up to so many packets goes before all its
+    /// repairs, and the five frames behind one more than twice as long send
+    /// theirs as with `Spread`.
+    ///
     /// A receiver with `FrameEnd` and [`DeliveryMode::Immediate`] also asks
     /// for what is still missing about 1 ms after the last repair of the
     /// frame, instead of 4 to 12 ms after the last packet.
@@ -124,9 +140,52 @@ impl Session {
         self.cfg.repair_timing == RepairTiming::FrameEnd
     }
 
+    /// Whether the link seems to drop what does not fit its queue: the reports
+    /// call for `MANY_PPM` repairs or more, and the round trip is longer than
+    /// the shortest one by `QUEUE_US`.
+    ///
+    /// Then it is the long frames that are lost, and the keyframes among them.
+    /// A queue passes what comes first. So with `FrameEnd` a long frame goes
+    /// before its repairs ([`holds_whole_frame`](Self::holds_whole_frame)).
+    /// What is missing of it is its end, many packets in a row, and the frames
+    /// behind it have to bring it: their repairs reach back as far as the
+    /// receiver keeps packets ([`repair_window`](Self::repair_window)) and leave
+    /// between their packets, not behind all of them, where the queue is full
+    /// again ([`follows_long_frame`](Self::follows_long_frame)).
+    ///
+    /// On a link that only loses packets the round trip stays short, and nothing
+    /// of this happens. (Nor with a fixed rate of repairs, which says nothing
+    /// about the link.)
+    #[inline]
+    fn shows_queue(&self) -> bool {
+        self.asks_at_frame_end()
+            && self.cfg.fec_mode == FecMode::Adaptive
+            && self.rtt.srtt_us() >= self.rtt.min_rtt_us().saturating_add(QUEUE_US)
+            && self.target_proactive_fec_ppm(Priority::Ref) >= MANY_PPM
+    }
+
+    /// Whether one of the frames that repairs reach back to is more than twice
+    /// as long as the one that `last_sent_seq`, its packet `meta`, belongs to.
+    /// (What is acknowledged or given up is no longer in `snd`.)
+    fn follows_long_frame(&self, last_sent_seq: u32, meta: SourceMeta) -> bool {
+        let mut last = last_sent_seq.wrapping_sub(u32::from(meta.frag_idx) + 1);
+        for _ in 0..FRAMES_BEFORE {
+            let slot = self.snd.get(last as usize & self.snd_mask);
+            let Some(before) = slot.filter(|s| s.seq == last) else {
+                return false;
+            };
+            if before.frag_count > 2 * meta.frag_count {
+                return true;
+            }
+            last = last.wrapping_sub(u32::from(before.frag_idx) + 1);
+        }
+        false
+    }
+
     /// How many packets a repair covers at most that is sent for a frame of
     /// `count`: with `FrameEnd` and immediate delivery up to twice
-    /// `fec_window`, where the frame is not longer than `LONG_FRAME`.
+    /// `fec_window`, where the frame is not longer than `LONG_FRAME`. While a
+    /// queue shows it is `fec_window` and `KEPT_BEHIND`.
     ///
     /// Over a round trip longer than the time between two frames nothing else
     /// can still mend the frames before when this one comes. With `Spread` the
@@ -140,6 +199,9 @@ impl Session {
         if !self.asks_at_frame_end() || !(2..=LONG_FRAME).contains(&count) {
             return window;
         }
+        if self.shows_queue() {
+            return window.saturating_add(KEPT_BEHIND).min(MAX_WINDOW as u16);
+        }
         TWO_FRAMES.min(window.saturating_mul(2)).max(window)
     }
 
@@ -152,7 +214,8 @@ impl Session {
     /// repair that covers only a small part of so long a frame may have more
     /// missing packets in it than the others can make up for, and then it mends
     /// nothing of its own frame either. So it does not reach further back for
-    /// less than half of a frame more than twice as long.
+    /// less than half of a frame more than twice as long. (Except while a queue
+    /// shows: then nothing else brings the end of that frame.)
     ///
     /// `fec_window` and twice the length of its frame it covers in any case.
     /// Where a link only loses packets that is the last help for the end of a
@@ -176,6 +239,7 @@ impl Session {
             let count = u32::from(before.frag_idx) + 1;
             if before.frag_count > 2 * meta.frag_count
                 && 2 * (window - own) < count.min(avail - own)
+                && !self.shows_queue()
             {
                 break;
             }
@@ -186,7 +250,8 @@ impl Session {
     }
 
     /// How many of the last packets of a frame of `count` share the repairs
-    /// behind it: all up to two thirds of the window of a repair. Behind a
+    /// behind it: all up to two thirds of the window of a repair, or up to the
+    /// whole of it while a queue shows. Behind a
     /// longer frame a repair covers less and less of what came before, so every
     /// repair kept back is one less for that. With few repairs that costs more
     /// than it gains, and only a quarter of a window keeps them back, not half.
@@ -211,7 +276,8 @@ impl Session {
 
     #[inline]
     fn holds_whole_frame(&self, count: u16) -> bool {
-        u32::from(count) * 3 <= u32::from(self.repair_window(count)) * 2
+        let window = self.repair_window(count);
+        u32::from(count) * 3 <= u32::from(window) * 2 || (count <= window && self.shows_queue())
     }
 
     /// Whether any repairs wait for the end of their frame, with immediate
@@ -352,12 +418,19 @@ impl Session {
     }
 
     /// Whether the repairs this packet calls for wait for the end of its
-    /// frame, at `rate_ppm` repairs per million packets. (A frame of one
-    /// packet has no other end.)
+    /// frame, at `rate_ppm` repairs per million packets, when `last_sent_seq`,
+    /// its packet `meta`, has been sent. (A frame of one packet has no other
+    /// end.)
     #[inline]
-    pub(super) fn holds_repairs(&self, meta: SourceMeta, rate_ppm: u32) -> bool {
+    pub(super) fn holds_repairs(
+        &self,
+        last_sent_seq: u32,
+        meta: SourceMeta,
+        rate_ppm: u32,
+    ) -> bool {
         meta.frag_count > 1
             && meta.frag_count - meta.frag_idx <= self.held_len(meta.frag_count, rate_ppm)
+            && !(self.shows_queue() && self.follows_long_frame(last_sent_seq, meta))
     }
 
     /// For a packet that [`holds_repairs`](Self::holds_repairs): queues all
@@ -563,6 +636,7 @@ impl Session {
 mod tests {
     use super::super::SessionConfig;
     use super::*;
+    use crate::wire::{CommonHeader, PacketType, RepairHeader};
 
     /// The rate for a frame of `count` after a report of this loss (packets
     /// of a million) and mean burst (packets).
@@ -630,6 +704,93 @@ mod tests {
             assert_eq!(rate(FrameEnd, 40, loss_ppm, 1), 50_400, "{loss_ppm}");
         }
         assert_eq!(rate(FrameEnd, 40, 999, 1), 0);
+    }
+
+    /// A sender with `FrameEnd` that is told of this loss, and whose round trip
+    /// has grown from 90 ms by `queue_us`.
+    fn behind_a_queue(window: u16, loss_ppm: u32, queue_us: u32) -> Session {
+        let mut s = Session::new(SessionConfig {
+            fec_window: window,
+            max_bw_bps: 0,
+            repair_timing: RepairTiming::FrameEnd,
+            ..SessionConfig::mesh_video(200_000)
+        });
+        s.peer_loss_ppm = loss_ppm;
+        s.seed_rtt_us(90_000);
+        while s.rtt.srtt_us() < 90_000 + queue_us {
+            s.rtt.update(u64::from(s.rtt.srtt_us()) + 8);
+        }
+        assert_eq!(s.rtt.srtt_us(), 90_000 + queue_us);
+        s
+    }
+
+    /// Repairs reach as far back as a receiver keeps packets while the reports
+    /// call for 40 per 100 and the round trip is 2 ms longer than it was, and
+    /// only then. Up to that length a frame goes before its repairs.
+    #[test]
+    fn a_queue_widens_the_repairs() {
+        for (window, ever, queue) in [(32, 64, 96), (48, 96, 112), (64, 96, 128), (256, 256, 256)] {
+            let width = |loss_ppm, queue_us, count| {
+                behind_a_queue(window, loss_ppm, queue_us).repair_window(count)
+            };
+            assert_eq!(width(300_000, 2_000, 14), queue);
+            assert_eq!(width(300_000, 1_999, 14), ever);
+            assert_eq!(width(100_000, 2_000, 14), ever);
+            assert_eq!(width(300_000, 2_000, LONG_FRAME), queue);
+            assert_eq!(width(300_000, 2_000, LONG_FRAME + 1), window);
+            assert_eq!(width(300_000, 2_000, 1), window);
+        }
+        for (queue_us, longest) in [(1_999, 64), (2_000, 128)] {
+            let s = behind_a_queue(64, 300_000, queue_us);
+            assert!(s.holds_whole_frame(longest) && !s.holds_whole_frame(longest + 1));
+        }
+        let mut s = behind_a_queue(64, 300_000, 2_000);
+        s.cfg.fec_mode = FecMode::FixedPpm(400_000);
+        assert_eq!(s.repair_window(14), 96);
+    }
+
+    /// Behind a queue the repairs of the five frames after a keyframe leave
+    /// between their packets, and each of them reaches back over 128 packets,
+    /// also where that is less than half of the keyframe. Those of the keyframe,
+    /// of the sixth frame, and of all of them without a queue leave behind the
+    /// last packet.
+    #[test]
+    fn behind_a_queue_five_frames_repair_the_keyframe_before_them() {
+        for (key, queue_us, widest, among) in [
+            (84, 2_000, 98, 5),
+            (240, 2_000, 128, 5),
+            // Without one: two frames.
+            (240, 1_999, 80, 0),
+        ] {
+            let mut s = behind_a_queue(64, 300_000, queue_us);
+            let packets = key / 6;
+            let mut buf = [0; crate::session::MAX_DATAGRAM_LEN];
+            for id in 0..7u32 {
+                let now = 40_000 * u64::from(id) / 3;
+                let count = if id == 0 { key } else { packets };
+                for i in 0..count {
+                    let _ = s.send_unit(now, id, i, count, Priority::Ref, &[7; 1_000]);
+                }
+                let (mut media, mut before_the_end) = (0, 0);
+                while let Some((_, n)) = s.poll_transmit(now, &mut buf) {
+                    let h = CommonHeader::decode(&buf[..n]).unwrap();
+                    if h.pkt_type != PacketType::CodedRepair {
+                        media += 1;
+                        continue;
+                    }
+                    let r = RepairHeader::decode_with_common(h, &buf[..n]).unwrap();
+                    before_the_end += usize::from(media < count);
+                    if id == 1 {
+                        let covered = (key + media).min(widest);
+                        assert_eq!(r.win_len, covered, "{key}, {queue_us}: {media}");
+                    }
+                }
+                assert_eq!(media, count);
+                if id > 0 {
+                    assert_eq!(before_the_end > 0, id <= among, "{key}, {queue_us}: {id}");
+                }
+            }
+        }
     }
 
     /// `Spread` keeps repairs back from a loss of 12% on, while the round trip

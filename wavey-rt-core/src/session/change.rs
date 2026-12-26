@@ -91,7 +91,7 @@ pub(super) const MANY_PPM: u32 = 400_000;
 const FEW_PPM: u32 = 100_000;
 /// A round trip this much above the shortest one means a queue, and this much
 /// a long one, of which a quarter or less is left when it has gone (µs).
-const QUEUE_US: u32 = 2_000;
+pub(super) const QUEUE_US: u32 = 2_000;
 const LONG_QUEUE_US: u32 = 10_000;
 /// So many long frames in a row that lost packets where no other did: where
 /// one packet in three is of a long frame, chance does that once in 27 times.

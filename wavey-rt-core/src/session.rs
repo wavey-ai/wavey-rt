@@ -2353,7 +2353,7 @@ impl Session {
             return;
         }
         self.fec_credit = self.fec_credit.saturating_add(rate_ppm);
-        if !as_spread && self.holds_repairs(meta, rate_ppm) {
+        if !as_spread && self.holds_repairs(last_sent_seq, meta, rate_ppm) {
             self.schedule_fec_at_frame_end(now_us, last_sent_seq, meta, prio, rate_ppm);
             return;
         }

@@ -177,7 +177,8 @@ Not in the rule; as built where a mean over cases is given.
 [PROTOCOL.md](../../../PROTOCOL.md#3-recovery-and-pacing) has four cases in which `FrameEnd` is worse than `Spread`. None of
 them was set up in this run:
 
-- keyframes that do not fit the queue of the link, with a `fec_window` of 48 or 64: many more are lost for good;
+- keyframes that do not fit the queue of the link: many more were lost for good with the code of this run. The code
+  since then has a rule for such a queue, and loses fewer than `Spread` in nearly all of these cases;
 - many viewers served at the same moment through a queue that is counted in packets;
 - a server that limits its own rate on its card, with a burst smaller than a frame and its repairs;
 - a limit in the middle of the path that leaves some room: the typical frame then comes later.

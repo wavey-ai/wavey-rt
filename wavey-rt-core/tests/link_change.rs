@@ -7,7 +7,7 @@
 mod linksim;
 
 use linksim::{delays, quantile, run, LinkCase, Run};
-use wavey_rt_core::{FecMode, FeedbackMode, SessionConfig};
+use wavey_rt_core::{FecMode, FeedbackMode, RepairTiming, SessionConfig};
 
 const S: u64 = 1_000_000;
 const MODES: [FeedbackMode; 2] = [FeedbackMode::Steady, FeedbackMode::OnChange];
@@ -151,6 +151,65 @@ fn repairs_do_not_outlast_a_squeeze() {
             assert!(media > 10_000, "{id}: {media}");
             assert!(ahead * 50 < media, "{id}: {ahead} for {media} packets");
         }
+    }
+}
+
+/// A round trip of 90 ms and 200 ms for a frame: there is time for one repeat
+/// at best, and what completes a keyframe that did not fit the queue are the
+/// repairs of the frames behind it. How many of the keyframes from 6 to 13 s
+/// were never complete, one second after the link is back.
+fn keyframes_lost(timing: RepairTiming, window: u16, mbps: f64, queue: u64, scale: usize) -> usize {
+    let mut lost = 0;
+    for seed in 0..6u64 {
+        let cfg = SessionConfig {
+            repair_timing: timing,
+            fec_window: window,
+            feedback: FeedbackMode::OnChange,
+            ..SessionConfig::mesh_video(200_000)
+        };
+        let frame = scale * (16_700 + 200 * seed as usize);
+        let c = LinkCase::new(cfg, S / 24, frame, 14 * 24)
+            .then(0, 90_000, mbps, 0.0)
+            .then(3 * S + seed * 97_000, 90_000, 3.0, 0.0)
+            .then(5 * S + seed * 97_000, 90_000, mbps, 0.0);
+        let r = run(&LinkCase {
+            queue_bytes: queue,
+            key_every: 24,
+            key_bytes: 6 * frame,
+            seed_rtt_us: 90_000,
+            seed: seed + 1,
+            ..c
+        });
+        let keys = r.frames.iter().step_by(24);
+        lost += keys
+            .filter(|f| (6 * S..13 * S).contains(&f.0) && f.1.is_none())
+            .count();
+    }
+    lost
+}
+
+/// `FrameEnd` loses no more keyframes for good than `Spread` behind a queue
+/// that holds less than half of one. (Of these 42 it lost up to all, for as
+/// long as the stream went on: its repairs reached back 96 packets, or only
+/// two frames for a keyframe of 235 packets, and left behind the frame, where
+/// the queue was full again.)
+#[test]
+fn a_keyframe_that_does_not_fit_the_queue_is_brought_by_the_frames_behind_it() {
+    use RepairTiming::{FrameEnd, Spread};
+    for (window, mbps, queue, scale) in [
+        (64, 20.0, 32_000, 1),
+        (64, 10.0, 32_000, 1),
+        (48, 20.0, 32_000, 1),
+        (32, 20.0, 48_000, 1),
+        (64, 60.0, 160_000, 3),
+    ] {
+        let [spread, frame_end] =
+            [Spread, FrameEnd].map(|t| keyframes_lost(t, window, mbps, queue, scale));
+        println!("{window} {mbps} {queue} {scale}: {spread} {frame_end}");
+        assert!(
+            frame_end <= spread + 1 && frame_end <= 6,
+            "{window}, {mbps} Mbit/s, {queue}: {spread} {frame_end}"
+        );
     }
 }
 
