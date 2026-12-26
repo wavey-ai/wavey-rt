@@ -186,12 +186,7 @@ pub struct GetEventsArg {
     pub ts: u64,
 }
 
-/// `struct __kernel_timespec`.
-#[repr(C)]
-pub struct KernelTimespec {
-    pub tv_sec: i64,
-    pub tv_nsec: i64,
-}
+pub use libc::KernelTimespec;
 
 /// `struct io_uring_buf_reg` (`IORING_REGISTER_PBUF_RING`).
 #[repr(C)]

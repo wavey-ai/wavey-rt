@@ -412,6 +412,7 @@ mod tests {
     fn step_matches_the_128_bit_form_at_the_edges() {
         let wide = |rate: u64, bytes: usize| ((bytes as u128) * 1_000_000_000 / rate as u128) as u64;
         let mut r = 7u64;
+        #[cfg_attr(not(target_pointer_width = "64"), allow(unused_mut))]
         let mut sizes = vec![0usize, 1, 1_360, 65_535, u32::MAX as usize - 1, u32::MAX as usize];
         #[cfg(target_pointer_width = "64")]
         sizes.extend([u32::MAX as usize + 1, 1 << 40, usize::MAX / 1_000_000_007]);

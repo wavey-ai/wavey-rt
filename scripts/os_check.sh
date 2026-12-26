@@ -20,6 +20,9 @@ TARGETS=(
   x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
   loongarch64-unknown-linux-gnu powerpc64le-unknown-linux-gnu
   x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-unknown-linux-ohos
+  i686-unknown-linux-gnu i686-unknown-linux-musl armv7-unknown-linux-gnueabihf
+  armv7-unknown-linux-musleabihf x86_64-unknown-linux-gnux32
+  s390x-unknown-linux-gnu sparc64-unknown-linux-gnu powerpc64-unknown-linux-musl
   aarch64-linux-android x86_64-linux-android armv7-linux-androideabi i686-linux-android
   aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-tvos
   x86_64-unknown-freebsd i686-unknown-freebsd x86_64-unknown-netbsd

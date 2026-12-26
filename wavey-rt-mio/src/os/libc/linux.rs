@@ -5,6 +5,15 @@
 //! lengths in them shorter, with padding, and copies each message to clear
 //! it. [`sendmsg`], [`sendmmsg`] and [`recvmmsg`] therefore go straight to the
 //! kernel on musl, where the C library would send a batch message by message.
+//!
+//! 32-bit systems: with pointers and lengths of 32 bits all of them agree on
+//! the message structs. `time_t` is a `long` here, also with a musl from 1.2
+//! on, whose own is 64 bits wide: its functions of that kind have other names
+//! (`__ppoll_time64`), and those declared here are the ones that kept the
+//! `long`. Nothing here is a date, so 2038 is of no matter: timeouts, and
+//! clocks that count from the start of the machine or the process.
+//! The one system call that has a `timespec` of its own, `epoll_pwait2`, takes
+//! a [`KernelTimespec`] everywhere.
 
 use super::*;
 
@@ -14,17 +23,34 @@ pub type nfds_t = c_ulong;
 #[cfg(target_os = "android")]
 pub type nfds_t = c_uint;
 pub type sa_family_t = u16;
-pub type time_t = c_long;
-#[cfg(target_pointer_width = "64")]
+/// `__kernel_long_t`: a `long`, but 64 bits on x32 (x86-64 with pointers of 32
+/// bits), which has the kernel's 64-bit system calls.
+#[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
+pub type kernel_long_t = c_long;
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
+pub type kernel_long_t = i64;
+pub type time_t = kernel_long_t;
+/// (musl has no other than this, glibc and bionic have a second set of
+/// functions for it on 32-bit systems.)
+#[cfg(any(target_pointer_width = "64", target_env = "musl", target_env = "ohos"))]
 pub type off_t = i64;
-#[cfg(target_pointer_width = "32")]
-pub type off_t = c_long;
+#[cfg(not(any(target_pointer_width = "64", target_env = "musl", target_env = "ohos")))]
+pub type off_t = kernel_long_t;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct timespec {
     pub tv_sec: time_t,
-    pub tv_nsec: c_long,
+    pub tv_nsec: kernel_long_t,
+}
+
+/// `struct __kernel_timespec`: the same on every architecture, and the same as
+/// a [`timespec`] on the 64-bit ones.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KernelTimespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
 }
 
 #[repr(C)]
@@ -143,11 +169,9 @@ pub const ENOMEM: c_int = 12;
 pub const EFAULT: c_int = 14;
 pub const EBUSY: c_int = 16;
 pub const EINVAL: c_int = 22;
-pub const ETIME: c_int = 62;
 
 pub const AF_INET: c_int = 2;
 pub const AF_INET6: c_int = 10;
-pub const SOCK_CLOEXEC: c_int = 0x8_0000;
 pub const IPPROTO_IP: c_int = 0;
 pub const IPPROTO_UDP: c_int = 17;
 pub const IPPROTO_IPV6: c_int = 41;
@@ -174,8 +198,6 @@ pub const EPOLLET: c_int = 1 << 31;
 pub const EPOLL_CTL_ADD: c_int = 1;
 pub const EPOLL_CTL_DEL: c_int = 2;
 pub const EPOLL_CTL_MOD: c_int = 3;
-pub const EPOLL_CLOEXEC: c_int = 0x8_0000;
-pub const EFD_CLOEXEC: c_int = 0x8_0000;
 
 pub const PROT_READ: c_int = 1;
 pub const PROT_WRITE: c_int = 2;
@@ -193,10 +215,15 @@ pub const PR_SET_TIMERSLACK: c_int = 29;
 pub const PR_GET_TIMERSLACK: c_int = 30;
 
 // ---- constants that some architectures number differently -----------------
-#[cfg(not(any(target_arch = "mips64", target_arch = "mips64r6")))]
+#[cfg(not(any(
+    target_arch = "mips64",
+    target_arch = "mips64r6",
+    target_arch = "sparc64"
+)))]
 mod arch {
     use super::c_int;
 
+    pub const ETIME: c_int = 62;
     pub const ENOSYS: c_int = 38;
     pub const ENOTSOCK: c_int = 88;
     pub const EMSGSIZE: c_int = 90;
@@ -212,11 +239,18 @@ mod arch {
     pub const SOCK_DGRAM: c_int = 2;
     pub const SOCK_NONBLOCK: c_int = 0x800;
     pub const EFD_NONBLOCK: c_int = 0x800;
+    /// (`O_CLOEXEC`, for whatever makes a descriptor.)
+    pub const CLOEXEC: c_int = 0x8_0000;
     pub const SOL_SOCKET: c_int = 1;
     pub const SO_SNDBUF: c_int = 7;
     pub const SO_RCVBUF: c_int = 8;
     pub const SO_REUSEPORT: c_int = 15;
     pub const SO_SNDBUFFORCE: c_int = 32;
+    pub const SO_RCVBUFFORCE: c_int = 33;
+    pub const SO_TIMESTAMPNS: c_int = 35;
+    pub const SO_BUSY_POLL: c_int = 46;
+    pub const SO_ATTACH_REUSEPORT_CBPF: c_int = 51;
+    pub const SO_MEMINFO: c_int = 55;
 
     pub const MAP_ANONYMOUS: c_int = 0x20;
     #[cfg(not(target_arch = "powerpc64"))]
@@ -225,13 +259,20 @@ mod arch {
     pub const MAP_NORESERVE: c_int = 0x40;
     pub const MAP_POPULATE: c_int = 0x8000;
 
-    /// Where the system calls that have one number everywhere begin.
-    pub const SYS_BASE: super::c_long = 0;
+    /// Where the system calls that have one number everywhere begin. (x32
+    /// marks its own with this bit.)
+    pub const SYS_BASE: super::c_long =
+        if cfg!(all(target_arch = "x86_64", target_pointer_width = "32")) {
+            0x4000_0000
+        } else {
+            0
+        };
 }
 #[cfg(any(target_arch = "mips64", target_arch = "mips64r6"))]
 mod arch {
     use super::c_int;
 
+    pub const ETIME: c_int = 62;
     pub const ENOSYS: c_int = 89;
     pub const ENOTSOCK: c_int = 95;
     pub const EMSGSIZE: c_int = 97;
@@ -247,11 +288,17 @@ mod arch {
     pub const SOCK_DGRAM: c_int = 1;
     pub const SOCK_NONBLOCK: c_int = 0x80;
     pub const EFD_NONBLOCK: c_int = 0x80;
+    pub const CLOEXEC: c_int = 0x8_0000;
     pub const SOL_SOCKET: c_int = 0xffff;
     pub const SO_SNDBUF: c_int = 0x1001;
     pub const SO_RCVBUF: c_int = 0x1002;
     pub const SO_REUSEPORT: c_int = 0x200;
     pub const SO_SNDBUFFORCE: c_int = 31;
+    pub const SO_RCVBUFFORCE: c_int = 33;
+    pub const SO_TIMESTAMPNS: c_int = 35;
+    pub const SO_BUSY_POLL: c_int = 46;
+    pub const SO_ATTACH_REUSEPORT_CBPF: c_int = 51;
+    pub const SO_MEMINFO: c_int = 55;
 
     pub const MAP_ANONYMOUS: c_int = 0x800;
     pub const MAP_NORESERVE: c_int = 0x400;
@@ -259,14 +306,50 @@ mod arch {
 
     pub const SYS_BASE: super::c_long = 5000;
 }
+#[cfg(target_arch = "sparc64")]
+mod arch {
+    use super::c_int;
+
+    pub const ETIME: c_int = 73;
+    pub const ENOSYS: c_int = 90;
+    pub const ENOTSOCK: c_int = 38;
+    pub const EMSGSIZE: c_int = 40;
+    pub const ENOPROTOOPT: c_int = 42;
+    pub const EOPNOTSUPP: c_int = 45;
+    pub const ENETDOWN: c_int = 50;
+    pub const ENETUNREACH: c_int = 51;
+    pub const ENOBUFS: c_int = 55;
+    pub const ECONNREFUSED: c_int = 61;
+    pub const EHOSTUNREACH: c_int = 65;
+    pub const ECANCELED: c_int = 127;
+
+    pub const SOCK_DGRAM: c_int = 2;
+    pub const SOCK_NONBLOCK: c_int = 0x4000;
+    pub const EFD_NONBLOCK: c_int = 0x4000;
+    pub const CLOEXEC: c_int = 0x40_0000;
+    pub const SOL_SOCKET: c_int = 0xffff;
+    pub const SO_SNDBUF: c_int = 0x1001;
+    pub const SO_RCVBUF: c_int = 0x1002;
+    pub const SO_REUSEPORT: c_int = 0x200;
+    pub const SO_SNDBUFFORCE: c_int = 0x100a;
+    pub const SO_RCVBUFFORCE: c_int = 0x100b;
+    pub const SO_TIMESTAMPNS: c_int = 0x21;
+    pub const SO_BUSY_POLL: c_int = 0x30;
+    pub const SO_ATTACH_REUSEPORT_CBPF: c_int = 0x35;
+    pub const SO_MEMINFO: c_int = 0x39;
+
+    pub const MAP_ANONYMOUS: c_int = 0x20;
+    pub const MAP_NORESERVE: c_int = 0x40;
+    pub const MAP_POPULATE: c_int = 0x8000;
+
+    pub const SYS_BASE: super::c_long = 0;
+}
 pub use arch::*;
 
+pub const SOCK_CLOEXEC: c_int = CLOEXEC;
+pub const EPOLL_CLOEXEC: c_int = CLOEXEC;
+pub const EFD_CLOEXEC: c_int = CLOEXEC;
 pub const SO_NO_CHECK: c_int = 11;
-pub const SO_RCVBUFFORCE: c_int = 33;
-pub const SO_TIMESTAMPNS: c_int = 35;
-pub const SO_BUSY_POLL: c_int = 46;
-pub const SO_ATTACH_REUSEPORT_CBPF: c_int = 51;
-pub const SO_MEMINFO: c_int = 55;
 
 // ---- system calls without a function in every C library ------------------
 #[cfg(target_os = "linux")]
@@ -282,8 +365,14 @@ pub const SYS_epoll_pwait2: c_long = SYS_BASE + 441;
 #[cfg(any(target_env = "musl", target_env = "ohos"))]
 pub const SYS_MMSG: (c_long, c_long) = if cfg!(target_arch = "x86_64") {
     (299, 307)
+} else if cfg!(target_arch = "x86") {
+    (337, 345)
+} else if cfg!(target_arch = "arm") {
+    (365, 374)
 } else if cfg!(target_arch = "powerpc64") {
     (343, 349)
+} else if cfg!(target_arch = "s390x") {
+    (357, 358)
 } else if cfg!(any(target_arch = "mips64", target_arch = "mips64r6")) {
     (5294, 5302)
 } else {
@@ -294,8 +383,12 @@ pub const SYS_MMSG: (c_long, c_long) = if cfg!(target_arch = "x86_64") {
 #[cfg(any(target_env = "musl", target_env = "ohos"))]
 pub const SYS_sendmsg: c_long = if cfg!(target_arch = "x86_64") {
     46
+} else if cfg!(target_arch = "arm") {
+    296
 } else if cfg!(target_arch = "powerpc64") {
     341
+} else if cfg!(any(target_arch = "x86", target_arch = "s390x")) {
+    370
 } else if cfg!(any(target_arch = "mips64", target_arch = "mips64r6")) {
     5045
 } else {

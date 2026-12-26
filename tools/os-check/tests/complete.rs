@@ -5,7 +5,7 @@ use std::path::Path;
 
 /// Names that are ours alone: there is nothing to compare them with, or they
 /// are compared under other names.
-const OURS_ALONE: [&str; 2] = ["SYS_BASE", "SYS_MMSG"];
+const OURS_ALONE: [&str; 3] = ["CLOEXEC", "SYS_BASE", "SYS_MMSG"];
 
 /// `pub const`, `pub struct` and `pub fn` of the declarations are all named
 /// in the lists.

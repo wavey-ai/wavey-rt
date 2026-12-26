@@ -3230,7 +3230,8 @@ mod tests {
         #[test]
         fn a_train_without_its_segment_size_is_dropped_and_counted() {
             // No room at all, a header without its value, half the value.
-            for room in [0, 16, 18] {
+            let header = std::mem::size_of::<libc::cmsghdr>();
+            for room in [0, header, header + 2] {
                 let (s, a, mut rx) = gro_socket("127.0.0.1");
                 let (p, _) = socket("127.0.0.1");
                 rx.set_control_room(room);

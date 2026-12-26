@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn odd_clocks_and_bursts() {
         let mut fw = FeedbackWait::new(u32::MAX);
-        fw.looked(5, usize::MAX >> 34);
+        fw.looked(5, usize::MAX >> (usize::BITS - 30));
         fw.looked(5, 0);
         fw.looked(1, 1);
         fw.looked(u64::MAX, 0);
