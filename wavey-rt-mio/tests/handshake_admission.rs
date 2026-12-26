@@ -1272,3 +1272,54 @@ fn a_hello_does_not_choose_any_latency() {
         }
     }
 }
+
+/// The copies of one hello that arrive in a turn are answered once, and leave the
+/// others their answers.
+#[test]
+fn copies_of_a_hello_get_one_answer_a_turn() {
+    let poll = Poll::new().unwrap();
+    let mut lst = engine(&poll, 0);
+    lst.set_listen_config(cfg());
+    let kp = HybridKeypair::generate();
+    let callers = [socket(), socket()];
+    let hellos = [client_hello(&cfg(), &kp, 1), client_hello(&cfg(), &kp, 2)];
+    let answers = |s: &UdpSocket| {
+        let (mut n, mut buf) = (0, [0u8; 2048]);
+        while let Ok(len) = s.recv(&mut buf) {
+            n += usize::from(is_server_hello(&buf[..len]));
+        }
+        n
+    };
+    let mut first = [0; 2];
+    for (s, ch) in callers.iter().zip(&hellos) {
+        s.send_to(ch, lst.local_addr()).unwrap();
+    }
+    for _ in 0..200 {
+        lst.service(Instant::now()).unwrap();
+        for (n, s) in first.iter_mut().zip(&callers) {
+            *n += answers(s);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(first, [1, 1]);
+    // (A few at a time and more than a turn answers: no buffer holds them all.)
+    for _ in 0..4 {
+        for _ in 0..100 {
+            callers[0].send_to(&hellos[0], lst.local_addr()).unwrap();
+        }
+        callers[1].send_to(&hellos[1], lst.local_addr()).unwrap();
+        let (mut turns, mut got) = (0, [0; 2]);
+        while turns < 200 && got[1] == 0 {
+            turns += 1;
+            lst.service(Instant::now()).unwrap();
+            std::thread::sleep(Duration::from_micros(200));
+            for (n, s) in got.iter_mut().zip(&callers) {
+                *n += answers(s);
+            }
+        }
+        println!("{got:?} answers in {turns} turns");
+        assert_eq!(got[1], 1, "the other caller");
+        assert!((1..=turns).contains(&got[0]), "{got:?} answers in {turns} turns");
+    }
+    assert_eq!(lst.io_stats().hello_reply_dropped, 0);
+}
