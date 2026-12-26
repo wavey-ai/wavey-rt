@@ -38,3 +38,18 @@ medians of 18 runs a side, nine on each machine. Before is `209df79`, after is `
 
 40 ms is a multiple of the time between packets, so that a packet arriving for one session often wakes the
 thread just as another is due. That hides much of the lateness; with 47 ms nothing does.
+
+## Tried and not taken
+
+**A socket of its own for each viewer** (26 December, one Zen 5 machine, two network namespaces, medians
+of 12 pairs of runs). The server sends on a connected socket for each viewer instead of one for all.
+
+- 100 datagrams a second to each of 512 or 2,048 viewers: 1 to 12% fewer processor cycles for the whole
+  server. Pairs of runs often differed by 5 to 10% among themselves.
+- Video, 8 datagrams a frame: from 10% fewer to 6% more. 40 datagrams a frame to 256 viewers: 1% fewer with
+  the usual limit on send buffers (`wmem_max`), 7 to 10% fewer with 64 MB.
+- With 2,048 viewers served one at a time, the median datagram was 24 to 50% later. We did not find out why.
+- Such a socket keeps the address it sends from. The server then has to follow every change of routes and
+  addresses, or a viewer gets nothing any more. That was about 2,600 lines with their tests.
+
+The gain is too small and too uncertain for that. The code is not in this repository.
