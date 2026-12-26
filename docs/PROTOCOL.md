@@ -133,12 +133,12 @@ Simulated in 15,680 cases (26 December 2026): 24 frames a second of 2 to 330 pac
 
 | | Better | Equal | Worse | Of all, `Spread` → `FrameEnd` | Without a limit |
 |---|---|---|---|---|---|
-| Late | 7,044 | 8,490 | 146 | 41.9 → 37.3% | 7.5 → 5.2% |
-| Lost or later than the budget | 3,246 | 12,185 | 249 | 33.6 → 30.0% | 7.4 → 6.8% |
-| Lost for good | 3,825 | 11,430 | 425 | 13.8 → 9.4% | 0.8 → 0.6% |
-| Extra packets | 4,630 | 9,579 | 1,471 | 71.4 → 61.1% | 38.9 → 39.2% |
+| Late | 7,032 | 8,506 | 142 | 41.9 → 37.3% | 7.5 → 5.2% |
+| Lost or later than the budget | 3,259 | 12,190 | 231 | 33.6 → 30.0% | 7.4 → 6.8% |
+| Lost for good | 3,676 | 11,462 | 542 | 13.8 → 9.4% | 0.8 → 0.6% |
+| Extra packets | 4,623 | 9,566 | 1,491 | 71.4 → 61.1% | 38.9 → 39.2% |
 
-While a repair covered no more than one frame before its own, more were lost for good than with `Spread` in 561 cases, not 425. The rest is the same: against that 196 cases lose less for good and 20 lose more, 13 of these on links that are too narrow for either.
+While a repair covered no more than one frame before its own, more were lost for good than with `Spread` in 561 cases, not 542. The rest is the same: against that 46 cases lose less for good and 16 lose more, 12 of these on links that are too narrow for either. All 16 have 16 packets a frame and keyframes. The largest difference is at a round trip of 90 ms, a budget of 400 ms and 20% loss on a link a tenth too narrow: of 8,640 frames 6,063 instead of 4,128 were lost for good, and 8,483 with `Spread`.
 Most cases in which more are lost for good have keyframes and a link with little room or a short queue. The largest differences are at 20% single losses with 15% room. There `FrameEnd` sends up to 8% more repairs (40 packets a frame), and what `Spread` sends just fits: at a round trip of 13 ms and a budget of 60 ms 3,335 of 4,032 frames were late, and 1,006.
 If only the sender has the setting, as many frames are saved, and on links with a limit the old receiver costs 1 packet more per 100, asked for before the repairs are there. If only the receiver has it nothing is lost, and little is gained but for budgets near the round trip: at 45 ms and a round trip of 40 half as many frames are lost for good, 7,206 instead of 15,320 of 1,728,030.
 
