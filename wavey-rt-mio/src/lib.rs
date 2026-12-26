@@ -55,8 +55,9 @@
 //! kernel's structs as 64-bit little-endian systems have them, so elsewhere
 //! `uring::probe` reports it as not available, and an engine that asks for it
 //! ([`IoBackend::Uring`], or `WAVEY_RT_ENGINE_IO=uring`) is refused with
-//! [`io::ErrorKind::Unsupported`], as on a kernel without it. Everything else
-//! is there.
+//! [`io::ErrorKind::Unsupported`], as on a kernel without it. On 32-bit ones
+//! [`Waiter::for_poll`] is [`Waiter::new`]: each sleep starts a timeout of its
+//! own. Everything else is there.
 //!
 //! How far that has been tried: the tests run on 32-bit x86, and on x32 (x86-64
 //! with 32-bit pointers), where Rust's standard library cannot catch a panic:

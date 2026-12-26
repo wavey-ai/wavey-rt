@@ -25,6 +25,7 @@
 //! datagrams and sleeps once more for the rest: 1% more CPU for an engine
 //! with 256 sessions, and nothing delivered sooner.
 
+use crate::os::libc::CLOEXEC;
 use crate::punctual::slack_changes;
 use std::ffi::{c_int, c_long};
 use std::io;
@@ -33,9 +34,7 @@ use std::time::{Duration, Instant};
 
 /// The clock of [`Instant`].
 const CLOCK_MONOTONIC: c_int = 1;
-/// (SPARC has another number: there the kernel refuses this one, and the
-/// waits go on without an alarm.)
-const TFD_CLOEXEC: c_int = 0o2_000_000;
+const TFD_CLOEXEC: c_int = CLOEXEC;
 const PR_GET_TIMERSLACK: c_int = 30;
 /// `SCHED_FIFO`, `SCHED_RR` and `SCHED_DEADLINE`.
 const REAL_TIME: [c_int; 3] = [1, 2, 6];

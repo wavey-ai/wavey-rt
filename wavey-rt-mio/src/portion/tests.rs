@@ -265,6 +265,10 @@ fn media_to_send_is_not_put_off() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_ring_leaves_nothing() {
+    if let Err(e) = crate::uring::probe() {
+        eprintln!("SKIP: {e}");
+        return;
+    }
     let mut side = Side::reporting(IoBackend::Uring);
     let now = T0 + REPORT_US;
     side.pass_and_arrival(now);

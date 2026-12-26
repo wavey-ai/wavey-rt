@@ -80,13 +80,15 @@ fn the_functions_are_the_same_symbols() {
 fn control_messages_are_found_where_c_finds_them() {
     use os_check::ours;
     const WORDS: usize = 16;
+    const WORD: usize = size_of::<usize>();
+    const HEADER: usize = size_of::<ours::cmsghdr>();
     for first in (0..100).chain([usize::MAX / 2, usize::MAX - 40]) {
-        for second in [0, 15, 16, 17, 64, usize::MAX] {
-            for len in 0..=WORDS * 8 {
+        for second in [0, HEADER - 1, HEADER, HEADER + 1, 64, usize::MAX] {
+            for len in 0..=WORDS * WORD {
                 let mut buf = [0usize; WORDS];
                 buf[0] = first;
-                let at = first.checked_next_multiple_of(8).unwrap_or(0) / 8;
-                if (2..WORDS).contains(&at) {
+                let at = first.checked_next_multiple_of(WORD).unwrap_or(0) / WORD;
+                if (HEADER / WORD..WORDS).contains(&at) {
                     buf[at] = second;
                 }
                 // SAFETY: plain data, valid when all-zero; the pointers are to
