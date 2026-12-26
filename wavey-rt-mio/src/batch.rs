@@ -2814,6 +2814,14 @@ mod tests {
             (s, a)
         }
 
+        /// A loopback address of this process's own, for tests that give up a
+        /// port and need it to stay free: another run of them beside this one
+        /// is given such a port now and then.
+        fn own_ip() -> String {
+            let [_, a, b, c] = std::process::id().to_be_bytes();
+            std::net::Ipv4Addr::new(127, 192 | a, b, c).to_string()
+        }
+
         fn gro_socket(ip: &str) -> (UdpSocket, SocketAddr, Box<RecvBatch>) {
             let (s, a) = socket(ip);
             let mut rx = Box::new(RecvBatch::new());
@@ -3078,8 +3086,13 @@ mod tests {
 
         #[test]
         fn a_connected_socket_takes_trains() {
-            let (s, a, mut rx) = gro_socket("127.0.0.1");
-            let (p, pa) = socket("127.0.0.1");
+            // (A process that another test starts would keep the port that is
+            // given up here.)
+            if !crate::alone::alone() {
+                return;
+            }
+            let (s, a, mut rx) = gro_socket(&own_ip());
+            let (p, pa) = socket(&own_ip());
             s.connect(pa).unwrap();
             let want = train(&p, a, 48, 1200, 1200, 1);
             check(read(&mut rx, &s, 48), want);
@@ -3357,9 +3370,9 @@ mod tests {
             if !crate::alone::alone() {
                 return;
             }
-            let (p, _) = socket("127.0.0.1");
+            let (p, _) = socket(&own_ip());
             let order = |steps: usize| {
-                let (s, a) = socket("127.0.0.1");
+                let (s, a) = socket(&own_ip());
                 let mut rx = Box::new(RecvBatch::new());
                 assert!(!rx.enable_gro_soon(&s, None), "not on a batch that never asked");
                 assert!(rx.watch_gro(&s));

@@ -431,13 +431,16 @@ mod tests {
 
     /// Sleeps before one deadline, each ended by a wake, until the timer is
     /// kept for it. Returns the deadline, `within` from now or more, and at
-    /// least half of that is left: a busy machine gets a later one.
+    /// least half of that is left: a busy machine gets a later one. Nothing is
+    /// left to report. (There, a wake comes now and then after the sleep that it
+    /// was to end.)
     fn set_within(ring: &mut Ring, waker: &Waker, mut within: Duration) -> Option<Instant> {
         let from = Instant::now();
         while from.elapsed() < Duration::from_secs(60) {
             let end = Instant::now() + within;
             while Instant::now() + within / 2 < end {
                 if (ring.kept.alarm.as_mut()).is_some_and(|a| a.keeps(end)) {
+                    events(ring);
                     return Some(end);
                 }
                 let t = wake_in(waker, MS);
@@ -479,7 +482,6 @@ mod tests {
                 wakes += u32::from(one(&mut ring, Some(end)));
             }
             ticker.join().unwrap();
-            assert!(wakes >= 1);
             // (A machine that is busy elsewhere may bring the wakes together,
             // and too few sleeps are not worth the timer.)
             // Besides, the timer may have to be stopped first: it is still set
@@ -488,8 +490,11 @@ mod tests {
             if wakes >= 8 {
                 assert!((1..=2).contains(&calls), "round {round}: {calls} calls");
             }
-            // Whatever the wakes left behind.
-            while one(&mut ring, Some(Instant::now() + 2 * MS)) {}
+            // Whatever the wakes left behind. (That may be all of them.)
+            while one(&mut ring, Some(Instant::now() + 2 * MS)) {
+                wakes += 1;
+            }
+            assert!(wakes >= 1);
         }
     }
 
@@ -596,8 +601,10 @@ mod tests {
         })
     }
 
-    /// How many events the ring has to report.
+    /// How many events the ring has to report, those included that the kernel
+    /// has yet to hand over.
     fn events(ring: &mut Ring) -> usize {
+        assert!(ring.enter(0, 0, None) >= 0);
         let mut n = 0;
         let mut cq = ring.completions();
         while cq.next().is_some() {
@@ -623,7 +630,6 @@ mod tests {
             let Some(end) = set_within(&mut ring, &waker, 60 * MS) else {
                 return;
             };
-            events(&mut ring);
             assert_eq!(ring.ready(), 0);
             let long = rest(end) + 60 * MS;
             let from = Instant::now();
@@ -640,7 +646,6 @@ mod tests {
             }
             t.join().unwrap();
             // (On a busy machine the wake may come after the wait.)
-            ring.enter(0, 0, None);
             assert_eq!(events(&mut ring), 1);
         }
     }
@@ -681,7 +686,6 @@ mod tests {
             assert!(took >= least, "{what}: {ready} after {took:?}");
             if let Some(wake) = wake {
                 wake.join().unwrap();
-                ring.enter(0, 0, None);
             }
             assert_eq!(events(&mut ring), 1, "{what}");
         }
@@ -693,7 +697,6 @@ mod tests {
         let mut within = 40 * MS;
         loop {
             let old = set_within(ring, waker, within)?;
-            events(ring);
             if there {
                 waker.wake();
                 assert!(ring.enter(0, 1, None) >= 0);
@@ -920,7 +923,6 @@ mod tests {
         let Some(end) = set_within(&mut ring, &waker, 200 * MS) else {
             return;
         };
-        events(&mut ring);
         // It leaves with the wait.
         cancel_poll(&mut ring);
         // (Ends the test where the wait relies on a poll that is not there.)
@@ -944,7 +946,6 @@ mod tests {
             if set_within(&mut ring, &waker, 60 * MS).is_none() {
                 return;
             }
-            events(&mut ring);
             cancel_poll(&mut ring);
             let from = Instant::now();
             let wake = wake_in(&waker, 100 * MS);
@@ -957,7 +958,6 @@ mod tests {
             assert!(from.elapsed() >= least, "after {:?}", from.elapsed());
             assert!(ring.rx.alarm.is_none(), "the poll has failed");
             wake.join().unwrap();
-            ring.enter(0, 0, None);
             assert_eq!(events(&mut ring), 1);
         }
     }
@@ -974,7 +974,6 @@ mod tests {
             if set_within(&mut ring, &waker, 60 * MS).is_none() {
                 return;
             }
-            events(&mut ring);
             cancel_poll(&mut ring);
             assert_eq!(ring.enter(1, 0, None), 1);
             ring.enter(0, 1, Some(100 * MS));
