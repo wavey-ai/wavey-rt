@@ -147,7 +147,7 @@ fn steps() {
     }
 }
 
-fn plain(seeds: u64) {
+fn plain(seeds: u64, jitter_us: u64) {
     println!("nothing changes. media + others (%) reports | delay p50 p95 p99");
     for (name, interval_us, bytes) in STREAMS {
         for rtt_ms in [1u64, 20, 100] {
@@ -176,6 +176,7 @@ fn plain(seeds: u64) {
                             );
                             run(&LinkCase {
                                 burst,
+                                jitter_us,
                                 seed,
                                 seed_rtt_us: rtt_ms * 1_000,
                                 ..c
@@ -301,7 +302,7 @@ fn main() {
         }
         "steps" => steps(),
         "squeezes" => squeezes(),
-        "plain" => plain(arg(2, 20.0) as u64),
+        "plain" => plain(arg(2, 20.0) as u64, arg(3, 0.0) as u64),
         _ => eprintln!("trace-step | trace-squeeze | steps | squeezes | plain"),
     }
 }

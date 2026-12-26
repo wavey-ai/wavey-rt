@@ -975,7 +975,7 @@ mod guard;
 use guard::{Budget, Kind, ReplayGuard};
 pub use guard::{Arrival, SessionLimits};
 mod change;
-use change::Doubt;
+use change::{Doubt, Repeats};
 mod report;
 pub use report::FeedbackMode;
 use report::Reported;
@@ -1266,6 +1266,8 @@ pub struct Session {
     snd_probed: EchoMemo,
     /// Whether the proactive repairs are of use.
     snd_doubt: Doubt,
+    /// Repeats that left close together.
+    snd_repeats: Repeats,
     /// Reusable scratch list for NAK processing inside `on_feedback`.
     eligible_scratch: Vec<(u32, Priority, bool, i64)>,
 }
@@ -1310,6 +1312,7 @@ impl Session {
             snd_echo_memo: EchoMemo::new(),
             snd_probed: EchoMemo::new(),
             snd_doubt: Doubt::default(),
+            snd_repeats: Repeats::default(),
             snd_rexmit: VecDeque::new(),
             snd_copies: VecDeque::new(),
             snd_reactive_repairs: VecDeque::new(),
@@ -4063,13 +4066,11 @@ impl Session {
                 }
             }
         }
-        self.peer_loss_ppm = fb.loss_ppm;
         if self.snd_doubt.ordinary() != 0 {
-            self.snd_doubt.note_echo(echo_seq);
-            if fb.loss_ppm < NO_LOSS_PPM {
-                self.snd_doubt = Doubt::default();
-            }
+            self.snd_doubt
+                .note_report(echo_seq, self.peer_loss_ppm, fb.loss_ppm);
         }
+        self.peer_loss_ppm = fb.loss_ppm;
         self.peer_burst_fp8 = fb.burst_fp8;
         self.paths.update_loss(common.path_id, fb.loss_ppm);
 
@@ -4114,6 +4115,9 @@ impl Session {
         let srtt = self.rtt.srtt_us() as u64;
         let late_limit = self.cfg.latency_us + srtt / 4 + self.rtt.rttvar_us() as u64 + 2_000;
         let tight = self.cfg.latency_us <= srtt * 2 + 5_000;
+        // For one of many repeats, while no report can speak of it: longer.
+        let on_way = holdoff.max(srtt + 2 * u64::from(self.rtt.rttvar_us()));
+        let repeats = self.snd_repeats;
         let last_chance_round = (srtt * 3 / 2 + 5_000) as i64;
         let burst_parity_round = (srtt * 2 + 15_000) as i64;
         let copy_gap = (srtt / 16).clamp(1_000, 5_000);
@@ -4152,14 +4156,20 @@ impl Session {
                 if s.seq != seq || s.rexmit_queued() {
                     continue;
                 }
+                let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
                 // First request always served; subsequent obey aligned holdoff.
-                if s.rexmitted() && now_us.saturating_sub(s.last_tx_us) <= holdoff {
-                    continue;
+                if s.rexmitted() {
+                    let unseen = echo_tx_us != 0 && echo_tx_us < s.last_tx_us;
+                    let queued = unseen && repeats.queued(s.last_tx_us, on_way);
+                    let wait = queued && slack > on_way as i64;
+                    let hold = if wait { on_way } else { holdoff };
+                    if now_us.saturating_sub(s.last_tx_us) <= hold {
+                        continue;
+                    }
                 }
                 if now_us.saturating_sub(s.origin_us) > late_limit {
                     continue;
                 }
-                let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
                 let prio = s.priority();
                 let repeat = s.rexmitted();
                 let counts = !repeat && u32::from(s.frag_count) <= ordinary;
@@ -4174,6 +4184,10 @@ impl Session {
 
         if asked != 0 {
             self.note_asked(now_us, asked);
+        }
+        if !all_eligible.is_empty() {
+            self.snd_repeats
+                .add(now_us, all_eligible.len() as u32, on_way);
         }
 
         // Partition eligible sequences into tight groups (contiguous or <= 2-pkt

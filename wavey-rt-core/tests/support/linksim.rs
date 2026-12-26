@@ -36,6 +36,8 @@ pub struct LinkCase {
     pub frames: u32,
     /// Datagrams lost in a row, on average (1: each on its own).
     pub burst: f64,
+    /// Each datagram to the receiver waits up to so much longer, in order.
+    pub jitter_us: u64,
     pub seed: u64,
     /// What both ends take the round trip for at first.
     pub seed_rtt_us: u64,
@@ -53,6 +55,7 @@ impl LinkCase {
             key_bytes: 0,
             frames,
             burst: 1.0,
+            jitter_us: 0,
             seed: 1,
             seed_rtt_us: 0,
         }
@@ -183,7 +186,8 @@ pub fn run(c: &LinkCase) -> Run {
     let mut frames: Vec<(u64, Option<u64>)> = Vec::new();
     let mut left: Vec<usize> = Vec::new();
     let mut ticks = Vec::new();
-    let (mut order, mut free_us) = (0u64, 0f64);
+    let (mut order, mut free_us, mut last_us) = (0u64, 0f64, 0u64);
+    let mut wait = c.seed ^ 0x3333;
     let (mut overflow, mut overflow_repairs) = (0, 0);
     let mut buf = [0u8; MAX_DATAGRAM_LEN];
     let end = u64::from(c.frames) * c.interval_us + 1_000_000;
@@ -231,6 +235,11 @@ pub fn run(c: &LinkCase) -> Run {
                 }
                 free_us = begins + (n + 28) as f64 * 8.0 / link.mbps;
                 arrives += free_us as u64 - now;
+            }
+            if c.jitter_us > 0 {
+                arrives += (unit(&mut wait) * c.jitter_us as f64) as u64;
+                arrives = arrives.max(last_us);
+                last_us = arrives;
             }
             if !lose[0].takes(link.loss, c.burst) {
                 order += 1;

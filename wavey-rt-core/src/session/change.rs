@@ -31,8 +31,20 @@
 //! not asked for much ([`Session::doubt_repairs`]). On a link that does lose
 //! packets the attempt ends with the first requests, after about a round trip,
 //! and the next one waits twice as long.
+//!
+//! **Repeats that are still on their way.** A receiver asks again for a packet
+//! about a round trip after its first request. What a keyframe lost in a queue
+//! can be 30 packets. Their repeats queue behind each other, the last of them
+//! arrive milliseconds after that second or third request, and all of those
+//! went out twice. (How many depended on some tenths of a millisecond in the
+//! receiver's estimate of how much the round trip varies. With reports on
+//! change that is steadier, the requests come 2 to 3 ms sooner, and the repeats
+//! were 1 % of the packets more.) But the report itself tells: if the newest
+//! packet it has seen left before the repeat did, it cannot speak of the
+//! repeat. If that was one of many, the sender waits a little longer
+//! ([`Repeats`]).
 
-use super::{seq_lt, Priority, Session, SndSlot, SourceMeta};
+use super::{seq_lt, Priority, Session, SndSlot, SourceMeta, NO_LOSS_PPM};
 
 /// Probed packets whose first transmission is remembered: the oldest that wait
 /// for a report. One that gets its report is enough to correct the estimate.
@@ -50,6 +62,34 @@ const LATELY: u32 = 512;
 const FIRST_WAIT_US: u64 = 300_000;
 const MAX_WAIT_US: u64 = 32_000_000;
 
+/// So many repeats may well queue behind each other.
+const MANY_REPEATS: u32 = 8;
+
+/// Repeats that receivers asked for within a round trip or so.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Repeats {
+    /// When the first of them was asked for, and how many it were since.
+    from_us: u64,
+    n: u32,
+}
+
+impl Repeats {
+    /// `n` more, asked for at `now_us`.
+    #[inline]
+    pub(super) fn add(&mut self, now_us: u64, n: u32, within_us: u64) {
+        if now_us.saturating_sub(self.from_us) > within_us {
+            (self.from_us, self.n) = (now_us, 0);
+        }
+        self.n = self.n.saturating_add(n);
+    }
+
+    /// A repeat that left at `tx_us` is one of many.
+    #[inline]
+    pub(super) fn queued(&self, tx_us: u64, within_us: u64) -> bool {
+        self.n >= MANY_REPEATS && tx_us.wrapping_sub(self.from_us) <= within_us
+    }
+}
+
 /// See [`Session::doubt_repairs`].
 #[derive(Default)]
 pub(super) struct Doubt {
@@ -63,6 +103,9 @@ pub(super) struct Doubt {
     asked: u32,
     /// The newest packet a report has echoed.
     echo: u32,
+    /// Since the last attempt began a window of the receiver's had next to no
+    /// loss.
+    calm: bool,
     began_us: u64,
     /// When the next attempt may begin, and how long the one after it waits.
     next_us: u64,
@@ -77,13 +120,22 @@ impl Doubt {
         self.frame_fp4 / 8
     }
 
-    /// Repairs are many or have been: a report echoes packet `echo`.
+    /// A report echoes packet `echo` and states a loss that `was` another.
+    ///
+    /// Receivers take each window of 128 packets or more into their average:
+    /// with a quarter of the loss of a window or less, and more than an eighth
+    /// of what is gone from the average, the window had little.
     #[inline]
-    pub(super) fn note_echo(&mut self, echo: u32) {
+    pub(super) fn note_report(&mut self, echo: u32, was_ppm: u32, ppm: u32) {
+        if ppm < NO_LOSS_PPM {
+            *self = Self::default();
+            return;
+        }
         if seq_lt(self.echo, echo) {
             self.told = self.told.saturating_add(echo.wrapping_sub(self.echo));
             self.echo = echo;
         }
+        self.calm |= ppm < was_ppm - was_ppm / 8 + was_ppm / 64;
     }
 }
 
@@ -127,10 +179,12 @@ impl Session {
             }
             return 0;
         }
-        // On a link that loses this much, one packet in 1 / loss^2 at least is
-        // lost together with the repair behind it, and asked for.
+        // On a link that loses this much, about one packet in 1 / loss^2 is
+        // lost together with the repair behind it. A receiver waits for later
+        // repairs and asks for fewer, one in six or so.
         let loss = u64::from(self.peer_loss_ppm);
-        let silent = u64::from(d.told) * loss * loss >= 8_000_000_000_000;
+        let expected = u64::from(d.told) * loss * loss / 1_000_000_000_000;
+        let silent = expected >= if d.calm { 8 } else { 64 };
         let queue = self.rtt.srtt_us() >= self.rtt.min_rtt_us().saturating_add(QUEUE_US);
         if rate_ppm >= MANY_PPM
             && silent
@@ -139,7 +193,8 @@ impl Session {
             && Priority::from_flags(meta.flags).0 != Priority::Audio
             && self.cfg.latency_us >= 2 * u64::from(self.rtt.srtt_us()) + 20_000
         {
-            (d.without, d.told, d.asked, d.began_us) = (true, 0, 0, now_us);
+            (d.without, d.calm) = (true, false);
+            (d.told, d.asked, d.began_us) = (0, 0, now_us);
             return 0;
         }
         rate_ppm
