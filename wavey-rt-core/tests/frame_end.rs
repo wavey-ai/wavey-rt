@@ -1036,3 +1036,187 @@ fn frames_come_sooner_with_any_peer() {
         assert!(rtt_ms != 13 || all.iter().all(|t| t[2] == 0), "{all:?}");
     }
 }
+
+/// From here on `Spread` keeps the repairs of the last 24 packets back, with a
+/// window of 48.
+const HEAVY: u32 = 120_000;
+
+/// The datagrams of 20 frames at this loss.
+fn frames_at(mode: DeliveryMode, loss_ppm: u32, packets: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut tx = session_for(mode, 200_000, Spread);
+    report_loss(&mut tx, loss_ppm);
+    let bytes = packets * 1_316 / PAYLOAD;
+    (0..20)
+        .map(|id| frame(&mut tx, 41_667 * u64::from(id), id, bytes))
+        .collect()
+}
+
+/// How many packets at the end of a frame have no repair between them.
+fn undivided(out: &[Vec<u8>]) -> usize {
+    let last = out.iter().rposition(|d| !is_repair(d)).unwrap();
+    let before = out[..last].iter().rev();
+    1 + before.take_while(|d| !is_repair(d)).count()
+}
+
+/// A loss of 12% or more is where `Spread` keeps the repairs of the last half
+/// window back, and only with immediate delivery. There are as many of them,
+/// and of a longer frame the first ones leave between its packets as ever.
+#[test]
+fn at_a_heavy_loss_spread_keeps_the_last_repairs_back() {
+    for packets in [2, 4, 8, 16, 24, 25, 40, 48, 49, 72, 150, 330] {
+        let held = packets.min(24);
+        let repairs = |frames: &[Vec<Vec<u8>>]| -> Vec<usize> {
+            let of = |f: &Vec<Vec<u8>>| f.iter().filter(|d| is_repair(d)).count();
+            frames.iter().map(of).collect()
+        };
+        let [below, heavy] = [HEAVY - 1, HEAVY].map(|loss_ppm| {
+            let frames = frames_at(DeliveryMode::Immediate, loss_ppm, packets);
+            let least = frames.iter().map(|f| undivided(f)).min().unwrap();
+            if loss_ppm == HEAVY {
+                assert!(least >= held, "{packets}: {least}");
+            } else if packets >= 8 {
+                assert!(least < 8, "{packets}: {least}");
+            }
+            // Before that they go on.
+            assert!(least < held + 8, "{packets}: {least}");
+            // Each reaches as far back as the first one that was kept back
+            // would, if the window does not hold the frame anyway.
+            let behind = frames.last().unwrap();
+            let last = behind.iter().rposition(|d| !is_repair(d)).unwrap();
+            let widths = windows(&behind[last + 1..]);
+            let wide = if loss_ppm == HEAVY && packets > 48 { 72 } else { 48 };
+            let sent = 20 * packets as u32;
+            assert!(!widths.is_empty());
+            for (base, width) in widths {
+                assert_eq!(base + width, sent, "{packets}");
+                // (Four short frames are not so long.)
+                assert!(width == wide || packets < 16, "{packets}: {width}");
+            }
+            let among = windows(&behind[..last]);
+            assert!(among.iter().all(|w| w.1 <= 48), "{packets}: {among:?}");
+            repairs(&frames)
+        });
+        let sum = |v: &[usize]| v.iter().sum::<usize>();
+        // (The formula calls for up to a twentieth less, and the credit left
+        // over at the end of a short frame is counted differently.)
+        let (a, b) = (sum(&below), sum(&heavy));
+        assert!(b <= a + 20 && b * 10 >= a * 9, "{packets}: {a} and {b}");
+        let (least, most) = (heavy.iter().min().unwrap(), heavy.iter().max().unwrap());
+        assert!(most - least <= 1, "{packets}: {heavy:?}");
+        if packets >= 8 {
+            let frames = frames_at(DeliveryMode::Tsbpd, 3 * HEAVY, packets);
+            assert!(frames.iter().any(|f| undivided(f) < held), "{packets}");
+        }
+    }
+}
+
+/// The loss reported can be above the line for one report and below it for the
+/// next, also in the middle of a frame. No repair is lost on the way, and none
+/// is sent for what another one was sent for already.
+#[test]
+fn a_loss_that_hovers_around_the_line_costs_no_repairs() {
+    let payload = [7; PAYLOAD];
+    for packets in [8u16, 40, 100] {
+        // After how many packets the report changes: never, in every place of
+        // a frame, with each frame, seldom.
+        let count = |loss: [u32; 2], every: u32| -> i64 {
+            let mut tx = session(Spread);
+            let (mut n, mut repairs) = (0u32, 0);
+            for id in 0..200u32 {
+                let now = 41_667 * u64::from(id);
+                for i in 0..packets {
+                    if n % every == 0 {
+                        feed(&mut tx, 0, loss[(n / every) as usize % 2], 1 + n, now);
+                    }
+                    n += 1;
+                    tx.send_unit(now, id, i, packets, Priority::Ref, &payload)
+                        .unwrap();
+                    repairs += sent(&mut tx, now).iter().filter(|d| is_repair(d)).count();
+                }
+            }
+            repairs as i64
+        };
+        let (below, above) = (HEAVY - 1, HEAVY);
+        let steady = [below, above].map(|loss| count([loss; 2], 1));
+        let (least, most) = (steady[0].min(steady[1]), steady[0].max(steady[1]));
+        for every in [1, 3, 7, u32::from(packets), 611] {
+            let got = count([below, above], every);
+            println!("{packets} packets, every {every}: {got}, steady {steady:?}");
+            // One more or less a frame at most.
+            assert!((least - 200..=most + 200).contains(&got), "{packets}, {every}");
+        }
+    }
+}
+
+/// Of a long frame at a loss of 15% ten packets in a row are lost, and all the
+/// repairs that leave between the packets behind them: the ones behind the
+/// frame bring them back. They reach over the packets that were kept without
+/// repairs, and 48 more.
+#[test]
+fn the_repairs_kept_back_mend_a_row_lost_before_them() {
+    const PACKETS: usize = 150;
+    for start in PACKETS - 24 - 48..=PACKETS - 10 {
+        let (mut tx, mut rx) = (session(Spread), session(Spread));
+        report_loss(&mut tx, 150_000);
+        for id in 0..2 {
+            let now = 50_000 + 41_667 * u64::from(id);
+            let out = frame(&mut tx, now - 45_000, id, PACKETS * 1_316 / PAYLOAD);
+            let mut n = 0;
+            for mut d in out {
+                let lost = if is_repair(&d) {
+                    n > start && n < PACKETS
+                } else {
+                    n += 1;
+                    (start..start + 10).contains(&(n - 1))
+                };
+                if id == 0 || !lost {
+                    assert!(rx.on_datagram(now, &mut d));
+                }
+            }
+            assert_eq!(n, PACKETS);
+        }
+        let mut got = 0;
+        while rx.recv_packet_with(91_667, |_, _| ()).is_some() {
+            got += 1;
+        }
+        assert_eq!(got, 2 * PACKETS, "lost from {start}");
+    }
+}
+
+/// At 15 and 25% loss in bursts of 1.6 fewer frames wait for the next one or for
+/// a repeat, with as many packets. The limits are halfway between what a frame
+/// waits on average behind the 45 ms of the way with this rule and without it.
+#[test]
+fn at_a_heavy_loss_a_frame_waits_half_as_long() {
+    for (packets, loss, limit_us, before_us, most_extra) in [
+        (16, 15.0, 8_000, 11_383, 49),
+        (16, 25.0, 10_500, 16_267, 73),
+        (48, 15.0, 3_200, 4_423, 47),
+        (48, 25.0, 4_600, 6_775, 73),
+        (150, 15.0, 4_300, 5_531, 45),
+        (150, 25.0, 5_400, 7_526, 68),
+    ] {
+        let runs: Vec<SimOutcome> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..16)
+                .map(|seed| {
+                    let c = SimCase {
+                        mode: DeliveryMode::Immediate,
+                        burst_len: 1.6,
+                        secs: 20,
+                        pace: wiresim::Pace::MeshVideo,
+                        ..SimCase::new(90, 220, loss, f64::from(packets) * 0.2527)
+                    };
+                    s.spawn(move || simulate(&c, 0x1A7E + seed))
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let sum = |of: fn(&SimOutcome) -> u64| runs.iter().map(of).sum::<u64>();
+        let waits_us = sum(|r| r.delay_mean_us) / 16 - 45_000;
+        let extra = sum(|r| r.pkts_rexmit + r.repairs_pro + r.repairs_arq) * 100;
+        let extra = extra / sum(|r| r.delivered);
+        println!("{packets} packets, {loss}%: {waits_us} us, {extra} extra");
+        assert!(waits_us < limit_us && limit_us < before_us, "{packets}, {loss}%: {waits_us} us");
+        assert!(extra <= most_extra, "{packets}, {loss}%: {extra} extra packets");
+    }
+}

@@ -984,6 +984,7 @@ mod report;
 pub use report::FeedbackMode;
 use report::Reported;
 mod frame_end;
+use frame_end::HEAVY_LOSS_PPM;
 pub use frame_end::RepairTiming;
 
 /// Largest control datagram held in the session itself: a feedback without
@@ -2323,7 +2324,7 @@ impl Session {
             1
         } else if self.peer_burst_fp8 >= 768 {
             4 // mean burst >= 3.0: close burst-4 tail drops without 41.7 ms inter-frame stall
-        } else if self.peer_burst_fp8 >= 448 || self.peer_loss_ppm >= 120_000 {
+        } else if self.peer_burst_fp8 >= 448 || self.peer_loss_ppm >= HEAVY_LOSS_PPM {
             3 // burst >= 1.75 or >= 12% loss
         } else {
             2
@@ -2335,7 +2336,7 @@ impl Session {
         let (prio, _) = Priority::from_flags(meta.flags);
         let mut rate_ppm = self.target_proactive_fec_ppm(prio);
         let mut as_spread = false;
-        if self.asks_at_frame_end() {
+        if self.keeps_repairs_back() {
             as_spread = self.is_last_help_for_frame_before(last_sent_seq, meta, rate_ppm);
             if !as_spread {
                 rate_ppm = self.repair_rate_ppm(prio, meta.frag_count);
