@@ -119,7 +119,11 @@ impl Engine {
     /// with 1,024 sessions all 24 runs had such a p99 without it and 6 with it (4.0
     /// ms earlier, 3.6 to 4.1; thread time +3.6%, -1.4 to +5.4), with 512 of them 3
     /// and none, with 512 that send back 16 and none (0.75 ms, 0.40 to 0.86; -0.8%,
-    /// -6.1 to +3.3). Packets at random times: none without it, and no price.
+    /// -6.1 to +3.3). Packets at random times: with 50/s for each of 512 or 1,024
+    /// sessions none, and no price; with 400/s for each of 1,024 all 24 and none (1.5
+    /// ms, 1.4 to 1.5; +1.4%, 0.7 to 2.6). In a caller's poll the price is higher
+    /// with 1,024 sessions: +7.4% (2.2 to 12.0) for a p99 4.0 ms earlier (3.9 to
+    /// 4.4), 24 and 10 of 24 runs of steady audio.
     pub fn set_arrivals_among_reports(&mut self, on: Option<bool>) {
         self.portions = on;
         self.left &= self.among_reports();
