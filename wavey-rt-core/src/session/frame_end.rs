@@ -21,6 +21,7 @@
 //! spreads its repairs, many of those are on their way or mended at once, and
 //! the higher loss it would report calls for more repairs.)
 
+use super::rcv_slot::Slot;
 use super::{DeliveryMode, PendingRepair, Priority, Session, SourceMeta, MAX_PENDING_REPAIRS};
 use crate::fec::seq_lt;
 
@@ -42,6 +43,9 @@ const TWO_FRAMES: u16 = 96;
 /// twice the work: at 25% loss and 400 Mbit/s so much that the limits on what
 /// a peer may cost ([`SessionLimits`](super::SessionLimits)) made frames late.
 const LONG_FRAME: u16 = 512;
+/// With `Spread` a frame of so many packets has repairs between its packets
+/// at any loss of 5% or more. Those of shorter frames differ less.
+const SHORT_FRAME: u16 = 16;
 
 /// Where the repairs of a frame go that are sent ahead of any request
 /// ([`SessionConfig::repair_timing`](super::SessionConfig::repair_timing)).
@@ -118,7 +122,7 @@ impl Session {
     #[inline]
     fn tail_len(&self, count: u16, rate_ppm: u32) -> u16 {
         let window = self.repair_window(count);
-        if u32::from(count) * 3 <= u32::from(window) * 2 {
+        if self.holds_whole_frame(count) {
             count
         } else if self.cfg.delivery_mode != DeliveryMode::Immediate {
             0
@@ -127,6 +131,68 @@ impl Session {
         } else {
             window.div_ceil(2)
         }
+    }
+
+    #[inline]
+    fn holds_whole_frame(&self, count: u16) -> bool {
+        u32::from(count) * 3 <= u32::from(self.repair_window(count)) * 2
+    }
+
+    /// How many repairs per million packets go with a frame of `count`.
+    ///
+    /// The rates are set by what a receiver reports whose sender spreads the
+    /// repairs, and that is less than what is lost. Repairs between the
+    /// packets of a frame are part of its bursts, so fewer of its own packets
+    /// are missing in a row, and one right behind a lost packet can mend it
+    /// before the receiver counts it. When all repairs leave behind the frame,
+    /// the receiver sees every loss at its full length and the sender would
+    /// answer with up to a fifth more repairs. On a link that is nearly full
+    /// they are lost too, and call for more still. So take off what the
+    /// receiver would not have seen: in the simulator 2 to 15% of the loss and
+    /// a fifth to a quarter of a burst beyond its first packet. (A little more
+    /// is taken off the burst, for as many packets as with `Spread` or fewer.)
+    #[inline]
+    pub(super) fn repair_rate_ppm(&self, priority: Priority, count: u16) -> u32 {
+        let (loss, burst) = (self.peer_loss_ppm, self.peer_burst_fp8);
+        if count < SHORT_FRAME || !self.asks_at_frame_end() || !self.holds_whole_frame(count) {
+            return self.target_proactive_fec_ppm(priority);
+        }
+        let beyond = u32::from(burst.saturating_sub(256));
+        let burst = burst - (beyond * 3 / 10) as u16;
+        // From 0.1% on a loss is answered.
+        let loss = loss.min((loss - loss / 20).max(1_000));
+        self.fec_ppm_for(priority, loss, burst)
+    }
+
+    /// Whether the repairs of this frame are the last that can still complete
+    /// the frame before it: that one is not acknowledged and still of use, but
+    /// if the receiver asks when this frame arrives, it gets no answer
+    /// (`late_limit_us`). Then they had better not leave all together, where
+    /// one burst takes them all. That counts for frames of a few packets,
+    /// which are often lost whole; a longer one loses less with its repairs
+    /// behind it also here. (The budget is then longer than the time between
+    /// two frames, by less than three quarters of a round trip.)
+    pub(super) fn is_last_help_for_frame_before(
+        &self,
+        now_us: u64,
+        last_sent_seq: u32,
+        meta: SourceMeta,
+    ) -> bool {
+        if meta.frag_count >= SHORT_FRAME || !self.asks_at_frame_end() {
+            return false;
+        }
+        let before = last_sent_seq.wrapping_sub(u32::from(meta.frag_idx) + 1);
+        if seq_lt(before, self.snd_first) {
+            return false;
+        }
+        self.snd
+            .get(before as usize & self.snd_mask)
+            .filter(|s| s.seq == before)
+            .is_some_and(|s| {
+                let age = now_us.saturating_sub(s.origin_us);
+                age < self.cfg.latency_us
+                    && age + u64::from(self.rtt.srtt_us()) > self.late_limit_us()
+            })
     }
 
     /// Whether the repairs this packet calls for wait for the end of its
@@ -301,10 +367,37 @@ impl Session {
     /// How long a packet that is missing from `first` on waits for the end of
     /// its frame before it is asked for, if the repairs that can mend it leave
     /// there.
-    pub(super) fn frame_wait_us(&self, first: u32) -> Option<u64> {
+    pub(super) fn frame_wait_us(&self, now_us: u64, first: u32) -> Option<u64> {
+        if !self.asks_at_frame_end() {
+            return None;
+        }
+        if self.is_too_late_to_wait(now_us, first) {
+            return Some(0);
+        }
         let to_end = self.expected_tail_seq.wrapping_sub(first);
         let waits = self.tail_armed && to_end < u32::from(self.cfg.fec_window);
-        (waits && self.asks_at_frame_end() && !self.repairs_overtake_frames())
-            .then_some(FRAME_WAIT_US)
+        (waits && !self.repairs_overtake_frames()).then_some(FRAME_WAIT_US)
+    }
+
+    /// Whether packets are missing from a frame before the newest one, and to
+    /// wait for the end of the newest could cost them the last request that is
+    /// still answered. A frame that is lost whole shows only when the next one
+    /// begins, and by then its time may be nearly over: with a budget of 70 ms,
+    /// 24 frames a second and a 40 ms round trip a request 1 ms later came too
+    /// late. How old the frame is the receiver cannot know, only that it is
+    /// newer than the last packet that arrived before it.
+    fn is_too_late_to_wait(&self, now_us: u64, first: u32) -> bool {
+        // (Packets that are a frame each, as audio, do not wait for one.)
+        if self.newest_frame_seq == self.expected_tail_seq
+            || !seq_lt(first, self.newest_frame_seq)
+        {
+            return false;
+        }
+        let Some(last) = self.rcv.slot(self.rcv_highest) else {
+            return false;
+        };
+        let due_us = self.playout.delivery_time_us(last.timestamp_us());
+        let answered_us = (now_us + u64::from(self.rtt.srtt_us())) as i64;
+        due_us - answered_us < FRAME_WAIT_US as i64
     }
 }

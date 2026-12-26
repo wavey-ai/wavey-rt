@@ -1218,6 +1218,8 @@ pub struct Session {
     frame_repair_end: u32,
     frame_repair_us: u64,
     frame_repair_gap_us: u64,
+    /// The first packet of the newest frame of which anything has arrived.
+    newest_frame_seq: u32,
     /// Sliding-window RLNC decoder.
     fec_dec: FecDecoder,
     /// Row operations the peer may still make it do.
@@ -1357,6 +1359,7 @@ impl Session {
             frame_repair_end: 0,
             frame_repair_us: 0,
             frame_repair_gap_us: 0,
+            newest_frame_seq: 0,
             eligible_scratch: Vec::new(),
             rcv_unwrap_base_seq: 0,
             rcv_unwrap_base_u64: 1u64 << 32,
@@ -2173,11 +2176,17 @@ impl Session {
     /// Computes target proactive FEC rate in parts-per-million (`0..=1_600_000`).
     #[inline]
     fn target_proactive_fec_ppm(&self, priority: Priority) -> u32 {
+        self.fec_ppm_for(priority, self.peer_loss_ppm, self.peer_burst_fp8)
+    }
+
+    /// The same for a loss rate and a mean length of a loss (8.8 fixed point).
+    #[inline]
+    fn fec_ppm_for(&self, priority: Priority, loss_ppm: u32, burst_fp8: u16) -> u32 {
         match self.cfg.fec_mode {
             FecMode::Off => 0,
             FecMode::FixedPpm(ppm) => ppm.min(400_000),
             FecMode::Adaptive => {
-                let p = self.peer_loss_ppm.min(1_000_000);
+                let p = loss_ppm.min(1_000_000);
                 if p < 1_000 {
                     return 0;
                 }
@@ -2192,14 +2201,14 @@ impl Session {
                     // >= 2x RTT, ARQ can heal drops in a few milliseconds; use
                     // light proactive FEC instead of paying the 15% WAN floor!
                     if !tight_latency && p < 80_000 {
-                        let burst = (self.peer_burst_fp8 as u32).max(256);
+                        let burst = u32::from(burst_fp8).max(256);
                         let burst_extra = (((burst - 256) as u64 * 25_000) / 256) as u32;
                         return ((p * 140) / 100 + 20_000 + burst_extra).min(180_000);
                     }
                     // Ultra-low-latency WAN audio (1 ms / 2.5 ms Opus, PCM):
                     // sliding-window RLNC heals single & burst-4 drops at 0 RTT
                     // with far less overhead than 100% K=1 duplication.
-                    let burst = (self.peer_burst_fp8 as u32).max(256);
+                    let burst = u32::from(burst_fp8).max(256);
                     let burst_extra = (((burst - 256) as u64 * 125_000) / 256) as u32;
                     if p <= 100_000 {
                         let base = (p * 260) / 100 + 125_000 + burst_extra;
@@ -2214,7 +2223,7 @@ impl Session {
                     // Immediate Zero-TSBPD Mesh mode: size sliding-window RLNC (W=64)
                     // so single drops & burst-4 drops heal in flight at 0 RTT without
                     // stalling for cross-ocean ARQ!
-                    let burst = (self.peer_burst_fp8 as u32).max(256);
+                    let burst = u32::from(burst_fp8).max(256);
                     let burst_extra = (((burst - 256) as u64 * p as u64) / 192) as u32;
                     if p <= 100_000 {
                         let base = (p * 240) / 100 + 48_000 + burst_extra;
@@ -2231,7 +2240,7 @@ impl Session {
                     // Ultra-tight budget (<= ~1.2x RTT): ARQ cannot physically
                     // return before playout, so RLNC must carry a 0-RTT safety
                     // floor covering 2-3 packet coincidences inside W=64.
-                    let burst = (self.peer_burst_fp8 as u32).max(256);
+                    let burst = u32::from(burst_fp8).max(256);
                     let burst_extra = (((burst - 256) as u64 * p as u64) / 384) as u32;
                     if p <= 100_000 {
                         let base = (p * 200) / 100 + 38_000 + burst_extra;
@@ -2249,7 +2258,7 @@ impl Session {
                     // For <=10% loss: exact p * 1.55 + 1.2% + burst guard.
                     // Above 10% loss: track true erasure-channel capacity p / (1 - p)
                     // so extreme-loss paths (15%–45% loss) stay decodable in flight.
-                    let burst = (self.peer_burst_fp8 as u32).max(256); // 256 = 1.0
+                    let burst = u32::from(burst_fp8).max(256); // 256 = 1.0
                     let burst_extra = (((burst - 256) as u64 * p as u64) / 512) as u32;
                     if p <= 100_000 {
                         let base = (p * 155) / 100 + 12_000 + burst_extra;
@@ -2308,13 +2317,15 @@ impl Session {
     #[inline]
     fn maybe_schedule_proactive_fec(&mut self, now_us: u64, last_sent_seq: u32, meta: SourceMeta) {
         let (prio, _) = Priority::from_flags(meta.flags);
-        let rate_ppm = self.target_proactive_fec_ppm(prio);
+        let rate_ppm = self.repair_rate_ppm(prio, meta.frag_count);
         if rate_ppm == 0 {
             self.fec_credit = 0;
             return;
         }
         self.fec_credit = self.fec_credit.saturating_add(rate_ppm);
-        if self.holds_repairs(meta, rate_ppm) {
+        if self.holds_repairs(meta, rate_ppm)
+            && !self.is_last_help_for_frame_before(now_us, last_sent_seq, meta)
+        {
             self.schedule_fec_at_frame_end(now_us, last_sent_seq, meta, prio, rate_ppm);
             return;
         }
@@ -3649,6 +3660,7 @@ impl Session {
         if seq_lt(self.rcv_highest, seq) {
             let rem = (meta.frag_count - 1 - meta.frag_idx) as u32;
             self.expected_tail_seq = seq.wrapping_add(rem);
+            self.newest_frame_seq = seq.wrapping_sub(u32::from(meta.frag_idx));
             self.tail_armed = rem > 0;
             self.tail_deadline_us = now_us + TAIL_GRACE_US.max(self.reorder_wait_us());
         }
@@ -3819,7 +3831,7 @@ impl Session {
                 // proactive repair (sub-ms for 4K video, ~6-8 ms for 1 ms audio)
                 // so FEC misses trigger ARQ as fast as possible!
                 let want = self
-                    .frame_wait_us(first_missing)
+                    .frame_wait_us(now_us, first_missing)
                     .unwrap_or((gap * 2).clamp(600, 8_000));
                 if arq_slack > 0 {
                     want.min(arq_slack as u64)
@@ -4072,7 +4084,7 @@ impl Session {
             .min(srtt_h.saturating_sub(3_000))
             .max(500);
         let srtt = self.rtt.srtt_us() as u64;
-        let late_limit = self.cfg.latency_us + srtt / 4 + self.rtt.rttvar_us() as u64 + 2_000;
+        let late_limit = self.late_limit_us();
         let tight = self.cfg.latency_us <= srtt * 2 + 5_000;
         let last_chance_round = (srtt * 3 / 2 + 5_000) as i64;
         let burst_parity_round = (srtt * 2 + 15_000) as i64;
@@ -4379,6 +4391,15 @@ impl Session {
             && (self.fb_pkts_since != 0
                 || self.has_holes()
                 || self.next_fb_us.saturating_sub(self.last_insert_us) <= 5 * FEEDBACK_INTERVAL_US)
+    }
+
+    /// A sender no longer answers requests for a packet older than this (µs).
+    #[inline]
+    fn late_limit_us(&self) -> u64 {
+        self.cfg.latency_us
+            + self.rtt.srtt_us() as u64 / 4
+            + self.rtt.rttvar_us() as u64
+            + 2_000
     }
 
     #[inline]
