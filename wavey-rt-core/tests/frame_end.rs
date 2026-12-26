@@ -1,6 +1,8 @@
 //! Where the repairs of a frame go ([`RepairTiming`]) and how soon the
 //! receiver asks for what they did not mend.
 
+use std::collections::VecDeque;
+
 #[path = "support/wiresim.rs"]
 #[allow(dead_code)]
 mod wiresim;
@@ -765,6 +767,42 @@ fn a_frame_lost_whole_is_asked_for_at_once_if_time_is_short() {
     }
 }
 
+/// The same, to the microsecond: it asks at once if the answer would come less
+/// than 25 ms before the playout time of what arrived last, not only when it
+/// would come too late.
+#[test]
+fn a_request_leaves_at_once_if_its_answer_would_come_in_the_last_25_ms() {
+    // How long after the third frame the second, lost whole, is asked for.
+    let asked_after = |latency_us| {
+        let new = || session_for(DeliveryMode::Immediate, latency_us, FrameEnd);
+        let (mut tx, mut rx) = (new(), new());
+        report_loss(&mut tx, 100_000);
+        for id in [0, 1, 2] {
+            let now = 41_667 * u64::from(id);
+            for mut d in frame(&mut tx, now, id, 16) {
+                if id != 1 {
+                    assert!(rx.on_datagram(now + 45_000, &mut d));
+                }
+            }
+        }
+        let now = 2 * 41_667 + 45_000;
+        asked(&mut rx, now, now + 30_000)[0].0 - now
+    };
+    // The first frame is due `latency_us` after it arrived at 45 ms, and an
+    // answer comes a round trip after the third frame.
+    let edge = 2 * 41_667 + 90_000 + 25_000;
+    for (latency_us, after) in [
+        (edge - 25_001, 0),
+        (edge - 20_000, 0),
+        (edge - 10_000, 0),
+        (edge - 1, 0),
+        (edge, 1_000),
+        (edge + 20_000, 1_000),
+    ] {
+        assert_eq!(asked_after(latency_us), after, "{latency_us}");
+    }
+}
+
 /// The receiver of a short frame lost whole can get no answer in time: only
 /// the repairs of the next frame help, and one burst must not take them all.
 #[test]
@@ -826,6 +864,128 @@ fn frames_of_one_packet_are_sent_and_asked_for_as_with_spread() {
             assert_eq!(spread.wire_hash, frame_end.wire_hash, "{rtt_ms} ms");
             assert_eq!(spread.delay_mean_us, frame_end.delay_mean_us, "{rtt_ms} ms");
         }
+    }
+}
+
+/// A stream of audio, a packet every 20 ms, between 24 video frames a second
+/// of `sizes` packets in turn, with 10% single losses both ways. Returns how
+/// many audio packets came more than 10 ms late or never, how many video
+/// frames more than half a frame interval late or never, and what was sent.
+fn audio_and_video(timing: RepairTiming, rtt_ms: u64, sizes: &[usize], seed: u64) -> [u64; 3] {
+    const SECS: u64 = 20;
+    struct Unit {
+        sent_us: u64,
+        left: usize,
+        audio: bool,
+        late: bool,
+    }
+    let mut ends = [timing; 2].map(|t| {
+        let mut s = session_for(DeliveryMode::Immediate, 200_000, t);
+        s.seed_rtt_us(rtt_ms * 1_000);
+        s
+    });
+    let mut rng = wiresim::Rng(seed);
+    let mut wire = [const { VecDeque::<(u64, Vec<u8>)>::new() }; 2];
+    let mut units: Vec<Unit> = Vec::new();
+    let (mut frames, mut sounds, mut packets) = (0, 0, 0);
+    // (Not from 0, which no timestamp must be taken for.)
+    const START: u64 = 1_000_000;
+    let mut now = START;
+    while now < START + SECS * 1_000_000 + 600_000 {
+        let sending = now < START + SECS * 1_000_000;
+        if sending && now >= START + frames * 41_667 {
+            let left = sizes[frames as usize % sizes.len()];
+            let id = units.len() as u32;
+            let frags = ends[0].send_frame(now, id, Priority::Ref, &vec![7; 1_316 * left]);
+            assert_eq!(frags.unwrap(), left);
+            units.push(Unit {
+                sent_us: now,
+                left,
+                audio: false,
+                late: true,
+            });
+            frames += 1;
+        }
+        if sending && now >= START + sounds * 20_000 {
+            let id = units.len() as u32;
+            let sound = [7; 160];
+            ends[0]
+                .send_unit(now, id, 0, 1, Priority::Audio, &sound)
+                .unwrap();
+            units.push(Unit {
+                sent_us: now,
+                left: 1,
+                audio: true,
+                late: true,
+            });
+            sounds += 1;
+        }
+        for end in 0..2 {
+            while wire[end].front().is_some_and(|d| d.0 <= now) {
+                let mut d = wire[end].pop_front().unwrap().1;
+                ends[end].on_datagram(now, &mut d);
+            }
+            ends[end].on_timer(now);
+        }
+        while let Some(id) = ends[1].recv_packet_with(now, |m, _| m.frame_id) {
+            let u = &mut units[id as usize];
+            u.left -= 1;
+            let most = if u.audio { 10_000 } else { 20_833 };
+            u.late = u.left > 0 || now - u.sent_us > rtt_ms * 500 + most;
+        }
+        for (end, to) in [(0, 1), (1, 0)] {
+            for d in sent(&mut ends[end], now) {
+                packets += u64::from(end == 0);
+                if rng.next() % 10 != 0 {
+                    wire[to].push_back((now + rtt_ms * 500, d));
+                }
+            }
+        }
+        now += 250;
+    }
+    let late = |audio| units.iter().filter(|u| u.audio == audio && u.late).count() as u64;
+    [late(true), late(false), packets]
+}
+
+/// Audio in a session of its own is the same with either setting. Between
+/// video frames it is not: the repairs around it leave at other times, and so
+/// do the requests. (With 200 streams instead of 12, late of 200,000 packets
+/// with `Spread` and `FrameEnd`: 21,060 and 21,061 at 5 ms, 23,426 and 22,113
+/// at 13 ms, 28,893 and 25,691 at 40 ms, for the first three cases.)
+#[test]
+fn audio_between_video_frames_is_no_later() {
+    let of = |timing, rtt_ms, sizes| {
+        (0..12).fold([0; 3], |mut sum, seed| {
+            let one = audio_and_video(timing, rtt_ms, sizes, 0xAB01 + seed);
+            sum.iter_mut().zip(one).for_each(|(s, n)| *s += n);
+            sum
+        })
+    };
+    let mixed: &[usize] = &[60, 1, 1, 1, 12];
+    for (rtt_ms, sizes) in [
+        (5, mixed),
+        (13, mixed),
+        (40, mixed),
+        (40, &[40]),
+        (90, &[8, 3]),
+    ] {
+        let [spread, frame_end] = [Spread, FrameEnd].map(|t| of(t, rtt_ms, sizes));
+        println!("rtt {rtt_ms} frames {sizes:?}: [late audio, late video, packets] {spread:?} {frame_end:?}");
+        // Of 12,000 audio packets. Over a short way both are level, and one
+        // in twenty more is chance.
+        let of_twenty = if rtt_ms < 40 { 21 } else { 20 };
+        assert!(
+            frame_end[0] * 20 <= spread[0] * of_twenty,
+            "{sizes:?}: {spread:?} {frame_end:?}"
+        );
+        assert!(
+            frame_end[1] <= spread[1],
+            "{sizes:?}: {spread:?} {frame_end:?}"
+        );
+        assert!(
+            frame_end[2] * 50 <= spread[2] * 51,
+            "{sizes:?}: {spread:?} {frame_end:?}"
+        );
     }
 }
 

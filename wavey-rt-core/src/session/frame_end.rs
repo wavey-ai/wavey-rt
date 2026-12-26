@@ -192,10 +192,8 @@ impl Session {
         if !(2..SHORT_FRAME).contains(&meta.frag_count) || !self.asks_at_frame_end() {
             return false;
         }
+        // (What is acknowledged or given up is no longer in `snd`.)
         let before = last_sent_seq.wrapping_sub(u32::from(meta.frag_idx) + 1);
-        if seq_lt(before, self.snd_first) {
-            return false;
-        }
         let origin_us = |seq: u32| {
             let slot = self.snd.get(seq as usize & self.snd_mask);
             slot.filter(|s| s.seq == seq).map(|s| s.origin_us)
@@ -415,5 +413,79 @@ impl Session {
         let due_us = self.playout.delivery_time_us(last.timestamp_us());
         let answered_us = (now_us + u64::from(self.rtt.srtt_us())) as i64;
         due_us - answered_us < FRAME_WAIT_US as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::SessionConfig;
+    use super::*;
+
+    /// The rate for a frame of `count` after a report of this loss (packets
+    /// of a million) and mean burst (packets).
+    fn rate(timing: RepairTiming, count: u16, loss_ppm: u32, burst: u16) -> u32 {
+        let mut s = Session::new(SessionConfig {
+            fec_window: 48,
+            repair_timing: timing,
+            delivery_mode: DeliveryMode::Immediate,
+            ..SessionConfig::mesh_video(200_000)
+        });
+        s.peer_loss_ppm = loss_ppm;
+        s.peer_burst_fp8 = burst * 256;
+        s.repair_rate_ppm(Priority::Ref, count)
+    }
+
+    /// Single losses at 5%: 2.4 repairs for each packet lost and 4.8% on top.
+    /// Of a frame that is held back as a whole a twentieth of the loss is
+    /// taken off, of a longer one in proportion to the part held back.
+    #[test]
+    fn a_twentieth_is_taken_off_the_loss_as_far_as_the_frame_is_held_back() {
+        use RepairTiming::{FrameEnd, Spread};
+        for count in [2, 8, 40, 330] {
+            assert_eq!(rate(Spread, count, 50_000, 1), 168_000, "{count}");
+        }
+        for (count, loss_ppm) in [
+            (7, 50_000),
+            (8, 47_500),
+            (16, 47_500),
+            (40, 47_500),
+            (64, 47_500),
+            // Held back: the last 24 of 120, and the last 12 of 330.
+            (120, 50_000 - 2_500 * 51 / 256),
+            (330, 50_000 - 2_500 * 9 / 256),
+        ] {
+            let want = loss_ppm * 240 / 100 + 48_000;
+            assert_eq!(rate(FrameEnd, count, 50_000, 1), want, "{count}");
+        }
+    }
+
+    /// Bursts of 4 at 2%: three tenths of what is beyond the first packet are
+    /// taken off, again in proportion to the part held back.
+    #[test]
+    fn three_tenths_are_taken_off_a_burst_as_far_as_the_frame_is_held_back() {
+        use RepairTiming::{FrameEnd, Spread};
+        let want = |loss_ppm: u32, beyond_fp8: u32| {
+            loss_ppm * 240 / 100 + 48_000 + beyond_fp8 * loss_ppm / 192
+        };
+        for count in [2, 8, 40, 330] {
+            assert_eq!(rate(Spread, count, 20_000, 4), want(20_000, 768), "{count}");
+        }
+        for (count, held) in [(8, 256), (40, 256), (64, 256), (120, 51), (330, 9)] {
+            let loss_ppm = 20_000 - 1_000 * held / 256;
+            let beyond = 768 - 230 * held / 256;
+            let got = rate(FrameEnd, count, 20_000, 4);
+            assert_eq!(got, want(loss_ppm, beyond), "{count}");
+        }
+    }
+
+    /// A loss of 0.1% or more is answered. What is taken off must not hide
+    /// one that is just above that.
+    #[test]
+    fn a_loss_just_above_the_threshold_still_brings_repairs() {
+        use RepairTiming::FrameEnd;
+        for loss_ppm in [1_000, 1_020, 1_052] {
+            assert_eq!(rate(FrameEnd, 40, loss_ppm, 1), 50_400, "{loss_ppm}");
+        }
+        assert_eq!(rate(FrameEnd, 40, 999, 1), 0);
     }
 }
