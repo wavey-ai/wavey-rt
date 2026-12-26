@@ -56,11 +56,14 @@
 //! `uring::probe` reports it as not available, and an engine that asks for it
 //! ([`IoBackend::Uring`], or `WAVEY_RT_ENGINE_IO=uring`) is refused with
 //! [`io::ErrorKind::Unsupported`], as on a kernel without it. Everything else
-//! is there. How far that has been tried: the tests run on 32-bit x86 and on
-//! x32 (x86-64 with 32-bit pointers, where Rust's standard library cannot catch
-//! a panic: it ends the program); on ARMv7 and s390x under a kernel of theirs
-//! that QEMU emulates; POWER and SPARC64 have been compiled, and the
-//! declarations of the C library compared, as for all of them.
+//! is there.
+//!
+//! How far that has been tried: the tests run on 32-bit x86, and on x32 (x86-64
+//! with 32-bit pointers), where Rust's standard library cannot catch a panic:
+//! it ends the program. ARMv7 and s390x have only been emulated by QEMU, with
+//! kernels of their own; a few tests that count turns or measure time fail
+//! there. POWER and SPARC64 have been compiled, and the declarations of the C
+//! library compared with its headers, as for all of these.
 //! `scripts/linux_32_bit.sh` runs the tests on 32-bit x86, and says what to
 //! mind on other processors.
 //!
