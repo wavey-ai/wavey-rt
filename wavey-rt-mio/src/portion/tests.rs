@@ -316,6 +316,21 @@ fn with_many_sessions_a_portion_is_larger() {
     }
 }
 
+/// But no larger than one batch, or what arrives would wait longer the more
+/// sessions there are.
+#[test]
+fn a_portion_is_one_batch_at_most() {
+    let mut side = Side::with(PORTIONS * MOST + 3 * MOST, IoBackend::Epoll);
+    let now = T0 + REPORT_US;
+    let mut left = side.peers.len();
+    while left > MOST {
+        side.pass_and_arrival(now);
+        left -= MOST;
+        assert_eq!(side.waiting(now), left);
+        side.pass(now);
+    }
+}
+
 /// While nothing arrives one pass makes all the reports, in full batches.
 #[test]
 fn without_a_datagram_nothing_is_left() {

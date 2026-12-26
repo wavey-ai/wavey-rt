@@ -21,6 +21,10 @@
 //! that the application has it at once. The one after that goes on with the
 //! reports.
 //!
+//! A portion is an eighth of the sessions, but not more than one `sendmmsg`
+//! takes. Without that limit what arrives waits longer the more sessions there
+//! are: an eighth of 2,048 takes the better part of a millisecond.
+//!
 //! With fewer sessions it is not the default because the smaller batches cost
 //! thread time: where packets are sent back, about half of what the kept timer
 //! (see `alarm`) saves there.
@@ -39,6 +43,7 @@
 //! (see `Engine::ring_look`). A turn on a ring makes a pass before it reads.
 //! If the last one has left reports, that pass leaves them as well.
 
+use crate::batch::BATCH;
 use crate::Engine;
 use std::io;
 
@@ -46,11 +51,17 @@ use std::io;
 /// 30 µs.
 const PORTION: usize = 8;
 
-/// The sessions of an engine are at most so many portions, or little more. Each
-/// time a pass ends early the reports leave in a smaller batch, and what has
-/// arrived is read by itself. With 512 sessions of audio, for which a datagram
-/// arrives every 40 µs, portions of 8 took the thread a third more time.
+/// The sessions of an engine are at most so many portions, or little more,
+/// unless a portion would be larger than [`MOST`]. Each time a pass ends early
+/// the reports leave in a smaller batch, and what has arrived is read by itself.
+/// With 512 sessions of audio, for which a datagram arrives every 40 µs, portions
+/// of 8 took the thread a third more time.
 const PORTIONS: usize = 8;
+
+/// At most so many reports are made before the socket is looked at, however many
+/// sessions there are: some 0.25 ms. As many leave with one `sendmmsg`, so a pass
+/// that ends after them makes no more calls to send than one that goes on.
+const MOST: usize = BATCH;
 
 /// From so many sessions on an engine does it without being told: the smallest
 /// of the numbers that were measured (64, 128, 192, 256, 384, 448, 512 and more)
@@ -160,7 +171,7 @@ impl Engine {
     #[inline]
     fn portion(&self) -> usize {
         // (Nearly every session has a deadline.)
-        PORTION.max(self.deadlines.len() / PORTIONS)
+        (self.deadlines.len() / PORTIONS).clamp(PORTION, MOST)
     }
 
     /// Before its turn: session `idx`, whose deadline has come, has no media
