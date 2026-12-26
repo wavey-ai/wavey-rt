@@ -464,10 +464,19 @@ fn sockets_with_too_much_to_take_take_turns() {
 }
 
 /// Sockets leave with trains half taken and with trains that nobody has
-/// looked at: all buffers come back, and nobody sees another's datagrams.
+/// looked at: all buffers come back, and nobody sees another's datagrams. Nor
+/// does the ring keep the sockets: there is room for no more than four.
 #[test]
 fn sockets_that_leave_give_their_buffers_back() {
-    for mut ring in rings() {
+    let small = Config {
+        max_sockets: 4,
+        ..Config::default()
+    };
+    for (count, bytes) in SHAPES {
+        let Some(mut ring) = ring_with(&small) else {
+            return;
+        };
+        ring.set_train_buffers(count, bytes);
         for round in 0..200u32 {
             let (sock, stays) = (udp(), udp());
             let mut gone = Sender::new(udp(), sock.local_addr().unwrap(), 1);
