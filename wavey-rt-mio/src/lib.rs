@@ -1492,8 +1492,10 @@ pub enum IoBackend {
     /// the sends of a turn, unless there are many, and says when there are
     /// datagrams; the engine reads them with `recvmmsg`, in trains as
     /// [`EngineConfig::gro`] says. In an engine registered with its caller's
-    /// poll the ring receives as well (multishot, into provided buffers,
-    /// without trains). Building the engine fails with
+    /// poll the ring receives as well (multishot, into provided buffers),
+    /// without trains unless [`EngineConfig::gro`] is [`UdpGro::On`] and the
+    /// kernel can put several messages into one buffer (Linux 7.1); the
+    /// engines of a [`ShardGroup`] never take them there. Building the engine fails with
     /// [`io::ErrorKind::Unsupported`] where io_uring cannot be used.
     ///
     /// In an engine registered with its caller's poll the ring's work can
@@ -2013,7 +2015,10 @@ impl Engine {
             Chosen::Epoll => None,
             Chosen::Ring => {
                 let own_wait = matches!(wait, WaitSource::Own);
-                Some(Box::new(ring_io::RingIo::new(&sock, gso, own_wait)?))
+                // (Whether a group's sockets take trains is for the group to
+                // say, and not every one of its engines could follow.)
+                let trains = config.gro == UdpGro::On && shard.is_none();
+                Some(Box::new(ring_io::RingIo::new(&sock, gso, own_wait, trains)?))
             }
         };
         #[cfg(target_os = "linux")]
@@ -2059,7 +2064,7 @@ impl Engine {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         sender.set_gso(gso);
         let mut rx_batch = Box::new(batch::RecvBatch::new());
-        // Where the ring receives there is no room for trains: GRO stays off.
+        // Where the ring receives it has seen to that.
         #[cfg(target_os = "linux")]
         let ring_receives = ring.as_ref().is_some_and(|io| !io.watches);
         #[cfg(not(target_os = "linux"))]
@@ -2230,14 +2235,18 @@ impl Engine {
         #[cfg(target_os = "linux")]
         if let Some(io) = self.ring.as_ref() {
             let tx = &io.tx.stats;
+            let (gro_trains, gro_segments, gro_active) = self.ring_trains().unwrap_or_else(|| {
+                let on = self.rx_batch.as_ref().is_some_and(|r| r.gro());
+                (rx.gro_trains, rx.gro_segments, on)
+            });
             return EngineStats {
                 turns: self.turns,
                 recv_syscalls: rx.syscalls,
                 recv_empty: rx.empty,
                 recv_packets: io.datagrams + rx.packets,
-                gro_trains: rx.gro_trains,
-                gro_segments: rx.gro_segments,
-                gro_active: self.rx_batch.as_ref().is_some_and(|r| r.gro()),
+                gro_trains,
+                gro_segments,
+                gro_active,
                 send_syscalls: io.tx.direct_calls(),
                 send_packets: tx.packets,
                 gso_trains: tx.gso_trains,
