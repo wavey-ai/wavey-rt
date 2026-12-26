@@ -75,31 +75,25 @@ What tests do not show: that there is no mistake for inputs nobody tried, nothin
 processor or with a compiler that was not looked at, nothing about power analysis or faults. On
 AArch64 the processor's mode for data-independent timing (PSTATE.DIT) is not switched on.
 
-What the compiler makes of a wipe depends on its version and on the options of the build. With Rust
-1.92 and `-C target-cpu=native` or `x86-64-v3`, the wipe in `blake3-simd` does not reach what a short
-message left on the stack. `wavey-rt-core` therefore overwrites 2 KB itself after each hello tag and
-cookie. `scripts/x86_64_builds.sh` and `scripts/aarch64_linux.sh` look at 26 and 11 builds; a build
-with other options has not been looked at.
+What the compiler makes of a wipe depends on its version and on the options of the build. An example:
+with Rust 1.92 and `-C target-cpu=native` or `x86-64-v3`, the wipe in `blake3-simd` did not reach what
+a short message had left on the stack, until `0548c2f`. `scripts/x86_64_builds.sh` and
+`scripts/aarch64_linux.sh` look at 26 and 11 builds; a build with other options has not been looked at.
 
-On an older processor those 2 KB cost more than the new BLAKE3 saves on a short message. Cycles for
-one call, before BLAKE3 became a crate (commit `5e99a4a`), now, and without those 2 KB:
+Cycles for one call, before BLAKE3 became a crate (commit `5e99a4a`) and now:
 
-| AMD EPYC 7713 (Zen 3) | before | now | without the 2 KB |
-| --- | ---: | ---: | ---: |
-| tag of a hello of 92 bytes, which is what `wavey-rt-mio` sends | 577 | 595 (+3%) | 513 (-11%) |
-| checking that tag | 587 | 596 (+2%) | 547 (-7%) |
-| cookie | 347 | 392 (+13%) | 320 (-8%) |
-| checking a cookie | 695 | 721 (+4%) | 677 (-3%) |
-| tag of a hello of 1,200 bytes | 5,035 | 4,227 (-16%) | 4,143 (-18%) |
+| | AMD EPYC 7713 (Zen 3) | AMD EPYC 9845 (Zen 5) |
+| --- | ---: | ---: |
+| tag of a hello of 92 bytes, which is what `wavey-rt-mio` sends | 624 → 578 (-7%) | 828 → 474 (-43%) |
+| checking that tag | 625 → 620 (-1%) | 817 → 492 (-40%) |
+| cookie | 388 → 364 (-6%) | 502 → 279 (-44%) |
+| checking a cookie | 730 → 780 (+7%) | 1,009 → 578 (-43%) |
+| tag of a hello of 1,200 bytes | 5,242 → 4,376 (-17%) | 8,565 → 4,443 (-48%) |
 
-The column on the right still overwrites 512 bytes after a check. These are medians of 12 runs over
-three ways of building, on 26 December 2026, on one core of a machine that others were using; the
-runs of one row differ by up to 28%. In an earlier run, with another program, the cookie took 20%
-more and the short tag 10%. The four large steps of a handshake (making the client's keys, the
-server's answer, the client's use of it, X25519 alone) take 9 to 28% fewer cycles than before on
-that processor. On an AMD EPYC 9845 (Zen 5) nothing in the table got slower: a cookie takes 85 ns
-instead of 136, the short tag 137 instead of 224. The 2 KB can go once the wipe in `blake3-simd`
-holds in every build.
+Medians of 36 runs, 12 for each of three ways of building, on 26 December 2026, on one core. The Zen 3
+was a machine that others were using: 30 of the 36 runs of one figure lie within 9%. The four
+large steps of a handshake (making the client's keys, the server's answer, the client's use of it,
+X25519 alone) take 9 to 28% fewer cycles than before on that processor.
 
 ## What a program that uses wavey-rt has to do
 
