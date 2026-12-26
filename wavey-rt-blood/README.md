@@ -28,7 +28,7 @@ Building `wavey-rt-blood` with the full `io_uring` + `UdpBatch` + `open_into` st
 (cd /path/to/blood && blood build --std-store /tmp/wavey-std-store)
 export BLOOD_STD_STORE=/tmp/wavey-std-store
 
-# Run all 10 native tests (GF256, RLNC burst + domino cascade, crypto, 10% loss Session, 127.0.0.1 4K encrypted UDP loopback)
+# Run all 12 native tests (GF256, RLNC burst + domino cascade, crypto, 10% loss Session, 127.0.0.1 4K encrypted UDP loopback)
 cd wavey-rt-blood
 blood test --engine native
 
@@ -40,3 +40,11 @@ blood build wavey_rt.netsim_main --release --opt 3 --lto thin -o /tmp/wavey-rt-b
 blood build wavey_rt.main --release --opt 3 --lto thin -o /tmp/wavey-rt-blood
 /tmp/wavey-rt-blood
 ```
+
+### Blood 0.0.23
+
+The same sources build and pass their tests with Blood `0.0.23`; nothing in this folder had to change. The library does: a release seals only its own library sources, so `0.0.23` needs our library commits on top of tag `v0.0.23` (branch `wip/std-0.0.23`, head `3202d133`, not pushed yet), not `perf/wavey-rt-beat-rust`, which belongs to `0.0.22` and older.
+
+- `AesGcmKey.open_into` had to follow `0.0.23`'s AES-GCM key, which now keeps the powers of the GHASH key.
+- `0.0.23` keeps its caches in `~/.cache/blood/v1`, no longer in `.blood` beside the sources, and even `blood --version` writes a file there.
+- The pool server (`server-pool`) wakes the runtime's helper thread as it queues work, about 500 times a second with 256 viewers. That is upstream's change `178ae9ab` in `std/rt/sync.blood`, not ours, and our `0.0.22` library, which is based on an older commit, does not have it. The io_uring servers do not use the pool.
