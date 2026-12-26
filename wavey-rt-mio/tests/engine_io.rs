@@ -314,16 +314,20 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
         assert_eq!(send_calls == 0, send_pkts == 0);
     }
 
-    // With nothing new the next turn makes no receive call at all.
+    // With nothing new the next turn makes no receive call at all. (If this
+    // thread did not run for a while a report is due by now: one datagram.)
     assert_eq!(waiter.wait(&mut p.poll, Some(Duration::ZERO)).unwrap_or(0) * 0, 0);
     p.rx.observe(&waiter);
     let fired = waiter.fired(RX_TOKEN);
     let before = p.rx.io_stats();
     p.rx.service(Instant::now()).unwrap();
-    let (recv_calls, recv_pkts, _, _) = delta(p.rx.io_stats(), before);
+    let (recv_calls, recv_pkts, send_calls, send_pkts) = delta(p.rx.io_stats(), before);
     assert_eq!(recv_pkts, 0);
     assert!(recv_calls <= u64::from(fired));
-    assert_eq!(p.rx.io_stats().uring_enters, before.uring_enters);
+    assert!(send_pkts <= 1, "{send_pkts} packets sent");
+    let enters = p.rx.io_stats().uring_enters - before.uring_enters;
+    let calls = if on_ring(&p.rx) { (0, send_pkts) } else { (send_pkts, 0) };
+    assert_eq!((send_calls, enters), calls, "a call for a report and none without");
 }
 
 #[test]
@@ -598,18 +602,28 @@ fn single_listener_accepts_one_upstream_until_it_is_removed() {
     let (a, b) = (captured_hello(), captured_hello());
     let ca = std::net::UdpSocket::bind(ANY).unwrap();
     let cb = std::net::UdpSocket::bind(ANY).unwrap();
+    // On a clock of its own: 100 ms after an upstream that has not shown yet
+    // that it holds the keys, the place is open to others.
+    let mut clock = Instant::now();
+    let mut serve = |eng: &mut Engine| {
+        for _ in 0..20 {
+            clock += Duration::from_micros(500);
+            eng.service(clock).unwrap();
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    };
     ca.send_to(&a, eng.local_addr()).unwrap();
-    service_for(&mut eng, 10);
+    serve(&mut eng);
     cb.send_to(&b, eng.local_addr()).unwrap();
     ca.send_to(&a, eng.local_addr()).unwrap();
-    service_for(&mut eng, 10);
+    serve(&mut eng);
     let first = eng.pop_accepted().expect("first upstream");
     assert!(eng.pop_accepted().is_none());
     assert_eq!(recv_all(&ca).len(), 2, "the upstream's retransmit is answered");
     assert_eq!(recv_all(&cb).len(), 0, "a second upstream is ignored");
     assert!(eng.remove_session(first));
     cb.send_to(&b, eng.local_addr()).unwrap();
-    service_for(&mut eng, 10);
+    serve(&mut eng);
     assert!(eng.pop_accepted().is_some(), "replacement after removal");
     assert_eq!(recv_all(&cb).len(), 1);
 }
@@ -710,8 +724,10 @@ fn hello_after_path_migration(pre_shared: bool) {
         let _ = poll.poll(&mut events, Some(Duration::from_millis(1)));
     }
 
-    // The retransmitted hello arrives from the new address.
+    // The retransmitted hello arrives from the new address. (On a busy machine
+    // the caller has sent its own again, before it was connected.)
     recv_all(&far_b);
+    let before = lst.io_stats().hello_reanswered;
     far_b.send_to(&hello, lst_addr).unwrap();
     service_for(&mut lst, 10);
     assert!(lst.pop_accepted().is_none(), "no duplicate session after rebinding");
@@ -723,7 +739,7 @@ fn hello_after_path_migration(pre_shared: bool) {
         .count();
     if pre_shared {
         assert_eq!(
-            lst.io_stats().hello_reanswered,
+            lst.io_stats().hello_reanswered - before,
             1,
             "the existing session's ServerHello is resent to the new address"
         );
@@ -731,7 +747,7 @@ fn hello_after_path_migration(pre_shared: bool) {
     } else {
         // The caller proved it holds the keys: nothing is owed, and the
         // 1,088-byte ciphertext is no longer kept to answer with.
-        assert_eq!(lst.io_stats().hello_reanswered, 0);
+        assert_eq!(lst.io_stats().hello_reanswered - before, 0);
         assert!(!replies.iter().any(|r| r.len() > 1_000));
     }
     assert!(lst.is_connected(accepted));

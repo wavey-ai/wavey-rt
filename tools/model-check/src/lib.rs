@@ -410,7 +410,7 @@ fn pool(io_threads: usize, workers: usize) {
     up_to_preemptions(3, move || {
         let done = Arc::new(Done(AtomicUsize::new(0), sync::Waker::new()));
         let jobs = Arc::new(
-            jobs::Jobs::<Arc<Done>>::spawn("model", workers, 2, |done| {
+            jobs::Jobs::<Arc<Done>>::spawn("model", workers, 2, || (), |done| {
                 done.0.fetch_add(1, Ordering::AcqRel);
                 done.1.wake().unwrap();
             })

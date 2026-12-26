@@ -302,8 +302,8 @@ fn asked_for_or_forbidden_whatever_the_number() {
     }
 }
 
-/// However many sessions there are, what arrives does not cut a round of
-/// their reports into more than [`PORTIONS`] pieces.
+/// While an eighth of the sessions is not more than one batch, what arrives does
+/// not cut a round of their reports into more than [`PORTIONS`] pieces.
 #[test]
 fn with_many_sessions_a_portion_is_larger() {
     let n = 3 * PORTION * PORTIONS;
@@ -313,6 +313,21 @@ fn with_many_sessions_a_portion_is_larger() {
         side.pass_and_arrival(now);
         assert_eq!(side.waiting(now), n - k * 3 * PORTION);
         side.pass(now);
+    }
+}
+
+/// But no larger than one batch, or what arrives would wait longer the more
+/// sessions there are.
+#[test]
+fn a_portion_is_one_batch_at_most() {
+    for batches in [PORTIONS + 3, 4 * PORTIONS] {
+        let mut side = Side::with(batches * BATCH, IoBackend::Epoll);
+        let now = T0 + REPORT_US;
+        for left in (batches - 4..batches).rev() {
+            side.pass_and_arrival(now);
+            assert_eq!(side.waiting(now), left * BATCH, "{batches} batches");
+            side.pass(now);
+        }
     }
 }
 

@@ -21,6 +21,10 @@
 //! that the application has it at once. The one after that goes on with the
 //! reports.
 //!
+//! A portion is an eighth of the sessions, but not more than one `sendmmsg`
+//! takes. Without that limit what arrives waits longer the more sessions there
+//! are: an eighth of 2,048 takes the better part of a millisecond.
+//!
 //! With fewer sessions it is not the default because the smaller batches cost
 //! thread time: where packets are sent back, about half of what the kept timer
 //! (see `alarm`) saves there.
@@ -39,6 +43,7 @@
 //! (see `Engine::ring_look`). A turn on a ring makes a pass before it reads.
 //! If the last one has left reports, that pass leaves them as well.
 
+use crate::batch::BATCH;
 use crate::Engine;
 use std::io;
 
@@ -46,11 +51,17 @@ use std::io;
 /// 30 µs.
 const PORTION: usize = 8;
 
-/// The sessions of an engine are at most so many portions, or little more. Each
-/// time a pass ends early the reports leave in a smaller batch, and what has
-/// arrived is read by itself. With 512 sessions of audio, for which a datagram
-/// arrives every 40 µs, portions of 8 took the thread a third more time.
+/// The sessions of an engine are at most so many portions, or little more,
+/// unless a portion would be larger than [`MOST`]. Each time a pass ends early
+/// the reports leave in a smaller batch, and what has arrived is read by itself.
+/// With 512 sessions of audio, for which a datagram arrives every 40 µs, portions
+/// of 8 took the thread a third more time.
 const PORTIONS: usize = 8;
+
+/// At most so many reports are made before the socket is looked at, however many
+/// sessions there are: some 0.25 ms. As many leave with one `sendmmsg`, so a pass
+/// that ends after them makes hardly more calls to send than one that goes on.
+const MOST: usize = BATCH;
 
 /// From so many sessions on an engine does it without being told: the smallest
 /// of the numbers that were measured (64, 128, 192, 256, 384, 448, 512 and more)
@@ -124,6 +135,27 @@ impl Engine {
     /// ms, 1.4 to 1.5; +1.4%, 0.7 to 2.6). In a caller's poll the price is higher
     /// with 1,024 sessions: +7.4% (2.2 to 12.0) for a p99 4.0 ms earlier (3.9 to
     /// 4.4), 24 and 10 of 24 runs of steady audio.
+    ///
+    /// All this was measured while a portion was an eighth of the sessions however
+    /// many there are. It is 64 reports at most now, which changes nothing with
+    /// 512 sessions. What the limit does with more, another 12 pairs of runs, on
+    /// epoll and on a ring: with 1,024 sessions of steady audio 9 and 7 runs had
+    /// such a p99 without it, 1 and none with it (0.32 and 0.35 ms earlier; thread
+    /// time +2.5%, 1.2 to 4.3, and +3.5%, 0.9 to 5.6); if they send back 3 and 3, 1
+    /// and none (0.22 and 0.19 ms; +2.9% and +1.0%). With 2,048 sessions of audio,
+    /// 70% of the thread's time, every run had one without it, 6 and 4 with it (0.76
+    /// ms, not beyond chance, and 0.59 ms; +4.3%, 3.3 to 5.0, and +4.0%, 1.4 to 5.6).
+    /// Packets at random times: no difference. Fan-out to 1,024 viewers: none. An
+    /// engine with 3,072 sessions of audio cannot keep up either way.
+    ///
+    /// Another load, in which each session has a place of its own in the 20 ms, 19 and
+    /// 22 pairs of runs, tells more and shows a higher price: with 1,536 sessions 19 and
+    /// 18 runs had such a p99 without the limit, 1 and none with it, with 2,048 all 22
+    /// on both, 2 and none (p99 0.32 to 0.52 ms earlier, the median 0.06 to 0.18). The
+    /// thread took 6% more time (5.3 to 7.1) and with 1,024 sessions 3.4 and 3.8%. All
+    /// that its processor did, interrupts included, grew by 0.5 to 2.3% with 1,536 and
+    /// 2,048. At the end of what it can do, with 1,520 and 1,600 sessions that send
+    /// back 1,200 bytes, the engine fell behind in 34 of 64 runs without it, in 35 with.
     pub fn set_arrivals_among_reports(&mut self, on: Option<bool>) {
         self.portions = on;
         self.left &= self.among_reports();
@@ -160,7 +192,7 @@ impl Engine {
     #[inline]
     fn portion(&self) -> usize {
         // (Nearly every session has a deadline.)
-        PORTION.max(self.deadlines.len() / PORTIONS)
+        (self.deadlines.len() / PORTIONS).clamp(PORTION, MOST)
     }
 
     /// Before its turn: session `idx`, whose deadline has come, has no media

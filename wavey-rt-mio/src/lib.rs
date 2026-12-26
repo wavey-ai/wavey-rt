@@ -678,7 +678,7 @@ impl HandshakeWorker {
     /// never blocks on that queue, nor on a worker: when it is full the
     /// hello is handled on the I/O thread under the budget.
     pub fn spawn(threads: usize, queue: usize) -> io::Result<Self> {
-        let jobs = Jobs::spawn("wavey-rt-hs", threads, queue, Self::run)?;
+        let jobs = Jobs::spawn("wavey-rt-hs", threads, queue, || (), Self::run)?;
         Ok(Self {
             jobs: Arc::new(jobs),
         })
