@@ -166,16 +166,23 @@ impl Session {
 
     /// Whether one of the frames that repairs reach back to is more than twice
     /// as long as the one that `last_sent_seq`, its packet `meta`, belongs to.
-    /// (What is acknowledged or given up is no longer in `snd`.)
+    /// (What is acknowledged or given up is no longer in `snd`.) Frames of one
+    /// packet do not count, or two frames of audio for each of video would leave
+    /// the keyframe to the next two frames of video, not five.
     fn follows_long_frame(&self, last_sent_seq: u32, meta: SourceMeta) -> bool {
         let mut last = last_sent_seq.wrapping_sub(u32::from(meta.frag_idx) + 1);
-        for _ in 0..FRAMES_BEFORE {
+        let mut frames = 0;
+        for _ in 0..KEPT_BEHIND {
             let slot = self.snd.get(last as usize & self.snd_mask);
             let Some(before) = slot.filter(|s| s.seq == last) else {
                 return false;
             };
             if before.frag_count > 2 * meta.frag_count {
                 return true;
+            }
+            frames += u32::from(before.frag_count > 1);
+            if frames == FRAMES_BEFORE {
+                return false;
             }
             last = last.wrapping_sub(u32::from(before.frag_idx) + 1);
         }
@@ -225,9 +232,11 @@ impl Session {
         if !self.asks_at_frame_end() || !(2..=LONG_FRAME).contains(&meta.frag_count) {
             return window;
         }
+        let queue = self.shows_queue();
         // The packets of this frame and of those before it, frame by frame.
         let mut own = u32::from(meta.frag_idx) + 1;
-        for _ in 0..FRAMES_BEFORE {
+        let mut frames = 0;
+        while frames < FRAMES_BEFORE {
             if own >= window {
                 return window;
             }
@@ -239,11 +248,13 @@ impl Session {
             let count = u32::from(before.frag_idx) + 1;
             if before.frag_count > 2 * meta.frag_count
                 && 2 * (window - own) < count.min(avail - own)
-                && !self.shows_queue()
+                && !queue
             {
                 break;
             }
             own += count;
+            // (Of one packet: see `follows_long_frame`.)
+            frames += u32::from(before.frag_count > 1 || !queue);
         }
         let near = self.cfg.fec_window.max(2 * meta.frag_count);
         own.max(u32::from(near)).min(window)
@@ -747,6 +758,10 @@ mod tests {
         let mut s = behind_a_queue(64, 300_000, 2_000);
         s.cfg.fec_mode = FecMode::FixedPpm(400_000);
         assert_eq!(s.repair_window(14), 96);
+        // Not with playout-time delivery either: two thirds of a window.
+        let mut s = behind_a_queue(64, 300_000, 2_000);
+        s.cfg.delivery_mode = DeliveryMode::Tsbpd;
+        assert!(s.holds_whole_frame(42) && !s.holds_whole_frame(43));
     }
 
     /// Behind a queue the repairs of the five frames after a keyframe leave
@@ -789,6 +804,49 @@ mod tests {
                 if id > 0 {
                     assert_eq!(before_the_end > 0, id <= among, "{key}, {queue_us}: {id}");
                 }
+            }
+        }
+    }
+
+    /// Audio between the frames does not count: with two packets of it behind
+    /// each frame it is still five frames that repair the keyframe, and as far
+    /// back as without. A frame up to twice as long as the others is no
+    /// keyframe: behind it nothing changes.
+    #[test]
+    fn five_frames_repair_a_keyframe_also_with_audio_between_them() {
+        for (first, sounds, among) in [(84, 0, 5), (84, 2, 5), (28, 0, 0), (28, 2, 0)] {
+            let mut s = behind_a_queue(64, 300_000, 2_000);
+            let mut buf = [0; crate::session::MAX_DATAGRAM_LEN];
+            for id in 0..7u32 {
+                let now = 40_000 * u64::from(id) / 3;
+                let count = if id == 0 { first } else { 14 };
+                for i in 0..count {
+                    let _ = s.send_unit(now, 3 * id, i, count, Priority::Ref, &[7; 1_000]);
+                }
+                let (mut media, mut before_the_end, mut covered) = (0, 0, 0);
+                while let Some((_, n)) = s.poll_transmit(now, &mut buf) {
+                    let h = CommonHeader::decode(&buf[..n]).unwrap();
+                    if h.pkt_type != PacketType::CodedRepair {
+                        media += 1;
+                        continue;
+                    }
+                    before_the_end += usize::from(media < count);
+                    let r = RepairHeader::decode_with_common(h, &buf[..n]).unwrap();
+                    covered = r.win_len;
+                }
+                assert_eq!(media, count);
+                if id > 0 {
+                    assert_eq!(before_the_end > 0, id <= among, "{first}, {sounds}: {id}");
+                    // All since the first frame, or as many as a receiver keeps.
+                    let sent = first + id as u16 * 14 + (id as u16) * sounds;
+                    if id <= 5 {
+                        assert_eq!(covered, sent.min(128), "{first}, {sounds}: {id}");
+                    }
+                }
+                for i in 0..u32::from(sounds) {
+                    let _ = s.send_unit(now, 3 * id + 1 + i, 0, 1, Priority::Audio, &[7; 100]);
+                }
+                while s.poll_transmit(now, &mut buf).is_some() {}
             }
         }
     }
