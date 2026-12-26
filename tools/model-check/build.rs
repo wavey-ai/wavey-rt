@@ -52,13 +52,33 @@ fn main() {
                 ("use wavey_rt_mio::{queue, Waker};", "use crate::{queue, sync::Waker};"),
             ],
         ),
+        (
+            "wavey-rt/src/stats_cell.rs",
+            // Two words do what twenty do, in far fewer orders.
+            &[
+                (
+                    "use wavey_rt_core::SessionStats;",
+                    "use crate::figures::{pack, unpack, SessionStats};",
+                ),
+                ("const WORDS: usize = 20;", "const WORDS: usize = 2;"),
+                (
+                    "[const { [const { AtomicU64::new(0) }; WORDS] }; 2]",
+                    "Default::default()",
+                ),
+            ],
+        ),
     ] {
         let path = root.join(file);
         println!("cargo::rerun-if-changed={}", path.display());
         let text = std::fs::read_to_string(&path).unwrap();
-        // Up to the unit tests, and without the file's own documentation
-        // (an included file cannot have any).
-        let end = text.find("#[cfg(test)]\nmod tests {").expect(file);
+        // Up to the unit tests (in the statistics up to what turns them into
+        // words), and without the file's own documentation (an included file
+        // cannot have any).
+        let end = match file {
+            "wavey-rt/src/stats_cell.rs" => "/// Field by field, with no `..`",
+            _ => "#[cfg(test)]\nmod tests {",
+        };
+        let end = text.find(end).expect(file);
         let mut text: String = text[..end]
             .lines()
             .filter(|l| !l.starts_with("//!"))
