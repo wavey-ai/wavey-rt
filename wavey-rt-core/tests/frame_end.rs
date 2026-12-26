@@ -316,15 +316,17 @@ fn windows(out: &[Vec<u8>]) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Behind a frame of 2 to 200 packets a repair also covers the frames before,
-/// up to 96 packets, unless the receiver has acknowledged them or they are too
-/// old to be of use. `fec_window` is 48.
+/// Behind a frame of 2 to 200 packets a repair also covers the five frames
+/// before, up to 96 packets, unless the receiver has acknowledged them.
+/// `fec_window` is 48.
 #[test]
 fn a_repair_behind_a_frame_covers_the_frames_before() {
     for (packets, most) in [
         (1, 48),
-        (2, 96),
-        (10, 96),
+        (2, 48),
+        (8, 48),
+        (10, 60),
+        (14, 84),
         (24, 96),
         (30, 96),
         (48, 96),
@@ -340,7 +342,7 @@ fn a_repair_behind_a_frame_covers_the_frames_before() {
             for id in 0..8 {
                 let out = frame(
                     &mut tx,
-                    41_667 * u64::from(id),
+                    10_000 * u64::from(id),
                     id,
                     packets as usize * 1_316 / PAYLOAD,
                 );
@@ -348,10 +350,8 @@ fn a_repair_behind_a_frame_covers_the_frames_before() {
                 let packets_sent = out.iter().filter(|d| !is_repair(d)).count();
                 assert_eq!(packets_sent, packets as usize);
                 assert!(widths.iter().all(|w| w.1 <= most), "{packets}: {widths:?}");
-                // (Of 200 ms: this frame and the four before it.)
-                let sent = (id.min(4) + 1) * packets;
-                if timing == FrameEnd && packets > 1 && !widths.is_empty() {
-                    let widest = most.min(sent);
+                if timing == FrameEnd && !widths.is_empty() {
+                    let widest = most.min((id + 1) * packets);
                     assert_eq!(widths.last().unwrap().1, widest, "{packets}: {widths:?}");
                 }
             }

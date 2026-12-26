@@ -42,6 +42,10 @@ const FRAME_WAIT_US: u64 = 25_000;
 /// keeps 64 packets more behind the first missing one than its own
 /// `fec_window`, and that is 32 or more in every preset.
 const WIDE_WINDOW: u16 = 96;
+/// A repair covers no more than so many frames before its own, except as far
+/// as `fec_window` reaches. In a queue that never drains older ones are
+/// already given up, and what is missing of them is only in the way.
+const FRAMES_BEFORE: u32 = 5;
 /// Repairs of a longer frame cover no more than `fec_window`. Such a frame has
 /// many repairs, and a wider one takes the sender more work. Measured with 5%
 /// loss and 8% in bursts of 4 (EPYC 9845, 26 December 2026): with 96 packets a
@@ -83,9 +87,10 @@ pub enum RepairTiming {
     /// With [`DeliveryMode::Immediate`] each also covers the frames before, as
     /// far as the receiver has not acknowledged them: up to twice
     /// [`fec_window`](super::SessionConfig::fec_window), and no more than 96
-    /// packets if `fec_window` is smaller. It stops short of a frame more than
-    /// twice as long, as a keyframe, if it would cover less than half of what
-    /// is not acknowledged of it. (The repairs of a frame of more than 200
+    /// packets if `fec_window` is smaller, but no more than five frames back
+    /// where those are more than `fec_window`. It stops short of a frame more
+    /// than twice as long, as a keyframe, if it would cover less than half of
+    /// what is not acknowledged of it. (The repairs of a frame of more than 200
     /// packets, or of a single one, cover `fec_window`.) Of a frame of more than two thirds of
     /// what a repair covers, only the last quarter keeps its repairs back, or the last half
     /// from 25 repairs per 100 packets on; up to there they leave as with
@@ -128,8 +133,8 @@ impl Session {
     ///
     /// Behind a keyframe that did not fit the queue of the link its end is
     /// missing, and all repairs behind it too. The frames that follow are its
-    /// last help, so their repairs reach back as far as they may. But a repair
-    /// that covers only a small part of so long a frame has more missing
+    /// last help, so their repairs reach back beyond the frame before. But a
+    /// repair that covers only a small part of so long a frame has more missing
     /// packets in it than the others can make up for, and then it mends
     /// nothing of its own frame either. So it stops short of a frame more than
     /// twice as long of which it would cover less than half.
@@ -140,11 +145,14 @@ impl Session {
         }
         // The packets of this frame and of those before it, frame by frame.
         let mut own = u32::from(meta.frag_idx) + 1;
-        while own < window {
+        for _ in 0..FRAMES_BEFORE {
+            if own >= window {
+                return window;
+            }
             let last = last_sent_seq.wrapping_sub(own);
             let slot = self.snd.get(last as usize & self.snd_mask);
             let Some(before) = slot.filter(|s| s.seq == last) else {
-                break;
+                return window;
             };
             let count = u32::from(before.frag_idx) + 1;
             if before.frag_count > 2 * meta.frag_count
@@ -154,7 +162,8 @@ impl Session {
             }
             own += count;
         }
-        window
+        let near = self.cfg.fec_window.max(2 * meta.frag_count);
+        own.max(u32::from(near)).min(window)
     }
 
     /// How many of the last packets of a frame of `count` share the repairs
