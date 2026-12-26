@@ -121,6 +121,47 @@ There `FrameEnd` sent 5% more packets, and up to 10% more in the simulator, at 1
 - On a link that the stream and its repairs nearly fill, the extra packets do harm. With 4 viewers and 10% loss in bursts of 4, 25% of the frames were late at 80 Mbit/s and 13% with `Spread`; at 92 Mbit/s it was 0.7% and 12%.
 - All of this was measured with a latency budget of 200 ms. With budgets of about 1.4 to 1.75 round trips, the simulator lost more small frames for good (2.0 and 1.5% of 4-packet frames at 5% loss in bursts).
 
+The loss estimate is an average over seconds, so after a link that was too narrow for a while it is still high.
+Repairs can then cause the loss they are for: a keyframe fits the queue of the link, a keyframe with its repairs does not.
+So the sender doubts them. It makes an attempt without them if they are 40 or more per 100 originals, the receiver has asked for no packet of an ordinary frame when some were due, and one of these holds:
+
+- the reported loss rose to 40% while the round trip was at least 10 ms above the shortest one, and three quarters of that have gone since;
+- the round trip is 2 ms or more above the shortest one, and the receiver has asked only for packets of frames more than twice as long as the average.
+
+A receiver that asks for nothing is not enough: repairs may have rebuilt what was lost.
+
+In an attempt the receiver has to ask for whatever is lost, so its requests tell what the link loses by itself.
+From the first request for an ordinary frame on, the sender sends the repairs which that loss calls for by the formulas above, and never more than the reports call for.
+An attempt ends when
+
+- the requests come to half of the loss that the reports state: all repairs are back, and the next attempt waits twice as long, 300 ms at first and up to 32 s;
+- a repeat may come too late, with a latency below twice the round trip, or below twice its average and 20 ms;
+- the reports call for fewer than 10 repairs per 100 originals.
+
+Audio takes no part in this, also in a session with video: it is too little to fill a queue and keeps its repairs. `FecMode::FixedPpm` stays as it is set.
+
+So a link that was too narrow for a while is treated like any other afterwards. With 1% random loss besides, a stream of 4 Mbit/s has 13 extra packets per 100 from 5 to 20 s after the squeeze (21 with keyframes six times as long as the other frames), where it had 27 and 176. On a link that never was too narrow it is 13 and 22.
+
+What this does not cure: where the queue of the link holds 13 ms or less the round trip does not show it, and a stream with large keyframes keeps all its repairs. So it can be where the latency leaves little time after a keyframe has filled the queue, as with 220 ms at a round trip of 80 ms.
+And it has a price. A sender in an attempt has no repairs on the way when a loss begins, like one whose link never was too narrow. (Simulated, 26 December 2026, except where it says otherwise.)
+
+- Heavy loss begins during an attempt: the first requests have to come before the repairs do. With 20% from one second after the squeeze on, 24 frames a second and a round trip of 20 ms, 95% of the frames of the first half second come within 105 ms. On a link that never was too narrow it is 74 ms, and 33 ms with the 160 repairs per 100 that a squeeze used to leave behind. On real sockets it is 92 ms in the first second (56 to 137), 69 to 75 on a link that never was too narrow, and 32 before; no frame was lost (Zen 5, network namespaces, medians of 20 runs). Over many such cases 734 of 181,440 frames of the first second were lost or later than their latency, where it was 508; after that second it is 3,387 and was 3,500 of 1,179,360.
+- The round trip jumps from 20 to 140 ms and 5% loss begins at the same moment, with a latency of 200 ms: the one frame that is on its way then cannot be repeated in time. In 121 of 200 runs it was lost, in none before. On a link that never was too narrow three times as many frames are lost in the same second and a half, now and before.
+- After such a jump the attempt is over and the repairs are those that the reports call for. Their average has sunk more slowly than with 160 repairs per 100, so for some seconds there are more repairs than before: with the jump 4 s after the squeeze 43 to 91 per 100 for seven seconds, not 37 to 65, and for two of them twice as many. From the end of the squeeze on there are fewer in all: 38 to 66 per 100, not 69 to 104.
+
+A report echoes the newest original packet, never a repeated copy (a datagram with the retransmit flag). A receiver has to keep to that: the sender measures the round trip by it, also when it has repeated the packet since.
+So it follows a round trip that has grown, from the second report after the change on: of two such samples in a row the shorter one counts, for one packet that was held up is no longer round trip. Before, it repeated one packet of every frame for ever, and those copies also stood in for lost ones: a stream of small frames over a lossy link had a shorter delay than on a link that always had the longer round trip. Now both are the same.
+That has a price where the longer round trip leaves no time for a repeat, that is with a latency below twice the round trip and 20 ms or so. A stream of one packet per frame and up to 24 frames a second then loses 0.6 to 1.8% of its frames at 1% loss, for as long as the link stays so. It lost next to none while every packet was sent two to four times. A link that always had the longer round trip loses as many, now and before.
+On real sockets (24 frames a second, from 10 to 30 ms, a latency of 57 ms, 1% loss) 77 of 4,560 frames were lost or late, none before, and 68 on a link that always had 30 ms. With two packets per frame it is 0.03%.
+Who needs those frames should ask for a longer latency, or for repairs: with `FecMode::FixedPpm(400_000)` it was 8 to 128 of 56,640 frames, not 366 to 789 (24 frames a second, from 20 to 80 ms, latencies of 104 to 152 ms, 1% loss, simulated).
+Two smaller prices, for frames of one packet too. With 10 to 24 of them a second, 10% loss and delays that rise by 100 ms for moments, 0.12 to 0.27% are lost or late, not 0.04 to 0.13%. And second copies no longer stand in for lost reports: where 60% of the reports are lost, 189 of 191,160 frames are lost or late, not 42 (simulated).
+A repeated request is answered if the last copy left 0.85 round trips ago. If that copy was one of eight or more that left within a round trip, and the newest packet the report has seen left before it did, the sender waits for the next request, as long as there is time for one.
+These are rules for the sender alone. The Blood port's sender does not have them, and works with either end.
+
+The receiver holds the first request for a packet back where packets have come later than it had expected, by as much as they did and a little more: at most 28 ms or a quarter of the latency, and a quarter less with each second in which none is late.
+It does so too after a link that was too narrow, where nothing was out of order but the ends of frames came one by one, after it had given them up. That is why the first requests after a squeeze are slower than on another link.
+Not to count those ends was tried and taken back. Where a link holds single packets up but keeps their order, the wait for the end of a frame alone is too short. The receiver then asked for packets that were on their way, for as long as the stream ran: 4 to 7 more per 100 without any loss, on real sockets with delays that vary by 6 to 10 ms (26 December 2026). On links with little room to spare the earlier requests cost frames too: 156,157 of 868,680 were lost or late, not 143,617 (simulated).
+
 The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
 It keeps sending between video frames for up to 50 ms after the most recent insertion.
 Outstanding gaps or new data can extend that period.
