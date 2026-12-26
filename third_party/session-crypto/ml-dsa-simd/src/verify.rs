@@ -52,8 +52,9 @@ impl VerifyingKey {
     /// neither is one for a context of more than 255 bytes.
     #[must_use]
     pub fn verify(&self, message: &[u8], signature: &[u8], context: &[u8]) -> bool {
-        message_hash(self.hash(), message, context)
-            .is_some_and(|mu| self.verify_hash(&mu, signature))
+        let mut mu = [0; 64];
+        message_hash(self.hash(), message, context, &mut mu).is_ok()
+            && self.verify_hash(&mu, signature)
     }
 
     /// To be filled: the matrix first, by who makes the key, then

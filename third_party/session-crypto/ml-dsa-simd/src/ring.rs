@@ -18,6 +18,7 @@
 //! the same source, and the same tests are about it.
 
 use core::hint::black_box;
+use keccak_simd::{SHAKE128_RATE, SHAKE256_RATE};
 use secret_bytes::Mask;
 
 /// Coefficients of a polynomial.
@@ -33,8 +34,11 @@ pub const D: u32 = 13;
 pub const GAMMA2: i32 = (Q - 1) / 32;
 
 /// The coefficients of a polynomial, or of its number-theoretic transform; those
-/// of a transform are in the order that [`place`] gives.
+/// of a transform are in the order that [`in_place`] gives.
 pub type Poly = [i32; N];
+
+/// Room for the halves of the bytes of a block of SHAKE256, in whole pieces of 64.
+pub const HALVES: usize = (2 * SHAKE256_RATE).next_multiple_of(64);
 
 /// How many coefficients the loops take at a time.
 const ROW: usize = 16;
@@ -276,10 +280,9 @@ static COLUMNS: Factors = factors(true, false);
 static ROWS_BACK: Factors = factors(false, true);
 static COLUMNS_BACK: Factors = factors(true, true);
 
-/// Where coefficient `i` of a transform, as the standard counts, is in a [`Poly`].
-/// Products do not depend on the order, so that nobody has to know but who samples
-/// a transform, which is `ExpandA`.
-#[inline(always)]
+/// Where coefficient `i` of a transform, as the standard counts, is in a [`Poly`]: what
+/// [`in_place`] should do.
+#[cfg(test)]
 pub const fn place(i: usize) -> usize {
     (i % ROW) * ROW + i / ROW
 }
@@ -295,6 +298,13 @@ fn transpose(a: &mut [Row; ROW]) {
     }
 }
 
+/// Keeps the compiler from taking several rows at once in place of the numbers of a row: with
+/// AVX-512 it did so, with gathers and scatters, and a transform took five times as long.
+#[inline(always)]
+fn one_row_after_the_other() {
+    black_box(());
+}
+
 /// One layer of Algorithm 41, on groups of twice `LEN` rows.
 #[inline(always)]
 fn layer<const LEN: usize>(a: &mut [Row; ROW], f: &Factors) {
@@ -303,6 +313,7 @@ fn layer<const LEN: usize>(a: &mut [Row; ROW], f: &Factors) {
         let (z, z_low) = (&f.value[m + g], &f.low[m + g]);
         let (x, y) = a[2 * LEN * g..][..2 * LEN].split_at_mut(LEN);
         for (x, y) in x.iter_mut().zip(y) {
+            one_row_after_the_other();
             for i in 0..ROW {
                 let t = multiply(y[i], z[i], z_low[i]);
                 y[i] = x[i] - t;
@@ -320,6 +331,7 @@ fn layer_back<const LEN: usize>(a: &mut [Row; ROW], f: &Factors) {
         let (z, z_low) = (&f.value[m + g], &f.low[m + g]);
         let (x, y) = a[2 * LEN * g..][..2 * LEN].split_at_mut(LEN);
         for (x, y) in x.iter_mut().zip(y) {
+            one_row_after_the_other();
             for i in 0..ROW {
                 let t = x[i] - y[i];
                 x[i] += y[i];
@@ -337,7 +349,7 @@ fn rows(a: &mut Poly) -> &mut [Row; ROW] {
 }
 
 vectorised! {
-    /// The transform (Algorithm 41), in the order of [`place`]. Each layer adds less
+    /// The transform (Algorithm 41), in the order of [`in_place`]. Each layer adds less
     /// than q to the absolute value of a coefficient: up to `2^31 - 8 * q` may come
     /// in, and what comes out is less than 8 * q more.
     pub fn ntt(a: &mut Poly) {
@@ -380,6 +392,47 @@ vectorised! {
         const LAST: i32 = ((1 << 56) % Q as i64) as i32;
         for a in a.iter_mut() {
             *a = multiply(*a, LAST, low(LAST));
+        }
+    }
+
+    /// Takes the coefficients of a transform in the order of the standard, and puts them
+    /// in the order of this crate, which is that of rows and columns exchanged. Products do
+    /// not depend on it, so that nobody has to know but who samples a transform, which is
+    /// `ExpandA`.
+    pub fn in_place(a: &mut Poly) {
+        transpose(rows(a));
+    }
+
+    /// The candidates for coefficients of a transform (Algorithm 14, `CoeffFromThreeBytes`)
+    /// in a block of SHAKE128, and whether all of them are below `limit`. They are public.
+    pub fn candidates(
+        block: &[u8; SHAKE128_RATE],
+        limit: i32,
+        out: &mut [i32; SHAKE128_RATE / 3],
+    ) -> bool {
+        let mut most = 0;
+        for (z, b) in out.iter_mut().zip(block.as_chunks::<3>().0) {
+            *z = i32::from(b[0]) | i32::from(b[1]) << 8 | i32::from(b[2] & 127) << 16;
+            most = most.max(*z);
+        }
+        most < limit
+    }
+
+    /// The halves of each byte of a block of SHAKE256, the lower one first, and for each a
+    /// one if it is below `limit`, or else a zero. For the secret polynomials (Algorithm
+    /// 15, `CoeffFromHalfByte`). What is after the halves of the block stays as it is.
+    pub fn split(
+        block: &[u8; SHAKE256_RATE],
+        limit: u8,
+        halves: &mut [u8; HALVES],
+        below: &mut [u8; HALVES],
+    ) {
+        for (halves, byte) in halves.as_chunks_mut::<2>().0.iter_mut().zip(block) {
+            *halves = [byte & 15, byte >> 4];
+        }
+        for (below, half) in below[..2 * SHAKE256_RATE].iter_mut().zip(halves) {
+            // The upper bit of the difference: both are less than 128.
+            *below = half.wrapping_sub(limit) >> 7;
         }
     }
 

@@ -44,13 +44,15 @@ fn acvp_message_hash(g: &Json, t: &Json, key_hash: &[u8; 64], kinds: &mut Vec<St
     if !kinds.iter().any(|k| k == kind) {
         kinds.push(kind.to_owned());
     }
+    let mut mu = [0; 64];
     match kind {
         "external" => {
             let (message, context) = (t["message"].hex(), t["context"].hex());
-            message_hash(key_hash, &message, &context).expect("the context is not too long")
+            message_hash(key_hash, &message, &context, &mut mu)
+                .expect("the context is not too long");
         }
-        "internal" => formatted_message_hash(key_hash, &[&t["message"].hex()]),
-        "external mu" => t["mu"].hex_array(),
+        "internal" => formatted_message_hash(key_hash, &[&t["message"].hex()], &mut mu),
+        "external mu" => mu = t["mu"].hex_array(),
         algorithm => {
             // HashML-DSA (Algorithm 4), of which only the format of the message is
             // different.
@@ -58,9 +60,10 @@ fn acvp_message_hash(g: &Json, t: &Json, key_hash: &[u8; 64], kinds: &mut Vec<St
             let (last, hash) = hashes::hash(algorithm, &t["message"].hex());
             let identifier = [6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, last];
             let parts = [&[1, context.len() as u8], &context[..], &identifier, &hash];
-            formatted_message_hash(key_hash, &parts)
+            formatted_message_hash(key_hash, &parts, &mut mu);
         }
     }
+    mu
 }
 
 fn acvp_signatures(path: &str, kinds: &mut Vec<String>) -> usize {
@@ -192,10 +195,13 @@ fn wycheproof_signatures(path: &str, read_key: ReadKey) -> [usize; 2] {
         assert_eq!(public.as_bytes()[..], g["publicKey"].hex(), "{comment}");
         let randomness = t.get("rnd").map_or([0; 32], Json::hex_array);
         // Either a message, or only its hash.
-        let mu = match t.get("msg") {
-            Some(message) => message_hash(public.hash(), &message.hex(), &context(t)).unwrap(),
-            None => t["mu"].hex_array(),
-        };
+        let mut mu = [0; 64];
+        match t.get("msg") {
+            Some(message) => {
+                message_hash(public.hash(), &message.hex(), &context(t), &mut mu).unwrap();
+            }
+            None => mu = t["mu"].hex_array(),
+        }
         if let Some(expected) = t.get("mu") {
             assert_eq!(mu, expected.hex_array(), "{comment}");
         }

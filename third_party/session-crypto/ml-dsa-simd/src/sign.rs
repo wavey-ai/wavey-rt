@@ -215,7 +215,8 @@ impl SigningKey {
         context: &[u8],
         randomness: &[u8; 32],
     ) -> Result<[u8; SIGNATURE_LEN], Error> {
-        let mu = message_hash(self.public.hash(), message, context).ok_or(Error::ContextTooLong)?;
+        let mut mu = [0; 64];
+        message_hash(self.public.hash(), message, context, &mut mu)?;
         self.sign_hash(&mu, randomness)
     }
 

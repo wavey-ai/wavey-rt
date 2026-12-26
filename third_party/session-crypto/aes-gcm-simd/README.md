@@ -221,7 +221,9 @@ builds, 12 runs each, median and range of the builds:
 
 The last line is lower than the first in seven of the eight builds, for either size, and
 than the second in three and four of them: between those two the layout of the code
-decides, by up to 100 cycles either way. Receiving did not become cheaper.
+decides, by up to 100 cycles either way. Receiving did not become cheaper: from the
+first line to the last the median of twelve builds was 19 cycles more of 1718 with 160
+bytes and 18 more of 2542 with 1316, in single builds between 202 less and 142 more.
 
 The portable kernel against RustCrypto `aes-gcm` 0.11 with its portable code (`--cfg
 aes_backend="soft" --cfg polyval_backend="soft"`), in place, built in a throw-away

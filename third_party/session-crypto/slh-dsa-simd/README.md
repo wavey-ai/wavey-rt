@@ -1,7 +1,9 @@
 # slh-dsa-simd
 
 SLH-DSA-SHA2-128s (FIPS 205), signatures that rest on SHA-256 and nothing else, with
-a SHA-256 of its own. One parameter set of the twelve, the "pure" variant only.
+a SHA-256 of its own.
+
+Not here: the other eleven parameter sets, and the pre-hashed variant, HashSLH-DSA.
 
 **Not audited.** Nobody outside has looked at it.
 
@@ -49,6 +51,51 @@ A chain stays in registers from the first step to the last. What does not change
 step to step, five of the 64 rounds and some of the message schedule, is computed once.
 
 `cargo run --release --example speed` measures all of them.
+
+## Speed
+
+Measured on 26 December 2026 at commit `c38ffee`, against fips205 0.5.0 and slh-dsa-blood
+0.1.0. Cycles in user mode for one operation, with the least and the most in brackets:
+medians of 21 rounds on a Zen 5 (EPYC 9845) that was hired for this alone; the programs for
+the three post-quantum crates ran side by side there, each on a core of its own. In a round
+the libraries take turns on one core, and each round has fresh processes and the functions
+of each program in another order in memory. All get the same inputs, without random numbers,
+and every output is compared with the right one.
+
+The programs are built with the pinned compiler and thin LTO for any x86-64 processor (the
+Blood package for x86-64-v3, by Blood 0.0.22), and the libraries choose their kernels when
+they run. The measuring program is not in this repository, since it needs the other
+libraries.
+
+| | slh-dsa-simd | fips205 | slh-dsa-blood |
+|---|---|---|---|
+| make a key | 10.9 M (10.8 M to 12.1 M) | 122.1 M (121.4 M to 136.4 M) | 69.5 M (69.4 M to 79.9 M) |
+| sign | 85.6 M (85.4 M to 94.6 M) | 942.2 M (938.7 M to 947.8 M) | 533.6 M (532.3 M to 555.3 M) |
+| verify | 236,718 (236,547 to 237,258) | 982,657 (980,986 to 1,082,031) | 556,705 (554,973 to 674,000) |
+
+On a Zen 3 (EPYC 7713), where this crate uses SHA-NI, 24 rounds, at commit `5b1abee`. That
+machine was shared and busy, so its cycles are only an indication: the least and the most of
+a number are up to 1.1 times apart. The instructions hardly vary. Medians, cycles /
+instructions:
+
+| | slh-dsa-simd | fips205 | slh-dsa-blood |
+|---|---|---|---|
+| make a key | 20.0 M / 51.7 M | 121.7 M / 219.7 M | 79.4 M / 154.8 M |
+| sign | 156.0 M / 401.4 M | 944.5 M / 1,712.9 M | 606.3 M / 1,183.7 M |
+| verify | 198,218 / 495,342 | 982,164 / 1,791,999 | 631,428 / 1,259,038 |
+
+With `target-cpu=native` there this crate takes 2 to 4% more cycles and the others 1 to 7%
+fewer. This crate still has the fewest in every row.
+
+What is not the same work:
+
+* All sign 1968 bytes with a context of 25 bytes, without random numbers, with a key kept
+  ready. This crate then verifies the signature, which the others do not.
+* This crate wipes its working memory, the stack below it and the registers. fips205 wipes its
+  copies of the key and 2 kB of the stack after each pair of secret hashes in the FORS trees,
+  which costs it time. slh-dsa-blood wipes its hash states.
+
+With `target-cpu=native` on the same Zen 5 the numbers of this crate are within 2% of these.
 
 ## Where to look
 

@@ -127,23 +127,27 @@ impl From<RandomError> for Error {
 
 /// The message as it is signed, with the context, for pure ML-DSA (Algorithms 2 and
 /// 3, line 10), and hashed with the public key's hash to `mu` (Algorithm 7, line 6).
-/// None if the context is too long: it must not be cut, nor its length.
-fn message_hash(key_hash: &[u8; 64], message: &[u8], context: &[u8]) -> Option<[u8; 64]> {
-    let len = u8::try_from(context.len()).ok()?;
-    Some(formatted_message_hash(
-        key_hash,
-        &[&[0, len], context, message],
-    ))
+/// An error if the context is too long: it must not be cut, nor its length.
+///
+/// `mu` is public, and written through a reference all the same: when it was returned,
+/// two bytes of it stayed in a register after signing in builds with `opt-level = 1`.
+fn message_hash(
+    key_hash: &[u8; 64],
+    message: &[u8],
+    context: &[u8],
+    mu: &mut [u8; 64],
+) -> Result<(), Error> {
+    let len = u8::try_from(context.len()).map_err(|_| Error::ContextTooLong)?;
+    formatted_message_hash(key_hash, &[&[0, len], context, message], mu);
+    Ok(())
 }
 
 /// The same for `M'`, in parts.
-fn formatted_message_hash(key_hash: &[u8; 64], parts: &[&[u8]]) -> [u8; 64] {
+fn formatted_message_hash(key_hash: &[u8; 64], parts: &[&[u8]], mu: &mut [u8; 64]) {
     let mut hash = Shake256::new();
     hash.absorb(key_hash);
     for part in parts {
         hash.absorb(part);
     }
-    let mut mu = [0; 64];
-    hash.squeeze(&mut mu);
-    mu
+    hash.squeeze(mu);
 }
