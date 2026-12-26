@@ -205,7 +205,8 @@ pub(super) struct Doubt {
     began_us: u64,
     /// Since then: when the last longer frame was sent that packets were asked
     /// for, and how many of them. And whether repeats alone are too slow for
-    /// such a frame.
+    /// such a frame. (Longer frames that were handed over at the same moment
+    /// count as one, and the attempt ends sooner: they share the queue.)
     torn_us: u64,
     torn: u32,
     in_vain: bool,
@@ -892,6 +893,9 @@ mod tests {
         assert_eq!(asked(FrameEnd, len, &[0..10, 10..21], NO_TIME), ended);
         assert_eq!(asked(FrameEnd, len, &[0..21], NO_TIME + 1), goes_on, "time");
         assert_eq!(asked(Spread, len, &[0..30], NO_TIME), goes_on);
+        // Of twice the average, 16 packets, a frame is an ordinary one.
+        let len = 16 * SessionConfig::mesh_video(1).max_payload;
+        assert_eq!(asked(FrameEnd, len, &[0..16], NO_TIME), goes_on, "all of it");
     }
 
     /// Packets of two longer frames are not counted together.
