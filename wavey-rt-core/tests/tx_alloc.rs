@@ -4,7 +4,8 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use wavey_rt_core::session::MAX_DATAGRAM_LEN;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use wavey_rt_core::session::{mapped_chunks, MAX_DATAGRAM_LEN};
 use wavey_rt_core::wire::{CommonHeader, Feedback, PacketType, COMMON_HDR_LEN};
 use wavey_rt_core::{FecMode, Priority, Session, SessionConfig, SharedPayload};
 
@@ -46,6 +47,16 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// Bytes of a payload chunk. On 64-bit Linux each has a memory mapping of its
+/// own, which counts here as a call and its bytes. They are counted for the whole
+/// process, so the tests run one at a time ([`alone`]).
+const CHUNK: usize = 94_208;
+
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// `(allocator calls, bytes requested)` made by `f` on this thread.
 ///
 /// The GF(256) level is resolved first. The first session of a process does
@@ -54,9 +65,10 @@ static ALLOC: Counting = Counting;
 /// would otherwise be charged to whichever test happens to run first.
 fn counted<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     let _ = wavey_rt_core::gf256::level();
-    let (c0, b0) = (CALLS.with(Cell::get), BYTES.with(Cell::get));
+    let (c0, b0, m0) = (CALLS.with(Cell::get), BYTES.with(Cell::get), mapped_chunks());
     let r = f();
-    (r, CALLS.with(Cell::get) - c0, BYTES.with(Cell::get) - b0)
+    let mapped = mapped_chunks() - m0;
+    (r, CALLS.with(Cell::get) - c0 + mapped, BYTES.with(Cell::get) - b0 + mapped * CHUNK)
 }
 
 fn cfg(ring: usize) -> SessionConfig {
@@ -98,6 +110,7 @@ fn feedback(buf: &mut [u8], fseq: u32, now_us: u64, ack_seq: u32, naks: &[(u32, 
 
 #[test]
 fn a_new_session_allocates_next_to_nothing_and_warm_up_only_control_buffers() {
+    let _alone = alone();
     for ring in [1024usize, 16_384, 65_536] {
         let (mut s, calls, bytes) = counted(|| Session::new(cfg(ring)));
         // Nothing for either direction; the only heap use left is the path
@@ -116,6 +129,7 @@ fn a_new_session_allocates_next_to_nothing_and_warm_up_only_control_buffers() {
 
 #[test]
 fn first_send_cost_does_not_grow_with_the_ring_and_builds_no_receive_state() {
+    let _alone = alone();
     let mut per_ring = Vec::new();
     for ring in [1024usize, 8192, 32_768] {
         let mut s = Session::new(cfg(ring));
@@ -140,6 +154,7 @@ fn first_send_cost_does_not_grow_with_the_ring_and_builds_no_receive_state() {
 
 #[test]
 fn acknowledged_sending_is_allocation_free_after_prealloc() {
+    let _alone = alone();
     let mut s = Session::new(SessionConfig {
         fec_mode: FecMode::FixedPpm(100_000),
         ..cfg(4096)
@@ -185,6 +200,7 @@ fn acknowledged_sending_is_allocation_free_after_prealloc() {
 
 #[test]
 fn nak_bearing_feedback_and_recovery_are_allocation_free_after_prealloc() {
+    let _alone = alone();
     let mut s = Session::new(cfg(4096));
     s.warm_up();
     s.prealloc_tx();
@@ -303,6 +319,7 @@ fn lossy_receive_allocations(prealloc: bool) -> (usize, usize, u64) {
 
 #[test]
 fn a_receiver_that_only_warmed_up_does_not_allocate_its_recovery_scratch_under_loss() {
+    let _alone = alone();
     // An engine calls warm_up() on every session and does not know which
     // will receive. The first media datagram must set up what loss recovery
     // needs (FEC decoder rows, NAK and recovery scratch), as prealloc_rx
@@ -323,6 +340,7 @@ fn a_receiver_that_only_warmed_up_does_not_allocate_its_recovery_scratch_under_l
 
 #[test]
 fn the_first_frames_after_prealloc_tx_do_not_allocate() {
+    let _alone = alone();
     // A caller preallocates to keep the allocator off its first packets.
     // A 190-fragment frame touches at most four 64-slot spans wherever it
     // starts, so the four payload chunks prealloc_tx parks are enough; the
@@ -373,6 +391,7 @@ fn the_first_frames_after_prealloc_tx_do_not_allocate() {
 /// not touch the allocator.
 #[test]
 fn prealloc_tx_shared_takes_no_payload_chunks_and_covers_the_first_shared_frames() {
+    let _alone = alone();
     let new = || {
         let mut s = Session::new(SessionConfig {
             fec_mode: FecMode::FixedPpm(100_000),

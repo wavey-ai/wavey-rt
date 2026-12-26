@@ -594,7 +594,7 @@ struct SndChunk {
     slots: Option<Box<SlotBlock>>,
     /// Private payload bytes (`SLOT_STRIDE` per slot); absent while every
     /// occupied slot of the span references a shared buffer.
-    data: Option<Box<DataChunk>>,
+    data: Option<Chunk>,
 }
 
 /// The sender's slot ring, chunked so memory follows the live window.
@@ -613,7 +613,12 @@ struct SndRing {
     // Boxed on purpose: blocks move between the table and the pool by pointer.
     #[allow(clippy::vec_box)]
     block_pool: Vec<Box<SlotBlock>>,
-    data_pool: Vec<Box<DataChunk>>,
+    data_pool: Vec<Chunk>,
+    /// The fewest of each parked at once since `release_send_memory` last
+    /// looked at that, and when it does next: so many were not needed.
+    block_least: u32,
+    data_least: u32,
+    trim_at_us: u64,
     /// Shared buffers referenced by live slots, in sequence order.
     runs: VecDeque<SharedRun>,
     /// Cyclic tag (`0..RUN_TAGS`) of `runs.front()`.
@@ -627,6 +632,9 @@ impl SndRing {
             chunks: Vec::new(),
             block_pool: Vec::new(),
             data_pool: Vec::new(),
+            block_least: 0,
+            data_least: 0,
+            trim_at_us: 0,
             runs: VecDeque::new(),
             run_front_tag: 0,
         }
@@ -648,16 +656,6 @@ impl SndRing {
 
     #[cold]
     #[inline(never)]
-    fn new_data_chunk() -> Box<DataChunk> {
-        // Zeroed heap allocation (never built on the stack).
-        match vec![0u8; CHUNK_BYTES].into_boxed_slice().try_into() {
-            Ok(chunk) => chunk,
-            Err(_) => unreachable!("chunk length is CHUNK_BYTES"),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
     fn new_block() -> Box<SlotBlock> {
         Box::new([SndSlot::EMPTY; CHUNK_SLOTS])
     }
@@ -671,7 +669,7 @@ impl SndRing {
         self.data_pool
             .reserve(spans.min(SND_DATA_POOL_MAX).saturating_sub(self.data_pool.len()));
         while self.data_pool.len() < max_chunks.min(spans) {
-            self.data_pool.push(Self::new_data_chunk());
+            self.data_pool.push(Chunk::new());
         }
         self.block_pool
             .reserve(SND_BLOCK_POOL_MAX.saturating_sub(self.block_pool.len()));
@@ -727,22 +725,30 @@ impl SndRing {
         }
     }
 
+    /// One parked in `pool`, or a new one.
+    #[inline]
+    fn take<T>(pool: &mut Vec<T>, least: &mut u32, new: impl FnOnce() -> T) -> T {
+        let parked = pool.pop();
+        *least = (*least).min(pool.len() as u32);
+        parked.unwrap_or_else(new)
+    }
+
     /// Stores `slot` at `idx` with its payload copied into the private chunk.
     #[inline]
     fn put_copy(&mut self, idx: usize, slot: SndSlot, payload: &[u8]) {
         let ci = idx >> CHUNK_SHIFT;
         let si = idx & CHUNK_MASK;
-        let block_pool = &mut self.block_pool;
-        let data_pool = &mut self.data_pool;
+        let (blocks, block_least) = (&mut self.block_pool, &mut self.block_least);
+        let (chunks, data_least) = (&mut self.data_pool, &mut self.data_least);
         let chunk = &mut self.chunks[ci];
         let data = chunk
             .data
-            .get_or_insert_with(|| data_pool.pop().unwrap_or_else(Self::new_data_chunk));
+            .get_or_insert_with(|| Self::take(chunks, data_least, Chunk::new));
         let off = si * SLOT_STRIDE;
         data[off..off + payload.len()].copy_from_slice(payload);
         let block = chunk
             .slots
-            .get_or_insert_with(|| block_pool.pop().unwrap_or_else(Self::new_block));
+            .get_or_insert_with(|| Self::take(blocks, block_least, Self::new_block));
         block[si] = slot;
         self.occ[ci] |= 1u64 << si;
     }
@@ -752,10 +758,10 @@ impl SndRing {
     fn put_shared(&mut self, idx: usize, slot: SndSlot) {
         let ci = idx >> CHUNK_SHIFT;
         let si = idx & CHUNK_MASK;
-        let block_pool = &mut self.block_pool;
+        let (blocks, block_least) = (&mut self.block_pool, &mut self.block_least);
         let block = self.chunks[ci]
             .slots
-            .get_or_insert_with(|| block_pool.pop().unwrap_or_else(Self::new_block));
+            .get_or_insert_with(|| Self::take(blocks, block_least, Self::new_block));
         block[si] = slot;
         self.occ[ci] |= 1u64 << si;
     }
@@ -983,6 +989,14 @@ use change::{Doubt, Repeats};
 mod report;
 pub use report::FeedbackMode;
 use report::Reported;
+mod at_rest;
+#[doc(hidden)]
+pub use at_rest::Leftover;
+mod chunk;
+use chunk::Chunk;
+#[doc(hidden)]
+pub use chunk::mapped_chunks;
+pub use chunk::release_spare_chunks;
 mod frame_end;
 use frame_end::HEAVY_LOSS_PPM;
 pub use frame_end::RepairTiming;
@@ -1100,7 +1114,8 @@ pub struct Session {
     /// is false all of those are empty and nobody looks at them. Set where the
     /// first one appears, cleared by `on_timer` once the last one is gone.
     lossy: bool,
-    /// The send direction's tables exist; while false nothing was ever queued.
+    /// The send direction's tables exist; while false nothing is queued or
+    /// unacknowledged.
     tx_used: bool,
     /// Instant frame-tail detection state.
     tail_armed: bool,
@@ -1192,6 +1207,10 @@ pub struct Session {
     /// one since the stream stopped.
     pool_seen: u32,
     idle_trims: Option<u32>,
+    /// The memory of the send, of the receive direction was taken ahead of its
+    /// use, and stays.
+    tx_kept: bool,
+    rx_kept: bool,
 
     // ----- Loss recovery (receiver); all empty unless `lossy` -----
     /// Active missing sequence holes keyed by unwrapped monotonic seq.
@@ -1419,15 +1438,18 @@ impl Session {
             rcv_trim_at_us: u64::MAX,
             pool_seen: 0,
             idle_trims: None,
+            tx_kept: false,
+            rx_kept: false,
         }
     }
 
-    /// Pre-warms the few control-packet buffers both directions use.
+    /// Pre-warms the few control-packet buffers a receiver uses.
     ///
     /// `Session::new` allocates nothing for either direction and this call adds
-    /// about 2.5 KiB, so a session costs the same whether it will send, receive
-    /// or both. Everything direction-specific is created when that direction
-    /// is first used: the first send builds the slot tables and the
+    /// about 2.5 KiB. The first media datagram does it as well, so a session
+    /// that waits for one, or only sends, does without: its reports and probes
+    /// are held in the session itself. Everything else is created when its
+    /// direction is first used: the first send builds the slot tables and the
     /// retransmit and repair queues, and the first media datagram received
     /// builds the receive ring and the loss-recovery scratch (the FEC
     /// decoder's equation pool, NAK and recovery buffers), so neither a NAK
@@ -1476,6 +1498,8 @@ impl Session {
     #[cold]
     #[inline(never)]
     fn reserve_rcv_scratch(&mut self) {
+        self.rcv.ready = true;
+        self.warm_up();
         self.fec_dec.warm_up();
         // Room for 64 simultaneous holes, so the hole table does not grow
         // (five reallocations from empty) inside the first loss bursts.
@@ -1507,6 +1531,9 @@ impl Session {
 
     /// First media datagram (or `prealloc_rx`): the receive store's block
     /// table, and the loss-recovery scratch now rather than at the first loss.
+    /// (After a long rest the table is still there, and the scratch comes back
+    /// with the first loss, in `set_lossy`: when a broadcast goes on, the first
+    /// packets of thousands of sessions wait for one another.)
     #[cold]
     #[inline(never)]
     fn init_rcv(&mut self) {
@@ -1534,6 +1561,9 @@ impl Session {
     #[inline]
     fn set_lossy(&mut self) {
         self.lossy = true;
+        if !self.rcv.ready {
+            self.reserve_rcv_scratch();
+        }
     }
 
     /// Clears `lossy` once nothing of the loss-recovery state is in use.
@@ -1559,6 +1589,7 @@ impl Session {
     /// allocation from the first frame on; beyond four spans each further
     /// span takes one payload chunk (once: released spans are recycled).
     pub fn prealloc_tx(&mut self) {
+        self.tx_kept = true;
         self.ensure_snd_init();
         self.reserve_snd_queues(128);
         self.snd.prealloc(4);
@@ -1575,6 +1606,7 @@ impl Session {
     /// resident. A copying send still works: it takes its chunk when it
     /// needs one.
     pub fn prealloc_tx_shared(&mut self) {
+        self.tx_kept = true;
         self.ensure_snd_init();
         self.reserve_snd_queues(128);
         self.snd.prealloc(0);
@@ -1602,6 +1634,7 @@ impl Session {
     /// only), and the FEC decoder when a repair cannot be solved at once and
     /// is kept as an equation.
     pub fn prealloc_rx(&mut self) {
+        self.rx_kept = true;
         self.reserve_rcv_scratch();
         self.ensure_rcv_init();
         self.rcv.prealloc(PREALLOC_RCV_PACKETS, self.cfg.max_payload);
@@ -3363,16 +3396,19 @@ impl Session {
     #[inline(never)]
     fn release_receive_memory(&mut self, now_us: u64) {
         let hold = self.memory_hold_us();
-        self.rcv_trim_at_us = now_us.saturating_add(hold);
+        let (every, step) = self.receive_looks();
+        self.rcv_trim_at_us = self.next_receive_look(now_us);
         let trims = rcv_store::trim_pool(self.pool_seen);
         self.pool_seen = trims;
-        if now_us.saturating_sub(self.last_insert_us) <= hold {
+        if now_us.saturating_sub(self.last_insert_us) <= every.saturating_add(step) {
             self.idle_trims = None;
             return;
         }
         if self.fec_dec.active_pivots() == 0 || self.cfg.latency_us < hold {
             self.fec_dec = FecDecoder::new();
-            self.fec_dec.warm_up();
+            if self.rcv.ready {
+                self.fec_dec.warm_up();
+            }
         }
         self.fec_recovered_slab.shrink_to(4 * MAX_PAYLOAD_LEN);
         self.fec_recovered_meta.shrink_to(16);
@@ -3383,7 +3419,29 @@ impl Session {
         if *self.idle_trims.get_or_insert(trims) != trims {
             self.idle_trims = None;
             self.rcv_trim_at_us = u64::MAX;
+            self.release_receive_scratch();
         }
+    }
+
+    /// How often to look for receive memory that is not needed: after the hold
+    /// time and up to a quarter of it more, another part of that for each
+    /// session. The streams of thousands of sessions may stop at the same
+    /// instant (a broadcast ends), and if each looked after the same time, one
+    /// turn of their thread would free the memory of all. A few still come
+    /// together, every four milliseconds, so that not each wakes the thread:
+    /// that is the second value.
+    fn receive_looks(&self) -> (u64, u64) {
+        let hold = self.memory_hold_us();
+        // (Numbers that follow one another are spread most evenly by this.)
+        let part = u64::from(self.cfg.local_conn_id.wrapping_mul(0x9e37_79b9));
+        let more = (u128::from(hold / 4) * u128::from(part) >> 32) as u64;
+        (hold.saturating_add(more), (hold / 1_024).clamp(1, 4_096))
+    }
+
+    fn next_receive_look(&self, now_us: u64) -> u64 {
+        let (every, step) = self.receive_looks();
+        let at = now_us.saturating_add(every);
+        at.checked_next_multiple_of(step).unwrap_or(u64::MAX)
     }
 
     /// [`SessionLimits::memory_hold_us`], and never a timer that is always due.
@@ -4584,7 +4642,7 @@ impl Session {
         self.fb_pkts_since = 0;
         self.next_fb_us = now_us + FEEDBACK_INTERVAL_US;
         if self.rcv_trim_at_us == u64::MAX {
-            self.rcv_trim_at_us = now_us.saturating_add(self.memory_hold_us());
+            self.rcv_trim_at_us = self.next_receive_look(now_us);
         }
 
         if include_naks && self.has_holes() {
