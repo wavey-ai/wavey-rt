@@ -60,7 +60,7 @@ const PORTIONS: usize = 8;
 
 /// At most so many reports are made before the socket is looked at, however many
 /// sessions there are: some 0.25 ms. As many leave with one `sendmmsg`, so a pass
-/// that ends after them makes no more calls to send than one that goes on.
+/// that ends after them makes hardly more calls to send than one that goes on.
 const MOST: usize = BATCH;
 
 /// From so many sessions on an engine does it without being told: the smallest
@@ -142,11 +142,20 @@ impl Engine {
     /// epoll and on a ring: with 1,024 sessions of steady audio 9 and 7 runs had
     /// such a p99 without it, 1 and none with it (0.32 and 0.35 ms earlier; thread
     /// time +2.5%, 1.2 to 4.3, and +3.5%, 0.9 to 5.6); if they send back 3 and 3, 1
-    /// and none (0.22 and 0.19 ms; +2.9% and +1.0%). 2,048 sessions of audio are
-    /// about all that one thread can do: every run had one without it, 6 and 4 with
-    /// it (0.76 and 0.59 ms; +4.3%, 3.3 to 5.0, and +4.0%, 1.4 to 5.6). Packets at
-    /// random times: no difference. Fan-out to 1,024 viewers: none. An engine with
-    /// 3,072 sessions of audio cannot keep up either way.
+    /// and none (0.22 and 0.19 ms; +2.9% and +1.0%). With 2,048 sessions of audio,
+    /// 70% of the thread's time, every run had one without it, 6 and 4 with it (0.76
+    /// ms, not beyond chance, and 0.59 ms; +4.3%, 3.3 to 5.0, and +4.0%, 1.4 to 5.6).
+    /// Packets at random times: no difference. Fan-out to 1,024 viewers: none. An
+    /// engine with 3,072 sessions of audio cannot keep up either way.
+    ///
+    /// Another load, in which each session has a place of its own in the 20 ms, 19 and
+    /// 22 pairs of runs, tells more and shows a higher price: with 1,536 sessions 19 and
+    /// 18 runs had such a p99 without the limit, 1 and none with it, with 2,048 all 22
+    /// on both, 2 and none (p99 0.32 to 0.52 ms earlier, the median 0.06 to 0.18). The
+    /// thread took 6% more time (5.3 to 7.1) and with 1,024 sessions 3.4 and 3.8%. All
+    /// that its processor did, interrupts included, grew by 0.5 to 2.3% with 1,536 and
+    /// 2,048. At the end of what it can do, with 1,520 and 1,600 sessions that send
+    /// back 1,200 bytes, the engine fell behind in 34 of 64 runs without it, in 35 with.
     pub fn set_arrivals_among_reports(&mut self, on: Option<bool>) {
         self.portions = on;
         self.left &= self.among_reports();
