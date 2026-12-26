@@ -10,8 +10,9 @@
 //! made. For an engine that sends back what it receives these were nearly all
 //! of its slowest packets.
 //!
-//! With [`Engine::set_arrivals_among_reports`] a pass serves the sessions
-//! whose deadline has come in portions, the earliest first. If those of a
+//! With [`BY_ITSELF`] sessions or more, or if it is told to by
+//! [`Engine::set_arrivals_among_reports`], a pass serves the sessions whose
+//! deadline has come in portions, the earliest first. If those of a
 //! portion had nothing to do but report and there are more, it looks whether
 //! something has arrived. If not, it goes on: nothing is different then but
 //! for the look, which is one short system call for [`PORTION`] reports or
@@ -20,9 +21,9 @@
 //! that the application has it at once. The one after that goes on with the
 //! reports.
 //!
-//! It is not the default because the smaller batches cost thread time where
-//! packets are sent back: about half of what the kept timer (see `alarm`)
-//! saves there.
+//! With fewer sessions it is not the default because the smaller batches cost
+//! thread time: where packets are sent back, about half of what the kept timer
+//! (see `alarm`) saves there.
 //!
 //! Who is served later by that: the sessions behind a portion that only
 //! reported, by the time it takes to read and handle what has arrived. Once
@@ -49,40 +50,65 @@ const PORTION: usize = 8;
 /// arrives every 40 µs, portions of 8 took the thread a third more time.
 const PORTIONS: usize = 8;
 
+/// From so many sessions on an engine does it without being told: the smallest
+/// of the numbers that were measured (64, 128, 192, 256, 384, 512 and more) from
+/// which on the tail gains and the processor does not pay. The tail gains from
+/// 192 on, but with 384 sessions of audio that took the thread 6% more time.
+const BY_ITSELF: usize = 512;
+
 /// Nobody who is later than this (µs) is left to another pass.
 const PUT_OFF_US: u64 = 1_000;
 
 impl Engine {
     /// Whether a datagram that arrives while this engine makes the reports of
-    /// many sessions is read among them (`true`) or after the last one
-    /// (`false`, the default). A choice between the slowest packets and the
-    /// processor; without effect on io_uring.
+    /// many sessions is read among them (`Some(true)`) or after the last one
+    /// (`Some(false)`). A choice between the slowest packets and the processor;
+    /// without effect on io_uring. `None`, the default, leaves it to the
+    /// engine: among them while it has 512 sessions or more.
     ///
     /// Measured on two Zen 5 servers over loopback, both ends in one process
-    /// on epoll and with this setting, medians of the paired differences with
-    /// 95% intervals. 64 sessions whose packets are sent back, 12,800
-    /// packets/s: 5.0% more thread time (3.5 to 7.3), p99 of the delay 7 µs
-    /// earlier (1 to 18), p99.9 45 µs earlier (24 to 92). (In a later
-    /// comparison 3.8%, 41 µs and 102 µs, and with only the engine that sends
-    /// back set to it 3.9%, 29 µs and 84 µs.) At the same packet rate it does
-    /// nothing with 8 sessions, and with 256 the p99.9 of 1.05 ms is 0.34 ms
-    /// earlier (0.01 to 0.79). 512 sessions of audio: no more thread
-    /// time (-3.5 to +6.4%), and the p99 stays below 0.8 ms (96 runs of 3 s).
-    /// Without it that is so in little more than half of the runs; in 57 of
-    /// 128 it was 1.2 to 3.1 ms. An engine that hands what it receives to an
-    /// application (`erecv`) gains nothing: p99.9 was 10 µs later (3 to 50) in
-    /// one comparison and no different in others. Nor does a server's fan-out.
-    pub fn set_arrivals_among_reports(&mut self, on: bool) {
+    /// on epoll, medians of the paired differences with 95% intervals. Without
+    /// it the p99 of the delay has two levels from 192 sessions on: whether
+    /// their reports come together differs from run to run. 512 sessions of
+    /// audio, 50 packets/s each: in 24 of 68 runs of 3 s the p99 was above
+    /// 0.8 ms (up to 3.1), with it in none, for no more thread time (+0.2%, -2.6
+    /// to +4.8). If they send back what they receive, in 37 of 68 and in 17,
+    /// p99 0.33 ms earlier (0.03 to 0.60), thread time +0.7% (-3.4 to +4.3).
+    /// With more it matters more: 1,024 of audio p99 2.3 ms earlier (2.0 to
+    /// 2.6), thread time +2.1% (-1.9 to +6.7); 768 that send back p99 1.8 ms
+    /// earlier (1.2 to 2.5), +2.2% (-0.6 to +3.5). A server's fan-out to 512
+    /// and to 1,536 viewers: no difference outside chance in its thread time
+    /// (0.0%, -1.1 to +12.6; +0.1%, -2.4 to +3.1) or in the p99.
+    ///
+    /// With fewer sessions it is worth asking for if the slowest packets count
+    /// more than the processor. Audio, runs with a p99 above 0.8 ms without and
+    /// with it, and thread time: 192 sessions 4 and 0 of 32, +3.8% (-1.7 to
+    /// +12.7); 256 sessions 14 and 0 of 32, +3.8% (-2.0 to +7.5); 384 sessions
+    /// 29 and 0 of 68, +6.1% (+1.7 to +11.3). Sent back: 256 sessions 9 and 0
+    /// of 32, +5.7% (+0.1 to +9.0); 64 sessions with 12,800 packets/s in all,
+    /// p99 29 µs and p99.9 84 µs earlier, +3.9%. With 8 it does nothing. An
+    /// engine that hands what it receives from 64 sessions to an application
+    /// gains nothing.
+    pub fn set_arrivals_among_reports(&mut self, on: Option<bool>) {
         self.portions = on;
-        self.left &= on;
+        self.left &= self.among_reports();
+    }
+
+    /// What was asked for, or else whether there are [`BY_ITSELF`] sessions. (That
+    /// count only moves when one comes or goes, and to change over is free.)
+    #[inline]
+    fn among_reports(&self) -> bool {
+        let sessions = self.slots.len() - self.free.len();
+        self.portions.unwrap_or(sessions >= BY_ITSELF)
     }
 
     /// How many of the sessions whose deadline has come a pass serves first.
     #[inline]
     pub(crate) fn first_portion(&mut self) -> usize {
-        if !self.portions || self.ring_mode {
+        let left = std::mem::take(&mut self.left);
+        if self.ring_mode || !self.among_reports() {
             usize::MAX
-        } else if std::mem::take(&mut self.left) {
+        } else if left {
             0
         } else {
             self.portion()
