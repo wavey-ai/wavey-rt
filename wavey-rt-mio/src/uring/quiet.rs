@@ -131,8 +131,9 @@ impl Ring {
         // (Not enabled yet: the submit does that, and arms the receives.)
         if !self.live || self.wants_submit() {
             let ready = self.submit()?;
-            if self.tx.sq_pending() != 0 {
-                // The kernel takes no more before completions are reaped.
+            if self.tx.sq_pending() != 0 || self.rx.hk {
+                // The kernel takes no more before completions are reaped, or
+                // receives are left that have to wait for buffers.
                 return Ok(ready);
             }
         }
@@ -142,7 +143,7 @@ impl Ring {
             return Ok(self.ready());
         }
         let pending = |w: &super::WakeShared| w.pending.load(Ordering::Acquire);
-        let crowded = self.rx.refresh_tail() > self.rx.cq_entries / 2;
+        let crowded = self.rx.refresh_tail() > self.rx.cq_entries / 2 || self.rx.train_begun();
         if let (Quiet::Ready(ep), Some(wake), false) = (&self.quiet, &self.rx.wake, crowded) {
             // A wake that comes after this look finds the epoll armed.
             if !pending(wake) && !timeout.is_zero() {
@@ -168,7 +169,8 @@ impl Ring {
             self.after_enter(rc)?;
             self.skip_alarm();
         }
-        Ok(self.rx.refresh_tail() as usize)
+        self.rx.refresh_tail();
+        Ok(self.ready())
     }
 
     /// Sleeps made by [`Ring::submit_and_wait_quiet`] that datagrams could not

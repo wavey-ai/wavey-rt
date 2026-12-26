@@ -341,7 +341,7 @@ impl Alarm {
 
     /// Has the timer fire once, in `left`; never if that is zero. What it did
     /// before is forgotten, also that it has fired.
-    fn set(&self, left: Duration) -> bool {
+    pub(crate) fn set(&self, left: Duration) -> bool {
         let new = TimerSpec {
             interval_s: 0,
             interval_ns: 0,

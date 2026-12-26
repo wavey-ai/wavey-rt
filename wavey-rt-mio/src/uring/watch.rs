@@ -1,7 +1,9 @@
 //! Watching a socket instead of receiving from it: a multishot poll that
 //! ends the ring's wait when datagrams are there, for an owner that reads
-//! them itself (with `recvmmsg`, and so in the kernel's `UDP_GRO` trains,
-//! for which the ring's provided buffers have no room).
+//! them itself with `recvmmsg`, and so in the kernel's `UDP_GRO` trains. The
+//! ring's ordinary receive has no room for trains. The one that has
+//! ([`Ring::arm_recv_trains`]) costs the same as these reads, so the watch
+//! stays.
 
 use super::*;
 

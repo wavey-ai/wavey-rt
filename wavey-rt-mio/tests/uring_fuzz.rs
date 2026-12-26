@@ -11,7 +11,8 @@
 //!   may leave after later sends of the same batch, so for them the order
 //!   is not checked, only that everything arrives exactly once;
 //! * a datagram is only delivered for a live handle, with that socket's
-//!   token and the bytes its peer sent;
+//!   token and the bytes its peer sent (half of the peers send trains, to
+//!   sockets that take them whole);
 //! * a handle is refused from the moment of deregistration;
 //! * nothing panics, hangs or reports a receive error.
 //!
@@ -47,6 +48,8 @@ struct Slot {
     connected: bool,
     /// The kernel refuses `UDP_SEGMENT` on this socket.
     no_gso: bool,
+    /// Receives what the kernel joined, and its peer sends trains.
+    trains: bool,
     /// What was queued for the peer and not yet seen there, oldest first.
     expect_at_peer: VecDeque<Vec<u8>>,
 }
@@ -70,6 +73,8 @@ const MAX_SOCKETS: usize = 10;
 fn fuzz(seed: u64, cfg: Config, iters: usize) {
     const N: usize = 12;
     let mut ring = Ring::new(&cfg).unwrap();
+    // Few, so that they run out.
+    ring.set_train_buffers(4, [80 << 10, 0][(seed % 2) as usize]);
     let mut slots: Vec<Slot> = (0..N)
         .map(|i| {
             let connected = i % 2 == 0;
@@ -97,6 +102,7 @@ fn fuzz(seed: u64, cfg: Config, iters: usize) {
                 token: 0,
                 connected,
                 no_gso,
+                trains: i % 4 >= 2,
                 expect_at_peer: VecDeque::new(),
             }
         })
@@ -125,7 +131,9 @@ fn fuzz(seed: u64, cfg: Config, iters: usize) {
                         Ok(id) => {
                             s.token = next_token;
                             if rnd() % 4 != 0 {
-                                if s.connected {
+                                if s.trains {
+                                    ring.arm_recv_trains(id, &s.local).unwrap();
+                                } else if s.connected {
                                     ring.arm_recv(id).unwrap();
                                 } else {
                                     ring.arm_recv_from(id).unwrap();
@@ -208,6 +216,16 @@ fn fuzz(seed: u64, cfg: Config, iters: usize) {
                 let len = (rnd() % 1500) as usize + 9;
                 let mut d = vec![i as u8; len];
                 d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                if s.trains {
+                    d = d.repeat((rnd() % 40) as usize + 1);
+                    let seg = len as libc::c_int;
+                    // SAFETY: plain setsockopt with a live int.
+                    let rc = unsafe {
+                        let (level, name) = (libc::SOL_UDP, 103);
+                        libc::setsockopt(s.peer.as_raw_fd(), level, name, (&raw const seg).cast(), 4)
+                    };
+                    assert_eq!(rc, 0);
+                }
                 let _ = if s.connected {
                     s.peer.send(&d)
                 } else {
@@ -253,7 +271,7 @@ fn fuzz(seed: u64, cfg: Config, iters: usize) {
                             "datagram of another socket"
                         );
                         assert!(data[8..].iter().all(|b| *b == si as u8), "payload");
-                        assert_eq!(addr.is_some(), !sl.connected);
+                        assert_eq!(addr.is_some(), !sl.connected || sl.trains);
                         data.fill(0xee); // ours to scribble on
                     }
                     Event::SendError { .. } => t.send_errors += 1,
@@ -307,7 +325,7 @@ fn fuzz(seed: u64, cfg: Config, iters: usize) {
     let waiting: usize = slots.iter().map(|s| s.expect_at_peer.len()).sum();
     assert_eq!(waiting, 0, "seed {seed:#x}: datagrams never arrived, {t:?}");
     assert_eq!(t.send_errors, 0, "seed {seed:#x}: {t:?}");
-    eprintln!("fuzz seed={seed:#x}: {t:?} {:?}", ring.stats());
+    eprintln!("fuzz seed={seed:#x}: {t:?} {:?} {:?}", ring.stats(), ring.trains());
 }
 
 #[test]
