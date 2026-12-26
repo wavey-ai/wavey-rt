@@ -41,7 +41,7 @@ const FRAME_WAIT_US: u64 = 25_000;
 /// The most packets a repair covers if `fec_window` is smaller. A receiver
 /// keeps 64 packets more behind the first missing one than its own
 /// `fec_window`, and that is 32 or more in every preset.
-const WIDE_WINDOW: u16 = 96;
+const TWO_FRAMES: u16 = 96;
 /// A repair covers no more than so many frames before its own, except as far
 /// as `fec_window` reaches. In a queue that never drains older ones are
 /// already given up, and what is missing of them is only in the way.
@@ -87,13 +87,14 @@ pub enum RepairTiming {
     /// With [`DeliveryMode::Immediate`] each also covers the frames before, as
     /// far as the receiver has not acknowledged them: up to twice
     /// [`fec_window`](super::SessionConfig::fec_window), and no more than 96
-    /// packets if `fec_window` is smaller, but no more than five frames back
-    /// where those are more than `fec_window`. It stops short of a frame more
-    /// than twice as long, as a keyframe, if it would cover less than half of
-    /// what is not acknowledged of it. (The repairs of a frame of more than 200
-    /// packets, or of a single one, cover `fec_window`.) Of a frame of more than two thirds of
-    /// what a repair covers, only the last quarter keeps its repairs back, or the last half
-    /// from 25 repairs per 100 packets on; up to there they leave as with
+    /// packets if `fec_window` is smaller. It reaches back five frames at most,
+    /// unless `fec_window` is more than they are. And it stops short of a frame
+    /// more than twice as long, as a keyframe, if it would cover less than half
+    /// of what is not acknowledged of it. (The repairs of a frame of more than
+    /// 200 packets, or of a single one, cover `fec_window`.) Of a frame of more
+    /// than two thirds of what a repair covers, only the last quarter keeps its
+    /// repairs back, or the last half from 25 repairs per 100 packets on; up to
+    /// there they leave as with
     /// `Spread`. With playout-time delivery frames of more than two thirds of
     /// `fec_window` are sent as with `Spread`.
     ///
@@ -125,7 +126,7 @@ impl Session {
         if !self.asks_at_frame_end() || !(2..=LONG_FRAME).contains(&count) {
             return window;
         }
-        WIDE_WINDOW.min(window.saturating_mul(2)).max(window)
+        TWO_FRAMES.min(window.saturating_mul(2)).max(window)
     }
 
     /// How many packets a repair covers that is queued behind `last_sent_seq`,
