@@ -24,7 +24,7 @@ The code itself uses nothing that Rust 1.92 does not have.
    ```bash
    T=x86_64-unknown-linux-gnu; F=-Cllvm-args=-disable-preinline
    # code that handles secrets
-   S='6crypto|aes_gcm_simd|keccak_simd|ml_dsa_simd|ml_kem_simd|secret_bytes|slh_dsa_simd|x25519_simd|wavey_rt_identity'
+   S='6crypto|aes_gcm_simd|blake3_simd|keccak_simd|ml_dsa_simd|ml_kem_simd|secret_bytes|slh_dsa_simd|x25519_simd|wavey_rt_identity'
    RUSTFLAGS="$F -Cprofile-generate=$PWD/raw" cargo build --release --target $T
    # run it under a load like the real one, and let it exit
    $(rustc --print sysroot)/lib/rustlib/$T/bin/llvm-profdata merge \
