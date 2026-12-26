@@ -314,16 +314,20 @@ fn syscall_budget_for_idle_receive_and_send_turns() {
         assert_eq!(send_calls == 0, send_pkts == 0);
     }
 
-    // With nothing new the next turn makes no receive call at all.
+    // With nothing new the next turn makes no receive call at all. (If this
+    // thread did not run for a while a report is due by now: one datagram.)
     assert_eq!(waiter.wait(&mut p.poll, Some(Duration::ZERO)).unwrap_or(0) * 0, 0);
     p.rx.observe(&waiter);
     let fired = waiter.fired(RX_TOKEN);
     let before = p.rx.io_stats();
     p.rx.service(Instant::now()).unwrap();
-    let (recv_calls, recv_pkts, _, _) = delta(p.rx.io_stats(), before);
+    let (recv_calls, recv_pkts, send_calls, send_pkts) = delta(p.rx.io_stats(), before);
     assert_eq!(recv_pkts, 0);
     assert!(recv_calls <= u64::from(fired));
-    assert_eq!(p.rx.io_stats().uring_enters, before.uring_enters);
+    assert!(send_pkts <= 1, "{send_pkts} packets sent");
+    let enters = p.rx.io_stats().uring_enters - before.uring_enters;
+    let calls = if on_ring(&p.rx) { (0, send_pkts) } else { (send_pkts, 0) };
+    assert_eq!((send_calls, enters), calls, "a call for a report and none without");
 }
 
 #[test]
@@ -710,8 +714,10 @@ fn hello_after_path_migration(pre_shared: bool) {
         let _ = poll.poll(&mut events, Some(Duration::from_millis(1)));
     }
 
-    // The retransmitted hello arrives from the new address.
+    // The retransmitted hello arrives from the new address. (On a busy machine
+    // the caller has sent its own again, before it was connected.)
     recv_all(&far_b);
+    let before = lst.io_stats().hello_reanswered;
     far_b.send_to(&hello, lst_addr).unwrap();
     service_for(&mut lst, 10);
     assert!(lst.pop_accepted().is_none(), "no duplicate session after rebinding");
@@ -723,7 +729,7 @@ fn hello_after_path_migration(pre_shared: bool) {
         .count();
     if pre_shared {
         assert_eq!(
-            lst.io_stats().hello_reanswered,
+            lst.io_stats().hello_reanswered - before,
             1,
             "the existing session's ServerHello is resent to the new address"
         );
@@ -731,7 +737,7 @@ fn hello_after_path_migration(pre_shared: bool) {
     } else {
         // The caller proved it holds the keys: nothing is owed, and the
         // 1,088-byte ciphertext is no longer kept to answer with.
-        assert_eq!(lst.io_stats().hello_reanswered, 0);
+        assert_eq!(lst.io_stats().hello_reanswered - before, 0);
         assert!(!replies.iter().any(|r| r.len() > 1_000));
     }
     assert!(lst.is_connected(accepted));
