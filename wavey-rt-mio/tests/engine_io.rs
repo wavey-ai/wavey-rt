@@ -602,18 +602,28 @@ fn single_listener_accepts_one_upstream_until_it_is_removed() {
     let (a, b) = (captured_hello(), captured_hello());
     let ca = std::net::UdpSocket::bind(ANY).unwrap();
     let cb = std::net::UdpSocket::bind(ANY).unwrap();
+    // On a clock of its own: 100 ms after an upstream that has not shown yet
+    // that it holds the keys, the place is open to others.
+    let mut clock = Instant::now();
+    let mut serve = |eng: &mut Engine| {
+        for _ in 0..20 {
+            clock += Duration::from_micros(500);
+            eng.service(clock).unwrap();
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    };
     ca.send_to(&a, eng.local_addr()).unwrap();
-    service_for(&mut eng, 10);
+    serve(&mut eng);
     cb.send_to(&b, eng.local_addr()).unwrap();
     ca.send_to(&a, eng.local_addr()).unwrap();
-    service_for(&mut eng, 10);
+    serve(&mut eng);
     let first = eng.pop_accepted().expect("first upstream");
     assert!(eng.pop_accepted().is_none());
     assert_eq!(recv_all(&ca).len(), 2, "the upstream's retransmit is answered");
     assert_eq!(recv_all(&cb).len(), 0, "a second upstream is ignored");
     assert!(eng.remove_session(first));
     cb.send_to(&b, eng.local_addr()).unwrap();
-    service_for(&mut eng, 10);
+    serve(&mut eng);
     assert!(eng.pop_accepted().is_some(), "replacement after removal");
     assert_eq!(recv_all(&cb).len(), 1);
 }
