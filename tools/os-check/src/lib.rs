@@ -254,11 +254,32 @@ mod linux {
 
     structs! {
         iovec { iov_base iov_len }
-        epoll_event { events u64 }
+        #[cfg(not(all(target_arch = "x86", target_env = "gnu")))] epoll_event { events u64 }
         sock_filter { code jt jf k }
         sock_fprog { len filter }
         sockaddr_storage { ss_family }
     }
+    // On 32-bit x86, where a `u64` stands on any fourth byte, glibc's is packed
+    // and the kernel's is not: the same places.
+    #[cfg(all(target_arch = "x86", target_env = "gnu"))]
+    const _: () = {
+        use std::mem::offset_of;
+        assert!(size_of::<ours::epoll_event>() == size_of::<theirs::epoll_event>());
+        assert!(align_of::<ours::epoll_event>() >= align_of::<theirs::epoll_event>());
+        assert!(offset_of!(ours::epoll_event, events) == offset_of!(theirs::epoll_event, events));
+        assert!(offset_of!(ours::epoll_event, u64) == offset_of!(theirs::epoll_event, u64));
+    };
+    // The kernel's own `timespec`, which that crate does not have: two 64-bit
+    // fields. Where a `long` has 64 bits it is C's.
+    const _: () = {
+        use std::mem::offset_of;
+        assert!(size_of::<ours::KernelTimespec>() == 16);
+        assert!(offset_of!(ours::KernelTimespec, tv_sec) == 0);
+        assert!(offset_of!(ours::KernelTimespec, tv_nsec) == 8);
+        #[cfg(target_pointer_width = "64")]
+        assert!(size_of::<theirs::timespec>() == 16 && offset_of!(theirs::timespec, tv_nsec) == 8);
+    };
+
     #[cfg(not(any(target_env = "musl", target_env = "ohos")))]
     structs! {
         msghdr { msg_name msg_namelen msg_iov msg_iovlen msg_control msg_controllen msg_flags }
@@ -266,18 +287,27 @@ mod linux {
         cmsghdr { cmsg_len cmsg_level cmsg_type }
         sched_param { sched_priority }
     }
-    // musl declares three lengths as 32 bits with 32 bits of padding, which
-    // the kernel reads as 64 bits. (Its `sched_param` ends in fields that the
+    // musl declares three lengths as 32 bits, on 64-bit systems with 32 bits of
+    // padding, which the kernel reads as 64 bits: big-endian ones have the
+    // padding first. (Its `sched_param` ends in fields that the
     // kernel does not know.)
     #[cfg(any(target_env = "musl", target_env = "ohos"))]
     structs! {
         msghdr { msg_name msg_namelen msg_iov msg_control msg_flags }
-            + { msg_iovlen msg_controllen }
         mmsghdr { msg_hdr msg_len }
     }
     #[cfg(any(target_env = "musl", target_env = "ohos"))]
+    const PADDING_FIRST: usize =
+        if cfg!(all(target_endian = "big", target_pointer_width = "64")) { 4 } else { 0 };
+    #[cfg(any(target_env = "musl", target_env = "ohos"))]
     const _: () = {
         use std::mem::offset_of;
+        assert!(
+            offset_of!(ours::msghdr, msg_iovlen) + PADDING_FIRST
+                == offset_of!(theirs::msghdr, msg_iovlen)
+                && offset_of!(ours::msghdr, msg_controllen) + PADDING_FIRST
+                    == offset_of!(theirs::msghdr, msg_controllen)
+        );
         assert!(size_of::<ours::sched_param>() <= size_of::<theirs::sched_param>());
         assert!(
             offset_of!(ours::sched_param, sched_priority)
@@ -286,7 +316,10 @@ mod linux {
         // (With its shorter length it may stand on any fourth byte.)
         assert!(size_of::<ours::cmsghdr>() == size_of::<theirs::cmsghdr>());
         assert!(align_of::<ours::cmsghdr>() >= align_of::<theirs::cmsghdr>());
-        assert!(offset_of!(ours::cmsghdr, cmsg_len) == offset_of!(theirs::cmsghdr, cmsg_len));
+        assert!(
+            offset_of!(ours::cmsghdr, cmsg_len) + PADDING_FIRST
+                == offset_of!(theirs::cmsghdr, cmsg_len)
+        );
         assert!(offset_of!(ours::cmsghdr, cmsg_level) == offset_of!(theirs::cmsghdr, cmsg_level));
         assert!(offset_of!(ours::cmsghdr, cmsg_type) == offset_of!(theirs::cmsghdr, cmsg_type));
     };
@@ -372,11 +405,21 @@ mod lab {
     }
     structs! {
         timeval { tv_sec tv_usec }
+        #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
         rusage {
             ru_utime ru_stime ru_maxrss ru_ixrss ru_idrss ru_isrss ru_minflt ru_majflt ru_nswap
             ru_inblock ru_oublock ru_msgsnd ru_msgrcv ru_nsignals ru_nvcsw ru_nivcsw
         }
         rlimit { rlim_cur rlim_max }
+    }
+    // (On x32 the counters have 64 bits; that crate declares the low half and
+    // padding.)
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
+    structs! {
+        rusage { ru_utime ru_stime } + {
+            ru_maxrss ru_ixrss ru_idrss ru_isrss ru_minflt ru_majflt ru_nswap ru_inblock
+            ru_oublock ru_msgsnd ru_msgrcv ru_nsignals ru_nvcsw ru_nivcsw
+        }
     }
     functions! { "C" LAB:
         getrusage(_, _) getrlimit(_, _) setrlimit(_, _) send(_, _, _, _) nanosleep(_, _)

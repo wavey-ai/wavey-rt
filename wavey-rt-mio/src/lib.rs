@@ -8,7 +8,8 @@
 //!   portable fallback on macOS/BSD.
 //! - **io_uring on Linux** for engines that wait by themselves
 //!   ([`Engine::open`] + [`Engine::turn`]), if they ask for it
-//!   ([`IoBackend::Uring`]): one `io_uring_enter` sends and sleeps.
+//!   ([`IoBackend::Uring`]): one `io_uring_enter` sends and sleeps. (On 64-bit
+//!   little-endian processors: see [Systems](#systems).)
 //! - **1-RTT `ClientHello` ↔ `ServerHello` connection setup** with automatic
 //!   RTT seeding from packet 1 and idempotent retransmission handling.
 //! - **Zero-copy `recv_packet_with`** straight out of `wavey-rt-core`.
@@ -36,6 +37,45 @@
 //! [`Token`] and [`Waker`] go by the names they have in `mio` and are used
 //! the same way; mio's `event::Source`, priority events,
 //! `Event::is_write_closed` and `Events::capacity` have no counterpart here.
+
+//!
+//! # Systems
+//!
+//! | | waits with | batches and trains (GSO, GRO) | io_uring |
+//! |---|---|---|---|
+//! | Linux, 64-bit little-endian | `epoll` | yes | if asked for |
+//! | Linux, 32-bit or big-endian | `epoll` | yes | no |
+//! | Android | `epoll` | yes | no |
+//! | Apple's systems, the BSDs | `kqueue` | no | no |
+//! | Windows, illumos, Solaris | `WSAPoll`, `ppoll` | no | no |
+//!
+//! What goes on the wire is the same on all of them.
+//!
+//! **Linux on 32-bit and on big-endian processors.** The ring writes the
+//! kernel's structs as 64-bit little-endian systems have them, so elsewhere
+//! `uring::probe` reports it as not available, and an engine that asks for it
+//! ([`IoBackend::Uring`], or `WAVEY_RT_ENGINE_IO=uring`) is refused with
+//! [`io::ErrorKind::Unsupported`], as on a kernel without it. Everything else
+//! is there.
+//!
+//! How far that has been tried: the tests run on 32-bit x86, and on x32 (x86-64
+//! with 32-bit pointers), where Rust's standard library cannot catch a panic:
+//! it ends the program. ARMv7 and s390x have only been emulated by QEMU, with
+//! kernels of their own; a few tests that count turns or measure time fail
+//! there. POWER and SPARC64 have been compiled, and the declarations of the C
+//! library compared with its headers, as for all of these.
+//! `scripts/linux_32_bit.sh` runs the tests on 32-bit x86, and says what to
+//! mind on other processors.
+//!
+//! The processor needs 64-bit atomic integers. 32-bit POWER, MIPS, RISC-V and
+//! SPARC and ARM before version 6 have none, and the crate does not build
+//! there; `wavey-rt-core`, which does no I/O, needs none.
+
+#[cfg(not(target_has_atomic = "64"))]
+compile_error!(
+    "wavey-rt-mio counts in 64-bit atomic integers (`AtomicU64`), which this processor does not \
+     have; wavey-rt-core builds without them"
+);
 
 mod admission;
 mod ahead;
@@ -1528,7 +1568,7 @@ pub enum IoBackend {
     /// The readiness poller (epoll on Linux, kqueue on macOS and the BSDs)
     /// with `recvmmsg` / `sendmmsg` where the system has them.
     Epoll,
-    /// io_uring (Linux). In an engine that waits by itself
+    /// io_uring (Linux on 64-bit little-endian processors). In an engine that waits by itself
     /// ([`Engine::open`]) the `io_uring_enter` that waits also carries out
     /// the sends of a turn, unless there are many, and says when there are
     /// datagrams; the engine reads them with `recvmmsg`, in trains as

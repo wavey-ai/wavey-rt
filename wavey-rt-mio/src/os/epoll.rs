@@ -115,13 +115,16 @@ pub fn wait_exactly(
 ) -> (u32, io::Result<()>) {
     #[cfg(target_os = "linux")]
     if !PWAIT2_MISSING.load(Ordering::Relaxed) {
-        let limit = timeout.map(timespec);
+        let limit = timeout.map(|t| libc::KernelTimespec {
+            tv_sec: t.as_secs().try_into().unwrap_or(i64::MAX),
+            tv_nsec: t.subsec_nanos().into(),
+        });
         let limit = limit.as_ref().map_or(ptr::null(), ptr::from_ref);
         let no_mask = ptr::null::<std::ffi::c_void>();
         // SAFETY: the kernel writes as many events as there is room for at
         // most, and returns how many, all of them whole. The timeout is null
-        // or live, and laid out as the kernel's own (two 64-bit
-        // fields: `uring` does not build where `timespec` is less).
+        // or live, and laid out as the kernel's own (two 64-bit fields, also
+        // where a C library's `timespec` is less).
         let n = unsafe {
             let (number, poll) = (libc::SYS_epoll_pwait2, poll.as_raw_fd());
             libc::syscall(

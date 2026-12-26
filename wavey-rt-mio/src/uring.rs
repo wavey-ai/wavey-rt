@@ -81,8 +81,9 @@
 //!   enabled by its first submit, so it can be built on one thread and
 //!   moved to its I/O thread.
 //! * [`probe`] reports whether all of this works here (it does not under
-//!   Docker's default seccomp profile or `kernel.io_uring_disabled`), so
-//!   callers can fall back to the epoll engine.
+//!   Docker's default seccomp profile or `kernel.io_uring_disabled`, nor on
+//!   32-bit or big-endian processors, which this module has no struct layouts
+//!   for), so callers can fall back to the epoll engine.
 //!
 //! # Back-pressure
 //!
@@ -204,13 +205,12 @@ mod sys;
 mod trains;
 mod watch;
 
-#[cfg(target_endian = "big")]
-compile_error!("wavey-rt-mio::uring writes little-endian kernel structs");
-#[cfg(not(target_pointer_width = "64"))]
-compile_error!(
-    "wavey-rt-mio::uring writes 64-bit kernel structs (the UDP_SEGMENT cmsg is laid out as \
-     three 64-bit words; msghdr and iovec sizes are assumed)"
-);
+/// This module writes the kernel's structs as 64-bit little-endian systems
+/// have them: the `UDP_SEGMENT` control message as three 64-bit words, some
+/// pairs of small fields as one number, `msghdr` and `iovec` in sizes that
+/// are assumed. On other systems no ring can be made ([`Ring::create`] is the
+/// only place that makes one), so nothing else here ever runs there.
+const LAID_OUT: bool = cfg!(all(target_pointer_width = "64", target_endian = "little"));
 
 use crate::os::libc;
 use std::cell::Cell;
@@ -692,7 +692,8 @@ pub enum ProbeError {
     /// (seccomp, `kernel.io_uring_disabled`), `EINVAL` (kernel older than
     /// 6.0), `ENOMEM`, ...
     Setup(i32),
-    /// The kernel lacks a required feature or opcode.
+    /// The kernel lacks a required feature or opcode; or this crate lacks
+    /// what it takes on this processor (32-bit or big-endian).
     Missing(&'static str),
     /// A ring was created but a loopback self-test failed.
     SelfTest(String),
@@ -707,6 +708,9 @@ impl std::fmt::Display for ProbeError {
                 "io_uring_setup failed: {}",
                 io::Error::from_raw_os_error(*e)
             ),
+            ProbeError::Missing(what) if !LAID_OUT => {
+                write!(f, "io_uring: wavey-rt-mio lacks {what}")
+            }
             ProbeError::Missing(what) => write!(f, "io_uring: kernel lacks {what}"),
             ProbeError::SelfTest(why) => write!(f, "io_uring self-test failed: {why}"),
         }
@@ -2272,6 +2276,11 @@ impl Ring {
     }
 
     fn create(cfg: &Config) -> Result<Ring, ProbeError> {
+        if !LAID_OUT {
+            return Err(ProbeError::Missing(
+                "support for systems other than 64-bit little-endian ones",
+            ));
+        }
         // At least 2 x MAX_GSO_SEGMENTS, so a socket with GSO switched off can
         // always queue a whole train after a flush.
         let sq_want = cfg.sq_entries.clamp(128, 32_768).next_power_of_two();
@@ -4320,6 +4329,8 @@ mod tests {
         assert_eq!(unsafe { decode_addr([0u8; 28].as_ptr(), 28) }, None);
     }
 
+    /// Only there does [`Ring::create`] make rings.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn msg_slot_layout() {
         assert_eq!(std::mem::size_of::<MsgSlot>(), 96);

@@ -5,14 +5,42 @@
 
 pub use super::*;
 
-#[cfg(not(any(target_vendor = "apple", target_os = "netbsd")))]
+#[cfg(target_os = "linux")]
+#[cfg(not(target_arch = "sparc64"))]
+pub type suseconds_t = kernel_long_t;
+#[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "netbsd")))]
 pub type suseconds_t = c_long;
-#[cfg(any(target_vendor = "apple", target_os = "netbsd"))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "netbsd",
+    all(target_os = "linux", target_arch = "sparc64")
+))]
 pub type suseconds_t = i32;
-#[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
+/// glibc on 32-bit systems (but x32), without its second set of functions.
+#[cfg(all(
+    target_env = "gnu",
+    target_pointer_width = "32",
+    not(target_arch = "x86_64")
+))]
+pub type rlim_t = c_ulong;
+#[cfg(not(any(
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    all(
+        target_env = "gnu",
+        target_pointer_width = "32",
+        not(target_arch = "x86_64")
+    )
+)))]
 pub type rlim_t = u64;
 #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
 pub type rlim_t = i64;
+
+/// The counters of a [`rusage`].
+#[cfg(target_os = "linux")]
+pub type rusage_t = kernel_long_t;
+#[cfg(not(target_os = "linux"))]
+pub type rusage_t = c_long;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -26,22 +54,22 @@ pub struct timeval {
 pub struct rusage {
     pub ru_utime: timeval,
     pub ru_stime: timeval,
-    pub ru_maxrss: c_long,
-    pub ru_ixrss: c_long,
-    pub ru_idrss: c_long,
-    pub ru_isrss: c_long,
-    pub ru_minflt: c_long,
-    pub ru_majflt: c_long,
-    pub ru_nswap: c_long,
-    pub ru_inblock: c_long,
-    pub ru_oublock: c_long,
-    pub ru_msgsnd: c_long,
-    pub ru_msgrcv: c_long,
-    pub ru_nsignals: c_long,
-    pub ru_nvcsw: c_long,
-    pub ru_nivcsw: c_long,
+    pub ru_maxrss: rusage_t,
+    pub ru_ixrss: rusage_t,
+    pub ru_idrss: rusage_t,
+    pub ru_isrss: rusage_t,
+    pub ru_minflt: rusage_t,
+    pub ru_majflt: rusage_t,
+    pub ru_nswap: rusage_t,
+    pub ru_inblock: rusage_t,
+    pub ru_oublock: rusage_t,
+    pub ru_msgsnd: rusage_t,
+    pub ru_msgrcv: rusage_t,
+    pub ru_nsignals: rusage_t,
+    pub ru_nvcsw: rusage_t,
+    pub ru_nivcsw: rusage_t,
     #[cfg(any(target_env = "musl", target_env = "ohos"))]
-    reserved: [c_long; 16],
+    reserved: [rusage_t; 16],
 }
 
 #[repr(C)]
@@ -170,13 +198,20 @@ mod linux {
     use super::*;
 
     const MIPS: bool = cfg!(any(target_arch = "mips64", target_arch = "mips64r6"));
+    const SPARC: bool = cfg!(target_arch = "sparc64");
 
     pub const RUSAGE_THREAD: c_int = 1;
-    pub const RLIMIT_NOFILE: rlimit_t = if MIPS { 5 } else { 7 };
+    pub const RLIMIT_NOFILE: rlimit_t = if MIPS {
+        5
+    } else if SPARC {
+        6
+    } else {
+        7
+    };
     pub const CLOCK_PROCESS_CPUTIME_ID: c_int = 2;
     pub const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
 
-    pub const SO_REUSEADDR: c_int = if MIPS { 4 } else { 2 };
+    pub const SO_REUSEADDR: c_int = if MIPS || SPARC { 4 } else { 2 };
     pub const SOCK_RAW: c_int = 3;
     pub const IPPROTO_ICMP: c_int = 1;
     pub const IPPROTO_ICMPV6: c_int = 58;
@@ -184,8 +219,8 @@ mod linux {
     pub const IP_MTU: c_int = 14;
     pub const IPV6_MTU: c_int = 24;
     pub const MSG_ERRQUEUE: c_int = 0x2000;
-    pub const SO_TIMESTAMPING: c_int = 37;
-    pub const SO_PREFER_BUSY_POLL: c_int = 69;
+    pub const SO_TIMESTAMPING: c_int = if SPARC { 0x23 } else { 37 };
+    pub const SO_PREFER_BUSY_POLL: c_int = if SPARC { 0x48 } else { 69 };
     pub const SOF_TIMESTAMPING_TX_SOFTWARE: c_uint = 1 << 1;
     pub const SOF_TIMESTAMPING_SOFTWARE: c_uint = 1 << 4;
     pub const SOF_TIMESTAMPING_OPT_ID: c_uint = 1 << 7;
@@ -197,7 +232,7 @@ mod linux {
     pub type ioctl_t = c_int;
     pub const TIOCOUTQ: ioctl_t = if MIPS {
         0x7472
-    } else if cfg!(target_arch = "powerpc64") {
+    } else if cfg!(any(target_arch = "powerpc64", target_arch = "sparc64")) {
         0x4004_7473
     } else {
         0x5411
@@ -210,7 +245,13 @@ mod linux {
     pub const SECCOMP_RET_ALLOW: c_uint = 0x7fff_0000;
     pub const CLONE_NEWNET: c_int = 0x4000_0000;
 
-    pub const SIGUSR1: c_int = if MIPS { 16 } else { 10 };
+    pub const SIGUSR1: c_int = if MIPS {
+        16
+    } else if SPARC {
+        30
+    } else {
+        10
+    };
 
     pub const _SC_PAGESIZE: c_int = 30;
     #[cfg(target_env = "gnu")]
@@ -218,9 +259,21 @@ mod linux {
 
     /// `(futex, setsockopt)`.
     const SYS: (c_long, c_long) = if cfg!(target_arch = "x86_64") {
-        (202, 54)
+        if cfg!(target_pointer_width = "32") {
+            (SYS_BASE + 202, SYS_BASE + 541)
+        } else {
+            (202, 54)
+        }
+    } else if cfg!(target_arch = "x86") {
+        (240, 366)
+    } else if cfg!(target_arch = "arm") {
+        (240, 294)
     } else if cfg!(target_arch = "powerpc64") {
         (221, 339)
+    } else if cfg!(target_arch = "s390x") {
+        (238, 366)
+    } else if SPARC {
+        (142, 355)
     } else if MIPS {
         (5194, 5053)
     } else {
