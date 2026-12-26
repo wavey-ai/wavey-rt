@@ -20,6 +20,7 @@ messages have the details.
 | An option, off by default: the repairs of a frame leave behind its last packet, so that each can mend any loss in it (`RepairTiming::FrameEnd`, `b3bfab1`) | One Zen 5 machine, virtual links, 256 viewers, 16-packet frames, 24 a second, 10 runs a side | Frames more than half a frame interval late, at a round trip of 90 ms: 7.5% → 1.6% with 10% loss, 3.1% → 1.0% with 5%. A Blood server had 7.5% and 3.2%. The server needs 24% less CPU at 10% loss and 13 ms, and the same without loss. The price: with long bursts of loss up to 7% more packets, and with large frames the slowest 1% come later (p99 43.5 → 53.7 ms) |
 | The same option: a repair behind a frame also covers the frame before it (`wip/frame-end-measure`, `e469d8d`) | As above, 40-packet frames, a round trip of 90 ms, 8% loss in bursts of 4 | Late frames 10.3% → 1.5%, and the slowest 1% no longer come later (p99 48.8 → 42.5 ms). Still an option: it costs more on links that are nearly full, for viewers behind a slow link and for very long frames, see [PROTOCOL.md](../../../PROTOCOL.md) |
 | The same option: no more repairs than with `Spread`, requests in time for short budgets, and wide repairs only for frames of up to 200 packets (`wip/frame-end2`) | One Zen 5 machine at a time, virtual links, 26 December, 10 runs a side | 40-packet frames, a round trip of 40 ms, 8% loss in bursts of 4: late frames 10.2% → 1.5%. Over viewers with no loss, 5%, 10% and these the server needs 36% less CPU and the viewers 39% less. On a link of 80 Mbit/s that is nearly full 21% → 1.6%, where it had made more frames late before. Still an option: two cases are left, see [PROTOCOL.md](../../../PROTOCOL.md) |
+| The same option together with the row on grown round trips (`wip/merge-rules`, `54ee664`) | Real sockets, 26 December, 12 runs a side, long keyframes over a queue of 32 kB, a round trip of 80 ms | Frames over their budget: 5 → 0 of 216, and the slowest 5% took 174 → 133 ms. The price: 111 → 193 packets more per 100, as repeats alone do not fit that queue. `Spread`, the default, sends exactly what it sent before |
 
 ## Packets held for a playout time
 
@@ -41,6 +42,39 @@ medians of 18 runs a side, nine on each machine. Before is `209df79`, after is `
 
 40 ms is a multiple of the time between packets, so that a packet arriving for one session often wakes the
 thread just as another is due. That hides much of the lateness; with 47 ms nothing does.
+
+## All of it together
+
+The changes above were each measured alone. This is what they come to: `ded4a08` against the lab's
+`c2f7d10`. Two Zen 5 machines, all traffic inside network namespaces, 26 December, 12 to 16 runs a side,
+three code layouts, medians of the ratios within one round with their 95% intervals.
+
+| Case | CPU time of the network thread for each packet | p99 of the delay |
+|---|---|---|
+| Fan-out, 512 viewers, video, io_uring | -12.0% (-28.1 to -6.1) | -15.9% (-33.7 to -5.4) |
+| Fan-out, 512 viewers, audio, epoll | -7.8% (-10.2 to -5.9) | -15.4% (-21.3 to -3.7) |
+| Fan-out, 512 viewers, audio, io_uring | -30.7% (-40.8 to -17.7) | -43.6% (-52.6 to -25.4) |
+| Fan-out, 64 or 512 viewers, video, epoll | no clear difference | no clear difference |
+| An `Engine` that sends each packet back, 64 sessions, epoll | -16.8% (-19.0 to -14.3) | **+14.7%** (+3.2 to +28.6) |
+| The same with 20 ms of delay and 5% loss, io_uring | -5.9% (-6.4 to -5.4) | no clear difference |
+| An `Engine` that receives audio, 512 sessions, epoll | -14.8% (-17.9 to -7.2) | no clear difference |
+| An `Engine` that holds media for 60 ms, epoll | -18.0% (-36.3 to -4.1) | about 85 µs nearer to its time |
+| The ring alone, sending each packet back, 64 peers | -45.0% (-48.3 to -27.2) | no clear difference |
+
+What became worse:
+
+- **The `Engine` that sends each packet back has a later tail on epoll.** A second set of builds and runs
+  confirmed it: about 15 µs later at p99 (129 → 145 µs) and 36 µs at p99.9. About half of the 15 µs is the
+  price of keeping one kernel timer instead of setting it anew, which also saves most of the CPU time. The
+  cause of the rest is not known.
+- An `Engine` on epoll that receives with 5% loss and delivers at once took 6 to 8% more CPU time. It shortened
+  its thread's timer slack for packets that only waited behind a missing one. That is fixed (`6be64b9`):
+  15.6% less CPU time than before the fix (12.8 to 16.6, 28 pairs of runs), at the same p50 and p99. With no
+  loss, or with a playout time, nothing changes.
+- 512 viewers on io_uring with 5% loss: not settled. The same program against itself differed by 6.6%.
+
+What a viewer that reports on change saves the server, against steady reports: 6.7% of its CPU time with 64
+viewers (4.9 to 8.8), 11.6% with 512 (6.4 to 14.6).
 
 ## Tried and not taken
 

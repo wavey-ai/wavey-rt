@@ -48,6 +48,22 @@ With 2,048 viewers the server's peak memory fell from 466 to 76 MB; Blood's was 
 - **Newer than the lab.** What was merged after that run has only been measured [on its own](docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/after-the-lab.md), not against Blood.
 - **No audit.** [The cryptography](docs/crypto-dependencies.md) is now all our own. We tested it against the published vectors, OpenSSL and the crates that it replaces, but nobody outside has audited it.
 
+### The libraries on their own
+
+On 26 December we compared each library with the outside crate it replaced and with Blood's counterpart: the same work, the same bytes, on a Zen 3 and a Zen 5. A side wins a comparison if it needs at least 1% fewer processor cycles with 95% confidence for all of them together. **Ours won 195 of 224, Blood 5 and the outside crates 2; 22 had no winner.**
+
+| Processor cycles, fewer is better (Zen 5, built as users build it) | Outside crate | Ours | Blood |
+|---|---:|---:|---:|
+| ML-KEM-768, key generation | 81,988 | **16,961** | 74,428 |
+| ML-KEM-768, encapsulation | 75,093 | **14,486** | 67,728 |
+| X25519, shared secret | 156,334 | **56,265** | 96,853 |
+| AES-256-GCM, sealing 1,316 bytes | 2,276 | **325** | 1,572 |
+
+- Ours won every comparison for ML-KEM, X25519, AES-GCM, ML-DSA, SLH-DSA and the arithmetic of the repairs.
+- Blood's five are all single SHA-3 hashes on the Zen 3, with 3 to 13% fewer cycles than ours.
+- Sending, receiving and polling cost about the same as with `mio`, `nix` and `quinn-udp`: 20 of 28 without a winner, 6 for ours, 2 for the others by 3%.
+- Speed is all that this measures. Parts of `libcrux-ml-kem` are formally verified; nobody outside has audited ours. [All tables, builds and versions](docs/real-world-tests/evidence/2026-12-26-libraries/README.md).
+
 ### How we are re-aligning Rust
 
 Blood showed that this transport needs only a language, its standard library and the kernel. The Rust version is moving to the same shape:

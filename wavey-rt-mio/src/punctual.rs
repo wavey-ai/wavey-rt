@@ -25,8 +25,8 @@
 //! waits behind a missing packet, and nobody asked for the moment at which that
 //! wait ends. With less slack its thread woke up more often and took fewer
 //! packets each time: without it a receiver of 64 sessions with 5% loss takes
-//! 17% less processor time, and its p99 stays the same (a Zen 5, 26 December
-//! 2026).
+//! 13 to 17% less processor time, and its p99 stays the same (a Zen 5, 26
+//! December 2026).
 
 use crate::Engine;
 use std::time::Duration;
