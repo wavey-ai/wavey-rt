@@ -1,4 +1,4 @@
-commit 0548c2fc3ea28132a7b7763be250fc627c701a83
+commit 0047ce460853316124fd59d6319777b269bc2d8a
 without keccak-simd/tests/data
 without ml-dsa-simd/tests/data
 without ml-kem-simd/tests/data
@@ -18,7 +18,7 @@ without slh-dsa-simd/tests/data
 100755 blob a457d2f2727be224eb4c8a088515d3abae81cbf9	aes-gcm-simd/scripts/linux_32_bit.sh
 100755 blob 90d78e497d23e1ca42099f11cf8ec06e32dfe93d	aes-gcm-simd/scripts/no_c_toolchain.sh
 100755 blob 676e521cb9209a8e63be4d0cf10247c23e3160bc	aes-gcm-simd/scripts/old_x86_cpus.sh
-100755 blob 9896524c258399816640f94d2a04646472035acd	aes-gcm-simd/scripts/stack_moves.sh
+100755 blob 812ad9b817840c1e366772d420c9e0700267f6ad	aes-gcm-simd/scripts/stack_moves.sh
 100755 blob 2f76a8b8f9fb5a71e11eec8cfa371c5a528c7501	aes-gcm-simd/scripts/x86_64_builds.sh
 100644 blob ee97c01fe09cb09fcf4ee20a9829982d7b904f01	aes-gcm-simd/src/accel/aarch64.rs
 100644 blob 0905bb89736bcf740a698784d9d3b847beac47b2	aes-gcm-simd/src/accel/gcm.rs
