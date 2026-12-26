@@ -86,22 +86,88 @@ impl Ring {
     }
 
     /// Before a wait that has nothing to do with the kept deadline: the timer
-    /// must not end it.
-    #[inline]
-    pub(super) fn forget_deadline(&mut self) {
-        // (A thread that wakes up finds its caches cold: this flag lies next
-        // to one that every wait reads, and all else is out of the way.)
-        if self.rx.has_alarm {
-            self.forget_deadline_now();
+    /// is stopped. (It may have gone off by then, unheard: see
+    /// [`Ring::wait_alone`].)
+    fn forget_deadline(&mut self) {
+        if let Some(alarm) = self.kept.alarm.as_mut() {
+            if std::mem::take(&mut self.rx.alarm_rang) {
+                alarm.fired();
+            }
+            if alarm.is_set() {
+                let (_, calls) = alarm.prepare(RING, Instant::now(), None);
+                self.other_syscalls += calls;
+            }
         }
     }
 
+    /// [`Ring::submit_and_wait`] on a ring that has the timer.
+    // (Not inlined: a thread that wakes up finds its caches cold, and most
+    // rings have none.)
     #[inline(never)]
-    fn forget_deadline_now(&mut self) {
-        if let Some(alarm) = self.kept.alarm.as_mut().filter(|a| a.is_set()) {
-            let (_, calls) = alarm.prepare(RING, Instant::now(), None);
-            self.other_syscalls += calls;
+    pub(super) fn wait_without_alarm(
+        &mut self,
+        min: u32,
+        timeout: Option<Duration>,
+    ) -> io::Result<usize> {
+        self.forget_deadline();
+        let since = timeout.map(|_| Instant::now());
+        self.wait_alone(min, |ring, min, again| {
+            let left = match (timeout, since) {
+                (Some(t), Some(since)) if again => Some(t.saturating_sub(since.elapsed())),
+                _ => timeout,
+            };
+            ring.submit_wait(min, left, 0)
+        })
+    }
+
+    /// [`Ring::wait_timed`], which the timer does not end.
+    fn wait_timed_alone(&mut self, min: u32, now: Instant, deadline: Instant) -> io::Result<usize> {
+        self.wait_alone(min, |ring, min, again| {
+            let now = if again { Instant::now() } else { now };
+            ring.wait_timed(min, now, deadline)
+        })
+    }
+
+    /// Does `wait`, for `min` completions, again if the timer, or the end of its
+    /// poll, was one of those that ended it. The kernel hands over that the timer has gone off only as
+    /// the next wait begins, and it does so also when the timer has been
+    /// stopped or set anew in between. (With no time left `wait` does not
+    /// sleep, and nothing new is found.)
+    #[inline]
+    fn wait_alone(
+        &mut self,
+        min: u32,
+        mut wait: impl FnMut(&mut Self, u32, bool) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let mut behind = self.alarms_behind(min);
+        let mut again = false;
+        loop {
+            let watched = self.rx.alarm.is_some();
+            let ready = wait(self, min.saturating_add(behind), again)?;
+            let rang = std::mem::take(&mut self.rx.alarm_rang);
+            if rang {
+                if let Some(alarm) = self.kept.alarm.as_mut() {
+                    alarm.fired();
+                }
+            }
+            let now_behind = self.alarms_behind(min);
+            let news = rang || now_behind != behind || watched != self.rx.alarm.is_some();
+            if !news || ready >= min.saturating_add(now_behind) as usize {
+                return Ok(ready);
+            }
+            behind = now_behind;
+            again = true;
         }
+    }
+
+    /// The timer's completions that lie behind others in the queue, for a wait
+    /// that counts more than one. (Those at its head are taken from it.)
+    #[inline]
+    fn alarms_behind(&mut self, min: u32) -> u32 {
+        if min < 2 || !self.rx.has_alarm {
+            return 0;
+        }
+        self.rx.alarms_queued()
     }
 
     /// Takes the timer's completions from the head of the queue: they are
@@ -177,7 +243,7 @@ impl Ring {
         }
         let now = Instant::now();
         if now < deadline {
-            return self.wait_timed(1, now, deadline);
+            return self.wait_timed_alone(1, now, deadline);
         }
         Ok(0)
     }
@@ -189,10 +255,10 @@ impl Ring {
             if min != 0 {
                 self.forget_deadline();
             }
-            return self.wait_timed(min, now, deadline);
+            return self.wait_timed_alone(min, now, deadline);
         }
         if !self.keep(now, Some(deadline)) {
-            let ready = self.wait_timed(1, now, deadline)?;
+            let ready = self.wait_timed_alone(1, now, deadline)?;
             return Ok(self.kept(now, ready));
         }
         let ready = self.wait_kept()?;
@@ -253,6 +319,16 @@ impl RxState {
         // SAFETY: the index is masked into the array. (And the kernel has
         // published the entry, as the queue is not empty.)
         unsafe { *self.cqes.add((self.cq_head & self.cq_mask) as usize) }
+    }
+
+    #[cold]
+    fn alarms_queued(&mut self) -> u32 {
+        let ready = self.refresh_tail();
+        let at = |k: u32| (self.cq_head.wrapping_add(k) & self.cq_mask) as usize;
+        // SAFETY: the index is masked into the array, and the kernel has
+        // published every entry before the tail.
+        let of_alarm = |k: &u32| unsafe { (*self.cqes.add(at(*k))).user_data >> 56 == K_ALARM };
+        (0..ready).filter(of_alarm).count() as u32
     }
 
     /// A completion of the timer's poll.
@@ -551,6 +627,59 @@ mod tests {
         }
     }
 
+    /// The same with a timer that has gone off before the wait, while the
+    /// thread was busy elsewhere: the ring hears of it only as the wait begins.
+    #[test]
+    fn a_timer_that_went_off_unheard_ends_no_other_wait() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        type Wait = fn(&mut Ring) -> io::Result<usize>;
+        let until_two: Wait = |r| r.submit_and_wait_until(2, Instant::now() + LIMIT);
+        // What is waited for; whether a wake lies in the queue by then, so that
+        // the timer's completion comes behind it.
+        let waits: [(&str, bool, bool, Wait); 6] = [
+            ("one", false, false, |r| r.submit_and_wait(1, None)),
+            ("one, timeout", false, false, |r| {
+                r.submit_and_wait(1, Some(LIMIT))
+            }),
+            ("two, timeout", true, false, |r| {
+                r.submit_and_wait(2, Some(LIMIT))
+            }),
+            ("two, deadline", true, false, until_two),
+            ("two, timeout, one there", true, true, |r| {
+                r.submit_and_wait(2, Some(LIMIT))
+            }),
+            ("two, deadline, one there", true, true, until_two),
+        ];
+        for (what, two, there, wait) in waits {
+            let Some((mut ring, waker)) = ring() else {
+                return;
+            };
+            let old = Instant::now() + 40 * MS;
+            if !set_for(&mut ring, &waker, old) {
+                return;
+            }
+            events(&mut ring);
+            if there {
+                waker.wake();
+                assert!(ring.enter(0, 1, None) >= 0);
+                assert_eq!(ring.rx.refresh_tail(), 1, "{what}");
+            }
+            std::thread::sleep(old.saturating_duration_since(Instant::now()) + 20 * MS);
+            assert!(!ring.rx.alarm_rang, "{what}: heard of already");
+            let from = Instant::now();
+            // (One wake is never two completions: those waits last.)
+            let wake = (!there).then(|| wake_in(&waker, 60 * MS));
+            let ready = wait(&mut ring).unwrap();
+            let took = from.elapsed();
+            let least = if two { LIMIT } else { 50 * MS };
+            assert!(took >= least, "{what}: {ready} after {took:?}");
+            assert_eq!(events(&mut ring), 1, "{what}");
+            if let Some(wake) = wake {
+                wake.join().unwrap();
+            }
+        }
+    }
+
     /// The timer rang for a deadline that nobody waited for, and the ring
     /// comes upon that as it starts to wait for the next one.
     #[test]
@@ -658,6 +787,33 @@ mod tests {
         // (And the wait did go that way.)
         assert!(!ring.rx.alarm_armed);
         late.join().unwrap();
+    }
+
+    /// The same in a wait that has nothing to do with the timer.
+    #[test]
+    fn a_poll_that_fails_ends_no_other_wait() {
+        for timed in [false, true] {
+            let Some((mut ring, waker)) = ring() else {
+                return;
+            };
+            if !set_for(&mut ring, &waker, Instant::now() + 60 * MS) {
+                return;
+            }
+            events(&mut ring);
+            cancel_poll(&mut ring);
+            let from = Instant::now();
+            let wake = wake_in(&waker, 100 * MS);
+            if timed {
+                ring.submit_and_wait(2, Some(200 * MS)).unwrap();
+            } else {
+                assert_eq!(ring.submit_and_wait(1, None).unwrap(), 1);
+            }
+            let least = if timed { 200 * MS } else { 90 * MS };
+            assert!(from.elapsed() >= least, "after {:?}", from.elapsed());
+            assert_eq!(events(&mut ring), 1);
+            assert!(ring.rx.alarm.is_none(), "the poll has failed");
+            wake.join().unwrap();
+        }
     }
 
     /// The kernel may end the timer's poll. If the timer was ready, the poll is
