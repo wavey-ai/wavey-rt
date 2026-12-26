@@ -292,6 +292,53 @@ mod scalar;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+/// The kernels that need instructions which not every processor has, each called through a
+/// function that is never inlined: how deep the stack is, and so how much of it has to be
+/// wiped, depends on which functions there are.
+///
+/// `#[inline(never)]` at the kernels themselves is not enough: Rust 1.92 loses it next to
+/// `#[target_feature]`, and may inline them where the whole program is built for their
+/// instructions (`-C target-cpu`). In blake3-simd that left secrets on the stack (26 December
+/// 2026); here nothing was found. Each of these is one jump, or, in such a build, the kernel
+/// itself.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod frames {
+    /// # Safety
+    ///
+    /// The processor has the instructions of the kernel.
+    macro_rules! frames {
+        ($($name:ident $(<$USED:ident>)? ($($arg:ident: $t:ty),*) = $kernel:path;)*) => {$(
+            #[inline(never)]
+            pub(super) unsafe fn $name $(<const $USED: usize>)? ($($arg: $t),*) {
+                // SAFETY: as the caller says.
+                unsafe { $kernel($($arg),*) }
+            }
+        )*};
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    use super::{scalar, x86};
+    #[cfg(target_arch = "x86_64")]
+    frames! {
+        x1_bmi<USED>(flat: &mut [u64], stride: usize, j: usize) = scalar::x1_bmi::<USED>;
+        x1_bmi_one(state: &mut [u64; 25]) = scalar::x1_bmi_one;
+        avx2_x4<USED>(flat: &mut [u64], stride: usize, j: usize) = x86::avx2::x4::<USED>;
+        avx2_x4_whole(states: &mut [u64; 100]) = x86::avx2::x4_whole;
+        avx512_x8<USED>(flat: &mut [u64], stride: usize, j: usize) = x86::avx512_x8::permute::<USED>;
+        avx512_x8_whole(states: &mut [u64; 200]) = x86::avx512_x8::whole;
+        avx512_x4<USED>(flat: &mut [u64], stride: usize, j: usize) = x86::avx512_x4::permute::<USED>;
+        avx512_x4_whole(states: &mut [u64; 100]) = x86::avx512_x4::whole;
+        avx512_x2<USED>(flat: &mut [u64], stride: usize, j: usize) = x86::avx512_x2::permute::<USED>;
+        avx512_x2_whole(states: &mut [u64; 50]) = x86::avx512_x2::whole;
+        avx512_x2_one(state: &mut [u64; 25]) = x86::avx512_x2::permute_one;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    frames! {
+        neon_x2<USED>(flat: &mut [u64], stride: usize, j: usize) = super::arm::x2::<USED>;
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 mod arm;
 
@@ -447,13 +494,10 @@ impl Kernel {
         }
         debug_assert!(self.fills().contains(&used));
         #[cfg(target_arch = "aarch64")]
-        use arm::x2 as neon_x2;
-        use scalar::x1;
+        use frames::neon_x2;
         #[cfg(target_arch = "x86_64")]
-        use {
-            scalar::x1_bmi, x86::avx2::x4 as avx2_x4, x86::avx512_x2::permute as avx512_x2,
-            x86::avx512_x4::permute as avx512_x4, x86::avx512_x8::permute as avx512_x8,
-        };
+        use frames::{avx2_x4, avx512_x2, avx512_x4, avx512_x8, x1_bmi};
+        use scalar::x1;
         // SAFETY: for all but the first two, the caller vouches for the
         // instructions. (Where there are only those two, nothing is unsafe.)
         #[allow(unused_unsafe)]
@@ -507,15 +551,15 @@ impl Kernel {
             match self {
                 Self::Scalar => scalar::x1_one(words(flat)),
                 #[cfg(target_arch = "x86_64")]
-                Self::ScalarBmi => scalar::x1_bmi_one(words(flat)),
+                Self::ScalarBmi => frames::x1_bmi_one(words(flat)),
                 #[cfg(target_arch = "x86_64")]
-                Self::Avx2x4 => x86::avx2::x4_whole(words(flat)),
+                Self::Avx2x4 => frames::avx2_x4_whole(words(flat)),
                 #[cfg(target_arch = "x86_64")]
-                Self::Avx512x8 => x86::avx512_x8::whole(words(flat)),
+                Self::Avx512x8 => frames::avx512_x8_whole(words(flat)),
                 #[cfg(target_arch = "x86_64")]
-                Self::Avx512x4 => x86::avx512_x4::whole(words(flat)),
+                Self::Avx512x4 => frames::avx512_x4_whole(words(flat)),
                 #[cfg(target_arch = "x86_64")]
-                Self::Avx512x2 => x86::avx512_x2::whole(words(flat)),
+                Self::Avx512x2 => frames::avx512_x2_whole(words(flat)),
                 // Not measured on Arm, where there are 32 vector registers: as it
                 // was.
                 #[cfg(target_arch = "aarch64")]
@@ -549,9 +593,9 @@ impl Kernel {
             match self {
                 Self::Scalar => scalar::x1_one(state),
                 #[cfg(target_arch = "x86_64")]
-                Self::ScalarBmi => scalar::x1_bmi_one(state),
+                Self::ScalarBmi => frames::x1_bmi_one(state),
                 #[cfg(target_arch = "x86_64")]
-                Self::Avx512x2 => x86::avx512_x2::permute_one(state),
+                Self::Avx512x2 => frames::avx512_x2_one(state),
                 #[allow(unreachable_patterns)]
                 _ => unreachable!("{self:?} for a state by itself"),
             }

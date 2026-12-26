@@ -33,7 +33,7 @@ struct Message([u32; 16]);
 /// # Safety
 ///
 /// As there. No instructions are needed that an x86-64 processor could lack.
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "sse2")]
 pub(in crate::kernels) unsafe fn chain(
     cv: &Cv,

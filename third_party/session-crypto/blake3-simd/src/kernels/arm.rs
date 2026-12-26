@@ -8,7 +8,11 @@ use super::Lanes;
 use crate::{Cv, BLOCK_LEN};
 use core::arch::aarch64::*;
 
-columns!(#[target_feature(enable = "neon")] four, uint32x4_t, 4,
+frames! {
+    four(lanes: &Lanes, out: &mut [Cv]) = in_four_columns;
+}
+
+columns!(#[target_feature(enable = "neon")] in_four_columns, uint32x4_t, 4,
     vaddq_u32 veorq_u32 ror bytes_by_8 vdupq_n_u32 from blocks split after_neon, rounds);
 
 /// The mask with which `tbl` rotates each word right by 8 bits; twice, as the others have two.

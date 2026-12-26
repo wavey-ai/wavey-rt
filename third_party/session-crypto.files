@@ -1,4 +1,4 @@
-commit faca1bf59a45903a2150cace141d118a29863bee
+commit 0548c2fc3ea28132a7b7763be250fc627c701a83
 without keccak-simd/tests/data
 without ml-dsa-simd/tests/data
 without ml-kem-simd/tests/data
@@ -7,7 +7,7 @@ without slh-dsa-simd/tests/data
 100644 blob 035290ce65e5eff025b2522c7e7438e033e81e9a	Cargo.lock
 100644 blob ad71e645fd0f37645c5f1e9f617b935d43f1bb31	Cargo.toml
 100644 blob 1010700b0d476363531568b1438b72ff5637d7ac	LICENSE
-100644 blob 16c3798a60861bb620a97764ffd4d4ba7bb2b2cf	README.md
+100644 blob 303a7edb91cbe5aee1b1774cafa0ba063a29681c	README.md
 100644 blob de79c03eb0707885c869c6ba250ea37c683a8535	aes-gcm-simd/Cargo.toml
 100644 blob bec361914350a1743d87a1e074b6b9e0a3e97544	aes-gcm-simd/README.md
 100644 blob b8bdbfe5b32c477519527f1861f149ad5c5c1f4a	aes-gcm-simd/examples/all_kernels.rs
@@ -33,7 +33,7 @@ without slh-dsa-simd/tests/data
 100644 blob 94a99fc187c72b0cf7701334855cc1e5e9483f22	aes-gcm-simd/src/soft/ghash.rs
 100644 blob b54f5510f18c4ed0e12e1d336ce162884fe12c73	aes-gcm-simd/src/soft/mod.rs
 100644 blob af7962a03c69b421c0522536c3b877e27f6acb0d	aes-gcm-simd/src/soft/single.rs
-100644 blob 6176bea32f90013df4e54a446e42f664e154c72d	aes-gcm-simd/src/soft/x86.rs
+100644 blob 465a5c4d3cf130c4c6c0660256349695e4d26d2b	aes-gcm-simd/src/soft/x86.rs
 100644 blob b1145ad52f373a4d3bf6e094c6f0af4ccf0af779	aes-gcm-simd/src/tests.rs
 100644 blob 80fd48f7800c404377fe05c0af82a8b083ab2e5d	aes-gcm-simd/tests/api.rs
 100644 blob 16fe87b06e802f094b3fbb0894b137bca2b16ef1	aes-gcm-simd/tests/data/LICENSE-APACHE-2.0
@@ -48,18 +48,18 @@ without slh-dsa-simd/tests/data
 100644 blob fb71228eff2d702baa5e2cc790125a3c7acae8fa	aes-gcm-simd/tests/support/scan.rs
 100644 blob e437f78b08bddb7f2c8e1796843fdfbc1954cfd4	aes-gcm-simd/tests/support/stack.rs
 100644 blob c8e80af65a6e840567cd9743e90a3de3cae1fd2b	blake3-simd/Cargo.toml
-100644 blob d5e86409710a05a65bbf3d36be1fb30e08cefd97	blake3-simd/README.md
+100644 blob 09245dfdec2d6ba75d00c7da2ff0499a27bd15be	blake3-simd/README.md
 100644 blob e2c7c60ee6e8303a54936858a29eb2321f1b6454	blake3-simd/examples/speed.rs
-100644 blob 1b14420633b94f757e7957b3750cd824007bbdd6	blake3-simd/src/hasher.rs
-100644 blob a3c488b9e89dc0b2c7af899935bf792e0faa0bf6	blake3-simd/src/kernels/arm.rs
-100644 blob d33a9ddc824677be28f8089b47263ea9f8481431	blake3-simd/src/kernels/clear.rs
-100644 blob 07bcad7ce61e015dcb6d39c75b0a7513de04fa42	blake3-simd/src/kernels/columns.rs
-100644 blob 1f652815596f8536c073fe770b28bc0f9f692192	blake3-simd/src/kernels/mod.rs
+100644 blob b002cd626220b7b4f73ca4a2fdafb3f6bbbfd20a	blake3-simd/src/hasher.rs
+100644 blob 0f06e4191c54ec9c87dcb95fe7833cd033090146	blake3-simd/src/kernels/arm.rs
+100644 blob 4c53bcb851bfe4e2a52d8842ff138ec5d6ef57a9	blake3-simd/src/kernels/clear.rs
+100644 blob d0f0bfb9464b38091adaa78a7fd56990204e9c6f	blake3-simd/src/kernels/columns.rs
+100644 blob 29ad18e86d368caa3d0994e12d54e29e6c576295	blake3-simd/src/kernels/mod.rs
 100644 blob 2e9becef20671c6ace71e4b4377adb643e5a9fe3	blake3-simd/src/kernels/x86/columns.rs
-100644 blob e39e2b384a370bb9f08b409b9e7a89ca89f8e222	blake3-simd/src/kernels/x86/mod.rs
-100644 blob a9a109ee8ec80c0c3c5d291eeae4a1488fc436fc	blake3-simd/src/kernels/x86/rows.rs
-100644 blob 8b152ecd962d9dc0845e7315f46869294dfad14c	blake3-simd/src/kernels/x86/scalar.rs
-100644 blob cdf5b0f07a13390d4a48a6e91a90019f5876c537	blake3-simd/src/lib.rs
+100644 blob 1aceee3a979cbf1b5489704732eb4f097f778a21	blake3-simd/src/kernels/x86/mod.rs
+100644 blob f2a19339bb66bfe3124b304e51545751e1e58933	blake3-simd/src/kernels/x86/rows.rs
+100644 blob 440dd9079d530ad78f80e2c9799799cb593a67d8	blake3-simd/src/kernels/x86/scalar.rs
+100644 blob 2e08c7cc12cceba24f0dc1ce27f4e18ead02f313	blake3-simd/src/lib.rs
 100644 blob 85761749d46094d12f2c8056cff96a7dc25d84e9	blake3-simd/src/portable.rs
 100644 blob 80d55c3b4e3a6cd41c620f51e87b3788e28d4a5d	blake3-simd/src/tests/mod.rs
 100644 blob f6cb18f792216b06796f655c33847140e78f160d	blake3-simd/src/tests/reference.rs
@@ -68,23 +68,24 @@ without slh-dsa-simd/tests/data
 100644 blob f6da91792c6cdf5c6a0f6dad01803045bb204a68	blake3-simd/tests/data/test_vectors.json
 100644 blob cf8cf9569de04c4b728f9610cb4392bed807edcd	blake3-simd/tests/memcheck.rs
 100644 blob 8cd462f66722e8b18fd13a62f4b35b25fd0c93f7	blake3-simd/tests/residue.rs
+100644 blob 269dfed0ecabab7c2f2d79ef7d07e76f4ea55907	blake3-simd/tests/residue_in_callers.rs
 100644 blob 32253e03eaa859f236c62df841f568d5d2b9638a	blake3-simd/tests/trace.rs
 100644 blob 8f8a97818293da150c3dbac9e48ce5afde40fa6f	blake3-simd/tests/vectors.rs
 100644 blob 90aa70bff3262ca1287b220707e4d09511b2be22	keccak-simd/Cargo.toml
-100644 blob e6fa5f41409aeddc23f3d3fbe7a1a3579bd0b514	keccak-simd/README.md
+100644 blob 4ac006348e821fb24e2835c9f41f664678441300	keccak-simd/README.md
 100644 blob 1b6758ba36ff2de0de3df194b28076620b262307	keccak-simd/examples/speed.rs
 100644 blob dbb1ebf8a6ed5a6d8fd2b145759c403d75381213	keccak-simd/src/batch.rs
-100644 blob 086193c102a5fb0e18b86fca4795421bf91872f5	keccak-simd/src/kernels/arm.rs
+100644 blob 3ac0b22b5c1f8118cb0fdd8a943b00ecbb1f89bc	keccak-simd/src/kernels/arm.rs
 100644 blob 8cd3fb1ed1f7ced72de4b4fb7733700570c69b9a	keccak-simd/src/kernels/clear.rs
-100644 blob 53157afbc67a72cce6ff72672f684631b5431c03	keccak-simd/src/kernels/mod.rs
-100644 blob 78c0e2b89efc2a75d2f2c86357eb73f3e1797318	keccak-simd/src/kernels/scalar.rs
-100644 blob 99b94d18d87d0b4eb9987c702355e3315304af75	keccak-simd/src/kernels/x86.rs
+100644 blob 65f1b83eada7d308ebc19d80d080d19599852c9c	keccak-simd/src/kernels/mod.rs
+100644 blob 9265f4852f8c6fb8d54fcb26fff0fa4fa78c222b	keccak-simd/src/kernels/scalar.rs
+100644 blob 7855c0cef1ab93ba7bd3a8feb94b879c3490b855	keccak-simd/src/kernels/x86.rs
 100644 blob 0e7d2514dde1be5cbc00d0a169585e7643cb180d	keccak-simd/src/lib.rs
-100644 blob 10e6de9c00acbb260858055feb6244eceaef016c	keccak-simd/src/permutation.rs
+100644 blob 609128a85b13809437308d37e7a76513d7fcb6ca	keccak-simd/src/permutation.rs
 100644 blob 04d72dfd1c626c529e8fda033e01df70451b2b96	keccak-simd/src/sponge.rs
 100644 blob d000119f0d30158686bd023db79878acadaffaa0	keccak-simd/tests/batch.rs
 100644 blob 37701c30dae737a94f94ea9c04cb88c00f8462a2	keccak-simd/tests/memcheck.rs
-100644 blob 1e36be07f7f98eb5e6d1714646919dbd1067e856	keccak-simd/tests/residue.rs
+100644 blob e1906bdb6f91cb4565342b9ea2c695e0eec7635e	keccak-simd/tests/residue.rs
 100644 blob 91a539e4a74b07e8bfebabcfe6ccc42cecf52d2a	keccak-simd/tests/trace.rs
 100644 blob bf19cdead1c2d4864d8fd2d41f657501d8b196b7	keccak-simd/tests/vectors.rs
 100644 blob 527156076eb754d800266ba15605b01ff79c7ca9	ml-dsa-simd/.gitignore
@@ -138,11 +139,11 @@ without slh-dsa-simd/tests/data
 100644 blob f7bbea12abae8e4a5540ccf1899fd85b0b7f032a	secret-bytes/src/random.rs
 100644 blob 138b761e08e5656e5f462c3d4369223d0ec73551	secret-bytes/src/random/device.rs
 100644 blob 0c0ad253c2145f54a2c4641b932c5509dcb000a1	secret-bytes/src/registers.rs
-100644 blob a6861368da7fe105b364855423f505e79ef0b9de	secret-bytes/src/wipe.rs
+100644 blob b8d4eacf22e01b7c147b13746670ebe4fb8d6fe1	secret-bytes/src/wipe.rs
 100644 blob 842d689b7c1cbe35eee44ff83b0db40fa190f55d	secret-bytes/tests/ct.rs
 100644 blob 2216eef25fa90ff07d76653b8e722eb0f227b74a	secret-bytes/tests/memcheck.rs
 100644 blob 6d786a01d33769fc8622e03d73352a1d9cce5a09	secret-bytes/tests/registers.rs
-100644 blob ae14e5e34c99232f8dde87d65e543820bbf30e6a	secret-bytes/tests/residue.rs
+100644 blob f065bdd728232f0472fdd72888ae2a741b2fc963	secret-bytes/tests/residue.rs
 100644 blob daac3f4a7c3ac48133336f3b2db18333e255f450	secret-bytes/tests/sandboxed.rs
 100644 blob 52ff7ccc2d02302e4255a0eb95d4dd7226341ce0	secret-bytes/tests/signals.rs
 100644 blob 14fdd29c3e7bf7f442c3609d5ba8288e365eae4e	secret-bytes/tests/wipe.rs
@@ -172,7 +173,7 @@ without slh-dsa-simd/tests/data
 100644 blob fb37ed53b78c37bb45443ad2d9af78099f322403	test-support/src/json.rs
 100644 blob edf74317707c639a43c58d51062877898e5b44fc	test-support/src/lib.rs
 100644 blob 08b0f6ae95fab1c56dc569627ea1f94d99b1e578	test-support/src/registers.rs
-100644 blob dcde31865315a17174fc66ebc9372b838719a233	test-support/src/residue.rs
+100644 blob fc91065f4286e088d5c6ec845ab256a5e017f88c	test-support/src/residue.rs
 100644 blob 339e17111426aab6b4d169e55dfe270eebed61c5	test-support/src/rsp.rs
 100644 blob 3dfef9fe3efccdd6e0af76e399810049d3d6fec2	test-support/src/sandbox.rs
 100644 blob 61028109ec7bc072cca6dac5c922bc880f744ee4	test-support/src/stack.rs
@@ -181,7 +182,7 @@ without slh-dsa-simd/tests/data
 100644 blob ddf701b699d65e4b3e79705cba5d1768728f702a	test-support/tests/readers.rs
 100644 blob 3b50b5f04367e923ebf8ead6c179a5d9f57992e3	test-support/tests/residue.rs
 100755 blob bec886da16b3254a33a4f9283447502003d5270d	tools/acvp_subset.py
-100755 blob a8709d458130fc47f0e219cdaa18e2c179712ac7	tools/check.sh
+100755 blob 7eb78345b4f0b9c9970e233d613889aefa1ae588	tools/check.sh
 100755 blob f287ca153119a0dbc88e13ad807d3f21cf44501d	tools/memcheck.sh
 100755 blob aaa15e271890d09345f00008dd866aa7bbbef62b	tools/no_division.sh
 100755 blob f52097244546958a0aa16c0fc9061753de52a396	tools/targets.sh

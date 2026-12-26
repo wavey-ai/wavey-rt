@@ -268,7 +268,7 @@ macro_rules! chain {
         /// # Safety
         ///
         /// As there, and the processor has the instructions of the kernel.
-        #[inline(never)]
+        #[inline]
         #[target_feature(enable = $feature)]
         pub(in crate::kernels) unsafe fn $name(
             cv: &Cv,
@@ -340,7 +340,7 @@ macro_rules! two_blocks {
         /// # Safety
         ///
         /// The processor has the instructions of the kernel.
-        #[inline(never)]
+        #[inline]
         #[target_feature(enable = $feature)]
         pub(in crate::kernels) unsafe fn $name(
             key: &Cv,
@@ -438,7 +438,7 @@ macro_rules! few {
         /// # Safety
         ///
         /// The processor has the instructions of the kernel.
-        #[inline(never)]
+        #[inline]
         #[target_feature(enable = $feature)]
         pub(in crate::kernels) unsafe fn $name<const S: usize>(lanes: &Lanes, out: &mut [Cv]) {
             const W: usize = $width;

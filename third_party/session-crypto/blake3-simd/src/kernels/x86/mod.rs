@@ -5,29 +5,48 @@
 //! in wider registers, take a few chunks; for many the state is turned round, a vector for
 //! each word with one lane for each chunk, `columns.rs`.
 
-use super::clear;
-use crate::BLOCK_LEN;
+use super::{clear, Flags, Lanes};
+use crate::{Cv, BLOCK_LEN};
 use core::arch::x86_64::{
     __m128i, _mm_cvtsi64_si128, _mm_loadu_si128, _mm_set_epi64x, _mm_setzero_si128,
 };
 use core::mem::MaybeUninit;
 
-pub(super) mod columns;
-pub(super) mod rows;
-pub(super) mod scalar;
+mod columns;
+mod rows;
+mod scalar;
 
-macro_rules! wipe_stack {
-    ($name:ident, $feature:literal) => {
-        /// See [`super::Kernel::wipe_stack`].
-        #[inline(never)]
-        #[target_feature(enable = $feature)]
-        pub(super) fn $name() {
-            super::wipe_below();
-        }
-    };
+/// See [`super::Kernel::wipe_stack`].
+#[inline]
+#[target_feature(enable = "avx2")]
+fn wipe_by_ymm() {
+    super::wipe_below();
 }
-wipe_stack!(wipe_stack_by_ymm, "avx2");
-wipe_stack!(wipe_stack_by_zmm, "avx512f");
+/// The same.
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn wipe_by_zmm() {
+    super::wipe_below();
+}
+
+frames! {
+    chain_scalar(cv: &Cv, input: &[u8], counter: u64, flags: Flags, out: *mut u8) = scalar::chain;
+    chain_sse41(cv: &Cv, input: &[u8], counter: u64, flags: Flags, out: *mut u8)
+        = rows::chain_sse41;
+    chain_avx512(cv: &Cv, input: &[u8], counter: u64, flags: Flags, out: *mut u8)
+        = rows::chain_avx512;
+    two_blocks_avx2(key: &Cv, blocks: [&[u8; BLOCK_LEN]; 2], flags: Flags, out: [&mut Cv; 2])
+        = rows::two_blocks_avx2;
+    two_blocks_avx512(key: &Cv, blocks: [&[u8; BLOCK_LEN]; 2], flags: Flags, out: [&mut Cv; 2])
+        = rows::two_blocks_avx512;
+    few_avx2<S>(lanes: &Lanes, out: &mut [Cv]) = rows::few_avx2::<S>;
+    few_avx512<S>(lanes: &Lanes, out: &mut [Cv]) = rows::few_avx512::<S>;
+    four(lanes: &Lanes, out: &mut [Cv]) = columns::four;
+    eight(lanes: &Lanes, out: &mut [Cv]) = columns::eight;
+    sixteen(lanes: &Lanes, out: &mut [Cv]) = columns::sixteen;
+    wipe_stack_by_ymm() = wipe_by_ymm;
+    wipe_stack_by_zmm() = wipe_by_zmm;
+}
 
 /// The masks with which `pshufb` rotates each word right by 16 and by 8 bits.
 ///

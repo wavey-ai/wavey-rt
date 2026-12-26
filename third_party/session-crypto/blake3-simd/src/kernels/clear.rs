@@ -95,15 +95,24 @@ pub(super) fn after_zmm() {
             "zmm24" "zmm25" "zmm26" "zmm27" "zmm28" "zmm29" "zmm30" "zmm31");
 }
 
-/// x18 belongs to the system on some, and the compiler does not touch it there. Linux is not
-/// one of them (but its relatives Android and OpenHarmony are), and there it is a register
-/// like the others. `secret_bytes::wipe_registers` leaves it alone everywhere.
+/// x18 belongs to the system on some, and the compiler does not touch it there. On the others,
+/// Linux and the BSDs among them, it is a register like the others, and is wiped: this is the
+/// list of `secret_bytes::wipe_registers`, which says where it comes from.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn general() {
     zeroes!(0u64, "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8"
             "x9" "x10" "x11" "x12" "x13" "x14" "x15" "x16" "x17");
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "windows",
+        target_os = "fuchsia",
+        target_os = "trusty",
+        target_os = "uefi",
+        target_os = "vxworks",
+        target_env = "ohos"
+    )))]
     zeroes!(0u64, "x18");
 }
 

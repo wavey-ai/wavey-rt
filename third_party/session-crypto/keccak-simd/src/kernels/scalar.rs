@@ -64,7 +64,7 @@ pub(super) fn x1_one(state: &mut [u64; 25]) {
 /// a rotation.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi1,bmi2")]
-#[inline(never)]
+#[inline]
 pub(super) fn x1_bmi<const USED: usize>(flat: &mut [u64], stride: usize, j: usize) {
     body::<true>(flat, stride, j);
 }
@@ -72,7 +72,7 @@ pub(super) fn x1_bmi<const USED: usize>(flat: &mut [u64], stride: usize, j: usiz
 /// The same for a state that is stored by itself.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "bmi1,bmi2")]
-#[inline(never)]
+#[inline]
 pub(super) fn x1_bmi_one(state: &mut [u64; 25]) {
     body::<false>(state, 1, 0);
 }

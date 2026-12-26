@@ -89,14 +89,14 @@ pub(super) mod avx2 {
 
     /// Permutes states `j..j + USED`, of at most 4.
     #[target_feature(enable = "avx2")]
-    #[inline(never)]
+    #[inline]
     pub(in super::super) fn x4<const USED: usize>(flat: &mut [u64], stride: usize, j: usize) {
         kernel!(4, USED, splat, flat, stride, j, super::super::forget_place);
     }
 
     /// Permutes four states that are stored by themselves, as in a `State<4>`.
     #[target_feature(enable = "avx2")]
-    #[inline(never)]
+    #[inline]
     pub(in super::super) fn x4_whole(states: &mut [u64; 100]) {
         kernel!(4, 4, splat, states, 4, 0);
     }
@@ -183,7 +183,7 @@ macro_rules! avx512 {
 
             #[doc = concat!("Permutes states `j..j + USED`, of at most ", stringify!($w), ".")]
             #[target_feature(enable = $features)]
-            #[inline(never)]
+            #[inline]
             pub(in super::super) fn permute<const USED: usize>(
                 flat: &mut [u64],
                 stride: usize,
@@ -194,7 +194,7 @@ macro_rules! avx512 {
 
             #[doc = concat!("Permutes ", stringify!($w), " states that are stored by themselves, as in a `State<", stringify!($w), ">`.")]
             #[target_feature(enable = $features)]
-            #[inline(never)]
+            #[inline]
             pub(in super::super) fn whole(states: &mut [u64; 25 * $w]) {
                 kernel!($w, $w, splat, states, $w, 0);
             }
@@ -202,7 +202,7 @@ macro_rules! avx512 {
             $(
                 /// Permutes a state that is stored by itself, in the first lanes.
                 #[target_feature(enable = $features)]
-                #[inline(never)]
+                #[inline]
                 pub(in super::super) fn $one(state: &mut [u64; 25]) {
                     kernel!($w, 1, splat, state, 1, 0);
                 }

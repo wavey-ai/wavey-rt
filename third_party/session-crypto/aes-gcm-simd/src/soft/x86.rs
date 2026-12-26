@@ -398,19 +398,22 @@ macro_rules! kernel {
             /// the kernel's features.
             pub(crate) struct E;
 
+            /// Never inlined, so that each has a frame of its own. The attribute is here, and
+            /// not on the functions below: Rust 1.92 loses it next to `#[target_feature]`, and
+            /// does inline those where the whole program is built for their instructions.
             impl Engine for E {
                 const WIDE: bool = <$wide as aes::Plane>::BLOCKS == 16;
-                #[inline(always)]
+                #[inline(never)]
                 unsafe fn wide(keys: &RoundKeys<Native>, blocks: &mut [[u8; 16]; 16]) {
                     // SAFETY: the caller's contract.
                     unsafe { wide(keys, blocks) }
                 }
-                #[inline(always)]
+                #[inline(never)]
                 unsafe fn narrow(keys: &RoundKeys<Native>, blocks: &mut [[u8; 16]; 8]) {
                     // SAFETY: the caller's contract.
                     unsafe { narrow(keys, blocks) }
                 }
-                #[inline(always)]
+                #[inline(never)]
                 unsafe fn group(
                     powers: &Powers,
                     y: u128,
@@ -420,7 +423,7 @@ macro_rules! kernel {
                     // SAFETY: the caller's contract.
                     unsafe { group(powers, y, blocks, count) }
                 }
-                #[inline(always)]
+                #[inline(never)]
                 unsafe fn keys(key: &[u8; 32], expanded: &mut RoundKeys<Native>) -> [u8; 16] {
                     let mut round_keys = [[0u8; 16]; 15];
                     // SAFETY: the caller's contract.
@@ -428,7 +431,7 @@ macro_rules! kernel {
                     aes::expand(&round_keys, expanded);
                     h
                 }
-                #[inline(always)]
+                #[inline(never)]
                 unsafe fn powers(powers: &mut Powers, h: u128) {
                     // SAFETY: the caller's contract.
                     unsafe { fill(powers, h) }
@@ -438,7 +441,7 @@ macro_rules! kernel {
             /// # Safety
             ///
             /// The kernel's features.
-            #[inline(never)]
+            #[inline]
             $(#[target_feature(enable = $feature)])+
             unsafe fn first(key: &[u8; 32], round_keys: &mut [[u8; 16]; 15]) -> [u8; 16] {
                 align_frame();
@@ -449,7 +452,7 @@ macro_rules! kernel {
             /// # Safety
             ///
             /// The kernel's features.
-            #[inline(never)]
+            #[inline]
             $(#[target_feature(enable = $feature)])+
             unsafe fn fill(powers: &mut Powers, h: u128) {
                 align_frame();
@@ -460,7 +463,7 @@ macro_rules! kernel {
             /// # Safety
             ///
             /// The kernel's features.
-            #[inline(never)]
+            #[inline]
             $(#[target_feature(enable = $feature)])+
             unsafe fn wide(keys: &RoundKeys<Native>, blocks: &mut [[u8; 16]; 16]) {
                 if <$wide as aes::Plane>::BLOCKS == 16 {
@@ -473,7 +476,7 @@ macro_rules! kernel {
             /// # Safety
             ///
             /// The kernel's features.
-            #[inline(never)]
+            #[inline]
             $(#[target_feature(enable = $feature)])+
             unsafe fn narrow(keys: &RoundKeys<Native>, blocks: &mut [[u8; 16]; 8]) {
                 // SAFETY: the features are enabled here.
@@ -483,7 +486,7 @@ macro_rules! kernel {
             /// # Safety
             ///
             /// The kernel's features; `1 <= count <= 8`.
-            #[inline(never)]
+            #[inline]
             $(#[target_feature(enable = $feature)])+
             unsafe fn group(
                 powers: &Powers,

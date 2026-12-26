@@ -18,7 +18,7 @@ use keccak_simd::{
     SHAKE128_RATE, SHAKE256_RATE,
 };
 use std::hint::black_box;
-use test_support::residue::{left_behind, Left};
+use test_support::residue::{after_a_table, left_behind, Left};
 
 /// The longest input here: an encapsulation key of ML-KEM-768.
 const LONGEST: usize = 1184;
@@ -417,6 +417,60 @@ fn state<const N: usize>(report: &mut Report) {
     });
     let wiped = [AFTER_ONE, AFTER_BATCH][usize::from(N > 1)];
     report.wiped_all(&format!("State<{N}>::permute"), wiped, || state.permute());
+}
+
+/// Each as the last thing in a function that has a large frame: see `after_a_table`.
+fn after_tables<const N: usize>(report: &mut Report) {
+    let what = |what: &str| format!("after a table, {N}: {what}");
+    let last: Box<[[u8; 2]; N]> = Box::new([[7; 2]; N]);
+    let (mut a, mut out) = ([0; 136], Box::new([[0; 168]; N]));
+    let mut state = Box::new(State::<N>::new());
+    report.nothing_left(&what("permute"), |s| {
+        state.clear();
+        (0..N).for_each(|j| state.xor(j, 0, &s[j..j + 136]));
+        after_a_table(|| state.permute());
+    });
+    report.nothing_left(&what("xor"), |s| {
+        state.clear();
+        after_a_table(|| state.xor(N - 1, 3, &s[..101]));
+    });
+    report.nothing_left(&what("xor_last"), |s| {
+        state.clear();
+        after_a_table(|| state.xor_last::<136>(N - 1, &s[..101], 0x1F));
+    });
+    report.nothing_left(&what("read"), |s| {
+        state.clear();
+        state.xor(N - 1, 0, &s[..200]);
+        after_a_table(|| state.read(N - 1, 5, &mut a[..101]));
+    });
+    let mut batch = Box::new(XofBatch::<SHAKE128_RATE, N>::new());
+    report.nothing_left(&what("start_seeded"), |s| {
+        after_a_table(|| batch.start_seeded(part::<32>(s, 0), &last));
+    });
+    report.nothing_left(&what("squeeze"), |s| {
+        batch.start_seeded(part::<32>(s, 0), &last);
+        after_a_table(|| batch.squeeze(out.each_mut()));
+    });
+}
+
+#[test]
+fn at_the_end_of_a_function_with_a_table() {
+    let mut report = Report::default();
+    let (mut a, mut long) = ([0; 32], [0; 300]);
+    for len in [32, 500] {
+        report.nothing_left(&format!("after a table: sha3_256 of {len}"), |s| {
+            after_a_table(|| sha3_256(&[&s[..len]], &mut a));
+        });
+        report.nothing_left(&format!("after a table: shake256 of {len}"), |s| {
+            after_a_table(|| shake256(&[&s[..len]], &mut long));
+        });
+    }
+    after_tables::<1>(&mut report);
+    after_tables::<2>(&mut report);
+    after_tables::<4>(&mut report);
+    after_tables::<5>(&mut report);
+    after_tables::<8>(&mut report);
+    after_tables::<9>(&mut report);
 }
 
 unsafe extern "C" {

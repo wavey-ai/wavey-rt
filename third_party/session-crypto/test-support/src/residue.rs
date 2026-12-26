@@ -164,6 +164,35 @@ pub fn wiped_in_all(least: usize, mut call: impl FnMut()) -> Option<usize> {
     Some(all)
 }
 
+/// Makes `call` as the last thing that a function does which has a table of 16 kB in its frame.
+///
+/// To be used inside the call for [`left_behind`], with a `call` that ends with the operation
+/// that is looked at. The compiler may make that a part of this function; and if a wipe is then
+/// the last thing in it, it may give up the frame with the table first and jump to the wipe. The
+/// zeroes begin 16 kB too far up in that case, and what was to be overwritten is found.
+/// Whether it does so depends on the build: nothing may be found in any.
+pub fn after_a_table(call: impl FnOnce()) {
+    // No reference to the table goes anywhere, or there would be no jump: whoever has it could
+    // still use it.
+    #[inline(never)]
+    fn with_a_table(numbers: &[u8], sum: &mut u32, call: impl FnOnce()) {
+        let mut table = [0u32; 4096];
+        for (i, n) in numbers.iter().enumerate() {
+            let at = (usize::from(*n) * 31 + i) % table.len();
+            table[at] = table[at].wrapping_mul(5).wrapping_add(i as u32 | 1);
+        }
+        for n in numbers {
+            let at = (usize::from(*n) * 17 + 5) % table.len();
+            *sum = sum.wrapping_mul(3) ^ table[at];
+        }
+        call();
+    }
+    let numbers: [u8; 59] = std::array::from_fn(|i| i as u8 ^ 0x77);
+    let mut sum = 0;
+    with_a_table(std::hint::black_box(&numbers), &mut sum, call);
+    std::hint::black_box(sum);
+}
+
 /// What `secret_bytes::wipe_stack` itself uses below the bytes that it wipes, at the most:
 /// the address that `memset` returns to, and room to align it.
 pub const OF_THE_WIPE: usize = 64;

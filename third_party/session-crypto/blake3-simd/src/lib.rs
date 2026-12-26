@@ -93,6 +93,7 @@ const FEW: usize = 4;
 const SOME: usize = 16;
 
 /// The hash of `input`.
+#[inline(never)]
 pub fn hash(input: &[u8], out: &mut [u8; 32]) {
     one_shot(Kernel::detected(), &IV_BYTES, Mode::HASH, input, out);
 }
@@ -100,6 +101,7 @@ pub fn hash(input: &[u8], out: &mut [u8; 32]) {
 /// The hash of `input` under a key of 32 bytes: a MAC, and a pseudorandom function.
 ///
 /// To check a tag, compare in constant time, with `secret_bytes::Mask::equal_bytes`.
+#[inline(never)]
 pub fn keyed_hash(key: &[u8; 32], input: &[u8], out: &mut [u8; 32]) {
     one_shot(Kernel::detected(), key, Mode::KEYED_HASH, input, out);
 }
@@ -296,6 +298,7 @@ impl DeriveKey {
 
     /// A key from `material`, which should be hard to guess, as a whole, and not be used
     /// for anything else.
+    #[inline(never)]
     pub fn derive(&self, material: &[u8], key: &mut [u8; 32]) {
         one_shot(
             Kernel::detected(),
@@ -314,6 +317,7 @@ impl DeriveKey {
 
     /// Two keys from two pieces of material, of one block each. Where the processor has AVX2
     /// that takes less time than one after the other.
+    #[inline(never)]
     pub fn derive_two(&self, material: [&[u8; 64]; 2], keys: [&mut [u8; 32]; 2]) {
         two(Kernel::detected(), &self.0, material, keys);
     }

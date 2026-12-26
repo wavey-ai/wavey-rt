@@ -123,6 +123,7 @@ impl Hasher {
 
     /// The hash of the input so far, as many bytes of it as `out` holds. The first 32 are
     /// the usual hash; the longer output starts with the shorter one. More input may follow.
+    #[inline(never)]
     pub fn finalize(&self, out: &mut [u8]) {
         self.finalize_with(Kernel::detected(), out);
     }

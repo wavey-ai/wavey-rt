@@ -46,6 +46,27 @@ const STACK: usize = 4096;
 const STACK_OF_ONE: usize = 2048;
 const STACK_OF_COPYING: usize = 1024;
 const STACK_OF_COPYING_ONE: usize = 256;
+/// After copying for more than [`FEW`] states: twice as much in a build for processors with
+/// AVX2 as in others.
+///
+/// The compiler unrolls the loops over the states, for up to 25 of them, and then keeps the
+/// addresses for each in the frame, one by one or in vectors for gathers and scatters. Where
+/// it may use AVX2 that was up to 1416 bytes for 2 to 64 states, and the seed lay below what
+/// was wiped then: seven bytes of it stayed for five states with Rust 1.92 and for six with
+/// the nightly (`opt-level` 2, `x86-64-v4`, 26 December 2026). Absorbing needed 740 bytes for
+/// three states, and 200 more for each up to six. Without AVX2 1024 bytes were enough.
+///
+/// It costs 8 to 18 cycles for each time that a seed is copied into 5, 9 or 24 states
+/// (Zen 5, EPYC 9845, 26 December 2026, medians of 40 runs, before and after: 157 and 175
+/// for five, 339 and 357 for nine, 868 and 876 for 24 with the nightly for `x86-64-v4`; 190
+/// and 203, 345 and 356, 840 and 853 with Rust 1.92 for the machine's own). With three
+/// blocks of output for each of nine states that is less than 1%.
+const STACK_OF_COPYING_MORE: usize = if cfg!(target_feature = "avx2") {
+    2048
+} else {
+    STACK_OF_COPYING
+};
+const FEW: usize = 3;
 
 /// Runs `f`, an operation with permutations of `N` states, all of it below the
 /// caller's frame, and wipes what it needed of the stack: once, not after each
@@ -65,8 +86,10 @@ pub(crate) fn permuting<const N: usize, R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn copying<const N: usize, R>(f: impl FnOnce() -> R) -> R {
     if N == 1 {
         with_clean_stack::<STACK_OF_COPYING_ONE, _>(f)
-    } else {
+    } else if N <= FEW {
         with_clean_stack::<STACK_OF_COPYING, _>(f)
+    } else {
+        with_clean_stack::<STACK_OF_COPYING_MORE, _>(f)
     }
 }
 

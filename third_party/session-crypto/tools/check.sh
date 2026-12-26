@@ -11,7 +11,7 @@ fi
 packages=(); for c in "$@"; do packages+=(--package "$c"); done
 step() { echo "== $*"; "$@"; }
 residue_tests() {
-  step cargo test --quiet --release --package "$1" --test residue
+  step cargo test --quiet --release --package "$1" --test 'residue*'
   step cargo test --quiet --release --package "$1" --lib residue
 }
 # A build for x86-64 with AVX-512 throughout keeps other values in other registers: a
@@ -24,7 +24,8 @@ done
 # On AArch64 Linux the compiler uses x18, which other systems keep for themselves: a
 # secret was left there, and only a build for that target showed it (25 December 2026).
 # Its tests of the stack and the registers, under qemu-user, where the tools are here.
-arm=aarch64-unknown-linux-gnu
+arm_target=aarch64-unknown-linux-gnu
+arm=$arm_target
 if command -v qemu-aarch64 > /dev/null && command -v aarch64-linux-gnu-gcc > /dev/null &&
   [ -d "$(rustc --print sysroot)/lib/rustlib/$arm/lib" ]; then
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
@@ -51,6 +52,71 @@ if [ -n "$old" ]; then
 else
   echo "== SKIPPED: Rust 1.92 is not installed here"
 fi
+
+# Rust 1.92 again, in builds for processors that have the instructions of the kernels. It
+# loses `#[inline(never)]` next to `#[target_feature]`, and in such builds nothing else keeps
+# a function from being inlined: blake3-simd left words of every short hash on the stack, and
+# with one codegen unit those of the kernel of `derive_two` (26 December 2026). The nightly
+# does not do that. The builds are side by side, each with a directory of its own.
+#
+# `opt-level` 2 for the machine's own processor: with AVX-512, keccak-simd left a part of the
+# seed below what it wiped, and with `opt-level` 3 it did not (26 December 2026). Fat LTO and
+# one codegen unit elsewhere: more is inlined there, also the functions of blake3-simd into
+# their callers, for which it has a second build for the machine's own processor. For
+# keccak-simd such a build takes minutes and has shown nothing; it gets thin LTO.
+residue=() in_one=() keccak=() blake3=()
+for c in "$@"; do
+  if [ "$c" = test-support ] || [ ! -e "$c/tests/residue.rs" ]; then continue; fi
+  residue+=(--package "$c")
+  case $c in
+    keccak-simd) keccak=(--package "$c") ;;
+    blake3-simd) blake3=(--package "$c") in_one+=(--package "$c") ;;
+    *) in_one+=(--package "$c") ;;
+  esac
+done
+if [ -n "$old" ] && [ ${#residue[@]} -gt 0 ]; then
+  names=() pids=()
+  # A name, the processor, LTO, the codegen units, the opt-level, and what else cargo gets:
+  # the crates, of which there may be none.
+  start() {
+    local name=$1 cpu=$2 lto=$3 units=$4 level=$5; shift 5
+    [[ "$*" == *--package* ]] || return 0
+    local dir=${CARGO_TARGET_DIR:-target}/msrv_$name
+    mkdir -p "$dir"
+    names+=("$name")
+    RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=$cpu" CARGO_PROFILE_RELEASE_LTO=$lto \
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$units CARGO_PROFILE_RELEASE_OPT_LEVEL=$level \
+      CARGO_TARGET_DIR=$dir \
+      cargo "+$old" test --quiet --release --no-fail-fast "$@" --test 'residue*' \
+      > "$dir/log" 2>&1 &
+    pids+=($!)
+  }
+  start native native thin 16 2 "${residue[@]}"
+  start native_in_one native fat 1 3 ${blake3[@]+"${blake3[@]}"}
+  if grep -qw avx2 /proc/cpuinfo 2> /dev/null; then
+    start v3_in_one x86-64-v3 fat 1 3 ${in_one[@]+"${in_one[@]}"}
+    start v3 x86-64-v3 thin 16 3 ${keccak[@]+"${keccak[@]}"}
+  fi
+  # There NEON is in every build, so that this one needs no processor of its own.
+  if [ -n "$arm" ] && [ -d "$(rustc "+$old" --print sysroot)/lib/rustlib/$arm/lib" ]; then
+    start arm_in_one generic fat 1 3 --target "$arm" ${in_one[@]+"${in_one[@]}"}
+    start arm generic thin 16 3 --target "$arm" ${keccak[@]+"${keccak[@]}"}
+  else
+    echo "== SKIPPED: the residue tests with Rust 1.92 for $arm_target"
+  fi
+  failed=
+  for i in "${!pids[@]}"; do
+    log=${CARGO_TARGET_DIR:-target}/msrv_${names[$i]}/log
+    if wait "${pids[$i]}"; then
+      echo "== residue tests with Rust 1.92, ${names[$i]}: $(grep -c '^test result: ok' "$log") programs, all right"
+    else
+      failed=yes
+      echo "== residue tests with Rust 1.92, ${names[$i]}: FAILED"
+      cat "$log"
+    fi
+  done
+  [ -z "$failed" ]
+fi
 for c in "$@"; do
   [ "$c" = test-support ] && continue
   if [ -e "$c/tests/residue.rs" ]; then
@@ -76,7 +142,7 @@ for c in "$@"; do
   if [ ! -e "$c/tests/residue.rs" ]; then
     :
   elif [ -n "$arm" ]; then
-    tests=(); for t in residue registers secret_key; do
+    tests=(); for t in residue residue_in_callers registers secret_key; do
       [ -e "$c/tests/$t.rs" ] && tests+=(--test "$t")
     done
     CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}/aarch64 \

@@ -18,6 +18,20 @@
 //!
 //! Which one it is is found out once, and is no secret; nothing that is hashed changes which
 //! instructions run, only how long it is.
+//!
+//! # Frames
+//!
+//! What a kernel leaves on the stack is overwritten when it has returned, by another function
+//! with the same caller. For that both have to be functions of their own in the machine code
+//! too. A kernel that has become a part of its caller leaves what it leaves in the frame of
+//! that, and a wipe that has become one overwrites a part of that frame, and nothing below it.
+//!
+//! `#[inline(never)]` sees to that, but not next to `#[target_feature]`: Rust 1.92 then says it
+//! to LLVM only for calls from functions that have the features by the same attribute. Where the
+//! whole program is built for the instructions (`-C target-cpu`) nothing else is in the way, and
+//! wipes did become parts of their callers (26 December 2026). The nightly of 23 December 2026
+//! does not do this. So everything here that has to have its frame is called through a function
+//! without features: see `frames!`.
 
 // What is there for the vectors is of no use where there are none.
 #![cfg_attr(
@@ -39,6 +53,27 @@ mod clear;
     all(target_arch = "aarch64", target_endian = "little")
 ))]
 mod columns;
+
+/// Functions that are never inlined, in any build, for code that needs instructions which not
+/// every processor has: see "Frames" above. Each is one jump, or, where the whole program is
+/// built for the instructions, that code itself.
+///
+/// # Safety
+///
+/// As for the code that is called, and the processor has its instructions.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+macro_rules! frames {
+    ($($name:ident $(<$S:ident>)? ($($arg:ident: $t:ty),*) = $code:path;)*) => {$(
+        #[inline(never)]
+        pub(super) unsafe fn $name $(<const $S: usize>)? ($($arg: $t),*) {
+            // SAFETY: as the caller says.
+            unsafe { $code($($arg),*) }
+        }
+    )*};
+}
 
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -347,20 +382,18 @@ impl Kernel {
     /// not more than one block then.
     #[inline(always)]
     unsafe fn run(self, cv: &Cv, input: &[u8], counter: u64, flags: Flags, out: *mut u8) {
-        #[cfg(target_arch = "x86_64")]
-        use x86::{rows, scalar};
         // SAFETY: the processor has the instructions, as said at `Kernel`; and as the caller says.
         unsafe {
             match self.0 {
                 Which::Portable => portable_chain(cv, input, counter, flags, out),
                 #[cfg(target_arch = "x86_64")]
                 Which::Scalar | Which::Avx512Scalar => {
-                    scalar::chain(cv, input, counter, flags, out)
+                    x86::chain_scalar(cv, input, counter, flags, out)
                 }
                 #[cfg(target_arch = "x86_64")]
-                Which::Sse41 | Which::Avx2 => rows::chain_sse41(cv, input, counter, flags, out),
+                Which::Sse41 | Which::Avx2 => x86::chain_sse41(cv, input, counter, flags, out),
                 #[cfg(target_arch = "x86_64")]
-                Which::Avx512 => rows::chain_avx512(cv, input, counter, flags, out),
+                Which::Avx512 => x86::chain_avx512(cv, input, counter, flags, out),
                 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                 Which::Neon => portable_chain(cv, input, counter, flags, out),
             }
@@ -371,6 +404,13 @@ impl Kernel {
     /// the function that has called that: `secret_bytes::wipe_stack` for few bytes, with the
     /// largest vectors there are and without a call of `memset`. That would take longer than
     /// this and the output.
+    ///
+    /// Where this is the last thing in a function, the compiler gives up the frame of that and
+    /// jumps to the wipe, so that the zeroes begin where the frame began. That is wanted: the
+    /// frame of `derive_two` has the key in it in some builds. But the frame has to be a
+    /// small one. So every function that is called from outside and ends with this is
+    /// `#[inline(never)]`. Until 26 December 2026 they were not, and as a part of a caller with
+    /// a table of 1 kB, say, they left words on the stack that depend on the key or the input.
     #[inline(always)]
     pub(crate) fn wipe_stack(self) {
         match self.0 {
@@ -431,27 +471,25 @@ impl Kernel {
     /// Leaves words of what it worked on in its frame on the stack, but not in the registers.
     pub(crate) fn side_by_side(self, lanes: &Lanes, out: &mut [Cv]) {
         #[cfg(target_arch = "x86_64")]
-        use x86::{columns, rows};
-        #[cfg(target_arch = "x86_64")]
         let n = lanes.count;
         // SAFETY: the processor has the instructions, as said at `Kernel`.
         #[allow(unused_unsafe)]
         unsafe {
             match self.0 {
                 #[cfg(target_arch = "x86_64")]
-                Which::Sse41 => columns::four(lanes, out),
+                Which::Sse41 => x86::four(lanes, out),
                 #[cfg(target_arch = "x86_64")]
-                Which::Avx2 if n <= 2 => rows::few_avx2::<1>(lanes, out),
+                Which::Avx2 if n <= 2 => x86::few_avx2::<1>(lanes, out),
                 #[cfg(target_arch = "x86_64")]
-                Which::Avx2 if n <= 4 => rows::few_avx2::<2>(lanes, out),
+                Which::Avx2 if n <= 4 => x86::few_avx2::<2>(lanes, out),
                 #[cfg(target_arch = "x86_64")]
-                Which::Avx2 => columns::eight(lanes, out),
+                Which::Avx2 => x86::eight(lanes, out),
                 #[cfg(target_arch = "x86_64")]
-                Which::Avx512 | Which::Avx512Scalar if n <= 4 => rows::few_avx512::<1>(lanes, out),
+                Which::Avx512 | Which::Avx512Scalar if n <= 4 => x86::few_avx512::<1>(lanes, out),
                 #[cfg(target_arch = "x86_64")]
-                Which::Avx512 | Which::Avx512Scalar if n <= 8 => rows::few_avx512::<2>(lanes, out),
+                Which::Avx512 | Which::Avx512Scalar if n <= 8 => x86::few_avx512::<2>(lanes, out),
                 #[cfg(target_arch = "x86_64")]
-                Which::Avx512 | Which::Avx512Scalar => columns::sixteen(lanes, out),
+                Which::Avx512 | Which::Avx512Scalar => x86::sixteen(lanes, out),
                 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                 Which::Neon => arm::four(lanes, out),
                 _ => unreachable!("{self:?} takes one after the other"),
@@ -472,16 +510,14 @@ impl Kernel {
         flags: Flags,
         out: [&mut Cv; 2],
     ) {
-        #[cfg(target_arch = "x86_64")]
-        use x86::rows;
         match self.0 {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the processor has the instructions, as said at `Kernel`.
-            Which::Avx2 => unsafe { rows::two_blocks_avx2(key, blocks, flags, out) },
+            Which::Avx2 => unsafe { x86::two_blocks_avx2(key, blocks, flags, out) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the same.
             Which::Avx512 | Which::Avx512Scalar => unsafe {
-                rows::two_blocks_avx512(key, blocks, flags, out);
+                x86::two_blocks_avx512(key, blocks, flags, out);
             },
             _ => {
                 for (block, out) in blocks.into_iter().zip(out) {
@@ -494,6 +530,7 @@ impl Kernel {
 
 /// [`crate::keyed_hash`] with a kernel that is not the one that would be used, and output of
 /// any length: for the tests.
+#[inline(never)]
 pub fn keyed_hash(kernel: Kernel, key: &[u8; 32], input: &[u8], out: &mut [u8]) {
     crate::one_shot(kernel, key, Mode::KEYED_HASH, input, out);
 }
@@ -508,6 +545,7 @@ pub fn keyed_hash_by(kernel: Kernel, key: &[u8; 32], input: &[u8], piece: usize,
 }
 
 /// The same for [`crate::DeriveKey::derive_two`], with the key that is made of the context.
+#[inline(never)]
 pub fn derive_two(kernel: Kernel, key: &[u8; 32], material: [&[u8; 64]; 2], keys: [&mut Cv; 2]) {
     crate::two(kernel, key, material, keys);
 }
@@ -534,24 +572,30 @@ fn two_cycles_in_vectors() -> bool {
 /// them to multiples of 64. A store that is in two lines of the cache takes twice as long, and
 /// else it would be chance, where the stack is in this run of the program, whether that is none
 /// of them or half. (The variable itself must not be aligned: then there may be a gap above it,
-/// and that is where the frame was that is to be overwritten.)
+/// and that is where the frame was that is to be overwritten. For the same reason it is eight
+/// bytes longer on x86-64, where the return address is above it, as in
+/// `secret_bytes::wipe_stack`: a frame is a multiple of 16 with that.)
 #[inline(always)]
 fn wipe_below() {
     type Piece = MaybeUninit<[u64; 16]>;
     const { assert!(size_of::<Piece>() == 128) };
     const N: usize = 1024 / 128;
-    let mut below = [const { Piece::uninit() }; N];
-    let start = (&raw mut below).cast::<u8>();
+    const MORE: usize = cfg!(target_arch = "x86_64") as usize;
+    #[repr(C)]
+    struct Below([Piece; N], [u64; MORE]);
+    let mut below = MaybeUninit::<Below>::uninit();
+    let start = below.as_mut_ptr().cast::<u8>();
     let to_aligned = 64 - start.addr() % 64;
     // SAFETY: all of it is in `below`: `to_aligned` is not more than 64, so that the last of
-    // the aligned pieces ends 64 bytes before the end at the latest. An address of numbers of 64
-    // bits is a multiple of 8, and so is that of every piece. Only one is borrowed at a time.
+    // the aligned pieces ends 64 bytes before the end at the latest, and the piece at the very
+    // end begins before that. An address of numbers of 64 bits is a multiple of 8, and so is
+    // that of every piece. Only one is borrowed at a time.
     unsafe {
         secret_bytes::wipe(&mut *start.cast::<MaybeUninit<[u64; 8]>>());
         for i in 0..N - 1 {
             secret_bytes::wipe(&mut *start.add(to_aligned + 128 * i).cast::<Piece>());
         }
-        secret_bytes::wipe(&mut *start.add(128 * (N - 1)).cast::<Piece>());
+        secret_bytes::wipe(&mut *start.add(size_of::<Below>() - 128).cast::<Piece>());
     }
 }
 

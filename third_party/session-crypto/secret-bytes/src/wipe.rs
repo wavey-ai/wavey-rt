@@ -109,16 +109,27 @@ pub fn wipe_slice<T: Plain>(values: &mut [T]) {
 /// code: see `test_support::residue`. The compiler may have put the body of a
 /// function that was called into the caller, whose own frame is not wiped;
 /// [`with_clean_stack`] prevents that.
-#[inline(never)]
+#[inline(always)]
 pub fn wipe_stack<const N: usize>() {
-    // On x86-64 the return address is above, so that this much more leaves no gap
-    // below it.
-    const MORE: usize = cfg!(target_arch = "x86_64") as usize;
-    #[repr(C)]
-    struct Room<const N: usize>([MaybeUninit<u8>; N], [u64; MORE]);
-    let mut room = MaybeUninit::<Room<N>>::uninit();
-    // SAFETY: it is a local variable, of that size.
-    unsafe { zero(room.as_mut_ptr().cast(), size_of::<Room<N>>()) }
+    #[inline(never)]
+    fn below<const N: usize>() {
+        // On x86-64 the return address is above, so that this much more leaves no gap
+        // below it.
+        const MORE: usize = cfg!(target_arch = "x86_64") as usize;
+        #[repr(C)]
+        struct Room<const N: usize>([MaybeUninit<u8>; N], [u64; MORE]);
+        let mut room = MaybeUninit::<Room<N>>::uninit();
+        // SAFETY: it is a local variable, of that size.
+        unsafe { zero(room.as_mut_ptr().cast(), size_of::<Room<N>>()) }
+    }
+    below::<N>();
+    // Without this, a caller that has nothing more to do gives up its frame and then jumps to
+    // `below`, which does not come back to it. The zeroes begin where that frame began, and
+    // not where it ended. If there is a table of a few kB in it, they never get to what was
+    // to be overwritten: a function that ended with `State::permute` of keccak-simd left 25
+    // words that depend on the state (26 December 2026). A fence is no instruction, but it has
+    // to come after the call.
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Runs `f`, which does its work in a frame of its own, and then overwrites `N`

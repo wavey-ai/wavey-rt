@@ -62,7 +62,7 @@ fn splat(rc: u64) -> V {
 
 /// Permutes states `j..j + USED`, of at most 2.
 #[target_feature(enable = "neon,sha3")]
-#[inline(never)]
+#[inline]
 pub(super) fn x2<const USED: usize>(flat: &mut [u64], stride: usize, j: usize) {
     kernel!(2, USED, splat, flat, stride, j);
 }

@@ -197,10 +197,14 @@ Zen 5; it was left out.
   states are, not what is in them.
 - Stack: every operation runs as a whole, copying included, in a frame below its
   caller's, and what it needed is wiped once at its end: 4,096 bytes after
-  permutations of several states, 2,048 after those of one, 1,024 and 256 after
-  copying only. The deepest kernel, AVX-512 ×8, has a frame of 1.2 kB, and of 1.8 kB
-  in a build without LTO; the functions above it have up to about 450 bytes. That does
-  not grow with the number of states: arrays that do are passed by reference, and are
+  permutations of several states, 2,048 after those of one, and after copying only
+  256 for one state and 1,024 for several, but 2,048 for more than three in a build
+  for processors with AVX2. There the compiler keeps the addresses for each state in
+  the frame, for up to 25 states, and 1,024 was not enough in some builds until 26
+  December 2026: seven bytes of a seed stayed (`STACK_OF_COPYING_MORE` in
+  `src/permutation.rs`, with what it costs). The deepest kernel, AVX-512 ×8, has a frame of 1.2 kB, and of 1.8 kB
+  in a build without LTO; the functions above it have up to about 450 bytes. After
+  permutations that does not grow with the number of states: arrays that do are passed by reference, and are
   the caller's, but for one of at most eight slices (128 bytes) where words are
   squeezed word by word.
 - `tests/residue.rs` looks for what differs on the stack after the same operation on

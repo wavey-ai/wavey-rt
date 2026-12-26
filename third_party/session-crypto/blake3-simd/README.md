@@ -84,8 +84,32 @@ What a call does with its input:
 - `tests/trace.rs` runs the compiled code one instruction after the other with four secrets,
   AVX-512 included: 86 operations on Zen 5 and 58 on Zen 3 took the same way and the same addresses.
 - Stack: every function overwrites what it needed when it is done: 1 kB after a chain, after
-  `derive_two` and after a small piece for a `Hasher`, 2 to 18 kB after more. A build for size needs up to twice as much as one for
-  speed, and that is what is wiped.
+  `derive_two` and after a small piece for a `Hasher`, 2 to 18 kB after more. A build for size needs
+  up to twice as much as one for speed, and that is what is wiped.
+- The wipe has to begin where the kernel's part of the stack began. Until 26 December 2026 it did not
+  if the compiler made `hash`, `keyed_hash`, `derive`, `derive_two` or `finalize` a part of a caller
+  with a large frame, and the call was the last thing in it: the frame was given up first, and the
+  zeroes came as much too far up. With a table of 4 kB in the caller, 1 to 17 words of 64 bits that
+  depend on the key or the input stayed, with both compilers, in builds with fat LTO, and on AArch64
+  with thin LTO too. Now these functions are never made a part of a caller. In your own code
+  `secret_bytes::with_clean_stack` and `wipe_stack` take care of the same thing by themselves.
+- For the same reason kernels and wipes have to be functions of their own in the machine code. Until
+  26 December 2026 they were not in every build: Rust 1.92 loses `#[inline(never)]` on a function that
+  also has `#[target_feature]`, and with `-C target-cpu=x86-64-v3`, `x86-64-v4` or `native` it put wipes into
+  their callers, and in one codegen unit the kernel of `derive_two` too. Then 3 to 23 words of 64 bits
+  that depend on the key or the input stayed on the stack after a hash of up to 130 bytes, and 40
+  after `derive_two` (these counted when the wipes were repaired and the kernel was not). Now the
+  attribute is on functions without features, which call the others: see "Frames" in
+  `src/kernels/mod.rs`. The compiler of this repository, the nightly of 23 December 2026,
+  does not have this fault.
+- What both changes cost: a call of a kernel and one of a wipe are a jump longer each where the
+  program is built for any x86-64, and there is always a call of the function itself. That is up to 5
+  cycles (Zen 5, EPYC 9845, 26 December 2026, core cycles, medians of 40 runs in four layouts of the
+  program). With the nightly, `keyed_hash` of 47 bytes took 250.6 [249.7, 252.0] before and 254.4
+  [253.1, 259.0] after, of 59 bytes 250.9 and 255.4, `derive` from 32 bytes 248.6 and 251.5,
+  `derive_two` 267.1 and 268.3. With Rust 1.92 and `target-cpu=native` it was 262.8 and 265.6, 260.8
+  and 265.1, 259.5 and 261.4, 270.6 and 271.9. A `Hasher` that is made, fed 47 bytes and asked once
+  took the same: 293.4 and 293.8. Longer inputs were not measured with the second change.
 - Registers: every kernel ends with zeroes in all registers that it need not restore, `x18` of
   AArch64 Linux included. The C library's `memcpy` leaves data in the vector registers from 16 on
   where there is AVX-512; so the functions that use it end with `secret_bytes::wipe_registers`.
@@ -96,6 +120,12 @@ What a call does with its input:
   that is a secret, when it has just been made and when it has been dropped. It finds nothing in release
   builds with thin LTO, without LTO, with `opt-level` `s` and `z`, and for the machine's own processor
   with thin and with fat LTO, on Zen 3 and Zen 5; nor under qemu for AArch64 in the first four.
+  `tests/residue_in_callers.rs` does the first of that for every function at the end of a caller with a
+  table of 16 kB. On 26 December 2026 both found nothing in 80 builds for x86-64, run on Zen 5: Rust
+  1.92 and the nightly, `x86-64`, `x86-64-v3`, `x86-64-v4` and `native`, and for each ten combinations
+  of thin, fat and no LTO, 1 and 16 codegen units and `opt-level` 2, 3, `s` and `z`; nor in 36 for
+  AArch64 under qemu: the same compilers, `generic`, `neoverse-n1` and `apple-m1`, and six
+  combinations of the same kind.
   It says nothing about other compilers or profiles: run it with yours.
 - An unoptimised build leaves secrets on the stack. A program that has debug builds with keys that
   matter needs this in its `Cargo.toml`:

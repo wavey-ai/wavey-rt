@@ -18,7 +18,7 @@ macro_rules! columns {
         /// # Safety
         ///
         /// The processor has the instructions of the kernel.
-        #[inline(never)]
+        #[inline]
         $(#[$features])*
         pub(in crate::kernels) unsafe fn $name(lanes: &Lanes, out: &mut [Cv]) {
             use crate::kernels::columns::$rounds;
