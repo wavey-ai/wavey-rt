@@ -135,6 +135,18 @@ impl Engine {
     /// ms, 1.4 to 1.5; +1.4%, 0.7 to 2.6). In a caller's poll the price is higher
     /// with 1,024 sessions: +7.4% (2.2 to 12.0) for a p99 4.0 ms earlier (3.9 to
     /// 4.4), 24 and 10 of 24 runs of steady audio.
+    ///
+    /// All this was measured while a portion was an eighth of the sessions however
+    /// many there are. It is 64 reports at most now, which changes nothing with
+    /// 512 sessions. What the limit does with more, another 12 pairs of runs, on
+    /// epoll and on a ring: with 1,024 sessions of steady audio 9 and 7 runs had
+    /// such a p99 without it, 1 and none with it (0.32 and 0.35 ms earlier; thread
+    /// time +2.5%, 1.2 to 4.3, and +3.5%, 0.9 to 5.6); if they send back 3 and 3, 1
+    /// and none (0.22 and 0.19 ms; +2.9% and +1.0%). 2,048 sessions of audio are
+    /// about all that one thread can do: every run had one without it, 6 and 4 with
+    /// it (0.76 and 0.59 ms; +4.3%, 3.3 to 5.0, and +4.0%, 1.4 to 5.6). Packets at
+    /// random times: no difference. Fan-out to 1,024 viewers: none. An engine with
+    /// 3,072 sessions of audio cannot keep up either way.
     pub fn set_arrivals_among_reports(&mut self, on: Option<bool>) {
         self.portions = on;
         self.left &= self.among_reports();
