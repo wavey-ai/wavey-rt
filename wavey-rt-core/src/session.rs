@@ -1124,7 +1124,7 @@ pub struct Session {
     tail_deadline_us: u64,
     /// Decaying observed reorder delay (µs) for non-retransmitted out-of-order
     /// arrivals (avoids spurious NAKs on jittery paths while staying 0 on clean
-    /// ordered paths). Of the last packets of a frame too that were only slow.
+    /// ordered paths).
     observed_reorder_us: u64,
     /// Earliest time the oldest sent packet can age out of the ring without
     /// an acknowledgement; see `reclaim_send_by_age`.
@@ -1166,13 +1166,6 @@ pub struct Session {
     /// Peak reorder delay (µs) observed during the current 1-second window so
     /// active jitter never decays prematurely while clean spells still decay to 0.
     recent_reorder_max_us: u64,
-    /// The same two without the slow ones: how much later than a packet sent
-    /// after them others came. So long the first request for a packet waits.
-    overtaken_us: u64,
-    recent_overtaken_max_us: u64,
-    /// The last frame tail taken for lost: the newest packet that came before
-    /// it or of it, and its end.
-    slow_tail: (u32, u32),
     last_reorder_decay_us: u64,
     /// Sender-to-receiver RTT synchronization via 16-byte `PathProbe` packets.
     last_rtt_sync_us: u64,
@@ -1387,9 +1380,6 @@ impl Session {
             pending_fec_losses: VecDeque::new(),
             observed_reorder_us: 0,
             recent_reorder_max_us: 0,
-            overtaken_us: 0,
-            recent_overtaken_max_us: 0,
-            slow_tail: (0, 0),
             last_reorder_decay_us: 0,
             ctrl_queue: VecDeque::new(),
             ctrl_spare: Vec::new(),
@@ -3481,16 +3471,15 @@ impl Session {
         now_us: u64,
         detected_us: u64,
         undo_confirmed_loss: bool,
-        overtaken: bool,
     ) {
         let reord = now_us.saturating_sub(detected_us);
         if reord < 80_000 {
             let clamped = reord.min(28_000);
-            self.recent_reorder_max_us = self.recent_reorder_max_us.max(clamped);
-            self.observed_reorder_us = self.observed_reorder_us.max(clamped);
-            if overtaken {
-                self.recent_overtaken_max_us = self.recent_overtaken_max_us.max(clamped);
-                self.overtaken_us = self.overtaken_us.max(clamped);
+            if clamped > self.recent_reorder_max_us {
+                self.recent_reorder_max_us = clamped;
+            }
+            if clamped > self.observed_reorder_us {
+                self.observed_reorder_us = clamped;
             }
         }
         if undo_confirmed_loss {
@@ -3645,7 +3634,7 @@ impl Session {
             if let Some(c) = self.credits.get(idx) {
                 if !retransmitted && !fec_recovered && c.seq == seq {
                     self.credits.remove(idx);
-                    self.note_reordered_original(now_us, c.detected_us, c.confirmed, true);
+                    self.note_reordered_original(now_us, c.detected_us, c.confirmed);
                 } else {
                     old_credit = true;
                 }
@@ -3757,19 +3746,11 @@ impl Session {
                             self.note_measured_rtt(s, false);
                         }
                     } else {
-                        // Late, NOT a loss! Reordered only if a packet sent
-                        // after it came before it. The rest of a frame that was
-                        // given up too soon comes in order, on a slow link.
-                        let (newest, end) = self.slow_tail;
-                        let slow = self.rcv_highest == end && seq_lt(newest, seq);
-                        if slow {
-                            self.slow_tail.0 = seq;
-                        }
+                        // Reordered original arrival, NOT a loss!
                         self.note_reordered_original(
                             now_us,
                             h.detected_us,
                             h.naks_sent > 0 && !h.is_outage,
-                            !slow,
                         );
                     }
                 }
@@ -3781,17 +3762,11 @@ impl Session {
         if self.observed_reorder_us > 0
             && now_us.saturating_sub(self.last_reorder_decay_us) >= 1_000_000
         {
-            for (seen, recent) in [
-                (
-                    &mut self.observed_reorder_us,
-                    &mut self.recent_reorder_max_us,
-                ),
-                (&mut self.overtaken_us, &mut self.recent_overtaken_max_us),
-            ] {
-                *seen = (*seen * 3 / 4).max(std::mem::take(recent));
-                if *seen < 200 {
-                    *seen = 0;
-                }
+            self.observed_reorder_us =
+                ((self.observed_reorder_us * 3) / 4).max(self.recent_reorder_max_us);
+            self.recent_reorder_max_us = 0;
+            if self.observed_reorder_us < 200 {
+                self.observed_reorder_us = 0;
             }
             self.last_reorder_decay_us = now_us;
         }
@@ -3838,22 +3813,10 @@ impl Session {
 
     #[inline]
     fn reorder_wait_us(&self) -> u64 {
-        self.late_wait_us(self.observed_reorder_us)
-    }
-
-    /// How long the first request for a packet waits.
-    #[inline]
-    fn overtaken_wait_us(&self) -> u64 {
-        self.late_wait_us(self.overtaken_us)
-    }
-
-    /// How long to wait for a packet where packets came `seen_us` late.
-    #[inline]
-    fn late_wait_us(&self, seen_us: u64) -> u64 {
-        if seen_us > 0 {
+        if self.observed_reorder_us > 0 {
             let max_wait = (self.cfg.latency_us / 4).min(28_000);
             let rtt_jit = (self.rtt.rttvar_us() as u64).saturating_mul(3).min(20_000);
-            ((seen_us * 5) / 4 + 1_000)
+            ((self.observed_reorder_us * 5) / 4 + 1_000)
                 .max(rtt_jit)
                 .min(max_wait)
         } else {
@@ -3891,7 +3854,7 @@ impl Session {
         // jitter paths), hold the first NAK by 1.5x observed reorder delay.
         let proactive_active = self.last_proactive_repair_us > 0
             && now_us.saturating_sub(self.last_proactive_repair_us) < 100_000;
-        let reorder_wait = self.overtaken_wait_us();
+        let reorder_wait = self.reorder_wait_us();
         let fec_wait = if proactive_active {
             let srtt = self.rtt.srtt_us() as u64;
             let rttvar = self.rtt.rttvar_us() as u64;
@@ -4443,7 +4406,6 @@ impl Session {
                         self.stats.tail_naks_triggered += u64::from(count);
                     }
                     self.record_loss_gap(now_us, first_miss, count, ref_ts);
-                    self.slow_tail = (self.rcv_highest, self.expected_tail_seq);
                     self.rcv_highest = self.expected_tail_seq;
                 }
             }
@@ -4531,7 +4493,7 @@ impl Session {
         }
         let iv = self.renak_interval_us();
         let min_rtt = self.rtt.min_rtt_us() as i64;
-        let rw = self.overtaken_wait_us();
+        let rw = self.reorder_wait_us();
         if !self.holes_due_dirty
             && self.holes_due_iv == iv
             && self.holes_due_min_rtt == min_rtt
@@ -4602,7 +4564,7 @@ impl Session {
             let min_rtt = self.rtt.min_rtt_us() as i64;
             let tight_copy = self.cfg.latency_us <= srtt * 3 + 10_000;
             let copy_gap = (srtt / 20).clamp(1_000, 5_000).min((srtt / 2).max(200));
-            let keys = self.due_keys(iv, min_rtt, self.overtaken_wait_us());
+            let keys = self.due_keys(iv, min_rtt, self.reorder_wait_us());
 
             // Pack up to 4 Feedback datagrams if > MAX_FEEDBACK_NAKS (64) isolated
             // holes are simultaneously due (e.g. 324 Mbit/s 4K @ 1-5% loss!), and
@@ -5004,7 +4966,7 @@ impl Session {
             if self.has_holes() {
                 let iv = self.renak_interval_us();
                 let min_rtt = self.rtt.min_rtt_us() as i64;
-                let rw = self.overtaken_wait_us();
+                let rw = self.reorder_wait_us();
                 if !self.holes_due_dirty
                     && self.holes_due_iv == iv
                     && self.holes_due_min_rtt == min_rtt
