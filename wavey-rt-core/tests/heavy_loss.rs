@@ -169,6 +169,9 @@ fn nor_does_a_stream_that_is_faster() {
 /// Packets that overtake each other by up to 20 ms: most of a frame still
 /// comes in behind its first repairs. Waiting for its end then costs more
 /// frames than it saves (107 late of 576, and 85 with `Spread`).
+/// (How many are late in 24 streams is chance: from 70 to 87 with `FrameEnd`
+/// for a tenth of a percent more repairs. In 480 streams it was 1,597, and
+/// 1,753 with `Spread`.)
 #[test]
 fn frame_end_makes_no_more_frames_late_where_packets_overtake_each_other_widely() {
     let late = |timing| {
@@ -188,7 +191,7 @@ fn frame_end_makes_no_more_frames_late_where_packets_overtake_each_other_widely(
                         let mut late = 0;
                         loop {
                             let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if seed >= 124 {
+                            if seed >= 220 {
                                 return late;
                             }
                             late += simulate(&case, seed).frames_bad;

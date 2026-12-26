@@ -128,7 +128,7 @@ fn spread_is_the_default() {
 }
 
 #[test]
-fn the_repairs_leave_behind_the_frame_and_are_as_many() {
+fn the_repairs_leave_behind_the_frame_and_are_about_as_many() {
     for (bytes, loss_ppm) in [2, 3, 10, 16, 31, 36, 60, 150]
         .into_iter()
         .flat_map(|b| [(b, 100_000), (b, 10_000)])
@@ -178,10 +178,19 @@ fn the_repairs_leave_behind_the_frame_and_are_as_many() {
         if packets > 64 {
             assert!((held..2 * held).contains(&nearest), "{packets}: {nearest}");
         }
+        // A receiver whose sender spreads the repairs would have reported
+        // less, so the same report calls for a few less. (How many leave at
+        // the same loss: `bursts_do_not_call_for_more_repairs_than_with_spread`.
+        // The two round differently, which counts most in short frames.)
         let [spread, frame_end] = count;
         assert!(frame_end <= spread + 1, "{packets} packets: {count:?}");
+        let (least, of) = match packets {
+            ..8 => (19, 20),
+            8..16 => (16, 20),
+            _ => (18, 20),
+        };
         assert!(
-            frame_end * 20 >= spread * 19,
+            frame_end * of >= spread * least,
             "{packets} packets: {count:?}"
         );
     }
@@ -299,7 +308,7 @@ fn windows(out: &[Vec<u8>]) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Behind a frame of up to 512 packets a repair also covers the frame before,
+/// Behind a frame of up to 200 packets a repair also covers the frame before,
 /// up to 96 packets, unless the receiver has acknowledged that one. `fec_window` is 48.
 #[test]
 fn a_repair_behind_a_frame_covers_the_frame_before() {
@@ -311,6 +320,7 @@ fn a_repair_behind_a_frame_covers_the_frame_before() {
         (48, 96),
         (60, 96),
         (200, 96),
+        (201, 48),
         (600, 48),
     ] {
         for timing in [Spread, FrameEnd] {
@@ -713,6 +723,81 @@ fn total(timing: [RepairTiming; 2], rtt_ms: u64, burst_len: f64) -> [u64; 4] {
         }
     }
     sum
+}
+
+/// A receiver whose sender keeps the repairs back sees every loss at its full
+/// length and reports more. That calls for no more repairs: on a link that is
+/// nearly full they would be lost too.
+#[test]
+fn bursts_do_not_call_for_more_repairs_than_with_spread() {
+    let [spread, frame_end] = [Spread, FrameEnd].map(|t| total([t; 2], 40, 4.0));
+    println!("{spread:?} {frame_end:?}");
+    assert!(frame_end[1] <= spread[1], "{spread:?} {frame_end:?}");
+    assert!(frame_end[1] * 10 >= spread[1] * 9, "{spread:?} {frame_end:?}");
+    assert!(frame_end[0] < spread[0], "{spread:?} {frame_end:?}");
+}
+
+/// A frame that is lost whole shows when the next one begins. With a short
+/// budget its time is nearly over then.
+#[test]
+fn a_frame_lost_whole_is_asked_for_at_once_if_time_is_short() {
+    for (latency_us, after) in [(150_000, 0), (400_000, 1_000)] {
+        let new = || session_for(DeliveryMode::Immediate, latency_us, FrameEnd);
+        let (mut tx, mut rx) = (new(), new());
+        report_loss(&mut tx, 100_000);
+        for id in 0..3 {
+            let now = 41_667 * u64::from(id);
+            let out = frame(&mut tx, now, id, 16);
+            for mut d in out {
+                // The next frame and its repairs come all together.
+                if id != 1 {
+                    assert!(rx.on_datagram(now + 45_000, &mut d));
+                }
+            }
+        }
+        let now = 2 * 41_667 + 45_000;
+        let asked = asked(&mut rx, now, now + 30_000);
+        let first = asked.first().map(|(at, r)| (at - now, *r));
+        assert_eq!(first, Some((after, (13, 25))), "budget {latency_us}");
+    }
+}
+
+/// The receiver of a short frame lost whole can get no answer in time: only
+/// the repairs of the next frame help, and one burst must not take them all.
+#[test]
+fn repairs_that_are_the_last_help_leave_as_with_spread() {
+    let second = |timing, latency_us, packets: usize, acknowledged| {
+        let mut tx = session_for(DeliveryMode::Immediate, latency_us, timing);
+        report_loss(&mut tx, 300_000);
+        let bytes = packets * 1_316 / PAYLOAD;
+        frame(&mut tx, 0, 0, bytes);
+        if acknowledged {
+            feed(&mut tx, packets as u32, 300_000, 2, 41_000);
+        }
+        let out = frame(&mut tx, 41_667, 1, bytes);
+        assert_eq!(out.iter().filter(|d| !is_repair(d)).count(), packets);
+        out.iter().map(|d| is_repair(d)).collect::<Vec<_>>()
+    };
+    let behind = |kinds: &[bool]| kinds.is_sorted();
+    for packets in [6, 10, 15] {
+        // An answer would come after 132 ms, and none is sent after 85.
+        let kinds = [Spread, FrameEnd].map(|t| second(t, 60_000, packets, false));
+        let [spread, frame_end] = kinds.each_ref().map(|k| {
+            // The repairs in front of the last packet, and all.
+            let last = k.iter().rposition(|r| !r).unwrap();
+            let repairs = |k: &[bool]| k.iter().filter(|r| **r).count();
+            (repairs(&k[..last]), repairs(k))
+        });
+        // (What the frame before left over can move one.)
+        assert!(frame_end.0 >= 1 && frame_end.0 + 1 >= spread.0, "{kinds:?}");
+        assert!(frame_end.1.abs_diff(spread.1) <= 1, "{kinds:?}");
+        // The frame before is there, over, or can be asked for.
+        assert!(behind(&second(FrameEnd, 60_000, packets, true)));
+        assert!(behind(&second(FrameEnd, 40_000, packets, false)));
+        assert!(behind(&second(FrameEnd, 200_000, packets, false)));
+    }
+    // Longer ones lose less with all repairs behind them.
+    assert!(behind(&second(FrameEnd, 60_000, 16, false)));
 }
 
 /// Every mix of ends works, and `FrameEnd` at the sender is what counts.

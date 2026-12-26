@@ -39,10 +39,13 @@ const FRAME_WAIT_US: u64 = 25_000;
 /// `fec_window`, and that is 32 or more in every preset.
 const TWO_FRAMES: u16 = 96;
 /// Repairs of a longer frame cover no more than `fec_window`. Such a frame has
-/// many repairs, and one over twice the packets takes a receiver more than
-/// twice the work: at 25% loss and 400 Mbit/s so much that the limits on what
-/// a peer may cost ([`SessionLimits`](super::SessionLimits)) made frames late.
-const LONG_FRAME: u16 = 512;
+/// many repairs, and a wider one takes the sender more work. Measured with 5%
+/// loss and 8% in bursts of 4 (EPYC 9845, 26 December 2026): with 96 packets a
+/// repair the server needed as much as with `Spread` at 200 packets a frame
+/// and 4% more at 330, with 64 packets a repair 1 to 4% less than `Spread` at
+/// 330. (Of still longer frames the receiver has more work than
+/// [`SessionLimits`](super::SessionLimits) allows a peer to cause.)
+const LONG_FRAME: u16 = 200;
 /// From so many packets a frame on `Spread` puts repairs between them often
 /// enough to change what the receiver reports ([`Session::repair_rate_ppm`]).
 const MIXED_FRAME: u16 = 8;
@@ -74,7 +77,7 @@ pub enum RepairTiming {
     /// far as the receiver has not acknowledged it: up to twice
     /// [`fec_window`](super::SessionConfig::fec_window), and no more than 96
     /// packets if `fec_window` is smaller. (The repairs of a frame of more than
-    /// 512 packets cover `fec_window`.) Of a frame of more than two thirds of
+    /// 200 packets cover `fec_window`.) Of a frame of more than two thirds of
     /// what a repair covers, only the last quarter keeps its repairs back, or the last half
     /// from 25 repairs per 100 packets on; up to there they leave as with
     /// `Spread`. With playout-time delivery frames of more than two thirds of
