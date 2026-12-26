@@ -1307,6 +1307,26 @@ pub enum UdpGro {
     #[default]
     Auto,
     /// From the start: set, and waited for, when the engine is bound.
+    ///
+    /// An engine on io_uring ([`IoBackend::Uring`]) that is registered with
+    /// its caller's poll takes trains only with this (before Linux 7.1 not
+    /// even so), and it is not always cheaper there:
+    ///
+    /// * Frames of 8 datagrams for 1 to 64 sessions cost 5 to 8% less of the
+    ///   machine's cycles than without trains.
+    /// * When 512 sessions get such frames at the same instant from a sender
+    ///   on the same machine, they cost 12% more (+10 to +14%), and the median
+    ///   datagram comes 0.9 ms later: the engine keeps up with the sender, so
+    ///   it sleeps and is woken nine times as often. An engine on epoll does
+    ///   the same.
+    ///
+    /// Such an engine stops reading only when it has taken everything that
+    /// the ring's buffers (512 KiB) held, since reports of failed sends can be
+    /// among it. The limit of one [`Engine::service`] call, 2,048 datagrams,
+    /// can thus be passed: by a few hundred full datagrams, but by tens of
+    /// thousands if a peer sends trains of tiny ones (84,000 of one byte took
+    /// 1.1 to 1.4 ms, no longer than the longest calls without trains, with
+    /// 2,304 datagrams).
     On,
 }
 
@@ -1336,7 +1356,8 @@ pub struct EngineConfig {
     /// datagrams of one sender that a GSO send or the network card's receive
     /// path put together cross into the engine in one copy and are taken
     /// apart here. Every datagram is then handled as if it had come alone,
-    /// and the limits on what one pass reads still count datagrams. Ignored
+    /// and the limits on what one pass reads still count datagrams (except
+    /// with [`UdpGro::On`] on io_uring in a caller's poll, see there). Ignored
     /// where the kernel lacks it. See [`UdpGro`].
     ///
     /// In a [`ShardGroup`] one shard that turns it on turns it on for all.

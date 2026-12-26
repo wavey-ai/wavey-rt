@@ -664,13 +664,15 @@ impl RingIo {
 /// has none (before Linux 7.1) each datagram would take one of 64 KiB.
 ///
 /// Only when the engine was told to ([`UdpGro::On`]). [`UdpGro::Auto`] stays
-/// without: with frames of 8 datagrams for 1 to 512 sessions trains saved 4
-/// to 9% of the machine's cycles, but where 512 sessions got theirs at the
-/// same instant from a sender on the same machine, the engine slept and was
-/// woken eight times as often (it kept up), which cost 5 to 23% more and,
-/// the sender paying for the wakes, brought the median datagram 1 ms later.
-/// Between two machines such a burst cost the same (-6 to +1%) and its last
-/// datagrams came 5 ms sooner.
+/// without: with frames of 8 datagrams for 1 to 64 sessions trains save 5 to
+/// 8% of the machine's cycles, but where 512 sessions get theirs at the same
+/// instant from a sender on the same machine, the engine sleeps and is woken
+/// nine times as often (it keeps up). That costs 12% more (+10 to +14, 52 runs
+/// a side) and, the sender paying for the wakes, brings the median datagram
+/// 0.9 ms later. With the frames spread over the frame time trains saved 5 to
+/// 7% there too, and between two machines the burst cost the same (-6 to +1%)
+/// and its last datagrams came 5 ms sooner (both with a variant that turned
+/// trains on by itself).
 fn receive(ring: &mut Ring, id: SockId, sock: &UdpSocket, trains: bool) -> io::Result<bool> {
     if trains {
         ring.make_train_buffers();
