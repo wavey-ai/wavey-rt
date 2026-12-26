@@ -70,7 +70,8 @@ What became worse:
 - **The `Engine` that sends each packet back has a later tail on epoll.** A second set of builds and runs
   confirmed it: about 15 µs later at p99 (129 → 145 µs) and 36 µs at p99.9. About half of the 15 µs is the
   price of keeping one kernel timer instead of setting it anew, which also saves most of the CPU time. The
-  cause of the rest is not known.
+  cause of the rest is not known. `Engine::set_arrivals_among_reports` (last but one in the list above) brings the
+  p99 41 µs and the p99.9 102 µs forward here, for 3.8% more CPU time; with so few sessions it is an option.
 - An `Engine` on epoll that receives with 5% loss and delivers at once took 6 to 8% more CPU time. It shortened
   its thread's timer slack for packets that only waited behind a missing one. That is fixed (`6be64b9`):
   15.6% less CPU time than before the fix (12.8 to 16.6, 28 pairs of runs), at the same p50 and p99. With no
