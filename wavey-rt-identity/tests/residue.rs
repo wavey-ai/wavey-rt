@@ -77,6 +77,8 @@ fn the_identity_key() {
             // six bytes and, after a gap, its first three make two words.
             let (first, last) = (&signature[..3], &signature[MLDSA65_SIG_LEN - 6..]);
             public.add(&[last, &[0; 2], first, &[0]].concat());
+            // There, linked as one program, it follows on seven zeros.
+            public.add(&[&[0; 7], &signature[..]].concat());
         }
     };
     check(

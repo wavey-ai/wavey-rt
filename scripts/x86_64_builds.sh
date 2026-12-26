@@ -26,7 +26,7 @@ export WAVEY_RT_RESIDUE_LONG=1
 # `lto = "off"` with more than one unit. The same goes for a profile
 # (`-Cprofile-use`) unless it is made as in `pgo.sh`, which looks at that build.
 #
-# On a Zen 3 `native` fails in `stack_moves.sh`: the AVX-512 open, which that CPU
+# On a Zen 3 `native` and `oldest-native` fail in `stack_moves.sh`: the AVX-512 open, which that CPU
 # cannot run, then has one move of 64 bytes of received ciphertext. That is no secret, and
 # costs time where it crosses a page.
 builds="
