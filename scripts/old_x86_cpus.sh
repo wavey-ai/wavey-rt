@@ -29,7 +29,6 @@ run() { # CPU, the kernels that must be there; the first must be selected
   [ "$got" = "$want" ] || { echo "expected $want" >> "$log"; return 1; }
   # Once for each kernel: a program that starts itself does not start in QEMU.
   for k in ${2//,/ }; do
-    [ "$k" != portable ] || continue
     WAVEY_RT_AEAD=$k "$qemu" -cpu "$1" "$residue" --nocapture > "$log" 2>&1 || return 1
     grep "^$k: [0-9]* calls" "$log" | sed 's/^/  /' || return 1
   done
@@ -37,13 +36,22 @@ run() { # CPU, the kernels that must be there; the first must be selected
 
 names=() ids=()
 start() { run "$@" > "$out/$1" & ids+=($!); names+=("$1"); }
-start Nehalem portable
-start Westmere,sse4.1=off portable
-start Westmere aesni
-start Haswell,avx=off aesni
-start Haswell aesni-avx,aesni
+# The kernels without AES instructions: SSSE3 alone, with PCLMULQDQ, with AVX2.
+soft_ssse3=bitsliced-ssse3,portable
+soft_ssse3_clmul=bitsliced-ssse3-pclmulqdq,$soft_ssse3
+soft_avx2=bitsliced-avx2-pclmulqdq,bitsliced-avx2,$soft_ssse3_clmul
+start qemu64 portable
+start core2duo $soft_ssse3
+start Nehalem $soft_ssse3
+start Westmere,aes=off $soft_ssse3_clmul
+start Westmere,sse4.1=off $soft_ssse3_clmul
+start Westmere aesni,$soft_ssse3_clmul
+start Haswell,avx=off aesni,$soft_ssse3_clmul
+start Haswell,aes=off $soft_avx2
+start Haswell,aes=off,pclmulqdq=off bitsliced-avx2,$soft_ssse3
+start Haswell aesni-avx,aesni,$soft_avx2
 # All that QEMU 11 can do, which is VAES without the wide VPCLMULQDQ.
-start max vaes-avx2,aesni-avx,aesni
+start max vaes-avx2,aesni-avx,aesni,$soft_avx2
 bad=0
 for i in "${!ids[@]}"; do
   name=${names[$i]}

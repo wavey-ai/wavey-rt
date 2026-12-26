@@ -4,7 +4,7 @@
 # with a profile of its own, not with the one of this workspace. Runs
 # `tests/residue.rs`, for every kernel this CPU has, `tests/handshake_residue.rs`, the
 # test of the signatures in `wavey-rt-identity` and `stack_moves.sh` in the builds below. x86-64, with `objdump`. Takes a few
-# minutes; only a CPU with AVX-512 has all five kernels.
+# minutes; only a CPU with AVX-512 has all ten kernels.
 #
 #   rustup toolchain install 1.92.0
 #   scripts/x86_64_builds.sh [name...]     all builds, or those that are named
@@ -26,7 +26,8 @@ export WAVEY_RT_RESIDUE_LONG=1
 # `lto = "off"` with more than one unit.
 #
 # On a Zen 3 `native` fails in `stack_moves.sh`: the AVX-512 open, which that CPU
-# cannot run, then has one move of 64 bytes of received ciphertext.
+# cannot run, then has one move of 64 bytes of received ciphertext. That is no secret, and
+# costs time where it crosses a page.
 builds="
 thin                $here
 thin-1-unit         $here    -                           CODEGEN_UNITS=1
