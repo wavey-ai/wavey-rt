@@ -3,7 +3,9 @@
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
-use wavey_rt_core::{FecMode, Priority, SessionConfig};
+use wavey_rt_core::{
+    crypto::AEAD_TAG_LEN, wire::MEDIA_HDR_LEN, FecMode, Priority, SessionConfig, DEFAULT_MTU_PAYLOAD,
+};
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::os::libc::lab as libc;
 use wavey_rt_mio::{
@@ -143,13 +145,15 @@ fn gso_opt_out_sends_plain_datagrams() {
 #[test]
 fn no_train_is_longer_than_the_engine_may_make_it() {
     // A frame of 30 full datagrams and a shorter one.
-    const FRAME: usize = 30 * 1316 + 200;
+    const FRAME: usize = 30 * DEFAULT_MTU_PAYLOAD + 200;
+    const FULL: u32 = (MEDIA_HDR_LEN + DEFAULT_MTU_PAYLOAD + AEAD_TAG_LEN) as u32;
     for io in [IoBackend::Epoll, IoBackend::Uring] {
         let mut cfg = EngineConfig::default();
         assert_eq!(cfg.max_train_bytes, 0, "off by default");
         cfg.io = io;
-        // Three datagrams and their headers, not four.
-        cfg.max_train_bytes = 5_000;
+        // Three full datagrams to the byte: not the last one of a frame too,
+        // which is shorter and could end their train.
+        cfg.max_train_bytes = 3 * FULL;
         let any: SocketAddr = ANY.parse().unwrap();
         if let Err(e) = Engine::open(any, &cfg) {
             assert_eq!((io, e.kind()), (IoBackend::Uring, ErrorKind::Unsupported));
@@ -172,13 +176,16 @@ fn no_train_is_longer_than_the_engine_may_make_it() {
             continue;
         }
         assert!(in_them <= 3 * short, "{io:?}: {in_them} in {short}");
-        assert!(in_them >= 4 * 30, "{io:?}: {in_them} in trains");
+        assert!(2 * in_them > 5 * short, "{io:?}: {in_them} in {short}: three fit");
+        // (The last one of a frame goes alone, and so does what the pacer lets
+        // go alone.)
+        assert!(in_them >= 4 * 20, "{io:?}: {in_them} in trains");
         // As long as the kernel takes them, which is a whole frame here.
         p.tx.set_max_train_bytes(0);
         let (long, in_them) = trains(&mut p);
         assert!(in_them > 10 * long, "{io:?}: {in_them} in {long}");
-        // Less than a full datagram and the last one: none at all.
-        p.tx.set_max_train_bytes(1_500);
+        // Less than any datagram: each goes alone.
+        p.tx.set_max_train_bytes(1);
         assert_eq!(trains(&mut p), (0, 0), "{io:?}");
     }
 }
