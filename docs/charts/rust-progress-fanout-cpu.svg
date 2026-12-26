@@ -2,7 +2,7 @@
 <style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif}.n{font-variant-numeric:tabular-nums}</style>
 <rect width="1040" height="662" rx="14" fill="#0b1322"/>
 <text x="32" y="44" fill="#f8fafc" font-size="22" font-weight="700">Rust now serves viewers with less CPU than Blood</text>
-<text x="32" y="70" fill="#94a3b8" font-size="14">CPU time of the server for one run, in seconds. Encrypted, over real networks between London, Frankfurt and Newark. Shorter is better.</text>
+<text x="32" y="70" fill="#94a3b8" font-size="14">CPU time of the server for one run, in seconds. Encrypted, over real networks between London, Frankfurt and Washington. Shorter is better.</text>
 <rect x="32" y="92" width="14" height="14" rx="3" fill="#64748b"/>
 <text x="53" y="104" fill="#e2e8f0" font-size="14">Rust, 23 December</text>
 <rect x="202.7" y="92" width="14" height="14" rx="3" fill="#0891b2"/>

@@ -34,7 +34,7 @@ On 23 December Blood served our workloads with less CPU than Rust did. We took t
 | against Blood with `io_uring` | **−20.4%** (−21.6 to −19.2) | **−20.6%** (−23.8 to −17.2) |
 | against Blood with its work-stealing pool | **−31.3%** (−32.4 to −30.2) | not run |
 
-*Processor time of the processes under test, mean change over the cases, 95% interval in brackets. Six Linodes in London, Frankfurt and Newark, 768 runs; [report, all runs and method](docs/real-world-tests/evidence/2026-12-26-rust-vs-blood/README.md). The programs are the lab's own ([`fanout_bench`](wavey-rt-mio/examples/fanout_bench.rs), [`wan_bench`](wavey-rt-mio/examples/wan_bench.rs) and the same in Blood 0.0.23), each built for the processor it ran on. The Rust ones wait with `epoll` and use the protocol core directly; the library's `Engine` and `Runtime` were not compared with Blood.*
+*Processor time of the processes under test, mean change over the cases, 95% interval in brackets. Six Linodes in London, Frankfurt and Washington, 768 runs; [report, all runs and method](docs/real-world-tests/evidence/2026-12-26-rust-vs-blood/README.md). The programs are the lab's own ([`fanout_bench`](wavey-rt-mio/examples/fanout_bench.rs), [`wan_bench`](wavey-rt-mio/examples/wan_bench.rs) and the same in Blood 0.0.23), each built for the processor it ran on. The Rust ones wait with `epoll` and use the protocol core directly; the library's `Engine` and `Runtime` were not compared with Blood.*
 
 Point to point, the slowest 1% of the frames come 56% sooner than Blood's (51 to 60) and 39% sooner than those of the Rust of 23 December (33 to 44). With 2,048 viewers the server's peak memory fell from 484 to 83 MB; Blood's was 479 MB.
 

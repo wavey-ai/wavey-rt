@@ -54,7 +54,7 @@ def main() -> None:
     say('<text x="32" y="44" fill="#f8fafc" font-size="22" font-weight="700">'
         'Rust now serves viewers with less CPU than Blood</text>')
     say('<text x="32" y="70" fill="#94a3b8" font-size="14">CPU time of the server for one run, in seconds. Encrypted, '
-        'over real networks between London, Frankfurt and Newark. Shorter is better.</text>')
+        'over real networks between London, Frankfurt and Washington. Shorter is better.</text>')
     lx = 32
     for _, name, colour in ENGINES:
         say(f'<rect x="{lx}" y="92" width="14" height="14" rx="3" fill="{colour}"/>')
