@@ -68,7 +68,7 @@ const MANY_REPEATS: u32 = 8;
 /// Repeats that receivers asked for within a round trip or so.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Repeats {
-    /// When the first of them was asked for, and how many it were since.
+    /// When the first of them was asked for, and how many there have been.
     from_us: u64,
     n: u32,
 }
@@ -122,9 +122,10 @@ impl Doubt {
 
     /// A report echoes packet `echo` and states a loss that `was` another.
     ///
-    /// Receivers take each window of 128 packets or more into their average:
-    /// with a quarter of the loss of a window or less, and more than an eighth
-    /// of what is gone from the average, the window had little.
+    /// Receivers count losses in windows of 128 packets or more, and a window
+    /// with less loss than the average moves it an eighth of the way. An average
+    /// that sinks as far as this took in a window with less than an eighth of
+    /// its loss.
     #[inline]
     pub(super) fn note_report(&mut self, echo: u32, was_ppm: u32, ppm: u32) {
         if ppm < NO_LOSS_PPM {
