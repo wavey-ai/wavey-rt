@@ -128,6 +128,19 @@ Measured with 24 frames a second, a latency budget of 200 ms and both ends with 
 Without loss one frame of 330 packets was late with `FrameEnd` and none with `Spread`. At round trips of 13 and 90 ms, and for the late frames also behind a link with room for the stream and 90% more, the picture is the same. (Behind such a link the typical frame comes later, see below.) The number of packets was the same within 3%.
 On links that the stream and its repairs nearly fill `FrameEnd` helps most, as fewer packets have to be sent again: with 4 viewers, 40-packet frames and 10% loss in bursts of 4, 21% of the frames were late at 80 Mbit/s and 1.6% with `FrameEnd`; at 72 Mbit/s 76% and 43%.
 With frames of 8 packets a queue that did not drain made more than 40% of the frames late in 6 of 42 runs, and in 2 with `Spread` (16 Mbit/s for 4 viewers, 10% loss in bursts of 4). That was most likely chance: simulated, it happened in 46 of 600 runs, and in 368 with `Spread`.
+Simulated in 15,680 cases (26 December 2026): 24 frames a second of 2 to 330 packets, with and without keyframes six times as long, round trips of 5 to 200 ms, budgets of 60 to 400 ms, 0 to 20% loss, single and in bursts of 4, and links without a limit, with room for what `Spread` sends and 90% or 15% more, and a tenth too narrow. A case counts as different from 3.3 standard errors and 1 frame in 2,000 (1 extra packet per 100) on. `FrameEnd` at both ends against `Spread` at both:
+
+| | Better | Equal | Worse | Of all, `Spread` → `FrameEnd` | Without a limit |
+|---|---|---|---|---|---|
+| Late | 7,044 | 8,490 | 146 | 41.9 → 37.3% | 7.5 → 5.2% |
+| Lost or later than the budget | 3,246 | 12,185 | 249 | 33.6 → 30.0% | 7.4 → 6.8% |
+| Lost for good | 3,825 | 11,430 | 425 | 13.8 → 9.4% | 0.8 → 0.6% |
+| Extra packets | 4,630 | 9,579 | 1,471 | 71.4 → 61.1% | 38.9 → 39.2% |
+
+While a repair covered no more than one frame before its own, more were lost for good than with `Spread` in 561 cases, not 425. The rest is the same: against that 196 cases lose less for good and 20 lose more, 13 of these on links that are too narrow for either.
+Most cases in which more are lost for good have keyframes and a link with little room or a short queue. The largest differences are at 20% single losses with 15% room. There `FrameEnd` sends up to 8% more repairs (40 packets a frame), and what `Spread` sends just fits: at a round trip of 13 ms and a budget of 60 ms 3,335 of 4,032 frames were late, and 1,006.
+If only the sender has the setting, as many frames are saved, and on links with a limit the old receiver costs 1 packet more per 100, asked for before the repairs are there. If only the receiver has it nothing is lost, and little is gained but for budgets near the round trip: at 45 ms and a round trip of 40 half as many frames are lost for good, 7,206 instead of 15,320 of 1,728,030.
+
 `Spread` stays the default. In two cases `FrameEnd` is worse (same day and processor):
 
 - A server that limits its rate on its own card, with a `tbf` whose burst is smaller than a frame and its repairs. The kernel cuts a train of packets (GSO) that is longer than the burst into single packets, and lets shorter ones pass whole. The trains of `Spread` are shorter, as its repairs leave between the packets. The length of the trains is up to the program that sends, and shorter ones cure this for the viewers. `fanout_bench server-mio --max-train 18000` limits them to 18,000 bytes. With a burst of 20 kB, 4 viewers, 5% loss and a round trip of 40 ms (7 to 10 runs of 3 seconds a side, medians in ms of CPU time):
