@@ -638,6 +638,22 @@ impl MeshRelay {
         Ok(moved)
     }
 
+    /// Ends the relay's I/O, on the thread that has driven it: nothing is
+    /// received or forwarded any more, and [`step`](Self::step) fails from
+    /// here on. The counters stay readable.
+    ///
+    /// For a relay that is to be dropped on another thread. Dropped there
+    /// without this call, it leaves some 1.4 MB of address space mapped for
+    /// good on the io_uring backend, and its port is free only a little later
+    /// (see [`Engine::shutdown`]).
+    ///
+    /// Fails on another thread than the relay's own (io_uring backend); the
+    /// relay is then as it was.
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        self.rx_engine.shutdown()?;
+        self.tx_engine.shutdown()
+    }
+
     /// Forwards the next run of units by copying each into the downstream
     /// session (none or one downstream: nothing to share).
     fn forward_copied(&mut self, ts: Instant, moved: &mut usize) -> usize {

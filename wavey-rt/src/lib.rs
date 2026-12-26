@@ -1315,12 +1315,14 @@ struct Shard {
 /// ([`Shard::wait`], the only place that blocks). These two calls are all
 /// there is to the loop: an engine with its own wait (io_uring) replaces
 /// `service` in `turn` and the poll in `wait`. What the thread owned is for
-/// the thread that joins it to drop.
+/// the thread that joins it to drop, once the engine's I/O has ended here: a
+/// ring can be closed in order only by its own thread.
 fn shard_loop(mut shard: Shard) -> Shard {
     while !shard.shared.stop.load(Ordering::Acquire) {
         let timeout = shard.turn();
         shard.wait(timeout);
     }
+    let _ = shard.engine.shutdown();
     shard
 }
 

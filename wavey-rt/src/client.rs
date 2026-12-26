@@ -675,7 +675,10 @@ impl Sender {
         self.gate.wakes()
     }
 
-    /// Stops the background I/O thread and releases the UDP socket.
+    /// Stops the background I/O thread and releases the UDP socket, as
+    /// dropping the sender does. Neither waits for frames that are still
+    /// queued, nor for repairs: what was sent in the last moments may never
+    /// arrive.
     pub fn close(mut self) {
         self.shutdown_inner();
     }
@@ -814,6 +817,9 @@ impl SenderIo {
             }
         }
         self.publish();
+        // For the thread that joins this one and drops the rest: a ring can
+        // be closed in order only by its own thread.
+        let _ = self.engine.shutdown();
         self
     }
 
@@ -1645,9 +1651,14 @@ fn listener_loop(
 
         // Statistics: when a reader asked, and every 20 ms while readers
         // have been around lately. Nothing is published for nobody.
-        let stats_now = shared.now_us();
+        //
+        // The request first, the clock after it: figures have to be younger
+        // than every request they answer (`stats_now` waits for such). The
+        // other way round, a request made in between was taken off and
+        // answered with an older time, and nobody asked again.
         let asked = shared.stats_wanted.load(Ordering::Relaxed)
             && shared.stats_wanted.swap(false, Ordering::SeqCst);
+        let stats_now = shared.now_us();
         let due = stats_now.saturating_sub(shared.stats_at_us.load(Ordering::Relaxed))
             >= STATS_PERIOD.as_micros() as u64;
         let read_us = shared.stats_read_us.load(Ordering::Relaxed);

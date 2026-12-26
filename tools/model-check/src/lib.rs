@@ -1,6 +1,7 @@
 //! Exhaustive interleaving checks of the code that hands things to and from
 //! I/O threads without a lock: `wavey-rt-mio/src/{queue,jobs}.rs` and
-//! `wavey-rt/src/wake.rs`, as they are in the library (see `build.rs`).
+//! `wavey-rt/src/{wake,stats_cell}.rs`, as they are in the library (see
+//! `build.rs`).
 //! (`tools/async-check` has the mailboxes, the tasks and the budget.)
 //!
 //! ```text
@@ -71,6 +72,7 @@ mod sync {
         }
         atomic!(AtomicBool, bool, |a: &real::AtomicBool, o| a.fetch_or(false, o));
         atomic!(AtomicUsize, usize, |a: &real::AtomicUsize, o| a.fetch_add(0, o));
+        atomic!(AtomicU32, u32, |a: &real::AtomicU32, o| a.fetch_add(0, o));
         atomic!(AtomicU64, u64, |a: &real::AtomicU64, o| a.fetch_add(0, o));
     }
 
@@ -178,6 +180,23 @@ mod wake {
 }
 mod jobs {
     include!(concat!(env!("OUT_DIR"), "/jobs.rs"));
+}
+mod stats_cell {
+    include!(concat!(env!("OUT_DIR"), "/stats_cell.rs"));
+}
+
+/// Statistics of two words that belong together.
+mod figures {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct SessionStats(pub u64, pub u64);
+
+    pub fn pack(s: &SessionStats) -> [u64; 2] {
+        [s.0, s.1]
+    }
+
+    pub fn unpack(words: &[u64; 2]) -> SessionStats {
+        SessionStats(words[0], words[1])
+    }
 }
 
 use loom::sync::Arc;
@@ -426,4 +445,28 @@ fn two_io_threads_and_one_worker() {
 #[test]
 fn one_io_thread_and_two_workers() {
     pool(1, 2);
+}
+
+/// Statistics are read while they are published again and again: what a
+/// reader gets is one publication and not parts of two, and never an older
+/// one than it had before. (Three more after the first, because the third
+/// goes where the first was.)
+#[test]
+fn a_snapshot_is_whole_and_the_next_one_no_older() {
+    use figures::SessionStats;
+    let nth = |n| SessionStats(n, 10 * n);
+    up_to_preemptions(4, move || {
+        let cell = Arc::new(stats_cell::StatsCell::with(Some(nth(1))));
+        let writer = cell.clone();
+        let io = loom::thread::spawn(move || (2..=4).for_each(|n| writer.publish(&nth(n))));
+        let mut last = 1;
+        for _ in 0..2 {
+            let seen = cell.read().expect("there was one from the start");
+            assert_eq!(seen, nth(seen.0), "parts of two publications");
+            assert!(seen.0 >= last, "{} after {last}", seen.0);
+            last = seen.0;
+        }
+        io.join().unwrap();
+        assert_eq!(cell.read(), Some(nth(4)));
+    });
 }

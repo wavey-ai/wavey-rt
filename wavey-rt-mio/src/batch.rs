@@ -332,6 +332,12 @@ mod linux {
         /// Who does it. Kept to the end: a thread that exits holds up the
         /// others of its process for a moment.
         switcher: Option<Arc<GroSwitcher>>,
+        /// The duplicate of the socket that the switch needs, made ahead of
+        /// it by [`watch_gro`](Self::watch_gro): a descriptor for which the
+        /// kernel has to enlarge the process's table (the 65th, the 129th
+        /// and so on) takes it until every CPU has let go of the old one,
+        /// 6 to 22 ms on a busy machine with 56.
+        twin: Option<OwnedFd>,
         /// `enable_gro` or `watch_gro` succeeded once, the latter if `auto`.
         able: bool,
         auto: bool,
@@ -437,6 +443,7 @@ mod linux {
                 gro: false,
                 switching: None,
                 switcher: None,
+                twin: None,
                 able: false,
                 auto: false,
                 watching: false,
@@ -540,7 +547,8 @@ mod linux {
                 ROOM_MADE => {
                     let (order, switcher) = (Arc::clone(order), Arc::clone(switcher));
                     let room = lock(&order.room).take();
-                    let twin = socket.as_fd().try_clone_to_owned();
+                    let twin = self.twin.take();
+                    let twin = twin.map_or_else(|| socket.as_fd().try_clone_to_owned(), Ok);
                     let (Some(wide), Ok(twin)) = (room, twin) else {
                         // No memory or no descriptor: it stays as it is.
                         self.switching = None;
@@ -605,6 +613,9 @@ mod linux {
                     self.switcher = GroSwitcher::get();
                 }
                 self.able = self.switcher.is_some();
+                if self.able && self.twin.is_none() {
+                    self.twin = socket.as_fd().try_clone_to_owned().ok();
+                }
             }
             self.auto = true;
             self.watching = self.able;
