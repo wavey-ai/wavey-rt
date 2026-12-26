@@ -23,7 +23,9 @@
 //!
 //! Every answer equals what a full scan of the holes in key order gives, for
 //! any sequence of query times (checked against a scan model in the tests
-//! below), so NAK contents and timer wake-ups are unchanged.
+//! below), so NAK contents and timer wake-ups are unchanged. Only where more
+//! holes are due than one pass can ask for, it takes those that are due first
+//! and does not look at the rest: how many there are is the peer's choice.
 
 use super::MIN_RENAK_US;
 use std::cmp::Reverse;
@@ -370,16 +372,17 @@ impl HoleTab {
     }
 
     /// Takes every hole whose NAK is due at `now_us` and still useful, as
-    /// `(first sequence, index)` in sequence order. The caller NAKs a prefix
+    /// `(first sequence, index)` in sequence order; of more than `most` those
+    /// that have waited longest, and the rest stay due. The caller NAKs a prefix
     /// (see [`hole_mut`](Self::hole_mut), [`renaked`](Self::renaked)) and must
     /// hand the list back through [`finish_due`](Self::finish_due) before any
     /// other change to the table.
-    pub fn take_due(&mut self, now_us: u64, k: &DueKeys) -> Vec<(u64, usize)> {
+    pub fn take_due(&mut self, now_us: u64, k: &DueKeys, most: usize) -> Vec<(u64, usize)> {
         self.ensure_index(now_us, k);
         let mut cand = std::mem::take(&mut self.cand);
         cand.clear();
         while let Some(&Reverse((due, key))) = self.due.peek() {
-            if due > now_us {
+            if due > now_us || cand.len() == most {
                 break;
             }
             self.due.pop();
@@ -553,7 +556,7 @@ mod tests {
         packets: usize,
         per: usize,
     ) -> Vec<Vec<u64>> {
-        let cand = t.take_due(now, k);
+        let cand = t.take_due(now, k, usize::MAX);
         let mut next = 0;
         let mut out = Vec::new();
         for _ in 0..packets {
@@ -753,6 +756,46 @@ mod tests {
             assert_same(&t, &m);
         }
         (capped, largest)
+    }
+
+    /// Of more holes than fit, a pass takes those that have waited longest and
+    /// looks at no other. The rest stay due, and each has its turn.
+    #[test]
+    fn a_pass_takes_no_more_than_fit() {
+        let k = DueKeys {
+            iv: 20_000,
+            srtt: 20_000,
+            min_rtt: 20_000,
+            ..DueKeys::default()
+        };
+        let mut t = HoleTab::new();
+        // The later half was found first.
+        for key in 0..5_120u64 {
+            let at = if key < 2_560 { 2_000 } else { 1_000 };
+            let h = Hole {
+                end: key * 2,
+                detected_us: at,
+                last_nak_us: at,
+                deadline_us: 1_000_000,
+                naks_sent: 0,
+                is_outage: false,
+            };
+            t.insert(key * 2, h);
+        }
+        let mut asked = Vec::new();
+        while t.min_due_at(3_000, &k) <= 3_000 {
+            let due = t.take_due(3_000, &k, 256);
+            assert!((1..=256).contains(&due.len()) && due.is_sorted());
+            for &(key, i) in &due {
+                let h = t.hole_mut(i);
+                (h.last_nak_us, h.naks_sent) = (3_000, 1);
+                t.renaked(i);
+                asked.push(key / 2);
+            }
+            let n = due.len();
+            t.finish_due(due, n);
+        }
+        assert!(asked.iter().copied().eq((2_560..5_120).chain(0..2_560)));
     }
 
     #[test]

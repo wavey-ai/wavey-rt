@@ -4592,9 +4592,11 @@ impl Session {
             //
             // `take_due` yields, in sequence order, exactly the holes a scan of
             // the whole table would NAK now: due, and not hopeless (a
-            // retransmission could still arrive before TSBPD playout).
+            // retransmission could still arrive before TSBPD playout). Of more
+            // than fit it takes those that have waited longest: thousands may
+            // be due, and to look at all of them for each report is too much.
             let mut naks = std::mem::take(&mut self.naks_scratch);
-            let due = self.holes.take_due(now_us, &keys);
+            let due = self.holes.take_due(now_us, &keys, 4 * MAX_FEEDBACK_NAKS);
             let mut next = 0;
             let mut sent_any = false;
             for _pkt in 0..4 {
