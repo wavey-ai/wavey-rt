@@ -875,7 +875,9 @@ fn a_shutdown_forgets_receives_that_were_only_queued() {
     if !there_is_uring() {
         return;
     }
-    for kind in 0..6 {
+    // (The last is the timer's, which not every build has.)
+    let timer = cfg!(all(target_pointer_width = "64", not(wavey_rt_scan)));
+    for kind in 0..5 + usize::from(timer) {
         let mut ring = Ring::new(&Config::default()).unwrap();
         ring.submit().unwrap();
         let sock = udp();
