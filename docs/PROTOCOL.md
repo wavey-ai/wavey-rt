@@ -99,6 +99,15 @@ For immediate video, a 10% loss estimate with single-packet bursts gives 28.8% p
 Above 10%, the sender takes the higher of that floor with its burst adjustment and the high-loss formula.
 The ceiling is 160 repairs per 100 originals. See `Session::target_proactive_fec_ppm` for each preset.
 
+The loss estimate is an average over seconds, so after a link that was too narrow for a while it is still high.
+Repairs can then cause the loss they are for: a keyframe fits the queue of the link, a keyframe with its repairs does not.
+So with 40 or more repairs per 100 originals, a queue on the way, and no request for a packet of an ordinary frame when many were due, the sender does without proactive repairs.
+They come back when the receiver has asked for one packet in 100, and the next attempt waits twice as long, up to 32 s. Audio keeps its repairs.
+
+A report echoes the newest original packet, never a repeated copy (a datagram with the retransmit flag). A receiver has to keep to that: the sender measures the round trip by it, also when it has repeated the packet since.
+A repeated request is answered if the last copy left 0.85 round trips ago. If that copy was one of eight or more that left within a round trip, and the newest packet the report has seen left before it did, the sender waits for the next request, as long as there is time for one.
+These are rules for the sender alone. The Blood port's sender does not have them, and works with either end.
+
 The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
 It keeps sending between video frames for up to 50 ms after the most recent insertion.
 Outstanding gaps or new data can extend that period.

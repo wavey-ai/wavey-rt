@@ -121,7 +121,10 @@ impl Run {
     /// Of the frames sent from `from_us` to `to_us`: the delays in order, and
     /// how many never were complete.
     pub fn delays(&self, from_us: u64, to_us: u64) -> (Vec<u64>, usize) {
-        let of = self.frames.iter().filter(|f| (from_us..to_us).contains(&f.0));
+        let of = self
+            .frames
+            .iter()
+            .filter(|f| (from_us..to_us).contains(&f.0));
         let (mut delays, mut lost) = (Vec::new(), 0);
         for f in of {
             match f.1 {
@@ -180,7 +183,10 @@ pub fn run(c: &LinkCase) -> Run {
         tx.seed_rtt_us(c.seed_rtt_us);
         rx.seed_rtt_us(c.seed_rtt_us);
     }
-    let mut lose = [Loss(c.seed ^ 0x1111, false), Loss(c.seed ^ 0x2222_2222, false)];
+    let mut lose = [
+        Loss(c.seed ^ 0x1111, false),
+        Loss(c.seed ^ 0x2222_2222, false),
+    ];
     let payload = vec![7u8; c.frame_bytes.max(c.key_bytes)];
     let mut wire: BinaryHeap<InFlight> = BinaryHeap::new();
     let mut frames: Vec<(u64, Option<u64>)> = Vec::new();
@@ -258,7 +264,10 @@ pub fn run(c: &LinkCase) -> Run {
                 *done = Some(now - *sent);
             }
         };
-        while rx.recv_packet_with(now, |m, _| deliver(m.frame_id)).is_some() {}
+        while rx
+            .recv_packet_with(now, |m, _| deliver(m.frame_id))
+            .is_some()
+        {}
         while let Some((_, n)) = rx.poll_transmit(now, &mut buf) {
             if !lose[1].takes(link.loss, c.burst) {
                 order += 1;

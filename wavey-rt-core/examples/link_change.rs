@@ -183,7 +183,10 @@ fn plain(seeds: u64, jitter_us: u64) {
                             })
                         })
                         .collect();
-                    let id = format!("{name:9} rtt {rtt_ms:<3} {:.0} % x{burst} {m:?}", loss * 100.0);
+                    let id = format!(
+                        "{name:9} rtt {rtt_ms:<3} {:.0} % x{burst} {m:?}",
+                        loss * 100.0
+                    );
                     println!("{id:38} {}", sum(&runs, 0, 7 * S));
                 }
             }
