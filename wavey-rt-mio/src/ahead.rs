@@ -172,6 +172,18 @@ impl Engine {
         long
     }
 
+    /// [`hint_first_turns`](Self::hint_first_turns) for a list that a portion
+    /// ends (see `portion`): `more` sessions wait behind it, so it may need
+    /// hints although it is short.
+    #[inline(always)]
+    pub(crate) fn hint_first_portion(&self, more: bool) -> bool {
+        if more && cfg!(target_arch = "x86_64") && self.deadlines.len() > LONG {
+            (0..=DISTANCE).for_each(|far| self.hint_turns(far));
+            return true;
+        }
+        self.hint_first_turns()
+    }
+
     /// Hints for the turns that come next, after one was taken off `work`.
     #[inline(always)]
     pub(crate) fn hint_next_turns(&self) {

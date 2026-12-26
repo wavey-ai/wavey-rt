@@ -1,0 +1,292 @@
+use super::*;
+use crate::{EngineConfig, IoBackend};
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+use wavey_rt_core::session::MAX_DATAGRAM_LEN;
+use wavey_rt_core::{DeliveryMode, FecMode, Priority, Session, SessionConfig};
+
+/// The time from one report of a session to the next (µs).
+const REPORT_US: u64 = 10_000;
+/// When the sessions get their first packet, late enough for a report at once.
+const T0: u64 = 20_000;
+const MANY: usize = 4 * PORTION;
+
+/// An engine whose sessions receive, on the test's clock.
+struct Side {
+    eng: Engine,
+    wire: UdpSocket,
+    /// The other ends, and the ids of the sessions here.
+    peers: Vec<(Session, u32)>,
+}
+
+impl Side {
+    fn new(io: IoBackend) -> Self {
+        let cfg = EngineConfig {
+            io,
+            ..EngineConfig::default()
+        };
+        let mut eng = Engine::open("127.0.0.1:0".parse().unwrap(), &cfg).unwrap();
+        eng.set_arrivals_among_reports(true);
+        Self {
+            eng,
+            wire: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            peers: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, n: usize, delivery_mode: DeliveryMode, latency_us: u64) {
+        for _ in 0..n {
+            let own = 0x0100_0000 + self.peers.len() as u32;
+            let cfg = SessionConfig {
+                delivery_mode,
+                latency_us,
+                fec_mode: FecMode::Off,
+                ring_slots: 256,
+                ..SessionConfig::default()
+            };
+            let here = SessionConfig {
+                peer_conn_id: own,
+                ..cfg.clone()
+            };
+            let id = self
+                .eng
+                .add_session(self.wire.local_addr().unwrap(), here, None);
+            let mut peer = Session::new(SessionConfig {
+                local_conn_id: own,
+                peer_conn_id: id,
+                ..cfg
+            });
+            peer.paths_mut().add_or_update(0, self.eng.local_addr(), 0);
+            self.peers.push((peer, id));
+        }
+    }
+
+    /// `MANY` sessions that have reported at `T0` and have nothing else to do.
+    fn reporting(io: IoBackend) -> Self {
+        Self::with(MANY, io)
+    }
+
+    fn with(sessions: usize, io: IoBackend) -> Self {
+        let mut side = Self::new(io);
+        side.add(sessions, DeliveryMode::Immediate, 40_000);
+        side.all_receive();
+        assert_eq!(side.take(T0), sessions);
+        side
+    }
+
+    /// A packet of session `k`, sent at `us`.
+    fn packet(&mut self, k: usize, us: u64) -> Vec<u8> {
+        let peer = &mut self.peers[k].0;
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        peer.send_unit(us, us as u32, 0, 1, Priority::Ref, &[1; 60])
+            .unwrap();
+        let (_, n) = peer.poll_transmit(us, &mut buf).unwrap();
+        buf[..n].to_vec()
+    }
+
+    /// Every session gets a packet at `T0`, and a pass sees to them.
+    fn all_receive(&mut self) {
+        let from = self.wire.local_addr().unwrap();
+        for k in 0..self.peers.len() {
+            let mut dgram = self.packet(k, T0);
+            self.eng.handle_incoming_dgram(T0, from, &mut dgram);
+        }
+        self.pass(T0);
+        assert_eq!(self.waiting(T0), 0);
+    }
+
+    /// A packet of the first session, sent at `us`, lies in the socket and the
+    /// engine has not heard of it. (That session is served with the first
+    /// portion. Another one would report when it gets the packet.)
+    fn arrives(&mut self, us: u64) {
+        let dgram = self.packet(0, us);
+        self.eng.rx_ready = false;
+        self.wire.send_to(&dgram, self.eng.local_addr()).unwrap();
+        self.eng.sock.set_nonblocking(false).unwrap();
+        self.eng.sock.peek_from(&mut [0; 2_048]).unwrap();
+        self.eng.sock.set_nonblocking(true).unwrap();
+    }
+
+    /// The moment `us` of the test's clock.
+    fn at(&self, us: u64) -> Instant {
+        self.eng.epoch + Duration::from_micros(us)
+    }
+
+    fn pass(&mut self, us: u64) {
+        self.eng.service(self.at(us)).unwrap();
+    }
+
+    /// A pass that has read the socket before the packet arrives.
+    fn pass_and_arrival(&mut self, us: u64) {
+        self.arrives(us);
+        self.eng.run_pass(us).unwrap();
+    }
+
+    fn take(&mut self, us: u64) -> usize {
+        let now = self.at(us);
+        self.eng.drain_ready(now, 64, usize::MAX, |_, _, _| ())
+    }
+
+    fn wait(&self, us: u64) -> Option<Duration> {
+        self.eng.next_timeout(self.at(us))
+    }
+
+    /// Sessions whose deadline has come by `us` and that were not served.
+    fn waiting(&self, us: u64) -> usize {
+        let due = |&&(due, _): &&(u64, usize)| due <= us;
+        self.eng.deadlines.iter().take_while(due).count()
+    }
+}
+
+/// What the module is for: a datagram that arrives while reports are made
+/// waits for one portion of them and is read by the next pass, which makes
+/// none. The reports go on after that, nobody is served twice or forgotten.
+#[test]
+fn a_datagram_waits_for_one_portion() {
+    let mut side = Side::reporting(IoBackend::Epoll);
+    let now = T0 + REPORT_US;
+    assert_eq!(side.waiting(now), MANY);
+    let mut left = MANY;
+    while left > PORTION {
+        side.pass_and_arrival(now);
+        left -= PORTION;
+        assert_eq!(side.waiting(now), left);
+        assert_eq!(side.wait(now), Some(Duration::ZERO));
+        assert_eq!(side.take(now), 0);
+        side.eng.service_poll(side.at(now)).unwrap();
+        assert_eq!((side.take(now), side.waiting(now)), (1, left));
+        assert_eq!(side.wait(now), Some(Duration::ZERO));
+    }
+    side.pass(now);
+    assert_eq!(side.waiting(now), 0);
+    // All of them have reported in this round, and are due with the next one.
+    assert_eq!(side.waiting(now + REPORT_US - 1), 0);
+    assert_eq!(side.waiting(now + REPORT_US), MANY);
+}
+
+/// The same in `turn`, which returns with the datagram.
+#[test]
+fn a_turn_returns_with_what_arrived_among_the_reports() {
+    let mut side = Side::reporting(IoBackend::Epoll);
+    let now = T0 + REPORT_US;
+    let before = side.eng.io_stats().send_packets;
+    side.arrives(now);
+    // The clock of `turn` is the real one: this moment is `now`.
+    side.eng.epoch = Instant::now() - Duration::from_micros(now);
+    let start = side.at(now);
+    let turn = side.eng.turn(start, None).unwrap();
+    let made = side.eng.io_stats().send_packets - before;
+    assert_eq!(turn.datagrams, 1);
+    // (On a machine that is so busy everybody may be served for being late.)
+    let late = start.elapsed() > Duration::from_micros(PUT_OFF_US);
+    assert!(made == PORTION as u64 || late, "{made} reports");
+}
+
+/// Unless it is asked for, one pass serves everybody whatever arrives.
+#[test]
+fn by_default_nothing_is_left() {
+    let mut side = Side::reporting(IoBackend::Epoll);
+    let new = Engine::open("127.0.0.1:0".parse().unwrap(), &EngineConfig::default()).unwrap();
+    assert!(!new.portions);
+    side.eng.set_arrivals_among_reports(new.portions);
+    let now = T0 + REPORT_US;
+    side.pass_and_arrival(now);
+    assert_eq!(side.waiting(now), 0);
+}
+
+/// However many sessions there are, what arrives does not cut a round of
+/// their reports into more than [`PORTIONS`] pieces.
+#[test]
+fn with_many_sessions_a_portion_is_larger() {
+    let n = 3 * PORTION * PORTIONS;
+    let mut side = Side::with(n, IoBackend::Epoll);
+    let now = T0 + REPORT_US;
+    for k in 1..=PORTIONS {
+        side.pass_and_arrival(now);
+        assert_eq!(side.waiting(now), n - k * 3 * PORTION);
+        side.pass(now);
+    }
+}
+
+/// While nothing arrives one pass makes all the reports, in full batches.
+#[test]
+fn without_a_datagram_nothing_is_left() {
+    let mut side = Side::reporting(IoBackend::Epoll);
+    let now = T0 + REPORT_US;
+    let before = side.eng.io_stats();
+    side.pass(now);
+    assert_eq!(side.waiting(now), 0);
+    let after = side.eng.io_stats();
+    assert_eq!(after.send_packets - before.send_packets, MANY as u64);
+    #[cfg(target_os = "linux")]
+    assert_eq!(after.send_syscalls - before.send_syscalls, 1);
+}
+
+/// A report that is late is not put off again: an engine whose application
+/// takes its time between two passes makes as many as it always did.
+#[test]
+fn whoever_is_late_is_not_put_off() {
+    for (late, left) in [(PUT_OFF_US, MANY - PORTION), (PUT_OFF_US + 1, 0)] {
+        let mut side = Side::reporting(IoBackend::Epoll);
+        let now = T0 + REPORT_US + late;
+        side.pass_and_arrival(now);
+        assert_eq!(side.waiting(now), left, "{late} us late");
+    }
+}
+
+/// Sessions with media to send are all served in one pass, whatever arrives:
+/// their packets share its batches.
+#[test]
+fn media_to_send_is_not_put_off() {
+    let mut side = Side::reporting(IoBackend::Epoll);
+    let ids: Vec<u32> = side.peers.iter().map(|p| p.1).collect();
+    let now = side.at(T0 + 1);
+    // More than the pacer lets go at once.
+    let frame = vec![0; 200_000];
+    for id in ids {
+        assert!(side.eng.send_frame(now, id, 0, Priority::Ref, &frame).is_some());
+    }
+    side.pass(T0 + 1);
+    // (Whoever may go on at once has asked for the next pass.)
+    let mut us = T0 + 1;
+    while side.waiting(us) <= 2 * PORTION {
+        us += 50;
+        assert!(us < T0 + REPORT_US, "the pacer lets them go on together");
+        if side.eng.due_now_live != 0 {
+            side.pass(us);
+        }
+    }
+    side.pass_and_arrival(us);
+    assert_eq!(side.waiting(us), 0);
+}
+
+/// What arrives at a ring need not show in the socket: such an engine makes
+/// all its reports in one pass.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ring_leaves_nothing() {
+    let mut side = Side::reporting(IoBackend::Uring);
+    let now = T0 + REPORT_US;
+    side.pass_and_arrival(now);
+    assert_eq!(side.waiting(now), 0);
+}
+
+/// Media whose playout time has come is handed over although the pass has left
+/// its session to the next one.
+#[test]
+fn media_of_those_that_were_left_is_found() {
+    let mut side = Side::new(IoBackend::Epoll);
+    side.add(PORTION, DeliveryMode::Immediate, 40_000);
+    const HOLD: usize = 5;
+    side.add(HOLD, DeliveryMode::Tsbpd, REPORT_US + 300);
+    side.all_receive();
+    assert_eq!(side.take(T0), PORTION);
+    let now = T0 + REPORT_US + PUT_OFF_US;
+    side.pass_and_arrival(now);
+    assert_eq!(side.waiting(now), HOLD, "they come after the portion");
+    assert_eq!(side.take(now), HOLD);
+    // The pass that reads, and the one that goes on.
+    side.pass(now);
+    side.pass(now);
+    assert_eq!((side.waiting(now), side.take(now)), (0, 1));
+}
