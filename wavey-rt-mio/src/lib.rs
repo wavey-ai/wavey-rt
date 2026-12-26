@@ -56,8 +56,9 @@
 //! `uring::probe` reports it as not available, and an engine that asks for it
 //! ([`IoBackend::Uring`], or `WAVEY_RT_ENGINE_IO=uring`) is refused with
 //! [`io::ErrorKind::Unsupported`], as on a kernel without it. Everything else
-//! is there. `scripts/linux_32_bit.sh` runs the tests on 32-bit x86, and in
-//! QEMU on ARMv7 and on a big-endian POWER.
+//! is there. `scripts/linux_32_bit.sh` runs the tests on 32-bit x86, and says
+//! how to run them for other processors. (On x32, x86-64 with 32-bit pointers,
+//! Rust's standard library cannot catch a panic: it ends the program.)
 //!
 //! The processor needs 64-bit atomic integers. 32-bit POWER, MIPS, RISC-V and
 //! SPARC and ARM before version 6 have none, and the crate does not build

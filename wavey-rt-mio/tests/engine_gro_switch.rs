@@ -13,14 +13,27 @@ use wavey_rt_mio::os::thread::CpuSet;
 use wavey_rt_mio::{Engine, EngineConfig, Events, IoBackend, Poll, ShardGroup, Token, Waker};
 
 /// From here on `setsockopt(.., SOL_UDP, UDP_GRO, ..)` fails with `EPERM`
-/// on the calling thread, and on no other that exists already.
+/// on the calling thread, and on no other that exists already. (With a glibc
+/// on 32-bit x86, every `setsockopt`: it goes through `socketcall`, which has
+/// the arguments in memory, where a filter does not see them.)
 fn forbid_udp_gro_on_this_thread() -> bool {
     let low = if cfg!(target_endian = "little") { 0 } else { 4 };
     let load = |offset| libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: offset };
     let unless = |value, jf| libc::sock_filter { code: 0x15, jt: 0, jf, k: value };
     let answer = |value| libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: value };
     // `struct seccomp_data`: the call's number, then its arguments from 16.
-    let mut program = [
+    let mut program = Vec::new();
+    if cfg!(target_arch = "x86") {
+        let (socketcall, its_setsockopt) = (102, 14);
+        program.extend([
+            load(0),
+            unless(socketcall, 3),
+            load(16),
+            unless(its_setsockopt, 1),
+            answer(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        ]);
+    }
+    program.extend([
         load(0),
         unless(libc::SYS_setsockopt as u32, 5),
         load(16 + 8 + low),
@@ -29,7 +42,7 @@ fn forbid_udp_gro_on_this_thread() -> bool {
         unless(104, 1),
         answer(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
         answer(libc::SECCOMP_RET_ALLOW),
-    ];
+    ]);
     let program = libc::sock_fprog {
         len: program.len() as u16,
         filter: program.as_mut_ptr(),
@@ -122,14 +135,14 @@ fn another_thread_turns_gro_on() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
+    let src = UdpSocket::bind("127.0.0.1:0").unwrap();
+    setsockopt(&src, libc::UDP_SEGMENT, 100).unwrap();
     if !forbid_udp_gro_on_this_thread() {
         println!("skipped: no seccomp filters here");
         return;
     }
-    let src = UdpSocket::bind("127.0.0.1:0").unwrap();
     let refused = setsockopt(&src, 104, 0).unwrap_err();
     assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
-    setsockopt(&src, libc::UDP_SEGMENT, 100).unwrap();
     let to = e.local_addr();
     until_trains(&src, &mut e, to, 7);
     until_trains(&src, &mut s0, group.local_addr(), 2);
