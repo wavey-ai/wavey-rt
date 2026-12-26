@@ -3,8 +3,9 @@
 The lab measured Rust at `c2f7d10`. These changes came later, on 25 and 26 December. The figures here were
 taken one change at a time and not against Blood. [The run of 26 December](../2026-12-26-rust-vs-blood/README.md)
 compared the state with all of them but the last two (`fc5fbb7`) with Blood, but only in the lab's own programs: options that are
-off by default, and what concerns the library's `Engine`, `Runtime` and `Listener`, were not part of it. The
-commit messages have the details.
+off by default, and what concerns the library's `Engine`, `Runtime` and `Listener`, were not part of it. One option
+has been compared since, `RepairTiming::FrameEnd` in the same state: [51% fewer late frames than Blood's pool
+server](../2026-12-26-frame-end/README.md). The commit messages have the details.
 
 | Change | Measured where | Result |
 |---|---|---|

@@ -11,8 +11,8 @@ What the README's "Where things stand" of 25 December was taken from.
 | [runs.csv](runs.csv) | One line for each of its 384 runs. `scripts/generate_rust_progress_chart.py` draws the chart from it |
 | [after-the-lab.md](after-the-lab.md) | What was changed in Rust after that run, and what we measured of it |
 
-**The run.** Three Linodes with 8 dedicated CPUs each (AMD EPYC 9845) in London, Frankfurt and Newark,
-Linux, AES-256-GCM, everything built with `-C target-cpu=native`. Three rounds, the engines of a block
+**The run.** Three Linodes with 8 dedicated CPUs each (AMD EPYC 9845) in London, Frankfurt and Washington
+(`new-aud` in the report), Linux, AES-256-GCM, everything built with `-C target-cpu=native`. Three rounds, the engines of a block
 one after the other in changing order.
 
 **The programs.** `orig` is Rust at `ce92d12` (23 December), `final` is Rust at `c2f7d10`

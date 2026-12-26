@@ -1,0 +1,321 @@
+part,case,engine,lab,round,functions,counts,cpu_ms,delivery_pct,late_pct,p50_ms,p95_ms,p99_ms,peak_mb,system_calls
+fanout,F1-256v-hetero,blood-pool,1,1,as built,yes,8045,100.0,5.28,0.586,40.804,43.216,109.1,
+fanout,F1-256v-hetero,blood-pool,1,2,shuffled,yes,8009,100.0,5.485,0.454,41.331,47.377,108.7,
+fanout,F1-256v-hetero,blood-pool,1,3,as built,yes,8182,100.0,5.422,0.53,41.415,47.036,108.8,
+fanout,F1-256v-hetero,blood-pool,1,4,as built,yes,7952,100.0,5.326,0.486,41.262,42.894,110.3,
+fanout,F1-256v-hetero,blood-pool,2,1,as built,yes,8441,100.0,5.432,0.471,41.287,43.172,109.1,
+fanout,F1-256v-hetero,blood-pool,2,2,as built,yes,8549,100.0,5.373,0.488,41.226,42.861,109.2,
+fanout,F1-256v-hetero,blood-pool,2,3,shuffled,yes,8569,100.0,5.363,0.51,41.155,43.174,109.1,
+fanout,F1-256v-hetero,blood-pool,2,4,as built,yes,8557,100.0,5.56,0.445,41.514,77.342,109.0,
+fanout,F1-256v-hetero,blood-pool-fe,1,1,as built,yes,8054,100.0,5.235,0.622,39.411,43.209,109.0,
+fanout,F1-256v-hetero,blood-pool-fe,1,2,shuffled,yes,7673,100.0,5.357,0.442,41.326,46.725,108.8,
+fanout,F1-256v-hetero,blood-pool-fe,1,3,as built,yes,8061,100.0,5.194,0.445,40.387,42.611,109.3,
+fanout,F1-256v-hetero,blood-pool-fe,1,4,as built,yes,7983,100.0,5.396,0.482,41.384,42.839,108.9,
+fanout,F1-256v-hetero,blood-pool-fe,2,1,as built,yes,8561,100.0,5.522,0.465,41.361,45.066,108.8,
+fanout,F1-256v-hetero,blood-pool-fe,2,2,as built,yes,8675,100.0,5.212,0.454,40.83,42.659,109.1,
+fanout,F1-256v-hetero,blood-pool-fe,2,3,shuffled,yes,8284,100.0,5.343,0.43,40.92,42.656,109.1,
+fanout,F1-256v-hetero,blood-pool-fe,2,4,as built,yes,8553,100.0,5.312,0.442,41.06,63.388,109.0,
+fanout,F1-256v-hetero,blood-uring,1,1,as built,yes,7176,100.0,5.591,0.605,41.72,43.915,86.0,
+fanout,F1-256v-hetero,blood-uring,1,2,shuffled,yes,6310,100.0,5.776,0.423,41.805,76.691,89.9,
+fanout,F1-256v-hetero,blood-uring,1,3,as built,yes,6465,100.0,5.668,0.447,41.78,44.226,90.6,
+fanout,F1-256v-hetero,blood-uring,1,4,as built,yes,6347,100.0,5.591,0.426,41.67,76.675,85.3,
+fanout,F1-256v-hetero,blood-uring,2,1,as built,yes,6678,100.0,5.664,0.356,41.727,52.964,87.0,
+fanout,F1-256v-hetero,blood-uring,2,2,as built,yes,6784,100.0,5.691,0.417,41.718,48.907,85.9,
+fanout,F1-256v-hetero,blood-uring,2,3,shuffled,yes,6153,100.0,5.794,0.438,41.801,50.704,86.2,
+fanout,F1-256v-hetero,blood-uring,2,4,as built,yes,7146,100.0,5.859,0.396,41.724,77.082,84.8,
+fanout,F1-256v-hetero,final-epoll,1,1,as built,yes,5632,99.998,5.575,0.617,41.718,46.597,15.9,746280
+fanout,F1-256v-hetero,final-epoll,1,2,shuffled,yes,5489,100.0,5.678,0.423,41.768,43.6,16.7,753839
+fanout,F1-256v-hetero,final-epoll,1,3,as built,yes,4923,100.0,5.723,0.401,41.741,49.684,16.4,748964
+fanout,F1-256v-hetero,final-epoll,1,4,as built,yes,5344,100.0,6.059,0.437,41.877,77.485,16.0,747822
+fanout,F1-256v-hetero,final-epoll,2,1,as built,yes,5913,100.0,5.55,0.401,41.708,43.637,16.0,744255
+fanout,F1-256v-hetero,final-epoll,2,2,as built,yes,5613,100.0,5.617,0.406,41.719,76.983,16.6,742104
+fanout,F1-256v-hetero,final-epoll,2,3,shuffled,yes,5147,100.0,5.636,0.474,41.728,64.0,16.8,750939
+fanout,F1-256v-hetero,final-epoll,2,4,as built,yes,6173,100.0,5.731,0.377,41.808,43.996,16.2,743975
+fanout,F1-256v-hetero,final-epoll-fe,1,1,as built,yes,3998,100.0,2.759,0.567,1.185,42.692,16.5,564179
+fanout,F1-256v-hetero,final-epoll-fe,1,2,shuffled,yes,3630,100.0,2.861,0.383,0.868,42.714,16.5,581627
+fanout,F1-256v-hetero,final-epoll-fe,1,3,as built,yes,3637,99.998,2.688,0.426,1.041,42.521,16.5,577716
+fanout,F1-256v-hetero,final-epoll-fe,1,4,as built,yes,3680,99.996,2.657,0.4,0.938,42.441,16.2,582329
+fanout,F1-256v-hetero,final-epoll-fe,2,1,as built,yes,3944,99.998,2.903,0.343,0.852,42.499,16.0,580274
+fanout,F1-256v-hetero,final-epoll-fe,2,2,as built,yes,4061,100.0,2.679,0.383,0.868,42.39,16.0,580273
+fanout,F1-256v-hetero,final-epoll-fe,2,3,shuffled,yes,3944,100.0,2.667,0.404,0.968,42.526,16.9,573800
+fanout,F1-256v-hetero,final-epoll-fe,2,4,as built,yes,3983,100.0,2.574,0.357,0.845,42.329,16.1,579482
+fanout,F2-512v-2region-hetero,blood-pool,1,1,as built,yes,15222,100.0,3.335,0.43,41.679,63.2,208.0,
+fanout,F2-512v-2region-hetero,blood-pool,1,2,as built,yes,14971,100.0,3.266,0.459,41.536,59.586,209.0,
+fanout,F2-512v-2region-hetero,blood-pool,1,3,shuffled,yes,15137,100.0,3.099,0.526,39.191,43.224,209.3,
+fanout,F2-512v-2region-hetero,blood-pool,1,4,as built,yes,15186,100.0,3.183,0.425,41.133,44.904,209.2,
+fanout,F2-512v-2region-hetero,blood-pool,2,1,shuffled,yes,16514,100.0,3.303,0.44,41.19,43.46,209.4,
+fanout,F2-512v-2region-hetero,blood-pool,2,2,as built,yes,16356,100.0,3.227,0.447,41.256,47.886,209.4,
+fanout,F2-512v-2region-hetero,blood-pool,2,3,as built,yes,16369,100.0,3.333,0.424,41.506,43.3,211.2,
+fanout,F2-512v-2region-hetero,blood-pool,2,4,shuffled,yes,16252,100.0,3.246,0.429,41.256,43.101,209.6,
+fanout,F2-512v-2region-hetero,blood-pool-fe,1,1,as built,yes,14993,100.0,2.96,0.415,41.551,78.207,208.7,
+fanout,F2-512v-2region-hetero,blood-pool-fe,1,2,as built,yes,14889,100.0,3.004,0.431,41.653,78.002,208.7,
+fanout,F2-512v-2region-hetero,blood-pool-fe,1,3,shuffled,yes,15084,100.0,2.78,0.5,40.213,43.011,208.8,
+fanout,F2-512v-2region-hetero,blood-pool-fe,1,4,as built,yes,14640,100.0,2.872,0.479,41.3,43.721,208.5,
+fanout,F2-512v-2region-hetero,blood-pool-fe,2,1,shuffled,yes,15973,100.0,3.045,0.432,41.669,77.889,209.2,
+fanout,F2-512v-2region-hetero,blood-pool-fe,2,2,as built,yes,15781,100.0,2.849,0.45,41.254,43.549,208.6,
+fanout,F2-512v-2region-hetero,blood-pool-fe,2,3,as built,yes,16450,100.0,2.739,0.448,39.581,42.773,208.4,
+fanout,F2-512v-2region-hetero,blood-pool-fe,2,4,shuffled,yes,16273,100.0,2.808,0.445,41.088,43.975,208.7,
+fanout,F2-512v-2region-hetero,blood-uring,1,1,as built,yes,12833,100.0,3.287,0.404,41.846,50.19,150.8,
+fanout,F2-512v-2region-hetero,blood-uring,1,2,as built,yes,12693,100.0,3.306,0.458,41.829,63.437,152.3,
+fanout,F2-512v-2region-hetero,blood-uring,1,3,shuffled,yes,12758,100.0,3.287,0.493,41.793,76.848,144.2,
+fanout,F2-512v-2region-hetero,blood-uring,1,4,as built,yes,12399,99.999,3.347,0.441,41.861,58.698,144.2,
+fanout,F2-512v-2region-hetero,blood-uring,2,1,shuffled,yes,13829,99.999,3.339,0.455,41.8,47.006,144.4,
+fanout,F2-512v-2region-hetero,blood-uring,2,2,as built,yes,13724,100.0,3.311,0.436,41.819,46.288,145.0,
+fanout,F2-512v-2region-hetero,blood-uring,2,3,as built,yes,14095,100.0,3.201,0.416,41.745,44.993,152.9,
+fanout,F2-512v-2region-hetero,blood-uring,2,4,shuffled,yes,13960,99.999,3.327,0.365,41.772,47.101,152.8,
+fanout,F2-512v-2region-hetero,final-epoll,1,1,as built,yes,10743,100.0,3.372,0.444,41.928,77.296,27.4,1364840
+fanout,F2-512v-2region-hetero,final-epoll,1,2,as built,yes,9899,100.0,3.253,0.431,41.828,61.354,27.9,1365221
+fanout,F2-512v-2region-hetero,final-epoll,1,3,shuffled,yes,10447,99.995,3.133,0.523,41.654,44.927,28.0,1377340
+fanout,F2-512v-2region-hetero,final-epoll,1,4,as built,yes,10366,100.0,3.364,0.419,41.87,77.179,27.8,1380612
+fanout,F2-512v-2region-hetero,final-epoll,2,1,shuffled,yes,10767,100.0,3.183,0.499,41.704,45.422,28.0,1362714
+fanout,F2-512v-2region-hetero,final-epoll,2,2,as built,yes,10845,100.0,3.352,0.399,41.765,64.474,27.3,1361315
+fanout,F2-512v-2region-hetero,final-epoll,2,3,as built,yes,11679,100.0,3.316,0.436,41.794,45.03,27.5,1347746
+fanout,F2-512v-2region-hetero,final-epoll,2,4,shuffled,yes,10384,100.0,3.348,0.345,41.794,44.937,27.5,1350142
+fanout,F2-512v-2region-hetero,final-epoll-fe,1,1,as built,yes,7140,100.0,1.447,0.371,0.856,42.489,27.8,1039886
+fanout,F2-512v-2region-hetero,final-epoll-fe,1,2,as built,yes,6707,99.999,1.363,0.386,0.944,42.51,27.3,1056522
+fanout,F2-512v-2region-hetero,final-epoll-fe,1,3,shuffled,yes,6678,100.0,1.344,0.462,1.029,42.601,28.3,1056503
+fanout,F2-512v-2region-hetero,final-epoll-fe,1,4,as built,yes,6570,99.998,1.369,0.384,0.905,42.526,27.5,1051417
+fanout,F2-512v-2region-hetero,final-epoll-fe,2,1,shuffled,yes,7379,100.0,1.321,0.494,1.039,42.578,27.6,1050652
+fanout,F2-512v-2region-hetero,final-epoll-fe,2,2,as built,yes,7360,99.999,1.491,0.393,0.932,42.659,27.2,1041601
+fanout,F2-512v-2region-hetero,final-epoll-fe,2,3,as built,yes,7370,100.0,1.435,0.382,0.913,42.475,27.2,1038296
+fanout,F2-512v-2region-hetero,final-epoll-fe,2,4,shuffled,yes,7402,100.0,1.367,0.332,0.83,42.412,28.0,1042774
+fanout,F3a-1024v-hetero,blood-pool,1,1,shuffled,yes,28456,100.0,3.355,0.835,40.581,45.185,342.0,
+fanout,F3a-1024v-hetero,blood-pool,1,2,as built,yes,28258,100.0,3.378,0.833,41.018,45.044,342.3,
+fanout,F3a-1024v-hetero,blood-pool,1,3,as built,yes,27891,100.0,3.411,0.947,41.235,44.881,341.9,
+fanout,F3a-1024v-hetero,blood-pool,1,4,shuffled,yes,27961,100.0,3.395,0.976,41.399,45.63,339.8,
+fanout,F3a-1024v-hetero,blood-pool,2,1,as built,yes,30662,100.0,3.289,1.031,38.828,44.548,342.1,
+fanout,F3a-1024v-hetero,blood-pool,2,2,as built,yes,30102,100.0,3.382,0.87,40.595,45.244,342.6,
+fanout,F3a-1024v-hetero,blood-pool,2,3,shuffled,yes,30876,100.0,3.387,0.98,40.466,44.989,345.3,
+fanout,F3a-1024v-hetero,blood-pool,2,4,as built,yes,28808,100.0,3.312,0.76,39.43,44.22,341.8,
+fanout,F3a-1024v-hetero,blood-pool-fe,1,1,shuffled,yes,28315,100.0,2.792,1.008,39.239,44.399,342.3,
+fanout,F3a-1024v-hetero,blood-pool-fe,1,2,as built,yes,28115,99.999,2.873,0.883,40.982,44.171,342.3,
+fanout,F3a-1024v-hetero,blood-pool-fe,1,3,as built,yes,27972,100.0,2.827,0.913,40.51,44.554,342.3,
+fanout,F3a-1024v-hetero,blood-pool-fe,1,4,shuffled,yes,27848,100.0,2.897,0.986,41.319,44.729,342.2,
+fanout,F3a-1024v-hetero,blood-pool-fe,2,1,as built,yes,30113,100.0,2.75,0.929,3.689,44.316,342.0,
+fanout,F3a-1024v-hetero,blood-pool-fe,2,2,as built,yes,30199,99.999,2.82,0.842,40.23,44.613,345.3,
+fanout,F3a-1024v-hetero,blood-pool-fe,2,3,shuffled,yes,30645,100.0,2.892,0.942,40.563,47.68,342.4,
+fanout,F3a-1024v-hetero,blood-pool-fe,2,4,as built,yes,27535,99.999,2.934,0.807,41.09,47.495,342.4,
+fanout,F3a-1024v-hetero,blood-uring,1,1,shuffled,yes,23382,100.0,3.471,1.02,41.851,44.69,261.7,
+fanout,F3a-1024v-hetero,blood-uring,1,2,as built,yes,22932,100.0,3.606,0.827,42.097,78.229,250.5,
+fanout,F3a-1024v-hetero,blood-uring,1,3,as built,yes,22749,100.0,3.633,1.013,42.115,78.983,254.8,
+fanout,F3a-1024v-hetero,blood-uring,1,4,shuffled,yes,23060,100.0,3.544,0.851,42.019,49.558,260.2,
+fanout,F3a-1024v-hetero,blood-uring,2,1,as built,yes,25253,99.999,3.555,1.161,41.961,76.043,262.1,
+fanout,F3a-1024v-hetero,blood-uring,2,2,as built,yes,25488,99.999,3.629,0.855,42.064,76.641,260.2,
+fanout,F3a-1024v-hetero,blood-uring,2,3,shuffled,yes,25679,100.0,3.524,0.896,41.961,46.3,252.2,
+fanout,F3a-1024v-hetero,blood-uring,2,4,as built,yes,24176,100.0,3.647,0.786,41.99,50.123,250.7,
+fanout,F3a-1024v-hetero,final-epoll,1,1,shuffled,yes,18418,100.0,3.561,0.887,42.06,51.186,47.2,2492340
+fanout,F3a-1024v-hetero,final-epoll,1,2,as built,yes,17523,100.0,3.515,0.852,42.036,78.243,46.2,2500592
+fanout,F3a-1024v-hetero,final-epoll,1,3,as built,yes,15925,100.0,3.345,1.015,41.815,77.359,46.4,2516614
+fanout,F3a-1024v-hetero,final-epoll,1,4,shuffled,yes,17688,100.0,3.421,0.874,41.941,45.598,46.2,2500531
+fanout,F3a-1024v-hetero,final-epoll,2,1,as built,yes,19419,100.0,3.476,1.122,41.855,46.062,46.0,2468634
+fanout,F3a-1024v-hetero,final-epoll,2,2,as built,yes,18192,100.0,3.41,0.828,41.91,52.445,45.9,2475370
+fanout,F3a-1024v-hetero,final-epoll,2,3,shuffled,yes,19962,100.0,3.483,0.965,41.936,77.128,46.5,2439190
+fanout,F3a-1024v-hetero,final-epoll,2,4,as built,yes,17948,100.0,3.497,0.791,41.889,76.782,46.0,2478076
+fanout,F3a-1024v-hetero,final-epoll-fe,1,1,shuffled,yes,13069,100.0,1.385,0.798,1.912,43.561,47.1,1857159
+fanout,F3a-1024v-hetero,final-epoll-fe,1,2,as built,yes,11694,99.999,1.364,0.763,1.808,43.39,45.8,1897915
+fanout,F3a-1024v-hetero,final-epoll-fe,1,3,as built,yes,11711,99.999,1.355,0.903,2.002,43.5,45.9,1895073
+fanout,F3a-1024v-hetero,final-epoll-fe,1,4,shuffled,yes,11301,100.0,1.354,0.782,1.836,43.253,46.7,1904016
+fanout,F3a-1024v-hetero,final-epoll-fe,2,1,as built,yes,13024,100.0,1.276,1.051,2.16,43.51,45.8,1867065
+fanout,F3a-1024v-hetero,final-epoll-fe,2,2,as built,yes,12842,99.999,1.413,0.798,1.852,43.484,45.7,1859203
+fanout,F3a-1024v-hetero,final-epoll-fe,2,3,shuffled,yes,13187,99.999,1.396,0.852,1.955,43.423,46.0,1860632
+fanout,F3a-1024v-hetero,final-epoll-fe,2,4,as built,yes,13218,100.0,1.424,0.743,1.843,43.465,46.0,1867041
+fanout,F3b-1536v-hetero,blood-pool,1,1,shuffled,yes,23318,100.0,1.489,1.191,5.515,43.744,506.9,
+fanout,F3b-1536v-hetero,blood-pool,1,2,as built,yes,23447,100.0,1.525,0.935,2.218,43.153,507.7,
+fanout,F3b-1536v-hetero,blood-pool,1,3,as built,yes,22707,99.999,1.473,1.046,2.523,43.406,507.0,
+fanout,F3b-1536v-hetero,blood-pool,1,4,shuffled,yes,23327,100.0,1.488,0.941,2.233,43.13,504.8,
+fanout,F3b-1536v-hetero,blood-pool,2,1,as built,yes,24413,100.0,1.504,0.598,2.084,42.942,510.3,
+fanout,F3b-1536v-hetero,blood-pool,2,2,as built,yes,22160,100.0,1.514,0.851,1.976,43.082,509.0,
+fanout,F3b-1536v-hetero,blood-pool,2,3,shuffled,yes,24421,100.0,1.521,0.612,2.312,42.973,507.4,
+fanout,F3b-1536v-hetero,blood-pool,2,4,as built,yes,23996,100.0,1.471,0.769,2.134,42.955,504.8,
+fanout,F3b-1536v-hetero,blood-pool-fe,1,1,shuffled,yes,23528,100.0,1.207,1.23,2.733,43.464,507.6,
+fanout,F3b-1536v-hetero,blood-pool-fe,1,2,as built,yes,22981,100.0,1.302,1.004,2.372,43.316,506.8,
+fanout,F3b-1536v-hetero,blood-pool-fe,1,3,as built,yes,22580,100.0,1.292,1.053,2.557,43.419,507.4,
+fanout,F3b-1536v-hetero,blood-pool-fe,1,4,shuffled,yes,23107,100.0,1.19,1.042,2.436,43.194,506.9,
+fanout,F3b-1536v-hetero,blood-pool-fe,2,1,as built,yes,24665,100.0,1.313,0.791,2.46,43.039,507.7,
+fanout,F3b-1536v-hetero,blood-pool-fe,2,2,as built,yes,22528,100.0,1.254,0.841,1.977,42.936,509.7,
+fanout,F3b-1536v-hetero,blood-pool-fe,2,3,shuffled,yes,24199,100.0,1.309,0.724,2.171,43.014,510.5,
+fanout,F3b-1536v-hetero,blood-pool-fe,2,4,as built,yes,22757,100.0,1.252,0.599,2.033,42.876,507.5,
+fanout,F3b-1536v-hetero,blood-uring,1,1,shuffled,yes,20180,100.0,1.564,1.252,2.842,43.847,393.1,
+fanout,F3b-1536v-hetero,blood-uring,1,2,as built,yes,20218,100.0,1.569,0.819,2.329,43.504,413.1,
+fanout,F3b-1536v-hetero,blood-uring,1,3,as built,yes,19683,100.0,1.527,0.958,2.74,43.435,391.2,
+fanout,F3b-1536v-hetero,blood-uring,1,4,shuffled,yes,20194,100.0,1.528,1.057,2.589,43.626,411.5,
+fanout,F3b-1536v-hetero,blood-uring,2,1,as built,yes,21540,100.0,1.594,0.836,2.332,43.604,412.2,
+fanout,F3b-1536v-hetero,blood-uring,2,2,as built,yes,19293,100.0,1.494,0.772,2.139,43.268,410.9,
+fanout,F3b-1536v-hetero,blood-uring,2,3,shuffled,yes,22172,100.0,1.54,0.786,2.339,43.393,393.3,
+fanout,F3b-1536v-hetero,blood-uring,2,4,as built,yes,20452,100.0,1.557,0.695,2.269,43.234,393.1,
+fanout,F3b-1536v-hetero,final-epoll,1,1,shuffled,yes,17457,100.0,1.435,1.15,2.702,43.545,64.4,2754417
+fanout,F3b-1536v-hetero,final-epoll,1,2,as built,yes,14765,100.0,1.509,0.807,2.392,43.379,64.0,2857379
+fanout,F3b-1536v-hetero,final-epoll,1,3,as built,yes,14544,100.0,1.499,0.891,2.314,43.329,64.1,2850627
+fanout,F3b-1536v-hetero,final-epoll,1,4,shuffled,yes,14650,100.0,1.492,0.835,2.246,43.305,64.7,2845926
+fanout,F3b-1536v-hetero,final-epoll,2,1,as built,yes,16507,100.0,1.515,0.764,2.474,43.401,63.9,2779976
+fanout,F3b-1536v-hetero,final-epoll,2,2,as built,yes,13569,100.0,1.461,0.744,2.088,43.1,63.7,2879403
+fanout,F3b-1536v-hetero,final-epoll,2,3,shuffled,yes,17152,100.0,1.538,0.798,2.48,43.58,64.6,2778025
+fanout,F3b-1536v-hetero,final-epoll,2,4,as built,yes,15594,100.0,1.494,0.739,2.314,43.283,64.6,2787537
+fanout,F3b-1536v-hetero,final-epoll-fe,1,1,shuffled,yes,13574,100.0,0.888,1.189,2.342,43.006,64.5,2594880
+fanout,F3b-1536v-hetero,final-epoll-fe,1,2,as built,yes,13652,100.0,0.956,0.787,2.101,42.873,63.8,2565568
+fanout,F3b-1536v-hetero,final-epoll-fe,1,3,as built,yes,12722,100.0,0.932,0.768,1.907,42.712,63.8,2625927
+fanout,F3b-1536v-hetero,final-epoll-fe,1,4,shuffled,yes,13245,100.0,0.974,0.917,5.187,43.054,64.6,2601227
+fanout,F3b-1536v-hetero,final-epoll-fe,2,1,as built,yes,14355,100.0,0.957,0.703,2.02,42.689,64.2,2556983
+fanout,F3b-1536v-hetero,final-epoll-fe,2,2,as built,yes,12443,100.0,0.924,0.704,1.782,42.616,63.7,2618822
+fanout,F3b-1536v-hetero,final-epoll-fe,2,3,shuffled,yes,14970,100.0,0.967,0.754,1.862,42.777,64.9,2547838
+fanout,F3b-1536v-hetero,final-epoll-fe,2,4,as built,yes,13323,100.0,0.899,0.713,1.875,42.696,63.8,2586983
+fanout,F3c-2048v-hetero,blood-pool,1,1,shuffled,yes,32079,100.0,3.22,0.672,3.611,82.754,668.1,
+fanout,F3c-2048v-hetero,blood-pool,1,2,as built,yes,31517,100.0,3.217,0.962,3.919,83.392,668.1,
+fanout,F3c-2048v-hetero,blood-pool,1,3,as built,yes,31375,100.0,3.201,0.912,3.824,82.623,668.1,
+fanout,F3c-2048v-hetero,blood-pool,1,4,shuffled,yes,31113,100.0,3.195,1.064,3.917,82.504,668.3,
+fanout,F3c-2048v-hetero,blood-pool,2,1,as built,yes,33515,100.0,3.12,0.939,3.952,81.294,667.7,
+fanout,F3c-2048v-hetero,blood-pool,2,2,shuffled,yes,33578,100.0,3.223,0.798,3.958,82.662,668.3,
+fanout,F3c-2048v-hetero,blood-pool,2,3,as built,yes,30468,100.0,3.166,0.859,3.946,82.367,668.3,
+fanout,F3c-2048v-hetero,blood-pool,2,4,as built,yes,33920,100.0,3.213,0.711,3.73,81.924,668.3,
+fanout,F3c-2048v-hetero,blood-pool-fe,1,1,shuffled,yes,32095,100.0,2.63,0.786,3.34,81.743,668.2,
+fanout,F3c-2048v-hetero,blood-pool-fe,1,2,as built,yes,31361,100.0,2.696,0.793,4.003,81.566,667.6,
+fanout,F3c-2048v-hetero,blood-pool-fe,1,3,as built,yes,30757,100.0,2.678,0.892,3.905,81.648,667.8,
+fanout,F3c-2048v-hetero,blood-pool-fe,1,4,shuffled,yes,30938,100.0,2.722,0.869,8.869,81.906,668.2,
+fanout,F3c-2048v-hetero,blood-pool-fe,2,1,as built,yes,33335,100.0,2.645,0.959,3.806,80.527,667.9,
+fanout,F3c-2048v-hetero,blood-pool-fe,2,2,shuffled,yes,33147,100.0,2.761,0.666,3.695,81.515,667.0,
+fanout,F3c-2048v-hetero,blood-pool-fe,2,3,as built,yes,30859,100.0,2.657,0.83,3.677,80.955,668.0,
+fanout,F3c-2048v-hetero,blood-pool-fe,2,4,as built,yes,33421,100.0,2.814,0.833,3.913,81.493,671.7,
+fanout,F3c-2048v-hetero,blood-uring,1,1,shuffled,yes,28938,100.0,3.499,0.99,41.669,83.843,493.2,
+fanout,F3c-2048v-hetero,blood-uring,1,2,as built,yes,28528,100.0,3.402,1.09,12.059,82.495,474.2,
+fanout,F3c-2048v-hetero,blood-uring,1,3,as built,yes,27758,100.0,3.404,1.061,37.712,82.802,472.7,
+fanout,F3c-2048v-hetero,blood-uring,1,4,shuffled,yes,27860,100.0,3.44,1.063,40.203,82.591,488.8,
+fanout,F3c-2048v-hetero,blood-uring,2,1,as built,yes,28823,100.0,3.53,1.166,38.775,81.759,492.2,
+fanout,F3c-2048v-hetero,blood-uring,2,2,shuffled,yes,29721,100.0,7.332,1.093,46.594,85.547,484.4,
+fanout,F3c-2048v-hetero,blood-uring,2,3,as built,yes,26624,100.0,3.285,1.022,8.733,81.184,489.3,
+fanout,F3c-2048v-hetero,blood-uring,2,4,as built,yes,30092,100.0,3.972,1.027,40.298,83.342,493.4,
+fanout,F3c-2048v-hetero,final-epoll,1,1,shuffled,yes,23635,100.0,3.311,1.096,10.094,82.776,83.0,3639750
+fanout,F3c-2048v-hetero,final-epoll,1,2,as built,yes,22525,100.0,3.302,1.167,36.638,82.625,82.5,3667702
+fanout,F3c-2048v-hetero,final-epoll,1,3,as built,yes,21226,100.0,3.226,1.124,7.676,82.38,82.7,3696617
+fanout,F3c-2048v-hetero,final-epoll,1,4,shuffled,yes,21219,100.0,3.313,1.101,38.539,82.711,83.3,3683946
+fanout,F3c-2048v-hetero,final-epoll,2,1,as built,yes,24354,100.0,3.306,1.329,5.348,81.285,82.5,3590655
+fanout,F3c-2048v-hetero,final-epoll,2,2,shuffled,yes,22929,100.0,3.331,1.077,35.745,82.471,83.2,3592568
+fanout,F3c-2048v-hetero,final-epoll,2,3,as built,yes,20581,100.0,3.143,1.121,4.913,81.673,82.5,3722566
+fanout,F3c-2048v-hetero,final-epoll,2,4,as built,yes,22766,100.0,3.375,0.952,12.03,82.333,82.5,3605922
+fanout,F3c-2048v-hetero,final-epoll-fe,1,1,shuffled,yes,18809,100.0,2.017,0.899,2.733,81.218,83.2,3222650
+fanout,F3c-2048v-hetero,final-epoll-fe,1,2,as built,yes,16428,100.0,1.996,0.974,2.748,80.814,82.5,3323125
+fanout,F3c-2048v-hetero,final-epoll-fe,1,3,as built,yes,15882,100.0,1.927,1.014,2.672,80.209,81.9,3358242
+fanout,F3c-2048v-hetero,final-epoll-fe,1,4,shuffled,yes,15924,100.0,2.06,0.983,2.746,80.679,83.1,3339020
+fanout,F3c-2048v-hetero,final-epoll-fe,2,1,as built,yes,18072,100.0,1.965,1.216,3.041,80.13,82.1,3235112
+fanout,F3c-2048v-hetero,final-epoll-fe,2,2,shuffled,yes,17741,100.0,1.97,0.915,2.606,80.342,83.1,3251858
+fanout,F3c-2048v-hetero,final-epoll-fe,2,3,as built,yes,15992,100.0,1.971,1.065,2.728,80.198,82.5,3361634
+fanout,F3c-2048v-hetero,final-epoll-fe,2,4,as built,yes,18032,100.0,1.976,0.828,2.737,80.461,82.7,3226089
+fanout,F3d-1280v-4gbps-cliff,blood-pool,1,1,as built,yes,22554,100.0,0.938,1.342,2.716,42.915,423.8,
+fanout,F3d-1280v-4gbps-cliff,blood-pool,1,2,as built,yes,21532,100.0,0.972,0.975,2.162,42.664,423.2,
+fanout,F3d-1280v-4gbps-cliff,blood-pool,1,3,shuffled,yes,21961,100.0,0.959,1.096,2.35,42.763,423.6,
+fanout,F3d-1280v-4gbps-cliff,blood-pool,1,4,as built,yes,21397,100.0,0.993,1.002,2.246,42.765,424.1,
+fanout,F3d-1280v-4gbps-cliff,blood-pool,2,1,shuffled,yes,23416,100.0,1.002,0.913,1.915,42.629,423.6,
+fanout,F3d-1280v-4gbps-cliff,blood-pool,2,2,as built,yes,23809,100.0,0.958,0.928,2.034,42.572,423.8,
+fanout,F3d-1280v-4gbps-cliff,blood-pool,2,3,as built,yes,21382,100.0,0.946,1.083,2.374,42.802,423.6,
+fanout,F3d-1280v-4gbps-cliff,blood-pool,2,4,shuffled,yes,23413,100.0,0.934,0.89,1.981,42.437,423.1,
+fanout,F3d-1280v-4gbps-cliff,blood-pool-fe,1,1,as built,yes,21989,100.0,0.813,1.485,2.744,43.063,423.7,
+fanout,F3d-1280v-4gbps-cliff,blood-pool-fe,1,2,as built,yes,21523,100.0,0.841,0.991,2.121,42.684,423.5,
+fanout,F3d-1280v-4gbps-cliff,blood-pool-fe,1,3,shuffled,yes,22751,100.0,0.825,1.278,2.655,42.801,423.7,
+fanout,F3d-1280v-4gbps-cliff,blood-pool-fe,1,4,as built,yes,21819,100.0,0.839,0.922,1.984,42.586,423.5,
+fanout,F3d-1280v-4gbps-cliff,blood-pool-fe,2,1,shuffled,yes,23611,100.0,0.85,0.911,1.902,42.553,423.3,
+fanout,F3d-1280v-4gbps-cliff,blood-pool-fe,2,2,as built,yes,23444,100.0,0.836,0.969,2.19,42.614,423.5,
+fanout,F3d-1280v-4gbps-cliff,blood-pool-fe,2,3,as built,yes,21534,100.0,0.794,1.078,2.383,42.623,423.2,
+fanout,F3d-1280v-4gbps-cliff,blood-pool-fe,2,4,shuffled,yes,23522,100.0,0.835,0.903,2.007,42.529,423.2,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,1,1,as built,yes,19857,100.0,1.01,1.496,2.904,43.41,286.6,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,1,2,as built,yes,18361,100.0,1.062,1.003,2.226,43.055,306.1,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,1,3,shuffled,yes,18362,100.0,0.942,1.277,2.602,43.045,290.5,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,1,4,as built,yes,18583,100.0,0.984,1.006,2.253,42.837,305.7,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,2,1,shuffled,yes,20307,100.0,1.039,0.861,1.996,42.816,290.7,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,2,2,as built,yes,20354,100.0,1.0,1.003,2.223,42.782,308.3,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,2,3,as built,yes,17931,100.0,0.977,1.083,2.336,43.059,305.5,
+fanout,F3d-1280v-4gbps-cliff,blood-uring,2,4,shuffled,yes,20064,100.0,1.075,0.921,2.098,42.901,293.2,
+fanout,F3d-1280v-4gbps-cliff,final-epoll,1,1,as built,yes,15041,100.0,0.94,0.898,4.641,42.818,55.5,2452036
+fanout,F3d-1280v-4gbps-cliff,final-epoll,1,2,as built,yes,13266,100.0,0.968,0.933,2.17,42.852,55.0,2483065
+fanout,F3d-1280v-4gbps-cliff,final-epoll,1,3,shuffled,yes,13643,100.0,0.919,1.057,2.392,42.856,55.8,2489945
+fanout,F3d-1280v-4gbps-cliff,final-epoll,1,4,as built,yes,13648,100.0,0.967,0.96,2.246,42.848,55.2,2472429
+fanout,F3d-1280v-4gbps-cliff,final-epoll,2,1,shuffled,yes,15079,100.0,0.976,0.828,2.152,42.777,56.3,2418619
+fanout,F3d-1280v-4gbps-cliff,final-epoll,2,2,as built,yes,14923,100.0,0.972,0.892,2.381,42.868,54.9,2441487
+fanout,F3d-1280v-4gbps-cliff,final-epoll,2,3,as built,yes,13117,100.0,0.927,0.969,2.291,42.753,55.4,2508404
+fanout,F3d-1280v-4gbps-cliff,final-epoll,2,4,shuffled,yes,15489,100.0,0.966,0.828,2.182,42.774,55.9,2422996
+fanout,F3d-1280v-4gbps-cliff,final-epoll-fe,1,1,as built,yes,13856,100.0,0.439,1.409,5.174,6.382,54.9,2157301
+fanout,F3d-1280v-4gbps-cliff,final-epoll-fe,1,2,as built,yes,12287,100.0,0.48,0.89,1.871,3.297,55.2,2201736
+fanout,F3d-1280v-4gbps-cliff,final-epoll-fe,1,3,shuffled,yes,11860,100.0,0.457,1.121,2.266,4.251,55.8,2224739
+fanout,F3d-1280v-4gbps-cliff,final-epoll-fe,1,4,as built,yes,12426,100.0,0.443,0.933,1.997,2.837,55.0,2205968
+fanout,F3d-1280v-4gbps-cliff,final-epoll-fe,2,1,shuffled,yes,13600,100.0,0.471,0.803,1.809,2.71,56.2,2166695
+fanout,F3d-1280v-4gbps-cliff,final-epoll-fe,2,2,as built,yes,13560,100.0,0.465,0.826,1.808,2.615,55.1,2165501
+fanout,F3d-1280v-4gbps-cliff,final-epoll-fe,2,3,as built,yes,11806,100.0,0.488,0.976,2.141,4.154,55.0,2207287
+fanout,F3d-1280v-4gbps-cliff,final-epoll-fe,2,4,shuffled,yes,13735,100.0,0.45,0.849,1.838,2.779,55.3,2175748
+fanout,F4-512v-skew-15pct,blood-pool,1,1,as built,yes,27247,99.997,1.805,4.163,12.661,50.326,225.1,
+fanout,F4-512v-skew-15pct,blood-pool,1,2,shuffled,yes,27664,99.999,1.689,2.862,10.238,46.217,225.8,
+fanout,F4-512v-skew-15pct,blood-pool,1,3,as built,yes,26748,100.0,1.86,2.405,10.574,57.617,228.0,
+fanout,F4-512v-skew-15pct,blood-pool,1,4,as built,yes,27448,99.999,1.761,3.055,11.342,60.227,226.7,
+fanout,F4-512v-skew-15pct,blood-pool,2,1,shuffled,yes,29017,100.0,1.905,4.061,12.983,59.411,226.9,
+fanout,F4-512v-skew-15pct,blood-pool,2,2,as built,yes,26504,99.999,1.884,2.243,9.72,58.918,225.5,
+fanout,F4-512v-skew-15pct,blood-pool,2,3,as built,yes,28996,100.0,1.799,3.417,11.346,46.368,225.6,
+fanout,F4-512v-skew-15pct,blood-pool,2,4,shuffled,yes,29632,99.999,1.781,3.731,12.601,54.162,225.5,
+fanout,F4-512v-skew-15pct,blood-pool-fe,1,1,as built,yes,27720,99.999,1.708,3.186,10.576,56.626,225.8,
+fanout,F4-512v-skew-15pct,blood-pool-fe,1,2,shuffled,yes,27885,99.999,1.725,2.945,10.474,56.389,226.5,
+fanout,F4-512v-skew-15pct,blood-pool-fe,1,3,as built,yes,27143,99.999,1.775,2.862,10.455,44.973,224.2,
+fanout,F4-512v-skew-15pct,blood-pool-fe,1,4,as built,yes,26895,100.0,1.849,3.571,11.319,60.021,226.6,
+fanout,F4-512v-skew-15pct,blood-pool-fe,2,1,shuffled,yes,29553,99.999,1.863,3.557,12.158,58.062,224.1,
+fanout,F4-512v-skew-15pct,blood-pool-fe,2,2,as built,yes,26750,100.0,1.818,2.971,10.662,56.69,226.8,
+fanout,F4-512v-skew-15pct,blood-pool-fe,2,3,as built,yes,29962,99.999,1.675,3.053,11.572,57.416,227.3,
+fanout,F4-512v-skew-15pct,blood-pool-fe,2,4,shuffled,yes,29691,99.998,1.794,3.296,11.545,47.739,225.2,
+fanout,F4-512v-skew-15pct,blood-uring,1,1,as built,yes,23855,100.0,1.948,3.754,13.163,55.445,174.1,
+fanout,F4-512v-skew-15pct,blood-uring,1,2,shuffled,yes,23652,99.999,1.856,3.913,12.842,58.164,177.9,
+fanout,F4-512v-skew-15pct,blood-uring,1,3,as built,yes,23323,100.0,1.94,3.447,12.788,51.175,181.4,
+fanout,F4-512v-skew-15pct,blood-uring,1,4,as built,yes,23089,99.998,1.986,4.043,12.833,49.496,180.4,
+fanout,F4-512v-skew-15pct,blood-uring,2,1,shuffled,yes,26141,99.996,1.94,5.854,14.82,50.698,174.0,
+fanout,F4-512v-skew-15pct,blood-uring,2,2,as built,yes,22776,100.0,1.964,3.411,12.358,52.474,181.2,
+fanout,F4-512v-skew-15pct,blood-uring,2,3,as built,yes,26665,100.0,1.719,5.585,14.625,48.853,179.8,
+fanout,F4-512v-skew-15pct,blood-uring,2,4,shuffled,yes,24359,99.999,1.863,3.68,13.068,45.961,180.1,
+fanout,F4-512v-skew-15pct,final-epoll,1,1,as built,yes,19124,100.0,2.054,1.76,7.957,66.173,28.5,1765177
+fanout,F4-512v-skew-15pct,final-epoll,1,2,shuffled,yes,19297,99.998,2.051,1.643,7.639,68.666,29.0,1771792
+fanout,F4-512v-skew-15pct,final-epoll,1,3,as built,yes,18132,99.999,2.088,1.187,7.711,69.289,28.3,1759895
+fanout,F4-512v-skew-15pct,final-epoll,1,4,as built,yes,19062,100.0,2.109,1.533,7.999,68.615,28.5,1770098
+fanout,F4-512v-skew-15pct,final-epoll,2,1,shuffled,yes,20683,99.999,2.1,1.771,8.08,69.332,28.9,1746314
+fanout,F4-512v-skew-15pct,final-epoll,2,2,as built,yes,18256,100.0,2.164,1.42,7.959,69.971,28.3,1781190
+fanout,F4-512v-skew-15pct,final-epoll,2,3,as built,yes,21153,99.998,2.076,2.155,9.247,68.116,28.3,1749332
+fanout,F4-512v-skew-15pct,final-epoll,2,4,shuffled,yes,19861,100.0,2.157,1.849,10.111,68.705,29.5,1761935
+fanout,F4-512v-skew-15pct,final-epoll-fe,1,1,as built,yes,8866,100.0,0.735,0.391,1.997,43.419,28.1,1054497
+fanout,F4-512v-skew-15pct,final-epoll-fe,1,2,shuffled,yes,8587,100.0,0.808,0.419,1.948,63.22,28.9,1051060
+fanout,F4-512v-skew-15pct,final-epoll-fe,1,3,as built,yes,8662,100.0,0.757,0.391,2.31,44.009,28.0,1049829
+fanout,F4-512v-skew-15pct,final-epoll-fe,1,4,as built,yes,8758,99.999,0.751,0.39,1.799,43.823,28.5,1053572
+fanout,F4-512v-skew-15pct,final-epoll-fe,2,1,shuffled,yes,9538,100.0,0.744,0.401,1.506,43.476,28.7,1046584
+fanout,F4-512v-skew-15pct,final-epoll-fe,2,2,as built,yes,8611,100.0,0.72,0.389,1.707,43.188,28.8,1053766
+fanout,F4-512v-skew-15pct,final-epoll-fe,2,3,as built,yes,9580,100.0,0.749,0.414,1.667,61.844,28.5,1044327
+fanout,F4-512v-skew-15pct,final-epoll-fe,2,4,shuffled,yes,9123,99.998,0.725,0.378,1.563,43.409,28.9,1051931
+fanout,F6-16c-512v-lossy-m2m,blood-pool,1,1,as built,yes,15042,99.989,4.489,0.306,20.826,91.024,216.0,
+fanout,F6-16c-512v-lossy-m2m,blood-pool,1,2,as built,yes,14805,99.996,4.737,0.312,21.256,83.457,215.9,
+fanout,F6-16c-512v-lossy-m2m,blood-pool,1,3,shuffled,yes,15012,99.988,4.822,0.316,21.701,83.748,216.4,
+fanout,F6-16c-512v-lossy-m2m,blood-pool,1,4,as built,yes,15076,99.991,4.68,0.323,21.523,88.276,216.7,
+fanout,F6-16c-512v-lossy-m2m,blood-pool,2,1,as built,yes,16300,99.995,4.596,0.358,20.262,79.487,216.5,
+fanout,F6-16c-512v-lossy-m2m,blood-pool,2,2,shuffled,yes,16168,99.989,4.647,0.337,20.104,81.738,216.0,
+fanout,F6-16c-512v-lossy-m2m,blood-pool,2,3,as built,yes,16426,99.986,4.958,0.325,21.623,83.626,216.5,
+fanout,F6-16c-512v-lossy-m2m,blood-pool,2,4,as built,yes,15991,99.991,4.429,0.315,20.09,83.594,216.1,
+fanout,F6-16c-512v-lossy-m2m,blood-pool-fe,1,1,as built,yes,15489,99.996,4.19,0.327,19.147,60.398,216.1,
+fanout,F6-16c-512v-lossy-m2m,blood-pool-fe,1,2,as built,yes,15096,99.993,4.623,0.334,21.251,83.504,216.1,
+fanout,F6-16c-512v-lossy-m2m,blood-pool-fe,1,3,shuffled,yes,14834,99.981,5.046,0.315,23.893,93.785,215.8,
+fanout,F6-16c-512v-lossy-m2m,blood-pool-fe,1,4,as built,yes,15192,99.995,4.551,0.314,21.016,83.658,215.0,
+fanout,F6-16c-512v-lossy-m2m,blood-pool-fe,2,1,as built,yes,16391,99.993,4.509,0.365,20.145,88.44,216.7,
+fanout,F6-16c-512v-lossy-m2m,blood-pool-fe,2,2,shuffled,yes,15763,99.99,5.028,0.305,22.587,91.766,215.6,
+fanout,F6-16c-512v-lossy-m2m,blood-pool-fe,2,3,as built,yes,16595,99.996,4.616,0.342,20.848,81.49,215.7,
+fanout,F6-16c-512v-lossy-m2m,blood-pool-fe,2,4,as built,yes,16465,99.985,4.81,0.316,22.021,83.6,216.0,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,1,1,as built,yes,12866,99.991,4.709,0.287,22.604,83.761,164.5,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,1,2,as built,yes,13129,99.991,4.542,0.291,21.387,91.202,165.7,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,1,3,shuffled,yes,13258,99.995,4.286,0.34,20.1,82.362,163.7,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,1,4,as built,yes,12651,99.984,4.719,0.291,40.901,91.485,156.7,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,2,1,as built,yes,14173,99.998,4.106,0.347,19.832,78.86,155.9,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,2,2,shuffled,yes,13710,99.987,4.843,0.308,36.251,92.044,156.0,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,2,3,as built,yes,14791,99.986,4.414,0.319,20.899,83.7,163.9,
+fanout,F6-16c-512v-lossy-m2m,blood-uring,2,4,as built,yes,13973,99.99,4.231,0.275,20.585,83.52,163.7,
+fanout,F6-16c-512v-lossy-m2m,final-epoll,1,1,as built,yes,11675,99.985,4.312,0.292,20.017,93.588,31.6,1379882
+fanout,F6-16c-512v-lossy-m2m,final-epoll,1,2,as built,yes,11457,99.99,3.861,0.304,17.447,83.363,31.7,1379434
+fanout,F6-16c-512v-lossy-m2m,final-epoll,1,3,shuffled,yes,11706,99.993,3.868,0.311,17.161,83.644,32.5,1380296
+fanout,F6-16c-512v-lossy-m2m,final-epoll,1,4,as built,yes,11655,99.993,3.829,0.31,17.131,83.416,31.8,1384638
+fanout,F6-16c-512v-lossy-m2m,final-epoll,2,1,as built,yes,12139,99.989,4.398,0.3,20.651,90.845,31.6,1348121
+fanout,F6-16c-512v-lossy-m2m,final-epoll,2,2,shuffled,yes,12366,99.994,4.07,0.305,17.735,83.756,32.0,1357542
+fanout,F6-16c-512v-lossy-m2m,final-epoll,2,3,as built,yes,12797,99.998,3.97,0.32,17.68,83.45,32.4,1351131
+fanout,F6-16c-512v-lossy-m2m,final-epoll,2,4,as built,yes,12455,99.993,4.055,0.314,17.491,83.814,32.2,1356964
+fanout,F6-16c-512v-lossy-m2m,final-epoll-fe,1,1,as built,yes,8272,99.985,2.822,0.24,14.776,92.441,32.4,1116038
+fanout,F6-16c-512v-lossy-m2m,final-epoll-fe,1,2,as built,yes,8084,99.99,2.699,0.245,14.462,83.678,31.4,1108409
+fanout,F6-16c-512v-lossy-m2m,final-epoll-fe,1,3,shuffled,yes,8190,99.993,2.368,0.284,14.288,83.571,32.3,1115729
+fanout,F6-16c-512v-lossy-m2m,final-epoll-fe,1,4,as built,yes,8060,99.992,2.477,0.256,14.603,83.703,31.1,1111817
+fanout,F6-16c-512v-lossy-m2m,final-epoll-fe,2,1,as built,yes,8828,99.996,1.983,0.242,14.114,64.433,31.9,1090608
+fanout,F6-16c-512v-lossy-m2m,final-epoll-fe,2,2,shuffled,yes,8892,99.989,2.114,0.248,13.475,78.821,32.1,1103598
+fanout,F6-16c-512v-lossy-m2m,final-epoll-fe,2,3,as built,yes,8866,99.993,1.908,0.256,13.57,60.773,31.7,1093280
+fanout,F6-16c-512v-lossy-m2m,final-epoll-fe,2,4,as built,yes,8841,99.994,2.225,0.258,13.985,81.9,31.0,1089446
