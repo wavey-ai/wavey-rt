@@ -40,7 +40,7 @@ residue() { # name, compiler flags
   # It has a workspace, and with that a profile, of its own.
   CARGO_TARGET_DIR="$root/arm-$1/identity" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$flags $2" \
-    CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} \
+    CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-fat} \
     cargo test --release --manifest-path wavey-rt-identity/Cargo.toml --target $target \
     --test residue
 }
@@ -55,17 +55,17 @@ start() { # a function and its arguments, the first of them a name
   "$@" > "$root/arm-$2.log" 2>&1 & ids+=($!); names+=("$2")
 }
 start run tests "" --lib -- --nocapture crypto::
-start residue generic ""
+start profile thin "" LTO=thin
 start profile fat "" LTO=fat
 start profile fat-1-unit "" LTO=fat CODEGEN_UNITS=1
 start profile no-lto "" LTO=false
 start profile no-lto-1-unit "" LTO=false CODEGEN_UNITS=1
-start profile opt-2 "" OPT_LEVEL=2
+start profile opt-2 "" LTO=thin OPT_LEVEL=2
 start profile opt-2-fat-1-unit "" OPT_LEVEL=2 LTO=fat CODEGEN_UNITS=1
 start profile opt-2-no-lto "" OPT_LEVEL=2 LTO=false
-start residue neoverse-n1 -Ctarget-cpu=neoverse-n1
-start residue neoverse-v2 -Ctarget-cpu=neoverse-v2
-start residue apple-m1 -Ctarget-cpu=apple-m1
+start profile neoverse-n1 -Ctarget-cpu=neoverse-n1 LTO=thin
+start profile neoverse-v2 -Ctarget-cpu=neoverse-v2 LTO=thin
+start profile apple-m1 -Ctarget-cpu=apple-m1 LTO=thin
 bad=0
 for i in "${!ids[@]}"; do
   name=${names[$i]} log="$root/arm-${names[$i]}.log"
