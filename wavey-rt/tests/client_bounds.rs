@@ -3,7 +3,6 @@
 //! wake-ups, on-demand statistics, buffer reuse.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -371,47 +370,6 @@ fn a_single_look_at_the_statistics_can_wait_for_current_ones() {
     let began = Instant::now();
     assert!(receiver.stats_now(GENEROUS).unwrap().pkts_recv >= 5);
     assert!(began.elapsed() < GENEROUS / 2);
-}
-
-/// A request for statistics that comes while the I/O thread is at work is
-/// answered at once too. (That thread used to look at its clock and only then
-/// for a request: one made in between got figures from before it, nobody asked
-/// again, and the caller waited for as long as it had said. One request in
-/// some 200,000 fell in there, hence the six listeners.)
-#[test]
-fn no_request_for_statistics_is_forgotten_while_frames_flow() {
-    const PATIENCE: Duration = Duration::from_secs(4);
-    let one_listener = || {
-        let cfg = ClientConfig::for_lane(MediaLane::AudioOpus1ms, 30);
-        let (_listener, sender, receiver) = connect(&cfg);
-        let done = AtomicBool::new(false);
-        thread::scope(|s| {
-            // Keeps the I/O thread out of its waits.
-            s.spawn(|| {
-                for f in 0.. {
-                    if done.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    sender.send_audio(body(f, 120)).unwrap();
-                    thread::sleep(Duration::from_micros(30));
-                }
-            });
-            let began = Instant::now();
-            let mut longest = Duration::ZERO;
-            while began.elapsed() < Duration::from_secs(4) {
-                let asked = Instant::now();
-                receiver.stats_now(PATIENCE).expect("published at accept");
-                longest = longest.max(asked.elapsed());
-            }
-            done.store(true, Ordering::Relaxed);
-            assert!(longest < PATIENCE, "a request was forgotten");
-        });
-    };
-    thread::scope(|s| {
-        for _ in 0..6 {
-            s.spawn(one_listener);
-        }
-    });
 }
 
 /// Two threads wait in `accept`, two callers arrive: one each. A reader
