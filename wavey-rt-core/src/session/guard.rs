@@ -131,8 +131,9 @@ const FIRST: u64 = 1 << 32;
 
 /// How far ahead of the newest a datagram may be: at 30,000 packets a second
 /// the packets of six hours. Sequence numbers come round, so one further on
-/// is taken for one of long ago that is repeated.
-const AHEAD: i32 = 5 << 27;
+/// is taken for one of long ago that is repeated. So is one as far behind: a
+/// little further back and it would be ahead of what the receiver waits for.
+const AHEAD: u32 = 5 << 27;
 
 impl Default for Seen {
     /// None has arrived. The one after the newest is not number 0 but one that
@@ -365,10 +366,11 @@ impl ReplayGuard {
         of_kind.filter(|s| !s.is_empty()).map(|s| s.newest).max()
     }
 
-    /// Whether `seq` is too far ahead to be ahead (see [`AHEAD`]).
+    /// Whether `seq` is too far from the newest of `kind` on any path to be one
+    /// of now (see [`AHEAD`]).
     pub fn long_ago(&self, kind: Kind, seq: u32) -> bool {
-        self.newest(kind)
-            .is_some_and(|n| seq.wrapping_sub(n as u32) as i32 > AHEAD)
+        let far = |n: u64| (seq.wrapping_sub(n as u32) as i32).unsigned_abs() > AHEAD;
+        self.newest(kind).is_some_and(far)
     }
 
     /// `seq` counted on past 32 bits: the one nearest to the newest of its

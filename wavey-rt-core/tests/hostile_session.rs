@@ -335,6 +335,59 @@ fn a_datagram_recorded_billions_of_packets_ago_is_not_new() {
     }
 }
 
+/// The same at the distances where a number turns from behind to ahead, for the guard
+/// and for the window of the receiver, and for one of another path that never arrived
+/// there and has none after it. In a pause of the stream the window would follow it.
+#[test]
+fn nothing_of_long_ago_moves_the_window() {
+    const HALF: u32 = 1 << 31;
+    let far = [HALF - 1, HALF, HALF + 1, 5 << 27, (5 << 27) + 1, (27 << 27) - 1];
+    for (by, path) in far.iter().flat_map(|&by| [(by, 0u8), (by, 1)]) {
+        let (mut rx, k) = session(SessionConfig {
+            delivery_mode: DeliveryMode::Immediate,
+            ..SessionConfig::default()
+        });
+        rx.paths_mut().add_or_update(1, "192.0.2.2:9000".parse().unwrap(), 1);
+        let packet = |seq: u32, path: u8, t: u64| {
+            let mut h = w::header(PacketType::SourceData, 0, 1, seq, t as u32);
+            h.path_id = path;
+            w::source(h, (seq, 0, 1), &[1; 100], Some(&k))
+        };
+        let mut give = |mut d: Vec<u8>, t: u64| {
+            rx.on_datagram(t, &mut d);
+            let mut n = 0;
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {
+                n += 1;
+            }
+            (rx.last_arrival(), n)
+        };
+        let (mut t, mut seq) = (1_000, 0);
+        for n in 0..10 {
+            give(packet(n, (n % 2) as u8, t), t);
+        }
+        // On path 1 it is the one after the newest. On path 0 it did arrive.
+        let recorded = packet(11, path, t);
+        give(packet(11, 0, t), t);
+        let last = 11 + by;
+        while seq < last {
+            seq = last.min(seq + (1 << 28));
+            t += 1_000_000;
+            for n in (0..100).rev() {
+                give(packet(seq - n, 0, t), t);
+            }
+        }
+        let old = give(recorded, t + 1_000_000);
+        let after = (1..=500).filter(|n| {
+            let t = t + 1_000_000 + u64::from(*n) * 1_000;
+            give(packet(seq + n, 0, t), t) == (Arrival::Newest, 1)
+        });
+        assert_eq!((old.1, after.count()), (0, 500), "{by} packets ago, path {path}");
+        if by > 5 << 27 {
+            assert_eq!(old.0, Arrival::Unproven, "{by} packets ago, path {path}");
+        }
+    }
+}
+
 // ----- Feedback -----
 
 /// A loss rate is a million at most. A greater one is taken for that, in every

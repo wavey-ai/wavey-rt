@@ -3091,8 +3091,13 @@ impl Session {
         // The retransmit flag is not authenticated: retransmissions are
         // noted too, or one of them could be repeated as an original.
         let arrival = self.arrived(Kind::Source, &common);
-        // (Older than the guard can tell may still be a retransmission in time.)
-        if arrival == Arrival::Unproven && self.replay.long_ago(Kind::Source, seq) {
+        // (Older than the guard can tell may still be a retransmission in time. And
+        // the newest of a path that was idle can be one of long ago on the others.)
+        let ahead = seq.wrapping_sub(self.rcv_start) as usize;
+        if (arrival == Arrival::Unproven || ahead >= self.ring_slots / 2)
+            && self.replay.long_ago(Kind::Source, seq)
+        {
+            self.last_arrival = Arrival::Unproven;
             return false;
         }
         if !is_rexmit && arrival != Arrival::Unproven {
