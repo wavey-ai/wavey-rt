@@ -2936,8 +2936,8 @@ impl Ring {
         min_complete: u32,
         timeout: Option<Duration>,
     ) -> io::Result<usize> {
-        if min_complete != 0 {
-            self.forget_deadline();
+        if min_complete != 0 && self.rx.has_alarm {
+            return self.wait_without_alarm(min_complete, timeout);
         }
         self.submit_wait(min_complete, timeout, 0)
     }

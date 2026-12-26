@@ -3353,6 +3353,10 @@ mod tests {
         /// called off, and the port is free when batch and socket are gone.
         #[test]
         fn gro_is_turned_on_beside_the_receiving_thread() {
+            // (A process that another test starts would keep the port.)
+            if !crate::alone::alone() {
+                return;
+            }
             let (p, _) = socket("127.0.0.1");
             let order = |steps: usize| {
                 let (s, a) = socket("127.0.0.1");

@@ -1573,7 +1573,12 @@ mod tests {
     }
 
     /// Runs `turn` until it says that the machine let it show something.
+    /// In a process of its own, where nothing but the turn itself makes its
+    /// thread sleep.
     fn until_shown(mut turn: impl FnMut() -> bool) {
+        if !crate::alone::alone() {
+            return;
+        }
         let t0 = Instant::now();
         while !turn() {
             assert!(

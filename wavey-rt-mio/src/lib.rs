@@ -41,6 +41,8 @@ mod admission;
 mod ahead;
 #[cfg(all(target_os = "linux", target_pointer_width = "64", not(wavey_rt_scan)))]
 mod alarm;
+#[cfg(all(test, target_os = "linux"))]
+mod alone;
 mod batch;
 mod feedback_wait;
 mod held;
