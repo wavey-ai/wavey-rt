@@ -37,6 +37,11 @@
 //! The first viewer of video got a frame 0.005 to 0.03 ms later there, and the
 //! p99 of 256 viewers was 0.015 ms later. With a card there is more to win.
 //!
+//! With 2 shards there it saves more (another program, 14 pairs a case): 128 x 2
+//! -16% [-18, -11], 400 x 2 -21% [-24, -11], 32 x 10 -5% [-7, -4], 400 x audio
+//! level. The median came 0.08 and 0.21 ms sooner with 128 and 400 viewers of
+//! video, the first viewer 0.02 to 0.03 ms later.
+//!
 //! **One shard.** 32 trains or 64 kB, between two machines with virtio cards,
 //! against a submit for every train (CPU of the server process, 8 interleaved
 //! runs a side, 95% intervals):
