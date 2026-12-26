@@ -173,6 +173,9 @@ pub struct SessionConfig {
     /// receivers sets [`FeedbackMode::OnChange`] here; `wavey-rt`'s
     /// `ClientConfig` and `MeshRelay` do so by themselves.
     pub feedback: FeedbackMode,
+    /// Where the proactive repairs of a frame go, and how soon a receiver
+    /// asks for what they did not mend.
+    pub repair_timing: RepairTiming,
 }
 
 impl Default for SessionConfig {
@@ -193,6 +196,7 @@ impl Default for SessionConfig {
             crypto: None,
             limits: SessionLimits::default(),
             feedback: FeedbackMode::default(),
+            repair_timing: RepairTiming::default(),
         }
     }
 }
@@ -975,6 +979,8 @@ pub use guard::{Arrival, SessionLimits};
 mod report;
 pub use report::FeedbackMode;
 use report::Reported;
+mod frame_end;
+pub use frame_end::RepairTiming;
 
 /// Largest control datagram held in the session itself: a feedback without
 /// NAK ranges (60 bytes sealed) or an RTT sync.
@@ -1207,6 +1213,11 @@ pub struct Session {
     /// Smoothed inter-arrival spacing (µs) between proactive `CodedRepair`
     /// symbols (adapts `fec_wait` to actual bitrate / FEC cadence).
     proactive_repair_gap_us: u64,
+    /// `RepairTiming::FrameEnd`: the newest packet the last proactive repair
+    /// covered, when that came, and the time between repairs of one frame.
+    frame_repair_end: u32,
+    frame_repair_us: u64,
+    frame_repair_gap_us: u64,
     /// Sliding-window RLNC decoder.
     fec_dec: FecDecoder,
     /// Row operations the peer may still make it do.
@@ -1343,6 +1354,9 @@ impl Session {
             fec_dec: FecDecoder::new(),
             last_proactive_repair_us: 0,
             proactive_repair_gap_us: 2_000,
+            frame_repair_end: 0,
+            frame_repair_us: 0,
+            frame_repair_gap_us: 0,
             eligible_scratch: Vec::new(),
             rcv_unwrap_base_seq: 0,
             rcv_unwrap_base_u64: 1u64 << 32,
@@ -2300,6 +2314,10 @@ impl Session {
             return;
         }
         self.fec_credit = self.fec_credit.saturating_add(rate_ppm);
+        if self.holds_repairs(meta, rate_ppm) {
+            self.schedule_fec_at_frame_end(now_us, last_sent_seq, meta, prio, rate_ppm);
+            return;
+        }
         let multi_frag_end = meta.frag_count > 1 && meta.frag_idx + 1 >= meta.frag_count;
         let close_tail_always = multi_frag_end && self.closes_tails();
         let threshold = if close_tail_always {
@@ -2308,14 +2326,6 @@ impl Session {
             350_000
         } else {
             1_000_000
-        };
-        let max_age_us = if self.cfg.latency_us > 0 {
-            self.cfg
-                .latency_us
-                .saturating_sub(3_000)
-                .max((self.cfg.latency_us * 3) / 4)
-        } else {
-            u64::MAX
         };
         let max_tail_repairs = if close_tail_always {
             self.tail_repairs(meta.frag_count)
@@ -2328,35 +2338,7 @@ impl Session {
             && self.snd_proactive_repairs.len() < MAX_PENDING_REPAIRS
         {
             self.fec_credit = self.fec_credit.saturating_sub(1_000_000);
-            let avail = last_sent_seq.wrapping_sub(self.snd_first).wrapping_add(1) as usize;
-            let mut w = (self.cfg.fec_window as usize).min(avail).max(1);
-            let mut win_base = last_sent_seq.wrapping_sub((w - 1) as u32);
-            // Time-bound the sliding window so proactive repairs never mix in
-            // already-expired source packets (prevents window poisoning on low-rate
-            // audio and tight-budget inter-frame boundaries).
-            while w > 1 {
-                match self.snd.get((win_base as usize) & self.snd_mask) {
-                    Some(s)
-                        if s.seq == win_base
-                            && now_us.saturating_sub(s.origin_us) <= max_age_us =>
-                    {
-                        break
-                    }
-                    _ => {
-                        win_base = win_base.wrapping_add(1);
-                        w -= 1;
-                    }
-                }
-            }
-            let seed = self.next_seed();
-            self.snd_proactive_repairs.push_back(PendingRepair {
-                due_us: now_us,
-                win_base,
-                win_len: w as u16,
-                seed,
-                reactive: false,
-                priority: prio,
-            });
+            self.queue_proactive_repair(now_us, last_sent_seq, prio);
             if multi_frag_end {
                 tail_emitted += 1;
                 if tail_emitted >= max_tail_repairs {
@@ -3280,6 +3262,9 @@ impl Session {
         self.fec_recovered_slab = slab;
         self.fec_recovered_meta.clear();
         self.fec_recovered_slab.clear();
+        if !rh.is_reactive() {
+            self.note_frame_end(now_us, win_end);
+        }
         true
     }
 
@@ -3755,6 +3740,9 @@ impl Session {
                 self.tail_armed = false;
                 self.tail_deadline_us = u64::MAX;
             }
+            if meta.frag_count > 1 && !self.tail_armed {
+                self.note_frame_end(now_us, seq);
+            }
         }
 
         // Advance contiguous ACK point. It stands on the first sequence that
@@ -3834,7 +3822,9 @@ impl Session {
                 // Immediate mode: wait just long enough for the next in-flight
                 // proactive repair (sub-ms for 4K video, ~6-8 ms for 1 ms audio)
                 // so FEC misses trigger ARQ as fast as possible!
-                let want = (gap * 2).clamp(600, 8_000);
+                let want = self
+                    .frame_wait_us(first_missing)
+                    .unwrap_or((gap * 2).clamp(600, 8_000));
                 if arq_slack > 0 {
                     want.min(arq_slack as u64)
                 } else {
@@ -4343,6 +4333,7 @@ impl Session {
                     }
                     self.record_loss_gap(now_us, first_miss, count, ref_ts);
                     self.rcv_highest = self.expected_tail_seq;
+                    self.note_frame_cut(now_us);
                 }
             }
         }

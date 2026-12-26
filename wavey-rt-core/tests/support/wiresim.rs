@@ -10,8 +10,8 @@
 use std::collections::BinaryHeap;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, FeedbackMode, Priority, Session,
-    SessionConfig, SessionLimits, DEFAULT_MTU_PAYLOAD as MTU,
+    DeliveredPacket, DeliveryMode, EphemeralKeypair, FecMode, FeedbackMode, Priority, RepairTiming,
+    Session, SessionConfig, SessionLimits, DEFAULT_MTU_PAYLOAD as MTU,
 };
 
 #[derive(Clone)]
@@ -68,6 +68,8 @@ pub struct SimCase {
     pub turn_us: u64,
     /// When the receiver reports.
     pub feedback: FeedbackMode,
+    /// Where repairs go: at the sender and at the receiver.
+    pub repair_timing: [RepairTiming; 2],
     /// Frames per second.
     pub fps: u64,
     /// The narrowest link on the way to the receiver (Mbit/s, 0 for none):
@@ -166,6 +168,7 @@ impl SimCase {
             pace: Pace::Default,
             turn_us: 0,
             feedback: FeedbackMode::Steady,
+            repair_timing: [RepairTiming::Spread; 2],
             fps: 24,
             link_mbps: 0.0,
             squeeze: None,
@@ -356,6 +359,7 @@ pub fn simulate(c: &SimCase, seed: u64) -> SimOutcome {
     rx_cfg.peer_conn_id = 1;
     rx_cfg.crypto = rx_crypto;
     rx_cfg.feedback = c.feedback;
+    [tx_cfg.repair_timing, rx_cfg.repair_timing] = c.repair_timing;
 
     let mut tx = Session::new(tx_cfg);
     let mut rx = Session::new(rx_cfg);

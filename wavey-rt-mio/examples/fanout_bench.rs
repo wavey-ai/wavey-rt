@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use wavey_rt_core::crypto::{hybrid_encapsulate, HybridKeypair, MLKEM768_CT_LEN, MLKEM768_EK_LEN};
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 use wavey_rt_core::{
-    DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, Priority, Session, SessionConfig,
+    DeliveredPacket, DeliveryMode, FecMode, FeedbackMode, Priority, RepairTiming, Session, SessionConfig,
     SessionCrypto, SharedPayload, DEFAULT_MTU_PAYLOAD as MTU,
 };
 #[cfg(unix)]
@@ -718,13 +718,23 @@ pub(crate) fn make_session(
     prealloc_tx: bool,
     prealloc_rx: bool,
 ) -> Session {
-    let steady = FeedbackMode::Steady;
-    make_session_reporting(steady, conn_id, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, prealloc_tx, prealloc_rx)
+    let default = (FeedbackMode::default(), RepairTiming::default());
+    make_session_with(default, conn_id, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, prealloc_tx, prealloc_rx)
 }
 
-/// [`make_session`] with a choice of when it reports what it received.
-fn make_session_reporting(
-    feedback: FeedbackMode,
+/// `--repairs spread|frame-end`.
+fn parse_repairs(args: &[String]) -> RepairTiming {
+    match arg_str(args, "--repairs", "spread").as_str() {
+        "spread" => RepairTiming::Spread,
+        "frame-end" => RepairTiming::FrameEnd,
+        other => panic!("--repairs spread|frame-end, not {other}"),
+    }
+}
+
+/// [`make_session`] with a choice of when it reports what it received
+/// (`--feedback`) and of where the repairs of a frame go (`--repairs`).
+fn make_session_with(
+    (feedback, repair_timing): (FeedbackMode, RepairTiming),
     conn_id: u32,
     rtt_ms: u64,
     lat_ms: u64,
@@ -747,6 +757,7 @@ fn make_session_reporting(
     cfg.pacer_quantum_us = 2_000;
     cfg.crypto = crypto;
     cfg.feedback = feedback;
+    cfg.repair_timing = repair_timing;
     let mut s = Session::new(cfg);
     s.seed_rtt_us(rtt_ms * 1_000);
     if prealloc_tx {
@@ -763,6 +774,7 @@ fn make_session_reporting(
 /// (368 KiB): harmless in a session built at the start, whose chunks are
 /// fresh pages nobody touches, but one built at a re-key gets memory a
 /// replaced session has used, has to clear it, and keeps it resident.
+#[allow(dead_code)] // tools/fanout-tokio
 pub(crate) fn make_viewer_session(
     v: &ViewerSpec,
     ring_slots: usize,
@@ -771,7 +783,21 @@ pub(crate) fn make_viewer_session(
     fec: FecMode,
     crypto: Option<SessionCrypto>,
 ) -> Session {
-    let mut s = make_session((10_000 + v.id) as u32, v.rtt_ms, v.lat_ms, ring_slots, fec_win, mode, fec, crypto, false, false);
+    make_viewer_session_with(RepairTiming::default(), v, ring_slots, fec_win, mode, fec, crypto)
+}
+
+/// [`make_viewer_session`] with a choice of where the repairs go.
+fn make_viewer_session_with(
+    repairs: RepairTiming,
+    v: &ViewerSpec,
+    ring_slots: usize,
+    fec_win: u16,
+    mode: DeliveryMode,
+    fec: FecMode,
+    crypto: Option<SessionCrypto>,
+) -> Session {
+    let how = (FeedbackMode::default(), repairs);
+    let mut s = make_session_with(how, (10_000 + v.id) as u32, v.rtt_ms, v.lat_ms, ring_slots, fec_win, mode, fec, crypto, false, false);
     s.prealloc_tx_shared();
     s
 }
@@ -1010,6 +1036,9 @@ fn run_aud_rx(args: &[String]) -> String {
     let delay_stats = arg_u64(args, "--delay-stats", 0) != 0;
     // Leave the first frames out of them: contributors start unevenly.
     let delay_skip = arg_u64(args, "--delay-skip-ms", 0) * fps / 1_000;
+    // Leave the first frames out of `jit_*` and `late_frames`: until the first
+    // reports are back the server knows of no loss.
+    let jit_skip = arg_u64(args, "--jit-skip-ms", 0) * fps / 1_000;
     // When the viewers report to the server.
     let feedback = parse_feedback(&arg_str(args, "--feedback", "steady"));
     let distances = parse_distances(args);
@@ -1027,6 +1056,7 @@ fn run_aud_rx(args: &[String]) -> String {
     };
     // `--dump FILE`: when each viewer had each frame, see `write_dump`.
     let dump = arg_str(args, "--dump", "");
+    let repairs = parse_repairs(args);
     // Take the server's GSO trains from the kernel whole (Linux 5.0+).
     let gro = arg_u64(args, "--gro", 1) != 0;
 
@@ -1052,6 +1082,8 @@ fn run_aud_rx(args: &[String]) -> String {
         steady_jits: Vec<u64>,
         heavy_jits: Vec<u64>,
         all_jits: Vec<u64>,
+        /// Frames from `--jit-skip-ms` on that never were whole.
+        settled_lost: u64,
         join_lats_us: Vec<u64>,
         first_frame_us: Vec<u64>,
         dones: Vec<FrameDone>,
@@ -1110,7 +1142,7 @@ fn run_aud_rx(args: &[String]) -> String {
                     socks.push(std_s);
                     let crypto = make_viewer_crypto(vid, false, encrypt);
                     let (rtt_ms, lat_ms) = distance_of(distances, vid, contribs).unwrap_or((rtt_ms, lat_ms));
-                    sessions.push(make_session_reporting(feedback, (10_000 + vid) as u32, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, false, true));
+                    sessions.push(make_session_with((feedback, repairs), (10_000 + vid) as u32, rtt_ms, lat_ms, ring_slots, fec_win, mode, fec, crypto, false, true));
                     exp_cid.push(viewer_sub(vid, contribs, heavy_viewers) as u32);
                     is_heavy.push(vid < heavy_viewers);
                     let ch = churn_viewers > 0 && li >= viewers.saturating_sub(churn_viewers);
@@ -1163,8 +1195,8 @@ fn run_aud_rx(args: &[String]) -> String {
                                             let ct: [u8; MLKEM768_CT_LEN] = d[40..40 + MLKEM768_CT_LEN].try_into().unwrap();
                                             if let Some(new_c) = kp.decapsulate(&srv_x, &ct, None) {
                                                 let crypto_opt = if encrypt { Some(new_c) } else { None };
-                                                sessions[k] = make_session_reporting(
-                                                    feedback,
+                                                sessions[k] = make_session_with(
+                                                    (feedback, repairs),
                                                     (10_000 + vids[k]) as u32,
                                                     rtt_ms,
                                                     lat_ms,
@@ -1297,6 +1329,7 @@ fn run_aud_rx(args: &[String]) -> String {
                     steady_jits: Vec::new(),
                     heavy_jits: Vec::new(),
                     all_jits: Vec::new(),
+                    settled_lost: 0,
                     join_lats_us,
                     first_frame_us,
                     dones: Vec::new(),
@@ -1327,11 +1360,15 @@ fn run_aud_rx(args: &[String]) -> String {
                         if frame_exp[k][f] > 0 && frame_got[k][f] == frame_exp[k][f] {
                             ok_k += 1;
                             let d = frame_done[k][f] as i64 - frame_sts[k][f] as i64;
-                            deltas.push(d);
+                            if f as u64 >= jit_skip {
+                                deltas.push(d);
+                            }
                             min_d = min_d.min(d);
                             if delay_stats && !is_churn[k] && f as u64 >= delay_skip {
                                 ws.dones.push(FrameDone { contrib: exp_cid[k], frame: f as u32, done_us: frame_done[k][f], delay_us: d + t0_wall_us });
                             }
+                        } else if f as u64 >= jit_skip {
+                            ws.settled_lost += 1;
                         }
                     }
                     ws.all_tot += total_frames as u64;
@@ -1378,6 +1415,7 @@ fn run_aud_rx(args: &[String]) -> String {
     let mut churn_asks = 0u64;
     let mut first_frames = Vec::new();
     let mut all_jits = Vec::new();
+    let mut settled_lost = 0u64;
     let mut steady_jits = Vec::new();
     let mut heavy_jits = Vec::new();
     let mut join_lats = Vec::new();
@@ -1399,6 +1437,7 @@ fn run_aud_rx(args: &[String]) -> String {
         churn_asks += w.churn_asks;
         first_frames.extend(w.first_frame_us);
         all_jits.extend(w.all_jits);
+        settled_lost += w.settled_lost;
         steady_jits.extend(w.steady_jits);
         heavy_jits.extend(w.heavy_jits);
         join_lats.extend(w.join_lats_us);
@@ -1422,13 +1461,17 @@ fn run_aud_rx(args: &[String]) -> String {
     let steady_p99 = pct(&mut steady_jits, 99);
     let heavy_p99 = pct(&mut heavy_jits, 99);
     let join_p99 = pct(&mut join_lats, 99);
+    // Frames that came more than half the time between two frames later than
+    // the viewer's quickest one.
+    let late = all_jits.iter().filter(|&&j| j > 500_000 / fps.max(1)).count();
     let (join_p50, first_p50, first_p99) = (pct(&mut join_lats, 50), pct(&mut first_frames, 50), pct(&mut first_frames, 99));
     let delay_json = if delay_stats { format!(",{}", delay_stats_json(dones, arg_u64(args, "--delay-stats", 0) > 1)) } else { String::new() };
     format!(
-        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"pkts_dup\":{pkts_dup},\"feedback_sent\":{feedback_sent},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"churn_asks\":{churn_asks},\"churn_join_p50_ms\":{join_p50:.3},\"churn_first_frames\":{},\"churn_first_frame_p50_ms\":{first_p50:.3},\"churn_first_frame_p99_ms\":{first_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
+        "{{\"role\":\"aud-rx\",\"viewers\":{viewers},\"frames_total\":{all_tot},\"frames_ok\":{all_ok},\"frames_bad\":{},\"steady_frames_total\":{steady_tot},\"steady_frames_ok\":{steady_ok},\"steady_frames_bad\":{},\"steady_jit_p99_ms\":{steady_p99:.3},\"heavy_frames_total\":{heavy_tot},\"heavy_frames_ok\":{heavy_ok},\"heavy_jit_p99_ms\":{heavy_p99:.3},\"bad_stamps\":{bad_stamps},\"pkts_fec_recovered\":{fec_rec},\"pkts_dropped\":{pkts_drop},\"pkts_dup\":{pkts_dup},\"feedback_sent\":{feedback_sent},\"churn_joins\":{churn_joins},\"churn_join_p99_ms\":{join_p99:.3},\"churn_asks\":{churn_asks},\"churn_join_p50_ms\":{join_p50:.3},\"churn_first_frames\":{},\"churn_first_frame_p50_ms\":{first_p50:.3},\"churn_first_frame_p99_ms\":{first_p99:.3},\"jit_p50_ms\":{p50:.3},\"jit_p95_ms\":{p95:.3},\"jit_p99_ms\":{p99:.3},\"jit_max_ms\":{pmax:.3},\"late_frames\":{late},\"settled_frames\":{},\"settled_lost\":{settled_lost},\"wall_s\":{wall_s:.3},\"cpu_ms\":{:.1},\"rss_mb\":{:.2}{delay_json}}}",
         all_tot.saturating_sub(all_ok),
         steady_tot.saturating_sub(steady_ok),
         first_frames.len(),
+        all_jits.len() as u64 + settled_lost,
         (u1.user_ms + u1.sys_ms) - (u0.user_ms + u0.sys_ms),
         u1.rss_mb
     )
@@ -1455,6 +1498,8 @@ struct ServerOpts {
     ring_slots: usize,
     mode: DeliveryMode,
     fec: FecMode,
+    /// Where the repairs of a frame go.
+    repairs: RepairTiming,
     encrypt: bool,
     use_gso: bool,
     /// `--continue-capped 1`: a flush that stops at its packet cap is
@@ -1674,6 +1719,17 @@ pub(crate) struct ShardOut {
     pinned: Option<usize>,
     /// `--feedback-wait-us`: waits that feedback could not end.
     closed_waits: u64,
+    /// Of what the viewers' sessions sent: repairs ahead of any request,
+    /// packets sent again, and coded answers to requests. (Without those of
+    /// sessions that a re-key replaced.)
+    extra: [u64; 3],
+}
+
+/// What `sessions` sent besides fresh packets, for [`ShardOut::extra`].
+fn extra_sent(sessions: &[Session]) -> [u64; 3] {
+    sessions.iter().map(|s| s.stats()).fold([0; 3], |a, s| {
+        [a[0] + s.repairs_proactive_sent, a[1] + s.pkts_rexmit, a[2] + s.repairs_coded_arq_sent]
+    })
 }
 
 /// What a shard thread is given.
@@ -1734,7 +1790,7 @@ impl ShardState {
         let mut by_contrib: Vec<Vec<usize>> = (0..o.contribs).map(|_| Vec::new()).collect();
         for (k, v) in specs.iter().enumerate() {
             let crypto = make_viewer_crypto(v.id, true, o.encrypt);
-            sessions.push(make_viewer_session(v, o.ring_slots, o.fec_win, o.mode, o.fec, crypto));
+            sessions.push(make_viewer_session_with(o.repairs, v, o.ring_slots, o.fec_win, o.mode, o.fec, crypto));
             by_contrib[v.contrib_id].push(k);
         }
         Self {
@@ -1884,7 +1940,7 @@ impl ShardState {
     fn install_join(&mut self, d: JoinDone, o: &ServerOpts) {
         self.join_pending[d.k] = false;
         let Some((crypto, answer)) = d.res else { return };
-        self.sessions[d.k] = make_viewer_session(&self.specs[d.k], o.ring_slots, o.fec_win, o.mode, o.fec, crypto);
+        self.sessions[d.k] = make_viewer_session_with(o.repairs, &self.specs[d.k], o.ring_slots, o.fec_win, o.mode, o.fec, crypto);
         self.answered[d.k] = Some(answer);
         self.answers_due.push(d.k);
         self.out.handshakes += 1;
@@ -2179,6 +2235,7 @@ impl<S: std::os::fd::AsRawFd> SocketShard<S> {
     /// The shard's report. `waits`: the system calls the wait made.
     pub(crate) fn close(self, waits: u64) -> ShardOut {
         let mut out = self.st.out;
+        out.extra = extra_sent(&self.st.sessions);
         out.syscalls = waits + self.rxm.calls + self.flusher.out.sends;
         out.send_errors = self.flusher.out.send_errors;
         out.wire_pkts -= self.flusher.out.refused.0;
@@ -2833,6 +2890,7 @@ fn shard_uring(cx: ShardCtx, mut ring: Box<uring::Ring>) -> ShardOut {
     out.syscalls = out.ring_enters + ring.send_batches() + rs.other_syscalls - setup_calls;
     out.send_errors = rs.send_errors + rf.no_room;
     out.ring_errors = rf.health.errors;
+    out.extra = extra_sent(&st.sessions);
     out.mid_submits = rf.mid_submits;
     out.full_submits = rf.full_submits;
     out.fan_us = rf.fan_us;
@@ -3105,7 +3163,7 @@ fn run_ingest(rt: usize, rx_threads: usize, o: &ServerOpts, links: &FanoutLinks,
         poll.registry().register(&std_s, Token(i), Interest::READABLE).unwrap();
         socks.push(std_s);
         let crypto = make_contrib_crypto(c, false, o.encrypt);
-        sessions.push(make_session_reporting(o.contrib_feedback, (100 + c) as u32, o.contrib_rtt, o.contrib_lat, 2048, o.fec_win, o.mode, o.fec, crypto, false, true));
+        sessions.push(make_session_with((o.contrib_feedback, RepairTiming::default()), (100 + c) as u32, o.contrib_rtt, o.contrib_lat, 2048, o.fec_win, o.mode, o.fec, crypto, false, true));
     }
     let mut ing = Ingest {
         cids,
@@ -3220,6 +3278,7 @@ fn parse_server_opts(args: &[String], default_shard_mode: &str) -> (ServerOpts, 
         ring_slots: arg_u64(args, "--ring-slots", 1024) as usize,
         mode: parse_mode(&arg_str(args, "--mode", "immediate")),
         fec: parse_fec(&arg_str(args, "--fec", "adaptive")),
+        repairs: parse_repairs(args),
         encrypt: arg_u64(args, "--encrypt", 1) != 0,
         use_gso: arg_u64(args, "--gso", 1) != 0,
         continue_capped: arg_u64(args, "--continue-capped", 0) != 0,
@@ -3472,6 +3531,9 @@ pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option
         tot.rx_unknown += so.rx_unknown;
         tot.ring_errors += so.ring_errors;
         tot.closed_waits += so.closed_waits;
+        for (sum, n) in tot.extra.iter_mut().zip(so.extra) {
+            *sum += n;
+        }
         fan_us.extend(so.fan_us.iter().map(|&us| i64::from(us)));
         wcpus_json.push(format!("{:.1}", so.cpu_ms));
         wpkts_json.push(so.wire_pkts.to_string());
@@ -3489,6 +3551,8 @@ pub(crate) fn run_fanout_server(args: &[String], want_uring: bool, other: Option
         _ => "",
     };
     let mut more = format!(",\"per_worker_pkts\":[{}]", wpkts_json.join(","));
+    let [fec, resent, coded] = tot.extra;
+    more += &format!(",\"out_fec\":{fec},\"out_resent\":{resent},\"out_coded\":{coded}");
     if o.pin {
         let cpus: Vec<String> = outs.iter().filter_map(|so| so.pinned).map(|c| c.to_string()).collect();
         more += &format!(",\"pinned_cpus\":[{}]", cpus.join(","));

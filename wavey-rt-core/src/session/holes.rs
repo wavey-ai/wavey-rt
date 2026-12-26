@@ -409,6 +409,28 @@ impl HoleTab {
         self.index(key, &h);
     }
 
+    /// Moves the first NAK of the newest holes, up to one that has had its
+    /// own, to `at_us`: to an earlier time, or also to a later one, but no
+    /// more than `later_us` after the hole was found. Returns whether any
+    /// moved.
+    pub fn first_naks_at(&mut self, at_us: u64, later_us: u64) -> bool {
+        let mut moved = false;
+        let mut i = self.v.len();
+        while i > 0 && self.v[i - 1].1.naks_sent == 0 {
+            i -= 1;
+            let (key, h) = &mut self.v[i];
+            let at = at_us.min(h.last_nak_us.max(h.detected_us + later_us));
+            if h.last_nak_us != at {
+                h.last_nak_us = at;
+                let (key, h) = (*key, *h);
+                self.index(key, &h);
+                moved = true;
+            }
+        }
+        self.drop_stale();
+        moved
+    }
+
     /// Returns the list from [`take_due`](Self::take_due); holes from
     /// `unsent` on were not NAKed and stay due.
     pub fn finish_due(&mut self, cand: Vec<(u64, usize)>, unsent: usize) {
@@ -475,6 +497,18 @@ mod tests {
                 }
             }
             best
+        }
+
+        fn first_naks_at(&mut self, at: u64, later: u64) -> bool {
+            let mut moved = false;
+            for h in self.0.values_mut().rev().take_while(|h| h.naks_sent == 0) {
+                let was = h.last_nak_us;
+                if at < was || later > 0 {
+                    h.last_nak_us = at.min(was.max(h.detected_us + later));
+                }
+                moved |= h.last_nak_us != was;
+            }
+            moved
         }
 
         /// Up to `packets` feedback packets of up to `per` NAK ranges.
@@ -697,6 +731,13 @@ mod tests {
                         }
                     }
                 }
+                // The end of a frame moves the first NAKs of its holes.
+                if rng.below(16) == 0 {
+                    let at = now + rng.below(8_000);
+                    let later = [0, 25_000][rng.below(2) as usize];
+                    assert_eq!(t.first_naks_at(at, later), m.first_naks_at(at, later));
+                    assert_eq!(t.min_due_at(now, &k), m.min_due(now, &k), "seed {seed}");
+                }
                 assert_eq!(t.is_empty(), m.0.is_empty());
                 for probe in [next_key, next_key.saturating_sub(rng.below(40))] {
                     let in_model =
@@ -709,6 +750,37 @@ mod tests {
             assert_same(&t, &m);
         }
         (capped, largest)
+    }
+
+    #[test]
+    fn first_naks_move_as_told() {
+        let h = |detected_us, last_nak_us, naks_sent| Hole {
+            end: 0,
+            detected_us,
+            last_nak_us,
+            deadline_us: 1_000_000,
+            naks_sent,
+            is_outage: false,
+        };
+        let mut t = HoleTab::new();
+        for (key, hole) in [
+            (1, h(0, 50, 0)),
+            (2, h(0, 40, 1)),
+            (3, h(5, 90, 0)),
+            (4, h(8, 20, 0)),
+        ] {
+            t.insert(key, Hole { end: key, ..hole });
+        }
+        let first = |t: &HoleTab| t.iter().map(|(_, h)| h.last_nak_us).collect::<Vec<_>>();
+        // Earlier, but not later, and none before one that was asked for.
+        assert!(t.first_naks_at(60, 0));
+        assert_eq!(first(&t), [50, 40, 60, 20]);
+        // Later, up to 40 after they were found.
+        assert!(t.first_naks_at(47, 40));
+        assert_eq!(first(&t), [50, 40, 47, 47]);
+        assert!(t.first_naks_at(100, 40));
+        assert_eq!(first(&t), [50, 40, 47, 48]);
+        assert!(!t.first_naks_at(100, 40));
     }
 
     #[test]
