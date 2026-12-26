@@ -814,6 +814,9 @@ impl SenderIo {
             }
         }
         self.publish();
+        // For the thread that joins this one and drops the rest: a ring can
+        // be closed in order only by its own thread.
+        let _ = self.engine.shutdown();
         self
     }
 
