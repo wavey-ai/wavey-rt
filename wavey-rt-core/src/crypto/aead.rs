@@ -87,6 +87,11 @@ mod tests {
                 "vaes-avx2",
                 "aesni-avx",
                 "aesni",
+                // Without AES instructions, since December 2026.
+                "bitsliced-avx2-pclmulqdq",
+                "bitsliced-avx2",
+                "bitsliced-ssse3-pclmulqdq",
+                "bitsliced-ssse3",
                 "portable"
             ]
         );

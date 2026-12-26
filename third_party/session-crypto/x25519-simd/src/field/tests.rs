@@ -67,9 +67,11 @@ fn limits_hold() {
 /// Where a number is made from limbs that did not come from the arithmetic.
 #[test]
 fn limits_of_what_comes_from_elsewhere() {
-    // `Fe::from_words`, the table and the constants: each limb has 51 bits.
+    // `Fe::from_words`, through which the table comes in too, and the constants: each
+    // limb has 51 bits.
     const { assert!(super::MASK <= TIGHT) };
-    // A negated entry of the table, 2·p minus limbs of 51 bits.
+    // Zero minus a number of such limbs, 2·p minus them. (The table's entries are
+    // negated in words, before `Fe::from_words`: `edwards::look_up`.)
     assert!(super::TWO_P.iter().all(|l| *l <= LOOSE));
     // `to_scalars` of the ten limbs: two limbs of `tens::TIGHT` in one.
     const { assert!(crate::tens::TIGHT[0] + (crate::tens::TIGHT[1] << 26) <= LOOSE) };

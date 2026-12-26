@@ -11,6 +11,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3-simd"
+version = "0.0.0"
+dependencies = [
+ "secret-bytes",
+ "test-support",
+]
+
+[[package]]
 name = "keccak-simd"
 version = "0.0.0"
 dependencies = [

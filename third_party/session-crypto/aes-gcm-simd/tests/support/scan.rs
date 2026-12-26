@@ -168,10 +168,17 @@ fn key_memory(made: &Made) -> &[u8] {
     unsafe { std::slice::from_raw_parts(made.1.start as *const u8, made.1.len()) }
 }
 
+/// Whether `kernel` keeps its key as `portable` does, round keys in bitsliced
+/// form: `portable` and the other kernels without AES instructions.
+fn bitsliced(kernel: Kernel) -> bool {
+    kernel == Kernel::PORTABLE || kernel.name().starts_with("bitsliced-")
+}
+
 /// What there is in the memory of a key: the words among `secrets` must be
 /// there, and of a fast kernel's key nothing else but its two pointers. The
-/// portable kernel keeps its round keys in a bitsliced form that this test does
-/// not compute; the comparison of two keys in `Twice` finds those too.
+/// kernels without AES instructions keep their round keys in a bitsliced form
+/// that this test does not compute; the comparison of two keys in `Twice` finds
+/// those too.
 fn check_key_memory(made: &Made, secrets: &Secrets) {
     let words = key_memory(made).as_chunks::<8>().0;
     let long = words
@@ -180,7 +187,7 @@ fn check_key_memory(made: &Made, secrets: &Secrets) {
         .filter(|x| x.iter().filter(|b| **b != 0).count() > 4);
     let (known, other): (Vec<_>, Vec<_>) =
         long.partition(|x| secrets.contains_key(&u64::from_ne_bytes(*x)));
-    if made.0.kernel() == Kernel::PORTABLE {
+    if bitsliced(made.0.kernel()) {
         // 8 powers, each two halves and their sum.
         assert!(
             known.len() >= 8 * 3,
@@ -410,8 +417,8 @@ pub fn scan(kernel: Kernel, lens: &[usize], aad_lens: &[usize]) -> (usize, Left)
     assert!(names.len() >= 8, "a copy of some of the key: {names:?}");
 
     // Building a key, in a place of the caller's and on the heap. This finds what
-    // the portable kernel makes of a key as well, its round keys in bitsliced
-    // form, and pieces of the key itself.
+    // the kernels without AES instructions make of a key as well, round keys in
+    // bitsliced form, and pieces of the key itself.
     let slot = RefCell::new(Box::new(MaybeUninit::<Aes256Gcm>::uninit()));
     let new = Cell::new(None);
     let both: [&[u8; 32]; 2] = [&keys[0], &keys[1]];

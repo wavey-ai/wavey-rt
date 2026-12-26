@@ -54,6 +54,29 @@ impl Speed {
             black_box(&c);
         });
     }
+
+    /// Pieces of a block, as many as give whole blocks: the smaller they are, the more
+    /// it counts how words are copied out of the states.
+    fn pieces<const N: usize, const M: usize>(&self) {
+        let last: [[u8; 2]; N] = core::array::from_fn(|j| [j as u8, 1]);
+        let mut s = Shake256Batch::<N>::new();
+        s.start_seeded(&[7; 32], &last);
+        let mut out = [[0u8; M]; N];
+        let name = format!("SHAKE256, {N} streams, 17 times {M} bytes");
+        self.run(&name, || {
+            for _ in 0..17 {
+                s.squeeze(out.each_mut());
+                black_box(&out);
+            }
+        });
+    }
+
+    fn all_pieces<const N: usize>(&self) {
+        self.pieces::<N, 16>();
+        self.pieces::<N, 32>();
+        self.pieces::<N, 64>();
+        self.pieces::<N, 128>();
+    }
 }
 
 fn main() {
@@ -85,4 +108,8 @@ fn main() {
     speed.streams::<7>();
     speed.streams::<8>();
     speed.streams::<9>();
+    speed.all_pieces::<4>();
+    speed.all_pieces::<5>();
+    speed.all_pieces::<7>();
+    speed.all_pieces::<8>();
 }

@@ -4,12 +4,13 @@
 //!     cargo run --release --example pairs <count> <seed>
 //!
 //! One line for each: secret, u, public key, shared secret (or `zero`), in hex. Every
-//! ladder that the processor has gives the same, or this stops. The u are of three
+//! kernel that the processor has gives the same, for the public key and for the
+//! ladder, or this stops. The u are of three
 //! kinds in turn: a public key, 32 random bytes (on the curve or on its twist), and
 //! 32 random bytes with the top bit set.
 
 use std::io::Write;
-use x25519_simd::kernel::{shared_secret, Kernel};
+use x25519_simd::kernel::{self, shared_secret, Kernel};
 use x25519_simd::public_key;
 
 fn next(state: &mut u64) -> u64 {
@@ -59,6 +60,9 @@ fn main() {
         public_key(&secret, &mut public);
         let mut first: Option<([u8; 32], bool)> = None;
         for kernel in &kernels {
+            let mut by_kernel = [0; 32];
+            kernel::public_key(*kernel, &secret, &mut by_kernel);
+            assert_eq!(by_kernel, public, "{kernel:?} {}", hex(&secret));
             let mut shared = [0; 32];
             let zero = shared_secret(*kernel, &secret, &u, &mut shared).is_err();
             match first {

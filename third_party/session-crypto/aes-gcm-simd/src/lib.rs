@@ -3,10 +3,12 @@
 //!
 //! The fast paths are single-pass kernels written with `core::arch` intrinsics
 //! for the AES and carry-less multiplication instructions of x86-64, x86 and
-//! AArch64, chosen at run time: see [`Kernel`]. On every other CPU the same types
-//! run [`Kernel::PORTABLE`]: AES in a bitsliced form and GHASH with integer
+//! AArch64, chosen at run time: see [`Kernel`]. Where those instructions are
+//! missing, the same types run AES in a bitsliced form and GHASH with integer
 //! multiplications (on AArch64 with NEON's products of bytes), both without a
-//! table or a branch that depends on a secret.
+//! branch or an address that depends on a secret: on x86-64 with SSSE3 or AVX2, and
+//! PCLMULQDQ where the processor has it without AES-NI, as the `bitsliced-*`
+//! kernels, and everywhere as [`Kernel::PORTABLE`].
 //! No C, no assembly, no build script and no dependency outside this workspace.
 //!
 //! <div class="warning">
@@ -74,8 +76,9 @@
 //!
 //! In the kernels every step that depends on the key or the data is an AES
 //! round instruction, a carry-less multiplication, or an XOR, shuffle or shift
-//! of a register; in the portable implementation it is a logical operation, a
-//! shift or a multiplication. Branches and addresses depend on lengths only, and
+//! of a register; in the portable implementation and the `bitsliced-*` kernels
+//! it is a logical operation, a shuffle with a constant index, a shift, a
+//! multiplication or a carry-less multiplication. Branches and addresses depend on lengths only, and
 //! the tag is compared in constant time. That this holds for the compiled code is
 //! for the tests and scripts to show, for the builds they look at: see the README.
 //!
@@ -96,9 +99,9 @@
 //! What the kernels put on the stack while they work is not a secret: they are
 //! written so that round keys, powers of the hash key, AES states and plaintext
 //! stay in registers, and `tests/residue.rs` checks the stack after every kind of
-//! call for the build it runs in. The portable implementation, key setup, and the
-//! kernels on 32-bit x86 (which has too few registers) put such values there and
-//! overwrite them before they return. What this does not
+//! call for the build it runs in. The portable implementation, the `bitsliced-*`
+//! kernels, key setup, and the kernels on 32-bit x86 (which has too few
+//! registers) put such values there and overwrite them before they return. What this does not
 //! cover: the CPU's registers, which hold parts of the key after a call until
 //! something else uses them; and builds other than those that the scripts look
 //! at (the README names them).
@@ -341,8 +344,9 @@ impl Aes256Gcm {
     /// Verifies `tag` over `aad` and the ciphertext in `buf` and decrypts in
     /// place.
     ///
-    /// The kernels decrypt while they verify, so for the duration of the call
-    /// `buf` may hold plaintext that turns out not to be authentic.
+    /// The kernels with AES instructions decrypt while they verify, so for the
+    /// duration of the call `buf` may hold plaintext that turns out not to be
+    /// authentic. `portable` and the `bitsliced-*` kernels verify first.
     ///
     /// # Errors
     ///

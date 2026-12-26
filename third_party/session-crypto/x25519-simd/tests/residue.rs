@@ -11,7 +11,7 @@ use std::hint::black_box;
 use test_support::registers::left_in_registers;
 use test_support::residue::{assert_none, left_behind, Left};
 use test_support::unhex;
-use x25519_simd::kernel::{shared_secret, Kernel};
+use x25519_simd::kernel::{self, shared_secret, Kernel};
 use x25519_simd::public_key;
 
 /// The first has no two parts alike, so that one can tell where something comes from.
@@ -75,6 +75,11 @@ fn peers() -> Vec<([u8; 32], bool)> {
 fn nothing_is_left_of_the_secret() {
     let mut out = [0; 32];
     check("public_key", &publics(), |s| public_key(s, &mut out));
+    for kernel in Kernel::available() {
+        check(&format!("public_key {kernel:?}"), &publics(), |s| {
+            kernel::public_key(kernel, s, &mut out)
+        });
+    }
     for kernel in Kernel::available() {
         for (peer, good) in peers() {
             let what = format!(

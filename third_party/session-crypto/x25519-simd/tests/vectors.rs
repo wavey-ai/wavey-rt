@@ -1,8 +1,8 @@
-//! RFC 7748 and Wycheproof, with every ladder that the processor has. Where the
-//! files come from is in `data/SOURCES.md`.
+//! RFC 7748 and Wycheproof, with every kernel that the processor has, for the ladder
+//! and for the public key. Where the files come from is in `data/SOURCES.md`.
 
 use test_support::{data, hex, rsp, Json};
-use x25519_simd::kernel::{shared_secret, Kernel};
+use x25519_simd::kernel::{self, shared_secret, Kernel};
 use x25519_simd::{public_key, AllZero};
 
 #[test]
@@ -30,9 +30,15 @@ fn rfc7748_diffie_hellman() {
     let records = rsp::read(data!("rfc7748.rsp"));
     let r = records.iter().find(|r| r.get("shared").is_some()).unwrap();
     for side in ["alice", "bob"] {
+        let private = r.hex_array(&format!("{side}_private"));
         let mut public = [0; 32];
-        public_key(&r.hex_array(&format!("{side}_private")), &mut public);
+        public_key(&private, &mut public);
         assert_eq!(hex(&public), r.str(&format!("{side}_public")));
+        for kernel in Kernel::available() {
+            let mut public = [0; 32];
+            kernel::public_key(kernel, &private, &mut public);
+            assert_eq!(hex(&public), r.str(&format!("{side}_public")), "{kernel:?}");
+        }
     }
     for kernel in Kernel::available() {
         for (private, public) in [
@@ -144,8 +150,10 @@ fn wycheproof() {
             let mut by_ladder = [0; 32];
             shared_secret(kernel, &private, &nine, &mut by_ladder).unwrap();
             let mut fixed = [0; 32];
-            public_key(&private, &mut fixed);
+            kernel::public_key(kernel, &private, &mut fixed);
             assert_eq!(fixed, by_ladder, "{id} {kernel:?}");
+            public_key(&private, &mut fixed);
+            assert_eq!(fixed, by_ladder, "{id}");
         }
         n += 1;
         zero += usize::from(all_zero);

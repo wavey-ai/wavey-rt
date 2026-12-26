@@ -25,23 +25,27 @@
 //!
 //! # How
 //!
-//! Which code runs is chosen when it is called, by what the processor has:
+//! Which code runs is chosen when it is called, by what the processor has, for the
+//! ladder and for the fixed base alike:
 //!
-//! | Processor | Ladder | Numbers |
+//! | Processor | Arithmetic | Numbers |
 //! |---|---|---|
 //! | x86-64 with AVX-512 IFMA | four numbers side by side, 52-bit multiplications | `fives.rs` |
 //! | x86-64 with AVX2 | four numbers side by side, 32-bit multiplications | `tens.rs` |
 //! | all others | one number, 64-bit multiplications | `field.rs` |
 //!
-//! The fixed base is always the last kind. All of it is constant time: no branch,
-//! address or division depends on a secret. In an optimised build no secret is left on
-//! the stack or, on x86-64 and AArch64, in a register once a function has returned. What
-//! has been checked, and how, is in the README.
+//! The inversion at the end is by division steps (`inverse.rs`). All of it is constant
+//! time: no branch, address or division depends on a secret. In an optimised build no
+//! secret is left on the stack or, on x86-64 and AArch64, in a register once a function
+//! has returned, in the builds that were tested; on AArch64 that is Linux under qemu-user
+//! and, before the changes of 25 December 2026, macOS on the Apple M4. What has been
+//! checked, and how, is in the README.
 //!
 //! **An unoptimised build leaves secrets on the stack**, as the functions need many times
-//! as much of it as is wiped. Cargo takes the profile from the workspace that is built,
-//! not from this one, so whoever uses this crate and also runs debug builds with keys that
-//! matter should have this in their own `Cargo.toml`:
+//! as much of it as is wiped: up to 682 KiB (`public_key` with AVX2), which overflows a
+//! thread with a smaller stack. Cargo takes the profile from the workspace that is built,
+//! not from this one, so whoever uses this crate and also runs debug builds should have
+//! this in their own `Cargo.toml`, which avoids both:
 //!
 //! ```toml
 //! [profile.dev.package.x25519-simd]
@@ -58,6 +62,7 @@ mod fives;
 #[cfg(any(target_arch = "x86_64", test))]
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod four;
+mod inverse;
 mod ladder;
 #[cfg(any(target_arch = "x86_64", test))]
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -90,7 +95,8 @@ impl std::error::Error for AllZero {}
 
 /// How much of the stack is wiped after the work: more than it takes in an optimised
 /// build, which is less than 4 KiB. `tests/residue.rs` finds out whether it is enough.
-/// Without optimisation it is not: there the AVX2 ladder takes 257 KiB.
+/// Without optimisation it is not: there a thread needs a stack of 682 KiB for
+/// `public_key` with AVX2 and of 283 KiB for the AVX2 ladder (Zen 5, 25 December 2026).
 const STACK: usize = 8192;
 
 /// The scalar of RFC 7748, section 5: the lowest three bits cleared, the highest
@@ -105,17 +111,7 @@ fn clamp(secret: &[u8; 32], scalar: &mut [u8; 32]) {
 
 /// The public key of a secret key: X25519(secret, 9).
 pub fn public_key(secret: &[u8; LEN], public: &mut [u8; LEN]) {
-    with_clean_stack::<STACK, _>(|| {
-        let mut scalar = [0; 32];
-        clamp(secret, &mut scalar);
-        let mut u = edwards::base_multiple(&scalar);
-        field::bytes(&u, public);
-        secret_bytes::wipe(&mut scalar);
-        secret_bytes::wipe(&mut u);
-    });
-    wipe_registers();
-    // It was made from the secret, and it is what is sent to everybody.
-    memcheck::mark_public(public);
+    kernel::public_key(kernel::Kernel::best(), secret, public);
 }
 
 /// The shared secret of a secret key and the public key of the other side:
@@ -179,13 +175,16 @@ impl core::fmt::Debug for SecretKey {
     }
 }
 
-/// For tests and measurements: the ladder of one's choice. Not part of the
-/// interface.
+/// For tests and measurements: the kernel of one's choice, for the ladder and for the
+/// public key. Not part of the interface.
 #[doc(hidden)]
 pub mod kernel {
-    use super::{clamp, field, ladder, wipe_registers, with_clean_stack, AllZero, Mask, STACK};
+    use super::{
+        clamp, edwards, field, ladder, memcheck, wipe_registers, with_clean_stack, AllZero, Mask,
+        STACK,
+    };
 
-    /// One implementation of the ladder.
+    /// One implementation of the arithmetic: of the ladder and of the fixed base.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Kernel {
         /// `field.rs`, everywhere.
@@ -232,6 +231,61 @@ pub mod kernel {
                 _ => false,
             }
         }
+    }
+
+    /// [`crate::public_key`] with the arithmetic of `kernel`.
+    ///
+    /// # Panics
+    ///
+    /// If the processor cannot run it.
+    pub fn public_key(kernel: Kernel, secret: &[u8; 32], public: &mut [u8; 32]) {
+        with_clean_stack::<STACK, _>(|| {
+            let mut scalar = [0; 32];
+            clamp(secret, &mut scalar);
+            let mut u = base_multiple(kernel, &scalar);
+            field::bytes(&u, public);
+            secret_bytes::wipe(&mut scalar);
+            secret_bytes::wipe(&mut u);
+        });
+        wipe_registers();
+        // It was made from the secret, and it is what is sent to everybody.
+        memcheck::mark_public(public);
+    }
+
+    /// The u-coordinate of scalar·B, scalar clamped.
+    #[inline(always)]
+    fn base_multiple(kernel: Kernel, scalar: &[u8; 32]) -> [u64; 4] {
+        match kernel {
+            Kernel::Scalar => edwards::base_multiple(scalar),
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => {
+                let cpu = crate::lanes::avx2::Cpu::detect().expect("AVX2");
+                // SAFETY: `cpu` shows that the processor has AVX2.
+                unsafe { base_multiple_avx2(cpu, scalar) }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Ifma => {
+                let cpu = crate::lanes::ifma::Cpu::detect().expect("AVX-512 IFMA");
+                // SAFETY: `cpu` shows that the processor has what is enabled.
+                unsafe { base_multiple_ifma(cpu, scalar) }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            _ => panic!("{kernel:?} is not for this processor"),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn base_multiple_avx2(cpu: crate::lanes::avx2::Cpu, scalar: &[u8; 32]) -> [u64; 4] {
+        use crate::{lanes::avx2::Avx2, tens::Tens};
+        edwards::base_multiple_four(Tens::<Avx2>(cpu), scalar)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,avx512f,avx512vl,avx512ifma")]
+    pub(crate) fn base_multiple_ifma(cpu: crate::lanes::ifma::Cpu, scalar: &[u8; 32]) -> [u64; 4] {
+        use crate::{fives::Fives, lanes::ifma::Ifma};
+        edwards::base_multiple_four(Fives::<Ifma>(cpu), scalar)
     }
 
     /// [`crate::shared_secret`] with the ladder `kernel`.

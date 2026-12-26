@@ -391,6 +391,21 @@ define_pin!(pin_ymm, __m256i, ymm_reg, "avx");
 #[cfg(target_arch = "x86_64")]
 define_pin!(pin_zmm, __m512i, zmm_reg, "avx512f");
 
+/// Loads the 16 bytes at `p` as two times eight: see [`Backend::x_load_header`].
+/// Without the pin the compiler makes one load of the two.
+///
+/// # Safety
+///
+/// SSE2; `p` valid for reads of 16 bytes.
+#[inline(always)]
+pub(super) unsafe fn load_halves(p: *const u8) -> __m128i {
+    // SAFETY: the bytes `p .. p + 8` and `p + 8 .. p + 16`, at any alignment.
+    unsafe {
+        let low = pin_xmm(_mm_loadl_epi64(p.cast()));
+        _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(low), p.add(8).cast()))
+    }
+}
+
 /// Round key `r` in every lane.
 ///
 /// # Safety
@@ -486,6 +501,129 @@ unsafe fn reduce<S: Simd>(mut sums: Sums<S::V>, poly: S::V) -> S::V {
     unsafe {
         join::<S>(&mut sums);
         S::xor(sums.hi, fold::<S>(fold::<S>(sums.lo, poly), poly))
+    }
+}
+
+/// The reduced product of two table entries in each lane: the entries of the summed
+/// exponents.
+///
+/// # Safety
+///
+/// `S`'s CPU features; `poly` as for `fold`.
+#[inline(always)]
+unsafe fn product<S: Simd>(a: S::V, b: S::V, poly: S::V) -> S::V {
+    // SAFETY: register-only.
+    unsafe {
+        let sums = Sums {
+            lo: S::clmul::<0x00>(a, b),
+            mid: S::clmul::<0x00>(S::xor(a, S::swap(a)), S::xor(b, S::swap(b))),
+            hi: S::clmul::<0x11>(a, b),
+        };
+        reduce::<S>(sums, poly)
+    }
+}
+
+/// The entry of `H^2p` from that of `H^p`. The two mixed products of a square are the
+/// same and cancel out.
+///
+/// # Safety
+///
+/// SSE2, PCLMULQDQ; `poly` as for `fold`.
+#[inline(always)]
+pub(super) unsafe fn square(a: __m128i, poly: __m128i) -> __m128i {
+    // SAFETY: register-only.
+    unsafe {
+        let (lo, hi) = (Xmm::clmul::<0x00>(a, a), Xmm::clmul::<0x11>(a, a));
+        Xmm::xor(hi, fold::<Xmm>(fold::<Xmm>(lo, poly), poly))
+    }
+}
+
+/// `Backend::powers` for `H` to `H^8`: four squares and three products.
+///
+/// # Safety
+///
+/// `Sse`'s CPU features; `k.poly` is there.
+#[inline(always)]
+unsafe fn eight_powers(k: &mut KeyData, one: __m128i) {
+    // SAFETY: the caller's features.
+    unsafe {
+        let poly = poly::<Xmm>(k);
+        let two = square(one, poly);
+        let three = product::<Xmm>(one, two, poly);
+        let four = square(two, poly);
+        let five = product::<Xmm>(one, four, poly);
+        let six = square(three, poly);
+        let seven = product::<Xmm>(three, four, poly);
+        let eight = square(four, poly);
+        Sse::x_store_power(k, 1, one);
+        Sse::x_store_power(k, 2, two);
+        Sse::x_store_power(k, 3, three);
+        Sse::x_store_power(k, 4, four);
+        Sse::x_store_power(k, 5, five);
+        Sse::x_store_power(k, 6, six);
+        Sse::x_store_power(k, 7, seven);
+        Sse::x_store_power(k, 8, eight);
+    }
+}
+
+/// Writes the entries `4m` to `4m + 3` of both tables, `m < 4`, from two registers.
+///
+/// # Safety
+///
+/// `Ymm`'s CPU features.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn store_four(k: &mut KeyData, m: usize, a: __m256i, b: __m256i) {
+    debug_assert!(m < 4);
+    // SAFETY: the stores are of 32 bytes: two entries of `h` from index `4m` and from
+    // `4m + 2`, four of `hx` from `4m`.
+    unsafe {
+        Ymm::store(k.h.as_mut_ptr().add(4 * m).cast(), a);
+        Ymm::store(k.h.as_mut_ptr().add(4 * m + 2).cast(), b);
+        // The order of `hx_index`.
+        let (a, b) = (Ymm::xor(a, Ymm::swap(a)), Ymm::xor(b, Ymm::swap(b)));
+        let sums = _mm256_unpacklo_epi64(a, b);
+        Ymm::store(k.hx.as_mut_ptr().add(4 * m).cast(), sums);
+    }
+}
+
+/// `Backend::powers` for `H` to `H^16`, two in a register: one square and seven
+/// products, and the longest chain is four of them. (One by one it was 15 products
+/// for these kernels, and most of what their new key cost more than that of the
+/// others.)
+///
+/// # Safety
+///
+/// `Ymm`'s CPU features, VPCLMULQDQ; `k.poly` is there.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn sixteen_powers(k: &mut KeyData, one: __m128i) {
+    // SAFETY: the caller's features. Each four is stored as soon as it is there, so that
+    // no register has to go to the stack.
+    unsafe {
+        let two = square(one, poly::<Xmm>(k));
+        let poly = poly::<Ymm>(k);
+        // The higher power in the lower lane, as in the table.
+        let p2 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(two), one);
+        let p4 = product::<Ymm>(p2, Ymm::splat(two), poly);
+        store_four(k, 3, p4, p2);
+        let four = Ymm::splat(_mm256_castsi256_si128(p4));
+        let p6 = product::<Ymm>(p2, four, poly);
+        let p8 = product::<Ymm>(p4, four, poly);
+        store_four(k, 2, p8, p6);
+        let eight = Ymm::splat(_mm256_castsi256_si128(p8));
+        store_four(
+            k,
+            1,
+            product::<Ymm>(p4, eight, poly),
+            product::<Ymm>(p2, eight, poly),
+        );
+        store_four(
+            k,
+            0,
+            product::<Ymm>(p8, eight, poly),
+            product::<Ymm>(p6, eight, poly),
+        );
     }
 }
 
@@ -755,6 +893,60 @@ macro_rules! block_methods {
             }
         }
 
+        /// With `AESKEYGENASSIST`, as in Gueron's white paper ("Intel Advanced
+        /// Encryption Standard (AES) New Instructions Set", 2010, §5.3): each
+        /// round key in a vector register, the words before the new one added
+        /// with two shifts. The word loop takes values in and out of vector
+        /// registers for each `SubWord`, one after the other: on Zen 5 the key
+        /// schedule was the longest part of a new key and a short seal.
+        #[inline(always)]
+        unsafe fn round_keys(key: &[u8; 32], rk: &mut [[u8; 16]; gcm::ROUND_KEYS]) {
+            // SAFETY: AES-NI and SSE2, which every kernel here has; the loads
+            // and stores are of the two halves of `key` and of whole round keys.
+            unsafe {
+                // `x ^ x << 32 ^ x << 64 ^ x << 96`: word `i` is the sum of words
+                // `0..=i`.
+                let spread = |x: __m128i| {
+                    let x = _mm_xor_si128(x, _mm_slli_si128::<4>(x));
+                    _mm_xor_si128(x, _mm_slli_si128::<8>(x))
+                };
+                let mut a = _mm_loadu_si128(key.as_ptr().cast());
+                let mut b = _mm_loadu_si128(key[16..].as_ptr().cast());
+                _mm_storeu_si128(rk[0].as_mut_ptr().cast(), a);
+                _mm_storeu_si128(rk[1].as_mut_ptr().cast(), b);
+                // An even round key: RotWord, SubWord and Rcon of the last word of
+                // the odd one before it (word 3 of the assist).
+                macro_rules! even {
+                    ($r:literal, $rcon:literal) => {
+                        let t = _mm_shuffle_epi32::<0xFF>(_mm_aeskeygenassist_si128::<$rcon>(b));
+                        a = _mm_xor_si128(spread(a), t);
+                        _mm_storeu_si128(rk[$r].as_mut_ptr().cast(), a);
+                    };
+                }
+                // An odd one: SubWord alone (word 2 of the assist).
+                macro_rules! odd {
+                    ($r:literal) => {
+                        let t = _mm_shuffle_epi32::<0xAA>(_mm_aeskeygenassist_si128::<0>(a));
+                        b = _mm_xor_si128(spread(b), t);
+                        _mm_storeu_si128(rk[$r].as_mut_ptr().cast(), b);
+                    };
+                }
+                even!(2, 0x01);
+                odd!(3);
+                even!(4, 0x02);
+                odd!(5);
+                even!(6, 0x04);
+                odd!(7);
+                even!(8, 0x08);
+                odd!(9);
+                even!(10, 0x10);
+                odd!(11);
+                even!(12, 0x20);
+                odd!(13);
+                even!(14, 0x40);
+            }
+        }
+
         #[inline(always)]
         unsafe fn x_store_power(k: &mut KeyData, p: usize, x: __m128i) {
             let i = POWERS - p;
@@ -783,6 +975,12 @@ macro_rules! block_methods {
         unsafe fn x_load(p: *const u8) -> __m128i {
             // SAFETY: the caller guarantees 16 readable bytes; unaligned load.
             unsafe { _mm_loadu_si128(p.cast()) }
+        }
+
+        #[inline(always)]
+        unsafe fn x_load_header(p: *const u8) -> __m128i {
+            // SAFETY: the caller guarantees 16 readable bytes.
+            unsafe { load_halves(p) }
         }
 
         #[inline(always)]
@@ -931,6 +1129,12 @@ unsafe impl Backend for Sse {
     block_methods!();
 
     #[inline(always)]
+    unsafe fn powers(k: &mut KeyData, one: __m128i) {
+        // SAFETY: the caller's features; `key_setup` has written `poly`.
+        unsafe { eight_powers(k, one) }
+    }
+
+    #[inline(always)]
     unsafe fn chunk_crypt(k: &KeyData, c: &mut __m128i, src: *const u8, dst: *mut u8) -> *const u8 {
         // SAFETY: forwarded contract, 8 x 16 bytes.
         unsafe { crypt_vectors::<Xmm>(k, c, src, dst, 8) };
@@ -971,6 +1175,18 @@ unsafe impl<const VPCLMUL: bool> Backend for Vaes256<VPCLMUL> {
     const CHUNK: usize = 256;
     const POWERS_USED: usize = if VPCLMUL { 16 } else { 8 };
     block_methods!();
+
+    #[inline(always)]
+    unsafe fn powers(k: &mut KeyData, one: __m128i) {
+        // SAFETY: the caller's features; `key_setup` has written `poly`.
+        unsafe {
+            if VPCLMUL {
+                sixteen_powers(k, one)
+            } else {
+                eight_powers(k, one)
+            }
+        }
+    }
 
     #[inline(always)]
     unsafe fn chunk_crypt(k: &KeyData, c: &mut __m128i, src: *const u8, dst: *mut u8) -> *const u8 {

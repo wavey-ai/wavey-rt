@@ -77,28 +77,39 @@ fn nothing_of_a_key_is_left_on_the_stack() {
     );
 }
 
-/// Setting up a key overwrites `SETUP_STACK` of `src/key.rs` afterwards, or
-/// `SETUP_STACK_VECTOR` with a vector kernel. It uses no more, whatever is in it.
+/// How many bytes of the stack the set-up of a key overwrites when it is done:
+/// `SETUP_STACK` in `src/soft/mod.rs` for the kernels without AES instructions, and the
+/// one in `src/accel/mod.rs` for the others.
+#[cfg(target_pointer_width = "64")]
+fn wiped_by_setup(kernel: Kernel) -> usize {
+    let without_aes = kernel.name() == "portable" || kernel.name().starts_with("bitsliced-");
+    if cfg!(debug_assertions) {
+        16 * 1024
+    } else if without_aes {
+        4096
+    } else {
+        1024
+    }
+}
+
+/// Setting up a key uses no more of the stack than it overwrites afterwards, whatever is
+/// in it. Nothing runs between that and the end of the call, so all of these bytes have to
+/// be zeroes: a kernel that overwrites fewer fails here, and so does one that goes deeper.
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn a_key_set_up_goes_no_deeper_than_it_wipes() {
     use std::mem::MaybeUninit;
     use test_support::residue::{deeper_than_wiped, OF_THE_WIPE};
     for kernel in Kernel::all().filter(|k| k.is_supported()) {
-        // Less than is wiped: what the call does afterwards writes over some of it.
-        let wiped = if kernel.name() == "portable" || cfg!(debug_assertions) {
-            12 * 1024
-        } else {
-            1536
-        };
+        let wiped = wiped_by_setup(kernel);
         let mut slot = MaybeUninit::uninit();
         let deeper = deeper_than_wiped(wiped, || {
             assert!(Aes256Gcm::new_in(&mut slot, kernel, &[0x5A; 32]).is_some());
         });
-        println!("{kernel}: {deeper:?} deeper");
+        println!("{kernel}: {deeper:?} deeper than {wiped}");
         assert!(
-            cfg!(debug_assertions) || deeper.is_some_and(|n| n <= OF_THE_WIPE),
-            "{kernel} goes deeper than it wipes: {deeper:?}"
+            deeper.is_some_and(|n| n <= OF_THE_WIPE),
+            "{kernel} goes deeper than the {wiped} bytes it should wipe, or wipes fewer: {deeper:?}"
         );
     }
 }

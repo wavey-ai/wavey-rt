@@ -15,6 +15,7 @@ anything that matters until somebody has.
 | [aes-gcm-simd](aes-gcm-simd) | AES-256-GCM (FIPS 197, SP 800-38D) | done |
 | [ml-dsa-simd](ml-dsa-simd) | ML-DSA-65 (FIPS 204) | done |
 | [slh-dsa-simd](slh-dsa-simd) | SLH-DSA-SHA2-128s (FIPS 205) | done |
+| [blake3-simd](blake3-simd) | BLAKE3: hash, keyed hash, derivation of keys | done |
 | [test-support](test-support) | vector files, what is left on the stack; for tests only | done |
 
 "Done" means written, tested against the official vectors, and reviewed by us; not
@@ -32,7 +33,11 @@ audited. The names are working names. Nothing here is on crates.io.
 - **Constant time**: no branch, no address and no division depends on a secret, in
   the compiled code. Lengths are public.
 - **Nothing is left**: secrets are wiped, also on the stack of functions that have
-  returned.
+  returned. Not everywhere in the processor's registers: after a call, `aes-gcm-simd`
+  leaves 12 to 160 words there that depend on the key, and `ml-kem-simd` some too, the
+  shared secret among them (measured on 26 December 2026). They last until something
+  else uses the registers. A signal or a panic at that moment can write them to memory.
+  A program that minds calls `secret_bytes::wipe_registers()` after its last call.
 - Inputs from the network are checked as the standard says. What fails, fails
   closed.
 - Rust 1.92, no nightly features, though the pinned compiler is the nightly of
@@ -68,7 +73,11 @@ audited. The names are working names. Nothing here is on crates.io.
 
 `tests/residue.rs` of a crate looks for what is left on the stack; it counts in a
 release build, `cargo test --release`. `test_support::registers` does the same for the
-registers, where `secret_bytes::wipe_registers` is used.
+registers, where `secret_bytes::wipe_registers` is used. `tools/check.sh` runs those
+tests once more in a build for `x86-64-v4` where the processor has AVX-512, and for
+`aarch64-unknown-linux-gnu` under qemu-user where qemu, the cross linker and that
+standard library are installed; elsewhere it says SKIPPED. Each of the two found
+something that no other build showed (25 December 2026).
 
 memcheck sees only code that valgrind can run, and valgrind (3.25) has no AVX-512,
 SHA-NI, VAES or GFNI. It says nothing if one is left out: a test has to look at which

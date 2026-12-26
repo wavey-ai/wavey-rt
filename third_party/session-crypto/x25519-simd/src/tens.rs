@@ -146,128 +146,38 @@ impl<L: Lanes> Four for Tens<L> {
 
     #[inline(always)]
     fn mul(self, a: LooseTens<L>, b: LooseTens<L>) -> TightTens<L> {
-        let ([f0, f1, f2, f3, f4, f5, f6, f7, f8, f9], [g0, g1, g2, g3, g4, g5, g6, g7, g8, g9]) =
-            (a.0, b.0);
+        let (f, g) = (a.0, b.0);
         // Limbs i and j, both odd, count 2^(25.5·i + 0.5)·2^(25.5·j + 0.5): twice as much
         // as limb i + j.
-        let (f1_2, f3_2, f5_2, f7_2, f9_2) =
-            (f1.add(f1), f3.add(f3), f5.add(f5), f7.add(f7), f9.add(f9));
+        let f_2: [L; 10] = limbs!(I => f[I].add(f[I]));
         // 2^255 = 19: what belongs above limb 9 is added at the bottom, 19 times.
         let k = L::all(self.0, 19);
-        let (g1_19, g2_19, g3_19) = (g1.scaled(k), g2.scaled(k), g3.scaled(k));
-        let (g4_19, g5_19, g6_19) = (g4.scaled(k), g5.scaled(k), g6.scaled(k));
-        let (g7_19, g8_19, g9_19) = (g7.scaled(k), g8.scaled(k), g9.scaled(k));
-        let h0 = f0
-            .times(g0)
-            .plus(f1_2, g9_19)
-            .plus(f2, g8_19)
-            .plus(f3_2, g7_19)
-            .plus(f4, g6_19)
-            .plus(f5_2, g5_19)
-            .plus(f6, g4_19)
-            .plus(f7_2, g3_19)
-            .plus(f8, g2_19)
-            .plus(f9_2, g1_19);
-        let h1 = f0
-            .times(g1)
-            .plus(f1, g0)
-            .plus(f2, g9_19)
-            .plus(f3, g8_19)
-            .plus(f4, g7_19)
-            .plus(f5, g6_19)
-            .plus(f6, g5_19)
-            .plus(f7, g4_19)
-            .plus(f8, g3_19)
-            .plus(f9, g2_19);
-        let h2 = f0
-            .times(g2)
-            .plus(f1_2, g1)
-            .plus(f2, g0)
-            .plus(f3_2, g9_19)
-            .plus(f4, g8_19)
-            .plus(f5_2, g7_19)
-            .plus(f6, g6_19)
-            .plus(f7_2, g5_19)
-            .plus(f8, g4_19)
-            .plus(f9_2, g3_19);
-        let h3 = f0
-            .times(g3)
-            .plus(f1, g2)
-            .plus(f2, g1)
-            .plus(f3, g0)
-            .plus(f4, g9_19)
-            .plus(f5, g8_19)
-            .plus(f6, g7_19)
-            .plus(f7, g6_19)
-            .plus(f8, g5_19)
-            .plus(f9, g4_19);
-        let h4 = f0
-            .times(g4)
-            .plus(f1_2, g3)
-            .plus(f2, g2)
-            .plus(f3_2, g1)
-            .plus(f4, g0)
-            .plus(f5_2, g9_19)
-            .plus(f6, g8_19)
-            .plus(f7_2, g7_19)
-            .plus(f8, g6_19)
-            .plus(f9_2, g5_19);
-        let h5 = f0
-            .times(g5)
-            .plus(f1, g4)
-            .plus(f2, g3)
-            .plus(f3, g2)
-            .plus(f4, g1)
-            .plus(f5, g0)
-            .plus(f6, g9_19)
-            .plus(f7, g8_19)
-            .plus(f8, g7_19)
-            .plus(f9, g6_19);
-        let h6 = f0
-            .times(g6)
-            .plus(f1_2, g5)
-            .plus(f2, g4)
-            .plus(f3_2, g3)
-            .plus(f4, g2)
-            .plus(f5_2, g1)
-            .plus(f6, g0)
-            .plus(f7_2, g9_19)
-            .plus(f8, g8_19)
-            .plus(f9_2, g7_19);
-        let h7 = f0
-            .times(g7)
-            .plus(f1, g6)
-            .plus(f2, g5)
-            .plus(f3, g4)
-            .plus(f4, g3)
-            .plus(f5, g2)
-            .plus(f6, g1)
-            .plus(f7, g0)
-            .plus(f8, g9_19)
-            .plus(f9, g8_19);
-        let h8 = f0
-            .times(g8)
-            .plus(f1_2, g7)
-            .plus(f2, g6)
-            .plus(f3_2, g5)
-            .plus(f4, g4)
-            .plus(f5_2, g3)
-            .plus(f6, g2)
-            .plus(f7_2, g1)
-            .plus(f8, g0)
-            .plus(f9_2, g9_19);
-        let h9 = f0
-            .times(g9)
-            .plus(f1, g8)
-            .plus(f2, g7)
-            .plus(f3, g6)
-            .plus(f4, g5)
-            .plus(f5, g4)
-            .plus(f6, g3)
-            .plus(f7, g2)
-            .plus(f8, g1)
-            .plus(f9, g0);
-        self.carry([h0, h1, h2, h3, h4, h5, h6, h7, h8, h9])
+        let g_19: [L; 10] = limbs!(I => g[I].scaled(k));
+        // Row by row: limb i of f times every limb of g, added where it belongs. In this
+        // order only the ten sums are needed all the time, and g and g·19 can be read
+        // from memory: with all products of a limb of the result at once, as before,
+        // AVX2 has too few registers, and a fifth of the instructions were copies.
+        let mut h: [L::Wide; 10] = limbs!(J => f[0].times(g[J]));
+        macro_rules! row {
+            ($i:literal) => {
+                h = limbs!(J => {
+                    let j = (J + 10 - $i) % 10;
+                    let by = if J >= $i { g[j] } else { g_19[j] };
+                    let limb = if $i % 2 == 1 && j % 2 == 1 { f_2[$i] } else { f[$i] };
+                    h[J].plus(limb, by)
+                });
+            };
+        }
+        row!(1);
+        row!(2);
+        row!(3);
+        row!(4);
+        row!(5);
+        row!(6);
+        row!(7);
+        row!(8);
+        row!(9);
+        self.carry(h)
     }
 
     #[inline(always)]
@@ -386,5 +296,30 @@ impl<L: Lanes> Four for Tens<L> {
     fn select(self, mask: Mask, yes: LooseTens<L>, no: LooseTens<L>) -> LooseTens<L> {
         let mask = L::mask(self.0, mask);
         LooseTens(limbs!(I => no.0[I].or_if(yes.0[I], mask)))
+    }
+
+    #[inline(always)]
+    fn tight(self, a: LooseTens<L>) -> TightTens<L> {
+        self.carry(limbs!(I => a.0[I].wide()))
+    }
+    #[inline(always)]
+    fn permute<const P: i32>(self, a: LooseTens<L>) -> LooseTens<L> {
+        LooseTens(limbs!(I => a.0[I].permute::<P>()))
+    }
+    #[inline(always)]
+    fn permute_tight<const P: i32>(self, a: TightTens<L>) -> TightTens<L> {
+        TightTens(limbs!(I => a.0[I].permute::<P>()))
+    }
+    #[inline(always)]
+    fn blend<const M: i32>(self, a: LooseTens<L>, b: LooseTens<L>) -> LooseTens<L> {
+        LooseTens(limbs!(I => a.0[I].blend::<M>(b.0[I])))
+    }
+    #[inline(always)]
+    fn blend_tight<const M: i32>(self, a: TightTens<L>, b: TightTens<L>) -> TightTens<L> {
+        TightTens(limbs!(I => a.0[I].blend::<M>(b.0[I])))
+    }
+    #[inline(always)]
+    fn select_row(self, table: &[[u64; 12]; 8], index: u64) -> [u64; 12] {
+        L::select_row(self.0, table, index)
     }
 }

@@ -52,6 +52,10 @@ fn general(secret: &[u64; 256]) {
     #[cfg(target_arch = "aarch64")]
     load!("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10" "x11" "x12" "x13" "x14"
         "x15" "x16" "x17");
+    // Where it is not the system's: see `wipe` in src/registers.rs. The compiler keeps
+    // values in it there, and has been seen to leave a secret in it.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", not(target_env = "ohos")))]
+    load!("x18");
 }
 
 #[cfg(target_arch = "x86_64")]

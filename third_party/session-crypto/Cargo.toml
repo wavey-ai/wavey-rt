@@ -8,6 +8,7 @@ members = [
     "aes-gcm-simd",
     "ml-dsa-simd",
     "slh-dsa-simd",
+    "blake3-simd",
     "test-support",
 ]
 

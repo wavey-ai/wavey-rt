@@ -41,3 +41,5 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.aes-gcm-simd]
 opt-level = 3
+[profile.dev.package.blake3-simd]
+opt-level = 3

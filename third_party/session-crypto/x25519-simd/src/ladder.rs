@@ -23,7 +23,7 @@ fn bit(scalar: &[u64; 4], i: usize) -> u64 {
 /// x/z, in words.
 #[inline(always)]
 fn affine(x: &Loose, z: &Loose) -> [u64; 4] {
-    x.mul(&z.tight().invert().loose()).to_words()
+    x.mul(&z.tight().inverse().loose()).to_words()
 }
 
 /// The u-coordinate of the scalar times a point with this u, in five limbs of 64 bits.

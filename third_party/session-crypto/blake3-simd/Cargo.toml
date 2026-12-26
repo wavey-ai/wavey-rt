@@ -1,0 +1,23 @@
+[package]
+name = "blake3-simd"
+description = "BLAKE3: hash, keyed hash and key derivation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+secret-bytes.workspace = true
+
+[dev-dependencies]
+test-support.workspace = true
+
+# It starts itself again as the program that it looks at.
+[[test]]
+name = "trace"
+harness = false

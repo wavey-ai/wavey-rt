@@ -10,22 +10,9 @@ pub(crate) fn within_limits(aad_len: usize, len: usize) -> bool {
     len as u64 <= MAX_PLAINTEXT_LEN && aad_len as u64 <= MAX_AAD_LEN
 }
 
-/// How many bytes of the stack key setup may have used, which are overwritten
-/// after it. It costs as much as a `memset` of this size, once per key.
-///
-/// The portable kernel needs the most, and any kernel does in a build with debug
-/// assertions, where the intrinsics may be calls.
-const SETUP_STACK: usize = 16 * 1024;
-/// The same for the vector kernels as they are built for use, which keep nearly
-/// everything in registers. 16 KiB took a fifth of the time of a key set-up.
-const SETUP_STACK_VECTOR: usize = if cfg!(debug_assertions) {
-    SETUP_STACK
-} else {
-    2 * 1024
-};
-
 /// An AES-256-GCM key: the expanded key and the kernel that made it, in one
-/// flat piece of memory that owns nothing else. Wiped whole on drop.
+/// flat piece of memory that owns nothing else. Wiped on drop: what the kernel
+/// may have written to (`Ops::used`), and the rest after the store.
 ///
 /// It takes the same room for all kernels.
 #[repr(C, align(32))]
@@ -40,13 +27,23 @@ pub(crate) struct RawKey {
 
 impl Drop for RawKey {
     fn drop(&mut self) {
-        // SAFETY: the bytes of `self`, of which nothing is used again: the value
-        // is being dropped, and none of its fields has a destructor of its own
-        // (`Store` is plain data, the others are references). Any bytes are a
-        // valid `MaybeUninit`.
-        let bytes =
-            unsafe { &mut *(&raw mut *self).cast::<MaybeUninit<[u8; size_of::<RawKey>()]>>() };
-        secret_bytes::wipe(bytes);
+        // The bytes of the store after `used` still hold the zeroes of `init`: a
+        // key of a kernel with AES instructions takes a third of the store, which
+        // is as large as the bitsliced one of the others.
+        let used = self.ops.used.min(size_of::<Store>());
+        let store = (&raw mut self.store).cast::<u8>();
+        let rest = size_of::<RawKey>() - size_of::<Store>();
+        // SAFETY: bytes of `self`, of which nothing is used again: the value is
+        // being dropped, and none of its fields has a destructor of its own
+        // (`Store` is plain data, the others are references). `used` bytes from
+        // the start, and the `rest` after the store (`repr(C)`: the store is the
+        // first field), lie within `self`; they were all written by `init`, the
+        // padding included.
+        unsafe {
+            secret_bytes::wipe_slice(core::slice::from_raw_parts_mut(store, used));
+            let after = store.add(size_of::<Store>());
+            secret_bytes::wipe_slice(core::slice::from_raw_parts_mut(after, rest));
+        }
     }
 }
 
@@ -72,11 +69,9 @@ impl RawKey {
         unsafe {
             p.write_bytes(0, 1);
             let store = &raw mut (*p).store;
-            if kernel == Kernel::PORTABLE {
-                secret_bytes::with_clean_stack::<SETUP_STACK, _>(|| (ops.setup)(store, key));
-            } else {
-                secret_bytes::with_clean_stack::<SETUP_STACK_VECTOR, _>(|| (ops.setup)(store, key));
-            }
+            // Each kernel's `setup` overwrites what it put on the stack, as much
+            // as that kernel needs.
+            (ops.setup)(store, key);
             (&raw mut (*p).ops).write(ops);
             (&raw mut (*p).kernel).write(kernel);
         }

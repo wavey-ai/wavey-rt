@@ -17,7 +17,9 @@
 /// that one: `tests/registers.rs` finds out whether it was.
 /// SVE registers above their lowest 128 bits are left alone, as nothing here uses them,
 /// and so are those that a function gives back as it found them: what is in there is the
-/// caller's.
+/// caller's. On AArch64, x18 is wiped where it is a scratch register (Linux, the BSDs and
+/// others), and left alone where it belongs to the system (Apple, Android, Windows and a
+/// few more), where no function may use it.
 #[inline(always)]
 pub fn wipe_registers() {
     #[cfg(all(not(miri), target_arch = "x86_64"))]
@@ -125,12 +127,24 @@ mod aarch64 {
             "v24" "v25" "v26" "v27" "v28" "v29" "v30" "v31");
         zeroes!(0u64 => "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10"
             "x11" "x12" "x13" "x14" "x15" "x16" "x17");
-        // Apple, Windows, Android, Fuchsia and OpenHarmony keep this one for themselves,
-        // and `asm!` refuses to name it there. Elsewhere it is one like the others.
-        #[cfg(all(
-            any(target_os = "linux", target_os = "freebsd"),
-            not(target_env = "ohos")
-        ))]
+        // x18 belongs to the system on some targets, and Rust refuses it there; on the
+        // others, Linux among them, it is a scratch register like x17, and the compiler
+        // keeps values of the work in it (a limb of the public key, on 25 December 2026).
+        // The targets left out are exactly those for which the compiler said "x18 is a
+        // reserved register on this target", of all 111 AArch64 targets of the nightly
+        // of 23 December 2026 and of Rust 1.92: wherever x18 can be named here, the
+        // compiler may write to it in any function, so zeroing it is as safe as that.
+        // With `-Zfixed-x18` (for a shadow call stack) the compiler refuses this line.
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "android",
+            target_os = "windows",
+            target_os = "fuchsia",
+            target_os = "trusty",
+            target_os = "uefi",
+            target_os = "vxworks",
+            target_env = "ohos"
+        )))]
         zeroes!(0u64 => "x18");
     }
 }

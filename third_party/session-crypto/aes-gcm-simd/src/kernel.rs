@@ -59,8 +59,12 @@ unsafe impl secret_bytes::Plain for Store {}
 /// (`Imp::supported`), and with a [`Store`] that was set up by the same `Ops`.
 #[allow(clippy::type_complexity)]
 pub(crate) struct Ops {
-    /// Expands `key` into the store, which holds zeroes and is valid for writes.
+    /// Expands `key` into the store, which holds zeroes and is valid for writes,
+    /// and overwrites what it put on the stack before it returns.
     pub(crate) setup: unsafe fn(store: *mut Store, key: &[u8; 32]),
+    /// How many bytes at the start of the store `setup` may write: the field of
+    /// the union that the kernel uses. The rest keeps the zeroes it was given.
+    pub(crate) used: usize,
     /// Encrypts `len` bytes from `src` to `dst` and returns the tag. `src`
     /// must be valid for reads and `dst` for writes of `len` bytes, the two
     /// identical or disjoint, and the lengths within GCM's limits.
@@ -121,7 +125,15 @@ static KERNELS: [&Imp; 0] = [];
 /// | `aesni`                  | x86_64, x86 | AES-NI, PCLMULQDQ, SSSE3, SSE4.1     | yes       |
 /// | `neon-aes`               | aarch64 | NEON, AES, PMULL                     | yes       |
 /// | `neon-aes-eor3`          | aarch64 | NEON, AES, PMULL, SHA3 (for `EOR3`)  | no        |
+/// | `bitsliced-avx2-pclmulqdq` | x86_64 | AVX2, PCLMULQDQ: bitsliced AES on 16 blocks | yes |
+/// | `bitsliced-avx2`         | x86_64  | AVX2: bitsliced AES, GHASH with integer multiplications | yes |
+/// | `bitsliced-ssse3-pclmulqdq` | x86_64 | SSSE3, PCLMULQDQ: bitsliced AES on 8 blocks | yes |
+/// | `bitsliced-ssse3`        | x86_64  | SSSE3: bitsliced AES, GHASH with integer multiplications | yes |
 /// | `portable`               | any     | none: bitsliced AES, GHASH with integer multiplications | yes, last |
+///
+/// The `bitsliced-*` kernels and `portable` use no AES instruction; where the
+/// processor has AES-NI they come after the kernels that use it, so they run
+/// there only if they are asked for, or if all of those fail their self-test.
 ///
 /// `vaes-vpclmulqdq-avx512` is chosen automatically only on AMD family 0x1A,
 /// Zen 5, the one it was measured on. Zen 4 splits 512-bit vectors in two, and
@@ -164,6 +176,7 @@ impl Kernel {
     pub fn all() -> impl Iterator<Item = Kernel> {
         KERNELS
             .iter()
+            .chain(soft::KERNELS.iter())
             .copied()
             .map(Kernel)
             .chain([Kernel::PORTABLE])

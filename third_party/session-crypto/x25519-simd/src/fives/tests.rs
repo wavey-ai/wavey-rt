@@ -43,6 +43,18 @@ fn limits_hold() {
     }
 }
 
+/// The same for the fixed base (`edwards.rs`): an entry is at most 2^255 - 1 in each
+/// number, and from a point within the limits, the sum with an entry and the double
+/// are within them too, which proves it for every addition and doubling.
+#[test]
+fn limits_hold_for_the_fixed_base() {
+    let f = OnRanges::default_for_ranges();
+    let all_ones = [u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1];
+    let entry = f.loose(f.load(&[all_ones; 4]));
+    assert_within(&crate::edwards::add_four(f, tight(), entry).0, TIGHT);
+    assert_within(&crate::edwards::double_four(f, tight()).0, TIGHT);
+}
+
 impl OnRanges {
     fn default_for_ranges() -> Self {
         Fives(())
