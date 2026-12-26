@@ -10,8 +10,8 @@ twice as many runs, and with the fault corrected that made the lab lose packets 
 | [runs.csv](runs.csv) | One line for each of the 768 runs. `scripts/generate_rust_progress_chart.py` draws the chart from it |
 
 **The run.** Two labs at the same time, each with machines of its own: three Linodes with 8 dedicated CPUs
-(AMD EPYC 9845) in London, Frankfurt and Washington, Linux, AES-256-GCM. Three rounds in each lab, the engines of a
-block one after the other in changing order. No run was without a result.
+(AMD EPYC 9845) in London, Frankfurt and Washington (`new-aud` in the report), Linux, AES-256-GCM. Three rounds in
+each lab, the engines of a block one after the other in changing order. No run was without a result.
 
 **The programs.** `orig` is Rust at `ce92d12` (23 December), `final` is Rust at `fc5fbb7` (26 December), both
 built with `-C target-cpu=native`. `blood`, `blood-uring` and `blood-pool` are `wavey-rt-blood` with Blood

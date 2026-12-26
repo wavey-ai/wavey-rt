@@ -1,11 +1,12 @@
 # Repairs behind the frame, against Blood, 26 December 2026
 
-The [lab run just before this one](../2026-12-26-rust-vs-blood/README.md#where-blood-is-better) left one thing that
-Blood does better: when viewers lose packets, slightly fewer frames come late from its pool server than from ours.
-We have a setting that is meant for this, `RepairTiming::FrameEnd`. The repairs of a frame then leave behind its last
-packet and not between its packets, so that each can mend any loss in the frame, and a viewer asks for what is
-still missing right behind them ([how it works](../../../PROTOCOL.md#3-recovery-and-pacing)). It had only been
-measured on virtual links. The question here: does it close the gap on real paths?
+[`wavey-rt-blood`](../../../../wavey-rt-blood/README.md) is this transport written in the language Blood, with the same
+packets. The [lab run just before this one](../2026-12-26-rust-vs-blood/README.md#where-blood-is-better) left one thing
+that Blood does better: when viewers lose packets, slightly fewer frames come late from its pool server than from ours.
+We have a setting that is meant for this, `RepairTiming::FrameEnd`. By default (`Spread`) the repairs of a frame leave
+between its packets. With `FrameEnd` they leave behind its last packet, so that each can mend any loss in the frame, and
+a viewer asks for what is still missing right behind them ([how it works](../../../PROTOCOL.md#3-recovery-and-pacing)).
+It had only been measured on virtual links. The question here: does it close the gap on real paths?
 
 **Yes.** With the setting at both ends 51% fewer frames were late than with Blood's pool server, and our server used
 52% less CPU. Without it we still had 1.6% more late frames. It is an option and not the default,
@@ -14,7 +15,7 @@ measured on virtual links. The question here: does it close the gap on real path
 | File | What |
 |---|---|
 | [report.md](report.md) | The report of the lab's program for both labs together, with the comparisons of the rule below, every case and check, and the machines of each lab. Addresses were replaced by names |
-| [runs.csv](runs.csv) | One line for each of the 320 runs, with the columns of the [earlier run's file](../2026-12-26-rust-vs-blood/runs.csv) |
+| [runs.csv](runs.csv) | One line for each of the 320 runs, with the columns of the [earlier run's file](../2026-12-26-rust-vs-blood/runs.csv); `late_pct` is the share of late frames |
 
 **The run.** Two labs at the same time, each with machines of its own: three Linodes with 8 dedicated CPUs
 (AMD EPYC 9845), Linux, AES-256-GCM. The server was in Frankfurt, the viewers in London (a round trip of 13 ms) and
@@ -40,9 +41,10 @@ server. The contributors always send with `Spread`.
 | `blood-pool-fe` | Blood, work-stealing pool | the same | `FrameEnd` |
 
 **The cases.** The eight fan-out cases of the earlier run in which viewers lose packets: 8 seconds of video at 24 frames a
-second, each viewer with one stream. Half of the viewers are in each region, in `F1` all in Washington. Packets are
-dropped where they arrive, before the kernel can join them, with a correlation of 25%, and counted: 4.97 to 5.02%
-were lost where 5% was asked for, 9.99 to 10.02% for 10%, 15.00% for 15% and 3.00 to 3.01% for 3%.
+second, each viewer with one stream. Half of the viewers are in each region, in `F1` all in Washington. Their latency
+budget was 80 to 100 ms in London and 200 to 220 ms in Washington. Packets are dropped where they arrive, before the
+kernel can join them, with a correlation of 25%, and counted: 4.97 to 5.02% were lost where 5% was asked for, 9.99 to
+10.02% for 10%, 15.00% for 15% and 3.00 to 3.01% for 3%.
 
 | Case | Viewers | Packets a frame | Loss |
 |---|---:|---:|---|
@@ -87,13 +89,14 @@ figures, seven minutes after the rule was written, when the labs had been starte
 The first counted run began at 14:13:51 in one lab and at 14:14:44 in the other. The program that computes the figures
 was finished at 14:14:05, before the first block had ended. Both measures give the same answer. (The page of the
 earlier run has wider intervals for the two figures that the rule quotes: 1.1 to 4.5 more, and no difference shown
-against `io_uring`.)
+against `io_uring`. A bootstrap over all its blocks gives about those of the rule.)
 
 ## Results
 
 Change of the first against the second, mean over the eight cases as built, 95% interval in brackets. Negative means
 fewer late frames, less CPU or sooner. A frame is late if it comes more than half a frame interval after the viewer's
-quickest frame. A seventh comparison and the p50 and p95 are in the report.
+quickest frame. The p99 counts from that frame too, and is the one of the region where it is higher. A seventh comparison
+and the p50 and p95 are in the report.
 
 | | Late frames | CPU of the server | p99 of the delay |
 |---|---:|---:|---:|
@@ -111,11 +114,13 @@ By the rule:
 3. The server needs less CPU than with `Spread` and than Blood with `io_uring`, in every case.
 
 With 15% loss (`F4`) no difference in the p99 is shown against either Blood server: 28.3% lower to 9.2% higher
-against the pool, 18.9% lower to 6.1% higher against `io_uring`. The late frames there are 59 and 61% fewer.
+against the pool, 18.9% lower to 6.1% higher against `io_uring` (all eight rounds). The late frames there are 59 and 61%
+fewer.
 
 **The p95 and p99 do not measure the gain.** They jump, as the rule says. Of the eight cases only one shows a difference
 in the p99 against the pool, `F3d`: 1.6 of 100 frames were late in Washington and are 0.9 now, and so the p99
-falls from 43 to 3 ms. The 32% is the mean of that one jump and of seven cases in which no difference is shown.
+falls from 43 to 3 ms. In none of the other seven is a difference shown; together they are 8.5% sooner (3.4 to 13.3). The
+32% is mostly that one jump.
 
 Late frames of 100, median of the eight rounds:
 
@@ -132,7 +137,12 @@ Late frames of 100, median of the eight rounds:
 
 **With `Spread`, the default, the small gap is still there.** Case by case, over all rounds, we had more late frames
 than the pool in four of the eight: 16% more with 15% loss (`F4`, 12.7 to 19.5), 5% in `F1`, 3% in `F3a` and `F3c`.
-In `F6` we had 13% fewer (8.0 to 18.5), and in the other three no difference is shown.
+In `F6` we had 13% fewer (8.0 to 18.5), and in the other three no difference is shown. The 1.6% hides two
+regions that differ (looked at afterwards). In Washington, where most of the late frames are, we had 5.1% more than the
+pool (3.9 to 6.3), and more in every case but `F6`; in London 17% fewer (14.5 to 19.7, the six cases with loss there).
+
+With 15% loss `Spread` is behind both Blood servers: 10.5% more late frames than `io_uring` too (5.5 to 15.7), and a p99
+that is 27% higher than with the pool (16 to 40) and 33% higher than with `io_uring` (22 to 45).
 
 **Most of the gain is the sender's.** Blood's pool server has about as many late frames as ours with `Spread`. With the
 setting only at its viewers they were 10% fewer, not 51%.
@@ -143,14 +153,16 @@ Not in the rule; as built where a mean over cases is given.
 
 - **Near and far viewers.** The setting at the viewers alone helps only in London: 64.3% fewer late frames from Blood's
   pool server (63.0 to 65.6, six cases), and no difference shown in Washington (2.0% fewer to 0.5% more, eight cases).
-  A round trip of 13 ms fits into the 21 ms after which a frame is late, one of 77 ms does not. With the setting at
+  A round trip of 13 ms fits into the 21 ms after which a frame is late, one of 77 ms does not. It did not help in
+  `F6`, where packets are also lost on the way to the server (7.3% fewer to 2.8% more in London). With the setting at
   both ends our server had 91.8% fewer than the pool in London (91.1 to 92.5) and 43.1% fewer in Washington (41.9 to
-  44.3): there only repairs help.
+  44.3): there only repairs help. The gain in Washington was smallest with small frames: 18% in `F3c` (8 packets) and
+  24% in `F3b` (10), against 42 to 59% in the other cases.
 - **Traffic.** Against `Spread` our server sent 0.7% fewer packets (0.6 to 0.8), and repeated 34% fewer. It made 21%
   fewer system calls, and the viewers used 5% less CPU.
 - **The typical frame is not later.** Late frames are counted from each viewer's own quickest frame, which would hide a
   delay that all frames share. From the contributor's stamp to the whole frame the median was between 2.9 ms sooner
-  and 0.02 ms later than with `Spread`, for each case and region.
+  and 0.02 ms later than with `Spread`, for each case and region (median of the eight pairs).
 - **Longer bursts.** In `F4`, which has frames of 48 packets, the machine of the viewers in Washington dropped 132 to 367
   packets in each run with `FrameEnd` because a socket's buffer was full, 1,959 of the 23 million that the server sent.
   With `Spread` it was 0 to 4 a run, with Blood none. The figures above contain these losses.
@@ -173,6 +185,7 @@ early where a frame and its repairs take more than about 4 ms. So give it to the
 - **Our server with `FrameEnd` and viewers without it** was not run.
 - **Links without room to spare, large keyframes, frames of fewer than 8 or more than 48 packets** were not part of it.
   PROTOCOL.md has what was measured of them on virtual links and in simulators.
+- **Short latency budgets** were not either. Ours were six round trips or more in London and 2.6 to 2.9 in Washington.
 - **It is not a matter of the language.** Where the repairs go is a rule of the sender. Blood's server could follow it
   too, and was not changed for this.
 - The programs are the lab's own. The library's `Engine` and `Runtime` have not been compared with Blood.
