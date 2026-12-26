@@ -56,6 +56,13 @@
 //! the next attempt waits twice as long. An attempt also ends when a repeat
 //! would come too late, and when the reports themselves call for few repairs.
 //!
+//! With repairs behind the frame there are more attempts, for the receiver
+//! asks for less. Over a queue that holds a third of a keyframe or less they
+//! did harm: what is missing does not fit the queue either when it is sent
+//! again, and after two or three rounds the frame was too late, each of them.
+//! The repairs of the frames behind it had completed it. So the first
+//! keyframe that shows this ends the attempt ([`Doubt::note_long_frame`]).
+//!
 //! Audio takes no part in this. It is too little to fill a queue, and keeps its
 //! repairs while the video beside it does without.
 //!
@@ -80,7 +87,7 @@ const MAX_PROBED: usize = 8;
 /// Repairs for a million packets from which on it is worth a doubt: more than
 /// a loss of 10 % ever calls for. And below which it is not any more: what a
 /// loss of 2 % calls for.
-const MANY_PPM: u32 = 400_000;
+pub(super) const MANY_PPM: u32 = 400_000;
 const FEW_PPM: u32 = 100_000;
 /// A round trip this much above the shortest one means a queue, and this much
 /// a long one, of which a quarter or less is left when it has gone (µs).
@@ -100,6 +107,11 @@ const AT_ONCE: u32 = 3;
 /// at most, after attempts that failed.
 const FIRST_WAIT_US: u64 = 300_000;
 const MAX_WAIT_US: u64 = 32_000_000;
+/// If more than two thirds of a frame are missing, a queue that passed the rest
+/// passes them in three rounds at best. The last one arrives this many halves
+/// of a round trip after the request, and a little later (µs).
+const THREE_ROUNDS: u32 = 5;
+const ROUNDS_MARGIN_US: u32 = 5_000;
 
 /// So many repeats may well queue behind each other.
 const MANY_REPEATS: u32 = 8;
@@ -191,6 +203,12 @@ pub(super) struct Doubt {
     window_us: u32,
     /// When the attempt began.
     began_us: u64,
+    /// Since then: when the last longer frame was sent that packets were asked
+    /// for, and how many of them. And whether repeats alone are too slow for
+    /// such a frame.
+    torn_us: u64,
+    torn: u32,
+    in_vain: bool,
     /// When the next attempt may begin, and how long the one after it waits.
     next_us: u64,
     wait_us: u64,
@@ -243,6 +261,17 @@ impl Doubt {
             }
             self.window_us = 0;
         }
+    }
+
+    /// In an attempt a packet of a longer frame of `count` is asked for, which
+    /// was sent at `sent_us`. Whether there is time for three rounds of
+    /// repeats: see `THREE_ROUNDS`.
+    fn note_long_frame(&mut self, sent_us: u64, count: u16, time_for_three: bool) {
+        if sent_us != self.torn_us {
+            (self.torn_us, self.torn) = (sent_us, 0);
+        }
+        self.torn += 1;
+        self.in_vain |= !time_for_three && self.torn * 3 > u32::from(count) * 2;
     }
 
     /// Of the frames that count, `n` packets were asked for, up to `in_a_row`
@@ -320,7 +349,7 @@ impl Session {
             // A longer round trip shows in its first sample, not in the average.
             let grown = self.cfg.latency_us < 2 * u64::from(self.rtt.srtt_for_renack());
             let failed = d.own_ppm >= loss_ppm / 2;
-            if in_time && !grown && rate_ppm >= FEW_PPM && !failed {
+            if in_time && !grown && rate_ppm >= FEW_PPM && !failed && !d.in_vain {
                 d.short_row.trim(SHORT_ROW);
                 if d.row.trim(ROW) {
                     d.own_ppm -= d.own_ppm / 8;
@@ -333,7 +362,11 @@ impl Session {
                 let (loss_ppm, burst_fp8) = (d.own_ppm, d.own_burst_fp8 as u16);
                 return rate_ppm.min(self.proactive_fec_ppm(prio, loss_ppm, burst_fp8));
             }
-            if failed {
+            if d.in_vain {
+                // A queue does not get longer, and the next attempt would cost
+                // a keyframe again.
+                (d.in_vain, d.wait_us) = (false, MAX_WAIT_US);
+            } else if failed {
                 d.wait_us = (d.wait_us * 2).min(MAX_WAIT_US);
             }
             (d.trying, d.row) = (false, Row::default());
@@ -371,12 +404,16 @@ impl Session {
     /// requests of video, in an attempt for packets sent since it began.
     #[cold]
     pub(super) fn count_asked(&mut self, named: &[(u32, Priority, bool, i64)]) {
+        let three = i64::from(self.rtt.srtt_us() / 2 * THREE_ROUNDS + ROUNDS_MARGIN_US);
+        // With `Spread` attempts are rare over such a queue, and it is not
+        // clear that this is better there: see the protocol notes, section 3.
+        let at_frame_end = self.repairs_at_frame_end();
         let d = &mut self.snd_doubt;
         let from_us = if d.trying { d.began_us } else { 0 };
         let mut n = 0;
         let (mut long, mut long_us) = (0, d.long_us);
         let (mut row, mut longest, mut last) = (0, 0, 0u32);
-        for &(seq, prio, repeat, _) in named {
+        for &(seq, prio, repeat, slack_us) in named {
             let slot = self.snd.get((seq as usize) & self.snd_mask);
             let Some(s) = slot.filter(|s| !repeat && s.origin_us >= from_us) else {
                 continue;
@@ -384,6 +421,9 @@ impl Session {
             let is_long = u32::from(s.frag_count) > d.ordinary();
             if is_long && s.origin_us > long_us {
                 (long, long_us) = (long + 1, s.origin_us);
+            }
+            if is_long && d.trying && at_frame_end {
+                d.note_long_frame(s.origin_us, s.frag_count, slack_us >= three);
             }
             if !is_long && prio != Priority::Audio {
                 n += 1;
@@ -817,6 +857,53 @@ mod tests {
         (s.snd_doubt.own_ppm, s.snd_doubt.began_us) = (0, 10_001);
         ask(&mut s, 0..at[1], false);
         assert_eq!(s.snd_doubt.own_ppm, 0, "sent before the attempt");
+    }
+
+    /// With `FrameEnd` an attempt ends when more than two thirds of a longer
+    /// frame are asked for and there is no time for three rounds of repeats.
+    /// The next one waits as long as any.
+    #[test]
+    fn a_queue_too_short_for_repeats_ends_an_attempt() {
+        use crate::session::RepairTiming::{self, FrameEnd, Spread};
+        // The budget is 200 ms, and three rounds take 50 and 5 ms.
+        const NO_TIME: i64 = 54_999;
+        let asked = |timing: RepairTiming, len: usize, asked: &[std::ops::Range<u32>], slack| {
+            let mut s = told_of_loss();
+            s.seed_rtt_us(20_000);
+            s.cfg.repair_timing = timing;
+            (s.snd_doubt.trying, s.snd_doubt.wait_us) = (true, FIRST_WAIT_US);
+            // Packets of a frame of 8 on average, and of one that is measured.
+            sent_repairs(&mut s, 10_000, Priority::Idr, len);
+            s.snd_doubt.frame_fp4 = 8 * 16;
+            for r in asked {
+                let named: Vec<_> = r.clone().map(|q| (q, Priority::Idr, false, slack)).collect();
+                s.count_asked(&named);
+            }
+            assert!(s.snd_doubt.trying);
+            s.peer_loss_ppm = 1_000_000;
+            s.doubt_repairs(50_000, VIDEO, 900_000);
+            (s.snd_doubt.trying, s.snd_doubt.wait_us)
+        };
+        let len = 30 * SessionConfig::mesh_video(1).max_payload;
+        let goes_on = (true, FIRST_WAIT_US);
+        let ended = (false, MAX_WAIT_US);
+        assert_eq!(asked(FrameEnd, len, &[0..20], NO_TIME), goes_on, "two thirds");
+        assert_eq!(asked(FrameEnd, len, &[0..21], NO_TIME), ended);
+        assert_eq!(asked(FrameEnd, len, &[0..10, 10..21], NO_TIME), ended);
+        assert_eq!(asked(FrameEnd, len, &[0..21], NO_TIME + 1), goes_on, "time");
+        assert_eq!(asked(Spread, len, &[0..30], NO_TIME), goes_on);
+    }
+
+    /// Packets of two longer frames are not counted together.
+    #[test]
+    fn what_is_missing_is_counted_for_each_long_frame() {
+        let mut d = Doubt::default();
+        for sent_us in [1, 2, 3] {
+            (0..20).for_each(|_| d.note_long_frame(sent_us, 30, false));
+            assert!(!d.in_vain);
+        }
+        d.note_long_frame(3, 30, false);
+        assert!(d.in_vain);
     }
 
     /// Any loss and any packet number in a report, whoever sends it.

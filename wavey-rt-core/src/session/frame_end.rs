@@ -22,6 +22,7 @@
 //! spreads its repairs, many of those are on their way or mended at once, and
 //! the higher loss it would report calls for more repairs.)
 
+use super::change::MANY_PPM;
 use super::rcv_slot::Slot;
 use super::{
     DeliveryMode, PendingRepair, Priority, Session, SourceMeta, MAX_PENDING_REPAIRS, NO_LOSS_PPM,
@@ -185,12 +186,21 @@ impl Session {
     /// behind it also here. (The budget is then longer than the time between
     /// two frames, by less than three quarters of a round trip.) It goes by
     /// when the two frames were handed over, so the pacer has no say in it.
+    ///
+    /// Not where `rate_ppm`, what `Spread` would send, is `MANY_PPM` or more.
+    /// So many outlast a burst together too. And after a link was too narrow
+    /// they fill its queue, `FrameEnd` lets go of them soon, and `Spread` does
+    /// not: it kept each frame half a frame interval longer for good.
     pub(super) fn is_last_help_for_frame_before(
         &self,
         last_sent_seq: u32,
         meta: SourceMeta,
+        rate_ppm: u32,
     ) -> bool {
-        if !(2..SHORT_FRAME).contains(&meta.frag_count) || !self.asks_at_frame_end() {
+        if !(2..SHORT_FRAME).contains(&meta.frag_count)
+            || rate_ppm >= MANY_PPM
+            || !self.asks_at_frame_end()
+        {
             return false;
         }
         // (What is acknowledged or given up is no longer in `snd`.)
