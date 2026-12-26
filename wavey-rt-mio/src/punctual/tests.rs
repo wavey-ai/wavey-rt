@@ -8,6 +8,7 @@ const US: Duration = Duration::from_micros(1);
 const LATENCY_US: u64 = 40_000;
 /// For media that is to be held for as long as a test takes, on a machine that
 /// is overloaded as well.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LONG_US: u64 = 30_000_000;
 
 /// An engine that waits in a poll.

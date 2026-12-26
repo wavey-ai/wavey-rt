@@ -1226,6 +1226,7 @@ fn media_handed_over_by_another_shard_waits_and_comes() {
 /// it is due, and does not come back all the time.
 #[test]
 fn a_turn_comes_back_for_media_when_it_is_due() {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut backends = vec![IoBackend::Epoll];
     #[cfg(target_os = "linux")]
     match crate::uring::probe() {
