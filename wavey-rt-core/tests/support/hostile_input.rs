@@ -713,8 +713,11 @@ impl Bench {
     /// Serves the session at one instant, as an engine does, until it has nothing
     /// left to do now.
     fn settle(&mut self, c: &mut Option<Counter>) {
+        // (One turn asks for 256 missing packets at most, the next for more.)
+        let most = 8 + self.ring as usize / 256;
+        let mut idle = 0;
         for round in 0.. {
-            assert!(round < 8, "always due at {}: {:?}", self.now, self.s.stats());
+            assert!(idle < 4 && round < most, "always due at {}: {:?}", self.now, self.s.stats());
             let (now, batch) = (self.now, round % 3);
             let (stream, max) = (self.stream, self.s.config().max_payload);
             let mut last = self.last;
@@ -769,6 +772,7 @@ impl Bench {
             if t.due.is_none_or(|d| d > now) {
                 break;
             }
+            idle += usize::from(did == 0);
         }
         let sessions = 1 + self.twin.is_some() as isize;
         let held = (live() - self.base) / sessions;

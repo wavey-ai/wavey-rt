@@ -294,13 +294,23 @@ impl World {
             }
             // One that is new to the listener, after one of its kind that is newer: it
             // is taken, and nobody is followed. (A report: a packet is sent again before
-            // long, and the first is only a repeat then.)
+            // long, and the first is only a repeat then. And only of a session that has
+            // opened one: a caller that tries another answer seals with other keys.)
             6 => {
-                let of = |d: &[u8]| CommonHeader::decode(d).map(|h| (h.pkt_type, h.path_id, h.seq));
+                let of = |d: &[u8]| {
+                    CommonHeader::decode(d).map(|h| ((h.pkt_type, h.conn_id, h.path_id), h.seq))
+                };
+                let opened = |(kind, id, _): (PacketType, u32, u8)| {
+                    self.lst.iter().filter_map(|l| l.stats(id)).any(|s| match kind {
+                        PacketType::SourceData => s.pkts_recv > 0,
+                        PacketType::Feedback => s.feedback_recv > 0,
+                        _ => false,
+                    })
+                };
                 let had: Vec<_> = self.log[0][..heard[0]].iter().rev().take(200).map(|d| of(d)).collect();
                 if let Some(at) = self.withheld.iter().rposition(|w| {
                     let w = of(w).unwrap();
-                    had.iter().flatten().any(|d| (d.0, d.1) == (w.0, w.1) && d.2 > w.2)
+                    opened(w.0) && had.iter().flatten().any(|d| d.0 == w.0 && d.1 > w.1)
                 }) {
                     let d = self.withheld.swap_remove(at);
                     self.give(back, &d);
