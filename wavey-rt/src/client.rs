@@ -675,7 +675,10 @@ impl Sender {
         self.gate.wakes()
     }
 
-    /// Stops the background I/O thread and releases the UDP socket.
+    /// Stops the background I/O thread and releases the UDP socket, as
+    /// dropping the sender does. Neither waits for frames that are still
+    /// queued, nor for repairs: what was sent in the last moments may never
+    /// arrive.
     pub fn close(mut self) {
         self.shutdown_inner();
     }
