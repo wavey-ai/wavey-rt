@@ -415,6 +415,24 @@ fn a_repair_reaches_back_for_half_of_a_keyframe() {
     assert!(out.iter().all(|w| *w == (240, 80)), "{out:?}");
 }
 
+/// Of a frame that a relay did not have whole only what it sent counts: the
+/// repairs behind the next one reach back over the five frames before.
+#[test]
+fn a_frame_without_an_end_is_as_long_as_what_was_sent_of_it() {
+    let mut tx = session(FrameEnd);
+    report_loss(&mut tx, 100_000);
+    for id in 0..10 {
+        frame_of(&mut tx, 1_000 * u64::from(id), id, 12);
+    }
+    for i in 0..4 {
+        tx.send_unit(10_000, 10, i, 20, Priority::Ref, &[7; PAYLOAD])
+            .unwrap();
+    }
+    sent(&mut tx, 10_000);
+    let out = windows(&frame_of(&mut tx, 11_000, 11, 12));
+    assert!(!out.is_empty() && out.iter().all(|w| *w == (72, 64)), "{out:?}");
+}
+
 /// The end of a keyframe did not come, nor did a repair behind it. The repairs
 /// of the frames behind it bring it, without a request.
 #[test]
