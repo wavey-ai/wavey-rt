@@ -86,8 +86,14 @@ pub struct SessionLimits {
     /// to be sent from a few sessions at a time. The copies of what a session
     /// sends, 92 KiB for 64 packets, have a memory mapping of their own on 64-bit
     /// Linux (the first 32,768 of a process), so that they go back to the system
-    /// one by one. A thread keeps up to 512 of them, 47 MB, for whichever session
-    /// sends next, until nobody has needed them for a minute.
+    /// one by one. A thread keeps up to 512 of them, 48 MB, for whichever session
+    /// sends next, until nobody has needed them for a minute. Beyond those the
+    /// first copy after a rest takes a new mapping: where one engine sent 160 bytes
+    /// of its own to each of 2,000 sessions at the same instant, the last left
+    /// 3 ms later than if all had kept their memory, with 10,000 sessions 15 ms
+    /// (a Zen 5). Whoever cannot wait for that sets `u64::MAX`. Shared buffers
+    /// ([`Session::send_frame_shared`](super::Session::send_frame_shared)) are not
+    /// copied.
     ///
     /// The rest is up to the system's allocator. That of glibc hands all that is
     /// free at the end of its heap to the kernel in one call, however much that

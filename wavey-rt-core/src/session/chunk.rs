@@ -136,7 +136,7 @@ pub fn mapped_chunks() -> usize {
 ///
 /// The engine of `wavey-rt-mio` does it, with a `look` once a minute. Whoever
 /// calls `release_send_memory` in a loop of his own should do it too, or a thread
-/// keeps up to 47 MB until it ends.
+/// keeps up to 48 MB until it ends.
 pub fn release_spare_chunks(look: bool, most: usize) -> (usize, usize) {
     map::release(look, most)
 }
@@ -173,7 +173,7 @@ mod map {
     #[cfg(test)]
     const MOST_MAPPED: usize = 2_048;
 
-    /// Chunks that a thread keeps for its next senders: 47 MB.
+    /// Chunks that a thread keeps for its next senders: 48 MB.
     const MOST_SPARE: usize = 512;
 
     /// Chunks that have a mapping now, the spare ones too.
