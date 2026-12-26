@@ -183,7 +183,9 @@ fn a_session_at_rest_is_itself_and_its_keys() {
         // Whatever it had is still its own, so it goes with it.
         let (_, bytes) = kept("  - the server's", || drop(server));
         assert!(-bytes <= SESSION + KEYS + 512, "sent, and keeps {bytes}");
-        // The slots of the last packets, and the tables for them.
+        // The slots of the last packets, and the tables for them. (Not the
+        // packets: their pages go to the thread's pool. `idle_memory.rs` of
+        // `wavey-rt-mio` counts them.)
         let (_, bytes) = kept("  - the viewer's", || drop(viewer));
         assert!(-bytes <= SESSION + KEYS + 5_000, "received, and keeps {bytes}");
     }

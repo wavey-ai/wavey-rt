@@ -13,6 +13,8 @@ use wavey_rt_mio::{Engine, EngineConfig, IoBackend};
 
 thread_local! {
     static LIVE: Cell<isize> = const { Cell::new(0) };
+    /// What the viewers' engine holds, on its thread.
+    static HELD: Cell<isize> = const { Cell::new(0) };
 }
 
 struct Counting;
@@ -51,6 +53,9 @@ const SESSIONS: usize = 64;
 /// Whoever passes this has made every quiet session of a server larger, and
 /// should mean it.
 const AT_REST: usize = 9_000;
+/// The same for a session that has received a stream: it keeps the last 96
+/// packets and more, for repairs that cover them, in pages of 16 KB.
+const RECEIVED: usize = 160_000;
 
 /// An engine on a thread of its own, since the sessions of one thread share the
 /// storage of what they receive.
@@ -74,9 +79,13 @@ impl Viewers {
 
     fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut Engine) -> R + Send + 'static) -> R {
         let (answer, answered) = channel();
-        self.ask
-            .send(Box::new(move |e| answer.send(f(e)).unwrap()))
-            .unwrap();
+        let f = move |e: &mut Engine| {
+            let before = LIVE.get();
+            let r = f(e);
+            HELD.set(HELD.get() + LIVE.get() - before);
+            answer.send(r).unwrap();
+        };
+        self.ask.send(Box::new(f)).unwrap();
         answered.recv().unwrap()
     }
 }
@@ -187,6 +196,7 @@ fn play(io: IoBackend, shared: bool) {
     quiet(&mut p);
     let descriptors = Pair::descriptors();
     let engine = p.held;
+    let of_viewers = p.viewers.call(|_| HELD.get());
     let per_session = |held: isize| (held - engine) as usize / SESSIONS;
 
     let ids = connect(&mut p);
@@ -196,18 +206,20 @@ fn play(io: IoBackend, shared: bool) {
     let most = per_session(stream(&mut p, &ids));
     quiet(&mut p);
     let after = per_session(p.held);
+    let received = (p.viewers.call(|_| HELD.get()) - of_viewers) as usize / SESSIONS;
     for &id in &ids {
         p.server(|s, _| s.remove_session(id));
     }
     quiet(&mut p);
     println!(
         "{io:?}, shared {shared}: {connected} bytes a session after the handshake, {at_rest} at \
-         rest, {most} while it sent, {after} afterwards; {} left when all were gone",
+         rest, {most} while it sent, {after} afterwards, {received} its viewer; {} left when all were gone",
         p.held - engine,
     );
     assert!(connected <= AT_REST && at_rest <= AT_REST, "{io:?}: {connected}, {at_rest}");
     assert!(most > 2 * AT_REST, "this test measures nothing: {most}");
     assert!(after <= AT_REST, "{io:?}, shared {shared}: {after} after a stream");
+    assert!(received <= RECEIVED, "{io:?}, shared {shared}: {received} after a stream received");
     assert!(p.held - engine < 32 * 1024, "{io:?}: {} kept", p.held - engine);
     assert_eq!(p.server.io_stats().timers, 0);
     assert_eq!(Pair::descriptors(), descriptors);
