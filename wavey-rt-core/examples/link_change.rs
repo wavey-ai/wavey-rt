@@ -3,7 +3,9 @@
 //! the figures are the same on every machine.
 //!
 //! `link_change trace-step | trace-squeeze`   one run, line by line
-//! `link_change steps | squeezes | plain`     tables (`plain`: nothing changes)
+//! `link_change steps | squeezes`             tables
+//! `link_change plain | bursts [seeds] [jitter]`   tables of links that lose
+//!                                            packets and do not change
 
 #[path = "../tests/support/linksim.rs"]
 mod linksim;
@@ -147,19 +149,27 @@ fn steps() {
     }
 }
 
-fn plain(seeds: u64, jitter_us: u64) {
+/// Streams with a keyframe every second: Mbit/s, and how many times as long as
+/// the others it is.
+const VIDEO: [(&str, f64, usize); 2] = [("4 Mbit/s", 4.0, 6), ("1 Mbit/s", 1.0, 10)];
+
+/// A link that loses `loss` of the packets, `burst` in a row on average, and
+/// does not change.
+fn plain(losses: &[(f64, f64)], secs: u64, seeds: u64, jitter_us: u64, keys: bool) {
     println!("nothing changes. media + others (%) reports | delay p50 p95 p99");
+    let mut streams: Vec<(&str, Box<dyn Fn(SessionConfig) -> LinkCase>)> = Vec::new();
     for (name, interval_us, bytes) in STREAMS {
+        let frames = (secs * S / interval_us) as u32;
+        let case = move |cfg| LinkCase::new(cfg, interval_us, bytes, frames);
+        streams.push((name, Box::new(case)));
+    }
+    for (name, mbps, key) in VIDEO.into_iter().filter(|_| keys) {
+        let case = move |cfg| video(cfg, mbps, key, 24 * secs as u32);
+        streams.push((name, Box::new(case)));
+    }
+    for (name, case) in &streams {
         for rtt_ms in [1u64, 20, 100] {
-            for (loss, burst) in [
-                (0.0, 1.0),
-                (0.02, 1.0),
-                (0.1, 1.0),
-                (0.2, 1.0),
-                (0.35, 1.0),
-                (0.12, 4.0),
-                (0.3, 4.0),
-            ] {
+            for &(loss, burst) in losses {
                 for m in MODES {
                     let runs: Vec<Run> = (0..if loss > 0.0 { seeds } else { 1 })
                         .map(|seed| {
@@ -167,19 +177,12 @@ fn plain(seeds: u64, jitter_us: u64) {
                                 feedback: m,
                                 ..SessionConfig::mesh_video(rtt_ms * 2_000 + 50_000)
                             };
-                            let frames = (6 * S / interval_us) as u32;
-                            let c = LinkCase::new(cfg, interval_us, bytes, frames).then(
-                                0,
-                                rtt_ms * 1_000,
-                                0.0,
-                                loss,
-                            );
                             run(&LinkCase {
                                 burst,
                                 jitter_us,
                                 seed,
                                 seed_rtt_us: rtt_ms * 1_000,
-                                ..c
+                                ..case(cfg).then(0, rtt_ms * 1_000, 0.0, loss)
                             })
                         })
                         .collect();
@@ -187,12 +190,32 @@ fn plain(seeds: u64, jitter_us: u64) {
                         "{name:9} rtt {rtt_ms:<3} {:.0} % x{burst} {m:?}",
                         loss * 100.0
                     );
-                    println!("{id:38} {}", sum(&runs, 0, 7 * S));
+                    println!("{id:38} {}", sum(&runs, 0, (secs + 1) * S));
                 }
             }
         }
     }
 }
+
+const PLAIN: [(f64, f64); 7] = [
+    (0.0, 1.0),
+    (0.02, 1.0),
+    (0.1, 1.0),
+    (0.2, 1.0),
+    (0.35, 1.0),
+    (0.12, 4.0),
+    (0.3, 4.0),
+];
+/// Long bursts with nothing lost between them.
+const BURSTS: [(f64, f64); 7] = [
+    (0.01, 8.0),
+    (0.01, 24.0),
+    (0.03, 8.0),
+    (0.03, 24.0),
+    (0.06, 24.0),
+    (0.06, 64.0),
+    (0.15, 24.0),
+];
 
 struct Squeeze {
     mbps: f64,
@@ -227,7 +250,11 @@ fn squeeze(q: &Squeeze) -> Run {
 
 fn squeezes() {
     println!("20 Mbit/s, X from 3 to 5 s. media + others (%) reports | delay p50 p95 p99");
-    for mode in [DeliveryMode::Immediate, DeliveryMode::Tsbpd] {
+    for (name, mode, key) in [
+        ("Immediate", DeliveryMode::Immediate, 6),
+        ("Tsbpd", DeliveryMode::Tsbpd, 6),
+        ("no key", DeliveryMode::Immediate, 1),
+    ] {
         for fec in [FecMode::Adaptive, FecMode::Off] {
             for down in [3.0, 4.5, 6.0] {
                 for (rtt_us, latency_us) in [(20_000u64, 200_000u64), (80_000, 220_000)] {
@@ -237,7 +264,7 @@ fn squeezes() {
                                 .map(|seed| {
                                     squeeze(&Squeeze {
                                         mbps: 4.0,
-                                        key: 6,
+                                        key,
                                         rtt_us,
                                         down,
                                         queue,
@@ -250,8 +277,7 @@ fn squeezes() {
                                 })
                                 .collect();
                             let id = format!(
-                                "{:9} fec {:8} to {down} rtt {:2} queue {:3} {feedback:?}",
-                                format!("{mode:?}"),
+                                "{name:9} fec {:8} to {down} rtt {:2} queue {:3} {feedback:?}",
                                 format!("{fec:?}"),
                                 rtt_us / 1000,
                                 queue / 1000
@@ -305,7 +331,8 @@ fn main() {
         }
         "steps" => steps(),
         "squeezes" => squeezes(),
-        "plain" => plain(arg(2, 20.0) as u64, arg(3, 0.0) as u64),
-        _ => eprintln!("trace-step | trace-squeeze | steps | squeezes | plain"),
+        "plain" => plain(&PLAIN, 6, arg(2, 20.0) as u64, arg(3, 0.0) as u64, false),
+        "bursts" => plain(&BURSTS, 20, arg(2, 40.0) as u64, arg(3, 0.0) as u64, true),
+        _ => eprintln!("trace-step | trace-squeeze | steps | squeezes | plain | bursts"),
     }
 }

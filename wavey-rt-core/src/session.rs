@@ -4068,7 +4068,7 @@ impl Session {
         }
         if self.snd_doubt.ordinary() != 0 {
             self.snd_doubt
-                .note_report(echo_seq, self.peer_loss_ppm, fb.loss_ppm);
+                .note_report(echo_seq, self.peer_loss_ppm, fb.loss_ppm, self.rtt.srtt_us());
         }
         self.peer_loss_ppm = fb.loss_ppm;
         self.peer_burst_fp8 = fb.burst_fp8;
@@ -4128,7 +4128,7 @@ impl Session {
         all_eligible.clear();
         let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
         let (ordinary, from_us) = self.doubt_scope();
-        let mut asked = 0;
+        let (mut asked, mut long) = (0, false);
         for (lo, hi) in fb.naks() {
             let span = hi.wrapping_sub(lo).wrapping_add(1);
             if span == 0 || span > 2048 {
@@ -4172,8 +4172,11 @@ impl Session {
                 }
                 let prio = s.priority();
                 let repeat = s.rexmitted();
-                let counts = !repeat && u32::from(s.frag_count) <= ordinary;
-                asked += u32::from(counts && s.origin_us >= from_us);
+                if !repeat && ordinary != 0 && s.origin_us >= from_us {
+                    let is_long = u32::from(s.frag_count) > ordinary;
+                    asked += u32::from(!is_long);
+                    long |= is_long;
+                }
                 // An honest Feedback can carry a NAK together with the copy
                 // of an earlier one, and gets the packet for each. More than
                 // that no receiver asks for.
@@ -4182,8 +4185,8 @@ impl Session {
             }
         }
 
-        if asked != 0 {
-            self.note_asked(now_us, asked);
+        if asked != 0 || long {
+            self.note_asked(now_us, asked, long);
         }
         if !all_eligible.is_empty() {
             self.snd_repeats

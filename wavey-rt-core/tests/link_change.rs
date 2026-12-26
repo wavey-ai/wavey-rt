@@ -51,15 +51,21 @@ fn a_longer_round_trip_is_learnt() {
     }
 }
 
-/// 4 Mbit/s with a keyframe every second over 20 Mbit/s, of which 3 are left
-/// from 3 to 5 s.
-fn squeeze(feedback: FeedbackMode, fec_mode: FecMode, queue_bytes: u64, seed: u64) -> Run {
+/// 4 Mbit/s with a keyframe every second, `key` times as long as the other
+/// frames, over 20 Mbit/s, of which 3 are left from 3 to 5 s.
+fn squeeze(
+    feedback: FeedbackMode,
+    fec_mode: FecMode,
+    queue_bytes: u64,
+    key: usize,
+    seed: u64,
+) -> Run {
     let cfg = SessionConfig {
         feedback,
         fec_mode,
         ..SessionConfig::mesh_video(200_000)
     };
-    let frame = (500_000.0 * (1.0 + seed as f64 * 0.013)) as usize / 29;
+    let frame = (500_000.0 * (1.0 + seed as f64 * 0.013)) as usize / (23 + key);
     let c = LinkCase::new(cfg, S / 24, frame, 14 * 24)
         .then(0, 20_000, 20.0, 0.0)
         .then(3 * S + seed * 97_000, 20_000, 3.0, 0.0)
@@ -67,7 +73,7 @@ fn squeeze(feedback: FeedbackMode, fec_mode: FecMode, queue_bytes: u64, seed: u6
     run(&LinkCase {
         queue_bytes,
         key_every: 24,
-        key_bytes: 6 * frame,
+        key_bytes: key * frame,
         seed_rtt_us: 20_000,
         ..c
     })
@@ -75,19 +81,20 @@ fn squeeze(feedback: FeedbackMode, fec_mode: FecMode, queue_bytes: u64, seed: u6
 
 /// Proactive repairs end soon after the link is back. (They were 1.6 for each
 /// packet from then on: with them a keyframe did not fit the queue, and what
-/// it lost kept them up.)
+/// it lost kept them up. Without keyframes it took seconds until the average
+/// had forgotten the loss.)
 #[test]
 fn repairs_do_not_outlast_a_squeeze() {
     for feedback in MODES {
-        for queue in [64_000, 128_000] {
+        for (queue, key) in [(64_000, 6), (128_000, 6), (64_000, 1), (128_000, 1)] {
             let (mut media, mut ahead) = (0, 0);
             for seed in 0..4 {
-                let r = squeeze(feedback, FecMode::Adaptive, queue, seed);
+                let r = squeeze(feedback, FecMode::Adaptive, queue, key, seed);
                 media += r.sent(7 * S, 14 * S).0;
                 let sent = |at| r.at(at).tx.repairs_proactive_sent;
                 ahead += sent(14 * S) - sent(7 * S);
             }
-            let id = format!("{feedback:?}, queue of {queue} bytes");
+            let id = format!("{feedback:?}, queue of {queue} bytes, keyframes x {key}");
             assert!(media > 10_000, "{id}: {media}");
             assert!(ahead * 50 < media, "{id}: {ahead} for {media} packets");
         }
@@ -101,7 +108,7 @@ fn repeats_on_their_way_are_not_sent_again() {
     for feedback in MODES {
         let (mut repeats, mut twice) = (0, 0);
         for seed in 0..4 {
-            let r = squeeze(feedback, FecMode::Off, 64_000, seed);
+            let r = squeeze(feedback, FecMode::Off, 64_000, 6, seed);
             let (a, b) = (r.at(7 * S), r.at(14 * S));
             repeats += b.tx.pkts_rexmit - a.tx.pkts_rexmit;
             twice += b.rx.pkts_dup + b.rx.pkts_belated - a.rx.pkts_dup - a.rx.pkts_belated;
@@ -149,6 +156,38 @@ fn a_lossy_link_keeps_its_repairs() {
                 let least = media * percent * 9 / 1_000;
                 assert!(ahead >= least, "{id}: {ahead} of {least} for {media}");
             }
+        }
+    }
+}
+
+/// Bursts that the repairs rebuild, so that the receiver asks for nothing, and
+/// clean spells between them. (Taking that silence for a link without loss
+/// halved the repairs of the shorter bursts.)
+#[test]
+fn bursts_that_repairs_rebuild_keep_them() {
+    for feedback in MODES {
+        for (loss, burst, percent) in [(0.01, 24.0, 38), (0.06, 24.0, 87), (0.06, 64.0, 62)] {
+            let (mut media, mut ahead) = (0, 0);
+            for seed in 0..8 {
+                let cfg = SessionConfig {
+                    feedback,
+                    ..SessionConfig::mesh_video(90_000)
+                };
+                let c = LinkCase::new(cfg, S / 400, 1_000, 20 * 400).then(0, 20_000, 0.0, loss);
+                let r = run(&LinkCase {
+                    burst,
+                    jitter_us: 5_000,
+                    seed,
+                    seed_rtt_us: 20_000,
+                    ..c
+                });
+                media += r.sent(S, 20 * S).0;
+                let sent = |at| r.at(at).tx.repairs_proactive_sent;
+                ahead += sent(20 * S) - sent(S);
+            }
+            let id = format!("{feedback:?}, loss {loss} x {burst}");
+            let least = media * percent * 9 / 1_000;
+            assert!(ahead >= least, "{id}: {ahead} of {least} for {media}");
         }
     }
 }

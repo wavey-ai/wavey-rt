@@ -101,8 +101,13 @@ The ceiling is 160 repairs per 100 originals. See `Session::target_proactive_fec
 
 The loss estimate is an average over seconds, so after a link that was too narrow for a while it is still high.
 Repairs can then cause the loss they are for: a keyframe fits the queue of the link, a keyframe with its repairs does not.
-So with 40 or more repairs per 100 originals, a queue on the way, and no request for a packet of an ordinary frame when many were due, the sender does without proactive repairs.
-They come back when the receiver has asked for one packet in 100, and the next attempt waits twice as long, up to 32 s. Audio keeps its repairs.
+So the sender does without proactive repairs if they are 40 or more per 100 originals, the receiver has asked for no packet of an ordinary frame when some were due, and one of these holds:
+
+- the loss came with a round trip at least 10 ms above the shortest one, and three quarters of that have gone;
+- the round trip is 2 ms or more above the shortest one, and the receiver has asked for packets of frames more than twice as long as the average.
+
+A receiver that asks for nothing is not enough: repairs may have rebuilt what was lost.
+The repairs come back when the receiver has asked for one packet in 100, and the next attempt waits twice as long, up to 32 s. Audio keeps its repairs.
 
 A report echoes the newest original packet, never a repeated copy (a datagram with the retransmit flag). A receiver has to keep to that: the sender measures the round trip by it, also when it has repeated the packet since.
 A repeated request is answered if the last copy left 0.85 round trips ago. If that copy was one of eight or more that left within a round trip, and the newest packet the report has seen left before it did, the sender waits for the next request, as long as there is time for one.
