@@ -805,22 +805,31 @@ fn a_request_leaves_at_once_if_its_answer_would_come_in_the_last_25_ms() {
 
 /// The receiver of a short frame lost whole can get no answer in time: only
 /// the repairs of the next frame help, and one burst must not take them all.
+/// Of 40 repairs for 100 packets or more it does not, and they stay behind the
+/// frame: 18% of single losses call for 39, and 19% for 41.
 #[test]
 fn repairs_that_are_the_last_help_leave_as_with_spread() {
-    let second = |timing, latency_us, packets: usize, acknowledged| {
+    let second_at = |loss_ppm, timing, latency_us, packets: usize, acknowledged| {
         let mut tx = session_for(DeliveryMode::Immediate, latency_us, timing);
-        report_loss(&mut tx, 300_000);
+        report_loss(&mut tx, loss_ppm);
         let bytes = packets * 1_316 / PAYLOAD;
         frame(&mut tx, 0, 0, bytes);
         if acknowledged {
-            feed(&mut tx, packets as u32, 300_000, 2, 41_000);
+            feed(&mut tx, packets as u32, loss_ppm, 2, 41_000);
         }
         let out = frame(&mut tx, 41_667, 1, bytes);
         assert_eq!(out.iter().filter(|d| !is_repair(d)).count(), packets);
         out.iter().map(|d| is_repair(d)).collect::<Vec<_>>()
     };
+    let second = |timing, latency_us, packets, acknowledged| {
+        second_at(180_000, timing, latency_us, packets, acknowledged)
+    };
     let behind = |kinds: &[bool]| kinds.is_sorted();
     for packets in [6, 10, 15] {
+        for loss_ppm in [190_000, 300_000] {
+            let kinds = second_at(loss_ppm, FrameEnd, 60_000, packets, false);
+            assert!(behind(&kinds), "{loss_ppm}: {kinds:?}");
+        }
         // An answer would come after 132 ms, and none is sent after 85.
         let kinds = [Spread, FrameEnd].map(|t| second(t, 60_000, packets, false));
         let [spread, frame_end] = kinds.each_ref().map(|k| {
