@@ -123,7 +123,7 @@ Measured with 24 frames a second, a latency budget of 200 ms and both ends with 
 | 120 | 20 | 0.33 → 0.17% | 1.77 → 0.03% | 11.5 → 2.5% | 43.0 → 41.9 | 761 → 683 | 810 → 692 |
 | 330 | 8 | 0.58 → 0.33% | 2.25 → 0.08% | 10.8 → 8.1% | 38.4 → 47.0 | 905 → 860 | 903 → 842 |
 
-Without loss one frame of 330 packets was late with `FrameEnd` and none with `Spread`. At round trips of 13 and 90 ms, and for the late frames also behind a link with room for the stream and 90% more, the picture is the same. (Behind such a link the typical frame comes later, see below.) The number of packets was the same within 3%.
+Without loss one frame of 330 packets was late with `FrameEnd` and none with `Spread`. At round trips of 13 and 90 ms, and for the late frames also behind a link with room for the stream and 90% more, the picture is the same. (Behind such a link the typical frame of a viewer without loss comes later, see below.) The number of packets was the same within 3%.
 On links that the stream and its repairs nearly fill `FrameEnd` helps most, as fewer packets have to be sent again: with 4 viewers, 40-packet frames and 10% loss in bursts of 4, 21% of the frames were late at 80 Mbit/s and 1.6% with `FrameEnd`; at 72 Mbit/s 76% and 43%.
 `Spread` stays the default. In three cases `FrameEnd` is worse, or not shown to be as good (same day and processor):
 
@@ -138,8 +138,36 @@ On links that the stream and its repairs nearly fill `FrameEnd` helps most, as f
   | 120, 300 Mbit/s | viewers | 208 | 198 | 231 | 192 |
   | | server | 156 | 154 | 172 | 165 |
 
-  Short trains are not for every server: without a limit on the rate (40 packets, 48 viewers) the server needed 309 ms with `FrameEnd`, 348 with short trains, and 471 with `Spread`. The engines of `wavey-rt-mio` and `wavey-rt` have no such setting yet.
-- Behind a limit in the middle of the path that leaves room for the stream and 90% more, the typical frame of a viewer without loss comes later. For 40 packets a frame, from the stamp of the contributor to the whole frame at the viewer, the median was 1.46 ms with `Spread` and 2.22 with `FrameEnd` (8 runs a side, ranges 1.30 to 1.51 and 2.03 to 2.30). The slowest 5% and 1% came at most 0.3 ms later. The length of the trains is most of the reason: with at most 18,000 bytes a train it was 1.60 ms. (Probably a frame waits behind the long trains for other viewers.) Counted from each viewer's quickest frame the median rose from 0.31 to 0.68 ms with 16 packets a frame and from 0.57 to 1.39 with 40, and by 0.2 ms or less with 2, 5 and 120 packets (10 runs a side).
+  Short trains are not for every server: without a limit on the rate (40 packets, 48 viewers) the server needed 309 ms with `FrameEnd`, 348 with short trains, and 471 with `Spread`.
+
+  The engines of `wavey-rt-mio` and `wavey-rt` have the setting too, `EngineConfig::max_train_bytes`, off by default. The same limits and loss with a server that sends through them (`engine_fan`, 4 viewers, 4 shards, 12 runs of 4 seconds a side, Zen 5, network namespaces, medians in ms of CPU time):
+
+  | Packets a frame, limit | Who | `Spread` | `FrameEnd` | `FrameEnd`, 18,000 bytes |
+  |---|---|---|---|---|
+  | 16, 40 Mbit/s | viewers | 61 | 78 | 45 |
+  | | server | 53 | 54 | 51 |
+  | 40, 100 Mbit/s | viewers | 116 | 146 | 63 |
+  | | server | 70 | 71 | 66 |
+  | 120, 300 Mbit/s | viewers | 236 | 271 | 216 |
+  | | server | 113 | 122 | 117 |
+
+  With `Spread` the setting changes little, as its trains have 3 datagrams on average. Where nothing cuts long trains it does harm. Without a limit (16, 40 and 120 packets, 96, 48 and 20 viewers) the server needed 2 to 5% more CPU time and the viewers 4 to 7%. Behind an `htb` of 100 Mbit/s, which lets long trains pass, 4 viewers needed 64 ms instead of 54 (`Spread` 112).
+
+  The engine does not find out by itself. A rule for that was measured and left out: at most once a millisecond the engine asked the kernel what it still held of the socket's datagrams (`SO_MEMINFO`), and if some were older than a millisecond its trains had 18,000 bytes at most for the next second. Without a limit it found nothing. Behind the three limits of the table it did what the setting does. But an `htb` looks the same from the socket, and there the viewers needed 16% more CPU time (95% interval 12 to 20%, 8 pairs of runs). Nor does the pace of a session tell: it says how fast one viewer may be sent to, not how fast the card is. (It does bound the trains. At the default of 1 Gbit/s the pacer lets go 32 full datagrams at once.)
+- Behind a limit in the middle of the path that leaves room for the stream and 90% more, the typical frame of a viewer without loss comes later, and that of a viewer with much loss sooner. For 40 packets a frame, from the stamp of the contributor to the whole frame at the viewer, the median of the viewers without loss was 1.46 ms with `Spread` and 2.22 with `FrameEnd` (8 runs a side, ranges 1.30 to 1.51 and 2.03 to 2.30). The slowest 5% and 1% came at most 0.3 ms later. With at most 18,000 bytes a train it was 1.60 ms. Counted from each viewer's quickest frame the median of all rose from 0.31 to 0.68 ms with 16 packets a frame and from 0.57 to 1.39 with 40, and by 0.2 ms or less with 2, 5 and 120 packets (10 runs a side).
+
+  Part of it is a matter of who comes first. A frame for all its viewers fills such a link for some milliseconds. With `Spread` a server takes longer to send to a viewer with loss, for the repairs cut its trains, and those without loss get in front if a shard has only them, as in the runs above. With 16 packets a frame that is nearly all of it: with every loss on every shard 0.10 ms of 0.99 are left. With 40 packets 0.79 of 1.27 ms are left. The engine shows it with 16 packets and not with 40, and there the mean of all viewers comes sooner. `FrameEnd` less `Spread` for each group of viewers, in ms (the median of a run, mean over the pairs of runs with its 95% interval, 48 viewers with 40 packets and 96 with 16):
+
+  | Server | Packets | No loss | 5% | 10% | 8% in bursts | Mean of the four |
+  |---|---|---|---|---|---|---|
+  | `fanout_bench`, a loss to a shard (as above), 8 pairs | 16 | +0.99 (0.90 to 1.08) | -0.31 | -0.59 | -0.62 | -0.13 (-0.16 to -0.10) |
+  | | 40 | +1.27 (1.06 to 1.46) | +0.48 | -0.19 | -1.05 | +0.13 (0.04 to 0.21) |
+  | the same, every loss on every shard (`--shard-mode dealt`), 8 pairs | 16 | +0.10 (0.07 to 0.12) | -0.52 | -0.44 | -0.86 | -0.43 (-0.46 to -0.40) |
+  | | 40 | +0.79 (0.65 to 0.93) | +0.20 | 0.00 | -0.33 | +0.16 (0.09 to 0.25) |
+  | the engine (`engine_fan`), 12 pairs | 16 | +0.74 (0.43 to 1.10) | -0.09 | -0.71 | -1.12 | -0.29 (-0.35 to -0.23) |
+  | | 40 | -0.03 (-0.41 to 0.34) | +0.20 | -0.10 | -0.69 | -0.16 (-0.28 to -0.06) |
+
+  The length of the trains is another part, with 40 packets: with 18,000 bytes a train the viewers without loss had +0.67 and +0.31 ms in the two arrangements of `fanout_bench` instead of +1.27 and +0.79, and the mean of the four was -0.12 and -0.18. With 16 packets short trains did not help. With the engine they are not needed for this. Fewer frames were late with `FrameEnd` in all of these runs, with the engine 2.6 instead of 5.5% (16 packets) and 1.1 instead of 3.4% (40).
 - Frames of 8 packets on a link that is nearly full (16 Mbit/s for 4 viewers, 10% loss in bursts of 4). In most runs fewer frames were late, 13% against 17% at the median. But a queue that did not drain made more than 40% late in 6 of 42 runs, and in 2 of 42 with `Spread`. That may be chance.
 
 Other differences:
