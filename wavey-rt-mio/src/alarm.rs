@@ -632,9 +632,10 @@ mod tests {
             crate::os::watch(poll.handle(), &fd, crate::Token(1)).unwrap();
             let to = sock.local_addr().unwrap();
             // Waits that share a deadline, until the timer is set for it.
+            // (A busy machine may let one pass: then the next is shared.)
             let mut share = |waiter: &mut Waiter| {
-                let deadline = Instant::now() + 100 * MS;
-                for _ in 0..40 {
+                let mut deadline = Instant::now() + 100 * MS;
+                for _ in 0..400 {
                     let poke = std::thread::scope(|s| {
                         s.spawn(|| {
                             std::thread::sleep(300 * US);
@@ -643,9 +644,11 @@ mod tests {
                         let now = Instant::now();
                         waiter.wait_until(&mut poll, now, Some(deadline)).unwrap()
                     });
-                    assert_eq!(poke, 1);
                     sock.recv(&mut [0]).unwrap();
-                    if waiter.alarm().is_set() {
+                    if poke == 0 {
+                        assert!(Instant::now() >= deadline, "a wait ended early");
+                        deadline = Instant::now() + 100 * MS;
+                    } else if waiter.alarm().is_set() {
                         break;
                     }
                 }

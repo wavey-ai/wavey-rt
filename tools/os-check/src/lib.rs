@@ -224,6 +224,7 @@ mod linux {
     constants! {
         EPERM EIO EBADF EAGAIN ENOMEM EFAULT EBUSY EINVAL ETIME ENOSYS ENOTSOCK EMSGSIZE
         ENOPROTOOPT EOPNOTSUPP ENETDOWN ENETUNREACH ECONNREFUSED EHOSTUNREACH ECANCELED
+        IP_RECVERR IPV6_RECVERR
         SOL_UDP UDP_SEGMENT MSG_PEEK MSG_CTRUNC MSG_TRUNC MSG_DONTWAIT MSG_NOSIGNAL
         EPOLLIN EPOLLPRI EPOLLOUT EPOLLERR EPOLLHUP EPOLLRDHUP EPOLLET
         EPOLL_CTL_ADD EPOLL_CTL_DEL EPOLL_CTL_MOD EPOLL_CLOEXEC EFD_CLOEXEC EFD_NONBLOCK
@@ -291,7 +292,7 @@ mod linux {
     };
 
     functions! { "C" FUNCTIONS:
-        socket(_, _, _) bind(_, _, _) recv(_, _, _, _) close(_) write(_, _, _) eventfd(_, _)
+        socket(_, _, _) bind(_, _, _) getpeername(_, _, _) recv(_, _, _, _) close(_) write(_, _, _) eventfd(_, _)
         epoll_create1(_) epoll_ctl(_, _, _, _) epoll_wait(_, _, _, _) ppoll(_, _, _, _)
         mmap(_, _, _, _, _, _) munmap(_, _) madvise(_, _, _)
         clock_gettime(_, _) getpid()
@@ -384,7 +385,7 @@ mod lab {
 
     #[cfg(target_os = "linux")]
     constants! {
-        RUSAGE_THREAD SOCK_RAW IPPROTO_ICMP IPPROTO_ICMPV6 SOL_IP IP_RECVERR IP_MTU IPV6_MTU
+        RUSAGE_THREAD SOCK_RAW IPPROTO_ICMP IPPROTO_ICMPV6 SOL_IP IP_MTU IPV6_MTU
         MSG_ERRQUEUE SO_TIMESTAMPING SO_PREFER_BUSY_POLL
         SOF_TIMESTAMPING_TX_SOFTWARE SOF_TIMESTAMPING_SOFTWARE SOF_TIMESTAMPING_OPT_ID
         SOF_TIMESTAMPING_OPT_TSONLY TIOCOUTQ
