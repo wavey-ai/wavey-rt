@@ -89,15 +89,23 @@ impl Ring {
     /// is stopped. (It may have gone off by then, unheard: see
     /// [`Ring::wait_alone`].)
     fn forget_deadline(&mut self) {
-        if let Some(alarm) = self.kept.alarm.as_mut() {
-            if std::mem::take(&mut self.rx.alarm_rang) {
+        self.heard();
+        if let Some(alarm) = self.kept.alarm.as_mut().filter(|a| a.is_set()) {
+            let (_, calls) = alarm.prepare(RING, Instant::now(), None);
+            self.other_syscalls += calls;
+        }
+    }
+
+    /// Whether the timer has gone off since this was last asked.
+    #[inline]
+    fn heard(&mut self) -> bool {
+        let rang = std::mem::take(&mut self.rx.alarm_rang);
+        if rang {
+            if let Some(alarm) = self.kept.alarm.as_mut() {
                 alarm.fired();
             }
-            if alarm.is_set() {
-                let (_, calls) = alarm.prepare(RING, Instant::now(), None);
-                self.other_syscalls += calls;
-            }
         }
+        rang
     }
 
     /// [`Ring::submit_and_wait`] on a ring that has the timer.
@@ -122,18 +130,19 @@ impl Ring {
 
     /// [`Ring::wait_timed`], which the timer does not end.
     fn wait_timed_alone(&mut self, min: u32, now: Instant, deadline: Instant) -> io::Result<usize> {
+        if !self.rx.has_alarm {
+            return self.wait_timed(min, now, deadline);
+        }
         self.wait_alone(min, |ring, min, again| {
             let now = if again { Instant::now() } else { now };
             ring.wait_timed(min, now, deadline)
         })
     }
 
-    /// Does `wait`, for `min` completions, again if the timer, or the end of its
-    /// poll, was one of those that ended it. The kernel hands over that the timer has gone off only as
-    /// the next wait begins, and it does so also when the timer has been
-    /// stopped or set anew in between. (With no time left `wait` does not
-    /// sleep, and nothing new is found.)
-    #[inline]
+    /// Does `wait`, for `min` completions, again if it would not have ended
+    /// without the timer, or without the end of the timer's poll. The kernel
+    /// hands over that the timer has gone off only as the next wait begins, and
+    /// it does so also when the timer has been stopped or set anew in between.
     fn wait_alone(
         &mut self,
         min: u32,
@@ -142,29 +151,29 @@ impl Ring {
         let mut behind = self.alarms_behind(min);
         let mut again = false;
         loop {
-            let watched = self.rx.alarm.is_some();
-            let ready = wait(self, min.saturating_add(behind), again)?;
-            let rang = std::mem::take(&mut self.rx.alarm_rang);
-            if rang {
-                if let Some(alarm) = self.kept.alarm.as_mut() {
-                    alarm.fired();
-                }
-            }
-            let now_behind = self.alarms_behind(min);
-            let news = rang || now_behind != behind || watched != self.rx.alarm.is_some();
-            if !news || ready >= min.saturating_add(now_behind) as usize {
+            self.heard();
+            let (head, asked) = (self.rx.cq_head, min.saturating_add(behind));
+            wait(self, asked, again)?;
+            behind = self.alarms_behind(min);
+            let ready = self.ready();
+            let all = ready + self.rx.cq_head.wrapping_sub(head) as usize;
+            // With less than it asked for, the wait was ended by its timeout or
+            // by a signal. (The kernel does not say which when anything lies in
+            // the queue.)
+            if all < asked as usize || ready >= min.saturating_add(behind) as usize {
+                self.heard();
                 return Ok(ready);
             }
-            behind = now_behind;
             again = true;
         }
     }
 
-    /// The timer's completions that lie behind others in the queue, for a wait
-    /// that counts more than one. (Those at its head are taken from it.)
+    /// Takes the timer's completions from the head of the queue, and counts
+    /// those that lie behind others, for a wait that asks for more than one.
     #[inline]
     fn alarms_behind(&mut self, min: u32) -> u32 {
-        if min < 2 || !self.rx.has_alarm {
+        self.skip_alarm();
+        if min < 2 {
             return 0;
         }
         self.rx.alarms_queued()
@@ -321,9 +330,10 @@ impl RxState {
         unsafe { *self.cqes.add((self.cq_head & self.cq_mask) as usize) }
     }
 
+    /// The timer's completions in the queue, as far as it has been looked at.
     #[cold]
-    fn alarms_queued(&mut self) -> u32 {
-        let ready = self.refresh_tail();
+    fn alarms_queued(&self) -> u32 {
+        let ready = self.cq_tail.wrapping_sub(self.cq_head);
         let at = |k: u32| (self.cq_head.wrapping_add(k) & self.cq_mask) as usize;
         // SAFETY: the index is masked into the array, and the kernel has
         // published every entry before the tail.
@@ -387,7 +397,8 @@ mod none {
 #[cfg(all(test, target_pointer_width = "64", not(wavey_rt_scan)))]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -419,22 +430,24 @@ mod tests {
     }
 
     /// Sleeps before one deadline, each ended by a wake, until the timer is
-    /// set for it. `false`: too busy a machine.
-    fn set_for(ring: &mut Ring, waker: &Waker, end: Instant) -> bool {
-        while !ring.kept.alarm.as_ref().is_some_and(|a| a.is_set()) {
-            if Instant::now() > end {
-                eprintln!("SKIP: too busy a machine");
-                return false;
+    /// kept for it. Returns the deadline, `within` from now or more, and at
+    /// least half of that is left: a busy machine gets a later one.
+    fn set_within(ring: &mut Ring, waker: &Waker, mut within: Duration) -> Option<Instant> {
+        let from = Instant::now();
+        while from.elapsed() < Duration::from_secs(60) {
+            let end = Instant::now() + within;
+            while Instant::now() + within / 2 < end {
+                if (ring.kept.alarm.as_mut()).is_some_and(|a| a.keeps(end)) {
+                    return Some(end);
+                }
+                let t = wake_in(waker, MS);
+                one(ring, Some(end));
+                t.join().unwrap();
             }
-            let waker = waker.clone();
-            let t = std::thread::spawn(move || {
-                std::thread::sleep(MS);
-                waker.wake();
-            });
-            one(ring, Some(end));
-            t.join().unwrap();
+            within *= 2;
         }
-        true
+        eprintln!("SKIP: too busy a machine");
+        None
     }
 
     /// Sleeps that a waker ends, again and again before one deadline: the
@@ -487,11 +500,10 @@ mod tests {
         let Some((mut ring, waker)) = ring() else {
             return;
         };
-        let soon = Instant::now() + 40 * MS;
-        if !set_for(&mut ring, &waker, soon) {
+        let Some(_soon) = set_within(&mut ring, &waker, 40 * MS) else {
             return;
-        }
-        // Set for `soon`. Now a later one.
+        };
+        // Set for that. Now a later one.
         while one(&mut ring, Some(Instant::now() + MS)) {}
         let from = Instant::now();
         let later = from + 150 * MS;
@@ -519,12 +531,11 @@ mod tests {
         let Some((mut ring, waker)) = ring() else {
             return;
         };
-        let end = Instant::now() + 40 * MS;
-        if !set_for(&mut ring, &waker, end) {
+        let Some(end) = set_within(&mut ring, &waker, 40 * MS) else {
             return;
-        }
+        };
         assert!(ring.keep(Instant::now(), Some(end)) || Instant::now() >= end);
-        std::thread::sleep(60 * MS);
+        std::thread::sleep(rest(end) + 20 * MS);
         ring.submit_wait(0, None, 0).unwrap();
         assert!(ring.rx.alarm_rang, "taken before the wait");
         // (Ends the test where the wait does sleep.)
@@ -549,14 +560,14 @@ mod tests {
         // without. One has to last from before the timer to well after it.)
         let mut outlasted = false;
         for _ in 0..10 {
-            let end = Instant::now() + 60 * MS;
-            if !set_for(&mut ring, &waker, end) {
+            let Some(end) = set_within(&mut ring, &waker, 60 * MS) else {
                 return;
-            }
+            };
             while Instant::now() < end + 20 * MS {
                 let from = Instant::now();
                 let quiet = ring.quiet_waits();
-                assert_eq!(ring.submit_and_wait_quiet(100 * MS).unwrap(), 0);
+                let long = rest(end) + 50 * MS;
+                assert_eq!(ring.submit_and_wait_quiet(long).unwrap(), 0);
                 if ring.quiet_waits() == quiet {
                     eprintln!("SKIP: no quiet waits here");
                     return;
@@ -595,6 +606,11 @@ mod tests {
         n
     }
 
+    /// How long until then.
+    fn rest(until: Instant) -> Duration {
+        until.saturating_duration_since(Instant::now())
+    }
+
     /// Waits that name no deadline, or one and more than one completion, have
     /// nothing to do with the timer: it does not end them, not even with
     /// nothing to report. (Each is one wait: a caller need not ask twice.)
@@ -604,26 +620,28 @@ mod tests {
             let Some((mut ring, waker)) = ring() else {
                 return;
             };
-            let end = Instant::now() + 60 * MS;
-            if !set_for(&mut ring, &waker, end) {
+            let Some(end) = set_within(&mut ring, &waker, 60 * MS) else {
                 return;
-            }
+            };
             events(&mut ring);
             assert_eq!(ring.ready(), 0);
-            let t = wake_in(&waker, 120 * MS);
+            let long = rest(end) + 60 * MS;
             let from = Instant::now();
+            let t = wake_in(&waker, long);
             if timed {
                 // One wake is not two completions, nor is it with the timer.
-                let until = from + 200 * MS;
+                let until = from + long + 80 * MS;
                 ring.submit_and_wait_until(2, until).unwrap();
                 assert!(Instant::now() >= until, "after {:?}", from.elapsed());
             } else {
                 let ready = ring.submit_and_wait(1, None).unwrap();
-                assert!(from.elapsed() >= 100 * MS, "after {:?}", from.elapsed());
+                assert!(from.elapsed() >= long, "after {:?}", from.elapsed());
                 assert_eq!(ready, 1);
             }
-            assert_eq!(events(&mut ring), 1);
             t.join().unwrap();
+            // (On a busy machine the wake may come after the wait.)
+            ring.enter(0, 0, None);
+            assert_eq!(events(&mut ring), 1);
         }
     }
 
@@ -633,50 +651,184 @@ mod tests {
     fn a_timer_that_went_off_unheard_ends_no_other_wait() {
         const LIMIT: Duration = Duration::from_millis(200);
         type Wait = fn(&mut Ring) -> io::Result<usize>;
-        let until_two: Wait = |r| r.submit_and_wait_until(2, Instant::now() + LIMIT);
+        let one_in_time: Wait = |r| r.submit_and_wait(1, Some(50 * LIMIT));
+        let two_in_time: Wait = |r| r.submit_and_wait(2, Some(LIMIT));
+        let two_until: Wait = |r| r.submit_and_wait_until(2, Instant::now() + LIMIT);
         // What is waited for; whether a wake lies in the queue by then, so that
         // the timer's completion comes behind it.
         let waits: [(&str, bool, bool, Wait); 6] = [
             ("one", false, false, |r| r.submit_and_wait(1, None)),
-            ("one, timeout", false, false, |r| {
-                r.submit_and_wait(1, Some(LIMIT))
-            }),
-            ("two, timeout", true, false, |r| {
-                r.submit_and_wait(2, Some(LIMIT))
-            }),
-            ("two, deadline", true, false, until_two),
-            ("two, timeout, one there", true, true, |r| {
-                r.submit_and_wait(2, Some(LIMIT))
-            }),
-            ("two, deadline, one there", true, true, until_two),
+            ("one, timeout", false, false, one_in_time),
+            ("two, timeout", true, false, two_in_time),
+            ("two, deadline", true, false, two_until),
+            ("two, timeout, one there", true, true, two_in_time),
+            ("two, deadline, one there", true, true, two_until),
         ];
         for (what, two, there, wait) in waits {
             let Some((mut ring, waker)) = ring() else {
                 return;
             };
-            let old = Instant::now() + 40 * MS;
-            if !set_for(&mut ring, &waker, old) {
+            let Some(old) = went_off_unheard(&mut ring, &waker, there) else {
                 return;
-            }
-            events(&mut ring);
-            if there {
-                waker.wake();
-                assert!(ring.enter(0, 1, None) >= 0);
-                assert_eq!(ring.rx.refresh_tail(), 1, "{what}");
-            }
-            std::thread::sleep(old.saturating_duration_since(Instant::now()) + 20 * MS);
-            assert!(!ring.rx.alarm_rang, "{what}: heard of already");
+            };
+            assert!(Instant::now() > old && !ring.rx.alarm_rang, "{what}");
             let from = Instant::now();
             // (One wake is never two completions: those waits last.)
             let wake = (!there).then(|| wake_in(&waker, 60 * MS));
             let ready = wait(&mut ring).unwrap();
             let took = from.elapsed();
-            let least = if two { LIMIT } else { 50 * MS };
+            let least = if two { LIMIT } else { 60 * MS };
             assert!(took >= least, "{what}: {ready} after {took:?}");
-            assert_eq!(events(&mut ring), 1, "{what}");
             if let Some(wake) = wake {
                 wake.join().unwrap();
+                ring.enter(0, 0, None);
             }
+            assert_eq!(events(&mut ring), 1, "{what}");
+        }
+    }
+
+    /// Lets the timer go off with nobody looking, `there`: behind a wake that
+    /// lies in the queue. Returns the deadline that it was set for.
+    fn went_off_unheard(ring: &mut Ring, waker: &Waker, there: bool) -> Option<Instant> {
+        let mut within = 40 * MS;
+        loop {
+            let old = set_within(ring, waker, within)?;
+            events(ring);
+            if there {
+                waker.wake();
+                assert!(ring.enter(0, 1, None) >= 0);
+            }
+            // (If not, that enter may have found the timer.)
+            if Instant::now() < old {
+                assert_eq!(ring.rx.refresh_tail(), u32::from(there));
+                std::thread::sleep(rest(old) + 20 * MS);
+                return Some(old);
+            }
+            events(ring);
+            within *= 2;
+        }
+    }
+
+    /// Two sockets, armed, and what sends to each.
+    fn sockets(ring: &mut Ring) -> [(UdpSocket, UdpSocket); 2] {
+        [0, 1].map(|k| {
+            let [to, from] = [(); 2].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+            to.connect(from.local_addr().unwrap()).unwrap();
+            from.connect(to.local_addr().unwrap()).unwrap();
+            let id = ring.register_socket(&to, k).unwrap();
+            ring.arm_recv(id).unwrap();
+            (to, from)
+        })
+    }
+
+    /// The caller has taken what lay before the timer's completion and no more:
+    /// that is taken from the queue then, and a wait for two waits for two.
+    #[test]
+    fn a_timer_at_the_head_of_the_queue_is_not_waited_for() {
+        let waits: [fn(&mut Ring) -> io::Result<usize>; 3] = [
+            |r| r.submit_and_wait(2, None),
+            |r| r.submit_and_wait(2, Some(20_000 * MS)),
+            |r| r.submit_and_wait_until(2, Instant::now() + 20_000 * MS),
+        ];
+        for (k, wait) in waits.into_iter().enumerate() {
+            let Some((mut ring, waker)) = ring() else {
+                return;
+            };
+            let socks = sockets(&mut ring);
+            if went_off_unheard(&mut ring, &waker, true).is_none() {
+                return;
+            }
+            assert!(ring.enter(0, 0, None) >= 0);
+            assert_eq!(ring.rx.refresh_tail(), 2, "a wake and the timer");
+            assert!(matches!(ring.completions().next(), Some(Event::Wake)));
+            let done = Arc::new(AtomicBool::new(false));
+            let sender = std::thread::spawn({
+                let done = done.clone();
+                move || {
+                    std::thread::sleep(20 * MS);
+                    socks
+                        .iter()
+                        .for_each(|(_, s)| assert!(s.send(b"x").is_ok()));
+                    // (Ends the test where the wait does not end.)
+                    let sent = Instant::now();
+                    while !done.load(Ordering::Relaxed) && sent.elapsed() < 10_000 * MS {
+                        std::thread::sleep(MS);
+                    }
+                    waker.wake();
+                    sent.elapsed()
+                }
+            });
+            assert!(wait(&mut ring).unwrap() >= 2);
+            done.store(true, Ordering::Relaxed);
+            let took = sender.join().unwrap();
+            assert!(took < 5_000 * MS, "wait {k} asked for one more");
+        }
+    }
+
+    /// One signal ends a wait, also one that has the timer's completion.
+    #[test]
+    fn a_signal_ends_a_wait_that_an_old_timer_did_not() {
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn pthread_self() -> usize;
+            fn pthread_kill(thread: usize, sig: i32) -> i32;
+        }
+        extern "C" fn nothing(_: i32) {}
+        const SIGUSR1: i32 = 10;
+        let handler: extern "C" fn(i32) = nothing;
+        // SAFETY: a handler that does nothing, for a signal nobody else uses.
+        unsafe { signal(SIGUSR1, handler as usize) };
+        for min in [1, 2] {
+            let Some((mut ring, waker)) = ring() else {
+                return;
+            };
+            if went_off_unheard(&mut ring, &waker, false).is_none() {
+                return;
+            }
+            // SAFETY: this thread waits below until the other one has ended.
+            let me = unsafe { pthread_self() };
+            let task = std::fs::read_link("/proc/thread-self").unwrap();
+            let stat = std::path::Path::new("/proc").join(task).join("stat");
+            let asleep = move || {
+                let stat = std::fs::read_to_string(&stat).unwrap();
+                stat.rsplit(')')
+                    .next()
+                    .unwrap()
+                    .trim_start()
+                    .starts_with('S')
+            };
+            let step = Arc::new(AtomicU32::new(0));
+            let other = std::thread::spawn({
+                let step = step.clone();
+                move || {
+                    // Until it has slept in the wait for a while.
+                    let mut seen = 0;
+                    while seen < 20 {
+                        std::thread::sleep(MS);
+                        if step.load(Ordering::SeqCst) == 2 {
+                            return false; // it did not even wait
+                        }
+                        let waits = step.load(Ordering::SeqCst) == 1 && asleep();
+                        seen = if waits { seen + 1 } else { 0 };
+                    }
+                    // SAFETY: the thread is there, see above.
+                    assert_eq!(unsafe { pthread_kill(me, SIGUSR1) }, 0);
+                    let sent = Instant::now();
+                    while step.load(Ordering::SeqCst) == 1 && sent.elapsed() < 5_000 * MS {
+                        std::thread::sleep(MS);
+                    }
+                    step.load(Ordering::SeqCst) == 2
+                }
+            });
+            step.store(1, Ordering::SeqCst);
+            // (The timeout ends the test where the signal does not.)
+            let ready = ring.submit_and_wait(min, Some(20_000 * MS)).unwrap();
+            step.store(2, Ordering::SeqCst);
+            assert!(
+                other.join().unwrap(),
+                "the signal did not end a wait for {min}"
+            );
+            assert_eq!(ready, 0);
         }
     }
 
@@ -687,11 +839,10 @@ mod tests {
         let Some((mut ring, waker)) = ring() else {
             return;
         };
-        let old = Instant::now() + 40 * MS;
-        if !set_for(&mut ring, &waker, old) {
+        let Some(old) = set_within(&mut ring, &waker, 40 * MS) else {
             return;
-        }
-        std::thread::sleep(60 * MS);
+        };
+        std::thread::sleep(rest(old) + 20 * MS);
         // (An enter of the ring's own, which looks at no completions.)
         assert_eq!(ring.enter(0, 0, None), 0);
         assert!(!ring.rx.alarm_rang);
@@ -766,20 +917,14 @@ mod tests {
         let Some((mut ring, waker)) = ring() else {
             return;
         };
-        let end = Instant::now() + 200 * MS;
-        while !(ring.kept.alarm.as_mut()).is_some_and(|a| a.keeps(end)) {
-            if Instant::now() > end {
-                return eprintln!("SKIP: too busy a machine");
-            }
-            let t = wake_in(&waker, MS);
-            one(&mut ring, Some(end));
-            t.join().unwrap();
-        }
+        let Some(end) = set_within(&mut ring, &waker, 200 * MS) else {
+            return;
+        };
         events(&mut ring);
         // It leaves with the wait.
         cancel_poll(&mut ring);
         // (Ends the test where the wait relies on a poll that is not there.)
-        let late = wake_in(&waker, 1500 * MS);
+        let late = wake_in(&waker, rest(end) + 1300 * MS);
         assert_eq!(ring.submit_and_wait_until(1, end).unwrap(), 0);
         let now = Instant::now();
         assert!(now >= end, "ended {:?} early", end - now);
@@ -796,7 +941,7 @@ mod tests {
             let Some((mut ring, waker)) = ring() else {
                 return;
             };
-            if !set_for(&mut ring, &waker, Instant::now() + 60 * MS) {
+            if set_within(&mut ring, &waker, 60 * MS).is_none() {
                 return;
             }
             events(&mut ring);
@@ -808,11 +953,12 @@ mod tests {
             } else {
                 assert_eq!(ring.submit_and_wait(1, None).unwrap(), 1);
             }
-            let least = if timed { 200 * MS } else { 90 * MS };
+            let least = if timed { 200 * MS } else { 100 * MS };
             assert!(from.elapsed() >= least, "after {:?}", from.elapsed());
-            assert_eq!(events(&mut ring), 1);
             assert!(ring.rx.alarm.is_none(), "the poll has failed");
             wake.join().unwrap();
+            ring.enter(0, 0, None);
+            assert_eq!(events(&mut ring), 1);
         }
     }
 
@@ -825,8 +971,7 @@ mod tests {
             let Some((mut ring, waker)) = ring() else {
                 return;
             };
-            let end = Instant::now() + 60 * MS;
-            if !set_for(&mut ring, &waker, end) {
+            if set_within(&mut ring, &waker, 60 * MS).is_none() {
                 return;
             }
             events(&mut ring);

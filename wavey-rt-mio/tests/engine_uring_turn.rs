@@ -563,9 +563,48 @@ fn a_flood_does_not_hold_a_wake_back() {
     }
 }
 
+/// How long the calling thread has been ready to run and had no core (zero
+/// from a system that does not say).
+fn without_core() -> Duration {
+    let ns = std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse().ok());
+    Duration::from_nanos(ns.unwrap_or(0))
+}
+
+/// What `work` takes: its processor time, or all of its time on a system that
+/// is not asked for that.
+fn cost(work: impl FnOnce()) -> Duration {
+    #[cfg(target_os = "linux")]
+    let clock = || {
+        use wavey_rt_mio::os::libc::lab as libc;
+        let mut ran = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the clock is the caller's own, `ran` a live timespec.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ran) };
+        assert_eq!(rc, 0);
+        Duration::new(ran.tv_sec as u64, ran.tv_nsec as u32)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let clock = {
+        let start = Instant::now();
+        move || start.elapsed()
+    };
+    let before = clock();
+    work();
+    clock() - before
+}
+
 /// A turn's work comes out of its deadline, not on top of it: after a pass
 /// that took long (many sessions to seal and send for) the engine sleeps
 /// only for what is left. The same clock times the engine's own timers.
+///
+/// Time that the thread waits for a core counts neither for the pass nor for
+/// the turn: on a machine with four threads to a core that alone made each of
+/// a dozen turns end 1 to 4 ms late. (What is taken off lies within the turn,
+/// so a turn that is a whole pass late stays that late.)
 #[test]
 fn a_long_pass_does_not_push_the_deadline_back() {
     const SESSIONS: u32 = 384;
@@ -605,18 +644,19 @@ fn a_long_pass_does_not_push_the_deadline_back() {
         for _ in 0..12 {
             queue(&mut eng);
             let t = Instant::now();
-            eng.service(t).unwrap();
+            passes.push(cost(|| eng.service(t).unwrap()));
             let pass = t.elapsed();
-            passes.push(pass);
             quiet(&mut eng);
             queue(&mut eng);
             let t = Instant::now();
             let deadline = t + pass * 3;
+            let before = without_core();
             let turn = eng.turn(t, Some(deadline)).unwrap();
+            let waited = without_core() - before;
             let end = Instant::now();
             assert!(end >= deadline || !turn.timed_out, "{io:?} {turn:?}");
             if turn.timed_out {
-                late.push(end - deadline);
+                late.push((end - deadline).saturating_sub(waited));
             }
             quiet(&mut eng);
         }
@@ -678,9 +718,13 @@ fn a_pass_longer_than_the_latency_budget_sheds_nothing() {
 #[test]
 fn one_host_that_refuses_trains_does_not_cost_others_theirs() {
     let _forks = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+    // An address of this process's own: another run of this test beside it
+    // would take the route away.
+    let [_, a, b, c] = std::process::id().to_be_bytes();
+    let host = std::net::Ipv4Addr::new(127, 128 | a, b, c);
     let ip = |verb: &str| {
         std::process::Command::new("ip")
-            .args(["route", verb, "local", "127.0.0.77/32", "dev", "lo"])
+            .args(["route", verb, "local", &format!("{host}/32"), "dev", "lo"])
             .args(["mtu", "lock", "1200", "table", "local"])
             .stderr(std::process::Stdio::null())
             .status()
@@ -702,7 +746,7 @@ fn one_host_that_refuses_trains_does_not_cost_others_theirs() {
     for io in backends() {
         for sessions in [1u32, 9, 24] {
             let mut eng = Engine::open("0.0.0.0:0".parse().unwrap(), &config(io)).unwrap();
-            let small = std::net::UdpSocket::bind("127.0.0.77:0").unwrap();
+            let small = std::net::UdpSocket::bind((host, 0)).unwrap();
             let good = std::net::UdpSocket::bind(ANY).unwrap();
             let mut add = |k: u32, to: &std::net::UdpSocket| {
                 let cfg = SessionConfig {
