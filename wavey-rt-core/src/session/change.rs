@@ -929,7 +929,8 @@ mod tests {
                 assert!(report(&mut s, at + ms * 1_000, q as u32, &f));
             }
             let id = format!("probed {probed}, {samples_ms:?}");
-            assert_eq!(s.rtt.srtt_us() > 25_000, learnt, "{id}: {}", s.rtt.srtt_us());
+            let srtt = s.rtt.srtt_us();
+            assert_eq!(srtt > 25_000, learnt, "{id}: {srtt}");
         }
     }
 

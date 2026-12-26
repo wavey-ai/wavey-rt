@@ -55,7 +55,7 @@ fn a_longer_round_trip_is_learnt() {
 /// little, or is slow: the rest of a frame comes some ms after the receiver has
 /// asked for it, once or twice. It waits longer then, and next to nothing is
 /// sent twice. (With a first request that did not wait where the ends of frames
-/// had only been slow it was 4 to 10 % of the packets, for ever.)
+/// had only been slow it was 10 to 12 % of the packets with jitter, for ever.)
 #[test]
 fn a_frame_that_comes_slowly_is_not_asked_for() {
     for feedback in MODES {
@@ -72,8 +72,7 @@ fn a_frame_that_comes_slowly_is_not_asked_for() {
                     feedback,
                     ..SessionConfig::mesh_video(200_000)
                 };
-                let c =
-                    LinkCase::new(cfg, S / 24, bytes, 20 * 24).then(0, 20_000, mbps, 0.0);
+                let c = LinkCase::new(cfg, S / 24, bytes, 20 * 24).then(0, 20_000, mbps, 0.0);
                 let r = run(&LinkCase {
                     queue_bytes: 64_000,
                     jitter_us,
