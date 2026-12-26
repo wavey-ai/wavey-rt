@@ -167,6 +167,13 @@ impl Held {
         self.from = self.from.max(now.saturating_add(1));
     }
 
+    /// The pass ends without the sessions whose deadline is `due` or later.
+    /// They stay in `Engine::deadlines`, where whoever asks for media before
+    /// the next pass finds them.
+    pub(crate) fn pass_leaves(&mut self, due: u64) {
+        self.from = self.from.min(due);
+    }
+
     /// Puts that session into `ready`.
     #[inline(always)]
     pub(crate) fn queue(&mut self, e: &mut SlotEntry, idx: usize, ready: &mut VecDeque<usize>) {

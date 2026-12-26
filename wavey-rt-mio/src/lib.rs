@@ -51,6 +51,7 @@ mod jobs;
 /// public interface.
 #[doc(hidden)]
 pub mod os;
+mod portion;
 mod punctual;
 /// Shared with `wavey-rt`; not part of the public interface.
 #[doc(hidden)]
@@ -439,6 +440,10 @@ pub struct Engine {
     due_now: VecDeque<usize>,
     /// Slots in `due_now` whose `due` is still `Some(0)`.
     due_now_live: usize,
+    /// The last pass has left reports to this one (see `portion`).
+    left: bool,
+    /// [`Engine::set_arrivals_among_reports`].
+    portions: bool,
     work: VecDeque<usize>,
     /// How many sessions the datagrams that arrive are for.
     mix: ahead::Mix,
@@ -2143,6 +2148,8 @@ impl Engine {
             deadlines: BTreeSet::new(),
             due_now: VecDeque::new(),
             due_now_live: 0,
+            left: false,
+            portions: false,
             work: VecDeque::new(),
             mix: ahead::Mix::default(),
             outbox: batch::Outbox::new(),
@@ -2743,7 +2750,15 @@ impl Engine {
     /// that asked for a turn since the last pass, in the order they asked,
     /// then those whose deadline has passed. A session that asks again
     /// while it is being served waits for the next pass.
+    #[cfg(test)]
     fn collect_due(&mut self, now: u64) {
+        self.collect_asked(now);
+        self.collect_timers(now, usize::MAX);
+    }
+
+    /// The first half of what a pass has to do: the sessions that asked for a
+    /// turn since the last one.
+    fn collect_asked(&mut self, now: u64) {
         self.held.pass_begins(now);
         while let Some(idx) = self.due_now.pop_front() {
             let e = &mut self.slots[idx];
@@ -2756,9 +2771,18 @@ impl Engine {
                 self.work.push_back(idx);
             }
         }
+    }
+
+    /// The other half: up to `most` sessions whose deadline has passed, the
+    /// earliest first. True if there are more. (They stay where they are.)
+    fn collect_timers(&mut self, now: u64, most: usize) -> bool {
+        let mut n = 0;
         while let Some(&(due, idx)) = self.deadlines.first() {
             if due > now {
                 break;
+            }
+            if n == most {
+                return true;
             }
             self.deadlines.pop_first();
             let e = &mut self.slots[idx];
@@ -2767,8 +2791,10 @@ impl Engine {
             if e.due == Some(due) {
                 e.due = None;
                 self.work.push_back(idx);
+                n += 1;
             }
         }
+        false
     }
 
     /// Brings session `idx` up to date after a visit: where its media is
@@ -3731,6 +3757,10 @@ impl Engine {
         while let Some(i) = self.work.pop_front() {
             self.schedule(i, Some(0));
         }
+        // (Those behind the portion that was being served, see `portion`.)
+        if let Some(&(due, _)) = self.deadlines.first() {
+            self.held.pass_leaves(due);
+        }
         Err(e)
     }
 
@@ -3744,6 +3774,10 @@ impl Engine {
     /// usual. Handshake datagrams (ClientHello, ServerHello) are best
     /// effort: one the kernel refuses is dropped without an error, so a
     /// hello from an unanswerable address never fails a listener's pass.
+    ///
+    /// With [`set_arrivals_among_reports`](Self::set_arrivals_among_reports) a
+    /// call may leave some of the reports to the next ones (for a millisecond
+    /// at most). Then [`next_timeout`](Self::next_timeout) is zero.
     ///
     /// On an engine that waits by itself ([`Engine::open`]) this is a pass
     /// without a wait: what was queued leaves now.
@@ -3978,28 +4012,49 @@ impl Engine {
         if self.blocked || !self.outbox.is_empty() {
             self.flush_pending(now_us)?;
         }
-        self.collect_due(now_us);
-        let hints = self.hint_first_turns();
-        while let Some(idx) = self.work.pop_front() {
-            if hints {
-                self.hint_next_turns();
-            }
-            if self.slots[idx].unsettled {
-                if let Err(e) = self.serve_unsettled(idx, now_us) {
-                    return self.end_pass(idx, e);
+        self.collect_asked(now_us);
+        let mut most = self.first_portion();
+        loop {
+            let asked = self.work.len();
+            let more = self.collect_timers(now_us, most);
+            let portion = self.work.len() - asked;
+            // Not yet known to be more than that, if others wait behind them.
+            let mut only_reports = more;
+            let hints = self.hint_first_portion(more);
+            while let Some(idx) = self.work.pop_front() {
+                if hints {
+                    self.hint_next_turns();
                 }
-                self.refresh(idx, now_us);
-            } else {
-                let s = self.slots[idx].session.as_mut().unwrap();
-                s.on_timer(now_us);
-                self.media_ticks += u64::from(s.has_buffered_media());
-                if !self.blocked {
-                    if let Err(e) = self.stage(idx, now_us) {
+                if only_reports && self.work.len() < portion {
+                    only_reports = self.only_reports(idx);
+                }
+                if self.slots[idx].unsettled {
+                    if let Err(e) = self.serve_unsettled(idx, now_us) {
                         return self.end_pass(idx, e);
                     }
+                    self.refresh(idx, now_us);
+                } else {
+                    let s = self.slots[idx].session.as_mut().unwrap();
+                    s.on_timer(now_us);
+                    self.media_ticks += u64::from(s.has_buffered_media());
+                    if !self.blocked {
+                        if let Err(e) = self.stage(idx, now_us) {
+                            return self.end_pass(idx, e);
+                        }
+                    }
+                    self.refresh_settled(idx, now_us);
                 }
-                self.refresh_settled(idx, now_us);
             }
+            if !more {
+                break;
+            }
+            most = if !only_reports {
+                usize::MAX
+            } else if let Some(next) = self.next_portion(now_us, portion) {
+                next
+            } else {
+                break;
+            };
         }
         if !self.blocked && !self.outbox.is_empty() {
             self.flush_pending(now_us)?;

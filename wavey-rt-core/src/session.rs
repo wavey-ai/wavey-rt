@@ -2504,15 +2504,20 @@ impl Session {
     /// apply.
     #[inline]
     pub fn has_tx_work(&self) -> bool {
-        self.has_ctrl()
-            || self.snd_tail_open
-            || self.tx_used
-                && (!self.duplicate.1.is_empty()
-                    || !self.snd_reactive_repairs.is_empty()
-                    || !self.snd_rexmit.is_empty()
-                    || !self.snd_copies.is_empty()
-                    || !self.snd_proactive_repairs.is_empty()
-                    || self.snd_next_new != self.snd_next_seq)
+        self.has_ctrl() || self.snd_tail_open || self.has_unsent_media()
+    }
+
+    /// Whether media waits to be sent, due or not: packets of queued frames,
+    /// repairs, repeats or copies. Reports and probes are not media.
+    #[inline]
+    pub fn has_unsent_media(&self) -> bool {
+        self.tx_used
+            && (!self.duplicate.1.is_empty()
+                || !self.snd_reactive_repairs.is_empty()
+                || !self.snd_rexmit.is_empty()
+                || !self.snd_copies.is_empty()
+                || !self.snd_proactive_repairs.is_empty()
+                || self.snd_next_new != self.snd_next_seq)
     }
 
     /// Tells the pacer that the session had nothing to send at `idle_us`:
