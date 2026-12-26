@@ -195,6 +195,8 @@
 //! is_send::<wavey_rt_mio::uring::Waker>();
 //! ```
 
+#[cfg(test)]
+mod arming;
 mod kept;
 mod many;
 mod quiet;
@@ -1541,6 +1543,33 @@ impl RxState {
         std::mem::swap(&mut self.rearm, &mut self.lined_up);
     }
 
+    /// Takes a socket off the list.
+    #[cold]
+    fn unlist(&mut self, idx: u16) {
+        if let Some(at) = self.rearm.iter().position(|&i| i == idx) {
+            self.rearm.remove(at);
+            self.left -= usize::from(at < self.left);
+        }
+    }
+
+    /// Whether the end of a receive is among the first `most` completions. It
+    /// is armed again only once the caller has taken that.
+    #[cold]
+    fn has_ended(&self, most: u32) -> bool {
+        let waiting = self.cq_tail.wrapping_sub(self.cq_head).min(most);
+        (0..waiting).any(|k| {
+            let at = (self.cq_head.wrapping_add(k) & self.cq_mask) as usize;
+            // SAFETY: masked into the array; the kernel has published every
+            // entry before the tail.
+            let cqe = unsafe { *self.cqes.add(at) };
+            cqe.flags & sys::CQE_F_MORE == 0
+                && matches!(
+                    cqe.user_data >> 56,
+                    K_RECV | K_RECVMSG | K_TRAIN | K_POLL
+                )
+        })
+    }
+
     /// Notes which buffers have run out, from the completions behind `from`.
     fn look_for_dry(&mut self, from: u32) {
         self.refresh_tail();
@@ -2182,6 +2211,10 @@ pub struct Ring {
     next_sock: u32,
     #[cfg(test)]
     pub(crate) waits: Waits,
+    /// So many enters from now on fail as if the kernel had no memory: it
+    /// takes nothing from the queue then.
+    #[cfg(test)]
+    refused: u32,
     /// See [`Ring::set_send_batches`].
     many: Box<many::Many>,
     /// See [`Ring::set_train_buffers`].
@@ -2537,6 +2570,8 @@ impl Ring {
             scan_from: 0,
             #[cfg(test)]
             waits: Waits::default(),
+            #[cfg(test)]
+            refused: 0,
             enters: 0,
             quiet: quiet::Quiet::Unused,
             quiet_waits: 0,
@@ -2744,8 +2779,12 @@ impl Ring {
         let s = &mut self.rx.socks[idx];
         match s.arm {
             ARM_ARMED => self.cancels.push(idx as u16),
-            // A listed socket is skipped by housekeeping (state != ACTIVE).
-            _ => s.arm = ARM_IDLE,
+            // (Or the slot's next socket would be listed twice.)
+            ARM_LISTED => {
+                s.arm = ARM_IDLE;
+                self.rx.unlist(idx as u16);
+            }
+            _ => {}
         }
         // One entry per slot: the slot is not handed out again before
         // `release_closed` has removed it.
@@ -3074,11 +3113,17 @@ impl Ring {
     /// for [`Ring::completions`]; `Ok(0)` on timeout.
     ///
     /// Successful sends produce no completion, so `min_complete == 1` means
-    /// "one received datagram, error or wake". Prefer 1: under
-    /// `DEFER_TASKRUN` the kernel delays wake-ups for larger counts until
-    /// the count or the timeout is reached. `min_complete == 0` or a zero
-    /// timeout never blocks; with nothing to submit and nothing pending in
-    /// the kernel it does not even make the syscall.
+    /// "one received datagram, error or wake". Prefer 1. With a larger count
+    /// and a timeout, under `DEFER_TASKRUN`, the wait may last until the
+    /// timeout though as many have arrived: the kernel counts datagrams that
+    /// arrive for one socket during the sleep as one. (Without a timeout the
+    /// ring waits for each by itself, a system call for each.) And a count that
+    /// the receive buffers cannot hold is not reached. Whatever the count, there
+    /// is no sleep while something waits that must be taken first: the rest of
+    /// a train, or the end of a receive, which is armed again after that.
+    /// `min_complete == 0` or a zero timeout never blocks; with nothing to
+    /// submit and nothing pending in the kernel it does not even make the
+    /// syscall.
     ///
     /// The timeout starts when the submission is done; to keep a deadline
     /// use [`Ring::submit_and_wait_until`].
@@ -3143,6 +3188,10 @@ impl Ring {
         {
             min = 0;
         }
+        if min > 1 && self.rx.refresh_tail() < min && self.rx.has_ended(min) {
+            // The others may all have to come from that socket.
+            min = 0;
+        }
         self.send_many(min);
         let to_submit = self.tx.sq_pending();
         if to_submit == 0 {
@@ -3158,11 +3207,40 @@ impl Ring {
                 }
             }
         }
-        let rc = self.enter_timed(to_submit, min, timeout, timer);
+        if cfg!(any(test, debug_assertions)) {
+            let left = &self.rx.rearm;
+            assert!(min == 0 || left.is_empty(), "a sleep over {left:?}");
+        }
+        let rc = if min > 1 && timeout.is_none() {
+            self.enter_for_each(to_submit, min)?
+        } else {
+            self.enter_timed(to_submit, min, timeout, timer)
+        };
         self.after_enter(rc)?;
         self.skip_alarm();
         self.rx.refresh_tail();
         Ok(self.ready())
+    }
+
+    /// Waits for `min` completions, however long that takes, by waiting for
+    /// one more at a time. In one wait for all of them the kernel could sleep
+    /// for ever: over the end of the only receive, or, under `DEFER_TASKRUN`,
+    /// with all of them there. (It counts what wakes it, and datagrams that
+    /// arrive for one socket during a sleep wake it once.)
+    #[cold]
+    #[inline(never)]
+    fn enter_for_each(&mut self, mut to_submit: u32, min: u32) -> io::Result<i32> {
+        loop {
+            let before = self.rx.refresh_tail();
+            let rc = self.enter(to_submit, (before + 1).min(min), None);
+            let now = self.rx.refresh_tail();
+            // (With nothing new it was a signal that ended the wait.)
+            if rc < 0 || now >= min || now == before || self.rx.has_ended(min) {
+                return Ok(rc);
+            }
+            self.after_enter(rc)?;
+            to_submit = self.tx.sq_pending();
+        }
     }
 
     #[inline(never)]
@@ -3223,6 +3301,11 @@ impl Ring {
             }
             _ => (ptr::null(), 0),
         };
+        #[cfg(test)]
+        if self.refused != 0 {
+            self.refused -= 1;
+            return -libc::EAGAIN;
+        }
         // SAFETY: `argp` is null or points to `arg`/`ts`, which outlive the
         // call. Memory named by the SQEs being submitted: receive arms name
         // `recvmsg_hdr` and the buffer pool, both alive until `Drop` has

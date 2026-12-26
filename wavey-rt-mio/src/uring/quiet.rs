@@ -131,8 +131,9 @@ impl Ring {
         // (Not enabled yet: the submit does that, and arms the receives.)
         if !self.live || self.wants_submit() {
             let ready = self.submit()?;
-            if self.tx.sq_pending() != 0 {
-                // The kernel takes no more before completions are reaped.
+            if self.tx.sq_pending() != 0 || self.rx.hk {
+                // The kernel takes no more before completions are reaped, or
+                // receives are left that have to wait for buffers.
                 return Ok(ready);
             }
         }

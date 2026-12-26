@@ -216,6 +216,14 @@ impl Trains {
         }
     }
 
+    /// Where the first message in buffer `bid` begins.
+    #[cfg(test)]
+    pub(super) fn message(&self, bid: u32) -> *mut u8 {
+        assert!(bid < self.count);
+        self.pool
+            .wrapping_add(bid as usize * self.stride as usize)
+    }
+
     /// Memory the kernel may still write to is not freed.
     pub(super) fn leak(mut self: Box<Self>) {
         for m in self.maps.take().into_iter().flatten() {

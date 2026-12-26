@@ -403,11 +403,24 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     fn ring() -> Option<(Ring, Waker)> {
+        ring_with(&Config::default())
+    }
+
+    /// Where the kernel posts completions only inside an enter of the ring's
+    /// thread, and where it does so at any time.
+    fn both() -> [Config; 2] {
+        [true, false].map(|defer_taskrun| Config {
+            defer_taskrun,
+            ..Config::default()
+        })
+    }
+
+    fn ring_with(cfg: &Config) -> Option<(Ring, Waker)> {
         if let Err(e) = probe() {
             eprintln!("SKIP: {e}");
             return None;
         }
-        let mut ring = Ring::new(&Config::default()).unwrap();
+        let mut ring = Ring::new(cfg).unwrap();
         let waker = ring.waker().unwrap();
         ring.submit().unwrap();
         Some((ring, waker))
@@ -724,8 +737,10 @@ mod tests {
             ("two, timeout, one there", true, true, two_in_time),
             ("two, deadline, one there", true, true, two_until),
         ];
-        for (what, two, there, wait) in waits {
-            let Some((mut ring, waker)) = ring() else {
+        let each = both().map(|cfg| waits.map(|w| (cfg.clone(), w)));
+        for (cfg, (what, two, there, wait)) in each.into_iter().flatten() {
+            let what = format!("{what}, {}", cfg.defer_taskrun);
+            let Some((mut ring, waker)) = ring_with(&cfg) else {
                 return;
             };
             let Some(old) = went_off_unheard(&mut ring, &waker, there) else {
@@ -743,6 +758,31 @@ mod tests {
                 wake.join().unwrap();
             }
             assert_eq!(events(&mut ring), 1, "{what}");
+        }
+    }
+
+    /// A wait that goes on after an old timer has the rest of its time, not all
+    /// of it again.
+    #[test]
+    fn a_wait_that_goes_on_is_not_longer() {
+        let (limit, old) = (200 * MS, 60 * MS);
+        for cfg in both() {
+            for min in [1, 2] {
+                let Some((mut ring, _waker)) = ring_with(&cfg) else {
+                    return;
+                };
+                ring.open_alarm();
+                ring.submit().unwrap();
+                ring.waits = Default::default();
+                let from = Instant::now();
+                set_off(&ring, old);
+                assert_eq!(ring.submit_and_wait(min, Some(limit)).unwrap(), 0);
+                assert!(from.elapsed() >= limit);
+                // (On a busy machine the timer may ring as the time ends.)
+                if ring.waits.total > limit {
+                    assert!(ring.waits.last <= limit - old, "{:?}", ring.waits);
+                }
+            }
         }
     }
 
@@ -788,8 +828,9 @@ mod tests {
             |r| r.submit_and_wait(2, Some(20_000 * MS)),
             |r| r.submit_and_wait_until(2, Instant::now() + 20_000 * MS),
         ];
-        for (k, wait) in waits.into_iter().enumerate() {
-            let Some((mut ring, waker)) = ring() else {
+        let each = both().map(|cfg| waits.map(|w| (cfg.clone(), w)));
+        for (k, (cfg, wait)) in each.into_iter().flatten().enumerate() {
+            let Some((mut ring, waker)) = ring_with(&cfg) else {
                 return;
             };
             let socks = sockets(&mut ring);
@@ -823,7 +864,8 @@ mod tests {
         }
     }
 
-    /// One signal ends a wait, also one that has the timer's completion.
+    /// One signal ends a wait, also one that has the timer's completion, one
+    /// without a timeout, and one that has a part of what it waits for.
     #[test]
     fn a_signal_ends_a_wait_that_an_old_timer_did_not() {
         extern "C" {
@@ -836,12 +878,25 @@ mod tests {
         let handler: extern "C" fn(i32) = nothing;
         // SAFETY: a handler that does nothing, for a signal nobody else uses.
         unsafe { signal(SIGUSR1, handler as usize) };
-        for min in [1, 2] {
-            let Some((mut ring, waker)) = ring() else {
+        let long = Some(20_000 * MS);
+        let waits = [
+            (1, long, 0),
+            (2, long, 0),
+            (2, long, 1),
+            (1, None, 0),
+            (3, None, 2),
+        ];
+        let each = both().map(|cfg| waits.map(|w| (cfg.clone(), w)));
+        for (cfg, (min, timeout, there)) in each.into_iter().flatten() {
+            let Some((mut ring, waker)) = ring_with(&cfg) else {
                 return;
             };
+            let socks = sockets(&mut ring);
             if went_off_unheard(&mut ring, &waker, false).is_none() {
                 return;
+            }
+            for (_, from) in &socks[..there] {
+                from.send(b"x").unwrap();
             }
             // SAFETY: this thread waits below until the other one has ended.
             let me = unsafe { pthread_self() };
@@ -875,18 +930,211 @@ mod tests {
                     while step.load(Ordering::SeqCst) == 1 && sent.elapsed() < 5_000 * MS {
                         std::thread::sleep(MS);
                     }
-                    step.load(Ordering::SeqCst) == 2
+                    let ended = step.load(Ordering::SeqCst) == 2;
+                    // (Ends the test where the signal does not.)
+                    for k in 0..6 {
+                        socks[k % 2].1.send(b"x").unwrap();
+                        std::thread::sleep(MS);
+                    }
+                    ended
                 }
             });
             step.store(1, Ordering::SeqCst);
-            // (The timeout ends the test where the signal does not.)
-            let ready = ring.submit_and_wait(min, Some(20_000 * MS)).unwrap();
+            let ready = ring.submit_and_wait(min, timeout).unwrap();
             step.store(2, Ordering::SeqCst);
             assert!(
                 other.join().unwrap(),
-                "the signal did not end a wait for {min}"
+                "the signal did not end a wait for {min}, {timeout:?}, {cfg:?}"
             );
-            assert_eq!(ready, 0);
+            assert_eq!(ready, there);
+        }
+    }
+
+    /// Lets the ring's timer go off after so long, whatever the ring knows of
+    /// it: as if an old deadline had been set.
+    fn set_off(ring: &Ring, after: Duration) {
+        let alarm = ring.kept.alarm.as_ref().expect("the timer");
+        assert!(alarm.set(after.max(Duration::from_nanos(1))));
+    }
+
+    /// Waits for 1 to 4 datagrams of which some are there and some come later,
+    /// with an old timer that goes off before, during or after them, and now
+    /// and then with the rest of a train at hand. None ends too soon, and none
+    /// sleeps on once it has what it waits for. (But for one: a wait for several
+    /// with a timeout may use it up where the kernel counts wake-ups.)
+    #[test]
+    fn any_wait_lasts_as_long_as_it_should() {
+        const LONG: Duration = Duration::from_secs(20);
+        let seeds = std::env::var("WAVEY_RT_SEEDS").map_or(12, |s| s.parse().unwrap());
+        for seed in 0..seeds {
+            let mut x = (seed + 1u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = move |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 8) % n
+            };
+            let cfg = Config {
+                defer_taskrun: seed % 2 == 0,
+                // (Four are enough for every wait, and then they run out.)
+                recv_buffers: [4, 256][rnd(2) as usize],
+                ..Config::default()
+            };
+            let Some((mut ring, waker)) = ring_with(&cfg) else {
+                return;
+            };
+            let bind = || UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (sock, wide, from) = (bind(), bind(), Arc::new(bind()));
+            let id = ring.register_socket(&sock, 0).unwrap();
+            ring.arm_recv_from(id).unwrap();
+            let id = ring.register_socket(&wide, 1).unwrap();
+            let trains = ring.arm_recv_trains(id, &wide).unwrap();
+            let to = sock.local_addr().unwrap();
+            ring.open_alarm();
+            ring.submit().unwrap();
+            for round in 0..25 {
+                let us = Duration::from_micros;
+                let (min, there) = (1 + rnd(4), rnd(6));
+                let later: Vec<_> = (0..rnd(6)).map(|_| us(rnd(600))).collect();
+                let total = there + later.len() as u64;
+                let half = trains && rnd(5) == 0;
+                if half {
+                    let peer = bind();
+                    let seg: libc::c_int = 100;
+                    let (fd, value) = (peer.as_raw_fd(), (&raw const seg).cast());
+                    // SAFETY: plain setsockopt with a live int.
+                    let rc =
+                        unsafe { libc::setsockopt(fd, sys::SOL_UDP, sys::UDP_SEGMENT, value, 4) };
+                    assert_eq!(rc, 0);
+                    peer.send_to(&[7; 400], wide.local_addr().unwrap()).unwrap();
+                    while ring.submit_and_wait(1, Some(LONG)).unwrap() == 0 {}
+                    let first = ring.completions().next().is_some();
+                    assert!(first && ring.rx.train_begun());
+                }
+                // The timer goes off before those that are there, behind them,
+                // or during the wait; or not at all.
+                let when = rnd(4);
+                let look = |ring: &mut Ring| assert!(ring.enter(0, 0, None) >= 0);
+                if when == 0 {
+                    set_off(&ring, us(1));
+                    std::thread::sleep(us(100));
+                    look(&mut ring);
+                }
+                (0..there).for_each(|_| assert!(from.send_to(b"x", to).is_ok()));
+                if rnd(2) == 0 {
+                    look(&mut ring);
+                }
+                match when {
+                    1 => {
+                        set_off(&ring, us(1));
+                        std::thread::sleep(us(100));
+                    }
+                    2 => set_off(&ring, us(rnd(3_000))),
+                    _ => {}
+                }
+                let enough = half || total >= min;
+                let kind = rnd(3);
+                let counts = min > 1 && !half && cfg.defer_taskrun && kind != 1;
+                let time = if enough && !counts {
+                    LONG
+                } else {
+                    us(500 + rnd(3_000))
+                };
+                let what = format!(
+                    "seed {seed}, round {round}: {min} of {there} and {later:?}, \
+                     timer {when}, train {half}, {time:?}, {cfg:?}"
+                );
+                let start = Instant::now();
+                let (done, end) = std::sync::mpsc::channel::<()>();
+                let sender = std::thread::spawn({
+                    let (from, waker) = (from.clone(), waker.clone());
+                    move || {
+                        for after in later {
+                            std::thread::sleep(after);
+                            from.send_to(b"x", to).unwrap();
+                        }
+                        // (Ends the test where the wait does not end.)
+                        while end.recv_timeout(LONG).is_err() {
+                            waker.wake();
+                            from.send_to(b"x", to).unwrap();
+                        }
+                    }
+                });
+                match kind {
+                    0 => ring.submit_and_wait_until(min as u32, start + time),
+                    1 if enough => ring.submit_and_wait(min as u32, None),
+                    _ => ring.submit_and_wait(min as u32, Some(time)),
+                }
+                .unwrap();
+                let took = start.elapsed();
+                done.send(()).unwrap();
+                let mut got = 0;
+                let rest = if half { 3 } else { 0 };
+                let mut take = |ring: &mut Ring| {
+                    let mut cq = ring.completions();
+                    while let Some(ev) = cq.next() {
+                        assert!(matches!(ev, Event::Recv { .. }), "{what}: {ev:?}");
+                        got += 1;
+                    }
+                    got
+                };
+                assert!(took < LONG / 2, "{what}: slept {took:?}");
+                let n = take(&mut ring);
+                assert!(
+                    half || n >= min || (time < LONG && took >= time),
+                    "{what}: ended after {took:?} with {n}"
+                );
+                sender.join().unwrap();
+                let end = Instant::now() + LONG;
+                while take(&mut ring) < total + rest {
+                    assert!(Instant::now() < end, "{what}: lost some");
+                    ring.submit().unwrap();
+                }
+                ring.submit().unwrap();
+                assert_eq!(take(&mut ring), total + rest, "{what}");
+            }
+        }
+    }
+
+    /// A full completion queue with the timer's completion in the middle ends
+    /// any wait, also one for more than it can hold.
+    #[test]
+    fn a_full_queue_ends_a_wait_for_more_than_it_holds() {
+        for cfg in both() {
+            for min in [127, 128, 129, 1_000, u32::MAX] {
+                let cfg = Config {
+                    sq_entries: 128,
+                    cq_entries: 128,
+                    recv_buffers: 512,
+                    ..cfg.clone()
+                };
+                let Some((mut ring, waker)) = ring_with(&cfg) else {
+                    return;
+                };
+                assert_eq!(ring.rx.cq_entries, 128);
+                let [(sock, from), _other] = sockets(&mut ring);
+                ring.open_alarm();
+                ring.submit().unwrap();
+                let send = |n| (0..n).for_each(|_| assert!(from.send(b"x").is_ok()));
+                send(60);
+                assert!(ring.enter(0, 0, None) >= 0);
+                set_off(&ring, Duration::from_nanos(1));
+                std::thread::sleep(MS);
+                assert!(ring.enter(0, 0, None) >= 0);
+                send(100);
+                // (Ends the test where the wait does not end.)
+                let (done, end) = std::sync::mpsc::channel::<()>();
+                let late = std::thread::spawn(move || {
+                    let slept = end.recv_timeout(5_000 * MS).is_err();
+                    waker.wake();
+                    slept
+                });
+                let ready = ring.submit_and_wait(min, None).unwrap();
+                done.send(()).unwrap();
+                assert!(!late.join().unwrap(), "{min}, {cfg:?}: slept");
+                assert_eq!(ready, 128, "{min}, {cfg:?}");
+                drop(sock);
+            }
         }
     }
 
