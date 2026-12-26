@@ -136,14 +136,12 @@ const FIRST: u64 = 1 << 32;
 const AHEAD: u32 = 5 << 27;
 
 impl Default for Seen {
-    /// None has arrived. The one after the newest is not number 0 but one that
-    /// no session begins with: the first is counted by those on other paths.
+    /// None has arrived. The first is counted by those on other paths.
     fn default() -> Self {
-        const NONE: u64 = FIRST + u32::MAX as u64;
         Self {
-            newest: NONE - 1,
-            run: NONE,
-            noted: NONE,
+            newest: FIRST - 1,
+            run: FIRST,
+            noted: FIRST,
             bits: Box::default(),
         }
     }
@@ -161,14 +159,16 @@ impl Seen {
         self.run > self.newest
     }
 
-    /// Notes `seq` if it is the one after the newest.
+    /// Notes `seq` if it is the one after the newest. (There is none after
+    /// nothing, whatever its number.)
     #[inline(always)]
     fn follows(&mut self, seq: u32) -> bool {
         let next = self.newest + 1;
-        if next as u32 == seq {
+        let follows = next as u32 == seq && !self.is_empty();
+        if follows {
             self.newest = next;
         }
-        next as u32 == seq
+        follows
     }
 
     /// Notes one that is near the newest, as on a path that takes turns with
@@ -591,6 +591,30 @@ mod tests {
             assert_eq!(g.arrived(Kind::Source, 0, late), Arrival::Late, "{first}");
             for seq in here.chain([late]) {
                 assert_eq!(g.arrived(Kind::Source, 0, seq), Arrival::Unproven, "{first} {seq}");
+            }
+        }
+    }
+
+    /// Nor does the first number of a kind on a path, whatever it is, move the
+    /// others on by the whole range.
+    #[test]
+    fn a_kind_new_to_a_path_does_not_move_the_others() {
+        for first in [0, 1, 1 << 20, u32::MAX - 20] {
+            for behind in 0..64u32 {
+                let mut g = ReplayGuard::new(0);
+                g.arrived(Kind::Repair, 1, 1);
+                for n in 0..10 {
+                    g.arrived(Kind::Feedback, 0, first.wrapping_add(n));
+                }
+                // (In order again after a gap.)
+                g.arrived(Kind::Feedback, 0, first.wrapping_add(20));
+                g.arrived(Kind::Feedback, 0, first.wrapping_add(21));
+                g.arrived(Kind::Feedback, 1, first.wrapping_add(20).wrapping_sub(behind));
+                for n in (0..10).chain([20, 21]) {
+                    let seq = first.wrapping_add(n);
+                    let again = g.arrived(Kind::Feedback, 0, seq);
+                    assert_eq!(again, Arrival::Unproven, "{first} {behind} {n}");
+                }
             }
         }
     }
