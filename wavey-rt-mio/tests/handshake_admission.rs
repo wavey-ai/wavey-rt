@@ -164,6 +164,10 @@ struct Observer {
     client_hellos: Vec<usize>,
     /// The listener's ServerHellos do not arrive (lost) while this is true.
     lose_answers: bool,
+    /// Copies of each hello, with the keys in them changed, that reach the
+    /// listener one turn before it.
+    changed_hellos: usize,
+    second: Vec<Vec<u8>>,
 }
 
 impl Observer {
@@ -181,6 +185,8 @@ impl Observer {
             echo_off: 0,
             client_hellos: Vec::new(),
             lose_answers: false,
+            changed_hellos: 0,
+            second: Vec::new(),
         }
     }
 
@@ -213,6 +219,9 @@ impl Observer {
 
     fn pump(&mut self) {
         let mut buf = [0u8; 2048];
+        for d in self.second.drain(..) {
+            self.sock.send_to(&d, self.listener).unwrap();
+        }
         while let Ok((n, from)) = self.sock.recv_from(&mut buf) {
             if from == self.listener {
                 let answer = is_server_hello(&buf[..n]);
@@ -231,6 +240,18 @@ impl Observer {
                 if let Some(seen) = parse_client_hello(&buf[..n]) {
                     self.hello = Some(seen);
                     self.client_hellos.push(n);
+                    for k in 0..self.changed_hellos {
+                        // One bit of the X25519 key, of the ML-KEM key's
+                        // first part, of its seed.
+                        let at = [COMMON_HDR_LEN, HELLO + 5, n - 1][k % 3];
+                        let mut d = buf[..n].to_vec();
+                        d[at] ^= 1 << (k / 3 % 8);
+                        self.sock.send_to(&d, self.listener).unwrap();
+                    }
+                    if self.changed_hellos != 0 {
+                        self.second.push(buf[..n].to_vec());
+                        continue;
+                    }
                 }
                 self.sock.send_to(&buf[..n], self.listener).unwrap();
             }
@@ -432,6 +453,48 @@ fn a_forged_answer_does_not_keep_the_genuine_one_out() {
                 media[0], media[1]
             );
             assert!(media.iter().all(Option::is_some), "{media:?}");
+        }
+    }
+}
+
+/// The other direction: copies of the hello with other keys in them, ahead of
+/// it. The listener cannot tell which is the caller's, so each gets an answer
+/// for its own keys, and the caller finds the one it can use.
+#[test]
+fn a_changed_hello_does_not_keep_the_genuine_one_out() {
+    for copies in [1, 2, 3, 6] {
+        for listener_first in [false, true] {
+            let mut j = Joined::new();
+            j.net.changed_hellos = copies;
+            let (mut ids, mut got) = (Vec::new(), [None; 2]);
+            let (t, mut f) = (Instant::now(), 0);
+            let _ = j.until(|j| {
+                f += 1;
+                let now = Instant::now();
+                ids.extend(j.peer.take());
+                if !listener_first || got[1].is_some() {
+                    j.caller.send_unit(now, j.id, f, 0, 1, Priority::Ref, &[0; 300]);
+                }
+                if listener_first || got[0].is_some() {
+                    for &id in &ids {
+                        j.listener.send_unit(now, id, f, 0, 1, Priority::Ref, &[1; 300]);
+                    }
+                }
+                for (way, to) in [&mut j.listener, &mut j.caller].into_iter().enumerate() {
+                    while let Some(d) = to.recv_any_with(now, |_, _, d| d.to_vec()) {
+                        assert_eq!(d, [way as u8; 300]);
+                        got[way].get_or_insert(t.elapsed());
+                    }
+                }
+                got[0].is_some() && got[1].is_some()
+            });
+            println!(
+                "{copies} changed copies, listener first {listener_first}: up {:?}, down {:?}",
+                got[0], got[1]
+            );
+            assert!(got.iter().all(Option::is_some), "{copies}, {listener_first}: {got:?}");
+            // Copies that come again are not new callers.
+            assert!(ids.len() <= copies + 1, "{} sessions", ids.len());
         }
     }
 }

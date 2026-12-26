@@ -265,6 +265,10 @@ without waiting. Its limits are lifted in two steps:
 2. The first media, repair or feedback that verifies under the session's keys. A viewer sends
    feedback within 10 ms of its first media, an uploader sends its media.
 
+A hello that comes again before step 2 gets the same answer again. It is known by its address, the
+connection id and the keys in it. One with other keys is another caller's, with a session and an
+answer of its own.
+
 `EngineConfig::admission` (`AdmissionLimits`) holds the limits, for each engine of a `ShardGroup` by
 itself:
 

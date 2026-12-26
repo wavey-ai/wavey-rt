@@ -276,7 +276,9 @@ struct SlotEntry {
     pqc_confirmed: bool,
     /// A caller's last ClientHello left; a listener's session was accepted.
     last_hs_us: u64,
-    hs_sent_ts32: u32,
+    /// Listener side: the tag of the hello the session was made from (see
+    /// [`HelloKey`]).
+    hello_tag: u32,
     /// Listener side: the timestamp of the newest retransmitted ClientHello
     /// this turn read for the session; its ServerHello echoes it.
     hs_reply_ts32: u32,
@@ -346,7 +348,7 @@ impl SlotEntry {
             told: false,
             told_again: false,
             last_hs_us: 0,
-            hs_sent_ts32: 0,
+            hello_tag: 0,
             hs_reply_ts32: 0,
             hs_reply_due: false,
             opening: None,
@@ -371,6 +373,7 @@ impl SlotEntry {
     /// Prepares a free slot for its next session.
     fn reuse(&mut self, peer: SocketAddr) {
         self.peer = peer;
+        self.hello_tag = 0;
         self.opening = None;
         self.pqc_reply = None;
         self.pqc_confirmed = false;
@@ -444,9 +447,11 @@ pub struct Engine {
     /// Sessions created with `override_local_id`: their ids do not decode
     /// to a slot, so they are looked up here. Empty in production.
     overrides: HashMap<u32, u32>,
-    /// Listener-side sessions by `(peer address, peer conn id)`: finds the
+    /// Listener-side sessions by the hello they were made from: finds the
     /// session a retransmitted ClientHello belongs to without a scan.
-    hello_index: HashMap<(SocketAddr, u32), HelloSlot>,
+    hello_index: HashMap<HelloKey, HelloSlot>,
+    /// For [`hello_tag`].
+    hello_secret: [u64; 2],
     /// Live sessions that are not callers (accepted or `add_session`).
     listener_sessions: usize,
     /// First ClientHellos not yet turned into a session, by caller.
@@ -551,9 +556,33 @@ struct HelloSlot {
     count: u32,
 }
 
-/// Identity of a caller's handshake: its source address and the conn id it
-/// chose for itself. Retransmitted hellos carry the same pair.
-type HelloKey = (SocketAddr, u32);
+/// Identity of a caller's handshake: its source address, the conn id it
+/// chose for itself, and a tag of the keys it offers (0 with pre-shared
+/// keys and in static pairings). Retransmitted hellos carry the same three;
+/// one with other keys is another caller's and gets a session of its own.
+type HelloKey = (SocketAddr, u32, u32);
+
+/// The tag of the keys in a hello. It is taken of every hello a stranger
+/// sends, so it is one multiplication for sixteen bytes and not the hash of
+/// a `HashMap`, which costs several times as much; a plain loop, because
+/// tests run without optimisation too. Nobody who does not know `k`, random
+/// numbers of the engine's, can aim at the tag of another hello.
+fn hello_tag(k: [u64; 2], x25519: &[u8; 32], ek: &[u8]) -> u32 {
+    let mut h = k[0];
+    for part in [x25519.as_chunks::<16>().0, ek.as_chunks::<16>().0] {
+        let mut i = 0;
+        while i < part.len() {
+            let w = u128::from_le_bytes(part[i]);
+            let (a, b) = (h ^ w as u64, k[1] ^ (w >> 64) as u64);
+            let p = (a as u128).wrapping_mul(b as u128);
+            h = p as u64 ^ (p >> 64) as u64;
+            i += 1;
+        }
+    }
+    h as u32
+}
+
+const _: () = assert!(MLKEM768_EK_LEN.is_multiple_of(16));
 
 /// A validated first ClientHello waiting for its share of the budget.
 struct ParkedHello {
@@ -2171,6 +2200,7 @@ impl Engine {
             free: VecDeque::new(),
             overrides: HashMap::new(),
             hello_index: HashMap::new(),
+            hello_secret: [0, 1].map(|n| RandomState::new().hash_one(n)),
             listener_sessions: 0,
             hello_pending: HashMap::new(),
             hello_fifo: VecDeque::new(),
@@ -2501,7 +2531,6 @@ impl Engine {
         entry.connected = false;
         entry.is_caller = true;
         entry.last_hs_us = 0;
-        entry.hs_sent_ts32 = now_us as u32;
         entry.unsettled = true;
         entry.opening = Some(Box::new(Opening::new(
             use_pqc.then(HybridKeypair::generate),
@@ -2592,7 +2621,7 @@ impl Engine {
         if e.peer_id != 0 {
             let at = self
                 .hello_index
-                .entry((e.peer, e.peer_id))
+                .entry((e.peer, e.peer_id, e.hello_tag))
                 .or_insert(HelloSlot {
                     slot: idx as u32,
                     count: 0,
@@ -2609,7 +2638,8 @@ impl Engine {
         if peer_id == 0 {
             return;
         }
-        let key = (peer, peer_id);
+        let tag = self.slots[idx].hello_tag;
+        let key = (peer, peer_id, tag);
         let Some(at) = self.hello_index.get_mut(&key) else {
             return;
         };
@@ -2624,6 +2654,7 @@ impl Engine {
                     && e.session.is_some()
                     && e.peer == peer
                     && e.peer_id == peer_id
+                    && e.hello_tag == tag
             });
             match next {
                 Some(i) => self.hello_index.get_mut(&key).unwrap().slot = i as u32,
@@ -3270,8 +3301,8 @@ impl Engine {
             return;
         };
         e.last_hs_us = now;
-        e.hs_sent_ts32 = now as u32;
-        op.note_hello(e.hs_sent_ts32);
+        let ts = now as u32;
+        op.note_hello(ts);
         let cfg = sess.config();
         let peer = e.peer;
         // (A caller that is confirmed or has pre-shared keys never gets
@@ -3289,7 +3320,7 @@ impl Engine {
                 payload_len: total_payload as u16,
                 conn_id: 0,
                 seq: 0,
-                timestamp_us: e.hs_sent_ts32,
+                timestamp_us: ts,
             };
             let mut cookie = [0u8; 32];
             cookie[0] = cfg.delivery_mode.wire_tag();
@@ -3311,7 +3342,7 @@ impl Engine {
             buf[HELLO_LEN..].copy_from_slice(&mlkem_ek);
             self.queue_hello(now, peer, &buf);
         } else {
-            let bytes = hello(cfg, HandshakeKind::ClientHello, e.hs_sent_ts32);
+            let bytes = hello(cfg, HandshakeKind::ClientHello, ts);
             self.queue_hello(now, peer, &bytes);
         }
     }
@@ -3425,7 +3456,7 @@ impl Engine {
         echo_ts32: u32,
         pqc: Option<Encapsulated>,
     ) {
-        let (from, peer_conn_id) = key;
+        let (from, peer_conn_id, tag) = key;
         // The listener may have changed while the hello waited.
         let Some(template) = self.listen_cfg.as_ref() else {
             return;
@@ -3465,6 +3496,7 @@ impl Engine {
         e.peer_id = peer_conn_id;
         e.connected = true;
         e.is_caller = false;
+        e.hello_tag = tag;
         e.pqc_reply = pqc_reply;
         e.pqc_confirmed = false;
         e.session = Some(sess);
@@ -3689,7 +3721,10 @@ impl Engine {
                     {
                         return;
                     }
-                    if let Some(at) = self.hello_index.get(&(from, hs.peer_conn_id)) {
+                    let ek = is_pqc.then(|| &data[HELLO_LEN..HELLO_LEN + MLKEM768_EK_LEN]);
+                    let tag = ek.map_or(0, |ek| hello_tag(self.hello_secret, &hs.pubkey, ek));
+                    let key = (from, hs.peer_conn_id, tag);
+                    if let Some(at) = self.hello_index.get(&key) {
                         // A retransmit for a session that exists. Nothing
                         // is built here, inside the receive drain: the
                         // session is noted as owing its caller a
@@ -3720,8 +3755,6 @@ impl Engine {
                         self.adm.stats.refused += 1;
                         return;
                     }
-                    let key = (from, hs.peer_conn_id);
-                    let ek = is_pqc.then(|| &data[HELLO_LEN..HELLO_LEN + MLKEM768_EK_LEN]);
                     self.park_hello(now_us, key, &hs, common.timestamp_us, ek);
                 }
                 HandshakeKind::ServerHello => {
@@ -4947,8 +4980,8 @@ mod rx_cost_probe {
         let table = rx.slots[slot].session.as_mut().unwrap().paths_mut();
         assert_eq!((table.paths().len(), table.peer_of(0)), (1, Some(b)));
         // The ClientHello index followed the move.
-        assert!(rx.hello_index.contains_key(&(b, 0x4000_0001)));
-        assert!(!rx.hello_index.contains_key(&(a, 0x4000_0001)));
+        assert!(rx.hello_index.contains_key(&(b, 0x4000_0001, 0)));
+        assert!(!rx.hello_index.contains_key(&(a, 0x4000_0001, 0)));
 
         // A second path is looked up in the table and leaves path 0 alone.
         assert!(rx.add_path(rx_id, 1, c));
@@ -5170,7 +5203,7 @@ mod hello_desk_tests {
         };
         let from = SocketAddr::from(([127, 0, 0, 1], 1_000 + n as u16));
         let ek = [0xFF; MLKEM768_EK_LEN];
-        engine.park_hello(0, (from, hs.peer_conn_id), &hs, 0, Some(&ek));
+        engine.park_hello(0, (from, hs.peer_conn_id, 0), &hs, 0, Some(&ek));
     }
 
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
