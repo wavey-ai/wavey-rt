@@ -101,19 +101,18 @@ The ceiling is 160 repairs per 100 originals. See `Session::target_proactive_fec
 
 Where these repairs go within a frame is the sender's choice, and a receiver takes them in any order.
 By default (`RepairTiming::Spread`) one leaves as soon as the rate calls for it, so some leave in the middle of a frame and cannot mend a loss behind them.
-With `RepairTiming::FrameEnd` as many leave behind the last packet of the frame, and each can mend any loss in it. (Of a frame longer than the repair window this holds for the last quarter of a window, or half of one from 25 repairs per 100 packets on.)
+With `RepairTiming::FrameEnd` as many leave behind the last packet of the frame, and each can mend any loss in it.
+With immediate delivery each of them also covers the frame before, as far as the receiver has not acknowledged it: up to twice `fec_window`, and no more than 96 packets if `fec_window` is smaller. So the repairs of the next frame can complete a frame that lost more than its own can mend. (The repairs of a frame of more than 512 packets cover `fec_window`.) Of a frame of more than two thirds of what a repair covers, only the last quarter keeps its repairs back, or the last half from 25 repairs per 100 packets on.
 With playout-time delivery, frames of more than two thirds of the window are sent as with `Spread`: with no time for a request, the repairs of the next frame are their last help, and those reach back only if they leave early.
 A frame whose last packet the sender never gets, as in a relay, gets no repairs, and no more than one frame's worth is carried over to the next.
 A repair covers only packets that have been sent. So it also tells a receiver that they were, and, if its window ends with the frame, that nothing of the frame follows but other repairs.
-A receiver with `RepairTiming::FrameEnd` and immediate delivery uses that: it asks for what is missing about 1 ms after the last repair of a frame, or 8 ms at most where they arrive slowly. If the end of a frame and all its repairs are lost, it asks after 4 ms of silence.
+A receiver with `RepairTiming::FrameEnd` and immediate delivery uses that: it asks for what is missing about 1 ms after the last repair of a frame, or 8 ms at most where they arrive slowly. If the end of a frame and all its repairs are lost, it asks after 4 ms of silence. Where packets overtake each other by more than about 6 ms it does not wait for the end of a frame.
 Neither setting is negotiated and either works with any peer. Where a frame and its repairs take more than about 4 ms, on a slow link or because the sender spreads the frame over time, a receiver without the setting asks before all repairs are there, which costs resends that were not needed. Give such receivers the setting first.
 
 Measured with 256 viewers, 16-packet frames and 24 frames a second, each side with the same setting: at a 90 ms round trip and 10% loss, 7.5% of the frames came more than half a frame interval late with `Spread` and 1.6% with `FrameEnd`; at 13 ms, 1.8% and 0.15%.
 Without loss the two send the same packets. Frames of 2 to 5 packets gain little at a long round trip.
-`FrameEnd` has two costs when losses come in long bursts. With 40-packet frames, a 90 ms round trip and 8% loss in bursts of 4:
-
-- It sends 7% more packets (up to 9% in the simulator, at 10% loss).
-- Far fewer frames are late (2.0% instead of 10.5%), but the slowest 1% come later: p99 is 54 ms instead of 44. Most of these frames wait for a resend. With `Spread` the repairs of the next frame complete them.
+With 40-packet frames, a 90 ms round trip and 8% loss in bursts of 4, 10% of the frames were late with `Spread` and 1.2% with `FrameEnd`; the slowest 1% took 47 and 42 ms or longer. (10 runs of each, all viewers reporting on change, EPYC 9845, 26 December 2026.)
+There `FrameEnd` sent 5% more packets, and up to 10% more in the simulator, at 10% loss in bursts of 4: its receiver sees such bursts as they are and reports more loss, and the sender answers with more repairs.
 
 The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
 It keeps sending between video frames for up to 50 ms after the most recent insertion.

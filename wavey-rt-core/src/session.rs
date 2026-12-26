@@ -2338,7 +2338,7 @@ impl Session {
             && self.snd_proactive_repairs.len() < MAX_PENDING_REPAIRS
         {
             self.fec_credit = self.fec_credit.saturating_sub(1_000_000);
-            self.queue_proactive_repair(now_us, last_sent_seq, prio);
+            self.queue_proactive_repair(now_us, last_sent_seq, meta, prio);
             if multi_frag_end {
                 tail_emitted += 1;
                 if tail_emitted >= max_tail_repairs {
@@ -3810,8 +3810,7 @@ impl Session {
         // heal the hole at 0 RTT without sending a premature NAK!
         // Likewise, if real packet reordering has been observed (e.g. Set E
         // jitter paths), hold the first NAK by 1.5x observed reorder delay.
-        let proactive_active = self.last_proactive_repair_us > 0
-            && now_us.saturating_sub(self.last_proactive_repair_us) < 100_000;
+        let proactive_active = self.expects_repairs(now_us);
         let reorder_wait = self.reorder_wait_us();
         let fec_wait = if proactive_active {
             let srtt = self.rtt.srtt_us() as u64;

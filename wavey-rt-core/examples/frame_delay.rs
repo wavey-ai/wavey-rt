@@ -12,6 +12,7 @@
 //!   pkts=2,16,60     packets of a frame      burst=1,3       mean length of a loss
 //!   fps=24           frames per second       lat=200         recovery budget, ms
 //!   mode=immediate   or tsbpd, audio         window=48       of the sliding FEC
+//!   rx_window=48     the receiver's, if it is another
 //!   plan=spread      RepairTiming: or frame-end, or one for each end: frame-end/spread
 //!   fec=adaptive     or off                  link=0          Mbit/s of the way there (0: no limit)
 //!   tick=0           the receiver's timers run every so many us only (0: on time)
@@ -22,7 +23,9 @@
 //!
 //! "Late" is a frame that took longer than half the time between two frames.
 //! `extra` is everything sent beyond the frames themselves, in percent of
-//! them; `rep` the reports of a receiver per second.
+//! them; `rep` the reports of a receiver per second; `told` the loss and the
+//! mean length of a loss the sender counts on; `over` the frames that came
+//! later than the next frame could (by 1 ms) or never.
 
 use std::collections::BinaryHeap;
 use wavey_rt_core::session::MAX_DATAGRAM_LEN;
@@ -45,7 +48,8 @@ struct Case {
     lat_us: u64,
     mode: u8,
     fec: FecMode,
-    window: u16,
+    /// Of the sender and of the receiver.
+    window: [u16; 2],
     tick_us: u64,
     secs: u64,
     skip: usize,
@@ -159,6 +163,9 @@ struct Sum {
     reactive: u64,
     reports: u64,
     dup: u64,
+    /// What the sender was told, added up over the frames: loss (ppm), length
+    /// of a loss (8.8 fixed point); and the frames.
+    told: [u64; 3],
 }
 
 fn run(c: &Case, seed: u64) -> Sum {
@@ -168,7 +175,7 @@ fn run(c: &Case, seed: u64) -> Sum {
             // As the servers of `fanout_bench` send.
             max_bw_bps: 4_000_000_000,
             pacer_quantum_us: 2_000,
-            fec_window: c.window,
+            fec_window: c.window[0],
             ..SessionConfig::mesh_video(c.lat_us)
         },
     };
@@ -183,13 +190,18 @@ fn run(c: &Case, seed: u64) -> Sum {
     } else {
         Priority::Ref
     };
-    let end = |repair_timing| {
+    let end = |repair_timing, fec_window| {
         Session::new(SessionConfig {
             repair_timing,
+            fec_window: if c.mode == 2 {
+                cfg.fec_window
+            } else {
+                fec_window
+            },
             ..cfg.clone()
         })
     };
-    let (mut tx, mut rx) = (end(c.plan[0]), end(c.plan[1]));
+    let (mut tx, mut rx) = (end(c.plan[0], c.window[0]), end(c.plan[1], c.window[1]));
     let mut link_free_us = 0.0f64;
     tx.seed_rtt_us(c.rtt_us);
     rx.seed_rtt_us(c.rtt_us);
@@ -227,6 +239,11 @@ fn run(c: &Case, seed: u64) -> Sum {
             for (i, p) in units {
                 tx.send_unit(now, next as u32, i as u16, c.pkts as u16, prio, p)
                     .expect("room");
+            }
+            if next >= c.skip {
+                let s = tx.stats();
+                let told = [u64::from(s.loss_ppm), u64::from(s.burst_fp8), 1];
+                sum.told.iter_mut().zip(told).for_each(|(a, b)| *a += b);
             }
             frames[next].sent_us = now;
             next += 1;
@@ -452,7 +469,10 @@ fn main() {
                                             "off" => FecMode::Off,
                                             _ => FecMode::Adaptive,
                                         },
-                                        window: one("window", "48") as u16,
+                                        window: [
+                                            one("window", "48") as u16,
+                                            one("rx_window", &get("window", "48")[0]) as u16,
+                                        ],
                                         tick_us: one("tick", "0"),
                                         secs: one("secs", "20"),
                                         skip: (num("skip", "1")[0] * fps) as usize,
@@ -512,16 +532,21 @@ fn line(label: &str, c: &Case, streams: u64, threads: usize, why: bool) {
         t.reactive += p.reactive;
         t.reports += p.reports;
         t.dup += p.dup;
+        t.told.iter_mut().zip(p.told).for_each(|(a, b)| *a += b);
     }
     t.delays_us.sort_unstable();
     t.ask_us.sort_unstable();
     let d = &t.delays_us;
     let part = |n: u64| 100.0 * n as f64 / t.sent as f64;
     println!(
-        "{label} | p50={:.2} p95={:.2} p99={:.2} p999={:.2} max={:.2} late={:.3}% never={} of {} | extra={:.2}% (fec {:.2} resent {:.2} coded {:.2}) dup={:.2}% rep={:.0}/s",
+        "{label} | p50={:.2} p95={:.2} p99={:.2} p999={:.2} max={:.2} late={:.3}% never={} of {} | extra={:.2}% (fec {:.2} resent {:.2} coded {:.2}) dup={:.2}% told={:.2}%x{:.2} over={:.3}% rep={:.0}/s",
         pct(d, 0.5), pct(d, 0.95), pct(d, 0.99), pct(d, 0.999), pct(d, 1.0),
         100.0 * t.late as f64 / t.frames as f64, t.never, t.frames,
         part(t.extra), part(t.proactive), part(t.resent), part(t.reactive), part(t.dup),
+        t.told[0] as f64 / t.told[2].max(1) as f64 / 1e4,
+        t.told[1] as f64 / t.told[2].max(1) as f64 / 256.0,
+        100.0 * (d.len() - d.partition_point(|&x| x <= 1_000_000 / c.fps + 1_000) + t.never) as f64
+            / t.frames as f64,
         t.reports as f64 / (streams * c.secs) as f64,
     );
     if why && t.late > 0 {
