@@ -57,7 +57,7 @@ Blood showed that this transport needs only a language, its standard library and
 | **No code from others** | None left: 57 outside crates on 23 December (x86-64 Linux), 0 now, on every system and for tests too. Only the programs under [`tools/`](tools/) that compare us with others still use some. No C and no assembly files. [A check](scripts/check_dependencies.sh) stops new ones. The cryptography is ours, in [`session-crypto`](https://github.com/wavey-ai/session-crypto) | An audit by somebody outside. Faster X25519, BLAKE3 and SHA-3 are being tested |
 | **Few calls into the kernel** | `Engine::turn` sends, sleeps and receives: usually one call for each with `epoll`; with `io_uring` one call to send and sleep, and one to receive | Compare our `io_uring` layer with the other Rust libraries |
 | **Memory only when used** | A new session allocates nothing on the heap; buffers come with the first packets | |
-| **The right instructions at run time** | One build picks AVX2, AVX-512, GFNI or NEON code on the machine it runs on, written in Rust | Faster code for processors without AES instructions |
+| **The right instructions at run time** | One build picks AVX2, AVX-512, GFNI or NEON code on the machine it runs on, written in Rust. x86-64 without AES instructions has code of its own since 26 December | The same for AArch64 without AES instructions |
 | **Nothing blocks the network thread** | Our code never makes it wait for a thread of the application; tests freeze those threads to check | The system's memory allocator still can, where threads share a heap, as on macOS |
 | **Nightly Rust** | Built with a pinned nightly. No unstable feature is used, so Rust 1.92 works too | Measure what nightly-only features would add |
 

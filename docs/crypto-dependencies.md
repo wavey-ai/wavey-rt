@@ -1,6 +1,6 @@
 # Cryptography: whose it is, and what it was tested against
 
-As of 25 December 2026. **None of the cryptography in wavey-rt has been audited by anybody
+As of 26 December 2026. **None of the cryptography in wavey-rt has been audited by anybody
 outside.** It is our own code, written from the standards, tested and reviewed by ourselves. An
 audit is a review by an outside party with a published report; there is none, for any part.
 
@@ -36,7 +36,8 @@ says.
 | `ml-dsa-simd`, `slh-dsa-simd` | ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-128s (FIPS 205): identities | `wavey-rt-identity` only |
 | `test-support` | what a call leaves behind; vector files | tests only |
 
-The crates are in the repository `session-crypto`. [`third_party/session-crypto`](../third_party/session-crypto)
+The crates are in the repository `session-crypto`. BLAKE3 was a part of `wavey-rt-core` until
+26 December 2026. [`third_party/session-crypto`](../third_party/session-crypto)
 is an exact copy of one commit of it, without four directories of vector files (17 MB) that only its own tests
 read: [`third_party/session-crypto.files`](../third_party/session-crypto.files) names the commit and
 what is left out, `scripts/third_party_copy.sh` checks the copy and replaces it, and
@@ -106,13 +107,14 @@ lines for those, wherever X25519 has to do with somebody else's key (instruction
 
 | | with crates from outside | now |
 | --- | ---: | ---: |
-| `EphemeralKeypair::derive_session` | 3,899,951 | 7,415,955 (+90%) |
-| `EphemeralKeypair::try_derive_session` refusing a key of low order | 3,728,177 | 7,308,617 (+96%) |
-| `hybrid_encapsulate` refusing a key of low order | 5,392,878 | 7,329,274 (+36%) |
-| `EphemeralKeypair::generate` | 1,365,939 | 1,487,170 (+9%) |
+| `EphemeralKeypair::derive_session` | 3,899,951 | 7,347,592 (+88%) |
+| `EphemeralKeypair::try_derive_session` refusing a key of low order | 3,728,177 | 7,264,752 (+95%) |
+| `hybrid_encapsulate` refusing a key of low order | 5,392,878 | 7,285,407 (+35%) |
+| `EphemeralKeypair::generate` | 1,365,939 | 2,099,692 (+54%) |
 
-A whole hybrid handshake is quicker in such a build as well: `HybridKeypair::generate` 12.7 to 5.2
-million instructions, `hybrid_encapsulate` 18.0 to 13.5, `decapsulate` 17.1 to 10.1.
+A whole hybrid handshake takes fewer instructions in such a build as well: `HybridKeypair::generate`
+5.9 million instead of 12.7, `hybrid_encapsulate` 14.3 instead of 18.0, `decapsulate` 10.2 instead of
+17.1. ("Now" was counted on 26 December 2026.)
 
 **Run the tests for what is left behind with its own compiler and profile**, if that matters to it:
 `cargo test --release -p wavey-rt-core --test residue --test handshake_residue`, and
@@ -121,6 +123,14 @@ puts on the stack is a property of each build. Those that `scripts/x86_64_builds
 `scripts/aarch64_linux.sh` name were found to leave nothing on the stack, in registers or in freed
 memory. `opt-level` 1, `"s"` and `"z"`, and `lto = "off"` with more than one codegen unit, are not among
 them: there something of AES-GCM's can be left.
+
+**Mind the processor's registers**, if that matters to it. The calls of a handshake, for a hello tag and
+for a cookie end with zeroes in all registers that a function need not give back as it found them, on
+x86-64 and AArch64; `handshake_residue` looks at those too. **Sealing and opening a packet do not clear
+them.** They leave 12 to 160 words there that depend on the session's key (measured in `session-crypto`
+on 26 December 2026), until something else uses the registers. A signal or a panic at that moment can
+write them to memory, which nobody wipes. A program that minds can call `wipe_registers()` of the crate
+`secret-bytes` on the thread that sealed or opened, after the last packet.
 
 ## Systems
 
@@ -138,10 +148,29 @@ OpenBSD, DragonFly BSD, FreeBSD, illumos, Solaris, WASI, iOS, Android and Window
 with 32 bits or the high byte first. On a system that is not in the table of
 `secret-bytes/src/random.rs` (`wasm32-unknown-unknown`, Haiku) the crates do not compile.
 
-The vector code for AES-GCM needs the processor's AES instructions: any x86-64 of the last ten years,
-AArch64 with the cryptography extension. Without them a bitsliced version runs, in constant time and
-with 25 to 100 times the instructions for a packet. ML-KEM uses AVX2, AVX-512 or NEON, and X25519 AVX2 or AVX-512 IFMA, where
-there are any.
+The fast code for AES-GCM needs the processor's AES instructions: any x86-64 of the last ten years,
+AArch64 with the cryptography extension. Without them AES is calculated with logical operations on
+whole registers ("bitsliced"), in constant time. On x86-64 there are four such kernels, which use
+SSSE3 or AVX2, and PCLMULQDQ where there is any; on all other processors `portable` runs. They take
+9 to 66 times as many cycles for a packet as the code with AES instructions:
+
+| Kernel | Needs | Seal 160 bytes | Seal 1,316 bytes |
+| --- | --- | ---: | ---: |
+| `vaes-vpclmulqdq-avx512`, the choice on Zen 5 | AVX-512 and wide AES | 64 | 326 |
+| `aesni`, the least with AES instructions | AES-NI, PCLMULQDQ, SSE4.1 | 189 | 921 |
+| `bitsliced-avx2-pclmulqdq` | AVX2, PCLMULQDQ | 1,623 | 8,707 |
+| `bitsliced-avx2` | AVX2 | 2,176 | 11,702 |
+| `bitsliced-ssse3-pclmulqdq` | SSSE3, PCLMULQDQ | 2,826 | 14,803 |
+| `bitsliced-ssse3` | SSSE3 | 3,753 | 20,277 |
+| `portable` | nothing | 3,950 | 21,450 |
+
+These are cycles for one call, on an AMD EPYC 9845 (Zen 5), 26 December 2026: medians of 10 runs, each
+kernel forced by name (`WAVEY_RT_AEAD`). Opening takes as long as sealing without AES instructions, and
+less with them. This processor has AES instructions, so the table compares the kernels; a processor
+without them was not measured, and no AArch64 was.
+
+BLAKE3 uses SSE4.1, AVX2, AVX-512 or NEON where there are any, and general registers for short messages
+on Zen 5. ML-KEM uses AVX2, AVX-512 or NEON, and X25519 AVX2 or AVX-512 IFMA.
 
 ## Not for the handshake: signatures
 
