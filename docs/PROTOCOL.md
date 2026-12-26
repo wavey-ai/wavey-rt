@@ -134,6 +134,7 @@ These are rules for the sender alone. The Blood port's sender does not have them
 
 The receiver holds the first request for a packet back where packets were overtaken lately, for as long as that made them late, and a little more.
 The last packets of a frame that come after the receiver has given them up, but in order, do not count for that. They only make it wait longer for the end of the next frame. On a link too narrow for the stream they come one by one, and for ten seconds afterwards each first request waited up to 20 ms.
+Earlier requests put repeats into the full link too: with keyframes, 31,044 of 122,880 frames never came during a squeeze of two seconds and the two after it, where it was 30,697. The others had come later than their latency: counting those as lost too, it is 33,872 and was 33,876 (simulated, 26 December 2026).
 
 The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
 It keeps sending between video frames for up to 50 ms after the most recent insertion.

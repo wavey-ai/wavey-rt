@@ -17,10 +17,10 @@
 //! The second, for one packet that comes late is no longer round trip. Where a
 //! link holds packets up now and then, a single long sample made the sender
 //! wait longer before it repeated the next packet, and with frames of one
-//! packet more of them came too late: of 114,000 frames 77 were lost and 17 by
-//! a sender that took no such samples; now it is 29 (10 frames a second, 60 ms,
-//! delays of 100 ms, 10 % loss, simulated). So of two samples in a row the
-//! shorter one counts ([`Session::lasting_rtt_us`]).
+//! packet more of them came too late: of 3,420,000 frames 2,098 were lost, and
+//! 390 by a sender that took no such samples. So of two samples in a row the
+//! shorter one counts ([`Session::lasting_rtt_us`]), and it is 875 (10 frames a
+//! second, 60 ms, delays of 100 ms, 10 % loss, simulated).
 //!
 //! The second copies had a use that nobody meant: they stood in for lost first
 //! ones. Without them a link that loses packets is as slow as one that always
