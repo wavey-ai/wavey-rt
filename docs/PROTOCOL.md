@@ -113,6 +113,13 @@ Measured with 256 viewers, 16-packet frames and 24 frames a second, each side wi
 Without loss the two send the same packets. Frames of 2 to 5 packets gain little at a long round trip.
 With 40-packet frames, a 90 ms round trip and 8% loss in bursts of 4, 10% of the frames were late with `Spread` and 1.2% with `FrameEnd`; the slowest 1% took 47 and 42 ms or longer. (10 runs of each, all viewers reporting on change, EPYC 9845, 26 December 2026.)
 There `FrameEnd` sent 5% more packets, and up to 10% more in the simulator, at 10% loss in bursts of 4: its receiver sees such bursts as they are and reports more loss, and the sender answers with more repairs.
+`Spread` stays the default, because `FrameEnd` is not better everywhere (same day and processor):
+
+- Frames of 2 to 5 packets, and audio, are about as often late with either.
+- With 330-packet frames the server needs 3 to 5% more CPU under loss. At 16 to 40 packets it needs 17 to 22% less.
+- On a link of 100 Mbit/s that was not full, with 5% loss, the viewers needed 22% more CPU. Without a limit on the rate they need less.
+- On a link that the stream and its repairs nearly fill, the extra packets do harm. With 4 viewers and 10% loss in bursts of 4, 25% of the frames were late at 80 Mbit/s and 13% with `Spread`; at 92 Mbit/s it was 0.7% and 12%.
+- All of this was measured with a latency budget of 200 ms. With budgets of about 1.4 to 1.75 round trips, the simulator lost more small frames for good (2.0 and 1.5% of 4-packet frames at 5% loss in bursts).
 
 The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
 It keeps sending between video frames for up to 50 ms after the most recent insertion.
