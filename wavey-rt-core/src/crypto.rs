@@ -16,7 +16,8 @@
 //!
 //! The per-packet AES-256-GCM is the `aes-gcm-simd` crate: single-pass kernels written
 //! with `core::arch` intrinsics (ARMv8 AES + PMULL on aarch64, AES-NI or VAES with
-//! (V)PCLMULQDQ on x86_64) and a portable one in constant time, chosen once per process by
+//! (V)PCLMULQDQ on x86_64), bitsliced ones with SSSE3 or AVX2 for x86_64 without AES
+//! instructions, and a portable one, all in constant time, chosen once per process by
 //! run-time CPU detection and a known-answer self-test. Every kernel produces the same
 //! bytes. The environment variable `WAVEY_RT_AEAD` overrides the choice; [`aead_kernel`]
 //! names the one in use.
@@ -82,9 +83,10 @@ pub const AEAD_BACKEND: &str = "wavey-rt-gcm";
 /// Name of the AES-256-GCM kernel this process uses: on x86_64
 /// `"vaes-vpclmulqdq-avx512"` (AMD Zen 5),
 /// `"vaes-vpclmulqdq-avx2"` (AMD Zen 3, Intel Ice Lake and later),
-/// `"vaes-avx2"`, `"aesni-avx"` or `"aesni"`, on aarch64 `"neon-aes"`, or
-/// `"portable"` where none of those is supported by the CPU or passes its
-/// self-test.
+/// `"vaes-avx2"`, `"aesni-avx"` or `"aesni"`, and without AES instructions
+/// `"bitsliced-avx2-pclmulqdq"`, `"bitsliced-avx2"`, `"bitsliced-ssse3-pclmulqdq"` or
+/// `"bitsliced-ssse3"`; on aarch64 `"neon-aes"`; or `"portable"` where none of
+/// those is supported by the CPU or passes its self-test.
 ///
 /// The choice is made once, on first use, and can be forced with the
 /// environment variable `WAVEY_RT_AEAD=<name>` (ignored if the CPU cannot run
@@ -222,6 +224,11 @@ fn whole(answer: bool) -> u64 {
 /// comes after it, up to 6 KB further down. The crates that they call overwrite what they
 /// use themselves. `tests/handshake_residue.rs` finds out whether it is enough.
 const HANDSHAKE: usize = 24 * 1024;
+/// The same for [`SessionCrypto::from_keys`]. `aes-gcm-simd` and `blake3-simd` overwrite what
+/// they use themselves, 1 KB with the kernels that have AES instructions. This is for what
+/// lies between them, and for the allocator: glibc's went 1.4 KB down when it counted the
+/// processors, which it does once, whoever asks for a block just then.
+const KEYS: usize = 3 * 1024;
 /// The same for comparing a tag with the one that was expected. `blake3-simd` overwrites
 /// what it takes to calculate it.
 const COMPARING: usize = 512;
@@ -587,9 +594,8 @@ impl std::fmt::Debug for SessionCrypto {
 
 impl SessionCrypto {
     pub fn from_keys(mut tx_key: [u8; 32], mut rx_key: [u8; 32]) -> Self {
-        // Building the AEAD keys wipes more of the stack than deriving the hello keys
-        // took, from about the same place, so that this need not do it again.
-        let keys = SessionKeys::build(aead::selected(), &tx_key, &rx_key);
+        let kernel = aead::selected();
+        let keys = with_clean_stack::<KEYS, _>(|| SessionKeys::build(kernel, &tx_key, &rx_key));
         wipe(&mut tx_key);
         wipe(&mut rx_key);
         wipe_registers();
@@ -702,8 +708,8 @@ impl SessionCrypto {
     }
 
     /// The tables of the vector kernels come first in a key; what says which kernel it is
-    /// comes last. Between the two is room for the tables of the portable kernel, which
-    /// nobody waits for.
+    /// comes last. Between the two is room for the tables of the kernels without AES
+    /// instructions, which nobody waits for.
     #[inline]
     fn prefetch_key(key: &Aes256Gcm) {
         const TABLES: usize = if cfg!(target_arch = "aarch64") {
@@ -1754,8 +1760,8 @@ mod tests {
     fn session_keys_hold_no_handshake_material() {
         use std::mem::size_of;
         assert_eq!(size_of::<SessionKeys>(), 2 * size_of::<Aes256Gcm>() + 64);
-        // Room for the round keys and hash key of the portable kernel, whose 128-bit
-        // planes take eight times a round key. A vector kernel uses 640 bytes of it.
+        // Room for the round keys and hash key of the kernels without AES instructions,
+        // whose 128-bit planes take eight times a round key. A vector kernel uses 640 bytes of it.
         assert!(size_of::<Aes256Gcm>() <= 2144, "{}", size_of::<Aes256Gcm>());
         // The client's transient handshake state: its secrets are on the heap.
         assert!(size_of::<HybridKeypair>() <= 32 + 3 * size_of::<usize>());

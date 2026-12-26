@@ -50,12 +50,24 @@ fn inside() -> bool {
     from != 0 && (from + 4096).wrapping_sub(here()) < 128 * 1024
 }
 
+/// How far down the stack every request for memory goes here, at least. That of glibc does
+/// once in a process, when it reads how many processors there are: 1.4 KB further than the
+/// call that sets up a key, on x86-64 on 26 December 2026. Which of the calls it is depends on
+/// what other threads do, and so did the result of this test.
+const ALLOCATOR: usize = 1536;
+
+#[inline(never)]
+fn go_down() {
+    black_box(&mut [0x5A_u8; ALLOCATOR]);
+}
+
 struct Watching;
 
 // SAFETY: memory comes from the system allocator, or it is a part of `ARENA` that nobody
 // has had before.
 unsafe impl GlobalAlloc for Watching {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        go_down();
         if !inside() {
             return System.alloc(l);
         }
@@ -249,6 +261,10 @@ pub fn check<T>(
 
     let mut made: Vec<T> = Vec::with_capacity(CALLS);
     let mut one = |psk: &[u8; 40]| {
+        // A call that refuses at once leaves most registers as they are. What was in them
+        // before is not the call's: on AArch64 it was the number of another thread, now and
+        // then.
+        secret_bytes::wipe_registers();
         INSIDE.store(here(), Relaxed);
         let result = call(psk);
         INSIDE.store(0, Relaxed);
