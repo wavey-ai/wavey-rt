@@ -385,7 +385,16 @@ fn a_slow_caller_loses_nothing_and_stops_nobody_else() {
 /// one that gets a datagram now and then does not wait behind them for ever.
 #[test]
 fn sockets_with_too_much_to_take_take_turns() {
-    const FLOODED: usize = 5;
+    take_turns::<5>();
+}
+
+/// The same where there are more of them than are armed at once.
+#[test]
+fn many_sockets_with_too_much_to_take_take_turns() {
+    take_turns::<40>();
+}
+
+fn take_turns<const FLOODED: usize>() {
     const QUIET: usize = 2;
     let few = Config {
         recv_buffers: 16,
@@ -419,8 +428,8 @@ fn sockets_with_too_much_to_take_take_turns() {
         let caller = udp();
         // Datagrams taken and not yet replaced, and the turn since when a
         // socket has waited for its next.
-        let mut owed = [0; FLOODED + 1];
-        let mut since = [0; FLOODED + 1];
+        let mut owed = vec![0; FLOODED + 1];
+        let mut since = vec![0; FLOODED + 1];
         let mut called = false;
         for turn in 1..=300 {
             if !called {
@@ -623,4 +632,128 @@ fn a_ring_can_go_at_any_time() {
             s.train(9, 1200, 0);
         }
     }
+}
+
+/// A ring with `count` sockets and few buffers, armed for trains or not.
+fn many_sockets(
+    cfg: Config,
+    count: usize,
+    trains: Option<(u32, u32)>,
+) -> Option<(Ring, Vec<UdpSocket>, Vec<SockId>)> {
+    let mut ring = ring_with(&cfg)?;
+    if let Some((count, bytes)) = trains {
+        ring.set_train_buffers(count, bytes);
+    }
+    let socks: Vec<_> = (0..count).map(|_| udp()).collect();
+    let arm = |(i, s): (usize, &UdpSocket)| {
+        let id = ring.register_socket(s, i as u64).unwrap();
+        if trains.is_some() {
+            assert!(ring.arm_recv_trains(id, s).unwrap());
+        } else {
+            ring.arm_recv_from(id).unwrap();
+        }
+        id
+    };
+    let ids = socks.iter().enumerate().map(arm).collect();
+    Some((ring, socks, ids))
+}
+
+/// Takes what is there; how many datagrams each socket got is added to `got`.
+fn count_all(ring: &mut Ring, got: &mut [u32]) {
+    let mut cq = ring.completions();
+    while let Some(ev) = cq.next() {
+        let Event::Recv { token, .. } = ev else {
+            panic!("{ev:?}")
+        };
+        got[token as usize] += 1;
+    }
+}
+
+/// When the buffers have run out over many sockets, only as many receives are
+/// armed as can get some of those that have come back.
+#[test]
+fn few_receives_are_armed_in_vain() {
+    let cfg = Config {
+        recv_buffers: 64,
+        ..Config::default()
+    };
+    for trains in [None, Some((1, 80 << 10))] {
+        let Some((mut ring, socks, _)) = many_sockets(cfg.clone(), 100, trains) else {
+            return;
+        };
+        ring.submit().unwrap();
+        let from = udp();
+        set(&from, libc::SOL_UDP, UDP_SEGMENT, 1200);
+        for s in &socks {
+            from.send_to(&[1; 48 * 1200], s.local_addr().unwrap())
+                .unwrap();
+        }
+        let mut got = vec![0; socks.len()];
+        let (before, mut submits) = (ring.stats().arms, 0);
+        while got.iter().any(|&n| n != 48) {
+            submits += 1;
+            assert!(submits < 1_000, "{trains:?}: {got:?}, {:?}", ring.stats());
+            let wait = Some(Duration::from_secs(5));
+            assert!(
+                ring.submit_and_wait(1, wait).unwrap() > 0,
+                "{trains:?}: {got:?}"
+            );
+            count_all(&mut ring, &mut got);
+        }
+        if !trains.is_none_or(|shape| are_few(&ring, shape)) {
+            continue;
+        }
+        assert!(ring.stats().enobufs > 50, "{:?}", ring.stats());
+        // All at first, then 16 for each submit. And no submit without buffers.
+        let arms = ring.stats().arms - before;
+        assert!(
+            arms <= 100 + 16 * submits,
+            "{trains:?}: {arms} in {submits} submits"
+        );
+        assert!(submits <= 110, "{trains:?}: {submits} submits");
+    }
+}
+
+/// While sockets with trains wait for buffers, one that has buffers of another
+/// kind is armed all the same, and a wait for many completions does not sleep
+/// over the receives that are left.
+#[test]
+fn receives_left_for_later_hold_nothing_up() {
+    let cfg = Config {
+        recv_buffers: 16,
+        ..Config::default()
+    };
+    let Some((mut ring, mut socks, _)) = many_sockets(cfg, 100, Some((1, 80 << 10))) else {
+        return;
+    };
+    let from = udp();
+    set(&from, libc::SOL_UDP, UDP_SEGMENT, 1200);
+    for s in &socks {
+        for _ in 0..4 {
+            from.send_to(&[1; 48 * 1200], s.local_addr().unwrap())
+                .unwrap();
+        }
+    }
+    let mut got = vec![0; 101];
+    for _ in 0..3 {
+        ring.submit().unwrap();
+        count_all(&mut ring, &mut got);
+    }
+    assert!(ring.wants_submit() || !ring.train_buffers_shared());
+
+    let late = udp();
+    from.send_to(&[1; 1200], late.local_addr().unwrap())
+        .unwrap();
+    let id = ring.register_socket(&late, 100).unwrap();
+    ring.arm_recv_from(id).unwrap();
+    socks.push(late);
+    ring.submit().unwrap();
+    count_all(&mut ring, &mut got);
+    assert_eq!(got[100], 1, "waited for the buffers of others");
+
+    let from = Instant::now();
+    ring.submit_and_wait(100, Some(Duration::from_secs(10)))
+        .unwrap();
+    let took = from.elapsed();
+    assert!(took < Duration::from_secs(5), "slept {took:?}");
 }
