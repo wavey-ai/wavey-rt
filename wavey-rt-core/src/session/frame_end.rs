@@ -59,8 +59,8 @@ const SHORT_FRAME: u16 = 16;
 /// ([`SessionConfig::repair_timing`](super::SessionConfig::repair_timing)).
 ///
 /// Each end decides for itself and nothing is negotiated: either end works
-/// with a peer of any release and any setting. Frames of one packet, audio
-/// for instance, are sent and recovered the same way with both.
+/// with a peer of any release and any setting. A session that carries only
+/// frames of one packet, audio for instance, sends the same with both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RepairTiming {
