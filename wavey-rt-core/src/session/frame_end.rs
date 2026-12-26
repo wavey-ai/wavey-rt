@@ -273,7 +273,7 @@ impl Session {
         }
         // Without repairs on the way there is nothing to wait for: sooner than
         // it would have asked, but not later.
-        let wait = if self.expects_repairs(now_us) {
+        let wait = if self.expects_repairs(now_us) && !self.repairs_overtake_frames() {
             FRAME_WAIT_US
         } else {
             0
@@ -281,6 +281,14 @@ impl Session {
         if self.has_holes() && self.holes.first_naks_at(now_us + quiet, wait) {
             self.holes_due_dirty = true;
         }
+    }
+
+    /// Whether packets overtake each other so widely that a frame still comes
+    /// in behind its repairs. Then a repair says nothing about its end, and
+    /// each one would put a request off once more.
+    #[inline]
+    fn repairs_overtake_frames(&self) -> bool {
+        self.reorder_wait_us() > QUIET_MAX_US
     }
 
     /// Neither the end of the frame nor a repair has come: ask now.
@@ -296,6 +304,7 @@ impl Session {
     pub(super) fn frame_wait_us(&self, first: u32) -> Option<u64> {
         let to_end = self.expected_tail_seq.wrapping_sub(first);
         let waits = self.tail_armed && to_end < u32::from(self.cfg.fec_window);
-        (waits && self.asks_at_frame_end()).then_some(FRAME_WAIT_US)
+        (waits && self.asks_at_frame_end() && !self.repairs_overtake_frames())
+            .then_some(FRAME_WAIT_US)
     }
 }

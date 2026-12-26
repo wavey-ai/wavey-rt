@@ -165,3 +165,41 @@ fn nor_does_a_stream_that_is_faster() {
         }
     });
 }
+
+/// Packets that overtake each other by up to 20 ms: most of a frame still
+/// comes in behind its first repairs. Waiting for its end then costs more
+/// frames than it saves (107 late of 576, and 85 with `Spread`).
+#[test]
+fn frame_end_makes_no_more_frames_late_where_packets_overtake_each_other_widely() {
+    let late = |timing| {
+        let case = SimCase {
+            pace: Pace::MeshVideo,
+            mode: DeliveryMode::Immediate,
+            jitter_us: 20_000,
+            secs: 1,
+            repair_timing: [timing; 2],
+            ..SimCase::new(30, 60, 25.0, 200.0)
+        };
+        let next = std::sync::atomic::AtomicU64::new(100);
+        std::thread::scope(|s| {
+            let runs: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut late = 0;
+                        loop {
+                            let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if seed >= 124 {
+                                return late;
+                            }
+                            late += simulate(&case, seed).frames_bad;
+                        }
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).sum::<u64>()
+        })
+    };
+    let (spread, frame_end) = (late(RepairTiming::Spread), late(RepairTiming::FrameEnd));
+    println!("late: {spread} with Spread, {frame_end} with FrameEnd");
+    assert!(frame_end <= spread, "{frame_end} > {spread}");
+}
