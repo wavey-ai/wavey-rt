@@ -80,6 +80,14 @@ pub struct SessionLimits {
     /// receive, so there the shortest time among them applies, and what the
     /// thread keeps when its last session has closed, up to 0.6 MB, stays for
     /// the next one.
+    ///
+    /// Freed is what the system's allocator gets back. That of glibc keeps it, or
+    /// hands all that is free at the end of its heap to the kernel in one call,
+    /// however much that is: when 4,096 sessions of an engine that had each sent
+    /// 120 KB of their own came to rest together, one call returned 278 MB, in
+    /// 80 million instructions of the engine's thread. A process that cannot
+    /// have such a pause sets `MALLOC_TRIM_THRESHOLD_` in its environment to
+    /// more than its heap, or this to `u64::MAX`.
     pub memory_hold_us: u64,
 }
 

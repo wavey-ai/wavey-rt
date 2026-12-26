@@ -67,7 +67,13 @@ impl Session {
             return (self.snd.trim(), true);
         }
         let freed = self.snd.free_chunks(usize::MAX);
-        if !self.snd.data_pool.is_empty() || !self.snd_echo_memo.is_empty() {
+        // As an idle `poll_transmit`, which leaves out what an unused direction
+        // cannot have: until its time line has ended, the pacer is at work.
+        self.pacer.on_idle(now_us);
+        if !self.snd.data_pool.is_empty()
+            || !self.snd_echo_memo.is_empty()
+            || !self.pacer.is_idle()
+        {
             return (freed, true);
         }
         // Every slot is free, so nothing refers to a run of packets either.
@@ -84,9 +90,6 @@ impl Session {
         if self.snd_probed.is_empty() {
             self.snd_probed = EchoMemo::new();
         }
-        // As an idle `poll_transmit`, which leaves out what an unused direction
-        // cannot have.
-        self.pacer.on_idle(now_us);
         self.tx_used = false;
         (freed, false)
     }
@@ -143,6 +146,8 @@ mod tests {
         first: u32,
         /// Frames, and the pause after them (ms).
         bursts: Vec<(u32, u32)>,
+        /// Between these times (ms) nothing that this end sends arrives.
+        silent: Vec<(Range<u64>, usize)>,
     }
 
     impl Case {
@@ -154,7 +159,7 @@ mod tests {
             };
             cfg.limits.memory_hold_us = 1_000_000;
             let bursts = [(3, 20_000), (40, 900), (2, 7_000), (90, 3_000), (1, 20_000), (30, 20_000)];
-            Self { cfg, encrypted, loss, first, bursts: bursts.to_vec() }
+            Self { cfg, encrypted, loss, first, bursts: bursts.to_vec(), silent: Vec::new() }
         }
 
         /// Any configuration, with pauses around the hold time.
@@ -176,6 +181,12 @@ mod tests {
             for b in &mut c.bursts {
                 *b = (1 + below(40) as u32, below(5_000) as u32);
             }
+            // In every other case an end is not heard for a while, so that the
+            // other one gives packets up by their age.
+            for _ in 0..below(2) * 3 {
+                let from = 1_000 + below(20_000);
+                c.silent.push((from..from + 300 + below(7_000), below(2) as usize));
+            }
             c
         }
     }
@@ -185,9 +196,12 @@ mod tests {
         seen: Seen,
         rng: u64,
         loss: u64,
+        silent: Vec<(Range<u64>, usize)>,
         /// On their way: when they arrive, at which end.
         way: VecDeque<(u64, usize, Vec<u8>)>,
         frees: bool,
+        /// How often it looks for what it may free (µs).
+        every: u64,
         freed: usize,
         rested: u32,
     }
@@ -217,8 +231,10 @@ mod tests {
                 seen: Seen::default(),
                 rng: 7,
                 loss: case.loss,
+                silent: case.silent.clone(),
                 way: VecDeque::new(),
                 frees,
+                every: 500_000,
                 freed: 0,
                 rested: 0,
             }
@@ -235,7 +251,8 @@ mod tests {
                 while let Some((path, n)) = self.ends[i].poll_transmit(now, &mut buf) {
                     self.seen.datagrams.push((now, i == 0, path, buf[..n].to_vec()));
                     self.rng = self.rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                    if (self.rng >> 33) % 1_000 >= self.loss {
+                    let silent = |s: &(Range<u64>, usize)| s.1 == i && s.0.contains(&(now / 1_000));
+                    if (self.rng >> 33) % 1_000 >= self.loss && !self.silent.iter().any(silent) {
                         self.way.push_back((now + 15_000, 1 - i, buf[..n].to_vec()));
                     }
                 }
@@ -246,7 +263,7 @@ mod tests {
                     })
                     .is_some()
                 {}
-                if self.frees && now % 500_000 == 0 {
+                if self.frees && now % self.every == 0 {
                     let was = self.ends[i].tx_used;
                     let (bytes, _) = self.ends[i].release_send_memory(now);
                     self.freed += bytes;
@@ -258,7 +275,10 @@ mod tests {
 
     /// Bursts of both ends with pauses between them.
     fn play(frees: bool, case: &Case) -> Link {
-        let mut l = Link::new(frees, case);
+        play_on(Link::new(frees, case), case)
+    }
+
+    fn play_on(mut l: Link, case: &Case) -> Link {
         let mut now = 1_000_000;
         for &(burst, pause_ms) in &case.bursts {
             for n in 0..burst {
@@ -301,7 +321,11 @@ mod tests {
     }
 
     fn same(kept: &Link, gave: &Link, case: &Case) {
-        assert_eq!(kept.seen.datagrams.len(), gave.seen.datagrams.len(), "{case:?}");
+        let (a, b) = (&kept.seen.datagrams, &gave.seen.datagrams);
+        if let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) {
+            let [a, b] = [a, b].map(|d| d.get(i).map(|d| (d.0, d.1, d.3.len(), d.3[1])));
+            panic!("datagram {i} is {b:?}, not {a:?}: {case:?}");
+        }
         assert!(kept.seen == gave.seen, "{case:?}");
         for i in 0..2 {
             let stats = |l: &Link| format!("{:?}", l.ends[i].stats());
@@ -321,6 +345,46 @@ mod tests {
             rested += gave.rested;
         }
         assert!(u64::from(rested) >= 3 * cases, "at rest {rested} times");
+    }
+
+    /// Nor with a hold time shorter than the pauses inside a stream, where the
+    /// pacer may still be at work when everything is acknowledged. (Of the send
+    /// direction only: a receiver that forgets so soon may take what comes after
+    /// that for lost.)
+    #[test]
+    fn nor_with_a_slow_pacer_and_a_short_hold() {
+        let cases = std::env::var("REST_CASES").map_or(60, |n| n.parse().unwrap());
+        let mut rested = 0;
+        for seed in 0..cases {
+            let mut case = Case::random(seed ^ 0x5eed_0000);
+            case.cfg.max_bw_bps = [0, 60_000, 250_000, 2_000_000, 125_000_000][seed as usize % 5];
+            case.cfg.pacer_quantum_us = [0, 350, 5_000][seed as usize % 3];
+            case.cfg.limits.memory_hold_us = [1_000, 20_000, 300_000][seed as usize / 3 % 3];
+            case.cfg.repair_timing = [RepairTiming::Spread, RepairTiming::FrameEnd][seed as usize / 2 % 2];
+            let run = |frees| {
+                let mut l = Link::new(frees, &case);
+                l.ends.iter_mut().for_each(|s| s.rx_kept = true);
+                l.every = [1_000, 7_000, 500_000][seed as usize % 3];
+                play_on(l, &case)
+            };
+            let (kept, gave) = (run(false), run(true));
+            same(&kept, &gave, &case);
+            rested += gave.rested;
+        }
+        assert!(u64::from(rested) >= 3 * cases, "at rest {rested} times");
+    }
+
+    /// Nor where packets are waited for longer than the hold time, or for ever.
+    #[test]
+    fn nor_with_more_latency_than_hold() {
+        let cases = std::env::var("REST_CASES").map_or(40, |n| n.parse().unwrap());
+        for seed in 0..cases {
+            let mut case = Case::random(seed ^ 0x1a7e_0000);
+            case.cfg.latency_us = [0, 3_000_000][seed as usize % 2];
+            case.cfg.limits.memory_hold_us = 600_000 + 100_000 * (seed % 9);
+            let (kept, gave) = (play(false, &case), play(true, &case));
+            same(&kept, &gave, &case);
+        }
     }
 
     /// What was set up ahead of its use, and a hold time without end, stay.
