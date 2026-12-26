@@ -126,7 +126,8 @@ pub enum RepairTiming {
     /// shortest one. Then each covers up to `fec_window` and 64 packets, also of
     /// a long frame before. A frame of up to so many packets goes before all its
     /// repairs, and the five frames behind one more than twice as long send
-    /// theirs as with `Spread`.
+    /// theirs as with `Spread`. (Frames of one packet, such as audio, do not
+    /// count.)
     ///
     /// A receiver with `FrameEnd` and [`DeliveryMode::Immediate`] also asks
     /// for what is still missing about 1 ms after the last repair of the
@@ -153,9 +154,11 @@ impl Session {
     /// between their packets, not behind all of them, where the queue is full
     /// again ([`follows_long_frame`](Self::follows_long_frame)).
     ///
-    /// On a link that only loses packets the round trip stays short, and nothing
-    /// of this happens. (Nor with a fixed rate of repairs, which says nothing
-    /// about the link.)
+    /// On a link that only loses packets, and passes a frame in less than 2 ms,
+    /// the round trip stays short, and nothing of this happens. (Nor with a
+    /// fixed rate of repairs, which says nothing about the link.) On a slower
+    /// one, or once the path has become longer, a high loss alone looks the
+    /// same. That costs some work, and few frames are late for it.
     #[inline]
     fn shows_queue(&self) -> bool {
         self.asks_at_frame_end()
@@ -171,13 +174,14 @@ impl Session {
     /// the keyframe to the next two frames of video, not five.
     fn follows_long_frame(&self, last_sent_seq: u32, meta: SourceMeta) -> bool {
         let mut last = last_sent_seq.wrapping_sub(u32::from(meta.frag_idx) + 1);
+        let long = 2 * u32::from(meta.frag_count);
         let mut frames = 0;
         for _ in 0..KEPT_BEHIND {
             let slot = self.snd.get(last as usize & self.snd_mask);
             let Some(before) = slot.filter(|s| s.seq == last) else {
                 return false;
             };
-            if before.frag_count > 2 * meta.frag_count {
+            if u32::from(before.frag_count) > long {
                 return true;
             }
             frames += u32::from(before.frag_count > 1);
