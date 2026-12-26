@@ -9,9 +9,12 @@
 //!   time. It also gets the kernel's `UDP_GRO` trains, for which the ring's
 //!   own receive has no room: 1,650 to 2,000 instructions less in the kernel
 //!   for each datagram of a frame. In CPU time that did not show between
-//!   machines (without trains 3% less, -7 to +1, 43 pairs of runs). An engine
+//!   machines (without trains 3% less, -7 to +1, 43 pairs of runs). Trains
+//!   through the ring ([`Ring::arm_recv_trains`]) cost the same as these
+//!   reads, so they stay. An engine
 //!   in its caller's poller receives through the ring: a multishot `RECVMSG`
 //!   over provided buffers, each datagram handled where the kernel put it.
+//!   It takes trains if told to (`receive`).
 //! * **Send**: what a pass produces is staged here, back to back, and
 //!   handed to the ring as `SEND` / `SENDMSG`+`UDP_SEGMENT` requests that
 //!   the next `io_uring_enter` carries out. The staging is what lets a send
@@ -590,6 +593,8 @@ pub(crate) struct RingIo {
     /// The ring watches the socket and the engine reads it; else the ring
     /// receives. (See the module docs.)
     pub watches: bool,
+    /// The ring receives, and trains whole.
+    trains: bool,
     /// The last enter left deferred work behind: its receive yielded with
     /// datagrams still in the socket. Sampled as the enter returns, before
     /// anything that arrives later can set the same flag.
@@ -601,12 +606,18 @@ pub(crate) struct RingIo {
 impl RingIo {
     /// A ring with `sock` registered and its receive, or its watch, armed
     /// (the kernel sees both at the first submit, on the thread that makes
-    /// it).
-    pub fn new(sock: &UdpSocket, gso: bool, own_wait: bool) -> io::Result<Self> {
-        Self::build(sock, gso, own_wait, uring::Config::default())
+    /// it). `trains`: a ring that receives is to take trains.
+    pub fn new(sock: &UdpSocket, gso: bool, own_wait: bool, trains: bool) -> io::Result<Self> {
+        Self::build(sock, gso, own_wait, trains, uring::Config::default())
     }
 
-    fn build(sock: &UdpSocket, gso: bool, own_wait: bool, base: uring::Config) -> io::Result<Self> {
+    fn build(
+        sock: &UdpSocket,
+        gso: bool,
+        own_wait: bool,
+        trains: bool,
+        base: uring::Config,
+    ) -> io::Result<Self> {
         uring::probe().map_err(io::Error::from)?;
         let mut ring = Ring::new(&uring::Config {
             recv_buffer_len: RECV_BUFFER_LEN,
@@ -618,12 +629,13 @@ impl RingIo {
         // The engine has a rule of its own for that (`direct`).
         ring.set_send_batches(false);
         let id = ring.register_socket(sock, 0)?;
-        if own_wait {
+        let trains = if own_wait {
             ring.watch(id)?;
+            false
         } else {
             // The caller's poll watches the socket already.
-            ring.arm_recv_from(id)?;
-        }
+            receive(&mut ring, id, sock, trains)?
+        };
         let waker = if own_wait {
             Some(ring.waker()?)
         } else {
@@ -640,10 +652,36 @@ impl RingIo {
             enters: 0,
             datagrams: 0,
             watches: own_wait,
+            trains,
             yielded: false,
             asked: None,
         })
     }
+}
+
+/// Arms the receive of an engine in its caller's poll; true if it takes trains
+/// whole. That needs buffers that several messages can share: where the kernel
+/// has none (before Linux 7.1) each datagram would take one of 64 KiB.
+///
+/// Only when the engine was told to ([`UdpGro::On`]). [`UdpGro::Auto`] stays
+/// without: with frames of 8 datagrams for 1 to 64 sessions trains save 5 to
+/// 8% of the machine's cycles, but where 512 sessions get theirs at the same
+/// instant from a sender on the same machine, the engine sleeps and is woken
+/// nine times as often (it keeps up). That costs 12% more (+10 to +14, 52 runs
+/// a side) and, the sender paying for the wakes, brings the median datagram
+/// 0.9 ms later. With the frames spread over the frame time trains saved 5 to
+/// 7% there too, and between two machines the burst cost the same (-6 to +1%)
+/// and its last datagrams came 5 ms sooner (both with a variant that turned
+/// trains on by itself).
+fn receive(ring: &mut Ring, id: SockId, sock: &UdpSocket, trains: bool) -> io::Result<bool> {
+    if trains {
+        ring.make_train_buffers();
+        if ring.train_buffers_shared() {
+            return ring.arm_recv_trains(id, sock);
+        }
+    }
+    ring.arm_recv_from(id)?;
+    Ok(false)
 }
 
 impl Engine {
@@ -1075,6 +1113,14 @@ impl Engine {
                 self.send_error.get_or_insert(e);
             }
         }
+    }
+
+    /// Where the ring receives: the trains so far, the datagrams in them, and
+    /// whether there can be more.
+    pub(crate) fn ring_trains(&self) -> Option<(u64, u64, bool)> {
+        let io = self.ring.as_ref().filter(|io| !io.watches)?;
+        let (trains, datagrams) = io.ring.0.trains();
+        Some((trains, datagrams, io.trains))
     }
 
     /// Datagrams read so far, by the ring and by the engine.
@@ -2031,7 +2077,7 @@ mod tests {
                     defer_taskrun: false,
                     ..uring::Config::default()
                 };
-                let ring = RingIo::build(&eng.sock, false, true, base).unwrap();
+                let ring = RingIo::build(&eng.sock, false, true, false, base).unwrap();
                 eng.ring = Some(Box::new(ring));
             }
             with_noise(eng.local_addr(), || {

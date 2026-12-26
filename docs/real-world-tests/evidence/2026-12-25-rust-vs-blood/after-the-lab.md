@@ -1,6 +1,6 @@
 # Changed after the lab run
 
-The lab measured Rust at `c2f7d10`. These changes came later on 25 December and are on `main`.
+The lab measured Rust at `c2f7d10`. These changes came later, on 25 and 26 December.
 **None of them has been measured against Blood**; that needs another run between regions. The commit
 messages have the details.
 
@@ -13,6 +13,7 @@ messages have the details.
 | A `Listener` and a `MeshRelay` report on change instead of every 10 ms (`3dc4f7a`, `8c4d93e`, `2cbb18d`) | One Zen 5 machine, virtual links | The server needs 9 to 61% less CPU, the most for audio and the least when viewers join, re-key or have a narrow link; nothing changes for one stream of 77 Mbit/s or 400 audio packets a second through a relay. No frame was lost because of it. On a mostly idle server the median frame comes 0.1 to 0.35 ms later there; on a real card it was 0.02 to 0.04 ms |
 | The io_uring engine watches its socket and sends feedback in one call (`394172d`, `96fe714`) | Two machines over a network card | Against epoll, receiving: 8% more CPU with 512 sessions (95%: 2 to 15), 27% less with 64 (20 to 32), 12% more with 16 (3 to 23). epoll stays the default |
 | `io_uring`: sends that wait together leave in one `sendmmsg`, and waits that share a deadline keep one timer (`efb0ec9`, `32e98aa`, `1cf07e6`) | One Zen 5 machine, loopback | Relay, CPU of the server and of its interrupts: 5.5% less with 64 peers (95%: 1.2 to 12.0), 7.1% less with 512 (1.2 to 13.2). Engine: 3.5% less with 512 sessions (1.7 to 4.6), no difference with 16. The fan-out server needs about 13% less with epoll than with `io_uring` all the same |
+| `io_uring` can receive packets that Linux has joined as one message (`24f738e`, `8443d26`). An engine does so in its caller's event loop, if told to (`UdpGro::On`) | One Zen 5 machine at a time, loopback, 64 senders, 26 December | CPU time of the receiving thread for each packet: 301 to 175 ns in groups of 8, 270 to 146 ns in groups of 48. Without joined packets nothing changes for a socket that did not ask for them; one that did takes 2% longer for each (0.4 to 3.7) at 3 million a second |
 | Release builds are linked as one program (`lto = "fat"`, `a1c584b`) | One Zen 5 machine | 3.5% less CPU in a benchmark of the engine (95%: 1.3 to 4.9); in the fan-out server 3.6% less, which could be chance (6.8 less to 0.7 more). With a recorded profile as well (`scripts/pgo.sh`), against the old setting: 9 to 13% and 3 to 6% less |
 
 ## Packets held for a playout time

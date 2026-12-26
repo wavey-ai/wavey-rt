@@ -36,6 +36,8 @@ pub const ASYNC_CANCEL_ANY: u32 = 1 << 2;
 // ---- cqe->flags ----------------------------------------------------------
 pub const CQE_F_BUFFER: u32 = 1 << 0;
 pub const CQE_F_MORE: u32 = 1 << 1;
+/// More messages follow in the same buffer (`PBUF_RING_INC`).
+pub const CQE_F_BUF_MORE: u32 = 1 << 4;
 pub const CQE_BUFFER_SHIFT: u32 = 16;
 
 // ---- io_uring_setup flags ------------------------------------------------
@@ -79,6 +81,9 @@ pub const REGISTER_RING_FDS: u32 = 20;
 pub const UNREGISTER_RING_FDS: u32 = 21;
 pub const REGISTER_PBUF_RING: u32 = 22;
 
+/// `io_uring_buf_reg.flags`: a buffer is used up bit by bit (6.12+).
+pub const PBUF_RING_INC: u16 = 1 << 1;
+
 pub const RSRC_REGISTER_SPARSE: u32 = 1 << 0;
 pub const PROBE_OP_SUPPORTED: u16 = 1 << 0;
 
@@ -89,6 +94,7 @@ pub const OFF_SQES: i64 = 0x1000_0000;
 // ---- UDP -----------------------------------------------------------------
 pub const SOL_UDP: i32 = 17;
 pub const UDP_SEGMENT: i32 = 103;
+pub const UDP_GRO: i32 = 104;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -374,6 +380,13 @@ impl Mmap {
             ptr: p.cast(),
             len,
         })
+    }
+
+    /// No huge pages here: the first byte used would make 2 MiB resident.
+    pub fn small_pages(&self) {
+        // SAFETY: advice about a mapping this value owns. (A kernel without
+        // huge pages refuses it, which is as good.)
+        unsafe { libc::madvise(self.ptr.cast(), self.len, libc::MADV_NOHUGEPAGE) };
     }
 
     #[inline]
