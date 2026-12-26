@@ -190,10 +190,15 @@ fn train_over_the_path_mtu_is_resent_as_plain_datagrams() {
     let Some(mut ring) = ring_with(&Config::default()) else {
         return;
     };
-    // 127.0.0.2 through a route with a locked MTU of 1200.
+    // An address through a route with a locked MTU of 1200. It is this
+    // process's own: another run of this test beside it would take the route
+    // away.
+    let [_, a, b, c] = std::process::id().to_be_bytes();
+    let host = std::net::Ipv4Addr::new(127, 64 | a, b, c);
+    let to = format!("{host}/32");
     let route = [
         "local",
-        "127.0.0.2/32",
+        &to,
         "dev",
         "lo",
         "mtu",
@@ -224,7 +229,7 @@ fn train_over_the_path_mtu_is_resent_as_plain_datagrams() {
         ip("del");
     });
 
-    let small = UdpSocket::bind("127.0.0.2:0").unwrap();
+    let small = UdpSocket::bind((host, 0)).unwrap();
     small
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
