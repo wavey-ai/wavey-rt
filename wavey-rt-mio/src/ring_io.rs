@@ -1260,7 +1260,14 @@ impl Engine {
                 }
                 self.ring_send_now(now_us, &mut failed)?;
             }
-            self.tidy(now_us);
+            // (What has come due while it slept goes first. The next pass sends
+            // it, and does not sleep, since this is due as well.)
+            let late = !(arrived || woken || wait == Some(Duration::ZERO))
+                && self.tidy.at_us <= now_us
+                && self.something_due(now_us);
+            if !late {
+                self.tidy(now_us);
+            }
             if visible
                 || expired
                 || arrived

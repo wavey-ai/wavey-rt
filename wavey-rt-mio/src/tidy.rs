@@ -5,9 +5,9 @@
 //! frames, and one that every frame puts off would cost every session a change
 //! of the timer tree a frame. Instead the engine goes round its table of
 //! sessions, a few at a time, once in five seconds (more than 16,000 take
-//! longer) while there is something to free. All that a send costs is a flag. When a round finds nothing left and
-//! nothing was sent since the last, it is the last, and the engine sleeps as
-//! long as if there were none of this.
+//! longer) while there is something to free. All that a send costs is a flag.
+//! When a round finds nothing left and nothing was sent since the last, it is
+//! the last, and the engine sleeps as long as if there were none of this.
 
 use crate::Engine;
 
@@ -32,6 +32,9 @@ pub(crate) struct Tidy {
     next: usize,
     /// This round has met a session that has something left.
     more: bool,
+    /// Steps taken while a session waited for its turn.
+    #[cfg(test)]
+    ahead: u32,
 }
 
 impl Tidy {
@@ -41,11 +44,19 @@ impl Tidy {
             at_us: u64::MAX,
             next: 0,
             more: false,
+            #[cfg(test)]
+            ahead: 0,
         }
     }
 }
 
 impl Engine {
+    /// A session waits for its turn.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn something_due(&self, now_us: u64) -> bool {
+        self.due_now_live != 0 || self.deadlines.first().is_some_and(|&(due, _)| due <= now_us)
+    }
+
     /// To be called when everything due has left.
     #[inline]
     pub(crate) fn tidy(&mut self, now_us: u64) {
@@ -61,6 +72,10 @@ impl Engine {
     #[cold]
     #[inline(never)]
     fn tidy_step(&mut self, now_us: u64) {
+        #[cfg(test)]
+        if self.something_due(now_us) {
+            self.tidy.ahead += 1;
+        }
         if self.tidy.next == 0 {
             self.tidy.sent = false;
             self.tidy.more = false;
@@ -101,10 +116,74 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Engine, EngineConfig};
+    use crate::{Engine, EngineConfig, IoBackend};
     use std::net::UdpSocket;
     use std::time::{Duration, Instant};
     use wavey_rt_core::{Priority, SessionConfig};
+
+    /// [`Engine::turn`] does it too, and wakes for it, with either back end.
+    #[test]
+    fn a_turn_gives_memory_back() {
+        for io in [IoBackend::Epoll, IoBackend::Uring] {
+            let mut config = EngineConfig::default();
+            config.io = io;
+            let any = "127.0.0.1:0".parse().unwrap();
+            let (Ok(mut eng), Ok(mut peer)) = (Engine::open(any, &config), Engine::open(any, &config))
+            else {
+                continue;
+            };
+            let mut cfg = SessionConfig { peer_conn_id: 7, ..SessionConfig::default() };
+            cfg.limits.memory_hold_us = 1_000;
+            peer.add_session(eng.local_addr(), cfg.clone(), Some(7));
+            let id = eng.add_session(peer.local_addr(), cfg, Some(7));
+            eng.send_frame(Instant::now(), id, 1, Priority::Ref, &[1; 9_000]).unwrap();
+            let start = Instant::now();
+            while eng.tidy.at_us != u64::MAX || eng.tidy.sent {
+                assert!(start.elapsed() < Duration::from_secs(30), "{io:?}: still at it");
+                let now = Instant::now();
+                // (The next step soon, not in five seconds.)
+                eng.tidy.at_us = eng.tidy.at_us.min(eng.now_us(now) + 20_000);
+                let next = eng.next_timeout(now).unwrap();
+                assert!(next <= Duration::from_micros(20_000), "{io:?}: {next:?}");
+                eng.turn(now, Some(now + Duration::from_millis(50))).unwrap();
+                let now = Instant::now();
+                peer.turn(now, Some(now + Duration::from_millis(1))).unwrap();
+            }
+            let idx = eng.slot_of(id).unwrap();
+            let s = eng.slots[idx].session.as_mut().unwrap();
+            assert_eq!(s.release_send_memory(u64::MAX), (0, false), "{io:?}");
+        }
+    }
+
+    /// What has come due while the engine slept leaves before a step begins.
+    #[test]
+    fn sends_that_are_due_go_first() {
+        for io in [IoBackend::Epoll, IoBackend::Uring] {
+            let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut config = EngineConfig::default();
+            config.io = io;
+            let Ok(mut eng) = Engine::open("127.0.0.1:0".parse().unwrap(), &config) else {
+                continue;
+            };
+            // A packet every 5 ms.
+            let cfg = SessionConfig { max_bw_bps: 250_000, ..SessionConfig::default() };
+            let id = eng.add_session(sink.local_addr().unwrap(), cfg, None);
+            let (start, mut steps) = (Instant::now(), 0);
+            while steps < 5 {
+                assert!(start.elapsed() < Duration::from_secs(20), "{io:?}: {steps}");
+                let now = Instant::now();
+                eng.turn(now, Some(now)).unwrap();
+                let Some(&(due, _)) = eng.deadlines.first() else {
+                    eng.send_frame(now, id, 1, Priority::Ref, &[1; 40_000]).unwrap();
+                    continue;
+                };
+                eng.tidy.at_us = due;
+                eng.turn(now, Some(now + Duration::from_millis(8))).unwrap();
+                steps += u32::from(eng.tidy.at_us != due);
+            }
+            assert_eq!(eng.tidy.ahead, 0, "{io:?}");
+        }
+    }
 
     /// The rounds begin with a send, go on while a session holds something, and
     /// end; the engine then sleeps as if there were none.
