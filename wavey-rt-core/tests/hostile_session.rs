@@ -437,6 +437,39 @@ fn a_feedback_gets_a_packet_twice_at_most() {
     }
 }
 
+/// Repairs whose packets are acknowledged before they leave come to nothing,
+/// all of them in one call: the session does not ask to be served again for
+/// each.
+#[test]
+fn repairs_that_came_to_nothing_cost_one_poll() {
+    let (mut tx, k) = session(SessionConfig {
+        latency_us: 50_000,
+        ..SessionConfig::default()
+    });
+    tx.send_frame(1_000, 0, Priority::Ref, &[1; 40_000]).unwrap();
+    assert!(sent(&mut tx, 1_000).len() >= 31);
+    let report = |tx: &mut Session, t: u64, seq: u32, ack: u32, naks: Vec<(u32, u32)>| {
+        let h = w::header(PacketType::Feedback, 0, 1, seq, 0);
+        let f = Fb {
+            ack,
+            naks,
+            ..Fb::default()
+        };
+        assert!(tx.on_datagram(t, &mut w::feedback(h, &f, Some(&k))));
+    };
+    let runs: Vec<_> = (0..6).map(|n| (n * 5, n * 5 + 3)).collect();
+    report(&mut tx, 5_000, 1, 0, runs.clone());
+    assert!(sent(&mut tx, 5_000).len() >= 24);
+    // Asked for once more when there is little time left: answered in code.
+    report(&mut tx, 48_000, 2, 0, runs);
+    assert!(tx.has_unsent_media());
+    report(&mut tx, 48_000, 3, 31, Vec::new());
+    tx.on_timer(48_000);
+    assert_eq!(sent(&mut tx, 48_000).len(), 0);
+    let due = tx.next_timeout_us(48_000);
+    assert!(due.is_none_or(|t| t > 48_000), "due again at {due:?}");
+}
+
 /// A packet that was answered with coded repairs alone, which may all be
 /// lost as well, can be asked for again.
 #[test]

@@ -2589,17 +2589,16 @@ impl Session {
             return Some((*path, n));
         }
 
-        // 2. Reactive coded ARQ repairs due now.
-        if !self.snd_reactive_repairs.is_empty() {
-            if let Some(pos) = self
-                .snd_reactive_repairs
-                .iter()
-                .position(|r| r.due_us <= now_us)
-            {
-                let r = self.snd_reactive_repairs.remove(pos).unwrap();
-                if let Some(res) = self.emit_repair(now_us, r, out) {
-                    return Some(res);
-                }
+        // 2. Reactive coded ARQ repairs due now, past those that came to nothing
+        // because their packets have been acknowledged since.
+        while let Some(pos) = self
+            .snd_reactive_repairs
+            .iter()
+            .position(|r| r.due_us <= now_us)
+        {
+            let r = self.snd_reactive_repairs.remove(pos).unwrap();
+            if let Some(res) = self.emit_repair(now_us, r, out) {
+                return Some(res);
             }
         }
 
