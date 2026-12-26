@@ -2590,17 +2590,16 @@ impl Session {
             return Some((*path, n));
         }
 
-        // 2. Reactive coded ARQ repairs due now.
-        if !self.snd_reactive_repairs.is_empty() {
-            if let Some(pos) = self
-                .snd_reactive_repairs
-                .iter()
-                .position(|r| r.due_us <= now_us)
-            {
-                let r = self.snd_reactive_repairs.remove(pos).unwrap();
-                if let Some(res) = self.emit_repair(now_us, r, out) {
-                    return Some(res);
-                }
+        // 2. Reactive coded ARQ repairs due now, past those that came to nothing
+        // because their packets have been acknowledged since.
+        while let Some(pos) = self
+            .snd_reactive_repairs
+            .iter()
+            .position(|r| r.due_us <= now_us)
+        {
+            let r = self.snd_reactive_repairs.remove(pos).unwrap();
+            if let Some(res) = self.emit_repair(now_us, r, out) {
+                return Some(res);
             }
         }
 
@@ -3093,6 +3092,15 @@ impl Session {
         // The retransmit flag is not authenticated: retransmissions are
         // noted too, or one of them could be repeated as an original.
         let arrival = self.arrived(Kind::Source, &common);
+        // (Older than the guard can tell may still be a retransmission in time. And
+        // the newest of a path that was idle can be one of long ago on the others.)
+        let ahead = seq.wrapping_sub(self.rcv_start) as usize;
+        if (arrival == Arrival::Unproven || ahead >= self.ring_slots / 2)
+            && self.replay.long_ago(Kind::Source, seq)
+        {
+            self.last_arrival = Arrival::Unproven;
+            return false;
+        }
         if !is_rexmit && arrival != Arrival::Unproven {
             self.last_echo_ts_us = common.seq;
             self.last_echo_rx_us = now_us;
@@ -3848,7 +3856,15 @@ impl Session {
             }
         }
 
-        let deadline = self.playout.delivery_time_us(ref_ts32);
+        // (The timestamp is the peer's word. One from the future does not keep the
+        // gap open, and this side asking, for longer than a second more.)
+        let latest = now_us
+            .saturating_add(self.latency_us())
+            .saturating_add(1_000_000);
+        let deadline = self
+            .playout
+            .delivery_time_us(ref_ts32)
+            .min(i64::try_from(latest).unwrap_or(i64::MAX));
         // When proactive sliding-window FEC is actively arriving, hold the
         // initial NAK for a brief grace window so in-band repair symbols can
         // heal the hole at 0 RTT without sending a premature NAK!
@@ -4051,6 +4067,9 @@ impl Session {
             return false;
         }
         self.stats.feedback_recv += 1;
+        // A rate is a million at most, whatever the peer writes: the sums made
+        // of it go by that.
+        let loss_ppm = fb.loss_ppm.min(1_000_000);
 
         // Karn-clean wire RTT measurement using the sender's exact wire
         // departure timestamp for the echoed non-retransmitted sequence!
@@ -4086,11 +4105,11 @@ impl Session {
         }
         if self.snd_doubt.watches() {
             self.snd_doubt
-                .note_report(echo_seq, self.peer_loss_ppm, fb.loss_ppm, &self.rtt);
+                .note_report(echo_seq, self.peer_loss_ppm, loss_ppm, &self.rtt);
         }
-        self.peer_loss_ppm = fb.loss_ppm;
+        self.peer_loss_ppm = loss_ppm;
         self.peer_burst_fp8 = fb.burst_fp8;
-        self.paths.update_loss(common.path_id, fb.loss_ppm);
+        self.paths.update_loss(common.path_id, loss_ppm);
 
         // Advance sender ring floor (`snd_first`) up to `fb.ack_seq`.
         // The floor stops at the first unsent sequence, so the acknowledged
@@ -4582,9 +4601,11 @@ impl Session {
             //
             // `take_due` yields, in sequence order, exactly the holes a scan of
             // the whole table would NAK now: due, and not hopeless (a
-            // retransmission could still arrive before TSBPD playout).
+            // retransmission could still arrive before TSBPD playout). Of more
+            // than fit it takes those that have waited longest: thousands may
+            // be due, and to look at all of them for each report is too much.
             let mut naks = std::mem::take(&mut self.naks_scratch);
-            let due = self.holes.take_due(now_us, &keys);
+            let due = self.holes.take_due(now_us, &keys, 4 * MAX_FEEDBACK_NAKS);
             let mut next = 0;
             let mut sent_any = false;
             for _pkt in 0..4 {

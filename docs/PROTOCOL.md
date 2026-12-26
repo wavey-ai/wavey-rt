@@ -346,6 +346,10 @@ without waiting. Its limits are lifted in two steps:
 2. The first media, repair or feedback that verifies under the session's keys. A viewer sends
    feedback within 10 ms of its first media, an uploader sends its media.
 
+A hello that comes again before step 2 gets the same answer again. It is known by its address, the
+connection id and the keys in it. One with other keys is another caller's, with a session and an
+answer of its own.
+
 `EngineConfig::admission` (`AdmissionLimits`) holds the limits, for each engine of a `ShardGroup` by
 itself:
 
@@ -407,12 +411,14 @@ completes a key exchange of its own is not detected here: that takes pre-shared 
 authenticated handshake. A caller whose listener sends nothing yet keeps its key pair, which is
 4.4 KB more for each such session; with the first datagram from the listener it is freed.
 
-Clear sessions accept packets from configured path addresses. An encrypted session moves a path to
-a new address only for the newest authentic media, repair or feedback datagram on that path. It
+Clear sessions accept packets from configured path addresses. An encrypted session moves a path to a
+new address only for the newest authentic media, repair or feedback datagram on that path. It
 remembers the sequence numbers that have arrived, per path and packet type (4,096 behind the newest
-by default), and a repeated or older datagram moves no address and feeds no clock. A path probe is
-not authenticated: an encrypted session uses one only while it agrees with the round trips the
-session has measured itself.
+by default), and a repeated or older datagram moves no address and feeds no clock. A sequence number
+more than 5 x 2^27 from the newest of any path, the packets of six hours at 30,000 a second, is
+taken for one of long ago: such a datagram is dropped. A path probe is not authenticated: an
+encrypted session uses one only while it agrees with the round trips the session has measured
+itself.
 
 **AES-256-GCM** (128-bit post-quantum symmetric security) uses a 12-byte nonce containing
 destination connection ID, sequence, packet type, zero epoch, path ID and a zero byte.

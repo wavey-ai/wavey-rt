@@ -1,0 +1,19 @@
+# Gives the receive path of wavey-rt what no honest peer sends, for as long as one
+# likes: see src/main.rs. Not a member of the wavey-rt workspace, and like its crates
+# without dependencies from outside.
+[workspace]
+
+[package]
+name = "hostile-input"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wavey-rt-core = { path = "../../wavey-rt-core" }
+wavey-rt-mio = { path = "../../wavey-rt-mio" }
+
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true

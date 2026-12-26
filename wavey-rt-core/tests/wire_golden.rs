@@ -20,6 +20,13 @@
 //! with them. The same packets are delivered. Before that it was
 //! 0x14f7419c843405bd.
 //!
+//! Case 6 was recorded once more when coded repairs that had come to nothing
+//! stopped costing a `poll_transmit` each: a repair behind one now leaves in
+//! the same call. Over 40 seeds the case delivers the same packets with the
+//! same mean and 99th percentile delay, and repeats 83,044 packets, before
+//! 83,039; the other 13 cases are the same to the byte. Before that it was
+//! 0x233100b31162cf36.
+//!
 //! To re-record after an intended protocol change:
 //! `WIRE_GOLDEN_PRINT=1 cargo test --release -p wavey-rt-core --test wire_golden -- --nocapture`
 
@@ -131,7 +138,7 @@ const EXPECTED: &[(u64, u64)] = &[
     (0xa4cae17e746f007c, 30408), // 5% 320M rtt250 lat625 arq
     (0x1adda469b5b1217e, 4752), // 12% burst4 25M rtt100 lat250
     (0xf83bf2186469eee4, 4752), // 5% 25M rtt30 lat75 reorder 1.5ms
-    (0x233100b31162cf36, 4744), // 2% 25M rtt6 lat16 reorder 9ms
+    (0xa5c870666a811dab, 4744), // 2% 25M rtt6 lat16 reorder 9ms
     (0x3ad25589fdbaf944, 30426), // 1% 80M rtt100 lat150 outage 30ms
     (0xeeae75f706c19f09, 4741), // 25% 25M rtt30 lat120 fec off
     (0x7ce4f7cd43158475, 4752), // 5% 25M rtt30 lat45 immediate

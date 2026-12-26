@@ -14,8 +14,8 @@ use std::net::SocketAddr;
 use wavey_rt_core::fec::{encode_repair, MAX_SYMBOL_LEN};
 use wavey_rt_core::wire::{CommonHeader, PacketType, COMMON_HDR_LEN};
 use wavey_rt_core::{
-    Arrival, DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig,
-    SessionCrypto, SessionLimits, SourceMeta,
+    Arrival, DeliveredPacket, DeliveryMode, FecMode, Priority, RepairTiming, Session,
+    SessionConfig, SessionCrypto, SessionLimits, SourceMeta,
 };
 
 #[global_allocator]
@@ -211,7 +211,9 @@ fn a_backup_path_is_followed_after_any_time() {
         for seq in 0..100 {
             step((seq % 2) as u8, seq, &mut over);
         }
-        for from in [idle / 2, idle] {
+        // (In steps no longer than an outage may be.)
+        for eighth in 1..=8 {
+            let from = idle / 8 * eighth;
             (0..100).for_each(|seq| step(0, from + seq, &mut over));
         }
         over = [0; 2];
@@ -284,7 +286,146 @@ fn a_replayed_feedback_changes_nothing() {
     assert_eq!(run(true), clean);
 }
 
+/// A peer whose numbers have come round to the other half of their range, and
+/// a datagram recorded at the start. It is as far behind as ever: it says
+/// nothing about where the peer is, and what the peer sends next arrives.
+#[test]
+fn a_datagram_recorded_billions_of_packets_ago_is_not_new() {
+    for ahead in [1u32 << 30, (1 << 31) - 5_000, (1 << 31) + 5_000, 3 << 30] {
+        let (mut rx, k) = session(SessionConfig {
+            delivery_mode: DeliveryMode::Immediate,
+            ..SessionConfig::default()
+        });
+        let mut t = 1_000;
+        let mut give = |rx: &mut Session, seq: u32| {
+            t += 1_000;
+            rx.on_datagram(t, &mut source(seq, t as u32, &[1; 100], &k));
+            let arrival = rx.last_arrival();
+            let mut n = 0;
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {
+                n += 1;
+            }
+            (arrival, n)
+        };
+        let recorded = source(5, 6_000, &[1; 100], &k);
+        for seq in 0..10 {
+            assert_eq!(give(&mut rx, seq), (Arrival::Newest, 1));
+        }
+        // (In steps no longer than an outage may be, and media in between.)
+        let (mut seq, mut before) = (9, 0);
+        while seq < ahead {
+            seq = ahead.min(seq + (1 << 28));
+            for _ in 0..500 {
+                seq += 1;
+                before += give(&mut rx, seq).1;
+            }
+        }
+        assert!(before > 1_000, "{before}");
+        rx.on_datagram(20_000_000, &mut recorded.clone());
+        let arrival = rx.last_arrival();
+        let mut after = (0, 0);
+        for _ in 0..500 {
+            seq += 1;
+            let (a, n) = give(&mut rx, seq);
+            after.0 += u32::from(a == Arrival::Newest);
+            after.1 += n;
+        }
+        println!("{ahead} packets later: {arrival:?}, then {after:?} of 500, before {before}");
+        assert_eq!((arrival, after), (Arrival::Unproven, (500, 500)), "{ahead}");
+    }
+}
+
+/// The same at the distances where a number turns from behind to ahead, for the guard
+/// and for the window of the receiver, and for one of another path that never arrived
+/// there and has none after it. In a pause of the stream the window would follow it.
+#[test]
+fn nothing_of_long_ago_moves_the_window() {
+    const HALF: u32 = 1 << 31;
+    let far = [HALF - 1, HALF, HALF + 1, 5 << 27, (5 << 27) + 1, (27 << 27) - 1];
+    for (by, path) in far.iter().flat_map(|&by| [(by, 0u8), (by, 1)]) {
+        let (mut rx, k) = session(SessionConfig {
+            delivery_mode: DeliveryMode::Immediate,
+            ..SessionConfig::default()
+        });
+        rx.paths_mut().add_or_update(1, "192.0.2.2:9000".parse().unwrap(), 1);
+        let packet = |seq: u32, path: u8, t: u64| {
+            let mut h = w::header(PacketType::SourceData, 0, 1, seq, t as u32);
+            h.path_id = path;
+            w::source(h, (seq, 0, 1), &[1; 100], Some(&k))
+        };
+        let mut give = |mut d: Vec<u8>, t: u64| {
+            rx.on_datagram(t, &mut d);
+            let mut n = 0;
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {
+                n += 1;
+            }
+            (rx.last_arrival(), n)
+        };
+        let (mut t, mut seq) = (1_000, 0);
+        for n in 0..10 {
+            give(packet(n, (n % 2) as u8, t), t);
+        }
+        // On path 1 it is the one after the newest. On path 0 it did arrive.
+        let recorded = packet(11, path, t);
+        give(packet(11, 0, t), t);
+        let last = 11 + by;
+        while seq < last {
+            seq = last.min(seq + (1 << 28));
+            t += 1_000_000;
+            for n in (0..100).rev() {
+                give(packet(seq - n, 0, t), t);
+            }
+        }
+        let old = give(recorded, t + 1_000_000);
+        let after = (1..=500).filter(|n| {
+            let t = t + 1_000_000 + u64::from(*n) * 1_000;
+            give(packet(seq + n, 0, t), t) == (Arrival::Newest, 1)
+        });
+        assert_eq!((old.1, after.count()), (0, 500), "{by} packets ago, path {path}");
+        if by > 5 << 27 {
+            assert_eq!(old.0, Arrival::Unproven, "{by} packets ago, path {path}");
+        }
+    }
+}
+
 // ----- Feedback -----
+
+/// A loss rate is a million at most. A greater one is taken for that, in every
+/// way of sending repairs.
+#[test]
+fn an_impossible_loss_rate_is_no_more_than_all() {
+    let run = |loss_ppm: u32, repair_timing, delivery_mode| {
+        let (mut tx, k) = session(SessionConfig {
+            repair_timing,
+            delivery_mode,
+            ..SessionConfig::default()
+        });
+        let mut out = Vec::new();
+        for f in 0..200u32 {
+            let t = 1_000 + u64::from(f) * 10_000;
+            tx.send_frame(t, f, Priority::Ref, &[1; 20_000]).unwrap();
+            tx.on_timer(t);
+            out.push(sent(&mut tx, t).len());
+            let h = w::header(PacketType::Feedback, 0, 1, f, 0);
+            let fb = Fb {
+                ack: tx.stats().pkts_sent as u32,
+                loss_ppm,
+                ..Fb::default()
+            };
+            assert!(tx.on_datagram(t + 2_000, &mut w::feedback(h, &fb, Some(&k))));
+        }
+        (out, tx.stats().repairs_proactive_sent)
+    };
+    for timing in [RepairTiming::Spread, RepairTiming::FrameEnd] {
+        for mode in [DeliveryMode::Tsbpd, DeliveryMode::Immediate] {
+            let all = run(1_000_000, timing, mode);
+            assert!(all.1 > 100, "{timing:?}, {mode:?}: {} repairs", all.1);
+            for loss in [1_000_001, 1 << 30, u32::MAX] {
+                assert!(run(loss, timing, mode) == all, "{timing:?}, {mode:?}, {loss}");
+            }
+        }
+    }
+}
 
 /// A Feedback gets a packet as often as it names it, but twice at most: an
 /// honest one can carry a NAK and the copy of an earlier one, no receiver
@@ -347,6 +488,84 @@ fn a_feedback_gets_a_packet_twice_at_most() {
         let (_, times) = ask(&mut s, 2, now + 900_000);
         assert!(times.iter().all(|&t| t == 0));
     }
+}
+
+/// A gap in front of a packet that says it is from the future is asked for as long
+/// as one in front of any other, and a second more. Its time to play may be half an
+/// hour away.
+#[test]
+fn a_gap_before_a_packet_from_the_future_is_given_up() {
+    let run = |ahead_us: u32, mode| {
+        let (mut rx, k) = session(SessionConfig {
+            delivery_mode: mode,
+            ..SessionConfig::default()
+        });
+        rx.seed_rtt_us(10_000);
+        let mut t = 1_000_000;
+        for seq in 0..100 {
+            t += 1_000;
+            rx.on_datagram(t, &mut source(seq, t as u32, &[1; 100], &k));
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+        }
+        for n in 0..256 {
+            let ts = (t as u32).wrapping_add(ahead_us);
+            rx.on_datagram(t, &mut source(101 + 2 * n, ts, &[], &k));
+        }
+        let (start, end) = (t, t + 60_000_000);
+        let (mut reports, mut last) = (0, start);
+        while t < end {
+            rx.on_timer(t);
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {}
+            // (Those that name nothing go on while a packet waits for its time.)
+            let names = |d: &Vec<u8>| CommonHeader::decode(d).unwrap().payload_len > 28;
+            let n = sent(&mut rx, t).iter().filter(|d| names(d)).count();
+            if n != 0 {
+                (reports, last) = (reports + n, t);
+            }
+            t = rx.next_timeout_us(t).unwrap_or(end).max(t + 1);
+        }
+        (reports, last - start)
+    };
+    for mode in [DeliveryMode::Tsbpd, DeliveryMode::Immediate] {
+        for ahead_us in [0, 1_000_000, 60_000_000, 2_100_000_000] {
+            let (reports, us) = run(ahead_us, mode);
+            println!("{mode:?}, {ahead_us} us ahead: {reports} reports in {} ms", us / 1_000);
+            assert!(us < 1_200_000 && reports < 1_500, "{ahead_us}: {reports} in {us} us");
+        }
+    }
+}
+
+/// Repairs whose packets are acknowledged before they leave come to nothing,
+/// all of them in one call: the session does not ask to be served again for
+/// each.
+#[test]
+fn repairs_that_came_to_nothing_cost_one_poll() {
+    let (mut tx, k) = session(SessionConfig {
+        latency_us: 50_000,
+        ..SessionConfig::default()
+    });
+    tx.send_frame(1_000, 0, Priority::Ref, &[1; 40_000]).unwrap();
+    assert!(sent(&mut tx, 1_000).len() >= 31);
+    let report = |tx: &mut Session, t: u64, seq: u32, ack: u32, naks: Vec<(u32, u32)>| {
+        let h = w::header(PacketType::Feedback, 0, 1, seq, 0);
+        let f = Fb {
+            ack,
+            naks,
+            ..Fb::default()
+        };
+        assert!(tx.on_datagram(t, &mut w::feedback(h, &f, Some(&k))));
+    };
+    let runs: Vec<_> = (0..6).map(|n| (n * 5, n * 5 + 3)).collect();
+    report(&mut tx, 5_000, 1, 0, runs.clone());
+    assert!(sent(&mut tx, 5_000).len() >= 24);
+    // Asked for once more when there is little time left: answered in code.
+    report(&mut tx, 48_000, 2, 0, runs);
+    assert!(tx.has_unsent_media());
+    report(&mut tx, 48_000, 3, 31, Vec::new());
+    tx.on_timer(48_000);
+    assert_eq!(sent(&mut tx, 48_000).len(), 0);
+    let due = tx.next_timeout_us(48_000);
+    assert!(due.is_none_or(|t| t > 48_000), "due again at {due:?}");
 }
 
 /// A packet that was answered with coded repairs alone, which may all be

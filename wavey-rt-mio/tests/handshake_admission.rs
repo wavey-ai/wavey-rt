@@ -164,6 +164,10 @@ struct Observer {
     client_hellos: Vec<usize>,
     /// The listener's ServerHellos do not arrive (lost) while this is true.
     lose_answers: bool,
+    /// Copies of each hello, with the keys in them changed, that reach the
+    /// listener one turn before it.
+    changed_hellos: usize,
+    second: Vec<Vec<u8>>,
 }
 
 impl Observer {
@@ -181,6 +185,8 @@ impl Observer {
             echo_off: 0,
             client_hellos: Vec::new(),
             lose_answers: false,
+            changed_hellos: 0,
+            second: Vec::new(),
         }
     }
 
@@ -213,6 +219,9 @@ impl Observer {
 
     fn pump(&mut self) {
         let mut buf = [0u8; 2048];
+        for d in self.second.drain(..) {
+            self.sock.send_to(&d, self.listener).unwrap();
+        }
         while let Ok((n, from)) = self.sock.recv_from(&mut buf) {
             if from == self.listener {
                 let answer = is_server_hello(&buf[..n]);
@@ -231,6 +240,18 @@ impl Observer {
                 if let Some(seen) = parse_client_hello(&buf[..n]) {
                     self.hello = Some(seen);
                     self.client_hellos.push(n);
+                    for k in 0..self.changed_hellos {
+                        // One bit of the X25519 key, of the ML-KEM key's
+                        // first part, of its seed.
+                        let at = [COMMON_HDR_LEN, HELLO + 5, n - 1][k % 3];
+                        let mut d = buf[..n].to_vec();
+                        d[at] ^= 1 << (k / 3 % 8);
+                        self.sock.send_to(&d, self.listener).unwrap();
+                    }
+                    if self.changed_hellos != 0 {
+                        self.second.push(buf[..n].to_vec());
+                        continue;
+                    }
                 }
                 self.sock.send_to(&buf[..n], self.listener).unwrap();
             }
@@ -432,6 +453,48 @@ fn a_forged_answer_does_not_keep_the_genuine_one_out() {
                 media[0], media[1]
             );
             assert!(media.iter().all(Option::is_some), "{media:?}");
+        }
+    }
+}
+
+/// The other direction: copies of the hello with other keys in them, ahead of
+/// it. The listener cannot tell which is the caller's, so each gets an answer
+/// for its own keys, and the caller finds the one it can use.
+#[test]
+fn a_changed_hello_does_not_keep_the_genuine_one_out() {
+    for copies in [1, 2, 3, 6] {
+        for listener_first in [false, true] {
+            let mut j = Joined::new();
+            j.net.changed_hellos = copies;
+            let (mut ids, mut got) = (Vec::new(), [None; 2]);
+            let (t, mut f) = (Instant::now(), 0);
+            let _ = j.until(|j| {
+                f += 1;
+                let now = Instant::now();
+                ids.extend(j.peer.take());
+                if !listener_first || got[1].is_some() {
+                    j.caller.send_unit(now, j.id, f, 0, 1, Priority::Ref, &[0; 300]);
+                }
+                if listener_first || got[0].is_some() {
+                    for &id in &ids {
+                        j.listener.send_unit(now, id, f, 0, 1, Priority::Ref, &[1; 300]);
+                    }
+                }
+                for (way, to) in [&mut j.listener, &mut j.caller].into_iter().enumerate() {
+                    while let Some(d) = to.recv_any_with(now, |_, _, d| d.to_vec()) {
+                        assert_eq!(d, [way as u8; 300]);
+                        got[way].get_or_insert(t.elapsed());
+                    }
+                }
+                got[0].is_some() && got[1].is_some()
+            });
+            println!(
+                "{copies} changed copies, listener first {listener_first}: up {:?}, down {:?}",
+                got[0], got[1]
+            );
+            assert!(got.iter().all(Option::is_some), "{copies}, {listener_first}: {got:?}");
+            // Copies that come again are not new callers.
+            assert!(ids.len() <= copies + 1, "{} sessions", ids.len());
         }
     }
 }
@@ -1208,4 +1271,55 @@ fn a_hello_does_not_choose_any_latency() {
             assert!(latency.is_none_or(|us| us <= 600_000_000), "{latency:?}");
         }
     }
+}
+
+/// The copies of one hello that arrive in a turn are answered once, and leave the
+/// others their answers.
+#[test]
+fn copies_of_a_hello_get_one_answer_a_turn() {
+    let poll = Poll::new().unwrap();
+    let mut lst = engine(&poll, 0);
+    lst.set_listen_config(cfg());
+    let kp = HybridKeypair::generate();
+    let callers = [socket(), socket()];
+    let hellos = [client_hello(&cfg(), &kp, 1), client_hello(&cfg(), &kp, 2)];
+    let answers = |s: &UdpSocket| {
+        let (mut n, mut buf) = (0, [0u8; 2048]);
+        while let Ok(len) = s.recv(&mut buf) {
+            n += usize::from(is_server_hello(&buf[..len]));
+        }
+        n
+    };
+    let mut first = [0; 2];
+    for (s, ch) in callers.iter().zip(&hellos) {
+        s.send_to(ch, lst.local_addr()).unwrap();
+    }
+    for _ in 0..200 {
+        lst.service(Instant::now()).unwrap();
+        for (n, s) in first.iter_mut().zip(&callers) {
+            *n += answers(s);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(first, [1, 1]);
+    // (A few at a time and more than a turn answers: no buffer holds them all.)
+    for _ in 0..4 {
+        for _ in 0..100 {
+            callers[0].send_to(&hellos[0], lst.local_addr()).unwrap();
+        }
+        callers[1].send_to(&hellos[1], lst.local_addr()).unwrap();
+        let (mut turns, mut got) = (0, [0; 2]);
+        while turns < 200 && got[1] == 0 {
+            turns += 1;
+            lst.service(Instant::now()).unwrap();
+            std::thread::sleep(Duration::from_micros(200));
+            for (n, s) in got.iter_mut().zip(&callers) {
+                *n += answers(s);
+            }
+        }
+        println!("{got:?} answers in {turns} turns");
+        assert_eq!(got[1], 1, "the other caller");
+        assert!((1..=turns).contains(&got[0]), "{got:?} answers in {turns} turns");
+    }
+    assert_eq!(lst.io_stats().hello_reply_dropped, 0);
 }
