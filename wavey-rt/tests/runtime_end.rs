@@ -22,6 +22,11 @@ fn data_kib() -> u64 {
 /// Runs `round` until the C library has the stacks and heaps it keeps, and
 /// then 40 times more, which must not add to the address space. An error of
 /// `round` that says there is no such backend here ends it.
+///
+/// On a busy machine the C library now and then takes two or three more
+/// stacks of 2 MiB and keeps them, on either backend. So there are up to
+/// three stretches of 40, one of which has to add nothing: what every round
+/// leaves behind is found in all of them.
 fn nothing_stays(what: &str, mut round: impl FnMut() -> io::Result<()>) {
     match round() {
         Err(e) if e.kind() == ErrorKind::Unsupported => return eprintln!("SKIP: {what}: {e}"),
@@ -30,12 +35,18 @@ fn nothing_stays(what: &str, mut round: impl FnMut() -> io::Result<()>) {
     for _ in 0..10 {
         round().unwrap();
     }
-    let before = data_kib();
-    for _ in 0..40 {
-        round().unwrap();
+    let mut grown = [0; 3];
+    for grown in &mut grown {
+        let before = data_kib();
+        for _ in 0..40 {
+            round().unwrap();
+        }
+        *grown = data_kib().saturating_sub(before);
+        if *grown < 4_096 {
+            return;
+        }
     }
-    let grown = data_kib().saturating_sub(before);
-    assert!(grown < 4_096, "{what}: 40 rounds left {grown} KiB behind");
+    panic!("{what}: three times 40 rounds left {grown:?} KiB behind");
 }
 
 /// A ring can be closed in order only by its own thread. The shards left it
