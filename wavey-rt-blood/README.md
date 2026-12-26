@@ -28,7 +28,7 @@ Building `wavey-rt-blood` with the full `io_uring` + `UdpBatch` + `open_into` st
 (cd /path/to/blood && blood build --std-store /tmp/wavey-std-store)
 export BLOOD_STD_STORE=/tmp/wavey-std-store
 
-# Run all 10 native tests (GF256, RLNC burst + domino cascade, crypto, 10% loss Session, 127.0.0.1 4K encrypted UDP loopback)
+# Run all 12 native tests (GF256, RLNC burst + domino cascade, crypto, 10% loss Session, 127.0.0.1 4K encrypted UDP loopback)
 cd wavey-rt-blood
 blood test --engine native
 
@@ -40,3 +40,12 @@ blood build wavey_rt.netsim_main --release --opt 3 --lto thin -o /tmp/wavey-rt-b
 blood build wavey_rt.main --release --opt 3 --lto thin -o /tmp/wavey-rt-blood
 /tmp/wavey-rt-blood
 ```
+
+### Blood 0.0.23
+
+The same sources build and pass their tests with Blood `0.0.23`; nothing in this folder had to change. The library does: a release seals only its own library sources, so `0.0.23` needs our library commits on top of tag `v0.0.23` (branch `wip/std-0.0.23`, head `3202d133`, not pushed yet), not `perf/wavey-rt-beat-rust`, which belongs to `0.0.22` and older.
+
+- `AesGcmKey.open_into` had to follow `0.0.23`'s AES-GCM key, which now keeps the powers of the GHASH key.
+- `0.0.23` keeps its caches in `~/.cache/blood/v1`, no longer in `.blood` beside the sources, and even `blood --version` writes a file there.
+- The pool server (`server-pool`) wakes the runtime's helper thread as it queues work, about 500 times a second with 256 viewers. That costs it about 14% more CPU time (6 to 7% more cycles) than with our `0.0.22` library on a Zen 3 machine. It is upstream's change `178ae9ab` in `std/rt/sync.blood`, not ours; our `0.0.22` library is based on an older commit and does not have it. With the old condition put back the difference is gone. The io_uring servers do not use the pool.
+- Blood compiles for `x86-64-v3` unless `BLOOD_CPU` names another CPU. Set `BLOOD_CPU=native` for the build of the program only: `blood build --std-store` refuses to work with it. On Zen 3 it gave no clear gain (512 viewers 3.6% fewer cycles; 256 viewers and single streams no measurable difference). It has not been tried on a CPU with AVX-512.
