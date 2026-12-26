@@ -102,9 +102,11 @@ The ceiling is 160 repairs per 100 originals. See `Session::target_proactive_fec
 Where these repairs go within a frame is the sender's choice, and a receiver takes them in any order.
 By default (`RepairTiming::Spread`) one leaves as soon as the rate calls for it, so some leave in the middle of a frame and cannot mend a loss behind them.
 With `RepairTiming::FrameEnd` as many leave behind the last packet of the frame, and each can mend any loss in it. (Of a frame longer than the repair window this holds for the last quarter of a window, or half of one from 25 repairs per 100 packets on.)
+With playout-time delivery, frames of more than two thirds of the window are sent as with `Spread`: with no time for a request, the repairs of the next frame are their last help, and those reach back only if they leave early.
+A frame whose last packet the sender never gets, as in a relay, gets no repairs, and no more than one frame's worth is carried over to the next.
 A repair covers only packets that have been sent. So it also tells a receiver that they were, and, if its window ends with the frame, that nothing of the frame follows but other repairs.
-A receiver with `RepairTiming::FrameEnd` and immediate delivery uses that: it asks for what is missing about 1 ms after the last repair of a frame, or 8 ms at most where they arrive slowly.
-Neither setting is negotiated and either works with any peer. On a link so slow that a frame and its repairs take more than about 4 ms, a receiver without the setting asks before all repairs are there, which costs resends that were not needed.
+A receiver with `RepairTiming::FrameEnd` and immediate delivery uses that: it asks for what is missing about 1 ms after the last repair of a frame, or 8 ms at most where they arrive slowly. If the end of a frame and all its repairs are lost, it asks after 4 ms of silence.
+Neither setting is negotiated and either works with any peer. Where a frame and its repairs take more than about 4 ms, on a slow link or because the sender spreads the frame over time, a receiver without the setting asks before all repairs are there, which costs resends that were not needed. Give such receivers the setting first.
 
 The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
 It keeps sending between video frames for up to 50 ms after the most recent insertion.

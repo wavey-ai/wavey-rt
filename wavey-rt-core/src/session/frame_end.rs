@@ -16,11 +16,12 @@
 //! that packet has been sent, whether it arrived or not, and if it ends the
 //! frame nothing follows but the other repairs of the frame. So the receiver
 //! can ask as soon as they stop coming, instead of waiting to see whether
-//! more of the frame arrives and then whether a repair does.
+//! more of the frame arrives and then whether a repair does. (It does not
+//! count a packet as lost on the word of a repair alone: with a sender that
+//! spreads its repairs, many of those are on their way or mended at once, and
+//! the higher loss it would report calls for more repairs.)
 
-use super::{
-    DeliveryMode, PendingRepair, Priority, Session, Slot, SourceMeta, MAX_PENDING_REPAIRS,
-};
+use super::{DeliveryMode, PendingRepair, Priority, Session, SourceMeta, MAX_PENDING_REPAIRS};
 use crate::fec::seq_lt;
 
 /// A frame is over when nothing of it has come for this long (µs), if its
@@ -54,7 +55,9 @@ pub enum RepairTiming {
     /// frame of more packets than
     /// [`fec_window`](super::SessionConfig::fec_window) this holds for the
     /// last quarter of a window, or half of one from 25 repairs per 100
-    /// packets on; up to there the repairs leave as with `Spread`.)
+    /// packets on; up to there the repairs leave as with `Spread`. Without
+    /// [`DeliveryMode::Immediate`] frames of more than two thirds of a window
+    /// are sent as with `Spread`.)
     ///
     /// A receiver with `FrameEnd` and [`DeliveryMode::Immediate`] also asks
     /// for what is still missing about 1 ms after the last repair of the
@@ -62,26 +65,36 @@ pub enum RepairTiming {
     FrameEnd,
 }
 
-/// How many of the last packets of a frame of `count` share the repairs behind
-/// it, if a repair covers `window`: all if they fit. Behind a longer frame a
-/// repair no longer covers the first packets, so every repair kept back is one
-/// less for them. With few repairs that costs more than it gains, and only a
-/// quarter of a window keeps them back, not half.
-#[inline]
-fn tail_len(count: u16, window: u16, rate_ppm: u32) -> u16 {
-    if count <= window {
-        count
-    } else if rate_ppm < 250_000 {
-        window.div_ceil(4)
-    } else {
-        window.div_ceil(2)
-    }
-}
-
 impl Session {
     #[inline]
     pub(super) fn repairs_at_frame_end(&self) -> bool {
         self.cfg.repair_timing == RepairTiming::FrameEnd
+    }
+
+    /// How many of the last packets of a frame of `count` share the repairs
+    /// behind it: all if one repair covers them. Behind a longer frame a repair
+    /// no longer covers the first packets, so every repair kept back is one
+    /// less for them. With few repairs that costs more than it gains, and only
+    /// a quarter of a window keeps them back, not half.
+    ///
+    /// With playout-time delivery and no time to ask, the repairs of the next
+    /// frame are the last help, if they leave early in it and their window
+    /// reaches back. Of frames of more than two thirds of a window as many are
+    /// lost without that as better places save, or more: none is kept back.
+    #[inline]
+    fn tail_len(&self, count: u16, rate_ppm: u32) -> u16 {
+        let window = self.cfg.fec_window;
+        if self.cfg.delivery_mode != DeliveryMode::Immediate
+            && u32::from(count) * 3 > u32::from(window) * 2
+        {
+            0
+        } else if count <= window {
+            count
+        } else if rate_ppm < 250_000 {
+            window.div_ceil(4)
+        } else {
+            window.div_ceil(2)
+        }
     }
 
     /// Whether the repairs this packet calls for wait for the end of its
@@ -91,8 +104,7 @@ impl Session {
     pub(super) fn holds_repairs(&self, meta: SourceMeta, rate_ppm: u32) -> bool {
         self.repairs_at_frame_end()
             && meta.frag_count > 1
-            && meta.frag_count - meta.frag_idx
-                <= tail_len(meta.frag_count, self.cfg.fec_window, rate_ppm)
+            && meta.frag_count - meta.frag_idx <= self.tail_len(meta.frag_count, rate_ppm)
     }
 
     /// For a packet that [`holds_repairs`](Self::holds_repairs): queues all
@@ -106,6 +118,11 @@ impl Session {
         prio: Priority,
         rate_ppm: u32,
     ) {
+        // Of a frame whose last packet never comes (a relay sends on what it
+        // has) the credit stays: no more of it than one frame can save up.
+        let held = self.tail_len(meta.frag_count, rate_ppm);
+        let most = 1_000_000 + (u32::from(held) + 1) * rate_ppm;
+        self.fec_credit = self.fec_credit.min(most);
         if meta.frag_idx + 1 < meta.frag_count {
             return;
         }
@@ -176,52 +193,6 @@ impl Session {
         self.repairs_at_frame_end() && self.cfg.delivery_mode == DeliveryMode::Immediate
     }
 
-    /// A repair says that every packet up to `win_end` has been sent: those
-    /// behind the newest one that arrived are lost, not on their way. To be
-    /// called before the repair is used, so that a packet it brings back
-    /// counts as one that was lost. (Not where packets overtake each other.)
-    pub(super) fn note_sent_up_to(&mut self, now_us: u64, win_end: u32, sent_ts_us: u32) {
-        if !self.asks_at_frame_end()
-            || !seq_lt(self.rcv_highest, win_end)
-            || self.observed_reorder_us > 0
-        {
-            return;
-        }
-        let first = self.rcv_highest.wrapping_add(1);
-        let count = win_end.wrapping_sub(self.rcv_highest);
-        let ahead = win_end.wrapping_sub(self.rcv_start) as usize;
-        if count > crate::fec::MAX_WINDOW as u32 || ahead >= self.ring_slots / 2 {
-            return;
-        }
-        // Of the same frame as the newest packet: due with it.
-        let same_frame = !seq_lt(self.expected_tail_seq, win_end);
-        let ts = if same_frame {
-            self.newest_ts_us()
-        } else {
-            sent_ts_us
-        };
-        self.record_loss_gap(now_us, first, count, ts);
-        self.rcv_highest = win_end;
-        self.sent_up_to = Some((win_end, ts));
-        if !seq_lt(win_end, self.expected_tail_seq) {
-            self.tail_armed = false;
-            self.tail_deadline_us = u64::MAX;
-        }
-    }
-
-    /// The timestamp of the newest packet: `rcv_highest`. If only a repair has
-    /// told of it, its slot is empty or holds a much older packet.
-    pub(super) fn newest_ts_us(&self) -> u32 {
-        match self.sent_up_to {
-            Some((seq, ts)) if seq == self.rcv_highest => ts,
-            // Its slot is never one given back.
-            _ => self
-                .rcv
-                .slot(self.rcv_highest)
-                .map_or(0, |s| s.timestamp_us()),
-        }
-    }
-
     /// The last packet of a frame of several, or a repair that covers the
     /// packets up to `end`, has been taken in. If they end the frame, only its
     /// (other) repairs are still to come: what is missing is asked for once
@@ -230,8 +201,7 @@ impl Session {
         if !self.asks_at_frame_end() {
             return;
         }
-        let again = self.frame_repair_end == end;
-        if again {
+        if self.frame_repair_end == end {
             let gap = now_us
                 .saturating_sub(self.frame_repair_us)
                 .min(QUIET_MAX_US);
@@ -239,16 +209,19 @@ impl Session {
         }
         self.frame_repair_end = end;
         self.frame_repair_us = now_us;
-        if self.has_holes() && !seq_lt(end, self.expected_tail_seq) {
-            let quiet = (2 * self.frame_repair_gap_us + QUIET_MIN_US / 2)
-                .clamp(QUIET_MIN_US, QUIET_MAX_US)
-                .max(self.reorder_wait_us());
-            // A frame of one packet has one repair or none: nothing to wait
-            // for that would come soon.
-            let later = if again { FRAME_WAIT_US } else { 0 };
-            if self.holes.first_naks_at(now_us + quiet, later) {
-                self.holes_due_dirty = true;
-            }
+        if seq_lt(end, self.expected_tail_seq) {
+            return;
+        }
+        let quiet = (2 * self.frame_repair_gap_us + QUIET_MIN_US / 2)
+            .clamp(QUIET_MIN_US, QUIET_MAX_US)
+            .max(self.reorder_wait_us());
+        if self.tail_armed {
+            // What ends the frame was sent and did not come: it is given up
+            // for lost when the repairs stop, not after `TAIL_GRACE_US`.
+            self.tail_deadline_us = now_us + quiet;
+        }
+        if self.has_holes() && self.holes.first_naks_at(now_us + quiet, FRAME_WAIT_US) {
+            self.holes_due_dirty = true;
         }
     }
 

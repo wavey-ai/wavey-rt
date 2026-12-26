@@ -17,11 +17,16 @@ use RepairTiming::{FrameEnd, Spread};
 const PAYLOAD: usize = 1_000;
 
 fn session(repair_timing: RepairTiming) -> Session {
+    session_for(DeliveryMode::Immediate, 200_000, repair_timing)
+}
+
+fn session_for(mode: DeliveryMode, latency_us: u64, repair_timing: RepairTiming) -> Session {
     let mut s = Session::new(SessionConfig {
         max_bw_bps: 0,
         fec_window: 48,
         repair_timing,
-        ..SessionConfig::mesh_video(200_000)
+        delivery_mode: mode,
+        ..SessionConfig::mesh_video(latency_us)
     });
     s.seed_rtt_us(90_000);
     s
@@ -93,10 +98,11 @@ fn asked(rx: &mut Session, mut now: u64, until: u64) -> Vec<(u64, (u32, u32))> {
 fn pair(timing: RepairTiming, packets: usize) -> (Session, Session) {
     let (mut tx, mut rx) = (session(timing), session(timing));
     report_loss(&mut tx, 100_000);
+    // (Not at 0, which the receiver takes for "no repair yet".)
     for mut d in frame(&mut tx, 0, 0, packets) {
-        assert!(rx.on_datagram(0, &mut d));
+        assert!(rx.on_datagram(8_333, &mut d));
     }
-    while rx.recv_packet_with(0, |_, _| ()).is_some() {}
+    while rx.recv_packet_with(8_333, |_, _| ()).is_some() {}
     (tx, rx)
 }
 
@@ -120,6 +126,7 @@ fn the_repairs_leave_behind_the_frame_and_are_as_many() {
     {
         let packets = (PAYLOAD * bytes).div_ceil(1_316);
         let mut count = [0; 2];
+        let mut nearest = usize::MAX;
         for (timing, n) in [Spread, FrameEnd].into_iter().zip(&mut count) {
             let mut tx = session(timing);
             report_loss(&mut tx, loss_ppm);
@@ -140,6 +147,9 @@ fn the_repairs_leave_behind_the_frame_and_are_as_many() {
                     assert!(out[sources..].iter().all(|d| is_repair(d)));
                 } else if timing == FrameEnd {
                     let last = out.iter().rposition(|d| !is_repair(d)).unwrap();
+                    if let Some(at) = out[..last].iter().rposition(|d| is_repair(d)) {
+                        nearest = nearest.min(last - at);
+                    }
                     assert!(out[last + 1 - held..=last].iter().all(|d| !is_repair(d)));
                     // (Two close the frame, and what is held: 24 x 28.8%.)
                     let behind = out.len() - 1 - last;
@@ -153,6 +163,11 @@ fn the_repairs_leave_behind_the_frame_and_are_as_many() {
                     assert_eq!(end, (id + 1) * packets as u32);
                 }
             }
+        }
+        // Not more of a long frame is without repairs than that.
+        let held = if loss_ppm == 100_000 { 24 } else { 12 };
+        if packets > 48 {
+            assert!((held..2 * held).contains(&nearest), "{packets}: {nearest}");
         }
         let [spread, frame_end] = count;
         assert!(frame_end <= spread + 1, "{packets} packets: {count:?}");
@@ -230,21 +245,189 @@ fn the_receiver_asks_once_the_repairs_have_stopped_coming() {
     }
 }
 
+/// A relay sends on what it has of a frame. What the frames that never end
+/// would have called for is not sent behind the next whole one.
 #[test]
-fn a_repair_alone_tells_of_a_frame_that_is_lost() {
+fn frames_without_an_end_save_up_no_repairs() {
+    let payload = [7; PAYLOAD];
+    for (loss_ppm, unfinished) in [
+        (100_000, 1),
+        (100_000, 10),
+        (100_000, 1_100),
+        (300_000, 400),
+    ] {
+        let mut most = [0; 2];
+        for (timing, most) in [Spread, FrameEnd].into_iter().zip(&mut most) {
+            let mut tx = session(timing);
+            report_loss(&mut tx, loss_ppm);
+            for id in 0..unfinished + 6 {
+                let now = 41_667 * u64::from(id);
+                for i in 0..if id < unfinished { 15 } else { 16 } {
+                    tx.send_unit(now, id, i, 16, Priority::Ref, &payload)
+                        .unwrap();
+                }
+                let repairs = sent(&mut tx, now).iter().filter(|d| is_repair(d)).count();
+                if id >= unfinished {
+                    *most = repairs.max(*most);
+                }
+            }
+        }
+        assert!(
+            most[1] <= most[0] + 1,
+            "{loss_ppm}, {unfinished} unfinished: {most:?} repairs"
+        );
+    }
+}
+
+/// With playout-time delivery only frames of up to two thirds of the window
+/// keep their repairs for the end, and the receiver asks when it always did.
+#[test]
+fn playout_time_delivery_waits_for_the_end_of_short_frames_only() {
+    let kinds = |timing, packets| {
+        let mut tx = session_for(DeliveryMode::Tsbpd, 80_000, timing);
+        report_loss(&mut tx, 100_000);
+        (0..20)
+            .flat_map(|id| {
+                let now = 41_667 * u64::from(id);
+                tx.send_frame(
+                    now,
+                    id,
+                    Priority::Ref,
+                    &vec![1u8; 1_316 * usize::from(packets)],
+                );
+                sent(&mut tx, now)
+            })
+            .map(|d| is_repair(&d))
+            .collect::<Vec<_>>()
+    };
+    for packets in [2u16, 16, 32, 33, 40, 48, 60, 150] {
+        let (spread, frame_end) = (kinds(Spread, packets), kinds(FrameEnd, packets));
+        let split = |k: &[bool]| k.windows(2).filter(|w| w[0] && !w[1]).count();
+        if packets <= 32 {
+            // The one change from repairs to packets is that between frames.
+            assert_eq!(split(&frame_end), 19, "{packets}");
+        } else {
+            assert_eq!(spread, frame_end, "{packets}");
+        }
+    }
+
+    let mut tx = session(Spread);
+    report_loss(&mut tx, 100_000);
+    let mut rx = [Spread, FrameEnd].map(|t| session_for(DeliveryMode::Tsbpd, 300_000, t));
+    let mut requests = [Vec::new(), Vec::new()];
+    for id in 0..20 {
+        let now = 41_667 * u64::from(id) + 45_000;
+        for (i, d) in frame(&mut tx, now - 45_000, id, 16).iter().enumerate() {
+            if ![3, 4, 5, 6, 7, 12, 13, 14, 15, 16].contains(&i) || id % 3 == 0 {
+                for rx in &mut rx {
+                    assert!(rx.on_datagram(now, &mut d.clone()));
+                }
+            }
+        }
+        for (rx, requests) in rx.iter_mut().zip(&mut requests) {
+            requests.extend(asked(rx, now, now + 41_000));
+        }
+    }
+    assert!(requests[0].len() > 20);
+    assert_eq!(requests[0], requests[1]);
+}
+
+/// Gives `rx` the frame `out`, of which the packets `lost` (from 0) and all but
+/// `repairs` of the repairs are lost, and returns when it first asked for each
+/// of them, after `now`.
+fn asked_after(
+    rx: &mut Session,
+    out: Vec<Vec<u8>>,
+    now: u64,
+    lost: &[u32],
+    repairs: usize,
+) -> Vec<u64> {
+    let first = CommonHeader::decode(&out[0]).unwrap().seq;
+    let mut taken = 0;
+    for mut d in out {
+        let seq = CommonHeader::decode(&d).unwrap().seq;
+        let gone = if is_repair(&d) {
+            taken += 1;
+            taken > repairs
+        } else {
+            lost.contains(&(seq - first))
+        };
+        if !gone {
+            assert!(rx.on_datagram(now, &mut d));
+        }
+    }
+    let asked = asked(rx, now, now + 35_000);
+    lost.iter()
+        .map(|l| {
+            let (at, _) = asked
+                .iter()
+                .find(|(_, r)| (r.0..=r.1).contains(&(first + l)))
+                .unwrap_or_else(|| panic!("{l} not asked for: {asked:?}"));
+            at - now
+        })
+        .collect()
+}
+
+#[test]
+fn a_lost_end_is_asked_for_when_the_repairs_stop_or_do_not_come() {
+    // Lost with what is before it: one repair cannot mend both.
+    for (repairs, after) in [(1, 1_000), (0, 4_000)] {
+        let (mut tx, mut rx) = pair(FrameEnd, 16);
+        let out = frame(&mut tx, 41_667, 1, 16);
+        let got = asked_after(&mut rx, out, 50_000, &[5, 11, 12], repairs);
+        assert_eq!(got, [after; 3], "{repairs} repairs");
+    }
+}
+
+#[test]
+fn packets_that_overtake_each_other_are_waited_for() {
+    let after = [Spread, FrameEnd].map(|timing| {
+        let (mut tx, mut rx) = pair(timing, 16);
+        // One packet of a frame comes 4 ms after those behind it.
+        let mut out = frame(&mut tx, 41_667, 1, 16);
+        out.retain(|d| !is_repair(d));
+        let mut late = out.remove(3);
+        for mut d in out {
+            assert!(rx.on_datagram(50_000, &mut d));
+        }
+        assert!(rx.on_datagram(54_000, &mut late));
+        while rx.recv_packet_with(54_000, |_, _| ()).is_some() {}
+        let out = frame(&mut tx, 83_333, 2, 16);
+        asked_after(&mut rx, out, 92_000, &[5, 11, 12], 1)
+    });
+    assert!(after[1].iter().all(|t| *t >= 5_000), "{after:?}");
+    // The end of a frame may still be on its way, as ever.
+    assert_eq!(after[0][1..], after[1][1..]);
+}
+
+/// The repairs of a frame come at its end, but a sender may take long over it.
+#[test]
+fn a_packet_missing_early_in_a_slow_frame_is_asked_for_before_the_end() {
+    const SPACING: u64 = 1_500;
     let (mut tx, mut rx) = pair(FrameEnd, 16);
-    let mut repair = frame(&mut tx, 41_667, 1, 16).pop().unwrap();
-    assert!(is_repair(&repair));
-    assert!(rx.on_datagram(50_000, &mut repair));
-    let asked = asked(&mut rx, 50_000, 60_000);
-    assert_eq!(asked[0], (51_000, (13, 25)));
+    let payload = [7; PAYLOAD];
+    let mut first_asked = None;
+    for i in 0..40 {
+        let now = 50_000 + SPACING * u64::from(i);
+        tx.send_unit(now, 1, i, 40, Priority::Ref, &payload)
+            .unwrap();
+        for mut d in sent(&mut tx, now) {
+            if i != 2 {
+                assert!(rx.on_datagram(now, &mut d));
+            }
+        }
+        let naks = asked(&mut rx, now, now + SPACING);
+        first_asked = first_asked.or(naks.first().map(|n| n.0));
+    }
+    // It was missed when the packet behind it came.
+    assert_eq!(first_asked, Some(50_000 + 3 * SPACING + 25_000));
 }
 
 /// A repair from the middle of a frame (of a sender that spreads them) covers
 /// a lost packet, and everything behind it is lost too: the end of the frame
 /// is as urgent as the rest of it, not given up.
 #[test]
-fn the_end_behind_a_lost_packet_a_repair_told_of_is_asked_for() {
+fn the_end_behind_a_lost_packet_a_repair_covers_is_asked_for() {
     // Far from 0, which no timestamp must be taken for.
     const START: u64 = 10_000_000;
     let mut asked_for_end = 0;
@@ -313,6 +496,38 @@ fn slow_repairs_are_waited_for() {
         assert!(!rx.has_buffered_media());
     }
     assert_eq!(requests, 0);
+
+    // More is missing than the repairs can mend: it asks behind the last one.
+    let at = 20 * 60_000 + 10_000;
+    let mut naks = Vec::new();
+    let mut last = 0;
+    for (i, mut d) in frame(&mut tx, at, 20, 16).into_iter().enumerate() {
+        last = at + i as u64 * 1_500;
+        naks.extend(asked(&mut rx, last - 1_500, last));
+        if is_repair(&d) || ![1, 3, 5, 7, 9, 12].contains(&i) {
+            assert!(rx.on_datagram(last, &mut d));
+        }
+    }
+    assert!(naks.is_empty(), "{naks:?}");
+    let first = asked(&mut rx, last, at + 58_000)[0].0;
+    assert_eq!(first, last + 3_500);
+    for mut d in frame(&mut tx, at + 48_000, 21, 16) {
+        assert!(rx.on_datagram(at + 50_000, &mut d));
+    }
+
+    // The link is fast again: so is the request, some frames later.
+    for id in 22..40 {
+        let now = u64::from(id) * 60_000 + 10_000;
+        for (i, mut d) in frame(&mut tx, now - 10_000, id, 16).into_iter().enumerate() {
+            if ![2, 7, 12].contains(&i) {
+                assert!(rx.on_datagram(now, &mut d));
+            }
+        }
+        while rx.recv_packet_with(now, |_, _| ()).is_some() {}
+    }
+    let out = frame(&mut tx, 40 * 60_000, 40, 16);
+    let got = asked_after(&mut rx, out, 40 * 60_000 + 10_000, &[5, 11, 12], 2);
+    assert_eq!(got, [1_000; 3]);
 }
 
 fn total(timing: [RepairTiming; 2], rtt_ms: u64, burst_len: f64) -> [u64; 4] {
