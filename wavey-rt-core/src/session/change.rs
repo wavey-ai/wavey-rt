@@ -110,8 +110,8 @@ const MAX_WAIT_US: u64 = 32_000_000;
 /// If more than two thirds of a frame are missing, a queue that passed the rest
 /// passes them in three rounds at best. The last one arrives this many halves
 /// of a round trip after the request, and a little later (µs).
-const THREE_ROUNDS: u32 = 5;
-const ROUNDS_MARGIN_US: u32 = 5_000;
+const THREE_ROUNDS: i64 = 5;
+const ROUNDS_MARGIN_US: i64 = 5_000;
 
 /// So many repeats may well queue behind each other.
 const MANY_REPEATS: u32 = 8;
@@ -404,7 +404,7 @@ impl Session {
     /// requests of video, in an attempt for packets sent since it began.
     #[cold]
     pub(super) fn count_asked(&mut self, named: &[(u32, Priority, bool, i64)]) {
-        let three = i64::from(self.rtt.srtt_us() / 2 * THREE_ROUNDS + ROUNDS_MARGIN_US);
+        let three = i64::from(self.rtt.srtt_us()) * THREE_ROUNDS / 2 + ROUNDS_MARGIN_US;
         // With `Spread` attempts are rare over such a queue, and it is not
         // clear that this is better there: see the protocol notes, section 3.
         let at_frame_end = self.repairs_at_frame_end();
