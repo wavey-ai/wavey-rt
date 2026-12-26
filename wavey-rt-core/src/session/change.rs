@@ -897,28 +897,30 @@ mod tests {
     }
 
     /// One packet that comes late does not change the round trip, two in a row
-    /// do. Of packets that no probe has repeated every sample counts.
+    /// do. Of packets that no probe has repeated every sample counts, also while
+    /// one that a probe has repeated waits for its report.
     #[test]
     fn one_late_packet_is_no_longer_round_trip() {
+        // How many packets, from the first one on, a probe has repeated.
         for (probed, samples_ms, learnt) in [
-            (true, [160, 20, 160, 20], false),
-            (true, [20, 160, 160, 160], true),
-            (false, [20, 20, 20, 160], true),
+            (4, [160, 20, 160, 20], false),
+            (4, [20, 160, 160, 160], true),
+            (0, [20, 20, 20, 160], true),
+            (1, [20, 20, 20, 160], true),
         ] {
             let mut s = Session::new(SessionConfig::mesh_video(400_000));
             s.seed_rtt_us(20_000);
             for (q, ms) in samples_ms.into_iter().enumerate() {
                 let at = 1_000 + q as u64 * 500_000;
                 sent_repairs(&mut s, at, Priority::Ref, 100);
-                if probed {
+                if q < probed {
                     let slot = s.snd.get_mut(q).unwrap();
                     let first = *slot;
                     slot.mark_rexmitted();
                     s.note_probe(first);
                 }
-                // The next packet is on its way, so that this one stays noted.
+                // Nothing is acknowledged, so that what is noted stays so.
                 let f = Feedback {
-                    ack_seq: q as u32,
                     echo_ts_us: q as u32,
                     ..NO_REPORT
                 };

@@ -51,6 +51,47 @@ fn a_longer_round_trip_is_learnt() {
     }
 }
 
+/// A link that loses nothing and keeps the order, but holds each packet up a
+/// little, or is slow: the rest of a frame comes some ms after the receiver has
+/// asked for it, once or twice. It waits longer then, and next to nothing is
+/// sent twice. (With a first request that did not wait where the ends of frames
+/// had only been slow it was 4 to 10 % of the packets, for ever.)
+#[test]
+fn a_frame_that_comes_slowly_is_not_asked_for() {
+    for feedback in MODES {
+        for (bytes, jitter_us, mbps) in [
+            (9_000, 8_000, 0.0),
+            (9_000, 15_000, 0.0),
+            (20_833, 8_000, 0.0),
+            (20_833, 15_000, 0.0),
+            (3_400, 0, 0.93),
+        ] {
+            let (mut media, mut extra) = (0, 0);
+            for seed in 0..4 {
+                let cfg = SessionConfig {
+                    feedback,
+                    ..SessionConfig::mesh_video(200_000)
+                };
+                let c =
+                    LinkCase::new(cfg, S / 24, bytes, 20 * 24).then(0, 20_000, mbps, 0.0);
+                let r = run(&LinkCase {
+                    queue_bytes: 64_000,
+                    jitter_us,
+                    seed,
+                    seed_rtt_us: 20_000,
+                    ..c
+                });
+                let (m, e) = r.sent(2 * S, 20 * S);
+                (media, extra) = (media + m, extra + e);
+                assert_eq!(r.delays(0, 20 * S).1, 0, "seed {seed}: frames lost");
+            }
+            let id = format!("{feedback:?}, {bytes} bytes, {jitter_us} us, {mbps} Mbit/s");
+            println!("{id}: {extra} for {media}");
+            assert!(extra * 200 <= media, "{id}: {extra} for {media} packets");
+        }
+    }
+}
+
 /// 4 Mbit/s with a keyframe every second, `key` times as long as the other
 /// frames, over 20 Mbit/s, of which 3 are left from 3 to 5 s.
 fn squeeze(
