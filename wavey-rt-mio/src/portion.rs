@@ -112,6 +112,14 @@ impl Engine {
     /// In an engine that waits in its caller's poll, 512 sessions: audio 19 and 1 of
     /// 40, thread time +2.6% (-0.1 to +5.4); sent back 29 and 13 of 40, +3.6% (1.3
     /// to 5.2).
+    ///
+    /// How often there is something to gain depends on what arrives. Reports come
+    /// together with time, and only if every session's packets keep their distance.
+    /// Another load on a ring, audio every 20 ms after 8 s of it, 24 pairs of runs:
+    /// with 1,024 sessions all 24 runs had such a p99 without it and 6 with it (4.0
+    /// ms earlier, 3.6 to 4.1; thread time +3.6%, -1.4 to +5.4), with 512 of them 3
+    /// and none, with 512 that send back 16 and none (0.75 ms, 0.40 to 0.86; -0.8%,
+    /// -6.1 to +3.3). Packets at random times: none without it, and no price.
     pub fn set_arrivals_among_reports(&mut self, on: Option<bool>) {
         self.portions = on;
         self.left &= self.among_reports();
