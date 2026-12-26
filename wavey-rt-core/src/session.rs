@@ -4050,6 +4050,9 @@ impl Session {
             return false;
         }
         self.stats.feedback_recv += 1;
+        // A rate is a million at most, whatever the peer writes: the sums made
+        // of it go by that.
+        let loss_ppm = fb.loss_ppm.min(1_000_000);
 
         // Karn-clean wire RTT measurement using the sender's exact wire
         // departure timestamp for the echoed non-retransmitted sequence!
@@ -4085,11 +4088,11 @@ impl Session {
         }
         if self.snd_doubt.watches() {
             self.snd_doubt
-                .note_report(echo_seq, self.peer_loss_ppm, fb.loss_ppm, &self.rtt);
+                .note_report(echo_seq, self.peer_loss_ppm, loss_ppm, &self.rtt);
         }
-        self.peer_loss_ppm = fb.loss_ppm;
+        self.peer_loss_ppm = loss_ppm;
         self.peer_burst_fp8 = fb.burst_fp8;
-        self.paths.update_loss(common.path_id, fb.loss_ppm);
+        self.paths.update_loss(common.path_id, loss_ppm);
 
         // Advance sender ring floor (`snd_first`) up to `fb.ack_seq`.
         // The floor stops at the first unsent sequence, so the acknowledged

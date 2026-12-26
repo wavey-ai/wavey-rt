@@ -14,8 +14,8 @@ use std::net::SocketAddr;
 use wavey_rt_core::fec::{encode_repair, MAX_SYMBOL_LEN};
 use wavey_rt_core::wire::{CommonHeader, PacketType, COMMON_HDR_LEN};
 use wavey_rt_core::{
-    Arrival, DeliveredPacket, DeliveryMode, FecMode, Priority, Session, SessionConfig,
-    SessionCrypto, SessionLimits, SourceMeta,
+    Arrival, DeliveredPacket, DeliveryMode, FecMode, Priority, RepairTiming, Session,
+    SessionConfig, SessionCrypto, SessionLimits, SourceMeta,
 };
 
 #[global_allocator]
@@ -285,6 +285,43 @@ fn a_replayed_feedback_changes_nothing() {
 }
 
 // ----- Feedback -----
+
+/// A loss rate is a million at most. A greater one is taken for that, in every
+/// way of sending repairs.
+#[test]
+fn an_impossible_loss_rate_is_no_more_than_all() {
+    let run = |loss_ppm: u32, repair_timing, delivery_mode| {
+        let (mut tx, k) = session(SessionConfig {
+            repair_timing,
+            delivery_mode,
+            ..SessionConfig::default()
+        });
+        let mut out = Vec::new();
+        for f in 0..200u32 {
+            let t = 1_000 + u64::from(f) * 10_000;
+            tx.send_frame(t, f, Priority::Ref, &[1; 20_000]).unwrap();
+            tx.on_timer(t);
+            out.push(sent(&mut tx, t).len());
+            let h = w::header(PacketType::Feedback, 0, 1, f, 0);
+            let fb = Fb {
+                ack: tx.stats().pkts_sent as u32,
+                loss_ppm,
+                ..Fb::default()
+            };
+            assert!(tx.on_datagram(t + 2_000, &mut w::feedback(h, &fb, Some(&k))));
+        }
+        (out, tx.stats().repairs_proactive_sent)
+    };
+    for timing in [RepairTiming::Spread, RepairTiming::FrameEnd] {
+        for mode in [DeliveryMode::Tsbpd, DeliveryMode::Immediate] {
+            let all = run(1_000_000, timing, mode);
+            assert!(all.1 > 100, "{timing:?}, {mode:?}: {} repairs", all.1);
+            for loss in [1_000_001, 1 << 30, u32::MAX] {
+                assert!(run(loss, timing, mode) == all, "{timing:?}, {mode:?}, {loss}");
+            }
+        }
+    }
+}
 
 /// A Feedback gets a packet as often as it names it, but twice at most: an
 /// honest one can carry a NAK and the copy of an earlier one, no receiver
