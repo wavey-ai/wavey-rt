@@ -8,6 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
+use wavey_rt_core::session::mapped_chunks;
 use wavey_rt_core::{DeliveryMode, Priority, SessionConfig, SharedPayload};
 use wavey_rt_mio::{Engine, EngineConfig, IoBackend};
 
@@ -108,7 +109,11 @@ impl Pair {
 
     fn pass(&mut self, ms: u64) {
         self.now += Duration::from_millis(ms);
+        let mapped = mapped_chunks();
         self.server(|s, now| s.service(now).unwrap());
+        // The other sessions wait for as long as it takes to give one back.
+        let gone = mapped.saturating_sub(mapped_chunks());
+        assert!(gone <= 4, "{gone} chunks given back in one pass");
         let now = self.now;
         self.viewers.call(move |v| {
             v.service(now).unwrap();
@@ -184,7 +189,9 @@ fn play(io: IoBackend, shared: bool) {
             }
             most = most.max(p.held);
         }
-        most
+        // (Copies do not come from the allocator where each has a mapping.)
+        let mapped = mapped_chunks() * 92 * 1024;
+        most + mapped as isize
     };
 
     // What the engine itself takes on first use.
@@ -206,6 +213,12 @@ fn play(io: IoBackend, shared: bool) {
     let most = per_session(stream(&mut p, &ids));
     quiet(&mut p);
     let after = per_session(p.held);
+    // The thread keeps some for its next senders, but not for ever.
+    assert!(mapped_chunks() <= 512, "{io:?}: {} copies of what was sent", mapped_chunks());
+    for _ in 0..150 {
+        p.pass(1_000);
+    }
+    assert_eq!(mapped_chunks(), 0, "{io:?}: copies of what was sent are still there");
     let received = (p.viewers.call(|_| HELD.get()) - of_viewers) as usize / SESSIONS;
     for &id in &ids {
         p.server(|s, _| s.remove_session(id));

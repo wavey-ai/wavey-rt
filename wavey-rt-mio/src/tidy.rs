@@ -8,8 +8,13 @@
 //! longer) while there is something to free. All that a send costs is a flag.
 //! When a round finds nothing left and nothing was sent since the last, it is
 //! the last, and the engine sleeps as long as if there were none of this.
+//!
+//! The thread keeps some of the large chunks for whoever sends next. After a round
+//! those go that nobody has needed for a minute; while there are any the engine
+//! looks once in five seconds.
 
 use crate::Engine;
+use wavey_rt_core::session::release_spare_chunks;
 
 /// Time for one round. A session that has rested for five seconds (the default
 /// of `SessionLimits::memory_hold_us`) is seen to within five more.
@@ -22,16 +27,24 @@ const STEP_US: u64 = 5_000;
 /// and the next one, which goes on there, follows soon.
 const MOST_BYTES: usize = 256 * 1024;
 const SOON_US: u64 = 2_000;
+/// A chunk that nobody has needed for so long is not kept for the next sender.
+const SPARE_US: u64 = 60_000_000;
+/// So many of them go in one step.
+const SPARE_AT_ONCE: usize = 3;
 
 pub(crate) struct Tidy {
     /// Something was sent since the last round began.
     pub sent: bool,
     /// When the next step is due; `u64::MAX` when there is nothing to do.
     pub at_us: u64,
-    /// The first slot of the next step.
+    /// Slots that this round has looked at.
     next: usize,
     /// This round has met a session that has something left.
     more: bool,
+    /// The next step is for the thread's spare chunks only.
+    spare: bool,
+    /// When to look next which of them nobody needed.
+    look_at_us: u64,
     /// Steps taken while a session waited for its turn.
     #[cfg(test)]
     ahead: u32,
@@ -44,9 +57,18 @@ impl Tidy {
             at_us: u64::MAX,
             next: 0,
             more: false,
+            spare: false,
+            look_at_us: 0,
             #[cfg(test)]
             ahead: 0,
         }
+    }
+}
+
+/// Nobody looks after them when the engine is gone.
+impl Drop for Tidy {
+    fn drop(&mut self) {
+        release_spare_chunks(false, usize::MAX);
     }
 }
 
@@ -76,15 +98,23 @@ impl Engine {
         if self.something_due(now_us) {
             self.tidy.ahead += 1;
         }
+        if self.tidy.spare {
+            return self.tidy_spare(now_us);
+        }
         if self.tidy.next == 0 {
             self.tidy.sent = false;
             self.tidy.more = false;
         }
         let mut freed = 0;
         for _ in 0..AT_ONCE {
-            let Some(e) = self.slots.get_mut(self.tidy.next) else {
+            // From the last to the first. Sessions that began to send one after
+            // the other took their memory in that order; what lies at the end of
+            // the allocator's heap goes first, so that it returns a little with
+            // each and not everything with the last.
+            let Some(slot) = self.slots.len().checked_sub(self.tidy.next + 1) else {
                 break;
             };
+            let e = &mut self.slots[slot];
             self.tidy.next += 1;
             let Some(s) = e.session.as_deref_mut().filter(|_| e.sends) else {
                 continue;
@@ -98,24 +128,42 @@ impl Engine {
                 break;
             }
         }
-        let steps = self.slots.len().div_ceil(AT_ONCE).max(1) as u64;
-        let wait = if freed >= MOST_BYTES {
-            SOON_US
-        } else {
-            (ROUND_US / steps).max(STEP_US)
-        };
+        let wait = if freed >= MOST_BYTES { SOON_US } else { self.tidy_wait_us() };
         self.tidy.at_us = now_us.saturating_add(wait);
         if self.tidy.next >= self.slots.len() {
             self.tidy.next = 0;
-            if !self.tidy.more && !self.tidy.sent {
-                self.tidy.at_us = u64::MAX;
-            }
+            self.tidy_spare(now_us);
         }
+    }
+
+    /// From one step of a round to the next.
+    fn tidy_wait_us(&self) -> u64 {
+        let steps = self.slots.len().div_ceil(AT_ONCE).max(1) as u64;
+        (ROUND_US / steps).max(STEP_US)
+    }
+
+    /// After a round: chunks that the thread kept and nobody needed.
+    fn tidy_spare(&mut self, now_us: u64) {
+        let look = now_us >= self.tidy.look_at_us;
+        if look {
+            self.tidy.look_at_us = now_us.saturating_add(SPARE_US);
+        }
+        let (to_go, kept) = release_spare_chunks(look, SPARE_AT_ONCE);
+        let again = self.tidy.more || self.tidy.sent;
+        self.tidy.spare = to_go > 0 || (kept > 0 && !again);
+        let wait = match (to_go, again) {
+            (1.., _) => SOON_US,
+            (0, true) => self.tidy_wait_us(),
+            (0, false) if kept > 0 => ROUND_US,
+            (0, false) => u64::MAX,
+        };
+        self.tidy.at_us = now_us.saturating_add(wait);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{release_spare_chunks, AT_ONCE};
     use crate::{Engine, EngineConfig, IoBackend};
     use std::net::UdpSocket;
     use std::time::{Duration, Instant};
@@ -143,6 +191,7 @@ mod tests {
                 let now = Instant::now();
                 // (The next step soon, not in five seconds.)
                 eng.tidy.at_us = eng.tidy.at_us.min(eng.now_us(now) + 20_000);
+                eng.tidy.look_at_us = 0;
                 let next = eng.next_timeout(now).unwrap();
                 assert!(next <= Duration::from_micros(20_000), "{io:?}: {next:?}");
                 eng.turn(now, Some(now + Duration::from_millis(50))).unwrap();
@@ -185,6 +234,41 @@ mod tests {
         }
     }
 
+    /// A few sessions a step, the last first.
+    #[test]
+    fn a_round_goes_from_the_last_session_to_the_first() {
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = sink.local_addr().unwrap();
+        let mut eng = Engine::open("127.0.0.1:0".parse().unwrap(), &EngineConfig::default()).unwrap();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut cfg = SessionConfig::default();
+        cfg.limits.memory_hold_us = 1_000;
+        for _ in 0..3 * AT_ONCE {
+            let id = eng.add_session(to, cfg.clone(), None);
+            eng.send_frame(at(0), id, 1, Priority::Ref, &[1; 160]).unwrap();
+        }
+        // (Asked at time 0 it only says whether there is something.)
+        let has = |s: &mut crate::SlotEntry| s.session.as_mut().unwrap().release_send_memory(0).1;
+        let first_at_rest = |eng: &mut Engine| {
+            let n = eng.slots.iter_mut().map(has).take_while(|&h| h).count();
+            assert!(!eng.slots[n..].iter_mut().any(has));
+            n
+        };
+        let (mut ms, mut seen) = (0, vec![3 * AT_ONCE]);
+        while seen.last() != Some(&0) {
+            assert!(ms < 60_000, "{seen:?}");
+            ms += 10;
+            eng.service(at(ms)).unwrap();
+            let n = first_at_rest(&mut eng);
+            if seen.last() != Some(&n) {
+                seen.push(n);
+            }
+        }
+        // (Each had a chunk of 92 KiB, and three are the most for a step.)
+        assert!(seen.windows(2).all(|w| w[0] - w[1] == 3), "{seen:?}");
+    }
+
     /// The rounds begin with a send, go on while a session holds something, and
     /// end; the engine then sleeps as if there were none.
     #[test]
@@ -207,7 +291,8 @@ mod tests {
             }
             // Nobody answers: the packets are given up by their age first.
             let mut steps = 0;
-            let ends = ms + 30_000;
+            // (Two minutes later the thread has given up its spare chunks too.)
+            let ends = ms + 160_000;
             while ms < ends {
                 let before = eng.tidy.at_us;
                 eng.service(at(ms)).unwrap();
@@ -218,8 +303,9 @@ mod tests {
                 }
                 ms += 10;
             }
-            assert_eq!(eng.tidy.at_us, u64::MAX, "still at it after 30 s");
-            assert!((4..=20).contains(&steps), "{steps} steps");
+            assert_eq!(eng.tidy.at_us, u64::MAX, "still at it after 160 s");
+            assert!((4..=20 + 160 / 5 + 40).contains(&steps), "{steps} steps");
+            assert_eq!(release_spare_chunks(false, 0), (0, 0));
             assert_eq!(eng.next_timeout(at(ms)), None);
         }
     }

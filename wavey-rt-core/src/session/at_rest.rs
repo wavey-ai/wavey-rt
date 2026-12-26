@@ -20,7 +20,7 @@ impl SndRing {
     /// bytes they had.
     fn free_chunks(&mut self, most: usize) -> usize {
         let free = self.data_pool.len().min(most).min(CHUNKS_AT_ONCE);
-        self.data_pool.truncate(self.data_pool.len() - free);
+        self.data_pool.drain(self.data_pool.len() - free..).for_each(Chunk::park);
         free * CHUNK_BYTES
     }
 
@@ -47,7 +47,9 @@ impl Session {
     ///
     /// For a loop that looks at its sessions every few seconds, as the engine of
     /// `wavey-rt-mio` does. It changes nothing that the peer can observe, and
-    /// without it only the memory stays. A call frees four chunks at most.
+    /// without it only the memory stays. A call frees four chunks at most. On
+    /// 64-bit Linux the thread keeps some of them for its next senders, until
+    /// [`release_spare_chunks`](super::release_spare_chunks).
     pub fn release_send_memory(&mut self, now_us: u64) -> (usize, bool) {
         let hold = self.memory_hold_us();
         if !self.tx_used || self.tx_kept || hold == u64::MAX {
@@ -95,8 +97,8 @@ impl Session {
     }
 
     /// The same for the room for loss recovery and reports, when nothing has
-    /// arrived for the hold time; `init_rcv` takes it again. The last packets
-    /// stay: the application may not have read them.
+    /// arrived for the hold time; the next loss takes it again (`set_lossy`).
+    /// The last packets stay: the application may not have read them.
     pub(super) fn release_receive_scratch(&mut self) {
         if self.rx_kept
             || !(self.holes.is_empty()
@@ -401,6 +403,49 @@ mod tests {
         assert_eq!(l.ends[0].release_send_memory(u64::MAX), (0, false));
         assert!(l.ends[0].tx_used && l.ends[0].snd.data_pool.len() == 4);
         assert!(l.ends[1].rcv.ready && l.ends[1].ctrl_spare.len() == 8);
+    }
+
+    /// The end of a broadcast: the streams of many sessions of one thread stop
+    /// at the same instant. Their memory is freed a few sessions at a time.
+    #[test]
+    fn streams_that_stop_together_do_not_free_together() {
+        const N: u32 = 2_000;
+        let cfg = |conn_id| SessionConfig {
+            peer_conn_id: conn_id,
+            local_conn_id: conn_id,
+            ..SessionConfig::default()
+        };
+        let (mut now, mut buf) = (1_000_000, [0u8; MAX_DATAGRAM_LEN]);
+        let mut viewers: Vec<Session> = (0..N)
+            .map(|i| {
+                let mut from = Session::new(cfg(0x4000_0000 + i));
+                let mut s = Session::new(cfg(0x4000_0000 + i));
+                from.send_frame(now, 1, Priority::Ref, &[1; 160]).unwrap();
+                let (_, n) = from.poll_transmit(now, &mut buf).unwrap();
+                assert!(s.on_datagram(now, &mut buf[..n]));
+                while s.recv_packet_with(now, |_, _| ()).is_some() {}
+                s
+            })
+            .collect();
+        let hold = viewers[0].memory_hold_us();
+        let ends = now + 4 * hold;
+        let (mut looks, mut freed) = (0, 0);
+        while now <= ends {
+            let (mut at_once, mut freed_at_once) = (0, 0);
+            for s in &mut viewers {
+                at_once += u32::from(s.rcv_trim_at_us <= now);
+                let was = s.rcv.ready;
+                s.on_timer(now);
+                while s.poll_transmit(now, &mut buf).is_some() {}
+                freed_at_once += u32::from(was && !s.rcv.ready);
+            }
+            looks = looks.max(at_once);
+            freed = freed.max(freed_at_once);
+            now += 1_000;
+        }
+        assert!(viewers.iter().all(|s| !s.rcv.ready && s.rcv_trim_at_us == u64::MAX));
+        // (2,000 in the quarter of five seconds are 6.6 every four milliseconds.)
+        assert!(looks <= 16 && freed <= 16, "{looks} look at once, {freed} free their memory");
     }
 
     /// A stream that goes on keeps what it needs, and gives back what a burst

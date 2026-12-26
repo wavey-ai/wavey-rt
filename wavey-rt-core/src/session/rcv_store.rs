@@ -343,8 +343,8 @@ pub(super) struct RcvStore {
     far: Vec<Option<Box<Block>>>,
     /// Blocks in the whole ring; 0 until `init`.
     ring_blocks: u32,
-    /// The store is set up, and the session has its room for loss recovery and
-    /// reports, which it gives back when the stream rests.
+    /// The session has its room for loss recovery and reports, which it gives
+    /// back when the stream rests.
     pub ready: bool,
 }
 

@@ -594,7 +594,7 @@ struct SndChunk {
     slots: Option<Box<SlotBlock>>,
     /// Private payload bytes (`SLOT_STRIDE` per slot); absent while every
     /// occupied slot of the span references a shared buffer.
-    data: Option<Box<DataChunk>>,
+    data: Option<Chunk>,
 }
 
 /// The sender's slot ring, chunked so memory follows the live window.
@@ -613,7 +613,7 @@ struct SndRing {
     // Boxed on purpose: blocks move between the table and the pool by pointer.
     #[allow(clippy::vec_box)]
     block_pool: Vec<Box<SlotBlock>>,
-    data_pool: Vec<Box<DataChunk>>,
+    data_pool: Vec<Chunk>,
     /// The fewest of each parked at once since `release_send_memory` last
     /// looked at that, and when it does next: so many were not needed.
     block_least: u32,
@@ -656,16 +656,6 @@ impl SndRing {
 
     #[cold]
     #[inline(never)]
-    fn new_data_chunk() -> Box<DataChunk> {
-        // Zeroed heap allocation (never built on the stack).
-        match vec![0u8; CHUNK_BYTES].into_boxed_slice().try_into() {
-            Ok(chunk) => chunk,
-            Err(_) => unreachable!("chunk length is CHUNK_BYTES"),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
     fn new_block() -> Box<SlotBlock> {
         Box::new([SndSlot::EMPTY; CHUNK_SLOTS])
     }
@@ -679,7 +669,7 @@ impl SndRing {
         self.data_pool
             .reserve(spans.min(SND_DATA_POOL_MAX).saturating_sub(self.data_pool.len()));
         while self.data_pool.len() < max_chunks.min(spans) {
-            self.data_pool.push(Self::new_data_chunk());
+            self.data_pool.push(Chunk::new());
         }
         self.block_pool
             .reserve(SND_BLOCK_POOL_MAX.saturating_sub(self.block_pool.len()));
@@ -735,13 +725,9 @@ impl SndRing {
         }
     }
 
-    /// A parked box of `pool`, or a new one.
+    /// One parked in `pool`, or a new one.
     #[inline]
-    fn take<T: ?Sized>(
-        pool: &mut Vec<Box<T>>,
-        least: &mut u32,
-        new: impl FnOnce() -> Box<T>,
-    ) -> Box<T> {
+    fn take<T>(pool: &mut Vec<T>, least: &mut u32, new: impl FnOnce() -> T) -> T {
         let parked = pool.pop();
         *least = (*least).min(pool.len() as u32);
         parked.unwrap_or_else(new)
@@ -757,7 +743,7 @@ impl SndRing {
         let chunk = &mut self.chunks[ci];
         let data = chunk
             .data
-            .get_or_insert_with(|| Self::take(chunks, data_least, Self::new_data_chunk));
+            .get_or_insert_with(|| Self::take(chunks, data_least, Chunk::new));
         let off = si * SLOT_STRIDE;
         data[off..off + payload.len()].copy_from_slice(payload);
         let block = chunk
@@ -1004,6 +990,11 @@ mod report;
 pub use report::FeedbackMode;
 use report::Reported;
 mod at_rest;
+mod chunk;
+use chunk::Chunk;
+#[doc(hidden)]
+pub use chunk::mapped_chunks;
+pub use chunk::release_spare_chunks;
 mod frame_end;
 use frame_end::HEAVY_LOSS_PPM;
 pub use frame_end::RepairTiming;
@@ -1505,6 +1496,7 @@ impl Session {
     #[cold]
     #[inline(never)]
     fn reserve_rcv_scratch(&mut self) {
+        self.rcv.ready = true;
         self.warm_up();
         self.fec_dec.warm_up();
         // Room for 64 simultaneous holes, so the hole table does not grow
@@ -1530,23 +1522,22 @@ impl Session {
 
     #[inline(always)]
     fn ensure_rcv_init(&mut self) {
-        if !self.rcv.ready {
+        if !self.rcv.is_init() {
             self.init_rcv();
         }
     }
 
     /// First media datagram (or `prealloc_rx`): the receive store's block
     /// table, and the loss-recovery scratch now rather than at the first loss.
-    /// The first after a long rest: only the latter, which had been given back.
+    /// (After a long rest the table is still there, and the scratch comes back
+    /// with the first loss, in `set_lossy`: when a broadcast goes on, the first
+    /// packets of thousands of sessions wait for one another.)
     #[cold]
     #[inline(never)]
     fn init_rcv(&mut self) {
         self.reserve_rcv_scratch();
-        self.rcv.ready = true;
-        if !self.rcv.is_init() {
-            self.rcv.init(self.ring_slots);
-            self.rcv.start_at(self.rcv_floor());
-        }
+        self.rcv.init(self.ring_slots);
+        self.rcv.start_at(self.rcv_floor());
     }
 
     /// Packets below this sequence are out of use: neither buffered nor kept
@@ -1568,6 +1559,9 @@ impl Session {
     #[inline]
     fn set_lossy(&mut self) {
         self.lossy = true;
+        if !self.rcv.ready {
+            self.reserve_rcv_scratch();
+        }
     }
 
     /// Clears `lossy` once nothing of the loss-recovery state is in use.
@@ -3122,8 +3116,7 @@ impl Session {
             }
         }
         // Only an authenticated packet creates the receive ring (the direct
-        // path above needs `rcv_init`, so it never runs before this; after a
-        // rest it may, since the ring stays).
+        // path above needs `rcv_init`, so it never runs before this).
         self.ensure_rcv_init();
 
         let is_rexmit = sh.is_retransmitted();
@@ -3401,16 +3394,19 @@ impl Session {
     #[inline(never)]
     fn release_receive_memory(&mut self, now_us: u64) {
         let hold = self.memory_hold_us();
-        self.rcv_trim_at_us = now_us.saturating_add(hold);
+        let (every, step) = self.receive_looks();
+        self.rcv_trim_at_us = self.next_receive_look(now_us);
         let trims = rcv_store::trim_pool(self.pool_seen);
         self.pool_seen = trims;
-        if now_us.saturating_sub(self.last_insert_us) <= hold {
+        if now_us.saturating_sub(self.last_insert_us) <= every.saturating_add(step) {
             self.idle_trims = None;
             return;
         }
         if self.fec_dec.active_pivots() == 0 || self.cfg.latency_us < hold {
             self.fec_dec = FecDecoder::new();
-            self.fec_dec.warm_up();
+            if self.rcv.ready {
+                self.fec_dec.warm_up();
+            }
         }
         self.fec_recovered_slab.shrink_to(4 * MAX_PAYLOAD_LEN);
         self.fec_recovered_meta.shrink_to(16);
@@ -3423,6 +3419,27 @@ impl Session {
             self.rcv_trim_at_us = u64::MAX;
             self.release_receive_scratch();
         }
+    }
+
+    /// How often to look for receive memory that is not needed: after the hold
+    /// time and up to a quarter of it more, another part of that for each
+    /// session. The streams of thousands of sessions may stop at the same
+    /// instant (a broadcast ends), and if each looked after the same time, one
+    /// turn of their thread would free the memory of all. A few still come
+    /// together, every four milliseconds, so that not each wakes the thread:
+    /// that is the second value.
+    fn receive_looks(&self) -> (u64, u64) {
+        let hold = self.memory_hold_us();
+        // (Numbers that follow one another are spread most evenly by this.)
+        let part = u64::from(self.cfg.local_conn_id.wrapping_mul(0x9e37_79b9));
+        let more = (u128::from(hold / 4) * u128::from(part) >> 32) as u64;
+        (hold.saturating_add(more), (hold / 1_024).clamp(1, 4_096))
+    }
+
+    fn next_receive_look(&self, now_us: u64) -> u64 {
+        let (every, step) = self.receive_looks();
+        let at = now_us.saturating_add(every);
+        at.checked_next_multiple_of(step).unwrap_or(u64::MAX)
     }
 
     /// [`SessionLimits::memory_hold_us`], and never a timer that is always due.
@@ -4623,7 +4640,7 @@ impl Session {
         self.fb_pkts_since = 0;
         self.next_fb_us = now_us + FEEDBACK_INTERVAL_US;
         if self.rcv_trim_at_us == u64::MAX {
-            self.rcv_trim_at_us = now_us.saturating_add(self.memory_hold_us());
+            self.rcv_trim_at_us = self.next_receive_look(now_us);
         }
 
         if include_naks && self.has_holes() {
