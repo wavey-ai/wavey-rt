@@ -2333,12 +2333,11 @@ impl Session {
     #[inline]
     fn maybe_schedule_proactive_fec(&mut self, now_us: u64, last_sent_seq: u32, meta: SourceMeta) {
         let (prio, _) = Priority::from_flags(meta.flags);
-        let as_spread = self.is_last_help_for_frame_before(last_sent_seq, meta);
-        let mut rate_ppm = if as_spread {
-            self.target_proactive_fec_ppm(prio)
-        } else {
-            self.repair_rate_ppm(prio, meta.frag_count)
-        };
+        let mut rate_ppm = self.target_proactive_fec_ppm(prio);
+        let as_spread = self.is_last_help_for_frame_before(last_sent_seq, meta, rate_ppm);
+        if !as_spread {
+            rate_ppm = self.repair_rate_ppm(prio, meta.frag_count);
+        }
         if self.snd_doubt.concerns(meta, rate_ppm)
             && prio != Priority::Audio
             && self.cfg.fec_mode == FecMode::Adaptive
