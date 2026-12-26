@@ -302,8 +302,8 @@ fn asked_for_or_forbidden_whatever_the_number() {
     }
 }
 
-/// However many sessions there are, what arrives does not cut a round of
-/// their reports into more than [`PORTIONS`] pieces.
+/// While an eighth of the sessions is not more than one batch, what arrives does
+/// not cut a round of their reports into more than [`PORTIONS`] pieces.
 #[test]
 fn with_many_sessions_a_portion_is_larger() {
     let n = 3 * PORTION * PORTIONS;
