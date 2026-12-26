@@ -90,7 +90,7 @@ fn helper() -> Option<i32> {
     std::fs::read_dir("/proc/self/task").unwrap().find_map(|t| {
         let t = t.unwrap();
         let name = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
-        (name.trim() == "udp-gro").then(|| t.file_name().to_str().unwrap().parse().unwrap())
+        (name.trim() == "udp-gro-0").then(|| t.file_name().to_str().unwrap().parse().unwrap())
     })
 }
 

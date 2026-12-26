@@ -9,6 +9,7 @@ pub mod refusals;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux {
     use super::refusals::Refusals;
+    use crate::jobs::Jobs;
     use crate::os::{libc, thread::leave_the_io_core};
     use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
     use std::io;
@@ -19,7 +20,7 @@ mod linux {
     use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicU8, Ordering};
-    use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
     use wavey_rt_core::session::MAX_DATAGRAM_LEN;
 
     pub use super::BATCH;
@@ -125,10 +126,16 @@ mod linux {
     ///
     /// One thread per process, asleep; it ends with the last batch that
     /// ever watched ([`RecvBatch::watch_gro`]).
-    struct GroSwitcher(mpsc::Sender<Arc<GroSwitch>>);
+    struct GroSwitcher(Jobs<Arc<GroSwitch>>);
+
+    /// Orders that wait for the thread at most. A batch has one at a time, so
+    /// they are full only if so many engines switch at once, and for some ten
+    /// milliseconds then.
+    const ORDERS: usize = 256;
 
     /// One batch on its way to `UDP_GRO`. The thread works on it while
-    /// `stage` is `MAKE_ROOM` or `SET_OPTION`, the batch otherwise.
+    /// `stage` is `MAKE_ROOM` or `SET_OPTION`, the batch otherwise (also with
+    /// `REFUSED` added: then the order did not reach the thread).
     struct GroSwitch {
         stage: AtomicU8,
         /// The slots, and how many of them to have ready for use.
@@ -146,6 +153,7 @@ mod linux {
     const ROOM_MADE: u8 = 1;
     const SET_OPTION: u8 = 2;
     const OPTION_SET: u8 = 3;
+    const REFUSED: u8 = 4;
 
     /// (Nothing panics with one of these locks held.)
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -160,24 +168,24 @@ mod linux {
             if let Some(running) = current.upgrade() {
                 return Some(running);
             }
-            let (tx, orders) = mpsc::channel::<Arc<GroSwitch>>();
-            std::thread::Builder::new()
-                .name("udp-gro".into())
-                .stack_size(64 << 10)
-                .spawn(move || {
-                    leave_the_io_core();
-                    orders.iter().for_each(|order| order.carry_out());
-                })
-                .ok()?;
-            let started = Arc::new(Self(tx));
+            let started = Arc::new(Self::start(ORDERS)?);
             *current = Arc::downgrade(&started);
             Some(started)
         }
 
-        /// (The thread runs as long as `self` is there.)
+        fn start(orders: usize) -> Option<Self> {
+            let work = |order: Arc<GroSwitch>| order.carry_out();
+            let started = Jobs::spawn("udp-gro", 1, orders, leave_the_io_core, work);
+            started.ok().map(Self)
+        }
+
+        /// Never waits, whatever the thread is doing. If its queue is full the
+        /// order is marked, and [`RecvBatch::advance`] gives it again.
         fn order(&self, order: &Arc<GroSwitch>, stage: u8) {
             order.stage.store(stage, Ordering::Release);
-            let _ = self.0.send(Arc::clone(order));
+            if self.0.submit(Arc::clone(order)).is_err() {
+                order.stage.store(stage | REFUSED, Ordering::Release);
+            }
         }
     }
 
@@ -561,6 +569,7 @@ mod linux {
                     switcher.order(&order, SET_OPTION);
                 }
                 OPTION_SET => self.switching = None,
+                refused if refused & REFUSED != 0 => switcher.order(order, refused & !REFUSED),
                 _ => {}
             }
         }
@@ -1345,6 +1354,77 @@ mod linux {
             }
         };
         len as libc::socklen_t
+    }
+
+    #[cfg(test)]
+    mod order_tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        fn order_of_nobody() -> Arc<GroSwitch> {
+            Arc::new(GroSwitch {
+                stage: AtomicU8::new(MAKE_ROOM),
+                room: Mutex::new(None),
+                slots: 1,
+                waker: None,
+                socket: Mutex::new(None),
+            })
+        }
+
+        fn stage(order: &GroSwitch) -> u8 {
+            order.stage.load(Ordering::Acquire)
+        }
+
+        /// The thread is held up and its queue is full: neither step of a
+        /// switch makes the receiving thread wait. The order is refused, given
+        /// again with later receive calls and carried out in the end.
+        #[test]
+        fn a_receiver_does_not_wait_for_a_full_queue() {
+            let switcher = Arc::new(GroSwitcher::start(2).unwrap());
+            let limit = Instant::now() + Duration::from_secs(20);
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let mut rx = RecvBatch::new();
+            rx.switcher = Some(Arc::clone(&switcher));
+            assert!(rx.watch_gro(&socket));
+            let first = order_of_nobody();
+            let behind = [(); 4].map(|()| order_of_nobody());
+            for (step, behind) in [MAKE_ROOM, SET_OPTION].into_iter().zip(behind.chunks(2)) {
+                // It cannot finish this order before the lock is free.
+                let at_work = lock(&first.room);
+                switcher.order(&first, MAKE_ROOM);
+                for order in behind {
+                    // (The first one may not have been taken yet.)
+                    switcher.order(order, MAKE_ROOM);
+                    while stage(order) & REFUSED != 0 {
+                        assert!(Instant::now() < limit);
+                        std::thread::yield_now();
+                        switcher.order(order, MAKE_ROOM);
+                    }
+                }
+                if step == MAKE_ROOM {
+                    assert!(rx.enable_gro_soon(&socket, None));
+                }
+                for _ in 0..3 {
+                    assert_eq!(rx.fill(&socket).unwrap(), 0);
+                    assert_eq!(stage(rx.switching.as_ref().unwrap()), step | REFUSED);
+                    // Its slots are in use from the second step on.
+                    assert_eq!(rx.gro(), step == SET_OPTION);
+                }
+                drop(at_work);
+                // As far as the next step, which is not ordered before the
+                // batch looks again.
+                while stage(rx.switching.as_ref().unwrap()) != step + 1 {
+                    assert!(Instant::now() < limit);
+                    if stage(rx.switching.as_ref().unwrap()) & REFUSED != 0 {
+                        assert_eq!(rx.fill(&socket).unwrap(), 0);
+                    }
+                }
+                assert!(behind.iter().all(|order| stage(order) == ROOM_MADE));
+            }
+            assert_eq!(rx.fill(&socket).unwrap(), 0);
+            assert!(rx.gro() && rx.switching.is_none());
+        }
     }
 }
 

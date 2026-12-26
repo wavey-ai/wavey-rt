@@ -36,12 +36,14 @@ struct Seat {
 }
 
 impl<J: Send + 'static> Jobs<J> {
-    /// Starts `threads` workers (at least one) that run `work` on each job,
-    /// behind a queue of `capacity` jobs (rounded up to a power of two).
+    /// Starts `threads` workers (at least one) that run `begin` once and
+    /// `work` on each job, behind a queue of `capacity` jobs (rounded up to a
+    /// power of two).
     pub(crate) fn spawn(
         name: &str,
         threads: usize,
         capacity: usize,
+        begin: fn(),
         work: fn(J),
     ) -> std::io::Result<Self> {
         let (jobs, seats) = Self::new(threads, capacity);
@@ -49,7 +51,10 @@ impl<J: Send + 'static> Jobs<J> {
             let crew = Arc::clone(&jobs.crew);
             thread::Builder::new()
                 .name(format!("{name}-{seat}"))
-                .spawn(move || crew.run(seat, work))?;
+                .spawn(move || {
+                    begin();
+                    crew.run(seat, work);
+                })?;
         }
         Ok(jobs)
     }
@@ -178,7 +183,7 @@ mod tests {
         let done: Arc<Vec<AtomicUsize>> =
             Arc::new((0..4 * EACH).map(|_| AtomicUsize::new(0)).collect());
         type Job = (usize, Arc<Vec<AtomicUsize>>);
-        let jobs = Jobs::<Job>::spawn("jobs-test", 3, 8, |(at, done)| {
+        let jobs = Jobs::<Job>::spawn("jobs-test", 3, 8, || (), |(at, done)| {
             done[at].fetch_add(1, Ordering::SeqCst);
         })
         .unwrap();
