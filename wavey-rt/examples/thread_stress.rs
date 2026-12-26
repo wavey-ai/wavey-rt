@@ -1,6 +1,7 @@
 //! Everything with threads in this workspace at once, for the checking tools:
 //! ThreadSanitizer, AddressSanitizer and LeakSanitizer see a race or a use of
-//! freed memory only where the program goes, so this one goes everywhere.
+//! freed memory only where the program goes, so this one goes everywhere
+//! (`scripts/sanitizers.sh` runs it under them).
 //!
 //! ```text
 //! thread_stress [secs=20] [io=epoll|uring|both] [seed=1] [scenes=rcsg] [stray=1]

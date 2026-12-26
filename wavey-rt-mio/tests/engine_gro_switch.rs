@@ -158,8 +158,11 @@ fn another_thread_turns_gro_on() {
     let refused = setsockopt(&src, 104, 0).unwrap_err();
     assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
     // Nor does an I/O thread make a descriptor for it: the kernel may have to
-    // enlarge the process's table first, and that takes milliseconds.
-    let limit = limit_descriptors(0);
+    // enlarge the process's table first, and that takes milliseconds. (All
+    // below the lowest free one are taken. Not 0: `poll` refuses a list that
+    // is longer than the limit.)
+    let free = src.try_clone().unwrap().as_raw_fd();
+    let limit = limit_descriptors(free as libc::rlim_t);
     assert!(src.try_clone().is_err());
     let to = e.local_addr();
     until_trains(&src, &mut e, to, 7);
