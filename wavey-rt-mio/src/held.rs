@@ -45,6 +45,7 @@
 
 use super::{Engine, SlotEntry};
 use std::collections::VecDeque;
+use wavey_rt_core::DeliveryMode;
 
 /// Where a session with received media is listed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +89,8 @@ impl Media {
 #[derive(Default)]
 pub(crate) struct Held {
     count: usize,
+    /// There is or was a session that delivers at a playout time.
+    playout: bool,
     /// No session that waits has an earlier deadline.
     from: u64,
     /// The slots whose session is `Stirred`, in the order they were, and some
@@ -108,6 +111,19 @@ impl Held {
     #[inline(always)]
     pub(crate) fn any(&self) -> bool {
         self.count != 0
+    }
+
+    /// The engine gets a session with this delivery.
+    pub(crate) fn expect(&mut self, delivery: DeliveryMode) {
+        self.playout |= delivery != DeliveryMode::Immediate;
+    }
+
+    /// Whether playout times matter here. With immediate delivery in all
+    /// sessions media waits only behind a missing packet, and the end of that
+    /// wait is no time that anybody asked for.
+    #[inline(always)]
+    pub(crate) fn for_playout(&self) -> bool {
+        self.playout
     }
 
     /// Lists the settled session of `e`, slot `idx`, which has media and is

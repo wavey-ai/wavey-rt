@@ -2440,6 +2440,7 @@ impl Engine {
         let (slot_idx, conn_id) = self.alloc_slot(peer);
         cfg.local_conn_id = conn_id;
         cfg.peer_conn_id = 0;
+        self.held.expect(cfg.delivery_mode);
         let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, peer, now_us);
         sess.warm_up();
@@ -2515,6 +2516,7 @@ impl Engine {
         let conn_id = override_local_id.unwrap_or(auto_id);
         cfg.local_conn_id = conn_id;
         let peer_id = cfg.peer_conn_id;
+        self.held.expect(cfg.delivery_mode);
         let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, peer, now_us);
         sess.warm_up();
@@ -3386,6 +3388,7 @@ impl Engine {
             self.queue_hello(now_us, from, &buf);
             None
         };
+        self.held.expect(cfg.delivery_mode);
         let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, from, now_us);
         sess.warm_up();
@@ -3776,8 +3779,8 @@ impl Engine {
     /// may have come): the turn then returns with [`Turn::ready`] so the
     /// caller can take what is due.
     ///
-    /// On Linux the first turn that holds such media sets the timer slack of
-    /// the calling thread, or its media would be late: see
+    /// On Linux the first turn that holds media for a playout time sets the
+    /// timer slack of the calling thread, or that media would be late: see
     /// [`prepare_wait`](Self::prepare_wait).
     ///
     /// On the io_uring backend the sleep and the sends are one
