@@ -27,6 +27,11 @@
 //!   the next `io_uring_enter`, which is also the next wait, so nothing is
 //!   delayed. (Linux 6.8 keeps a multishot alive when the completion queue
 //!   fills and holds the overflow itself.)
+//! * **Trains received whole** ([`Ring::arm_recv_trains`]): datagrams that
+//!   the kernel has joined (`UDP_GRO`) arrive as one message, in buffers of
+//!   their own that messages of any length share
+//!   (`IOU_PBUF_RING_INC`), and are handed out one at a time, still where the
+//!   kernel put them.
 //! * **Send**: `IORING_OP_SEND` (with `addr2` for unconnected sockets) and
 //!   `IORING_OP_SENDMSG` carrying an inline `UDP_SEGMENT` control message for
 //!   GSO trains: no `setsockopt`. Every send SQE carries `MSG_DONTWAIT`,
@@ -194,6 +199,7 @@ mod kept;
 mod many;
 mod quiet;
 mod sys;
+mod trains;
 mod watch;
 
 #[cfg(target_endian = "big")]
@@ -217,6 +223,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use sys::{Cqe, Mmap, Sqe};
+use trains::Arrived;
+pub use trains::TRAIN_BUFFERS;
 
 /// Largest UDP payload (IPv4): 65,535 - 20 - 8.
 pub const MAX_UDP_PAYLOAD: usize = 65_507;
@@ -236,6 +244,8 @@ const NAME_CAP: usize = 28;
 const BGID: u16 = 0;
 const ADDR_SPACE: usize = 32;
 const NO_BUF: u32 = u32::MAX;
+/// `RxState::held`: a datagram of a message in `RxState::trains`.
+const HELD_TRAIN: u32 = NO_BUF - 1;
 const NO_ADDR: usize = usize::MAX;
 
 // user_data: kind(8) | generation, low 8 bits | socket index(16) | aux(32)
@@ -251,6 +261,7 @@ const K_WAKE: u64 = 6;
 const K_INTERNAL: u64 = 7;
 const K_POLL: u64 = 8;
 const K_ALARM: u64 = 9;
+const K_TRAIN: u64 = 10;
 
 #[inline]
 fn ud(kind: u64, idx: usize, gen: u32, aux: u32) -> u64 {
@@ -283,6 +294,9 @@ const PROBING_CAP: usize = 64;
 /// Destinations of refused trains remembered for [`Event::GsoRefused`]
 /// until the events are taken (later ones carry `addr: None`).
 const REFUSED_ADDR_CAP: usize = 64;
+/// Receives that are armed first after the buffers have run out (see
+/// [`Ring::housekeeping`]).
+const FIRST_ARMS: usize = 16;
 
 // RxSock.state
 const RX_FREE: u8 = 0;
@@ -298,6 +312,8 @@ const WANT_RECV: u8 = 1;
 const WANT_RECVMSG: u8 = 2;
 /// Readiness only ([`Ring::watch`]).
 const WANT_POLL: u8 = 3;
+/// [`Ring::arm_recv_trains`].
+const WANT_TRAIN: u8 = 4;
 
 /// The next [`thread_mark`]; 0 is "no thread".
 static NEXT_THREAD_MARK: AtomicU64 = AtomicU64::new(1);
@@ -406,9 +422,10 @@ pub struct Config {
     /// Register the ring fd with the issuer thread (no fd lookup per
     /// `io_uring_enter`). It saves a thread that wakes up for every datagram
     /// 1.6% of its CPU time (1.0 to 3.2%, 84 pairs of runs on a Zen 5 with
-    /// Linux 7.3), and nothing that could be measured where a wake-up brings
-    /// more to do. Off by default, because the
-    /// registration belongs to the thread, which can only give it up
+    /// Linux 7.3; 1.7%, 1 to 3, together with
+    /// [`fixed_files`](Self::fixed_files) in another 80), and nothing that
+    /// could be measured where a wake-up brings more to do. Off by default,
+    /// because the registration belongs to the thread, which can only give it up
     /// itself: a ring with it that is dropped on another thread stays
     /// alive in the kernel, sockets and all, until its own thread exits,
     /// and takes one of that thread's 16 registration slots with it. Turn
@@ -534,7 +551,8 @@ pub enum Event<'a> {
         addr: Option<SocketAddr>,
         data: &'a mut [u8],
         /// The datagram was longer than the buffer (one that fills it
-        /// exactly is not truncated).
+        /// exactly is not truncated), or it is a train that cannot be taken
+        /// apart ([`Ring::arm_recv_trains`]).
         truncated: bool,
     },
     /// A send failed. `errno` is the kernel's error (`EAGAIN` when the
@@ -1351,6 +1369,8 @@ struct RxSock {
     state: u8,
     want: u8,
     arm: u8,
+    /// The receive has brought something since it was armed.
+    fed: bool,
 }
 
 // What every wake-up reads comes first and fills two cache lines: a thread that
@@ -1373,9 +1393,10 @@ struct RxState {
     btail: u16,
     // The second line.
     socks: Box<[RxSock]>,
+    /// For sockets that receive trains.
+    trains: Option<Box<trains::Trains>>,
     cqes_reaped: u64,
     datagrams: u64,
-    wakes: u64,
     /// The timer of `kept`, whether its poll is armed, and whether it has
     /// gone off.
     alarm: Option<RawFd>,
@@ -1389,17 +1410,28 @@ struct RxState {
     wake_armed: bool,
     /// A watched socket became readable ([`Ring::take_readable`]).
     readable: bool,
-    /// Buffer lent out by the last `Event::Recv`.
+    /// Buffer lent out by the last `Event::Recv`, or `HELD_TRAIN`.
     held: u32,
     // The rest.
     cq_entries: u32,
     /// Multishot requests the kernel holds (receives + wake and timer polls).
     multishots: u32,
+    wakes: u64,
     wake: Option<Arc<WakeShared>>,
     /// Legacy mode: buffers waiting for a `PROVIDE_BUFFERS` SQE.
     legacy_pending: Vec<u16>,
-    /// Sockets whose multishot receive must be (re-)armed.
+    /// Sockets whose multishot receive must be (re-)armed: first the `left`
+    /// that were listed at the last submit and not armed, then those whose
+    /// receive has ended since, in that order (see [`RxState::line_up`]).
     rearm: Vec<u16>,
+    left: usize,
+    /// Room to put them in order.
+    lined_up: Vec<u16>,
+    /// `enobufs` when all receives were last armed.
+    enobufs_then: u64,
+    /// The ring's ordinary buffers, and those for trains, have run out in this
+    /// submit.
+    dry: [bool; 2],
     /// Destinations of the refused trains in the queue, oldest first (one
     /// per `K_GSO_RESENT` completion flagged `RESENT_HAS_ADDR`).
     refused_addrs: VecDeque<SocketAddr>,
@@ -1442,16 +1474,18 @@ impl RxState {
 
     /// Publishes the consumed CQ position and recycled buffers. Two atomic
     /// stores, no syscall.
-    #[inline]
+    #[inline(always)]
     fn publish(&mut self) {
         if self.held != NO_BUF {
-            let bid = self.held as u16;
-            self.held = NO_BUF;
-            self.recycle(bid);
+            self.put_down();
         }
         // SAFETY: `cq_khead` points into the ring mapping; we are the only
         // writer of the CQ head.
         unsafe { (*self.cq_khead).store(self.cq_head, Ordering::Release) };
+        if let Some(t) = self.trains.as_mut() {
+            rare();
+            t.publish();
+        }
         if self.bdirty {
             self.bdirty = false;
             // SAFETY: the buffer ring's tail is the `u16` at byte 14 of its
@@ -1465,6 +1499,63 @@ impl RxState {
                     .add(sys::BUF_RING_TAIL_OFF)
                     .cast::<AtomicU16>();
                 (*tail).store(self.btail, Ordering::Release);
+            }
+        }
+    }
+
+    /// The datagram lent out last is no longer in use. What is left of its
+    /// train stays.
+    #[inline]
+    fn put_down(&mut self) {
+        if self.held != HELD_TRAIN {
+            let bid = self.held as u16;
+            self.held = NO_BUF;
+            self.recycle(bid);
+        } else {
+            rare();
+            if !self.train_goes_on() {
+                self.train_over();
+            }
+        }
+    }
+
+    /// Puts the listed sockets in the order in which they are armed.
+    ///
+    /// When the buffers have run out, the receives that ended for want of one
+    /// are armed again, and the first few take what has come back since: one
+    /// socket with enough waiting takes all of it. So those that got nothing
+    /// the last time come first, the one that has waited longest at their
+    /// head, and those that got something behind them. Sockets that always
+    /// have more then take turns, and none waits for more than a turn of each
+    /// of the others.
+    fn line_up(&mut self) {
+        // (What has ended since was armed before those that are left, and so
+        // stood ahead of them.)
+        let (left, ended) = self.rearm.split_at(self.left);
+        self.lined_up.clear();
+        for (part, fed) in [(ended, false), (left, false), (left, true), (ended, true)] {
+            let socks = &self.socks;
+            let part = part.iter().filter(|&&idx| socks[idx as usize].fed == fed);
+            self.lined_up.extend(part);
+        }
+        std::mem::swap(&mut self.rearm, &mut self.lined_up);
+    }
+
+    /// Notes which buffers have run out, from the completions behind `from`.
+    fn look_for_dry(&mut self, from: u32) {
+        self.refresh_tail();
+        let mut pos = from;
+        while pos != self.cq_tail {
+            // SAFETY: masked into the array, and published by the kernel. (The
+            // head has not passed `from`, which was the tail.)
+            let cqe = unsafe { *self.cqes.add((pos & self.cq_mask) as usize) };
+            pos = pos.wrapping_add(1);
+            if cqe.res == -libc::ENOBUFS {
+                match cqe.user_data >> 56 {
+                    K_RECV | K_RECVMSG => self.dry[0] = true,
+                    K_TRAIN => self.dry[1] = true,
+                    _ => {}
+                }
             }
         }
     }
@@ -1503,6 +1594,13 @@ impl RxState {
 
 /// Called where hardly any completion leads, so that what it leads to lies
 /// out of the way of what they all run.
+///
+/// Trains count as rare too, though a socket that is armed for them may hear
+/// nothing else. With their code in between, a datagram that woke a ring
+/// without them took 1,884 cycles outside the kernel instead of 1,674 (medians
+/// of 72 runs, Zen 5, Linux 7.3, 26 December 2026). Out of the way it takes no
+/// more than before (1,660 against 1,666, 144 runs), and a datagram of a train
+/// takes 6 cycles more, 129 instead of 123.
 #[cold]
 #[inline]
 fn rare() {}
@@ -1521,7 +1619,9 @@ pub struct Completions<'r> {
 impl Completions<'_> {
     /// Completions waiting, as of a look at the kernel's end of the queue.
     pub(crate) fn waiting(&mut self) -> usize {
-        self.rx.refresh_tail() as usize
+        let n = self.rx.refresh_tail() as usize;
+        self.rx.look_at_trains();
+        n
     }
 
     /// The connection id (bytes 4 to 8) in the datagram that completion `k`
@@ -1537,6 +1637,9 @@ impl Completions<'_> {
         // SAFETY: as in `next`: the entry lies in `head..tail`.
         let cqe = unsafe { *rx.cqes.add((rx.cq_head.wrapping_add(k as u32) & rx.cq_mask) as usize) };
         let bid = cqe.flags >> sys::CQE_BUFFER_SHIFT;
+        if cqe.user_data >> 56 == K_TRAIN {
+            return Some(rx.train_conn_id(cqe));
+        }
         if cqe.user_data >> 56 != K_RECVMSG
             || cqe.flags & sys::CQE_F_BUFFER == 0
             || cqe.res < (RECVMSG_OVERHEAD + 8) as i32
@@ -1553,12 +1656,35 @@ impl Completions<'_> {
 
     /// The next completion, or `None` when the queue is empty.
     #[allow(clippy::should_implement_trait)]
+    #[inline]
     pub fn next(&mut self) -> Option<Event<'_>> {
+        if self.rx.held == HELD_TRAIN {
+            rare();
+            if self.rx.train_goes_on() {
+                return self.rx.next_of_train();
+            }
+            self.rx.train_over();
+        }
+        self.next_completion()
+    }
+
+    /// What follows the datagram that [`next`](Self::next) has just returned
+    /// in its train ([`Ring::arm_recv_trains`]), in one piece, and the length
+    /// of each datagram in it; the last may be shorter. They come from the
+    /// same address on the same socket, and `next` goes on behind them.
+    ///
+    /// `None` if nothing does, or if the kernel cut the message short.
+    ///
+    /// For a loop over many datagrams that has no use for an [`Event`] of
+    /// each, or that sends the train on as one.
+    pub fn rest_of_train(&mut self) -> Option<(&mut [u8], usize)> {
+        self.rx.rest_of_train()
+    }
+
+    fn next_completion(&mut self) -> Option<Event<'_>> {
         let rx = &mut *self.rx;
         if rx.held != NO_BUF {
-            let bid = rx.held as u16;
-            rx.held = NO_BUF;
-            rx.recycle(bid);
+            rx.put_down();
         }
         loop {
             if rx.cq_head == rx.cq_tail && rx.refresh_tail() == 0 {
@@ -1581,14 +1707,16 @@ impl Completions<'_> {
             let aux = user_data as u32;
             match kind {
                 K_RECV | K_RECVMSG => {
-                    let Some(s) = rx.socks.get(idx).copied() else {
+                    let Some(s) = rx.socks.get_mut(idx) else {
                         continue;
                     };
                     let bid = if flags & sys::CQE_F_BUFFER != 0 {
+                        s.fed = true;
                         flags >> sys::CQE_BUFFER_SHIFT
                     } else {
                         NO_BUF
                     };
+                    let s = *s;
                     let stale = s.gen as u8 != gen;
                     let mut rearmed = false;
                     if flags & sys::CQE_F_MORE == 0 && !stale {
@@ -1689,6 +1817,16 @@ impl Completions<'_> {
                         data,
                         truncated,
                     });
+                }
+                K_TRAIN => {
+                    rare();
+                    match rx.train_arrived(Cqe { user_data, res, flags }) {
+                        Arrived::Nothing => continue,
+                        Arrived::Message => return rx.next_of_train(),
+                        Arrived::Failed { sock, token, errno, rearmed } => {
+                            return Some(Event::RecvError { sock, token, errno, rearmed });
+                        }
+                    }
                 }
                 K_SEND | K_SEND_GSO | K_GSO_RESENT => {
                     rare();
@@ -2046,6 +2184,8 @@ pub struct Ring {
     pub(crate) waits: Waits,
     /// See [`Ring::set_send_batches`].
     many: Box<many::Many>,
+    /// See [`Ring::set_train_buffers`].
+    train_buffers: (u32, u32),
     /// See [`Ring::submit_and_wait_quiet`].
     quiet: quiet::Quiet,
     quiet_waits: u64,
@@ -2324,6 +2464,7 @@ impl Ring {
             bdirty: false,
             legacy_pending: Vec::with_capacity(buf_count as usize),
             held: NO_BUF,
+            trains: None,
             socks: vec![
                 RxSock {
                     token: 0,
@@ -2331,11 +2472,16 @@ impl Ring {
                     state: RX_FREE,
                     want: WANT_NONE,
                     arm: ARM_IDLE,
+                    fed: false,
                 };
                 max_socks
             ]
             .into_boxed_slice(),
             rearm: Vec::with_capacity(max_socks),
+            left: 0,
+            lined_up: Vec::with_capacity(max_socks),
+            enobufs_then: 0,
+            dry: [false; 2],
             refused_addrs: VecDeque::with_capacity(REFUSED_ADDR_CAP),
             wake: None,
             wake_armed: false,
@@ -2397,6 +2543,7 @@ impl Ring {
             other_syscalls,
             many: many::Many::new(),
             kept: kept::Kept::default(),
+            train_buffers: TRAIN_BUFFERS,
             sqes_consumed: 0,
             arms: 0,
             gso_fallbacks: 0,
@@ -2533,6 +2680,7 @@ impl Ring {
             state: RX_ACTIVE,
             want: WANT_NONE,
             arm: ARM_IDLE,
+            fed: false,
         };
         Ok(SockId::new(idx, gen))
     }
@@ -2592,6 +2740,8 @@ impl Ring {
         self.tx.socks[idx].flags &= TX_ERRS_LATE;
         let s = &mut self.rx.socks[idx];
         s.state = RX_CLOSING;
+        self.rx.drop_train_of(sock);
+        let s = &mut self.rx.socks[idx];
         match s.arm {
             ARM_ARMED => self.cancels.push(idx as u16),
             // A listed socket is skipped by housekeeping (state != ACTIVE).
@@ -2669,6 +2819,7 @@ impl Ring {
                 state: RX_FREE,
                 want: WANT_NONE,
                 arm: ARM_IDLE,
+                fed: false,
             };
             self.tx.socks[idx] = TxSock::new(-1, gen, 0);
             self.free_socks.push(idx as u16);
@@ -2716,7 +2867,9 @@ impl Ring {
         s.want = want;
         if s.arm == ARM_IDLE {
             s.arm = ARM_LISTED;
-            self.rx.rearm.push(sock.index() as u16);
+            // Behind all that wait already.
+            self.rx.rearm.insert(self.rx.left, sock.index() as u16);
+            self.rx.left += 1;
             self.rx.hk = true;
         }
         Ok(())
@@ -2961,7 +3114,7 @@ impl Ring {
     #[inline(always)]
     fn submit_wait(
         &mut self,
-        min_complete: u32,
+        mut min_complete: u32,
         timeout: Option<Duration>,
         timer: u32,
     ) -> io::Result<usize> {
@@ -2976,11 +3129,18 @@ impl Ring {
         }
         if self.rx.hk || !self.closing.is_empty() {
             self.housekeeping()?;
+            if self.rx.hk {
+                // Receives are left to arm once completions have been taken.
+                min_complete = 0;
+            }
         }
         self.skip_alarm();
         self.rx.publish();
         let mut min = min_complete.min(self.rx.cq_entries);
-        if matches!(timeout, Some(d) if d.is_zero()) || self.alarm_is_over() {
+        if matches!(timeout, Some(d) if d.is_zero())
+            || self.alarm_is_over()
+            || self.rx.train_begun()
+        {
             min = 0;
         }
         self.send_many(min);
@@ -2988,20 +3148,21 @@ impl Ring {
         if to_submit == 0 {
             let ready = self.rx.refresh_tail();
             if ready >= min.max(1) {
-                return Ok(ready as usize);
+                return Ok(self.ready());
             }
             if min == 0 {
                 // SAFETY: `sq_kflags` points into the ring mapping.
                 let kflags = unsafe { (*self.sq_kflags).load(Ordering::Relaxed) };
                 if kflags & (sys::SQ_TASKRUN | sys::SQ_CQ_OVERFLOW) == 0 {
-                    return Ok(ready as usize);
+                    return Ok(self.ready());
                 }
             }
         }
         let rc = self.enter_timed(to_submit, min, timeout, timer);
         self.after_enter(rc)?;
         self.skip_alarm();
-        Ok(self.rx.refresh_tail() as usize)
+        self.rx.refresh_tail();
+        Ok(self.ready())
     }
 
     #[inline(never)]
@@ -3365,10 +3526,30 @@ impl Ring {
     /// releases closed sockets. When the SQ is full it flushes without
     /// waiting and continues, so that a blocking wait never starts with a
     /// receive left unarmed.
+    ///
+    /// After the buffers have run out, many receives may be listed, and the
+    /// first few take all the buffers that have come back. To arm the others
+    /// as well would only have each of them fail. So a few go ahead, then
+    /// twice as many, and so on, until the kernel says that it is out of
+    /// buffers again. The rest stays listed (`hk` stays set) for the next
+    /// submit. There are completions to take before that, so nothing sleeps.
+    ///
+    /// Many sockets that get a burst each and share 256 buffers, wall time for
+    /// a datagram of 1,200 bytes (Zen 5, Linux 7.3, 26 December 2026, medians
+    /// of 48 runs):
+    ///
+    /// | Sockets x datagrams | All armed each time | A few first |
+    /// |---|---|---|
+    /// | 64 x 48 | 260 ns | 242 ns |
+    /// | 200 x 24 | 274 ns | 243 ns |
+    /// | 200 x 24, in trains | 98 ns | 68 ns |
     #[cold]
     fn housekeeping(&mut self) -> io::Result<()> {
+        let starved = self.rx.enobufs != self.rx.enobufs_then;
+        let mut at_once = if starved { FIRST_ARMS } else { usize::MAX };
+        self.rx.dry = [false; 2];
         loop {
-            let done = self.queue_housekeeping()?;
+            let done = self.queue_housekeeping(at_once)?;
             // A deregistered socket with sends still queued: get them out
             // and the socket released now, not after a wait that may be
             // long. (One with a receive to cancel ends that wait itself.)
@@ -3379,26 +3560,43 @@ impl Ring {
                     .iter()
                     .any(|c| !c.sent && self.rx.socks[c.idx as usize].arm != ARM_ARMED);
             if done && !flush {
-                self.rx.hk = false;
-                return Ok(());
+                break;
+            }
+            if starved {
+                // As before any other enter: the buffers go back first, and
+                // sends that wait together go together.
+                self.rx.publish();
+                self.send_many(1);
             }
             let before = self.tx.sq_pending();
-            let rc = self.enter(before, 0, None);
-            self.after_enter(rc)?;
+            // SAFETY: `cq_ktail` points into the ring mapping.
+            let from = unsafe { (*self.rx.cq_ktail).load(Ordering::Acquire) };
+            if before != 0 {
+                let rc = self.enter(before, 0, None);
+                self.after_enter(rc)?;
+            }
             if done {
-                self.rx.hk = false;
-                return Ok(());
+                break;
             }
             if self.tx.sq_pending() >= before {
-                // No progress (CQ backlog): the caller reaps, we retry on
-                // the next submit.
+                // No progress (CQ backlog, or only sockets that wait for
+                // buffers are left): the caller reaps, we retry on the next
+                // submit.
                 return Ok(());
             }
+            if starved {
+                self.rx.look_for_dry(from);
+                at_once = at_once.saturating_mul(2);
+            }
         }
+        self.rx.hk = false;
+        self.rx.enobufs_then = self.rx.enobufs;
+        Ok(())
     }
 
-    /// Returns `Ok(false)` when it ran out of SQ entries.
-    fn queue_housekeeping(&mut self) -> io::Result<bool> {
+    /// Returns `Ok(false)` when it ran out of SQ entries, or receives are left
+    /// that are not to be armed yet.
+    fn queue_housekeeping(&mut self, at_once: usize) -> io::Result<bool> {
         self.release_closed();
         // Legacy buffers: one PROVIDE_BUFFERS per run of consecutive ids.
         while let Some(&first) = self.rx.legacy_pending.first() {
@@ -3449,6 +3647,7 @@ impl Ring {
             let kind = match s.want {
                 WANT_RECV => K_RECV,
                 WANT_POLL => K_POLL,
+                WANT_TRAIN => K_TRAIN,
                 _ => K_RECVMSG,
             };
             self.tx.push_sqe(Sqe {
@@ -3499,59 +3698,80 @@ impl Ring {
             }
             self.push_alarm(timer);
         }
-        while let Some(&idx) = self.rx.rearm.last() {
-            let idx = idx as usize;
-            let s = self.rx.socks[idx];
+        Ok(self.queue_receives(at_once))
+    }
+
+    /// Arms the listed receives, in the order of [`RxState::line_up`]: at most
+    /// `at_once`, as many as the queue has room for, and none whose buffers
+    /// have run out. False if some are left; they stay listed in this order.
+    fn queue_receives(&mut self, at_once: usize) -> bool {
+        self.rx.line_up();
+        let (mut armed, mut left) = (0, 0);
+        for k in 0..self.rx.rearm.len() {
+            let idx = self.rx.rearm[k];
+            let s = self.rx.socks[idx as usize];
             if s.state != RX_ACTIVE || s.arm != ARM_LISTED || s.want == WANT_NONE {
-                self.rx.rearm.pop();
                 continue;
             }
-            if self.tx.sq_free() == 0 {
-                return Ok(false);
-            }
-            self.rx.rearm.pop();
-            if s.want == WANT_POLL {
-                self.push_watch(idx, s.gen);
-                self.rx.socks[idx].arm = ARM_ARMED;
-                self.rx.multishots += 1;
-                self.arms += 1;
+            // (A watch, `WANT_POLL`, takes no buffer.)
+            let dry = s.want != WANT_POLL && self.rx.dry[usize::from(s.want == WANT_TRAIN)];
+            if dry || armed == at_once || self.tx.sq_free() == 0 {
+                self.rx.rearm[left] = idx;
+                left += 1;
                 continue;
             }
-            // RECV: `MSG_TRUNC` asks for the datagram's real length as the
-            // result, which is how a cut one is told from one that fills
-            // the buffer exactly. (RECVMSG reports `MSG_TRUNC` by itself.)
-            let (opcode, kind, addr, len, msg_flags) = if s.want == WANT_RECV {
-                (sys::OP_RECV, K_RECV, 0, 0, libc::MSG_TRUNC as u32)
-            } else {
-                (
-                    sys::OP_RECVMSG,
-                    K_RECVMSG,
-                    ptr::from_ref(&*self.recvmsg_hdr) as u64,
-                    1,
-                    0,
-                )
-            };
-            self.tx.push_sqe(Sqe {
-                opcode,
-                flags: self.tx.file_flag | sys::IOSQE_BUFFER_SELECT,
-                ioprio: sys::RECV_MULTISHOT,
-                fd: self.tx.socks[idx].fd,
-                off: 0,
-                addr,
-                len,
-                op_flags: msg_flags,
-                user_data: ud(kind, idx, s.gen, 0),
-                buf_group: BGID,
-                personality: 0,
-                addr_len: 0,
-                addr3: 0,
-                pad2: 0,
-            });
-            self.rx.socks[idx].arm = ARM_ARMED;
+            self.push_receive(idx as usize, s);
+            let s = &mut self.rx.socks[idx as usize];
+            (s.arm, s.fed) = (ARM_ARMED, false);
             self.rx.multishots += 1;
             self.arms += 1;
+            armed += 1;
         }
-        Ok(true)
+        self.rx.rearm.truncate(left);
+        self.rx.left = left;
+        left == 0
+    }
+
+    /// Queues the receive (or watch) of socket `idx`; there is room.
+    fn push_receive(&mut self, idx: usize, s: RxSock) {
+        if s.want == WANT_POLL || s.want == WANT_TRAIN {
+            if s.want == WANT_POLL {
+                self.push_watch(idx, s.gen);
+            } else {
+                self.push_train_recv(idx, s.gen);
+            }
+            return;
+        }
+        // RECV: `MSG_TRUNC` asks for the datagram's real length as the
+        // result, which is how a cut one is told from one that fills
+        // the buffer exactly. (RECVMSG reports `MSG_TRUNC` by itself.)
+        let (opcode, kind, addr, len, msg_flags) = if s.want == WANT_RECV {
+            (sys::OP_RECV, K_RECV, 0, 0, libc::MSG_TRUNC as u32)
+        } else {
+            (
+                sys::OP_RECVMSG,
+                K_RECVMSG,
+                ptr::from_ref(&*self.recvmsg_hdr) as u64,
+                1,
+                0,
+            )
+        };
+        self.tx.push_sqe(Sqe {
+            opcode,
+            flags: self.tx.file_flag | sys::IOSQE_BUFFER_SELECT,
+            ioprio: sys::RECV_MULTISHOT,
+            fd: self.tx.socks[idx].fd,
+            off: 0,
+            addr,
+            len,
+            op_flags: msg_flags,
+            user_data: ud(kind, idx, s.gen, 0),
+            buf_group: BGID,
+            personality: 0,
+            addr_len: 0,
+            addr3: 0,
+            pad2: 0,
+        });
     }
 
     // ---- completions ------------------------------------------------------
@@ -3570,10 +3790,11 @@ impl Ring {
         (Completions { rx: &mut self.rx }, Tx { tx: &mut self.tx })
     }
 
-    /// Completions in the queue (as of the last submit or iteration).
+    /// Completions in the queue (as of the last submit or iteration). A train
+    /// that was not taken to its end is one more.
     #[inline]
     pub fn ready(&self) -> usize {
-        self.rx.cq_tail.wrapping_sub(self.rx.cq_head) as usize
+        self.rx.cq_tail.wrapping_sub(self.rx.cq_head) as usize + self.rx.train_begun() as usize
     }
 
     /// True when the kernel has work that only an `io_uring_enter` will
@@ -3754,7 +3975,7 @@ impl Ring {
             let sqe = unsafe { &*self.tx.sqes.add((pos & self.tx.sq_mask) as usize) };
             if matches!(
                 sqe.user_data >> 56,
-                K_RECV | K_RECVMSG | K_WAKE | K_POLL | K_ALARM
+                K_RECV | K_RECVMSG | K_TRAIN | K_WAKE | K_POLL | K_ALARM
             ) {
                 self.rx.multishots = self.rx.multishots.saturating_sub(1);
             }
@@ -3850,6 +4071,7 @@ impl Ring {
         self.cancels.clear();
         self.closing.clear();
         self.rx.rearm.clear();
+        self.rx.left = 0;
         self.rx.legacy_pending.clear();
         self.rx.refused_addrs.clear();
         self.rx.hk = false;
@@ -3857,6 +4079,7 @@ impl Ring {
         self.rx.refresh_tail();
         self.rx.cq_head = self.rx.cq_tail;
         self.rx.held = NO_BUF;
+        self.rx.trains = None;
         self.shut = true;
         self.live = false;
         Ok(())
@@ -3922,6 +4145,9 @@ impl Drop for Ring {
             .flatten()
             {
                 m.leak();
+            }
+            if let Some(t) = self.rx.trains.take() {
+                t.leak();
             }
             std::mem::forget(std::mem::replace(
                 &mut self.recvmsg_hdr,
@@ -4199,6 +4425,71 @@ mod tests {
         }
     }
 
+    /// The same where messages lie one behind the other and can be trains: the
+    /// id read ahead is that of a message's first datagram, also after some
+    /// of the queue has been taken. With buffers that messages share, and with
+    /// one for each.
+    #[test]
+    fn ids_read_ahead_are_those_of_the_trains() {
+        ids_of_trains(TRAIN_BUFFERS);
+        ids_of_trains((8, 0));
+    }
+
+    fn ids_of_trains((count, bytes): (u32, u32)) {
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ring = Ring::new(&Config::default()).unwrap();
+        ring.set_train_buffers(count, bytes);
+        let id = ring.register_socket(&sock, 0).unwrap();
+        if !ring.arm_recv_trains(id, &sock).unwrap() {
+            eprintln!("SKIP: no trains on this kernel");
+            return;
+        }
+        ring.submit().unwrap();
+        // (length of a datagram, datagrams)
+        let sent = [(100, 1), (1200, 5), (7, 1), (40, 60), (1200, 1), (8, 2), (900, 40)];
+        for (i, &(len, n)) in sent.iter().enumerate() {
+            let seg: libc::c_int = len as _;
+            // SAFETY: plain setsockopt with a live int.
+            let rc = unsafe {
+                libc::setsockopt(peer.as_raw_fd(), sys::SOL_UDP, 103, (&raw const seg).cast(), 4)
+            };
+            assert_eq!(rc, 0);
+            let d: Vec<u8> = (0..len * n).map(|b| (b * 7 + i * 31 + 1) as u8).collect();
+            peer.send_to(&d, sock.local_addr().unwrap()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = 0;
+        while seen < sent.len() {
+            assert!(Instant::now() < deadline, "{seen} messages");
+            ring.submit_and_wait(1, Some(Duration::from_millis(20))).unwrap();
+            let mut cq = ring.completions();
+            let n = cq.waiting();
+            let ahead: Vec<_> = (0..n).map(|k| cq.conn_id(k).unwrap()).collect();
+            for (k, want) in ahead.into_iter().enumerate() {
+                assert_eq!(cq.conn_id(0), Some(want), "message {k} of {n}");
+                let (len, count) = sent[seen];
+                for i in 0..count {
+                    let Some(Event::Recv { data, .. }) = cq.next() else {
+                        panic!("message {seen}, datagram {i}");
+                    };
+                    assert_eq!(data.len(), len);
+                    if i == 0 {
+                        let id = data.get(4..8);
+                        let id = id.map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()));
+                        assert_eq!(want, id, "message {seen}");
+                    }
+                }
+                seen += 1;
+            }
+        }
+        assert_eq!(ring.trains().0, 4);
+    }
+
     #[test]
     fn the_absolute_clock_agrees_with_instant() {
         let c = AbsClock::new().unwrap();
@@ -4211,6 +4502,114 @@ mod tests {
             // The clock itself, read between the two translations.
             assert!(a <= mono + wait + Duration::from_millis(1), "{a:?} {mono:?}");
             assert!(mono + wait <= b, "{mono:?} {b:?}");
+        }
+    }
+
+    /// Who got nothing the last time comes first, in the order in which they
+    /// have waited, then who was never armed, then who got something.
+    #[test]
+    fn receives_are_armed_in_turn() {
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let mut ring = Ring::new(&Config::default()).unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ids: Vec<_> = (0..8)
+            .map(|i| ring.register_socket(&sock, i).unwrap())
+            .collect();
+        for (i, s) in ring.rx.socks[..7].iter_mut().enumerate() {
+            (s.want, s.arm, s.fed) = (WANT_RECVMSG, ARM_LISTED, [1, 3, 4].contains(&i));
+        }
+        // Left at the last submit: 0 to 3. Ended since: 4 to 6.
+        ring.rx.rearm.extend(0..7);
+        ring.rx.left = 4;
+        ring.arm_recv_from(ids[7]).unwrap();
+        ring.rx.line_up();
+        assert_eq!(ring.rx.rearm, [5, 6, 0, 2, 7, 1, 3, 4]);
+        ring.rx.left = 8;
+        // Three at once: the others keep their places.
+        assert!(!ring.queue_receives(3));
+        assert_eq!(ring.rx.rearm, [2, 7, 1, 3, 4]);
+        // Without buffers none is armed.
+        ring.rx.dry[0] = true;
+        assert!(!ring.queue_receives(3));
+        assert_eq!(ring.rx.rearm, [2, 7, 1, 3, 4]);
+        assert_eq!((ring.rx.left, ring.arms), (5, 3));
+        ring.rx.dry[0] = false;
+        assert!(ring.queue_receives(usize::MAX));
+        assert_eq!((ring.rx.rearm.len(), ring.rx.left, ring.arms), (0, 0, 8));
+    }
+
+    /// More receives to arm than the queue has room for, with sends from lent
+    /// memory in it already: none is forgotten.
+    #[test]
+    fn a_full_queue_arms_every_receive() {
+        use std::net::UdpSocket;
+        if let Err(e) = probe() {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        let cfg = Config {
+            sq_entries: 16,
+            cq_entries: 1024,
+            recv_buffers: 8,
+            max_sockets: 256,
+            ..Config::default()
+        };
+        for trains in [None, Some((2, 80 << 10)), Some((8, 0))] {
+            let mut ring = Ring::new(&cfg).unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = peer.local_addr().unwrap();
+            let socks: Vec<_> = (0..200)
+                .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+                .collect();
+            let mut ids = Vec::new();
+            for (i, s) in socks.iter().enumerate() {
+                let id = ring.register_socket(s, i as u64).unwrap();
+                match trains {
+                    Some((count, bytes)) => {
+                        ring.set_train_buffers(count, bytes);
+                        assert!(ring.arm_recv_trains(id, s).unwrap());
+                    }
+                    None => ring.arm_recv_from(id).unwrap(),
+                }
+                ids.push(id);
+            }
+            let free = ring.sq_free();
+            assert!(free < socks.len(), "{free}");
+            let block = [3; 1000];
+            let mut got = vec![0; socks.len()];
+            let end = Instant::now() + Duration::from_secs(20);
+            for round in 1..=12 {
+                for s in &socks {
+                    for _ in 0..10 {
+                        peer.send_to(&[1; 950], s.local_addr().unwrap()).unwrap();
+                    }
+                }
+                for k in 0..free {
+                    // SAFETY: `block` stays as it is to the end.
+                    unsafe { ring.push_in_place(ids[k % 200], to, &block, 1000) }.unwrap();
+                }
+                assert_eq!(ring.sq_free(), 0);
+                while got.iter().any(|&n| n != 10 * round) {
+                    assert!(
+                        Instant::now() < end,
+                        "{trains:?}, round {round}: {got:?}, {:?}",
+                        ring.stats()
+                    );
+                    let wait = Some(Duration::from_millis(5));
+                    ring.submit_and_wait(1, wait).unwrap();
+                    let mut cq = ring.completions();
+                    while let Some(ev) = cq.next() {
+                        let Event::Recv { token, .. } = ev else {
+                            panic!("{ev:?}")
+                        };
+                        got[token as usize] += 1;
+                    }
+                }
+                assert_eq!((ring.pending_sqes(), ring.tx.lent.len()), (0, 0));
+            }
         }
     }
 }

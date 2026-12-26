@@ -26,8 +26,30 @@ fn session_cfg() -> SessionConfig {
 fn cfg(gro: UdpGro) -> EngineConfig {
     let mut c = EngineConfig::default();
     c.gro = gro;
-    // A ring-backed engine receives without trains.
+    // (On io_uring an engine takes trains only when told to, and those of a
+    // group never do.)
     c.io = IoBackend::Epoll;
+    c
+}
+
+/// io_uring where the kernel can put several messages into one buffer: there
+/// an engine in its caller's poll takes trains with `UdpGro::On`.
+fn trains_on_uring() -> bool {
+    let shared = wavey_rt_mio::uring::probe().is_ok_and(|_| {
+        let mut ring = wavey_rt_mio::uring::Ring::new(&Default::default()).unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let id = ring.register_socket(&sock, 0).unwrap();
+        ring.arm_recv_trains(id, &sock).unwrap() && ring.train_buffers_shared()
+    });
+    if !shared {
+        println!("skipped: no trains through io_uring on this machine");
+    }
+    shared
+}
+
+fn on_uring(gro: UdpGro) -> EngineConfig {
+    let mut c = cfg(gro);
+    c.io = IoBackend::Uring;
     c
 }
 
@@ -66,8 +88,15 @@ fn stray(conn_id: u32, len: usize) -> Vec<u8> {
 /// with the same bytes, in fewer receive calls' worth of messages.
 #[test]
 fn media_is_the_same_with_and_without_gro() {
+    media_arrives(cfg, &[UdpGro::On, UdpGro::Auto, UdpGro::Off]);
+    if trains_on_uring() {
+        media_arrives(on_uring, &[UdpGro::On, UdpGro::Off]);
+    }
+}
+
+fn media_arrives(cfg: fn(UdpGro) -> EngineConfig, modes: &[UdpGro]) {
     for ip in ["127.0.0.1", "[::1]"] {
-        for gro in [UdpGro::On, UdpGro::Auto, UdpGro::Off] {
+        for &gro in modes {
             let mut poll = Poll::new().unwrap();
             let mut events = Events::with_capacity(16);
             let mut a = Engine::bind_with(poll.registry(), Token(1), any(ip), &cfg(gro)).unwrap();
@@ -215,6 +244,51 @@ fn the_limit_of_a_pass_counts_datagrams() {
     let calls = e.io_stats().recv_syscalls;
     e.service(Instant::now()).unwrap();
     assert_eq!(e.io_stats().recv_syscalls, calls);
+}
+
+/// The same flood where the ring receives: a pass reads what fits its buffers
+/// and all of it arrives. `UdpGro::Auto` leaves the option off there.
+#[test]
+fn a_flood_of_trains_through_the_ring_loses_nothing() {
+    if !trains_on_uring() {
+        return;
+    }
+    for gro in [UdpGro::On, UdpGro::Auto] {
+        let poll = Poll::new().unwrap();
+        let mut e =
+            Engine::bind_with(poll.registry(), Token(1), any("127.0.0.1"), &on_uring(gro)).unwrap();
+        if e.socket_tuning().recv_buffer < 4 << 20 {
+            println!("skipped: the receive buffer is too small for 6,000 datagrams");
+            return;
+        }
+        e.service(Instant::now()).unwrap();
+        let src = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let small: Vec<_> = (0..60).map(|_| stray(0x1234_5678, 100)).collect();
+        let large: Vec<_> = (0..44).map(|_| stray(0x1234_5678, 1_472)).collect();
+        for (train, count) in [(&small, 100), (&large, 40)] {
+            // (One by one they take more of the socket's buffer.)
+            let count = if gro == UdpGro::On { count } else { count / 4 };
+            let before = e.io_stats();
+            for _ in 0..count {
+                send_train(&src, e.local_addr(), train);
+            }
+            let want = (count * train.len()) as u64;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let st = e.io_stats();
+                let trains = st.gro_trains - before.gro_trains;
+                let in_trains = st.gro_segments - before.gro_segments;
+                if st.recv_packets - before.recv_packets == want {
+                    let whole = if gro == UdpGro::On { (count as u64, want) } else { (0, 0) };
+                    assert_eq!((trains, in_trains), whole);
+                    assert_eq!(st.gro_active, gro == UdpGro::On);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{st:?}");
+                e.service(Instant::now()).unwrap();
+            }
+        }
+    }
 }
 
 /// The engines of a group, each with a poll of its own as on its own thread

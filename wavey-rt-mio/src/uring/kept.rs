@@ -498,6 +498,62 @@ mod tests {
         }
     }
 
+    /// A wait that relies on the timer does not sleep over the rest of a train,
+    /// and what is sent out of the caller's memory meanwhile leaves with it.
+    #[test]
+    fn a_kept_deadline_does_not_sleep_over_a_train() {
+        let Some((mut ring, waker)) = ring() else {
+            return;
+        };
+        let end = Instant::now() + 1_000 * MS;
+        if !set_for(&mut ring, &waker, end) {
+            return;
+        }
+        let bind = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (peer, sock) = (bind(), bind());
+        let to = peer.local_addr().unwrap();
+        peer.set_read_timeout(Some(5_000 * MS)).unwrap();
+        let id = ring.register_socket(&sock, 0).unwrap();
+        if !ring.arm_recv_trains(id, &sock).unwrap() {
+            eprintln!("SKIP: no trains on this kernel");
+            return;
+        }
+        ring.submit().unwrap();
+        // One send of 400 bytes: four datagrams that arrive as one message.
+        let seg: libc::c_int = 100;
+        let (fd, value) = (peer.as_raw_fd(), (&raw const seg).cast());
+        // SAFETY: plain setsockopt with a live int.
+        let rc = unsafe { libc::setsockopt(fd, sys::SOL_UDP, sys::UDP_SEGMENT, value, 4) };
+        assert_eq!(rc, 0);
+        peer.send_to(&[7; 400], sock.local_addr().unwrap()).unwrap();
+        let block = [9; 1_000];
+        for left in (0..4).rev() {
+            let kept = ring.kept.alarm.as_mut().unwrap().keeps(end);
+            if Instant::now() > end - 200 * MS {
+                eprintln!("SKIP: too busy a machine");
+                return;
+            }
+            assert!(kept, "the timer is not set for this deadline");
+            // SAFETY: `block` never changes and is sent by the wait below.
+            unsafe { ring.push_in_place(id, to, &block, 500) }.unwrap();
+            assert_eq!(ring.submit_and_wait_until(1, end).unwrap(), 1);
+            assert!(Instant::now() < end, "slept with {left} and one left");
+            assert_eq!((ring.pending_sqes(), ring.tx.lent.len()), (0, 0));
+            match ring.completions().next() {
+                Some(Event::Recv { data, .. }) => assert_eq!(data, [7; 100]),
+                e => panic!("{e:?}"),
+            }
+            assert_eq!(ring.ready(), usize::from(left != 0));
+        }
+        assert_eq!(ring.trains(), (1, 4));
+        // Now there is nothing left, and it sleeps until the deadline.
+        assert_eq!(ring.submit_and_wait_until(1, end).unwrap(), 0);
+        assert!(Instant::now() >= end);
+        for _ in 0..8 {
+            assert_eq!(peer.recv(&mut [0; 2_048]).unwrap(), 500);
+        }
+    }
+
     /// A timer that is still set for a deadline that no longer holds ends no
     /// sleep, and one that went off unseen keeps none from ending.
     #[test]
