@@ -43,8 +43,12 @@ const TWO_FRAMES: u16 = 96;
 /// twice the work: at 25% loss and 400 Mbit/s so much that the limits on what
 /// a peer may cost ([`SessionLimits`](super::SessionLimits)) made frames late.
 const LONG_FRAME: u16 = 512;
-/// With `Spread` a frame of so many packets has repairs between its packets
-/// at any loss of 5% or more. Those of shorter frames differ less.
+/// From so many packets a frame on `Spread` puts repairs between them often
+/// enough to change what the receiver reports ([`Session::repair_rate_ppm`]).
+const MIXED_FRAME: u16 = 8;
+/// Frames of fewer packets are often lost whole, and then the repairs of the
+/// next one can be the last help
+/// ([`Session::is_last_help_for_frame_before`]).
 const SHORT_FRAME: u16 = 16;
 
 /// Where the repairs of a frame go that are sent ahead of any request
@@ -145,7 +149,7 @@ impl Session {
     /// packets of a frame are part of its bursts, so fewer of its own packets
     /// are missing in a row, and one right behind a lost packet can mend it
     /// before the receiver counts it. When all repairs leave behind the frame,
-    /// the receiver sees every loss at its full length and the sender would
+    /// the receiver sees every loss at its full length, and the sender would
     /// answer with up to a fifth more repairs. On a link that is nearly full
     /// they are lost too, and call for more still. So take off what the
     /// receiver would not have seen: in the simulator 2 to 15% of the loss and
@@ -153,15 +157,18 @@ impl Session {
     /// is taken off the burst, for as many packets as with `Spread` or fewer.)
     #[inline]
     pub(super) fn repair_rate_ppm(&self, priority: Priority, count: u16) -> u32 {
-        let (loss, burst) = (self.peer_loss_ppm, self.peer_burst_fp8);
-        if count < SHORT_FRAME || !self.asks_at_frame_end() || !self.holds_whole_frame(count) {
-            return self.target_proactive_fec_ppm(priority);
+        let rate_ppm = self.target_proactive_fec_ppm(priority);
+        if rate_ppm == 0 || count < MIXED_FRAME || !self.asks_at_frame_end() {
+            return rate_ppm;
         }
+        // Of a longer frame only the end is like that.
+        let held = u32::from(self.tail_len(count, rate_ppm)) * 256 / u32::from(count);
+        let (loss, burst) = (self.peer_loss_ppm, self.peer_burst_fp8);
         let beyond = u32::from(burst.saturating_sub(256));
-        let burst = burst - (beyond * 3 / 10) as u16;
-        // From 0.1% on a loss is answered.
-        let loss = loss.min((loss - loss / 20).max(1_000));
-        self.fec_ppm_for(priority, loss, burst)
+        let burst = burst - (beyond * 3 / 10 * held / 256) as u16;
+        let loss = loss - loss / 20 * held / 256;
+        // (From 0.1% on a loss is answered.)
+        self.fec_ppm_for(priority, loss.max(1_000), burst)
     }
 
     /// Whether the repairs of this frame are the last that can still complete
@@ -178,7 +185,7 @@ impl Session {
         last_sent_seq: u32,
         meta: SourceMeta,
     ) -> bool {
-        if meta.frag_count >= SHORT_FRAME || !self.asks_at_frame_end() {
+        if !(2..SHORT_FRAME).contains(&meta.frag_count) || !self.asks_at_frame_end() {
             return false;
         }
         let before = last_sent_seq.wrapping_sub(u32::from(meta.frag_idx) + 1);

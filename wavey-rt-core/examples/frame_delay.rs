@@ -15,6 +15,7 @@
 //!   rx_window=48     the receiver's, if it is another
 //!   plan=spread      RepairTiming: or frame-end, or one for each end: frame-end/spread
 //!   fec=adaptive     or off                  link=0          Mbit/s of the way there (0: no limit)
+//!   queue=0          the longest wait in front of that link, ms (0: any); what would wait longer is lost
 //!   tick=0           the receiver's timers run every so many us only (0: on time)
 //!   streams=64       streams for each line   secs=20         length of each
 //!   skip=1           leave out the first seconds, in which the sender learns of the loss
@@ -57,6 +58,8 @@ struct Case {
     /// Of the sender and of the receiver.
     plan: [RepairTiming; 2],
     link_mbps: f64,
+    /// The longest a datagram waits for the link (0: no limit).
+    queue_us: f64,
 }
 
 struct Rng(u64);
@@ -307,11 +310,12 @@ fn run(c: &Case, seed: u64) -> Sum {
             }
             // A queue in front of a link of that rate, then the loss.
             let mut at_us = now + owd;
-            if c.link_mbps > 0.0 {
+            let full = c.queue_us > 0.0 && link_free_us - now as f64 > c.queue_us;
+            if c.link_mbps > 0.0 && !full {
                 link_free_us = link_free_us.max(now as f64) + (n + 28) as f64 * 8.0 / c.link_mbps;
                 at_us = link_free_us as u64 + owd;
             }
-            if !lost {
+            if !lost && !full {
                 order += 1;
                 wire.push(InFlight {
                     at_us,
@@ -453,6 +457,7 @@ fn main() {
                                     let c = Case {
                                         plan: [timing(a), timing(b)],
                                         link_mbps: num("link", "0")[0],
+                                        queue_us: num("queue", "0")[0] * 1_000.0,
                                         rtt_us: (rtt * 1_000.0) as u64,
                                         loss: loss / 100.0,
                                         burst,

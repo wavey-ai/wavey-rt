@@ -2317,15 +2317,18 @@ impl Session {
     #[inline]
     fn maybe_schedule_proactive_fec(&mut self, now_us: u64, last_sent_seq: u32, meta: SourceMeta) {
         let (prio, _) = Priority::from_flags(meta.flags);
-        let rate_ppm = self.repair_rate_ppm(prio, meta.frag_count);
+        let as_spread = self.is_last_help_for_frame_before(now_us, last_sent_seq, meta);
+        let rate_ppm = if as_spread {
+            self.target_proactive_fec_ppm(prio)
+        } else {
+            self.repair_rate_ppm(prio, meta.frag_count)
+        };
         if rate_ppm == 0 {
             self.fec_credit = 0;
             return;
         }
         self.fec_credit = self.fec_credit.saturating_add(rate_ppm);
-        if self.holds_repairs(meta, rate_ppm)
-            && !self.is_last_help_for_frame_before(now_us, last_sent_seq, meta)
-        {
+        if !as_spread && self.holds_repairs(meta, rate_ppm) {
             self.schedule_fec_at_frame_end(now_us, last_sent_seq, meta, prio, rate_ppm);
             return;
         }
