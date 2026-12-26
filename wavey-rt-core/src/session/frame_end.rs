@@ -44,6 +44,10 @@ const FRAME_WAIT_US: u64 = 25_000;
 /// keeps 64 packets more behind the first missing one than its own
 /// `fec_window`, and that is 32 or more in every preset.
 const TWO_FRAMES: u16 = 96;
+/// A repair covers no more than so many frames before its own, except as far
+/// as `fec_window` reaches. In a queue that never drains older ones are
+/// already given up, and what is missing of them is only in the way.
+const FRAMES_BEFORE: u32 = 5;
 /// Repairs of a longer frame cover no more than `fec_window`. Such a frame has
 /// many repairs, and a wider one takes the sender more work. Measured with 5%
 /// loss and 8% in bursts of 4 (EPYC 9845, 26 December 2026): with 96 packets a
@@ -94,12 +98,16 @@ pub enum RepairTiming {
     /// each one mends any loss of the frame, so that more frames are complete when
     /// the last packet is in, instead of a round trip or a frame later.
     ///
-    /// With [`DeliveryMode::Immediate`] each also covers the frame before, as
-    /// far as the receiver has not acknowledged it: up to twice
+    /// With [`DeliveryMode::Immediate`] each also covers the frames before, as
+    /// far as the receiver has not acknowledged them: up to twice
     /// [`fec_window`](super::SessionConfig::fec_window), and no more than 96
-    /// packets if `fec_window` is smaller. (The repairs of a frame of more than
-    /// 200 packets cover `fec_window`.) Of a frame of more than two thirds of
-    /// what a repair covers, only the last quarter keeps its repairs back, or the last half
+    /// packets if `fec_window` is smaller. It reaches back five frames at most,
+    /// unless `fec_window` is more than they are. And if it would cover less than
+    /// half of what is not acknowledged of a frame more than twice as long, as a
+    /// keyframe, it covers `fec_window` or twice the length of its own frame.
+    /// (The repairs of a frame of more than 200 packets, or of a single one,
+    /// cover `fec_window`.) Of a frame of more than two thirds of what a repair
+    /// covers, only the last quarter keeps its repairs back, or the last half
     /// from 25 repairs per 100 packets on; up to there they leave as with
     /// `Spread`. With playout-time delivery frames of more than two thirds of
     /// `fec_window` are sent as with `Spread`.
@@ -116,13 +124,12 @@ impl Session {
         self.cfg.repair_timing == RepairTiming::FrameEnd
     }
 
-    /// How many packets a repair covers that is sent for a frame of `count`:
-    /// with `FrameEnd` and immediate delivery the frame and the one before it,
-    /// where that takes no more than twice `fec_window` and the frame is not
-    /// longer than `LONG_FRAME`.
+    /// How many packets a repair covers at most that is sent for a frame of
+    /// `count`: with `FrameEnd` and immediate delivery up to twice
+    /// `fec_window`, where the frame is not longer than `LONG_FRAME`.
     ///
     /// Over a round trip longer than the time between two frames nothing else
-    /// can still mend the frame before when this one comes. With `Spread` the
+    /// can still mend the frames before when this one comes. With `Spread` the
     /// repairs early in a frame do that. Behind the frame a window of
     /// `fec_window` no longer reaches back far enough. (At emission the window
     /// loses what the receiver has acknowledged by then: on a short way, and
@@ -130,11 +137,52 @@ impl Session {
     #[inline]
     pub(super) fn repair_window(&self, count: u16) -> u16 {
         let window = self.cfg.fec_window;
-        if !self.asks_at_frame_end() || count > LONG_FRAME {
+        if !self.asks_at_frame_end() || !(2..=LONG_FRAME).contains(&count) {
             return window;
         }
-        let most = TWO_FRAMES.min(window.saturating_mul(2)).max(window);
-        count.saturating_mul(2).clamp(window, most)
+        TWO_FRAMES.min(window.saturating_mul(2)).max(window)
+    }
+
+    /// How many packets a repair covers that is queued behind `last_sent_seq`,
+    /// a packet of the frame `meta`, when `avail` packets are not acknowledged.
+    ///
+    /// Behind a keyframe that did not fit the queue of the link its end is
+    /// missing, and all repairs behind it too. The frames that follow are its
+    /// last help, so their repairs reach back beyond the frame before. But a
+    /// repair that covers only a small part of so long a frame may have more
+    /// missing packets in it than the others can make up for, and then it mends
+    /// nothing of its own frame either. So it does not reach further back for
+    /// less than half of a frame more than twice as long.
+    ///
+    /// `fec_window` and twice the length of its frame it covers in any case.
+    /// Where a link only loses packets that is the last help for the end of a
+    /// keyframe: with less, those of 180 and 240 packets were lost for good.
+    fn covered(&self, last_sent_seq: u32, meta: SourceMeta, avail: u32) -> u32 {
+        let window = u32::from(self.window_behind(meta)).min(avail);
+        if !self.asks_at_frame_end() || !(2..=LONG_FRAME).contains(&meta.frag_count) {
+            return window;
+        }
+        // The packets of this frame and of those before it, frame by frame.
+        let mut own = u32::from(meta.frag_idx) + 1;
+        for _ in 0..FRAMES_BEFORE {
+            if own >= window {
+                return window;
+            }
+            let last = last_sent_seq.wrapping_sub(own);
+            let slot = self.snd.get(last as usize & self.snd_mask);
+            let Some(before) = slot.filter(|s| s.seq == last) else {
+                return window;
+            };
+            let count = u32::from(before.frag_idx) + 1;
+            if before.frag_count > 2 * meta.frag_count
+                && 2 * (window - own) < count.min(avail - own)
+            {
+                break;
+            }
+            own += count;
+        }
+        let near = self.cfg.fec_window.max(2 * meta.frag_count);
+        own.max(u32::from(near)).min(window)
     }
 
     /// How many of the last packets of a frame of `count` share the repairs
@@ -364,11 +412,9 @@ impl Session {
         } else {
             u64::MAX
         };
-        let avail = last_sent_seq.wrapping_sub(self.snd_first).wrapping_add(1) as usize;
-        let mut w = usize::from(self.window_behind(meta))
-            .min(avail)
-            .max(1);
-        let mut win_base = last_sent_seq.wrapping_sub((w - 1) as u32);
+        let avail = last_sent_seq.wrapping_sub(self.snd_first).wrapping_add(1);
+        let mut w = self.covered(last_sent_seq, meta, avail).max(1);
+        let mut win_base = last_sent_seq.wrapping_sub(w - 1);
         // Time-bound the sliding window so proactive repairs never mix in
         // already-expired source packets (prevents window poisoning on low-rate
         // audio and tight-budget inter-frame boundaries).
