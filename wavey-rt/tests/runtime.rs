@@ -340,6 +340,38 @@ fn broadcast_shares_one_buffer_and_keeps_frame_order() {
     assert_eq!(Arc::strong_count(&small), 1);
 }
 
+/// `EngineConfig::max_train_bytes` reaches the engines of a runtime.
+#[test]
+fn a_broadcast_leaves_in_trains_no_longer_than_configured() {
+    let trains = |most: u32| {
+        let mut cfg = RuntimeConfig::shards(2);
+        cfg.engine.max_train_bytes = most;
+        let rt = Runtime::bind_with(local(), cfg).unwrap();
+        let mut edge = Edge::new();
+        let pairs = pair(&rt, &mut edge, 4, 2);
+        let payload = pattern(0, 0, 30 * 1316);
+        for f in 0..4 {
+            rt.broadcast_frame(f, Priority::Idr, Arc::from(&payload[..]));
+        }
+        edge.pump_until("4 frames for everybody", |e| {
+            pairs.iter().all(|&(_, _, id)| e.count(id) == 4)
+        });
+        for &(_, _, id) in &pairs {
+            assert!(edge.frames[&id].iter().all(|f| f.payload == payload));
+        }
+        let io: Vec<_> = (0..2).map(|s| rt.engine_stats(s).unwrap()).collect();
+        let sum = |f: fn(&wavey_rt::EngineStats) -> u64| io.iter().map(f).sum::<u64>();
+        (sum(|s| s.gso_segments), sum(|s| s.gso_trains))
+    };
+    let (in_them, short) = trains(5_000);
+    let (in_long, long) = trains(0);
+    if cfg!(target_os = "linux") {
+        assert!(in_them >= 4 * 4 * 29, "{in_them} in {short}");
+        assert!(in_them <= 3 * short, "{in_them} in {short}");
+        assert!(in_long > 8 * long, "{in_long} in {long}");
+    }
+}
+
 /// The application can have the buffer of a broadcast back, to fill it again,
 /// as soon as every shard has finished with it.
 #[test]

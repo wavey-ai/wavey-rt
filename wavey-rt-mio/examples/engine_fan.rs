@@ -7,23 +7,31 @@
 //! ```text
 //! engine_fan serve listen=0.0.0.0:21480 viewers=512 shards=8 io=epoll|uring
 //!                  [feedback_wait_us=1000] [frame=10528] [fps=24] [secs=4]
+//!                  [repairs=spread|frame-end] [max_train=18000] [latency_ms=80]
 //! engine_fan view  peer=HOST:21480 viewers=512 [threads=8] [fps=24] [secs=4]
-//!                  [feedback=on-change|steady]
+//!                  [feedback=on-change|steady] [repairs=...] [latency_ms=80]
+//!                  [bind=ADDRESS:PORT] [skip_ms=1000]
 //! ```
 //!
 //! The viewers connect first, each from a socket of its own (512 of them need
 //! `ulimit -n` above 1,024). When all are there the server prints `ready`,
 //! waits a second and sends. Both print one JSON line. The viewers' delays are
-//! measured from the server's clock and given without the smallest one, which
-//! contains the difference of the clocks; `last` is the viewer that had a frame
-//! last. The viewers report as `FeedbackMode::OnChange` says, as viewers of a
-//! server should; figures from before 25 December 2026 are `feedback=steady`.
+//! measured from the server's clock and given without the smallest one
+//! (`least_ms`), which contains the difference of the clocks; `last` is the
+//! viewer that had a frame last. `late` counts the frames that came more than
+//! half a frame interval after the quickest one of the same viewer. With
+//! `skip_ms` the frames of so long at the start count nowhere, and `bind` gives
+//! the viewers the ports from that one upwards, so that a filter on the way can
+//! treat them differently. The viewers report as `FeedbackMode::OnChange` says,
+//! as viewers of a server should; figures from before 25 December 2026 are
+//! `feedback=steady`.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wavey_rt_core::{
-    DeliveryMode, FecMode, FeedbackMode, Priority, SessionConfig, DEFAULT_MTU_PAYLOAD as MTU,
+    DeliveryMode, FecMode, FeedbackMode, Priority, RepairTiming, SessionConfig,
+    DEFAULT_MTU_PAYLOAD as MTU,
 };
 use wavey_rt_mio::{Engine, EngineConfig, IoBackend, Poll, ShardGroup, Token, Waiter};
 
@@ -49,6 +57,11 @@ fn session() -> SessionConfig {
         delivery_mode: DeliveryMode::Immediate,
         fec_mode: FecMode::Adaptive,
         ring_slots: 1_024,
+        repair_timing: match arg("repairs", String::from("spread")).as_str() {
+            "spread" => RepairTiming::Spread,
+            "frame-end" => RepairTiming::FrameEnd,
+            other => panic!("repairs={other}: spread or frame-end"),
+        },
         ..SessionConfig::default()
     }
 }
@@ -73,6 +86,7 @@ fn engine() -> EngineConfig {
         _ => IoBackend::Auto,
     };
     cfg.feedback_wait_us = arg("feedback_wait_us", 0);
+    cfg.max_train_bytes = arg("max_train", 0);
     cfg.handshakes_per_turn = u32::MAX;
     cfg.admission.max_sessions = 1 << 20;
     cfg.admission.max_unproven = 1 << 20;
@@ -109,13 +123,15 @@ fn serve() {
     });
     let sum = |f: fn(&ShardOut) -> u64| outs.iter().map(f).sum::<u64>();
     println!(
-        "{{\"role\":\"engine-fan\",\"io\":\"{:?}\",\"viewers\":{viewers},\"shards\":{shards},\"turns\":{},\"quiet_waits\":{},\"passes\":{},\"recv_packets\":{},\"send_packets\":{},\"rexmits\":{},\"srtt_us_max\":{},\"rttvar_us_max\":{},\"wait_ms\":{}}}",
+        "{{\"role\":\"engine-fan\",\"io\":\"{:?}\",\"viewers\":{viewers},\"shards\":{shards},\"turns\":{},\"quiet_waits\":{},\"passes\":{},\"recv_packets\":{},\"send_packets\":{},\"trains\":{},\"in_trains\":{},\"rexmits\":{},\"srtt_us_max\":{},\"rttvar_us_max\":{},\"wait_ms\":{}}}",
         outs[0].io,
         sum(|o| o.turns),
         sum(|o| o.quiet),
         sum(|o| o.passes),
         sum(|o| o.recv),
         sum(|o| o.sent),
+        sum(|o| o.trains),
+        sum(|o| o.in_trains),
         sum(|o| o.rexmits),
         outs.iter().map(|o| o.srtt).max().unwrap_or(0),
         outs.iter().map(|o| o.rttvar).max().unwrap_or(0),
@@ -130,6 +146,8 @@ struct ShardOut {
     passes: u64,
     recv: u64,
     sent: u64,
+    trains: u64,
+    in_trains: u64,
     rexmits: u64,
     srtt: u32,
     rttvar: u32,
@@ -194,6 +212,8 @@ fn shard(
         passes: after.turns - before.turns,
         recv: after.recv_packets - before.recv_packets,
         sent: after.send_packets - before.send_packets,
+        trains: after.gso_trains - before.gso_trains,
+        in_trains: after.gso_segments - before.gso_segments,
         rexmits: stats
             .iter()
             .map(|s| s.repairs_coded_arq_sent + s.pkts_rexmit)
@@ -207,12 +227,12 @@ fn view() {
     let (viewers, threads): (usize, usize) = (arg("viewers", 512), arg("threads", 8));
     let (fps, secs): (u64, u64) = (arg("fps", 24), arg("secs", 4));
     let peer: SocketAddr = arg("peer", "127.0.0.1:21480".parse().unwrap());
-    let outs: Vec<(usize, Vec<(usize, i64)>)> = std::thread::scope(|s| {
+    let outs: Vec<(usize, Vec<Came>)> = std::thread::scope(|s| {
         let threads: Vec<_> = (0..threads)
             .map(|t| {
                 s.spawn(move || {
                     viewer_thread(
-                        (t..viewers).step_by(threads).count(),
+                        (t..viewers).step_by(threads),
                         peer,
                         (fps * secs) as usize,
                     )
@@ -222,13 +242,20 @@ fn view() {
         threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
     let connected: usize = outs.iter().map(|o| o.0).sum();
-    let late: Vec<(usize, i64)> = outs.into_iter().flat_map(|o| o.1).collect();
+    let first = (arg("skip_ms", 0u64) * fps).div_ceil(1_000) as usize;
+    let mut late: Vec<Came> = outs.into_iter().flat_map(|o| o.1).collect();
+    late.retain(|l| l.0 >= first);
     let least = late.iter().map(|l| l.1).min().unwrap_or(0);
+    let mut quickest = vec![i64::MAX; viewers];
+    late.iter()
+        .for_each(|&(_, at, v)| quickest[v] = quickest[v].min(at));
+    let half = 500_000 / fps as i64;
+    let slow = late.iter().filter(|l| l.1 - quickest[l.2] > half).count();
     // Every viewer's frames, and of each frame the viewer that had it last.
     let mut all: Vec<i64> = late.iter().map(|l| l.1 - least).collect();
-    let mut last = vec![0; (fps * secs) as usize];
+    let mut last = vec![0; (fps * secs) as usize - first];
     late.iter()
-        .for_each(|&(fid, at)| last[fid] = last[fid].max(at - least));
+        .for_each(|&(fid, at, _)| last[fid - first] = last[fid - first].max(at - least));
     all.sort_unstable();
     last.sort_unstable();
     let p = |of: &[i64], p: f64| {
@@ -237,9 +264,9 @@ fn view() {
             .map_or(0.0, |&us| us as f64 / 1e3)
     };
     println!(
-        "{{\"role\":\"engine-view\",\"connected\":{connected},\"frames_ok\":{},\"frames_total\":{},\"delay_p50_ms\":{:.3},\"delay_p95_ms\":{:.3},\"delay_p99_ms\":{:.3},\"delay_p999_ms\":{:.3},\"delay_mean_ms\":{:.4},\"last_p50_ms\":{:.3},\"last_p95_ms\":{:.3}}}",
+        "{{\"role\":\"engine-view\",\"connected\":{connected},\"frames_ok\":{},\"frames_total\":{},\"delay_p50_ms\":{:.3},\"delay_p95_ms\":{:.3},\"delay_p99_ms\":{:.3},\"delay_p999_ms\":{:.3},\"delay_mean_ms\":{:.4},\"last_p50_ms\":{:.3},\"last_p95_ms\":{:.3},\"late\":{slow},\"least_ms\":{:.3}}}",
         all.len(),
-        viewers as u64 * fps * secs,
+        viewers * last.len(),
         p(&all, 0.5),
         p(&all, 0.95),
         p(&all, 0.99),
@@ -247,12 +274,22 @@ fn view() {
         all.iter().sum::<i64>() as f64 / 1e3 / all.len().max(1) as f64,
         p(&last, 0.5),
         p(&last, 0.95),
+        least as f64 / 1e3,
     );
 }
 
-/// Runs `n` viewers until nothing has come for a second; returns how many
-/// connected and each complete frame's number and age (µs, by two clocks).
-fn viewer_thread(n: usize, peer: SocketAddr, frames: usize) -> (usize, Vec<(usize, i64)>) {
+/// A complete frame: its number, its age (µs, by two clocks) and the viewer.
+type Came = (usize, i64, usize);
+
+/// Runs the viewers `who` until nothing has come for a second; returns how many
+/// connected and their complete frames.
+fn viewer_thread(
+    who: impl Iterator<Item = usize>,
+    peer: SocketAddr,
+    frames: usize,
+) -> (usize, Vec<Came>) {
+    let who: Vec<usize> = who.collect();
+    let n = who.len();
     let mut poll = Poll::new().unwrap();
     let local: SocketAddr = if peer.is_ipv6() {
         "[::]:0"
@@ -261,10 +298,15 @@ fn viewer_thread(n: usize, peer: SocketAddr, frames: usize) -> (usize, Vec<(usiz
     }
     .parse()
     .unwrap();
+    let first: SocketAddr = arg("bind", local);
+    let at = |v: usize| match first.port() {
+        0 => first,
+        port => SocketAddr::new(first.ip(), port + v as u16),
+    };
     let mut engs: Vec<(Engine, u32)> = (0..n)
         .map(|k| {
             let mut eng =
-                Engine::bind_with(poll.registry(), Token(k), local, &EngineConfig::default())
+                Engine::bind_with(poll.registry(), Token(k), at(who[k]), &EngineConfig::default())
                     .unwrap();
             let id = eng.connect(Instant::now(), peer, viewer());
             (eng, id)
@@ -301,7 +343,7 @@ fn viewer_thread(n: usize, peer: SocketAddr, frames: usize) -> (usize, Vec<(usiz
                 let have = &mut got[k * frames + fid];
                 *have += 1;
                 if *have == count {
-                    late.push((fid, wall_us() as i64 - stamp as i64));
+                    late.push((fid, wall_us() as i64 - stamp as i64, who[k]));
                     last = Instant::now() + Duration::from_secs(1);
                 }
             }

@@ -1,8 +1,11 @@
 //! Engine datapath tests over real loopback UDP sockets.
 
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
-use wavey_rt_core::{FecMode, Priority, SessionConfig};
+use wavey_rt_core::{
+    crypto::AEAD_TAG_LEN, wire::MEDIA_HDR_LEN, FecMode, Priority, SessionConfig, DEFAULT_MTU_PAYLOAD,
+};
 #[cfg(target_os = "linux")]
 use wavey_rt_mio::os::libc::lab as libc;
 use wavey_rt_mio::{
@@ -135,6 +138,56 @@ fn gso_opt_out_sends_plain_datagrams() {
         cfg!(target_os = "linux"),
         "set_gso(true) follows kernel support"
     );
+}
+
+/// `EngineConfig::max_train_bytes` holds on every back end, can be changed
+/// while the engine runs, and changes nothing about what arrives.
+#[test]
+fn no_train_is_longer_than_the_engine_may_make_it() {
+    // A frame of 30 full datagrams and a shorter one.
+    const FRAME: usize = 30 * DEFAULT_MTU_PAYLOAD + 200;
+    const FULL: u32 = (MEDIA_HDR_LEN + DEFAULT_MTU_PAYLOAD + AEAD_TAG_LEN) as u32;
+    for io in [IoBackend::Epoll, IoBackend::Uring] {
+        let mut cfg = EngineConfig::default();
+        assert_eq!(cfg.max_train_bytes, 0, "off by default");
+        cfg.io = io;
+        // Three full datagrams to the byte: not the last one of a frame too,
+        // which is shorter and could end their train.
+        cfg.max_train_bytes = 3 * FULL;
+        let any: SocketAddr = ANY.parse().unwrap();
+        if let Err(e) = Engine::open(any, &cfg) {
+            assert_eq!((io, e.kind()), (IoBackend::Uring, ErrorKind::Unsupported));
+            eprintln!("SKIP: {e}");
+            continue;
+        }
+        let mut p = connected_pair(&cfg, &EngineConfig::default());
+        let trains = |p: &mut Pair| {
+            let before = p.tx.io_stats();
+            assert_eq!(pump_frames(p, 4, FRAME), 4 * FRAME);
+            let after = p.tx.io_stats();
+            let sent = after.send_packets - before.send_packets;
+            assert!(sent >= 4 * 31, "{sent} datagrams");
+            let trains = after.gso_trains - before.gso_trains;
+            (trains, after.gso_segments - before.gso_segments)
+        };
+        let (short, in_them) = trains(&mut p);
+        if !cfg!(target_os = "linux") {
+            assert_eq!(short, 0);
+            continue;
+        }
+        assert!(in_them <= 3 * short, "{io:?}: {in_them} in {short}");
+        assert!(2 * in_them > 5 * short, "{io:?}: {in_them} in {short}: three fit");
+        // (The last one of a frame goes alone, and so does what the pacer lets
+        // go alone.)
+        assert!(in_them >= 4 * 20, "{io:?}: {in_them} in trains");
+        // As long as the kernel takes them, which is a whole frame here.
+        p.tx.set_max_train_bytes(0);
+        let (long, in_them) = trains(&mut p);
+        assert!(in_them > 10 * long, "{io:?}: {in_them} in {long}");
+        // Less than any datagram: each goes alone.
+        p.tx.set_max_train_bytes(1);
+        assert_eq!(trains(&mut p), (0, 0), "{io:?}");
+    }
 }
 
 const RX_TOKEN: Token = Token(1);

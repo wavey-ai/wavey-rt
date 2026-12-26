@@ -167,6 +167,8 @@ pub(crate) struct RingTx {
     /// Until then the socket counts as one that fills: one message an enter.
     careful_until: u64,
     gso: bool,
+    /// Most bytes in a train.
+    pub train_bytes: usize,
     /// Hosts that refused a train.
     refusals: Refusals,
     /// The ring switched this socket to plain sends: ask it for trains
@@ -201,6 +203,7 @@ impl RingTx {
             retry_us,
             careful_until: 0,
             gso,
+            train_bytes: batch::GSO_MAX_BYTES,
             refusals: Refusals::new(),
             gso_reenable: false,
             now: 0,
@@ -256,7 +259,7 @@ impl RingTx {
     /// Takes in the `len` bytes just written to [`slot`](Self::slot). The
     /// rule for joining the message before it is `batch::train_len`'s (one
     /// destination, one non-zero connection id, equal sizes with an
-    /// optional shorter last one, the kernel's segment and byte limits),
+    /// optional shorter last one, the kernel's segment limit, `train_bytes`),
     /// plus: one session.
     #[inline]
     fn commit(
@@ -286,7 +289,7 @@ impl RingTx {
                 && len != 0
                 && len <= last.seg as usize
                 && (last.count as usize) < batch::GSO_MAX_SEGMENTS
-                && last.len as usize + len <= batch::GSO_MAX_BYTES
+                && last.len as usize + len <= self.train_bytes
                 && self.buf[at + 4..at + 8] == conn
             {
                 last.len += len as u32;
@@ -689,6 +692,13 @@ impl Engine {
     pub(crate) fn ring_set_gso(&mut self, on: bool) {
         if let Some(io) = self.ring.as_mut() {
             io.tx.set_gso(on);
+        }
+    }
+
+    /// See [`Engine::set_max_train_bytes`].
+    pub(crate) fn ring_set_train_bytes(&mut self, bytes: usize) {
+        if let Some(io) = self.ring.as_mut() {
+            io.tx.train_bytes = bytes;
         }
     }
 
@@ -1345,6 +1355,15 @@ mod tests {
         assert_eq!(shape(&tx), [(46, 64_400), (4, 5600)]);
         // The bytes lie back to back, in order.
         assert_eq!(tx.recs[1].off, 64_400);
+        // A limit of the caller's holds to the byte.
+        let mut tx = RingTx::new(-1, true, 0);
+        tx.train_bytes = 5_600;
+        for len in [1400, 1400, 1400, 1400, 1400, 1400, 1400, 1400, 1401] {
+            put(&mut tx, len, 5, dst(4), 0);
+        }
+        tx.train_bytes = 1_400;
+        put(&mut tx, 1400, 5, dst(4), 0);
+        assert_eq!(shape(&tx), [(4, 5600), (4, 5600), (1, 1401), (1, 1400)]);
         // GSO off, or a host that refuses trains: one message per datagram.
         let mut tx = RingTx::new(-1, false, 0);
         put(&mut tx, 1200, 9, dst(1), 0);

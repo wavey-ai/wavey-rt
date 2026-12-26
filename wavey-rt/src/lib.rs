@@ -189,7 +189,8 @@ pub struct RuntimeConfig {
     /// Socket and datapath options of every shard's engine. For a server of
     /// many viewers look at [`EngineConfig::feedback_wait_us`]: with 1,000
     /// there, broadcasts to 512 and 1,280 viewers cost 30 and 40% fewer
-    /// processor cycles.
+    /// processor cycles. Behind a rate limit on the server's own card see
+    /// [`EngineConfig::max_train_bytes`].
     pub engine: EngineConfig,
     /// Accept incoming 1-RTT connections with this session template (the
     /// same on every shard). Accepted sessions join the broadcast set and

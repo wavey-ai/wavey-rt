@@ -1412,6 +1412,23 @@ pub struct EngineConfig {
     /// brings it about.) A destination that fails for a plain datagram as
     /// well is not counted against GSO.
     pub gso: bool,
+    /// Longest GSO train, in bytes of UDP payload. Default 0: as long as the
+    /// kernel takes them (64 datagrams, 65,507 bytes) and the sessions' pace
+    /// allows, by default 32 full datagrams of a session at once. A limit
+    /// below two datagrams sends every one alone. What goes on the wire, and
+    /// in which order, is the same with any value; without
+    /// [`gso`](Self::gso) it means nothing.
+    ///
+    /// For a server behind a `tbf` on its own host whose burst is shorter
+    /// than what a session sends at once: the `tbf` cuts a train that is
+    /// longer than the burst into single packets, and the viewers' kernels
+    /// then handle each one. Set this to the burst less the headers (42
+    /// bytes a datagram over IPv4 and Ethernet, 62 over IPv6), 18,000 for one
+    /// of 20 kB. Leave it alone otherwise. Without a limit on the rate short
+    /// trains cost CPU time, and behind one that lets long trains pass (an
+    /// `htb`, a `tbf` with a larger burst) they cost the viewers more.
+    /// Figures are in `docs/PROTOCOL.md`, under `RepairTiming`.
+    pub max_train_bytes: u32,
     /// Whether to take trains from the kernel whole (`UDP_GRO`, Linux 5.0+):
     /// datagrams of one sender that a GSO send or the network card's receive
     /// path put together cross into the engine in one copy and are taken
@@ -1605,6 +1622,7 @@ impl Default for EngineConfig {
         Self {
             reuse_port: false,
             gso: true,
+            max_train_bytes: 0,
             gro: UdpGro::Auto,
             handshakes_per_turn: 8,
             handshake_budget_us: 250,
@@ -2100,7 +2118,9 @@ impl Engine {
                 // (Whether a group's sockets take trains is for the group to
                 // say, and not every one of its engines could follow.)
                 let trains = config.gro == UdpGro::On && shard.is_none();
-                Some(Box::new(ring_io::RingIo::new(&sock, gso, own_wait, trains)?))
+                let mut io = ring_io::RingIo::new(&sock, gso, own_wait, trains)?;
+                io.tx.train_bytes = batch::longest_train(config.max_train_bytes);
+                Some(Box::new(io))
             }
         };
         #[cfg(target_os = "linux")]
@@ -2145,6 +2165,8 @@ impl Engine {
         let mut sender = Box::new(batch::Sender::new());
         #[cfg(any(target_os = "linux", target_os = "android"))]
         sender.set_gso(gso);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        sender.set_train_bytes(batch::longest_train(config.max_train_bytes));
         let mut rx_batch = Box::new(batch::RecvBatch::new());
         // Where the ring receives it has seen to that.
         #[cfg(target_os = "linux")]
@@ -2276,6 +2298,17 @@ impl Engine {
             .set_gso(on && batch::Sender::probe_gso(&self.sock));
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = on;
+    }
+
+    /// Changes [`EngineConfig::max_train_bytes`] at run time, for what is
+    /// staged from now on. (0: as long as the kernel takes them.)
+    pub fn set_max_train_bytes(&mut self, bytes: u32) {
+        #[cfg(target_os = "linux")]
+        self.ring_set_train_bytes(batch::longest_train(bytes));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.sender.set_train_bytes(batch::longest_train(bytes));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = bytes;
     }
 
     /// Reports the events of a [`Waiter::wait`] on the poll this engine is
