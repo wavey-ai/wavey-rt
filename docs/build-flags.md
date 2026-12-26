@@ -67,12 +67,19 @@ server's CPUs. `engine_fan` (24 frames a second of 8 datagrams) is what `scripts
 It never runs `runtime_fan` (50 frames of 160 bytes) nor `fanout_bench` (4 contributors, 24 frames a
 second); training with `fanout_bench` as well gave that program no more than chance.
 
-How much a server gains depends on the program, and a little on the build. With two other builds,
-trained separately, before the cryptography became our own, `engine_fan` gained 12.6 % [-14.0, -11.8]
-and 10.7 % [-12.0, -9.2] of its CPU time, 6.8 % [-10.3, -5.9] and 4.4 % [-7.5, -2.2] of all cycles, and
-`fanout_bench` 2.9 % [-5.8, -0.8] of its CPU time (20 runs). The 99th percentile of `engine_fan`'s delay
-was 4 % lower here ([-8.2, -2.5] with epoll, [-7.3, -0.3] with io_uring), and no lower with those two
-builds. Fat LTO alone is worth little to a server, and with io_uring nothing that could be measured.
+How much a server gains depends on the program, and a little on the build. The table is of commit
+054b299 with fat LTO. Three other builds, each trained by itself, gave for `engine_fan` with epoll:
+
+| | runs | server's CPU time | all cycles on its CPUs |
+| --- | --- | --- | --- |
+| before the cryptography became our own | 10 | -12.6 % [-14.0, -11.8] | -6.8 % [-10.3, -5.9] |
+| the same code, trained and measured by somebody else | 10 | -10.7 % [-12.0, -9.2] | -4.4 % [-7.5, -2.2] |
+| commit 5e99a4a, later than the table | 24 | -9.4 % [-10.8, -6.9] | -3.8 % [-6.5, -0.2] |
+
+`fanout_bench` gained 2.9 % [-5.8, -0.8] of its CPU time in the second of them (20 runs). The 99th
+percentile of `engine_fan`'s delay was 4 % lower in the builds of the table ([-8.2, -2.5] with epoll,
+[-7.3, -0.3] with io_uring), but not measurably so in the other three. Fat LTO alone is worth little to
+a server, and with io_uring nothing that could be measured.
 
 ## One engine with 512 sessions
 
