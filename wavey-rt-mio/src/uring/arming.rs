@@ -734,7 +734,8 @@ fn a_wait_for_many_is_one_system_call() {
         let mut ready = 0;
         while ready < 40 {
             let before = ring.stats().enters;
-            let now = ring.submit_and_wait(200, None).unwrap();
+            // (As many as come, so that a wait that goes on by itself ends too.)
+            let now = ring.submit_and_wait(40, None).unwrap();
             assert_eq!(ring.stats().enters - before, 1, "{defer_taskrun}");
             assert!(now > ready, "{defer_taskrun}: {now} after {ready}");
             ready = now;
