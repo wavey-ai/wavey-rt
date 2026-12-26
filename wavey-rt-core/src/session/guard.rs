@@ -129,12 +129,20 @@ struct Seen {
 /// it is still a number.
 const FIRST: u64 = 1 << 32;
 
+/// How far ahead of the newest a datagram may be: at 30,000 packets a second
+/// the packets of six hours. Sequence numbers come round, so one further on
+/// is taken for one of long ago that is repeated.
+const AHEAD: i32 = 5 << 27;
+
 impl Default for Seen {
+    /// None has arrived. The one after the newest is not number 0 but one that
+    /// no session begins with: the first is counted by those on other paths.
     fn default() -> Self {
+        const NONE: u64 = FIRST + u32::MAX as u64;
         Self {
-            newest: FIRST - 1,
-            run: FIRST,
-            noted: FIRST,
+            newest: NONE - 1,
+            run: NONE,
+            noted: NONE,
             bits: Box::default(),
         }
     }
@@ -342,17 +350,32 @@ impl ReplayGuard {
 
     #[inline(never)]
     fn arrived_far(&mut self, kind: Kind, path: u8, seq: u32) -> Arrival {
+        if self.long_ago(kind, seq) {
+            return Arrival::Unproven;
+        }
         let i = self.index_of(path);
         let seq = self.count(kind, seq);
         self.paths[i].1[kind as usize].mark_disorder(seq, self.words)
+    }
+
+    /// The newest of `kind` on any path.
+    #[inline]
+    fn newest(&self, kind: Kind) -> Option<u64> {
+        let of_kind = self.paths.iter().map(|p| &p.1[kind as usize]);
+        of_kind.filter(|s| !s.is_empty()).map(|s| s.newest).max()
+    }
+
+    /// Whether `seq` is too far ahead to be ahead (see [`AHEAD`]).
+    pub fn long_ago(&self, kind: Kind, seq: u32) -> bool {
+        self.newest(kind)
+            .is_some_and(|n| seq.wrapping_sub(n as u32) as i32 > AHEAD)
     }
 
     /// `seq` counted on past 32 bits: the one nearest to the newest of its
     /// kind on any path.
     #[inline]
     fn count(&self, kind: Kind, seq: u32) -> u64 {
-        let of_kind = self.paths.iter().map(|p| &p.1[kind as usize]);
-        match of_kind.filter(|s| !s.is_empty()).map(|s| s.newest).max() {
+        match self.newest(kind) {
             Some(n) => n.wrapping_add_signed(i64::from(seq.wrapping_sub(n as u32) as i32)),
             None => FIRST + u64::from(seq),
         }
@@ -542,10 +565,30 @@ mod tests {
                     assert_eq!(g.arrived(kind, 1, seq as u32), Arrival::Unproven);
                     assert_eq!(g.arrived(kind, 0, seq as u32), Arrival::Newest);
                 }
-                if idle < 1 << 31 {
+                if idle <= 3 << 30 {
                     assert_eq!(g.arrived(kind, 1, 99), Arrival::Unproven);
                 }
                 assert_eq!(g.arrived(kind, 1, at as u32 - 1), Arrival::Late);
+            }
+        }
+    }
+
+    /// A path that so far carried only another kind of datagram, whatever the
+    /// first number of the new kind.
+    #[test]
+    fn a_kind_new_to_a_path_is_counted_as_on_the_others() {
+        for first in [0, 1, 1 << 20, u32::MAX] {
+            let mut g = ReplayGuard::new(4_096);
+            g.arrived(Kind::Repair, 0, 1);
+            g.arrived(Kind::Source, 1, first.wrapping_sub(100));
+            let here = (0..40).chain([42]).map(|n| first.wrapping_add(n));
+            for seq in here.clone() {
+                assert_eq!(g.arrived(Kind::Source, 0, seq), Arrival::Newest, "{first} {seq}");
+            }
+            let late = first.wrapping_add(41);
+            assert_eq!(g.arrived(Kind::Source, 0, late), Arrival::Late, "{first}");
+            for seq in here.chain([late]) {
+                assert_eq!(g.arrived(Kind::Source, 0, seq), Arrival::Unproven, "{first} {seq}");
             }
         }
     }

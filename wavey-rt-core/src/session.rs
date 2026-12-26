@@ -3092,6 +3092,10 @@ impl Session {
         // The retransmit flag is not authenticated: retransmissions are
         // noted too, or one of them could be repeated as an original.
         let arrival = self.arrived(Kind::Source, &common);
+        // (Older than the guard can tell may still be a retransmission in time.)
+        if arrival == Arrival::Unproven && self.replay.long_ago(Kind::Source, seq) {
+            return false;
+        }
         if !is_rexmit && arrival != Arrival::Unproven {
             self.last_echo_ts_us = common.seq;
             self.last_echo_rx_us = now_us;

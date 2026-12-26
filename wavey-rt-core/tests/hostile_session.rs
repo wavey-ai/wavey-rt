@@ -211,7 +211,9 @@ fn a_backup_path_is_followed_after_any_time() {
         for seq in 0..100 {
             step((seq % 2) as u8, seq, &mut over);
         }
-        for from in [idle / 2, idle] {
+        // (In steps no longer than an outage may be.)
+        for eighth in 1..=8 {
+            let from = idle / 8 * eighth;
             (0..100).for_each(|seq| step(0, from + seq, &mut over));
         }
         over = [0; 2];
@@ -282,6 +284,55 @@ fn a_replayed_feedback_changes_nothing() {
     let clean = run(false);
     assert_eq!((clean.4, clean.5), (0, 2));
     assert_eq!(run(true), clean);
+}
+
+/// A peer whose numbers have come round to the other half of their range, and
+/// a datagram recorded at the start. It is as far behind as ever: it says
+/// nothing about where the peer is, and what the peer sends next arrives.
+#[test]
+fn a_datagram_recorded_billions_of_packets_ago_is_not_new() {
+    for ahead in [1u32 << 30, (1 << 31) - 5_000, (1 << 31) + 5_000, 3 << 30] {
+        let (mut rx, k) = session(SessionConfig {
+            delivery_mode: DeliveryMode::Immediate,
+            ..SessionConfig::default()
+        });
+        let mut t = 1_000;
+        let mut give = |rx: &mut Session, seq: u32| {
+            t += 1_000;
+            rx.on_datagram(t, &mut source(seq, t as u32, &[1; 100], &k));
+            let arrival = rx.last_arrival();
+            let mut n = 0;
+            while rx.recv_packet_with(t, |_, _| ()).is_some() {
+                n += 1;
+            }
+            (arrival, n)
+        };
+        let recorded = source(5, 6_000, &[1; 100], &k);
+        for seq in 0..10 {
+            assert_eq!(give(&mut rx, seq), (Arrival::Newest, 1));
+        }
+        // (In steps no longer than an outage may be, and media in between.)
+        let (mut seq, mut before) = (9, 0);
+        while seq < ahead {
+            seq = ahead.min(seq + (1 << 28));
+            for _ in 0..500 {
+                seq += 1;
+                before += give(&mut rx, seq).1;
+            }
+        }
+        assert!(before > 1_000, "{before}");
+        rx.on_datagram(20_000_000, &mut recorded.clone());
+        let arrival = rx.last_arrival();
+        let mut after = (0, 0);
+        for _ in 0..500 {
+            seq += 1;
+            let (a, n) = give(&mut rx, seq);
+            after.0 += u32::from(a == Arrival::Newest);
+            after.1 += n;
+        }
+        println!("{ahead} packets later: {arrival:?}, then {after:?} of 500, before {before}");
+        assert_eq!((arrival, after), (Arrival::Unproven, (500, 500)), "{ahead}");
+    }
 }
 
 // ----- Feedback -----

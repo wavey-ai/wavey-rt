@@ -329,9 +329,10 @@ authenticated handshake. A caller whose listener sends nothing yet keeps its key
 Clear sessions accept packets from configured path addresses. An encrypted session moves a path to
 a new address only for the newest authentic media, repair or feedback datagram on that path. It
 remembers the sequence numbers that have arrived, per path and packet type (4,096 behind the newest
-by default), and a repeated or older datagram moves no address and feeds no clock. A path probe is
-not authenticated: an encrypted session uses one only while it agrees with the round trips the
-session has measured itself.
+by default), and a repeated or older datagram moves no address and feeds no clock. A sequence number
+more than 5 x 2^27 ahead of the newest, the packets of six hours at 30,000 a second, is taken for one
+of long ago: such a datagram is dropped. A path probe is not authenticated: an encrypted session uses
+one only while it agrees with the round trips the session has measured itself.
 
 **AES-256-GCM** (128-bit post-quantum symmetric security) uses a 12-byte nonce containing
 destination connection ID, sequence, packet type, zero epoch, path ID and a zero byte.
