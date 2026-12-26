@@ -108,6 +108,13 @@ A repair covers only packets that have been sent. So it also tells a receiver th
 A receiver with `RepairTiming::FrameEnd` and immediate delivery uses that: it asks for what is missing about 1 ms after the last repair of a frame, or 8 ms at most where they arrive slowly. If the end of a frame and all its repairs are lost, it asks after 4 ms of silence.
 Neither setting is negotiated and either works with any peer. Where a frame and its repairs take more than about 4 ms, on a slow link or because the sender spreads the frame over time, a receiver without the setting asks before all repairs are there, which costs resends that were not needed. Give such receivers the setting first.
 
+Measured with 256 viewers, 16-packet frames and 24 frames a second, each side with the same setting: at a 90 ms round trip and 10% loss, 7.5% of the frames came more than half a frame interval late with `Spread` and 1.6% with `FrameEnd`; at 13 ms, 1.8% and 0.15%.
+Without loss the two send the same packets. Frames of 2 to 5 packets gain little at a long round trip.
+`FrameEnd` has two costs when losses come in long bursts. With 40-packet frames, a 90 ms round trip and 8% loss in bursts of 4:
+
+- It sends 7% more packets (up to 9% in the simulator, at 10% loss).
+- Far fewer frames are late (2.0% instead of 10.5%), but the slowest 1% come later: p99 is 54 ms instead of 44. Most of these frames wait for a resend. With `Spread` the repairs of the next frame complete them.
+
 The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
 It keeps sending between video frames for up to 50 ms after the most recent insertion.
 Outstanding gaps or new data can extend that period.
