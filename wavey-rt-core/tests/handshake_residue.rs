@@ -35,20 +35,19 @@ const X25519: usize = 6 * 1024;
 const ML_KEM: usize = 12 * 1024;
 const HANDSHAKE: usize = 20 * 1024;
 const KEYS: usize = 2560;
-/// `blake3-simd` 1 KB after a message of one chunk, which is 1024 bytes, and 5 KB after one of
-/// two to four.
-const ONE_CHUNK: usize = 896;
-const FEW_CHUNKS: usize = 4864;
-/// `COMPARING`, further up than what `blake3-simd` has overwritten before.
-const COMPARING: usize = 384;
+/// `HASHING`, 2 KB. `blake3-simd` has overwritten 1 KB before that, further down, after a
+/// message of one chunk, which is 1024 bytes, and 5 KB after one of two to four. Those zeroes
+/// are no longer in one piece: the wipe that comes later leaves an address among them. So
+/// these are what is looked for, and all that is not zero below them counts.
+const HASHING: usize = 1536;
 
 /// After a call that calculates a tag and compares it, what [`check`] finds may be the zeroes of
-/// `blake3-simd`, `hashed` of them, whatever `COMPARING` is. That is enough if it reaches down to
+/// `blake3-simd`, `hashed` of them, whatever `HASHING` is. That is enough if it reaches down to
 /// those, over what is in between: the tag that was expected, 32 bytes, and at least one
 /// address to return to.
 #[track_caller]
 fn check_comparison(what: &str, hashed: usize, mut verify: impl FnMut() -> bool) {
-    let all = wiped_in_all(COMPARING, || {
+    let all = wiped_in_all(HASHING, || {
         black_box(verify());
     });
     println!("{what}, stack: {all:?} bytes wiped in all, {hashed} of them by blake3-simd");
@@ -223,24 +222,17 @@ fn sessions_from_keys_and_hello_tags() {
     let which = |psk: &[u8; 40]| &sessions[usize::from(*psk != psks()[0])];
     // The hello of wavey-rt-mio has 92 bytes; two whole blocks and more than that; the longest
     // message that is one chunk, the shortest that needs the tree of BLAKE3, and another.
-    for (len, wiped) in [
-        (92, ONE_CHUNK),
-        (128, ONE_CHUNK),
-        (129, ONE_CHUNK),
-        (1024, ONE_CHUNK),
-        (1025, FEW_CHUNKS),
-        (1300, FEW_CHUNKS),
-    ] {
+    for len in [92, 128, 129, 1024, 1025, 1300] {
         let message = vec![0x5A; len];
         check(
             &format!("sign_hello, {len} bytes"),
-            wiped,
+            HASHING,
             |psk| which(psk).sign_hello(black_box(&message)),
             |tag, public| public.add(tag),
         );
         check(
             &format!("verify_hello, {len} bytes"),
-            COMPARING,
+            HASHING,
             |psk| which(psk).verify_hello(black_box(&message), &[0x77; 32]),
             |ok, _| assert!(!ok),
         );
@@ -260,13 +252,13 @@ fn cookies() {
     let peer: SocketAddr = "[2001:db8::a1]:65535".parse().unwrap();
     check(
         "CookieKey::compute",
-        ONE_CHUNK,
+        HASHING,
         |psk| which(psk).compute(black_box(peer), &[9; 32], 77),
         |cookie, public| public.add(cookie),
     );
     check(
         "CookieKey::verify",
-        COMPARING,
+        HASHING,
         |psk| which(psk).verify(black_box(peer), &[9; 32], 77, &[1; 32]),
         |ok, _| assert!(!ok),
     );

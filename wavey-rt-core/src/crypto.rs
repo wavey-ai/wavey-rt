@@ -148,15 +148,11 @@ impl CookieKey {
     /// Computes a 32-byte stateless cookie for `(peer, client_pubkey, bucket)`.
     pub fn compute(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64) -> [u8; 32] {
         let mut cookie = [0; 32];
-        self.mac(peer, client_pubkey, bucket, &mut cookie);
-        // For what the caller had in those that `keyed_hash` does not use: that clears its
-        // own, and its stack.
-        wipe_registers();
+        cleanly::<HASHING, _>(|| self.mac(peer, client_pubkey, bucket, &mut cookie));
         cookie
     }
 
-    /// Everything here but the key is public, or is for the caller, and the key is only
-    /// touched by [`keyed_hash`], which leaves nothing behind.
+    /// The registers and the stack are for the caller to wipe: see [`HASHING`].
     fn mac(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64, out: &mut [u8; 32]) {
         // family || address || port || client key || bucket: one block of input.
         let mut message = [0u8; 1 + 16 + 2 + 32 + 8];
@@ -191,7 +187,7 @@ impl CookieKey {
         cookie: &[u8; 32],
     ) -> bool {
         // The cookie that was expected is as good as the one that was sent.
-        let answer = cleanly::<COMPARING, _>(|| {
+        let answer = cleanly::<HASHING, _>(|| {
             let mut ok = false;
             // Bucket 0 has none before it.
             for bucket in (bucket.saturating_sub(1)..=bucket).rev() {
@@ -229,9 +225,15 @@ const HANDSHAKE: usize = 24 * 1024;
 /// lies between them, and for the allocator: glibc's went 1.4 KB down when it counted the
 /// processors, which it does once, whoever asks for a block just then.
 const KEYS: usize = 3 * 1024;
-/// The same for comparing a tag with the one that was expected. `blake3-simd` overwrites
-/// what it takes to calculate it.
-const COMPARING: usize = 512;
+/// The same for a tag or a cookie, and for comparing it with the one that was expected.
+///
+/// `blake3-simd` overwrites what it takes to calculate it, but not in every build: Rust 1.92
+/// for processors with AVX2 or AVX-512 (`-C target-cpu`) puts that into the function that
+/// calls the kernel, so that the zeroes lie above the kernel's frame and not over it. What
+/// stayed there depended on the key (`oldest-native` and `oldest-no-lto-1-v3` in
+/// `scripts/x86_64_builds.sh`, 26 December 2026). After more than 1024 bytes the crate wipes
+/// in another way, which holds there too.
+const HASHING: usize = 2 * 1024;
 
 /// Runs `f`, then overwrites what it has left on the stack and in the registers. What it
 /// returns must be public.
@@ -605,15 +607,13 @@ impl SessionCrypto {
     /// Authenticate the canonical hello bytes (confirmation field zeroed).
     pub fn sign_hello(&self, message: &[u8]) -> [u8; 32] {
         let mut tag = [0; 32];
-        keyed_hash(&self.keys.tx_hello, message, &mut tag);
-        // As in `CookieKey::compute`.
-        wipe_registers();
+        cleanly::<HASHING, _>(|| keyed_hash(&self.keys.tx_hello, message, &mut tag));
         tag
     }
 
     pub fn verify_hello(&self, message: &[u8], tag: &[u8; 32]) -> bool {
         // Whoever sees the tag that was expected can send it.
-        let answer = cleanly::<COMPARING, _>(|| {
+        let answer = cleanly::<HASHING, _>(|| {
             let mut expected = Secret::zeroed();
             keyed_hash(&self.keys.rx_hello, message, &mut expected);
             whole(constant_time_eq(&expected, tag))

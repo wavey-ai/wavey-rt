@@ -75,6 +75,12 @@ What tests do not show: that there is no mistake for inputs nobody tried, nothin
 processor or with a compiler that was not looked at, nothing about power analysis or faults. On
 AArch64 the processor's mode for data-independent timing (PSTATE.DIT) is not switched on.
 
+What the compiler makes of a wipe depends on its version and on the options of the build. With Rust
+1.92 and `-C target-cpu=native` or `x86-64-v3`, the wipe in `blake3-simd` does not reach what a short
+message left on the stack. `wavey-rt-core` therefore overwrites 2 KB itself after each hello tag and
+cookie. `scripts/x86_64_builds.sh` and `scripts/aarch64_linux.sh` look at 25 and 11 builds; a build
+with other options has not been looked at.
+
 ## What a program that uses wavey-rt has to do
 
 **Give its own `Cargo.toml` these lines**, if anybody ever runs an unoptimised build of it with keys
