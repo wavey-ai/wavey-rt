@@ -30,7 +30,8 @@ assert!(public.verify(message, &signature, b"what it is for"));
 - A `VerifyingKey` is about 40 kB, on the heap: it holds the expanded matrix, so that
   only the first use of a key costs that.
 
-Not here: ML-DSA-44 and -87, HashML-DSA, and the standard's internal functions.
+Not here: the other parameter sets, ML-DSA-44 and ML-DSA-87; the pre-hashed variant,
+HashML-DSA; and the standard's internal functions.
 
 ## How it is written
 
@@ -60,7 +61,7 @@ are wiped too, on x86-64 and AArch64.
 
 | | |
 |---|---|
-| NIST ACVP, all groups for this size | key generation 25, verification 60, signing 56 of 360 here; the 360 passed on 25 December 2026 |
+| NIST ACVP, all groups for this size | key generation 25, verification 60, signing 56 of 360 here; the 360 passed on 26 December 2026 |
 | Wycheproof | verification 210, signing 105 and 78 |
 | C2SP CCTV | the hash of 10,000 keys and signatures, and of the rounding of every number modulo q |
 | OpenSSL 3.5 or later | the same keys and signatures, each verified by the other: `tests/openssl.rs`, which says so if it finds no OpenSSL |
@@ -83,12 +84,100 @@ messages were signed, and compared between secrets: 15 builds on x86-64, three o
 with AVX-512, and one on AArch64 (Apple M4). They differ only in what is public: how many
 attempts at signing there were and, in one build, how the hint was written. Left out of
 that record are the samplers and the writing of the hint, whose branches are public, and
-the indices of AVX-512's gather and scatter instructions.
+the indices of AVX-512's gather and scatter instructions. Since then the samplers of the
+matrix and of the private key, the loop of the transform and the way in which the hash of
+the message is handed on have changed (26 December 2026). Valgrind and the tests above were
+run again, that comparison was not.
 
 Not checked: the timing itself, but for measurements on busy machines that say little; the
 compiled code for processors other than x86-64 and AArch64; valgrind on AArch64; faults
 and power analysis, against which there is nothing but the hedged signature; CCTV's hash
 of 60 million keys.
+
+## Speed
+
+Measured on 26 December 2026 at commit `c38ffee`, against libcrux-ml-dsa 0.0.13, fips204
+0.5.2 and ml-dsa-blood 0.1.0. Cycles in user mode for one operation, with the least and the
+most in brackets: medians of 21 rounds on a Zen 5 (EPYC 9845) that was hired for this alone;
+the programs for the three post-quantum crates ran side by side there, each on a core of its
+own. In a round the libraries take turns on one core, and each round has fresh processes and
+the functions of each program in another order in memory. All get the same inputs, without
+random numbers, and every output is compared with the right one.
+
+The crate has changed once since that commit, in how the hash of the message is handed on.
+That took no time that could be measured: in 19 rounds on the same Zen 5 the version before
+it needed 0.999 to 1.008 times the cycles (the medians of the ten rows here and below).
+
+The programs are built with the pinned compiler and thin LTO for any x86-64 processor (the
+Blood package for x86-64-v3, by Blood 0.0.22), and the libraries choose their kernels when
+they run. The measuring program is not in this repository, since it needs the other
+libraries.
+
+| | ml-dsa-simd | libcrux-ml-dsa | fips204 | ml-dsa-blood |
+|---|---|---|---|---|
+| make a key, and both as bytes | 134,407 (131,635 to 145,826) | 230,333 (229,689 to 236,420) | 918,349 (912,528 to 924,687) | 320,116 (316,462 to 321,678) |
+| sign, key in bytes | 400,082 (394,350 to 460,073) | 522,696 (520,608 to 584,087) | 2,344,196 (2,337,353 to 2,357,118) | 1,117,974 (1,115,948 to 1,124,014) |
+| sign, key kept ready | 267,743 (263,678 to 316,378) | 522,151 (519,565 to 582,891) | 2,212,046 (2,207,289 to 2,223,435) | 1,118,637 (1,117,042 to 1,124,172) |
+| verify, key in bytes | 94,482 (93,938 to 97,318) | 232,382 (231,319 to 248,241) | 530,371 (528,782 to 534,751) | 242,741 (241,858 to 243,673) |
+| verify, key kept ready | 32,027 (31,638 to 36,875) | 232,369 (231,415 to 248,681) | 456,934 (455,526 to 458,627) | 242,725 (241,936 to 244,208) |
+
+On a Zen 3 (EPYC 7713), also with AVX2, 24 rounds, at commit `5b1abee`. That machine was
+shared and busy, so its cycles are only an indication: the least and the most of a number
+are up to 1.8 times apart. The instructions hardly vary. Medians, cycles / instructions:
+
+| | ml-dsa-simd | libcrux-ml-dsa | fips204 | ml-dsa-blood |
+|---|---|---|---|---|
+| make a key, and both as bytes | 219,987 / 772,948 | 261,415 / 631,738 | 1,127,021 / 3,898,742 | 355,946 / 1,352,121 |
+| sign, key in bytes | 605,496 / 2,007,573 | 639,061 / 1,808,919 | 3,110,286 / 9,480,807 | 1,415,772 / 5,803,575 |
+| sign, key kept ready | 382,266 / 1,310,120 | 614,768 / 1,808,491 | 2,941,536 / 8,951,334 | 1,398,943 / 5,804,419 |
+| verify, key in bytes | 159,482 / 561,323 | 265,793 / 657,925 | 681,511 / 2,497,902 | 295,135 / 1,261,115 |
+| verify, key kept ready | 40,794 / 142,269 | 266,001 / 657,693 | 585,252 / 2,171,485 | 296,060 / 1,261,074 |
+
+With `target-cpu=native` there:
+
+| | ml-dsa-simd | libcrux-ml-dsa | fips204 | ml-dsa-blood |
+|---|---|---|---|---|
+| make a key, and both as bytes | 227,401 / 765,363 | 180,295 / 529,299 | 778,880 / 2,488,745 | 348,054 / 1,348,204 |
+| sign, key in bytes | 612,013 / 1,976,214 | 486,064 / 1,586,841 | 2,221,115 / 6,109,506 | 1,365,417 / 5,730,695 |
+| sign, key kept ready | 387,768 / 1,285,306 | 478,757 / 1,586,414 | 2,120,223 / 5,816,866 | 1,350,174 / 5,731,519 |
+| verify, key in bytes | 157,256 / 548,937 | 172,310 / 536,463 | 500,015 / 1,755,081 | 289,465 / 1,257,094 |
+| verify, key kept ready | 40,067 / 135,347 | 172,434 / 536,232 | 438,803 / 1,562,671 | 286,973 / 1,257,051 |
+
+**With `target-cpu=native` on Zen 3, libcrux-ml-dsa is faster than this crate at two
+things**: it takes 20% fewer cycles to make a key, and 20% fewer to sign with a key in
+bytes. It was ahead in all 24 rounds of both. In two other runs on that machine it was 22 to
+28% and 20 to 22%. The flag saves this crate next to nothing there, and libcrux-ml-dsa a
+quarter to a third of its cycles.
+
+Without the flag libcrux-ml-dsa also takes fewer instructions for these two. In cycles this
+crate was ahead by 3% at signing with a key in bytes in this run, which is less than the
+numbers vary, and behind by 2 to 3% in an earlier one, when the machine was busier.
+
+Reading the bytes of a private key takes this crate as long as making a key, since it makes
+the public key again to check them (see below). Who keeps the key saves that.
+
+What is not the same work:
+
+* Signing is deterministic, of 64 bytes, with one key and the same 64 messages for all, so
+  that all have the same number of failed attempts.
+* Reading a private key, this crate makes the public key again and refuses a key whose parts
+  do not fit each other. The others do not. That is in "sign, key in bytes".
+* "Kept ready" is the best form that a library has for a key that is used again. This crate
+  keeps the key decoded and its matrix; the others make the matrix again for each operation.
+* This crate wipes the private key, its working memory, the stack below it and the registers.
+  fips204 wipes keys, hash states and some of the stack, ml-dsa-blood its working memory.
+  libcrux-ml-dsa has no code that wipes anything.
+
+With `target-cpu=native` on the same Zen 5, which this crate should not be built with (see
+above):
+
+| | ml-dsa-simd | libcrux-ml-dsa | fips204 | ml-dsa-blood |
+|---|---|---|---|---|
+| make a key, and both as bytes | 122,310 (120,066 to 125,334) | 131,787 (131,416 to 135,016) | 759,440 (753,845 to 766,599) | 323,079 (319,812 to 330,627) |
+| sign, key in bytes | 329,901 (327,365 to 333,324) | 362,879 (361,158 to 423,637) | 1,853,138 (1,848,444 to 1,877,486) | 1,146,037 (1,141,430 to 1,159,736) |
+| sign, key kept ready | 210,491 (208,594 to 273,084) | 363,316 (360,295 to 423,536) | 1,769,449 (1,763,884 to 1,795,545) | 1,146,692 (1,142,892 to 1,162,313) |
+| verify, key in bytes | 87,908 (87,615 to 88,774) | 126,565 (125,981 to 132,218) | 503,646 (502,162 to 507,222) | 249,206 (247,815 to 251,325) |
+| verify, key kept ready | 25,042 (24,930 to 30,150) | 126,384 (125,638 to 132,155) | 451,941 (450,323 to 454,578) | 249,016 (248,456 to 251,258) |
 
 ## Faults that others had
 

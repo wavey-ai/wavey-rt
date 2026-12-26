@@ -1,31 +1,39 @@
-//! `tests/residue.rs` for each set of kernels: the same calls as in `lib.rs`, with as
-//! much of the stack wiped.
+//! `tests/residue.rs` for each set of kernels: the same calls as in `lib.rs`, wiped in the
+//! same way.
 
 use super::{for_each_backend, ForEach};
 use crate::kem::{self, Private, Public};
 use crate::simd::Backend;
-use crate::STACK;
+use crate::{cleanly, STACK};
 use secret_bytes::{with_clean_stack, Secret};
+use test_support::registers::left_in_registers;
 use test_support::residue::{assert_none, left_behind};
 
-/// Returns how far down there was something before the stack was wiped.
-fn check<S: Copy>(what: &str, secrets: [S; 2], call: impl Fn(&S)) -> usize {
-    let left = left_behind(secrets, |secret| {
-        with_clean_stack::<STACK, _>(|| call(secret));
-    });
+/// Returns how far down the stack there was something before it was wiped, and how many
+/// words in the registers.
+fn check<S: Copy>(what: &str, secrets: [S; 2], call: impl Fn(&S)) -> (usize, usize) {
+    let left = left_behind(secrets, |secret| cleanly(|| call(secret)));
     let without = left_behind(secrets, &call);
     let depth = without.iter().map(|l| l.depth).max().unwrap_or(0);
+    let in_registers = left_in_registers(secrets, |secret| cleanly(|| call(secret)));
+    // The stack is wiped here, so that what is left is in the registers.
+    let not_wiped = left_in_registers(secrets, |secret| {
+        with_clean_stack::<STACK, _>(|| call(secret));
+    })
+    .len();
     println!(
-        "  {what}: {} words, of {} down to {depth}",
+        "  {what}: {} words, of {} down to {depth}; {} in registers, of {not_wiped}",
         left.len(),
-        without.len()
+        without.len(),
+        in_registers.len(),
     );
     if !cfg!(debug_assertions) {
         assert_none(&left);
+        assert_none(&in_registers);
         // Other compilers and other options need more: with room to spare.
         assert!(depth * 3 / 2 < STACK, "{what}: {depth} bytes of {STACK}");
     }
-    depth
+    (depth, not_wiped)
 }
 
 struct Residue;
@@ -58,7 +66,7 @@ impl ForEach for Residue {
         });
         let written = keys.map(|(dk, _)| dk);
 
-        let depth = check("generate", [[1; 64], [2; 64]], generate);
+        let (depth, _) = check("generate", [[1; 64], [2; 64]], generate);
         // Or this has not looked in the right place.
         assert!(depth > 0);
         check("read", written, |dk| {
@@ -74,10 +82,12 @@ impl ForEach for Residue {
         });
         let public = key.borrow().1.clone();
         let ek = key.borrow().0;
-        check("encapsulate", [[1; 32], [2; 32]], |m| {
+        let (_, words) = check("encapsulate", [[1; 32], [2; 32]], |m| {
             let (c, k, _) = &mut **out.borrow_mut();
             kem::encapsulate(b, &public, m, c, k, &mut room.borrow_mut().1);
         });
+        // The same for the registers: the last thing it does is to copy the shared secret.
+        assert!(words > 0);
         let c = out.borrow().0;
         let private = keys.map(|(_, private)| private);
         check("decapsulate", private, |private| {
@@ -91,6 +101,6 @@ impl ForEach for Residue {
 }
 
 #[test]
-fn nothing_secret_is_left_on_the_stack() {
+fn nothing_secret_is_left() {
     for_each_backend(&Residue);
 }

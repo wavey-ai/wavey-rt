@@ -37,7 +37,8 @@
 //! Shared secrets are written to memory of the caller, who has to wipe it
 //! (`secret_bytes::Secret`); everything else in memory is wiped here. That includes the
 //! stack, in optimised builds: a build without optimisation needs more of it than is
-//! wiped, and leaves secrets there.
+//! wiped, and leaves secrets there. On x86-64 and AArch64 each call that handles a secret
+//! ends with zeroes in all registers that a function need not give back as it found them.
 //!
 //! A ciphertext that was not made for the key, or was changed, does not give an error
 //! but another secret, as the standard demands: that something is wrong shows when the
@@ -54,7 +55,7 @@ mod simd;
 mod tests;
 
 use kem::{DecapsulationRoom, EncapsulationRoom, KeyRoom, Private, Public};
-use secret_bytes::{fill_random, wipe_slice, with_clean_stack, Secret};
+use secret_bytes::{fill_random, wipe_registers, wipe_slice, with_clean_stack, Secret};
 
 pub use secret_bytes::RandomError;
 
@@ -73,6 +74,19 @@ pub const SHARED_SECRET_LEN: usize = 32;
 /// compilers: `src/tests/residue.rs`. In the builds that were looked at the deepest was
 /// half of it, with `opt-level = "z"`.
 const STACK: usize = 16384;
+
+/// Runs `f`, then overwrites what it has left on the stack and in the registers. All that
+/// `f` makes from a secret it writes through references, so that nothing of it is moved
+/// after that; what it returns is public.
+///
+/// Where a key or a room is dropped after this, it is overwritten with zeroes and not read:
+/// that puts nothing into a register.
+#[inline(always)]
+fn cleanly<R>(f: impl FnOnce() -> R) -> R {
+    let result = with_clean_stack::<STACK, _>(f);
+    wipe_registers();
+    result
+}
 
 /// Runs an expression with the best that this processor has.
 macro_rules! with_backend {
@@ -246,7 +260,7 @@ fn encapsulate(
     shared_secret: &mut [u8; SHARED_SECRET_LEN],
 ) {
     let mut room = Secret::<EncapsulationRoom>::zeroed();
-    with_clean_stack::<STACK, _>(|| {
+    cleanly(|| {
         with_backend!(b => kem::encapsulate(b, public, m, ciphertext, shared_secret, &mut room));
     });
 }
@@ -301,7 +315,7 @@ impl DecapsulationKey {
             private,
         } = &mut *key.0;
         let mut room = Secret::<KeyRoom>::zeroed();
-        with_clean_stack::<STACK, _>(|| {
+        cleanly(|| {
             derive(&mut room);
             with_backend!(b => kem::generate(b, encapsulation_key, public, private, &mut room));
         });
@@ -331,7 +345,7 @@ impl DecapsulationKey {
             private,
         } = &mut *key.0;
         let mut room = Secret::<KeyRoom>::zeroed();
-        let valid = with_clean_stack::<STACK, _>(|| {
+        let valid = cleanly(|| {
             with_backend!(b => {
                 kem::read(b, bytes, encapsulation_key, public, private, &mut room)
             })
@@ -349,7 +363,7 @@ impl DecapsulationKey {
     /// were numbers in them that are not less than 3329: see there.
     pub fn write_bytes(&self, bytes: &mut [u8; DECAPSULATION_KEY_LEN]) {
         let pair = &*self.0;
-        with_clean_stack::<STACK, _>(|| {
+        cleanly(|| {
             with_backend!(b => {
                 kem::write(b, &pair.encapsulation_key, &pair.public, &pair.private, bytes);
             });
@@ -374,7 +388,7 @@ impl DecapsulationKey {
             public, private, ..
         } = &*self.0;
         let mut room = Secret::<DecapsulationRoom>::zeroed();
-        with_clean_stack::<STACK, _>(|| {
+        cleanly(|| {
             with_backend!(b => {
                 kem::decapsulate(b, public, private, ciphertext, shared_secret, &mut room);
             });
