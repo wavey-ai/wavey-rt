@@ -610,6 +610,56 @@ mod tests {
         assert!(now < end + 1000 * MS, "{:?} late", now - end);
     }
 
+    /// Queues a request that ends the timer's poll with an error.
+    fn cancel_poll(ring: &mut Ring) {
+        ring.tx.push_sqe(Sqe {
+            opcode: sys::OP_ASYNC_CANCEL,
+            flags: sys::IOSQE_CQE_SKIP_SUCCESS,
+            ioprio: 0,
+            fd: -1,
+            off: 0,
+            addr: ud(K_ALARM, 0, 0, 0),
+            len: 0,
+            op_flags: 0,
+            user_data: ud(K_INTERNAL, 0, 0, 1),
+            buf_group: 0,
+            personality: 0,
+            addr_len: 0,
+            addr3: 0,
+            pad2: 0,
+        });
+    }
+
+    /// The poll fails under a wait that relies on it, in one more wait for a
+    /// deadline that is kept already: that wait ends no earlier either.
+    #[test]
+    fn a_poll_that_fails_under_a_wait_does_not_end_it() {
+        let Some((mut ring, waker)) = ring() else {
+            return;
+        };
+        let end = Instant::now() + 200 * MS;
+        while !(ring.kept.alarm.as_mut()).is_some_and(|a| a.keeps(end)) {
+            if Instant::now() > end {
+                return eprintln!("SKIP: too busy a machine");
+            }
+            let t = wake_in(&waker, MS);
+            one(&mut ring, Some(end));
+            t.join().unwrap();
+        }
+        events(&mut ring);
+        // It leaves with the wait.
+        cancel_poll(&mut ring);
+        // (Ends the test where the wait relies on a poll that is not there.)
+        let late = wake_in(&waker, 1500 * MS);
+        assert_eq!(ring.submit_and_wait_until(1, end).unwrap(), 0);
+        let now = Instant::now();
+        assert!(now >= end, "ended {:?} early", end - now);
+        assert!(now < end + 500 * MS, "the deadline was missed");
+        // (And the wait did go that way.)
+        assert!(!ring.rx.alarm_armed);
+        late.join().unwrap();
+    }
+
     /// The kernel may end the timer's poll. If the timer was ready, the poll is
     /// armed again and the next deadline is met; if it failed, every wait has
     /// its own timeout from then on.
@@ -624,22 +674,7 @@ mod tests {
                 return;
             }
             events(&mut ring);
-            ring.tx.push_sqe(Sqe {
-                opcode: sys::OP_ASYNC_CANCEL,
-                flags: sys::IOSQE_CQE_SKIP_SUCCESS,
-                ioprio: 0,
-                fd: -1,
-                off: 0,
-                addr: ud(K_ALARM, 0, 0, 0),
-                len: 0,
-                op_flags: 0,
-                user_data: ud(K_INTERNAL, 0, 0, 1),
-                buf_group: 0,
-                personality: 0,
-                addr_len: 0,
-                addr3: 0,
-                pad2: 0,
-            });
+            cancel_poll(&mut ring);
             assert_eq!(ring.enter(1, 0, None), 1);
             ring.enter(0, 1, Some(100 * MS));
             assert_eq!(ring.rx.refresh_tail(), 1, "the poll was cancelled");
