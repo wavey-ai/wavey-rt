@@ -87,26 +87,33 @@ pub struct Fb {
     pub echo_seq: u32,
     pub echo_delay: u32,
     pub loss_ppm: u32,
+    /// Beyond single losses, 256.
+    pub burst_beyond: u16,
     pub naks: Vec<(u32, u32)>,
 }
 
-pub fn feedback(mut h: CommonHeader, f: &Fb, crypto: Option<&SessionCrypto>) -> Vec<u8> {
+pub fn feedback(h: CommonHeader, f: &Fb, crypto: Option<&SessionCrypto>) -> Vec<u8> {
     let mut b = Vec::with_capacity(28 + f.naks.len() * 8);
     b.extend_from_slice(&f.ack.to_be_bytes());
     b.extend_from_slice(&f.echo_seq.to_be_bytes());
     b.extend_from_slice(&f.echo_delay.to_be_bytes());
     b.extend_from_slice(&0u64.to_be_bytes());
     b.extend_from_slice(&f.loss_ppm.to_be_bytes());
-    b.extend_from_slice(&256u16.to_be_bytes());
+    b.extend_from_slice(&f.burst_beyond.wrapping_add(256).to_be_bytes());
     b.extend_from_slice(&u16::MAX.to_be_bytes());
     for &(a, z) in &f.naks {
         b.extend_from_slice(&a.to_be_bytes());
         b.extend_from_slice(&z.to_be_bytes());
     }
-    h.payload_len = b.len() as u16;
+    headed(h, &b, crypto)
+}
+
+/// `body` behind a header, as in a Feedback.
+pub fn headed(mut h: CommonHeader, body: &[u8], crypto: Option<&SessionCrypto>) -> Vec<u8> {
+    h.payload_len = body.len() as u16;
     let mut d = vec![0u8; COMMON_HDR_LEN];
     h.encode(&mut d).unwrap();
-    d.extend_from_slice(&b);
+    d.extend_from_slice(body);
     seal(&mut d, COMMON_HDR_LEN, &h, crypto);
     d
 }

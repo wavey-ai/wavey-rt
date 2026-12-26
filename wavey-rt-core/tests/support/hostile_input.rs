@@ -548,6 +548,7 @@ impl Bench {
                     echo_seq: i.near(self.ours, self.ring),
                     echo_delay: i.pick(&[0u32, 100, 20_000, u32::MAX]),
                     loss_ppm: i.pick(&[0u32, 30_000, 200_000, 1_000_000, u32::MAX]),
+                    burst_beyond: i.pick(&[0u16, 0, 300, 2_000, u16::MAX - 256, u16::MAX]),
                     naks,
                 };
                 w::feedback(h, &f, k.as_ref())
@@ -563,6 +564,9 @@ impl Bench {
                 let h = self.header(i, kind, seq);
                 let n = usize::from(i.u8());
                 let body = i.bytes(n).to_vec();
+                if kind == PacketType::Feedback {
+                    return w::headed(h, &body, k.as_ref());
+                }
                 self.pure = false;
                 w::source(h, (i.u32(), i.u16(), i.u16()), &body, k.as_ref())
             }
@@ -601,6 +605,7 @@ impl Bench {
             echo_seq: self.ours.wrapping_sub(1 + u32::from(i.u8() % 4)),
             echo_delay: 100,
             loss_ppm: i.pick(&[0u32, 10_000, 60_000, 300_000]),
+            burst_beyond: i.pick(&[0u16, 0, 200, 1_000]),
             naks,
         };
         let mut h = w::header(PacketType::Feedback, 0, 1, self.next[2], self.now as u32);
