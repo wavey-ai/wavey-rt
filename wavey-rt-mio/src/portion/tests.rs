@@ -210,13 +210,27 @@ fn by_default_nothing_is_left() {
 /// being told, and not once one of them has gone: also in the middle of a round.
 #[test]
 fn by_itself_from_many_sessions_on() {
+    by_itself_on(IoBackend::Epoll);
+}
+
+/// The same on a ring.
+#[cfg(target_os = "linux")]
+#[test]
+fn by_itself_from_many_sessions_on_a_ring() {
+    match crate::uring::probe() {
+        Ok(_) => by_itself_on(IoBackend::Uring),
+        Err(e) => eprintln!("SKIP: {e}"),
+    }
+}
+
+fn by_itself_on(io: IoBackend) {
     let mut now = T0 + REPORT_US;
-    let mut side = Side::with(BY_ITSELF - 1, IoBackend::Epoll);
+    let mut side = Side::with(BY_ITSELF - 1, io);
     side.decides_itself();
     side.pass_and_arrival(now);
     assert_eq!(side.waiting(now), 0, "one too few");
 
-    let mut side = Side::with(BY_ITSELF, IoBackend::Epoll);
+    let mut side = Side::with(BY_ITSELF, io);
     side.decides_itself();
     let left = BY_ITSELF - side.eng.portion();
     side.pass_and_arrival(now);
@@ -457,7 +471,21 @@ fn a_look_at_a_ring() {
 /// its session to the next one.
 #[test]
 fn media_of_those_that_were_left_is_found() {
-    let mut side = Side::new(IoBackend::Epoll);
+    media_is_found(IoBackend::Epoll, |_, _| ());
+}
+
+/// The same on a ring, after the pass that comes before the read.
+#[cfg(target_os = "linux")]
+#[test]
+fn media_of_those_that_were_left_twice_is_found() {
+    match crate::uring::probe() {
+        Ok(_) => media_is_found(IoBackend::Uring, |side, now| side.eng.run_pass(now).unwrap()),
+        Err(e) => eprintln!("SKIP: {e}"),
+    }
+}
+
+fn media_is_found(io: IoBackend, before_the_read: impl Fn(&mut Side, u64)) {
+    let mut side = Side::new(io);
     side.add(PORTION, DeliveryMode::Immediate, 40_000);
     const HOLD: usize = 5;
     side.add(HOLD, DeliveryMode::Tsbpd, REPORT_US + 300);
@@ -465,6 +493,7 @@ fn media_of_those_that_were_left_is_found() {
     assert_eq!(side.take(T0), PORTION);
     let now = T0 + REPORT_US + PUT_OFF_US;
     side.pass_and_arrival(now);
+    before_the_read(&mut side, now);
     assert_eq!(side.waiting(now), HOLD, "they come after the portion");
     assert_eq!(side.take(now), HOLD);
     // The pass that reads, and the one that goes on.
