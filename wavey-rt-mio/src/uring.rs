@@ -416,7 +416,9 @@ pub struct Config {
     /// Register the ring fd with the issuer thread (no fd lookup per
     /// `io_uring_enter`). Off by default: three series of
     /// `uring_udp_bench micro` and the fan-out scenario showed no
-    /// difference outside the noise (nor did a Zen 5 on Linux 7.3), and the
+    /// difference outside the noise (nor did a Zen 5 on Linux 7.3; there it
+    /// saved 1.7%, 1 to 3, together with [`fixed_files`](Self::fixed_files)
+    /// for a thread that sleeps before every datagram), and the
     /// registration belongs to the thread, which can only give it up
     /// itself: a ring with it that is dropped on another thread stays
     /// alive in the kernel, sockets and all, until its own thread exits,
@@ -1403,9 +1405,119 @@ impl RxState {
         self.bdirty = true;
     }
 
+    /// A completion that brings no datagram. (Apart from those that do, for
+    /// the same reason as [`Ring::submit_wait`].)
+    #[inline(never)]
+    fn no_datagram(&mut self, cqe: Cqe) -> Option<Event<'static>> {
+        let Cqe {
+            user_data,
+            res,
+            flags,
+        } = cqe;
+        let kind = user_data >> 56;
+        let gen = (user_data >> 48) as u8;
+        let idx = ((user_data >> 32) & 0xffff) as usize;
+        let aux = user_data as u32;
+        match kind {
+            K_SEND | K_SEND_GSO | K_GSO_RESENT => {
+                // Taken even when the event is not delivered, to keep
+                // the addresses in step with their completions.
+                let addr = if kind == K_GSO_RESENT && flags & RESENT_HAS_ADDR != 0 {
+                    self.refused_addrs.pop_front()
+                } else {
+                    None
+                };
+                let s = self.socks.get(idx).copied()?;
+                if res >= 0 || s.gen as u8 != gen || s.state == RX_FREE {
+                    return None;
+                }
+                let sock = SockId::new(idx, s.gen);
+                // A train's tag is stamped into `flags` by
+                // `Ring::gso_scan` (which also rewrites them for
+                // `K_GSO_RESENT`); a datagram's is in its user data.
+                let train_tag = if flags & TAG_STAMPED != 0 {
+                    (flags >> 16) as u16
+                } else {
+                    NO_TAG
+                };
+                if kind == K_GSO_RESENT {
+                    let resent = flags & RESENT_OK != 0;
+                    return Some(if flags & RESENT_SOCKET_OFF != 0 {
+                        Event::GsoDisabled {
+                            sock,
+                            token: s.token,
+                            errno: -res,
+                            resent,
+                            tag: train_tag,
+                        }
+                    } else {
+                        Event::GsoRefused {
+                            sock,
+                            token: s.token,
+                            addr,
+                            errno: -res,
+                            resent,
+                            bytes: aux >> 16,
+                            tag: train_tag,
+                        }
+                    });
+                }
+                self.send_errors += 1;
+                let (bytes, tag) = if kind == K_SEND_GSO {
+                    (aux >> 16, train_tag)
+                } else {
+                    (aux & 0xffff, (aux >> 16) as u16)
+                };
+                Some(Event::SendError {
+                    sock,
+                    token: s.token,
+                    errno: -res,
+                    bytes,
+                    tag,
+                })
+            }
+            K_POLL => {
+                let (errno, rearmed) = self.watch_fired(idx, gen, res, flags)?;
+                let s = self.socks[idx];
+                Some(Event::RecvError {
+                    sock: SockId::new(idx, s.gen),
+                    token: s.token,
+                    errno,
+                    rearmed,
+                })
+            }
+            K_WAKE => {
+                if flags & sys::CQE_F_MORE == 0 {
+                    self.multishots = self.multishots.saturating_sub(1);
+                    self.wake_armed = false;
+                    self.hk = true;
+                }
+                if res < 0 {
+                    return None;
+                }
+                self.wakes += 1;
+                if let Some(w) = &self.wake {
+                    // Cleared before the caller looks at its queues, so
+                    // a waker that finds `pending` set was seen.
+                    // A swap, not a store: a store may stay in this
+                    // core's store buffer while the caller reads its
+                    // queue. A producer in between would queue work,
+                    // find a wake pending and write nothing.
+                    w.pending.swap(false, Ordering::AcqRel);
+                }
+                Some(Event::Wake)
+            }
+            K_ALARM => {
+                self.alarm_fired(res, flags);
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Publishes the consumed CQ position and recycled buffers. Two atomic
     /// stores, no syscall.
-    #[inline]
+    #[inline(always)]
     fn publish(&mut self) {
         if self.held != NO_BUF {
             self.put_down();
@@ -1576,7 +1688,6 @@ impl Completions<'_> {
             let kind = user_data >> 56;
             let gen = (user_data >> 48) as u8;
             let idx = ((user_data >> 32) & 0xffff) as usize;
-            let aux = user_data as u32;
             match kind {
                 K_RECV | K_RECVMSG => {
                     let Some(s) = rx.socks.get(idx).copied() else {
@@ -1690,100 +1801,12 @@ impl Completions<'_> {
                         return Some(Event::RecvError { sock, token, errno, rearmed })
                     }
                 },
-                K_SEND | K_SEND_GSO | K_GSO_RESENT => {
-                    // Taken even when the event is not delivered, to keep
-                    // the addresses in step with their completions.
-                    let addr = if kind == K_GSO_RESENT && flags & RESENT_HAS_ADDR != 0 {
-                        rx.refused_addrs.pop_front()
-                    } else {
-                        None
-                    };
-                    let Some(s) = rx.socks.get(idx).copied() else {
-                        continue;
-                    };
-                    if res >= 0 || s.gen as u8 != gen || s.state == RX_FREE {
-                        continue;
+                _ => {
+                    let cqe = Cqe { user_data, res, flags };
+                    if let Some(event) = rx.no_datagram(cqe) {
+                        return Some(event);
                     }
-                    let sock = SockId::new(idx, s.gen);
-                    // A train's tag is stamped into `flags` by
-                    // `Ring::gso_scan` (which also rewrites them for
-                    // `K_GSO_RESENT`); a datagram's is in its user data.
-                    let train_tag = if flags & TAG_STAMPED != 0 {
-                        (flags >> 16) as u16
-                    } else {
-                        NO_TAG
-                    };
-                    if kind == K_GSO_RESENT {
-                        let resent = flags & RESENT_OK != 0;
-                        return Some(if flags & RESENT_SOCKET_OFF != 0 {
-                            Event::GsoDisabled {
-                                sock,
-                                token: s.token,
-                                errno: -res,
-                                resent,
-                                tag: train_tag,
-                            }
-                        } else {
-                            Event::GsoRefused {
-                                sock,
-                                token: s.token,
-                                addr,
-                                errno: -res,
-                                resent,
-                                bytes: aux >> 16,
-                                tag: train_tag,
-                            }
-                        });
-                    }
-                    rx.send_errors += 1;
-                    let (bytes, tag) = if kind == K_SEND_GSO {
-                        (aux >> 16, train_tag)
-                    } else {
-                        (aux & 0xffff, (aux >> 16) as u16)
-                    };
-                    return Some(Event::SendError {
-                        sock,
-                        token: s.token,
-                        errno: -res,
-                        bytes,
-                        tag,
-                    });
                 }
-                K_POLL => {
-                    let Some((errno, rearmed)) = rx.watch_fired(idx, gen, res, flags) else {
-                        continue;
-                    };
-                    let s = rx.socks[idx];
-                    return Some(Event::RecvError {
-                        sock: SockId::new(idx, s.gen),
-                        token: s.token,
-                        errno,
-                        rearmed,
-                    });
-                }
-                K_WAKE => {
-                    if flags & sys::CQE_F_MORE == 0 {
-                        rx.multishots = rx.multishots.saturating_sub(1);
-                        rx.wake_armed = false;
-                        rx.hk = true;
-                    }
-                    if res < 0 {
-                        continue;
-                    }
-                    rx.wakes += 1;
-                    if let Some(w) = &rx.wake {
-                        // Cleared before the caller looks at its queues, so
-                        // a waker that finds `pending` set was seen.
-                        // A swap, not a store: a store may stay in this
-                        // core's store buffer while the caller reads its
-                        // queue. A producer in between would queue work,
-                        // find a wake pending and write nothing.
-                        w.pending.swap(false, Ordering::AcqRel);
-                    }
-                    return Some(Event::Wake);
-                }
-                K_ALARM => rx.alarm_fired(res, flags),
-                _ => continue,
             }
         }
     }
@@ -2908,7 +2931,12 @@ impl Ring {
 
     /// [`Ring::submit_and_wait`]; with `ENTER_ABS_TIMER` as `timer`,
     /// `timeout` is a point on `CLOCK_MONOTONIC`.
-    #[inline]
+    ///
+    /// One function with all that an ordinary wait needs, and nothing else in
+    /// between: a thread that slept has to fetch the code it runs from the
+    /// second level cache. Spread over six functions this took a tenth more
+    /// cycles outside the kernel for each datagram that woke it.
+    #[inline(never)]
     fn submit_wait(
         &mut self,
         min_complete: u32,
@@ -2958,6 +2986,7 @@ impl Ring {
         Ok(self.ready())
     }
 
+    #[inline(never)]
     fn enter(&mut self, to_submit: u32, min: u32, timeout: Option<Duration>) -> i32 {
         self.enter_timed(to_submit, min, timeout, 0)
     }
@@ -2965,6 +2994,7 @@ impl Ring {
     /// One `io_uring_enter`: publishes the SQ tail, submits `to_submit`
     /// entries and waits for `min` completions. `timer` is 0 (`timeout`
     /// counts from the end of the submission) or `ENTER_ABS_TIMER`.
+    #[inline(always)]
     fn enter_timed(
         &mut self,
         to_submit: u32,
@@ -3037,7 +3067,17 @@ impl Ring {
         rc
     }
 
+    #[inline(always)]
     fn after_enter(&mut self, rc: i32) -> io::Result<()> {
+        if rc >= 0 && self.tx.sq_pending() == 0 && !self.scan_armed && self.closing.is_empty() {
+            self.sends_done();
+            return Ok(());
+        }
+        self.after_enter_with_more(rc)
+    }
+
+    #[inline(never)]
+    fn after_enter_with_more(&mut self, rc: i32) -> io::Result<()> {
         if rc < 0 {
             match -rc {
                 // Timeout; signal; CQ backlog must be reaped first; out of
