@@ -181,10 +181,10 @@ impl Session {
     /// one burst takes them all. That counts for frames of a few packets,
     /// which are often lost whole; a longer one loses less with its repairs
     /// behind it also here. (The budget is then longer than the time between
-    /// two frames, by less than three quarters of a round trip.)
+    /// two frames, by less than three quarters of a round trip.) It goes by
+    /// when the two frames were handed over, so the pacer has no say in it.
     pub(super) fn is_last_help_for_frame_before(
         &self,
-        now_us: u64,
         last_sent_seq: u32,
         meta: SourceMeta,
     ) -> bool {
@@ -195,14 +195,15 @@ impl Session {
         if seq_lt(before, self.snd_first) {
             return false;
         }
-        self.snd
-            .get(before as usize & self.snd_mask)
-            .filter(|s| s.seq == before)
-            .is_some_and(|s| {
-                let age = now_us.saturating_sub(s.origin_us);
-                age < self.cfg.latency_us
-                    && age + u64::from(self.rtt.srtt_us()) > self.late_limit_us()
-            })
+        let origin_us = |seq: u32| {
+            let slot = self.snd.get(seq as usize & self.snd_mask);
+            slot.filter(|s| s.seq == seq).map(|s| s.origin_us)
+        };
+        let (Some(before), Some(this)) = (origin_us(before), origin_us(last_sent_seq)) else {
+            return false;
+        };
+        let age = this.saturating_sub(before);
+        age < self.cfg.latency_us && age + u64::from(self.rtt.srtt_us()) > self.late_limit_us()
     }
 
     /// Whether the repairs this packet calls for wait for the end of its

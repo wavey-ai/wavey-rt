@@ -2317,7 +2317,7 @@ impl Session {
     #[inline]
     fn maybe_schedule_proactive_fec(&mut self, now_us: u64, last_sent_seq: u32, meta: SourceMeta) {
         let (prio, _) = Priority::from_flags(meta.flags);
-        let as_spread = self.is_last_help_for_frame_before(now_us, last_sent_seq, meta);
+        let as_spread = self.is_last_help_for_frame_before(last_sent_seq, meta);
         let rate_ppm = if as_spread {
             self.target_proactive_fec_ppm(prio)
         } else {
