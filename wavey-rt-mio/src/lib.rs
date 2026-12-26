@@ -484,7 +484,7 @@ pub struct Engine {
     /// The last pass has left reports to this one (see `portion`).
     left: bool,
     /// [`Engine::set_arrivals_among_reports`].
-    portions: bool,
+    portions: Option<bool>,
     work: VecDeque<usize>,
     /// How many sessions the datagrams that arrive are for.
     mix: ahead::Mix,
@@ -2190,7 +2190,7 @@ impl Engine {
             due_now: VecDeque::new(),
             due_now_live: 0,
             left: false,
-            portions: false,
+            portions: None,
             work: VecDeque::new(),
             mix: ahead::Mix::default(),
             outbox: batch::Outbox::new(),
@@ -3816,9 +3816,10 @@ impl Engine {
     /// effort: one the kernel refuses is dropped without an error, so a
     /// hello from an unanswerable address never fails a listener's pass.
     ///
-    /// With [`set_arrivals_among_reports`](Self::set_arrivals_among_reports) a
-    /// call may leave some of the reports to the next ones (for a millisecond
-    /// at most). Then [`next_timeout`](Self::next_timeout) is zero.
+    /// With 512 sessions or more, or if
+    /// [`set_arrivals_among_reports`](Self::set_arrivals_among_reports) says
+    /// so, a call may leave some of the reports to the next ones (for a
+    /// millisecond at most). Then [`next_timeout`](Self::next_timeout) is zero.
     ///
     /// On an engine that waits by itself ([`Engine::open`]) this is a pass
     /// without a wait: what was queued leaves now.

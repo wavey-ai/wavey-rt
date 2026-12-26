@@ -26,12 +26,18 @@ impl Side {
             ..EngineConfig::default()
         };
         let mut eng = Engine::open("127.0.0.1:0".parse().unwrap(), &cfg).unwrap();
-        eng.set_arrivals_among_reports(true);
+        eng.set_arrivals_among_reports(Some(true));
         Self {
             eng,
             wire: UdpSocket::bind("127.0.0.1:0").unwrap(),
             peers: Vec::new(),
         }
+    }
+
+    /// As an engine is that nobody has told anything.
+    fn decides_itself(&mut self) {
+        let new = Engine::open("127.0.0.1:0".parse().unwrap(), &EngineConfig::default()).unwrap();
+        self.eng.set_arrivals_among_reports(new.portions);
     }
 
     fn add(&mut self, n: usize, delivery_mode: DeliveryMode, latency_us: u64) {
@@ -186,12 +192,92 @@ fn a_turn_returns_with_what_arrived_among_the_reports() {
 #[test]
 fn by_default_nothing_is_left() {
     let mut side = Side::reporting(IoBackend::Epoll);
-    let new = Engine::open("127.0.0.1:0".parse().unwrap(), &EngineConfig::default()).unwrap();
-    assert!(!new.portions);
-    side.eng.set_arrivals_among_reports(new.portions);
+    side.decides_itself();
     let now = T0 + REPORT_US;
     side.pass_and_arrival(now);
     assert_eq!(side.waiting(now), 0);
+}
+
+/// From [`BY_ITSELF`] sessions on an engine reads among its reports without
+/// being told, and not once one of them has gone: also in the middle of a round.
+#[test]
+fn by_itself_from_many_sessions_on() {
+    let mut now = T0 + REPORT_US;
+    let mut side = Side::with(BY_ITSELF - 1, IoBackend::Epoll);
+    side.decides_itself();
+    side.pass_and_arrival(now);
+    assert_eq!(side.waiting(now), 0, "one too few");
+
+    let mut side = Side::with(BY_ITSELF, IoBackend::Epoll);
+    side.decides_itself();
+    let left = BY_ITSELF - side.eng.portion();
+    side.pass_and_arrival(now);
+    assert_eq!(side.waiting(now), left);
+    // The next pass reads the datagram and serves nobody else.
+    side.pass(now);
+    assert_eq!((side.take(now), side.waiting(now)), (1, left));
+    side.pass_and_arrival(now);
+    assert!(side.eng.left && side.waiting(now) != 0);
+    // The one that has gone had reported.
+    assert!(side.eng.remove_session(side.peers[1].1));
+    side.pass(now);
+    assert_eq!((side.eng.left, side.waiting(now)), (false, 0), "one has gone");
+    now += REPORT_US;
+    side.pass_and_arrival(now);
+    assert_eq!(side.waiting(now), 0);
+}
+
+/// What counts is how many sessions there are: not the slots that have been in
+/// use, and not who has a deadline.
+#[test]
+fn sessions_that_come_and_go_are_counted() {
+    let mut side = Side::with(BY_ITSELF + 2, IoBackend::Epoll);
+    side.decides_itself();
+    let mut now = T0;
+    // Gone after the round before, there again, sessions that report.
+    for (gone, new, reporting) in [(2, 0, BY_ITSELF), (1, 0, BY_ITSELF - 1), (1, 2, BY_ITSELF - 2)] {
+        for _ in 0..gone {
+            let (_, id) = side.peers.pop().unwrap();
+            assert!(side.eng.remove_session(id));
+        }
+        // (Nothing has come for these yet: they have no deadline.)
+        side.add(new, DeliveryMode::Immediate, 40_000);
+        now += REPORT_US;
+        assert_eq!(side.waiting(now), reporting);
+        side.pass_and_arrival(now);
+        let on = reporting + new >= BY_ITSELF;
+        assert_eq!(side.waiting(now) != 0, on, "{} sessions", reporting + new);
+        // The rest of this round.
+        side.pass(now);
+        side.pass(now);
+        assert_eq!((side.take(now), side.waiting(now)), (1, 0));
+    }
+    assert_eq!(side.eng.slots.len(), BY_ITSELF + 2);
+}
+
+/// What the application asks for goes before the number of sessions, until it
+/// leaves the choice to the engine again.
+#[test]
+fn asked_for_or_forbidden_whatever_the_number() {
+    for sessions in [MANY, BY_ITSELF] {
+        let mut side = Side::with(sessions, IoBackend::Epoll);
+        let mut now = T0;
+        for asked in [Some(true), Some(false), None] {
+            now += REPORT_US;
+            side.eng.set_arrivals_among_reports(asked);
+            side.pass_and_arrival(now);
+            let left = if asked.unwrap_or(sessions == BY_ITSELF) {
+                sessions - side.eng.portion()
+            } else {
+                0
+            };
+            assert_eq!(side.waiting(now), left, "{sessions} sessions, {asked:?}");
+            // The rest of this round.
+            side.pass(now);
+            side.pass(now);
+            assert_eq!((side.take(now), side.waiting(now)), (1, 0));
+        }
+    }
 }
 
 /// However many sessions there are, what arrives does not cut a round of
@@ -354,7 +440,7 @@ fn switched_off_it_leaves_nothing() {
     let now = T0 + REPORT_US;
     side.pass_and_arrival(now);
     assert!(side.eng.left && side.waiting(now) != 0);
-    side.eng.set_arrivals_among_reports(false);
+    side.eng.set_arrivals_among_reports(Some(false));
     assert!(!side.eng.left);
     side.pass_and_arrival(now);
     assert_eq!(side.waiting(now), 0);
