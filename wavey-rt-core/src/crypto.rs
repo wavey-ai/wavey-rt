@@ -27,7 +27,8 @@
 //!   (aarch64) code selected at run time. A client's key is kept expanded, so that
 //!   answering does not make its matrix again.
 //! - **X25519** (RFC 7748): `x25519-simd`, with AVX2 and AVX-512 IFMA.
-//! - **BLAKE3**: in this crate.
+//! - **BLAKE3**: `blake3-simd`, with SSE4.1, AVX2, AVX-512 and NEON code and a kernel in
+//!   general registers, selected at run time.
 //!
 //! Randomness comes straight from the operating system. The bytes on the wire are those
 //! of the implementations before (`fips203`, `libcrux-ml-kem`, `x25519-dalek`, RustCrypto
@@ -54,16 +55,18 @@
 //! opt-level = 3
 //! [profile.dev.package.aes-gcm-simd]
 //! opt-level = 3
+//! [profile.dev.package.blake3-simd]
+//! opt-level = 3
 //! ```
 
 use aes_gcm_simd::{Aes256Gcm, Kernel};
+use blake3_simd::{keyed_hash, DeriveKey};
 use ml_kem_simd::{DecapsulationKey, EncapsulationKey};
 use secret_bytes::{wipe, wipe_registers, with_clean_stack, Mask, Secret};
 use std::net::SocketAddr;
 use x25519_simd::SecretKey;
 
 mod aead;
-mod blake3;
 #[cfg(test)]
 #[path = "../tests/support/crypto_cases.rs"]
 mod cases;
@@ -100,11 +103,10 @@ pub const MLKEM768_EK_LEN: usize = 1184;
 pub const MLKEM768_CT_LEN: usize = 1088;
 
 /// The program's key-derivation contexts, one per use (computed at compile time).
-const SESSION_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 aes256 session key");
-const HYBRID_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 x25519+mlkem768 aes256");
-const HELLO_KEY: blake3::DeriveKey = blake3::DeriveKey::new("wavey-rt v1 hello confirmation");
-const TRANSCRIPT: blake3::DeriveKey =
-    blake3::DeriveKey::new("wavey-rt v1 ml-dsa-65 handshake transcript");
+const SESSION_KEY: DeriveKey = DeriveKey::new("wavey-rt v1 aes256 session key");
+const HYBRID_KEY: DeriveKey = DeriveKey::new("wavey-rt v1 x25519+mlkem768 aes256");
+const HELLO_KEY: DeriveKey = DeriveKey::new("wavey-rt v1 hello confirmation");
+const TRANSCRIPT: DeriveKey = DeriveKey::new("wavey-rt v1 ml-dsa-65 handshake transcript");
 
 /// Stateless retry cookie generator & verifier (shared across `SO_REUSEPORT` shards).
 #[derive(Clone)]
@@ -144,12 +146,15 @@ impl CookieKey {
     /// Computes a 32-byte stateless cookie for `(peer, client_pubkey, bucket)`.
     pub fn compute(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64) -> [u8; 32] {
         let mut cookie = [0; 32];
-        cleanly::<HASHING_SHORT, _>(|| self.mac(peer, client_pubkey, bucket, &mut cookie));
+        self.mac(peer, client_pubkey, bucket, &mut cookie);
+        // For what the caller had in those that `keyed_hash` does not use: that clears its
+        // own, and its stack.
+        wipe_registers();
         cookie
     }
 
-    /// The registers and the stack are for the caller to wipe: from what BLAKE3 leaves
-    /// there and the message, which is public, one can calculate the key.
+    /// Everything here but the key is public, or is for the caller, and the key is only
+    /// touched by [`keyed_hash`], which leaves nothing behind.
     fn mac(&self, peer: SocketAddr, client_pubkey: &[u8; 32], bucket: u64, out: &mut [u8; 32]) {
         // family || address || port || client key || bucket: one block of input.
         let mut message = [0u8; 1 + 16 + 2 + 32 + 8];
@@ -171,7 +176,7 @@ impl CookieKey {
         put(&peer.port().to_be_bytes());
         put(client_pubkey);
         put(&bucket.to_be_bytes());
-        blake3::keyed_hash(&self.secret, &message[..len], out);
+        keyed_hash(&self.secret, &message[..len], out);
     }
 
     /// Validates a cookie against the current or previous minute bucket without
@@ -183,7 +188,8 @@ impl CookieKey {
         bucket: u64,
         cookie: &[u8; 32],
     ) -> bool {
-        let answer = cleanly::<HASHING_SHORT, _>(|| {
+        // The cookie that was expected is as good as the one that was sent.
+        let answer = cleanly::<COMPARING, _>(|| {
             let mut ok = false;
             // Bucket 0 has none before it.
             for bucket in (bucket.saturating_sub(1)..=bucket).rev() {
@@ -216,17 +222,9 @@ fn whole(answer: bool) -> u64 {
 /// comes after it, up to 6 KB further down. The crates that they call overwrite what they
 /// use themselves. `tests/handshake_residue.rs` finds out whether it is enough.
 const HANDSHAKE: usize = 24 * 1024;
-/// The same for calculating a tag, and comparing it with another.
-const HASHING: usize = 2 * 1024;
-/// The same if the message has no more than [`SHORT`] bytes, as those of a hello and of a
-/// cookie: they have to be cheap, for anybody may ask for them. (On AArch64 it takes a
-/// little more than 512.)
-const HASHING_SHORT: usize = if cfg!(target_arch = "x86_64") {
-    512
-} else {
-    1024
-};
-const SHORT: usize = 128;
+/// The same for comparing a tag with the one that was expected. `blake3-simd` overwrites
+/// what it takes to calculate it.
+const COMPARING: usize = 512;
 
 /// Runs `f`, then overwrites what it has left on the stack and in the registers. What it
 /// returns must be public.
@@ -235,16 +233,6 @@ fn cleanly<const N: usize, R>(f: impl FnOnce() -> R) -> R {
     let result = with_clean_stack::<N, _>(f);
     wipe_registers();
     result
-}
-
-/// The same for calculating the tag of a message of `len` bytes.
-#[inline(always)]
-fn cleanly_hashing<R>(len: usize, f: impl FnOnce() -> R) -> R {
-    if len <= SHORT {
-        cleanly::<HASHING_SHORT, _>(f)
-    } else {
-        cleanly::<HASHING, _>(f)
-    }
 }
 
 /// Ephemeral X25519 keypair (classical fallback / unit helper; derives AES-256-GCM keys).
@@ -288,12 +276,8 @@ impl EphemeralKeypair {
         cleanly::<HANDSHAKE, _>(|| {
             let mut shared = Secret::<[u8; 32]>::zeroed();
             self.secret.shared_secret(peer_public, &mut shared).ok()?;
-            let mut h = SESSION_KEY.hasher();
-            h.update(&shared[..]);
-            if let Some(p) = psk {
-                h.update(p);
-            }
-            Some(session_of(&h, is_initiator))
+            let material = [&shared[..], psk.unwrap_or_default()];
+            Some(session_of(&SESSION_KEY, &material, is_initiator))
         })
     }
 
@@ -482,24 +466,23 @@ fn derive_hybrid_aes256(
     psk: Option<&[u8]>,
     is_initiator: bool,
 ) -> SessionCrypto {
-    let mut h = HYBRID_KEY.hasher();
-    h.update(x25519_ss);
-    h.update(mlkem_ss);
-    h.update(client_x25519);
-    h.update(server_x25519);
-    h.update(client_mlkem_ek);
-    h.update(mlkem_ct);
-    if let Some(p) = psk {
-        h.update(p);
-    }
-    session_of(&h, is_initiator)
+    let material: [&[u8]; 7] = [
+        x25519_ss,
+        mlkem_ss,
+        client_x25519,
+        server_x25519,
+        client_mlkem_ek,
+        mlkem_ct,
+        psk.unwrap_or_default(),
+    ];
+    session_of(&HYBRID_KEY, &material, is_initiator)
 }
 
 /// The session whose two keys, first the initiator's to send with, are the output of the
 /// key derivation.
-fn session_of(kdf: &blake3::Hasher, is_initiator: bool) -> SessionCrypto {
+fn session_of(context: &DeriveKey, material: &[&[u8]], is_initiator: bool) -> SessionCrypto {
     let mut out = Secret::<[u8; 64]>::zeroed();
-    kdf.finalize_into(&mut out[..]);
+    context.derive_parts(material, &mut out[..]);
     let (initiator, responder) = split(&out);
     let (tx, rx) = if is_initiator {
         (initiator, responder)
@@ -616,17 +599,17 @@ impl SessionCrypto {
     /// Authenticate the canonical hello bytes (confirmation field zeroed).
     pub fn sign_hello(&self, message: &[u8]) -> [u8; 32] {
         let mut tag = [0; 32];
-        cleanly_hashing(message.len(), || {
-            blake3::keyed_hash(&self.keys.tx_hello, message, &mut tag);
-        });
+        keyed_hash(&self.keys.tx_hello, message, &mut tag);
+        // As in `CookieKey::compute`.
+        wipe_registers();
         tag
     }
 
     pub fn verify_hello(&self, message: &[u8], tag: &[u8; 32]) -> bool {
         // Whoever sees the tag that was expected can send it.
-        let answer = cleanly_hashing(message.len(), || {
+        let answer = cleanly::<COMPARING, _>(|| {
             let mut expected = Secret::zeroed();
-            blake3::keyed_hash(&self.keys.rx_hello, message, &mut expected);
+            keyed_hash(&self.keys.rx_hello, message, &mut expected);
             whole(constant_time_eq(&expected, tag))
         });
         answer != 0
@@ -767,19 +750,21 @@ pub fn handshake_transcript(
     server_x25519: &[u8; 32],
     mlkem_ct: &[u8; MLKEM768_CT_LEN],
 ) -> [u8; 64] {
-    let mut h = TRANSCRIPT.hasher();
-    h.update(client_x25519);
-    h.update(client_mlkem_ek);
-    h.update(server_x25519);
-    h.update(mlkem_ct);
+    let sent: [&[u8]; 4] = [client_x25519, client_mlkem_ek, server_x25519, mlkem_ct];
     let mut out = [0u8; 64];
-    h.finalize_into(&mut out);
+    TRANSCRIPT.derive_parts(&sent, &mut out);
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blake3(input: &[u8]) -> [u8; 32] {
+        let mut out = [0; 32];
+        blake3_simd::hash(input, &mut out);
+        out
+    }
 
     #[test]
     fn x25519_and_gcm_round_trip() {
@@ -866,7 +851,7 @@ mod tests {
             let cookie =
                 CookieKey::from_bytes(secret).compute(peer.parse().unwrap(), &client, bucket);
             let mut mac = [0; 32];
-            blake3::keyed_hash(&secret, &message, &mut mac);
+            keyed_hash(&secret, &message, &mut mac);
             assert_eq!(cookie, mac, "{peer}");
         }
     }
@@ -969,11 +954,11 @@ mod tests {
         let (ct, ss) = kem_encapsulate(&ek, &[0x5Au8; 32]);
         assert_eq!(kem_decapsulate(&dk, &ct), ss);
         assert_eq!(
-            blake3::hash(&ek).to_vec(),
+            blake3(&ek).to_vec(),
             hex("fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3")
         );
         assert_eq!(
-            blake3::hash(&ct).to_vec(),
+            blake3(&ct).to_vec(),
             hex("7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20")
         );
         assert_eq!(
@@ -991,15 +976,15 @@ mod tests {
     #[test]
     fn everything_is_what_the_crates_from_outside_computed() {
         assert_eq!(
-            cases::ml_kem_768(blake3::hash, kem_generate, kem_encapsulate, kem_decapsulate),
+            cases::ml_kem_768(blake3, kem_generate, kem_encapsulate, kem_decapsulate),
             cases::ML_KEM_768
         );
         assert_eq!(
-            cases::x25519(blake3::hash, x25519_public, dh),
+            cases::x25519(blake3, x25519_public, dh),
             cases::X25519
         );
         for kernel in Kernel::all().filter(|k| k.is_supported()) {
-            let ours = cases::aes_256_gcm(blake3::hash, |key, nonce, aad, plain| {
+            let ours = cases::aes_256_gcm(blake3, |key, nonce, aad, plain| {
                 let mut out = vec![0; plain.len()];
                 let key = Aes256Gcm::with_kernel(kernel, key).unwrap();
                 let tag = key.seal(nonce, aad, plain, &mut out);
@@ -1015,7 +1000,7 @@ mod tests {
     /// Old and new builds have to talk to each other, in both roles.
     #[test]
     fn the_handshake_is_what_the_crates_from_outside_computed() {
-        let ours = cases::handshake(blake3::hash, |random, psk| {
+        let ours = cases::handshake(blake3, |random, psk| {
             let (client_random, rest) = random.split_at(96);
             let client = HybridKeypair::from_random(client_random.try_into().unwrap());
             let (x, ek) = (client.x25519_public_bytes(), client.mlkem_ek_bytes());
@@ -1342,7 +1327,7 @@ mod tests {
                 let mut peer: [u8; 32] = hex(point).try_into().unwrap();
                 peer[31] |= top_bit;
                 for i in 0..4u8 {
-                    assert!(dh(&blake3::hash(&[i]), &peer).is_none());
+                    assert!(dh(&blake3(&[i]), &peer).is_none());
                 }
                 let eph = EphemeralKeypair::generate();
                 assert!(eph.try_derive_session(&peer, None, true).is_none());
@@ -1372,7 +1357,7 @@ mod tests {
                 h.update(p);
             }
             let mut out = [0u8; 64];
-            h.finalize_into(&mut out);
+            h.finalize(&mut out);
             let (first, second): ([u8; 32], [u8; 32]) =
                 (out[..32].try_into().unwrap(), out[32..].try_into().unwrap());
             // We are the initiator: tx = first half; the peer mirrors it.
@@ -1526,7 +1511,7 @@ mod tests {
     fn aead_wire_bytes_match_pre_backend_golden_digest() {
         let (k1, k2) = test_keys();
         let tx = SessionCrypto::from_keys(k1, k2);
-        let mut h = blake3::Hasher::new();
+        let mut h = blake3_simd::Hasher::new();
         for (n, &len) in [0usize, 1, 15, 16, 17, 48, 188, 1316, 1448, 1456, 1472]
             .iter()
             .enumerate()
@@ -1555,8 +1540,10 @@ mod tests {
                 h.update(&tag);
             }
         }
+        let mut digest = [0; 32];
+        h.finalize(&mut digest);
         assert_eq!(
-            h.finalize().to_vec(),
+            digest.to_vec(),
             hex("1a4668d183598222153045a9dbda96d3b08d666b257f3b226e6ddd632a843c92")
         );
         assert_eq!(

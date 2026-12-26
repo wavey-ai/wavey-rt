@@ -21,6 +21,7 @@ doctest = false
 wavey-rt-core = { path = "../../wavey-rt-core" }
 wavey-rt-identity = { path = "../../wavey-rt-identity" }
 aes-gcm-simd = { path = "../../third_party/session-crypto/aes-gcm-simd" }
+blake3-simd = { path = "../../third_party/session-crypto/blake3-simd" }
 keccak-simd = { path = "../../third_party/session-crypto/keccak-simd" }
 ml-dsa-simd = { path = "../../third_party/session-crypto/ml-dsa-simd" }
 ml-kem-simd = { path = "../../third_party/session-crypto/ml-kem-simd" }

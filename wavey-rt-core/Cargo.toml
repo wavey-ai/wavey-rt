@@ -27,9 +27,9 @@ description = "Sans-I/O broadcast-grade real-time video transport core (frame-na
 [dependencies]
 # The FEC kernels.
 gf256-simd = { version = "0.1.0", path = "../third_party/gf256-simd" }
-# The cryptography, but for BLAKE3 (src/crypto/blake3.rs). Not audited by anybody
-# outside: docs/crypto-dependencies.md.
+# The cryptography. Not audited by anybody outside: docs/crypto-dependencies.md.
 aes-gcm-simd = { version = "0.0.0", path = "../third_party/session-crypto/aes-gcm-simd" }
+blake3-simd = { version = "0.0.0", path = "../third_party/session-crypto/blake3-simd" }
 ml-kem-simd = { version = "0.0.0", path = "../third_party/session-crypto/ml-kem-simd" }
 secret-bytes = { version = "0.0.0", path = "../third_party/session-crypto/secret-bytes" }
 x25519-simd = { version = "0.0.0", path = "../third_party/session-crypto/x25519-simd" }

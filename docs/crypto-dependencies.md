@@ -32,7 +32,7 @@ says.
 | `x25519-simd` | X25519 (RFC 7748): handshake | `wavey-rt-core` |
 | `keccak-simd` | SHA-3 and SHAKE (FIPS 202) | `ml-kem-simd`, `ml-dsa-simd` |
 | `secret-bytes` | comparing in constant time, wiping, random bytes of the system | all of them |
-| `wavey-rt-core/src/crypto/blake3.rs` | BLAKE3: session keys, hello tags, cookies | `wavey-rt-core` |
+| `blake3-simd` | BLAKE3: session keys, hello tags, cookies | `wavey-rt-core` |
 | `ml-dsa-simd`, `slh-dsa-simd` | ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-128s (FIPS 205): identities | `wavey-rt-identity` only |
 | `test-support` | what a call leaves behind; vector files | tests only |
 
@@ -93,6 +93,8 @@ opt-level = 3
 [profile.dev.package.x25519-simd]
 opt-level = 3
 [profile.dev.package.aes-gcm-simd]
+opt-level = 3
+[profile.dev.package.blake3-simd]
 opt-level = 3
 ```
 
