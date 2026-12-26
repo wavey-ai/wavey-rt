@@ -72,7 +72,7 @@ pub struct SessionLimits {
     /// seen.
     pub nak_lookups_burst: u32,
     /// Memory that was not needed for this long is freed (µs): that of the
-    /// receive direction at the latest after three times that, that of the send
+    /// receive direction at the latest after four times that, that of the send
     /// direction by [`Session::release_send_memory`](super::Session::release_send_memory),
     /// which the engine of `wavey-rt-mio` calls. Default 5 s, so that the memory
     /// a large key frame takes is still there for the next one. `u64::MAX` keeps
@@ -81,13 +81,20 @@ pub struct SessionLimits {
     /// thread keeps when its last session has closed, up to 0.6 MB, stays for
     /// the next one.
     ///
-    /// Freed is what the system's allocator gets back. That of glibc keeps it, or
-    /// hands all that is free at the end of its heap to the kernel in one call,
-    /// however much that is: when 4,096 sessions of an engine that had each sent
-    /// 120 KB of their own came to rest together, one call returned 278 MB, in
-    /// 80 million instructions of the engine's thread. A process that cannot
-    /// have such a pause sets `MALLOC_TRIM_THRESHOLD_` in its environment to
-    /// more than its heap, or this to `u64::MAX`.
+    /// Sessions that come to rest together do not free it together: each looks
+    /// at another time for what it had received, and the engine takes what was
+    /// to be sent from a few sessions at a time. The copies of what a session
+    /// sends, 92 KiB for 64 packets, have a memory mapping of their own on 64-bit
+    /// Linux (the first 32,768 of a process), so that they go back to the system
+    /// one by one. A thread keeps up to 512 of them, 47 MB, for whichever session
+    /// sends next, until nobody has needed them for a minute.
+    ///
+    /// The rest is up to the system's allocator. That of glibc hands all that is
+    /// free at the end of its heap to the kernel in one call, however much that
+    /// is. `MALLOC_TRIM_THRESHOLD_` in the environment stops it only on the main
+    /// thread: an engine on a thread of its own uses another heap, which glibc
+    /// makes of pieces of 64 MB, and it unmaps every piece that is empty whatever
+    /// that setting says.
     pub memory_hold_us: u64,
 }
 
