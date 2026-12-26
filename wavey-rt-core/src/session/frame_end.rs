@@ -10,7 +10,8 @@
 //! The first is the sender's. A repair covers what was sent before it, so one
 //! that leaves in the middle of a frame is lost on the second half. With
 //! `FrameEnd` the repairs of a frame leave behind its last packet and any of
-//! them mends any loss. Their number stays the same.
+//! them mends any loss. At the same loss there are about as many of them
+//! ([`Session::repair_rate_ppm`]).
 //!
 //! The second is the receiver's. A repair names the newest packet it covers:
 //! that packet has been sent, whether it arrived or not, and if it ends the
@@ -69,8 +70,8 @@ pub enum RepairTiming {
     /// works on parts of a frame.
     #[default]
     Spread,
-    /// Behind the last packet of the frame. As many as with `Spread`, but each
-    /// one mends any loss of the frame, so that more frames are complete when
+    /// Behind the last packet of the frame. About as many as with `Spread`, but
+    /// each one mends any loss of the frame, so that more frames are complete when
     /// the last packet is in, instead of a round trip or a frame later.
     ///
     /// With [`DeliveryMode::Immediate`] each also covers the frame before, as

@@ -4399,10 +4399,7 @@ impl Session {
     /// A sender no longer answers requests for a packet older than this (µs).
     #[inline]
     fn late_limit_us(&self) -> u64 {
-        self.cfg.latency_us
-            + self.rtt.srtt_us() as u64 / 4
-            + self.rtt.rttvar_us() as u64
-            + 2_000
+        self.cfg.latency_us + self.rtt.srtt_us() as u64 / 4 + self.rtt.rttvar_us() as u64 + 2_000
     }
 
     #[inline]

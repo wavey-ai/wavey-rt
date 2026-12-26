@@ -733,7 +733,10 @@ fn bursts_do_not_call_for_more_repairs_than_with_spread() {
     let [spread, frame_end] = [Spread, FrameEnd].map(|t| total([t; 2], 40, 4.0));
     println!("{spread:?} {frame_end:?}");
     assert!(frame_end[1] <= spread[1], "{spread:?} {frame_end:?}");
-    assert!(frame_end[1] * 10 >= spread[1] * 9, "{spread:?} {frame_end:?}");
+    assert!(
+        frame_end[1] * 10 >= spread[1] * 9,
+        "{spread:?} {frame_end:?}"
+    );
     assert!(frame_end[0] < spread[0], "{spread:?} {frame_end:?}");
 }
 
