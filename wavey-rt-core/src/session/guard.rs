@@ -71,12 +71,15 @@ pub struct SessionLimits {
     /// send window of the largest preset; up to 890 in one millisecond were
     /// seen.
     pub nak_lookups_burst: u32,
-    /// Receive memory that was not needed for this long is freed (µs), at
-    /// the latest after three times that. Default 5 s, so that the memory a
-    /// large key frame takes is still there for the next one. `u64::MAX`
-    /// keeps it for good. The sessions of a thread share that memory, so the
-    /// shortest time among them applies, and what the thread keeps when its
-    /// last session has closed, up to 0.6 MB, stays for the next one.
+    /// Memory that was not needed for this long is freed (µs): that of the
+    /// receive direction at the latest after three times that, that of the send
+    /// direction by [`Session::release_send_memory`](super::Session::release_send_memory),
+    /// which the engine of `wavey-rt-mio` calls. Default 5 s, so that the memory
+    /// a large key frame takes is still there for the next one. `u64::MAX` keeps
+    /// it for good. The sessions of a thread share the memory of what they
+    /// receive, so there the shortest time among them applies, and what the
+    /// thread keeps when its last session has closed, up to 0.6 MB, stays for
+    /// the next one.
     pub memory_hold_us: u64,
 }
 
