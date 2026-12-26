@@ -220,10 +220,15 @@ fn play(io: IoBackend, shared: bool) {
     }
     assert_eq!(mapped_chunks(), 0, "{io:?}: copies of what was sent are still there");
     let received = (p.viewers.call(|_| HELD.get()) - of_viewers) as usize / SESSIONS;
+    // They all leave in the middle of a stream, and nobody waits for that either.
+    stream(&mut p, &ids);
+    let mapped = mapped_chunks();
     for &id in &ids {
         p.server(|s, _| s.remove_session(id));
     }
+    assert_eq!(mapped_chunks(), mapped, "{io:?}: given back at once");
     quiet(&mut p);
+    assert!(mapped_chunks() <= 512, "{io:?}: {} copies of sessions that are gone", mapped_chunks());
     println!(
         "{io:?}, shared {shared}: {connected} bytes a session after the handshake, {at_rest} at \
          rest, {most} while it sent, {after} afterwards, {received} its viewer; {} left when all were gone",

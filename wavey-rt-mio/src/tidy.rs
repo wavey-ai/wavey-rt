@@ -12,9 +12,13 @@
 //! The thread keeps some of the large chunks for whoever sends next. After a round
 //! those go that nobody has needed for a minute; while there are any the engine
 //! looks once in five seconds.
+//!
+//! The chunks of a session that is removed go the same way, three at a time: all
+//! viewers of a stream may leave at once.
 
 use crate::Engine;
-use wavey_rt_core::session::release_spare_chunks;
+use wavey_rt_core::session::{release_spare_chunks, Leftover};
+use wavey_rt_core::Session;
 
 /// Time for one round. A session that has rested for five seconds (the default
 /// of `SessionLimits::memory_hold_us`) is seen to within five more.
@@ -29,7 +33,7 @@ const MOST_BYTES: usize = 256 * 1024;
 const SOON_US: u64 = 2_000;
 /// A chunk that nobody has needed for so long is not kept for the next sender.
 const SPARE_US: u64 = 60_000_000;
-/// So many of them go in one step.
+/// So many of them go in one step, and of those that a removed session had.
 const SPARE_AT_ONCE: usize = 3;
 
 pub(crate) struct Tidy {
@@ -45,6 +49,8 @@ pub(crate) struct Tidy {
     spare: bool,
     /// When to look next which of them nobody needed.
     look_at_us: u64,
+    /// What sessions that are gone have left.
+    gone: Leftover,
     /// Steps taken while a session waited for its turn.
     #[cfg(test)]
     ahead: u32,
@@ -59,6 +65,7 @@ impl Tidy {
             more: false,
             spare: false,
             look_at_us: 0,
+            gone: Leftover::new(),
             #[cfg(test)]
             ahead: 0,
         }
@@ -79,6 +86,15 @@ impl Engine {
         self.due_now_live != 0 || self.deadlines.first().is_some_and(|&(due, _)| due <= now_us)
     }
 
+    /// Drops a session, except for its payload chunks, which go in steps.
+    pub(crate) fn tidy_after(&mut self, s: Box<Session>) {
+        self.tidy.gone.take(s);
+        if self.tidy.gone.len() > 0 && self.tidy.at_us == u64::MAX {
+            // (The next pass, whose time is not known here.)
+            self.tidy.at_us = 0;
+        }
+    }
+
     /// To be called when everything due has left.
     #[inline]
     pub(crate) fn tidy(&mut self, now_us: u64) {
@@ -97,6 +113,11 @@ impl Engine {
         #[cfg(test)]
         if self.something_due(now_us) {
             self.tidy.ahead += 1;
+        }
+        if self.tidy.gone.len() > 0 {
+            self.tidy.gone.free(SPARE_AT_ONCE);
+            self.tidy.at_us = now_us.saturating_add(SOON_US);
+            return;
         }
         if self.tidy.spare {
             return self.tidy_spare(now_us);
@@ -267,6 +288,35 @@ mod tests {
         }
         // (Each had a chunk of 92 KiB, and three are the most for a step.)
         assert!(seen.windows(2).all(|w| w[0] - w[1] == 3), "{seen:?}");
+    }
+
+    /// All viewers of a stream leave at once, and nothing else is to be done: what
+    /// they held goes a few chunks at a time.
+    #[test]
+    fn removed_sessions_do_not_free_together() {
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = sink.local_addr().unwrap();
+        let mut eng = Engine::open("127.0.0.1:0".parse().unwrap(), &EngineConfig::default()).unwrap();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut cfg = SessionConfig::default();
+        cfg.limits.memory_hold_us = u64::MAX;
+        let ids: Vec<u32> = (0..10).map(|_| eng.add_session(to, cfg.clone(), None)).collect();
+        for &id in &ids {
+            eng.send_frame(at(0), id, 1, Priority::Ref, &[1; 160]).unwrap();
+        }
+        eng.service(at(0)).unwrap();
+        eng.service(at(6_000)).unwrap();
+        assert_eq!(eng.tidy.at_us, u64::MAX, "they keep it for good");
+        assert!(ids.into_iter().all(|id| eng.remove_session(id)));
+        let mut left = vec![eng.tidy.gone.len()];
+        while left.last() != Some(&0) {
+            let ms = 6_000 + 10 * left.len() as u64;
+            assert_eq!(eng.next_timeout(at(ms)), Some(Duration::ZERO));
+            eng.service(at(ms)).unwrap();
+            left.push(eng.tidy.gone.len());
+        }
+        assert_eq!(left, [10, 7, 4, 1, 0]);
     }
 
     /// The rounds begin with a send, go on while a session holds something, and

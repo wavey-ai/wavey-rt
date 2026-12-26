@@ -35,6 +35,39 @@ impl SndRing {
     }
 }
 
+/// Payload chunks of sessions that are gone. Each has to be unmapped by itself,
+/// 5 µs, and a server's sessions may all go at the same instant.
+#[doc(hidden)]
+pub struct Leftover(Vec<Chunk>);
+
+impl Leftover {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Drops the session, but keeps its payload chunks.
+    pub fn take(&mut self, mut s: Box<Session>) {
+        self.0.append(&mut s.snd.data_pool);
+        self.0.extend(s.snd.chunks.iter_mut().filter_map(|c| c.data.take()));
+    }
+
+    /// Gives up to `most` of them to the thread's next senders or back to the
+    /// system.
+    pub fn free(&mut self, most: usize) {
+        self.0.drain(self.0.len().saturating_sub(most)..).for_each(Chunk::park);
+        if self.0.is_empty() {
+            self.0 = Vec::new();
+        }
+    }
+}
+
 impl Session {
     /// Frees what the send direction keeps for its next packets and has not
     /// needed for [`SessionLimits::memory_hold_us`]. Once nothing has been sent
@@ -429,7 +462,7 @@ mod tests {
             .collect();
         let hold = viewers[0].memory_hold_us();
         let ends = now + 4 * hold;
-        let (mut looks, mut freed) = (0, 0);
+        let (mut looks, mut freed, mut wakes) = (0, 0, 0);
         while now <= ends {
             let (mut at_once, mut freed_at_once) = (0, 0);
             for s in &mut viewers {
@@ -440,12 +473,15 @@ mod tests {
                 freed_at_once += u32::from(was && !s.rcv.ready);
             }
             looks = looks.max(at_once);
+            wakes += u32::from(at_once > 0);
             freed = freed.max(freed_at_once);
             now += 1_000;
         }
         assert!(viewers.iter().all(|s| !s.rcv.ready && s.rcv_trim_at_us == u64::MAX));
         // (2,000 in the quarter of five seconds are 6.6 every four milliseconds.)
         assert!(looks <= 16 && freed <= 16, "{looks} look at once, {freed} free their memory");
+        // Nor does each wake the thread: three looks of each are 6,000.
+        assert!(wakes <= 2_000, "{wakes} times somebody looked");
     }
 
     /// A stream that goes on keeps what it needs, and gives back what a burst

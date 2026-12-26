@@ -3024,7 +3024,9 @@ impl Engine {
                 // Only when a pass ended early with an answer still owed.
                 self.hello_replies.retain(|&(i, _)| i as usize != idx);
             }
-            self.slots[idx].session = None;
+            if let Some(s) = self.slots[idx].session.take() {
+                self.tidy_after(s);
+            }
             if self.overrides.get(&conn_id) == Some(&(idx as u32)) {
                 // Another session given the same id takes over, lowest first.
                 match self

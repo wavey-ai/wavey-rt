@@ -990,6 +990,8 @@ mod report;
 pub use report::FeedbackMode;
 use report::Reported;
 mod at_rest;
+#[doc(hidden)]
+pub use at_rest::Leftover;
 mod chunk;
 use chunk::Chunk;
 #[doc(hidden)]
