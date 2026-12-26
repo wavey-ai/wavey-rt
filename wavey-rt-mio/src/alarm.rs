@@ -140,6 +140,12 @@ const SAME_NS: u64 = 2_000;
 /// more will share it.
 const SHORT: Duration = Duration::from_micros(50);
 
+/// A timer that a poll reports ends a sleep about this much later than the
+/// sleep's own timeout does. Where nothing may come later it is set so much
+/// earlier, and a wait that it ends before its deadline goes on. (Less than
+/// [`SHORT`], which is the least that the timer is set for.)
+const AHEAD: Duration = Duration::from_micros(1);
+
 impl Rule {
     fn new(base: Instant) -> Self {
         Self {
@@ -163,9 +169,7 @@ impl Rule {
             self.counts = false;
             return Step::Timeout(Some(left));
         }
-        let at = deadline.saturating_duration_since(self.base);
-        let at = u64::try_from(at.as_nanos()).unwrap_or(u64::MAX);
-        let at = at.saturating_add(START);
+        let at = self.at(deadline);
         let again = self.last.abs_diff(at) < SAME_NS;
         let enough = self.sleeps >= ENOUGH;
         self.several = if again { self.several } else { enough };
@@ -176,6 +180,26 @@ impl Rule {
             return self.shared(at, left);
         }
         Step::Timeout(Some(left))
+    }
+
+    /// How a deadline is noted down.
+    #[inline]
+    fn at(&self, deadline: Instant) -> u64 {
+        let at = deadline.saturating_duration_since(self.base);
+        let at = u64::try_from(at.as_nanos()).unwrap_or(u64::MAX);
+        at.saturating_add(START)
+    }
+
+    /// The timer is set for `deadline`, which has had enough sleeps: a step
+    /// would be [`Step::Keep`] and leave all as it is.
+    #[inline]
+    fn keeps(&mut self, deadline: Instant) -> bool {
+        let at = self.at(deadline);
+        let kept = self.sleeps >= ENOUGH
+            && self.set_for.abs_diff(at) < SAME_NS
+            && self.last.abs_diff(at) < SAME_NS;
+        self.counts &= !kept;
+        kept
     }
 
     /// The timer is set, or may be worth setting.
@@ -227,6 +251,8 @@ pub(crate) struct Alarm {
     /// for when the thread first sets the timer, and again after an engine has
     /// changed it, which it does once it holds media for a playout time.
     slack: Option<(u32, Duration)>,
+    /// See [`punctual`](Self::punctual).
+    punctual: bool,
 }
 
 impl Alarm {
@@ -252,7 +278,20 @@ impl Alarm {
             poll,
             rule: Rule::new(Instant::now()),
             slack: None,
+            punctual: false,
         })
+    }
+
+    /// For a wait whose own timeouts have no slack: the timer has none either,
+    /// whatever the thread's is, and it is set [`AHEAD`] of the deadline.
+    pub fn punctual(mut self) -> Self {
+        self.punctual = true;
+        self
+    }
+
+    /// The timer, for whoever watches it by other means than the poll.
+    pub fn timer(&self) -> RawFd {
+        self.timer.as_raw_fd()
     }
 
     /// Prepares a wait on `poll` that is to end at `deadline` (`None`: has no
@@ -274,8 +313,12 @@ impl Alarm {
             Step::Timeout(t) => (t, 0),
             Step::Keep => (None, 0),
             Step::Set(left) => {
-                let slack = self.slack();
-                if self.set(left.saturating_add(slack)) {
+                let left = if self.punctual {
+                    left - AHEAD
+                } else {
+                    left.saturating_add(self.slack())
+                };
+                if self.set(left) {
                     return (None, 1);
                 }
                 self.rule.set_for = 0;
@@ -316,6 +359,13 @@ impl Alarm {
             )
         };
         rc == 0
+    }
+
+    /// Whether the timer is set for `deadline`, and enough is known about it:
+    /// [`prepare`](Self::prepare) would do nothing for one more wait.
+    #[inline]
+    pub fn keeps(&mut self, deadline: Instant) -> bool {
+        self.rule.keeps(deadline)
     }
 
     /// Whether the timer is set. If not, no wait reports it.
@@ -542,6 +592,7 @@ mod tests {
             poll: 7,
             rule: Rule::new(t),
             slack: None,
+            punctual: false,
         };
         for calls in [0, 0, 0, 0, 1, 1] {
             let wait = alarm.prepare(7, t, Some(t + MS));

@@ -594,6 +594,8 @@ pub(crate) struct RingIo {
     /// datagrams still in the socket. Sampled as the enter returns, before
     /// anything that arrives later can set the same flag.
     yielded: bool,
+    /// When the wait of the next sleep was reckoned.
+    asked: Option<Instant>,
 }
 
 impl RingIo {
@@ -613,6 +615,8 @@ impl RingIo {
             max_sockets: 2,
             ..base
         })?;
+        // The engine has a rule of its own for that (`direct`).
+        ring.set_send_batches(false);
         let id = ring.register_socket(sock, 0)?;
         if own_wait {
             ring.watch(id)?;
@@ -637,6 +641,7 @@ impl RingIo {
             datagrams: 0,
             watches: own_wait,
             yielded: false,
+            asked: None,
         })
     }
 }
@@ -819,7 +824,10 @@ impl Engine {
         let res = match wait {
             _ if io.tx.direct_refused => io.ring.0.submit_and_wait(0, None),
             Some(d) if d.is_zero() => io.ring.0.submit_and_wait(0, None),
-            wait => io.ring.0.submit_and_wait(1, wait),
+            wait => {
+                let from = io.asked.take().unwrap_or_else(Instant::now);
+                io.ring.0.submit_and_wait_from(from, wait)
+            }
         };
         io.enters = io.ring.0.stats().enters;
         io.yielded = io.ring.0.kernel_has_work();
@@ -1153,6 +1161,7 @@ impl Engine {
                     (a, b) => a.or(b),
                 }
             };
+            let wait = self.prepare_wait(wait);
             // This turn's one system call: the staged sends leave and the
             // thread sleeps until a datagram, a wake or the deadline. (With
             // `feedback_wait_us`, while many datagrams arrive: they leave,
@@ -1173,6 +1182,9 @@ impl Engine {
                     self.read_most = MAX_READ_PER_PASS;
                 }
             } else {
+                if let Some(io) = self.ring.as_mut() {
+                    io.asked = Some(now);
+                }
                 self.ring_enter(now_us, wait)?;
             }
             // What a submit without a wait brings belongs to the pass, and is
