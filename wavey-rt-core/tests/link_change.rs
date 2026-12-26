@@ -6,7 +6,7 @@
 #[path = "support/linksim.rs"]
 mod linksim;
 
-use linksim::{run, LinkCase, Run};
+use linksim::{delays, quantile, run, LinkCase, Run};
 use wavey_rt_core::{FecMode, FeedbackMode, SessionConfig};
 
 const S: u64 = 1_000_000;
@@ -60,6 +60,18 @@ fn squeeze(
     key: usize,
     seed: u64,
 ) -> Run {
+    squeeze_with(feedback, fec_mode, queue_bytes, key, seed, 0.0)
+}
+
+/// The same on a link that loses `loss` of the packets besides.
+fn squeeze_with(
+    feedback: FeedbackMode,
+    fec_mode: FecMode,
+    queue_bytes: u64,
+    key: usize,
+    seed: u64,
+    loss: f64,
+) -> Run {
     let cfg = SessionConfig {
         feedback,
         fec_mode,
@@ -67,14 +79,15 @@ fn squeeze(
     };
     let frame = (500_000.0 * (1.0 + seed as f64 * 0.013)) as usize / (23 + key);
     let c = LinkCase::new(cfg, S / 24, frame, 14 * 24)
-        .then(0, 20_000, 20.0, 0.0)
-        .then(3 * S + seed * 97_000, 20_000, 3.0, 0.0)
-        .then(5 * S + seed * 131_000, 20_000, 20.0, 0.0);
+        .then(0, 20_000, 20.0, loss)
+        .then(3 * S + seed * 97_000, 20_000, 3.0, loss)
+        .then(5 * S + seed * 131_000, 20_000, 20.0, loss);
     run(&LinkCase {
         queue_bytes,
         key_every: 24,
         key_bytes: key * frame,
         seed_rtt_us: 20_000,
+        seed: seed + 1,
         ..c
     })
 }
@@ -190,4 +203,238 @@ fn bursts_that_repairs_rebuild_keep_them() {
             assert!(ahead >= least, "{id}: {ahead} of {least} for {media}");
         }
     }
+}
+
+/// What the link is like after a squeeze, or after none.
+#[derive(Clone, Copy)]
+struct After {
+    squeezed: bool,
+    loss: f64,
+    burst: f64,
+    /// The round trip from 7 s on.
+    rtt_us: u64,
+    audio_us: u64,
+}
+
+const AFTER: After = After {
+    squeezed: true,
+    loss: 0.0,
+    burst: 1.0,
+    rtt_us: 20_000,
+    audio_us: 0,
+};
+
+/// 24 frames a second of 18 packets over 20 Mbit/s, of which 3 are left from 3
+/// to 5 s. From `loss_at` on the link loses packets.
+fn after(feedback: FeedbackMode, a: After, loss_at: u64, seeds: u64) -> Vec<Run> {
+    let mk = |seed| {
+        let cfg = SessionConfig {
+            feedback,
+            ..SessionConfig::mesh_video(200_000)
+        };
+        let loss = |at| if at >= loss_at { a.loss } else { 0.0 };
+        let mut c = LinkCase::new(cfg, S / 24, 20_833, 20 * 24).then(0, 20_000, 20.0, loss(0));
+        if a.squeezed {
+            c = c.then(3 * S, 20_000, 3.0, loss(3 * S));
+        }
+        c = c.then(5 * S, 20_000, 20.0, loss(5 * S));
+        if loss_at > 5 * S && loss_at < 7 * S {
+            c = c.then(loss_at, 20_000, 20.0, a.loss);
+        }
+        c = c.then(7 * S, a.rtt_us, 20.0, loss(7 * S));
+        run(&LinkCase {
+            queue_bytes: 64_000,
+            burst: a.burst,
+            audio_us: a.audio_us,
+            seed_rtt_us: 20_000,
+            seed,
+            ..c
+        })
+    };
+    (0..seeds).map(mk).collect()
+}
+
+/// `p` of the delays, and how many frames were lost, from `from_us` to
+/// `to_us`, of the video or the audio of all these runs.
+fn late(runs: &[Run], audio: bool, p: f64, from_us: u64, to_us: u64) -> (u64, usize) {
+    let (mut all, mut lost) = (Vec::new(), 0);
+    for r in runs {
+        let (d, l) = delays(if audio { &r.audio } else { &r.frames }, from_us, to_us);
+        all.extend(d);
+        lost += l;
+    }
+    all.sort_unstable();
+    (quantile(&all, p), lost)
+}
+
+/// Packets beside the media, in thousandths of it.
+fn extra(runs: &[Run], from_us: u64, to_us: u64) -> u64 {
+    let sent = runs.iter().map(|r| r.sent(from_us, to_us));
+    let (media, extra) = sent.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    extra * 1_000 / media
+}
+
+/// The link loses some packets after the squeeze, and there is audio in the same
+/// session or none: the delays and the repairs are those of a link that never
+/// was narrow. (The repairs went on for seconds, as the reports state a loss
+/// that is an average, or there were none at all, for the audio neither.)
+#[test]
+fn a_link_once_squeezed_is_like_any_other() {
+    for feedback in MODES {
+        for loss in [0.003, 0.01, 0.03] {
+            for audio_us in [0, 20_000] {
+                let a = After {
+                    loss,
+                    audio_us,
+                    ..AFTER
+                };
+                let runs = after(feedback, a, 5 * S, 12);
+                let never = After {
+                    squeezed: false,
+                    ..a
+                };
+                let never = after(feedback, never, 5 * S, 12);
+                let id = format!("{feedback:?}, loss {loss}, audio every {audio_us} us");
+                for audio in [false, true] {
+                    for p in [0.95, 0.99] {
+                        let (x, lost) = late(&runs, audio, p, 7 * S, 20 * S);
+                        let (y, _) = late(&never, audio, p, 7 * S, 20 * S);
+                        assert!(x <= y + 3_000, "{id}, audio {audio}, {p}: {x} for {y}");
+                        assert_eq!(lost, 0, "{id}, audio {audio}");
+                    }
+                }
+                let (x, y) = (extra(&runs, 7 * S, 20 * S), extra(&never, 7 * S, 20 * S));
+                assert!(x <= y * 3 / 2 + 50, "{id}: {x} other packets for {y}");
+            }
+        }
+    }
+}
+
+/// With keyframes that do not fit the queue the reports state a loss of 20 %
+/// and more for ever. Where packets get lost besides, that is no reason for
+/// 1.7 repairs a packet either.
+#[test]
+fn a_squeeze_ends_where_packets_get_lost() {
+    for feedback in MODES {
+        for loss in [0.005, 0.01, 0.02] {
+            let runs: Vec<Run> = (0..8)
+                .map(|seed| squeeze_with(feedback, FecMode::Adaptive, 64_000, 6, seed, loss))
+                .collect();
+            let x = extra(&runs, 7 * S, 14 * S);
+            assert!(x < 600, "{feedback:?}, loss {loss}: {x} for 1000 packets");
+        }
+    }
+}
+
+/// The round trip grows during an attempt to do without repairs, so that a
+/// repeat comes too late: the repairs are back at once. (They stayed off.)
+#[test]
+fn a_longer_round_trip_ends_an_attempt() {
+    for feedback in MODES {
+        for (loss, loss_at) in [
+            (0.005, 0),
+            (0.002, 6_500_000),
+            (0.005, 6_500_000),
+            (0.01, 6_500_000),
+        ] {
+            let a = After {
+                loss,
+                rtt_us: 140_000,
+                ..AFTER
+            };
+            let runs = after(feedback, a, loss_at, 12);
+            let (p99, lost) = late(&runs, false, 0.99, 7 * S, 16 * S);
+            let id = format!("{feedback:?}, loss {loss} from {loss_at}");
+            assert!(lost <= 4, "{id}: {lost} frames lost");
+            assert!(p99 <= 100_000, "{id}: {p99}");
+        }
+    }
+}
+
+/// The link begins to lose packets during an attempt: the requests bring the
+/// repairs back within 200 ms, as many as on a link that never was narrow.
+#[test]
+fn loss_in_an_attempt_gets_its_repairs() {
+    for feedback in MODES {
+        for (loss, burst) in [(0.05, 1.0), (0.2, 1.0), (0.1, 24.0)] {
+            let a = After {
+                loss,
+                burst,
+                ..AFTER
+            };
+            let runs = after(feedback, a, 6 * S, 12);
+            let never = After {
+                squeezed: false,
+                ..a
+            };
+            let never = after(feedback, never, 6 * S, 12);
+            let id = format!("{feedback:?}, loss {loss} x {burst}");
+            let before = extra(&runs, 5 * S + S / 2, 6 * S);
+            assert!(before < 50, "{id}: {before}, no attempt");
+            let first = |r: &[Run]| extra(r, 6 * S + S / 5, 7 * S);
+            let (x, y) = (first(&runs), first(&never));
+            assert!(x >= y, "{id}: {x} for {y} within the first second");
+            let (x, lost) = late(&runs, false, 0.95, 6 * S + S / 2, 20 * S);
+            let (y, never_lost) = late(&never, false, 0.95, 6 * S + S / 2, 20 * S);
+            assert!(x <= y + 3_000, "{id}: {x} for {y}");
+            assert!(lost <= never_lost + 5, "{id}: {lost} for {never_lost} lost");
+        }
+    }
+}
+
+/// Bursts that the repairs rebuild, over a delay that rises and falls all the
+/// time, or a round trip that gets shorter: no queue came with this loss, so
+/// none has gone. (A third of the repairs were missing, and a third more frames
+/// were lost.)
+#[test]
+fn repairs_that_work_outlast_a_delay_that_falls() {
+    for feedback in MODES {
+        for (loss, rtt_ms, least) in [
+            (0.06, None, 780),
+            (0.15, None, 1_490),
+            (0.15, Some(60), 1_490),
+            (0.15, Some(80), 1_490),
+        ] {
+            let (mut media, mut ahead) = (0, 0);
+            for seed in 0..12 {
+                let cfg = SessionConfig {
+                    feedback,
+                    ..SessionConfig::mesh_video(170_000)
+                };
+                let mut c = LinkCase::new(cfg, S / 400, 1_000, 16 * 400);
+                c = match rtt_ms {
+                    Some(ms) => c
+                        .then(0, ms * 1_000, 0.0, loss)
+                        .then(4 * S, 20_000, 0.0, loss),
+                    // From 20 to 96 ms and back, every 2 s.
+                    None => (0..160).fold(c, |c, i| {
+                        c.then(i * S / 10, 20_000 + i % 20 * 4_000, 0.0, loss)
+                    }),
+                };
+                let r = run(&LinkCase {
+                    burst: 24.0,
+                    jitter_us: 5_000,
+                    seed,
+                    seed_rtt_us: 20_000,
+                    ..c
+                });
+                media += r.sent(4 * S, 16 * S).0;
+                let sent = |at| r.at(at).tx.repairs_proactive_sent;
+                ahead += sent(16 * S) - sent(4 * S);
+            }
+            let x = ahead * 1_000 / media;
+            let id = format!("{feedback:?}, loss {loss}, from {rtt_ms:?} ms");
+            assert!(x >= least, "{id}: {x} of {least} for 1000 packets");
+        }
+    }
+}
+
+/// A fixed rate of repairs is what the application asks for, squeeze or not.
+#[test]
+fn a_fixed_rate_of_repairs_stays() {
+    let r = squeeze(MODES[1], FecMode::FixedPpm(400_000), 64_000, 6, 0);
+    let sent = |at| r.at(at).tx.repairs_proactive_sent;
+    let (media, _) = r.sent(5 * S, 14 * S);
+    let ahead = sent(14 * S) - sent(5 * S);
+    assert!(ahead * 1_000 >= media * 390, "{ahead} for {media} packets");
 }

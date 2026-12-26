@@ -24,14 +24,23 @@
 //! The average alone does not tell that from a link that loses packets by
 //! itself. Nor does a receiver that asks for nothing: repairs may have rebuilt
 //! what was lost, a burst of 24 packets even. But here one of two things shows.
-//! Either the loss came with a queue, and the round trip tells that this queue
-//! has gone. Or a queue stands, and all that the receiver asks for are packets
-//! of frames much longer than the others. If one of them holds, repairs are
-//! many and the receiver has asked for no packet of an ordinary frame when some
-//! were due, then the sender does without repairs ([`Session::doubt_repairs`]).
-//! That settles it, for now a receiver has to ask for whatever is lost. On a
-//! link that does lose packets the repairs are back with the first requests,
-//! after about a round trip, and the next attempt waits twice as long.
+//! Either the loss rose to such a height while the round trip was long, and
+//! that queue has gone. Or a queue stands, and all that the receiver asks for
+//! are packets of frames much longer than the others. If one of them holds,
+//! repairs are many and the receiver has asked for no packet of an ordinary
+//! frame when some were due, then the sender makes an attempt without repairs
+//! ([`Session::doubt_repairs`]).
+//!
+//! That settles it, for now a receiver has to ask for whatever is lost. The
+//! requests for ordinary frames tell how much the link loses by itself, and
+//! from the first one on there are the repairs that such a loss calls for: 6 to
+//! 8 for 100 packets where one in 100 is lost, not 160. Where that comes to
+//! half of what the reports state, they were right: all repairs are back, and
+//! the next attempt waits twice as long. An attempt also ends when a repeat
+//! would come too late, and when the reports themselves call for few repairs.
+//!
+//! Audio takes no part in this. It is too little to fill a queue, and keeps its
+//! repairs while the video beside it does without.
 //!
 //! **Repeats that are still on their way.** A receiver asks again for a packet
 //! about a round trip after its first request. What a keyframe lost in a queue
@@ -45,23 +54,33 @@
 //! repeat. If that was one of many, the sender waits a little longer
 //! ([`Repeats`]).
 
-use super::{seq_lt, Priority, Session, SndSlot, SourceMeta, NO_LOSS_PPM};
+use super::{seq_lt, Priority, RttEstimator, Session, SndSlot, SourceMeta, NO_LOSS_PPM};
 
 /// Probed packets whose first transmission is remembered: the oldest that wait
 /// for a report. One that gets its report is enough to correct the estimate.
 const MAX_PROBED: usize = 8;
 
 /// Repairs for a million packets from which on it is worth a doubt: more than
-/// a loss of 10 % ever calls for.
+/// a loss of 10 % ever calls for. And below which it is not any more: what a
+/// loss of 2 % calls for.
 const MANY_PPM: u32 = 400_000;
+const FEW_PPM: u32 = 100_000;
 /// A round trip this much above the shortest one means a queue, and this much
 /// a long one, of which a quarter or less is left when it has gone (µs).
 const QUEUE_US: u32 = 2_000;
+/// So many long frames in a row that lost packets where no other did: where
+/// one packet in three is of a long frame, chance does that once in 27 times.
+const LONG_FRAMES: u32 = 3;
 const LONG_QUEUE_US: u32 = 10_000;
-/// What is lost of an attempt's packets counts among the last so many.
-const LATELY: u32 = 512;
-/// How long the sender believes in the loss before it does without repairs for
-/// the first time (µs), and at most, after attempts that failed.
+/// A link too narrow for a stream with all its repairs loses more than this.
+const STORM_PPM: u32 = 400_000;
+/// The packets of an attempt are counted in rows of so many, and in short ones
+/// for a loss that begins all at once: it takes this many requests.
+const ROW: u32 = 256;
+const SHORT_ROW: u32 = 64;
+const AT_ONCE: u32 = 3;
+/// How long the sender believes in the loss before its first attempt (µs), and
+/// at most, after attempts that failed.
 const FIRST_WAIT_US: u64 = 300_000;
 const MAX_WAIT_US: u64 = 32_000_000;
 
@@ -93,26 +112,67 @@ impl Repeats {
     }
 }
 
+/// Packets that reports have spoken for, and how many of them were asked for:
+/// the last one to two rows of them.
+#[derive(Clone, Copy, Default)]
+struct Row {
+    told: u32,
+    asked: u32,
+}
+
+impl Row {
+    fn tell(&mut self, n: u32) {
+        self.told = self.told.saturating_add(n);
+    }
+
+    /// The share that was asked for (ppm). A row that has only begun counts as
+    /// a whole one.
+    fn share_ppm(&self, len: u32) -> u64 {
+        u64::from(self.asked) * 1_000_000 / u64::from(self.told.max(len))
+    }
+
+    /// Forgets half of it once there are two rows of `len`.
+    fn trim(&mut self, len: u32) -> bool {
+        let full = self.told >= 2 * len;
+        if full {
+            (self.told, self.asked) = (self.told / 2, self.asked / 2);
+        }
+        full
+    }
+}
+
 /// See [`Session::doubt_repairs`].
 #[derive(Default)]
 pub(super) struct Doubt {
-    /// The sender does without repairs.
-    pub(super) without: bool,
+    /// An attempt: the repairs are for a loss of `own_ppm`, whatever the
+    /// reports state.
+    pub(super) trying: bool,
+    /// The loss of ordinary frames as the requests since tell it, and how many
+    /// packets in a row it took at most, times 256.
+    own_ppm: u32,
+    own_burst_fp8: u32,
     /// Packets of a frame, on average, times 16. 0 while repairs are few.
     frame_fp4: u32,
-    /// Packets that reports have spoken for since one was last asked for, or
-    /// since the attempt began, and then also how many were asked for.
-    told: u32,
-    asked: u32,
+    /// Before an attempt: the packets told of since one was last asked for.
+    row: Row,
+    short_row: Row,
     /// The newest packet a report has echoed.
     echo: u32,
     /// Since the last attempt began a window of the receiver's had next to no
     /// loss.
     calm: bool,
-    /// What was asked for since were packets of longer frames.
-    long: bool,
-    /// The longest round trip since then (µs).
+    /// What was asked for since were packets of longer frames: of how many,
+    /// and when the last of them was sent.
+    long: u32,
+    long_us: u64,
+    /// The storm came with a long queue: there was one when the loss rose to
+    /// `STORM_PPM`, and whenever it rose further.
+    queued: bool,
+    /// The longest round trip since the last attempt began, and since the
+    /// reported loss last changed (µs).
     peak_us: u32,
+    window_us: u32,
+    /// When the attempt began.
     began_us: u64,
     /// When the next attempt may begin, and how long the one after it waits.
     next_us: u64,
@@ -120,32 +180,65 @@ pub(super) struct Doubt {
 }
 
 impl Doubt {
+    /// There is a loss worth a look at the requests.
+    #[inline]
+    pub(super) fn watches(&self) -> bool {
+        self.frame_fp4 != 0
+    }
+
     /// Frames of more packets than this say nothing about the link: what is
     /// lost of a keyframe may be what did not fit a queue.
-    #[inline]
-    pub(super) fn ordinary(&self) -> u32 {
+    fn ordinary(&self) -> u32 {
         self.frame_fp4 / 8
     }
 
-    /// A report echoes packet `echo` and states a loss that `was` another. The
-    /// round trip takes `srtt_us`.
+    /// A report echoes packet `echo` and states a loss that `was` another.
     ///
     /// Receivers count losses in windows of 128 packets or more, and a window
     /// with less loss than the average moves it an eighth of the way. An average
     /// that sinks as far as this took in a window with less than an eighth of
     /// its loss.
     #[inline]
-    pub(super) fn note_report(&mut self, echo: u32, was_ppm: u32, ppm: u32, srtt_us: u32) {
+    pub(super) fn note_report(&mut self, echo: u32, was_ppm: u32, ppm: u32, rtt: &RttEstimator) {
         if ppm < NO_LOSS_PPM {
             *self = Self::default();
             return;
         }
         if seq_lt(self.echo, echo) {
-            self.told = self.told.saturating_add(echo.wrapping_sub(self.echo));
+            self.row.tell(echo.wrapping_sub(self.echo));
+            self.short_row.tell(echo.wrapping_sub(self.echo));
             self.echo = echo;
         }
         self.calm |= ppm < was_ppm - was_ppm / 8 + was_ppm / 64;
-        self.peak_us = self.peak_us.max(srtt_us);
+        self.peak_us = self.peak_us.max(rtt.srtt_us());
+        self.window_us = self.window_us.max(rtt.srtt_us());
+        if ppm != was_ppm {
+            if ppm > was_ppm && ppm >= STORM_PPM {
+                let long = self.window_us.saturating_sub(rtt.min_rtt_us()) >= LONG_QUEUE_US;
+                self.queued = long && (was_ppm < STORM_PPM || self.queued);
+            }
+            self.window_us = 0;
+        }
+    }
+
+    /// Of the frames that count, `n` packets were asked for, up to `in_a_row`
+    /// next to each other: how much the link loses by itself. Once there are
+    /// repairs again, a receiver asks only for what they do not rebuild.
+    fn note_own_loss(&mut self, n: u32, in_a_row: u32) {
+        self.row.asked = self.row.asked.saturating_add(n);
+        self.short_row.asked = self.short_row.asked.saturating_add(n);
+        let mut seen = self.row.share_ppm(ROW);
+        if self.own_ppm == 0 {
+            seen = seen * 3 / 2;
+            self.row = Row::default();
+        } else {
+            seen *= 4;
+        }
+        if self.short_row.asked >= AT_ONCE {
+            seen = seen.max(self.short_row.share_ppm(SHORT_ROW) * 3 / 2);
+        }
+        self.own_ppm = self.own_ppm.max(seen.min(1_000_000) as u32);
+        self.own_burst_fp8 = self.own_burst_fp8.max(in_a_row.min(64) * 256);
     }
 }
 
@@ -166,92 +259,121 @@ impl Session {
         memo.iter().find_map(|m| m.tx_us(seq)).unwrap_or(0)
     }
 
-    /// A packet has left that calls for `rate_ppm` repairs. Returns how many
-    /// it gets: none during an attempt to do without.
+    /// A packet of video has left that calls for `rate_ppm` repairs. Returns
+    /// how many it gets: in an attempt those that the requests justify.
     ///
     /// Only where a request is answered in time, or the attempt would cost
-    /// frames, and never for audio, which is too little to fill a queue.
+    /// frames. Not for audio, which is too little to fill a queue.
     #[inline(never)]
     pub(super) fn doubt_repairs(&mut self, now_us: u64, meta: SourceMeta, rate_ppm: u32) -> u32 {
+        let in_time = self.cfg.latency_us >= 2 * u64::from(self.rtt.srtt_us()) + 20_000;
+        let loss_ppm = self.peer_loss_ppm.min(1_000_000);
+        let min_us = self.rtt.min_rtt_us();
+        let queue_us = self.rtt.srtt_us().saturating_sub(min_us);
         let d = &mut self.snd_doubt;
         let frame_fp4 = u32::from(meta.frag_count) * 16;
         if d.frame_fp4 == 0 {
             d.frame_fp4 = frame_fp4;
-            d.wait_us = d.wait_us.max(FIRST_WAIT_US);
+            d.wait_us = FIRST_WAIT_US;
             d.next_us = now_us + d.wait_us;
             d.echo = self.snd_first;
+            d.queued = queue_us >= LONG_QUEUE_US && loss_ppm >= STORM_PPM;
         } else if meta.frag_idx == 0 {
             d.frame_fp4 = (d.frame_fp4 * 7 + frame_fp4) / 8;
         }
-        if d.without {
-            if d.told >= LATELY {
-                (d.told, d.asked) = (d.told / 2, d.asked / 2);
+        if d.trying {
+            // A longer round trip shows in its first sample, not in the average.
+            let grown = self.cfg.latency_us < 2 * u64::from(self.rtt.srtt_for_renack());
+            let failed = d.own_ppm >= loss_ppm / 2;
+            if in_time && !grown && rate_ppm >= FEW_PPM && !failed {
+                d.short_row.trim(SHORT_ROW);
+                if d.row.trim(ROW) {
+                    d.own_ppm -= d.own_ppm / 8;
+                    d.own_burst_fp8 -= d.own_burst_fp8 / 8;
+                    if d.own_ppm < NO_LOSS_PPM {
+                        (d.own_ppm, d.own_burst_fp8) = (0, 0);
+                    }
+                }
+                let (prio, _) = Priority::from_flags(meta.flags);
+                let (loss_ppm, burst_fp8) = (d.own_ppm, d.own_burst_fp8 as u16);
+                return rate_ppm.min(self.proactive_fec_ppm(prio, loss_ppm, burst_fp8));
             }
-            return 0;
+            if failed {
+                d.wait_us = (d.wait_us * 2).min(MAX_WAIT_US);
+            }
+            (d.trying, d.row) = (false, Row::default());
+            d.next_us = now_us + d.wait_us;
         }
         if rate_ppm < MANY_PPM || now_us < d.next_us {
             return rate_ppm;
         }
         // Whether the loss may be one that has passed, or one of long frames.
-        let min_us = self.rtt.min_rtt_us();
-        let queue_us = self.rtt.srtt_us().saturating_sub(min_us);
         let was_us = d.peak_us.saturating_sub(min_us);
-        let gone = was_us >= LONG_QUEUE_US && queue_us <= was_us / 4;
-        let long = d.long && queue_us >= QUEUE_US;
+        let gone = d.queued && was_us >= LONG_QUEUE_US && queue_us <= was_us / 4;
+        let long = d.long != 0 && queue_us >= QUEUE_US;
         // On a link that loses this much, about one packet in 1 / loss^2 is
         // lost together with the repair behind it. A receiver waits for later
         // repairs and asks for fewer, one in six or so.
-        let loss = u64::from(self.peer_loss_ppm);
-        let due = u64::from(d.told) * loss * loss / 1_000_000_000_000;
-        let silent = due >= if gone || d.calm { 8 } else { 64 };
-        if (gone || long)
-            && silent
-            && Priority::from_flags(meta.flags).0 != Priority::Audio
-            && self.cfg.latency_us >= 2 * u64::from(self.rtt.srtt_us()) + 20_000
-        {
-            (d.without, d.calm, d.long) = (true, false, false);
-            (d.told, d.asked, d.peak_us, d.began_us) = (0, 0, 0, now_us);
+        let both = u64::from(loss_ppm) * u64::from(loss_ppm) / 1_000_000;
+        let due = u64::from(d.row.told) * both / 1_000_000;
+        let sure = gone || d.calm || d.long >= LONG_FRAMES;
+        let silent = due >= if sure { 8 } else { 64 };
+        if (gone || long) && silent && in_time {
+            *d = Doubt {
+                trying: true,
+                frame_fp4: d.frame_fp4,
+                echo: d.echo,
+                began_us: now_us,
+                wait_us: d.wait_us,
+                ..Doubt::default()
+            };
             return 0;
         }
         rate_ppm
     }
 
-    /// The receiver asks for `n` packets of ordinary frames that it has not
-    /// asked for before, sent since the attempt began if there is one, and
-    /// (`long`) for such packets of longer frames.
+    /// The receiver asks for the packets `named`. What counts are first
+    /// requests of video, in an attempt for packets sent since it began.
     #[cold]
-    pub(super) fn note_asked(&mut self, now_us: u64, n: u32, long: bool) {
+    pub(super) fn count_asked(&mut self, named: &[(u32, Priority, bool, i64)]) {
         let d = &mut self.snd_doubt;
-        if n != 0 && !d.without {
-            (d.told, d.long) = (0, false);
+        let from_us = if d.trying { d.began_us } else { 0 };
+        let mut n = 0;
+        let (mut long, mut long_us) = (0, d.long_us);
+        let (mut row, mut longest, mut last) = (0, 0, 0u32);
+        for &(seq, prio, repeat, _) in named {
+            let slot = self.snd.get((seq as usize) & self.snd_mask);
+            let Some(s) = slot.filter(|s| !repeat && s.origin_us >= from_us) else {
+                continue;
+            };
+            let is_long = u32::from(s.frag_count) > d.ordinary();
+            if is_long && s.origin_us > long_us {
+                (long, long_us) = (long + 1, s.origin_us);
+            }
+            if !is_long && prio != Priority::Audio {
+                n += 1;
+                row = if seq == last.wrapping_add(1) {
+                    row + 1
+                } else {
+                    1
+                };
+                (longest, last) = (longest.max(row), seq);
+            }
         }
-        d.long |= long;
-        if !d.without {
-            return;
+        if d.trying && n != 0 {
+            d.note_own_loss(n, longest);
+        } else if n != 0 {
+            (d.row, d.long) = (Row::default(), 0);
         }
-        d.asked += n;
-        // One in a hundred: the link does lose packets.
-        if n != 0 && d.asked * 100 >= d.told {
-            (d.without, d.told) = (false, 0);
-            d.wait_us = (d.wait_us * 2).min(MAX_WAIT_US);
-            d.next_us = now_us + d.wait_us;
-        }
-    }
-
-    /// Of frames of up to how many packets a first request counts, and for
-    /// packets queued from when on.
-    #[inline]
-    pub(super) fn doubt_scope(&self) -> (u32, u64) {
-        let d = &self.snd_doubt;
-        (d.ordinary(), if d.without { d.began_us } else { 0 })
+        (d.long, d.long_us) = (d.long.saturating_add(long), long_us);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{SessionConfig, MAX_DATAGRAM_LEN};
+    use super::super::{FecMode, SessionConfig, MAX_DATAGRAM_LEN};
     use super::*;
-    use crate::wire::{CommonHeader, FeedbackView, PacketType, COMMON_HDR_LEN};
+    use crate::wire::{CommonHeader, Feedback, FeedbackView, PacketType, COMMON_HDR_LEN};
 
     /// What the first fault's cure rests on: of a packet that was repeated a
     /// report echoes the first copy or nothing.
@@ -301,6 +423,7 @@ mod tests {
 
     #[test]
     fn a_window_without_loss_shows_in_the_average() {
+        let mut rtt = RttEstimator::new();
         for (was, ppm, calm) in [
             (400_000, 350_000, true),  // window: 0
             (400_000, 355_000, true),  // 4 %
@@ -310,36 +433,88 @@ mod tests {
             (2_000, 1_750, true),
         ] {
             let mut d = Doubt::default();
-            d.note_report(10, was, ppm, 5_000);
-            assert_eq!((d.calm, d.told), (calm, 10), "{was} to {ppm}");
+            rtt.seed(5_000);
+            d.note_report(10, was, ppm, &rtt);
+            assert_eq!((d.calm, d.row.told), (calm, 10), "{was} to {ppm}");
             // An older report, or the same again, tells of no more packets.
-            d.note_report(9, ppm, ppm, 7_000);
-            d.note_report(10, ppm, ppm, 6_000);
-            assert_eq!((d.calm, d.told, d.peak_us), (calm, 10, 7_000));
+            rtt.seed(7_000);
+            d.note_report(9, ppm, ppm, &rtt);
+            rtt.seed(6_000);
+            d.note_report(10, ppm, ppm, &rtt);
+            assert_eq!((d.calm, d.row.told, d.peak_us), (calm, 10, 7_000));
             d.wait_us = 1;
-            d.note_report(20, ppm, NO_LOSS_PPM - 1, 5_000);
-            assert_eq!((d.calm, d.told, d.wait_us, d.peak_us), (false, 0, 0, 0));
+            d.note_report(20, ppm, NO_LOSS_PPM - 1, &rtt);
+            assert_eq!((d.calm, d.row.told, d.wait_us, d.peak_us), (false, 0, 0, 0));
         }
     }
 
+    /// A storm that came with a queue is one where the loss was reported to
+    /// rise to it, and every time further, while the round trip was long.
+    #[test]
+    fn a_storm_comes_with_a_queue_or_without() {
+        const LOW: u32 = 20_000;
+        const HIGH: u32 = LOW + LONG_QUEUE_US;
+        for (steps, queued) in [
+            // The loss reported, and the round trip then.
+            (&[(500_000, HIGH)][..], true),
+            (&[(500_000, HIGH - 1)], false),
+            (&[(5_000, LOW), (100_000, LOW), (450_000, HIGH)], true),
+            (&[(450_000, HIGH), (500_000, HIGH), (440_000, LOW)], true),
+            (&[(450_000, HIGH), (500_000, LOW)], false),
+            (&[(450_000, LOW), (500_000, HIGH)], false),
+            (&[(300_000, HIGH), (350_000, HIGH)], false),
+            // The longest round trip since the last change counts.
+            (&[(300_000, LOW), (300_000, HIGH), (450_000, LOW)], true),
+            (&[(300_000, HIGH), (300_000, LOW), (450_000, LOW)], false),
+        ] {
+            let mut d = Doubt::default();
+            let mut was = 2_000;
+            for &(ppm, srtt_us) in steps {
+                let mut rtt = RttEstimator::new();
+                rtt.seed(LOW.into());
+                while rtt.srtt_us() < srtt_us {
+                    rtt.update(u64::from(srtt_us) + 7);
+                }
+                d.note_report(1, was, ppm, &rtt);
+                was = ppm;
+            }
+            assert_eq!(d.queued, queued, "{steps:?}");
+        }
+    }
+
+    const VIDEO: SourceMeta = SourceMeta {
+        payload_len: 1_000,
+        frame_id: 0,
+        frag_idx: 0,
+        frag_count: 8,
+        timestamp_us: 0,
+        flags: (Priority::Ref as u8) << 1,
+    };
+
+    const NO_REPORT: Feedback = Feedback {
+        ack_seq: 0,
+        echo_ts_us: 0,
+        echo_delay_us: 0,
+        sack_bits: 0,
+        loss_ppm: 0,
+        burst_fp8: 256,
+        avail_slots: 2_048,
+        naks: Vec::new(),
+    };
+
     /// A sender told of a loss of 40 %, over a round trip of 20 ms with a queue
     /// of 5 ms. It was asked for packets of long frames only.
-    fn told_of_loss() -> (Session, SourceMeta) {
+    fn told_of_loss() -> Session {
         let mut s = Session::new(SessionConfig::mesh_video(100_000));
         s.seed_rtt_us(20_000);
         for _ in 0..50 {
             s.rtt.update(25_000);
         }
         s.peer_loss_ppm = 400_000;
-        let meta = SourceMeta {
-            flags: (Priority::Ref as u8) << 1,
-            frag_count: 8,
-            ..Default::default()
-        };
-        assert_eq!(s.doubt_repairs(0, meta, 900_000), 900_000);
+        assert_eq!(s.doubt_repairs(0, VIDEO, 900_000), 900_000);
         assert_eq!(s.snd_doubt.ordinary(), 16);
-        s.note_asked(0, 0, true);
-        (s, meta)
+        s.snd_doubt.long = 1;
+        s
     }
 
     /// The sender does without repairs once the receiver has been silent for
@@ -347,83 +522,369 @@ mod tests {
     #[test]
     fn repairs_are_doubted_on_evidence_only() {
         const LATER: u64 = FIRST_WAIT_US;
-        // Told of so many packets, whether a window had no loss, and the longest
-        // round trip: 64 (or 8) of the packets should have been lost with their
-        // repairs.
-        for (told, calm, peak_us, attempt) in [
-            (399, false, 25_000, false),
-            (400, false, 25_000, true),
-            (49, true, 25_000, false),
-            (50, true, 25_000, true),
-            (49, false, 41_000, false),
-            (50, false, 41_000, true),
-            (50, false, 38_000, false), // more than a quarter of it is left
+        // Told of so many packets, whether a window had no loss, of how many
+        // long frames packets were asked for, and the longest round trip: 64
+        // (or 8) of the packets should have been lost with their repairs.
+        for (told, calm, long, peak_us, attempt) in [
+            (399, false, 2, 25_000, false),
+            (400, false, 2, 25_000, true),
+            (49, true, 1, 25_000, false),
+            (50, true, 1, 25_000, true),
+            (49, false, 3, 25_000, false),
+            (50, false, 3, 25_000, true),
+            (49, false, 0, 41_000, false),
+            (50, false, 0, 41_000, true),
+            (50, false, 0, 38_000, false), // more than a quarter of it is left
         ] {
-            let (mut s, meta) = told_of_loss();
-            (s.snd_doubt.told, s.snd_doubt.calm) = (told, calm);
-            s.snd_doubt.peak_us = peak_us;
-            assert_eq!(s.doubt_repairs(LATER - 1, meta, 900_000), 900_000);
-            let rate = s.doubt_repairs(LATER, meta, 900_000);
-            let id = format!("{told}, {calm}, {peak_us}");
-            assert_eq!((rate == 0, s.snd_doubt.without), (attempt, attempt), "{id}");
+            let mut s = told_of_loss();
+            let d = &mut s.snd_doubt;
+            (d.row.told, d.calm, d.long) = (told, calm, long);
+            (d.peak_us, d.queued) = (peak_us, true);
+            assert_eq!(s.doubt_repairs(LATER - 1, VIDEO, 900_000), 900_000);
+            let rate = s.doubt_repairs(LATER, VIDEO, 900_000);
+            let id = format!("{told}, {calm}, {long}, {peak_us}");
+            assert_eq!((rate == 0, s.snd_doubt.trying), (attempt, attempt), "{id}");
         }
         // Everything else that has to be so.
-        let refuses = |change: fn(&mut Session, &mut SourceMeta, &mut u32)| {
-            let (mut s, mut meta) = told_of_loss();
+        let refuses = |change: fn(&mut Session, &mut u32)| {
+            let mut s = told_of_loss();
             let mut rate = 900_000;
-            s.snd_doubt.told = 10_000;
-            change(&mut s, &mut meta, &mut rate);
-            s.doubt_repairs(LATER, meta, rate) == rate
+            s.snd_doubt.row.told = 10_000;
+            change(&mut s, &mut rate);
+            s.doubt_repairs(LATER, VIDEO, rate) == rate
         };
-        assert!(!refuses(|_, _, _| {}));
-        assert!(refuses(|_, _, rate| *rate = MANY_PPM - 1));
-        assert!(refuses(|_, m, _| m.flags = (Priority::Audio as u8) << 1));
-        assert!(refuses(|s, _, _| s.cfg.latency_us = 60_000), "no time");
-        assert!(refuses(|s, _, _| s.seed_rtt_us(20_000)), "no queue");
-        assert!(refuses(|s, _, _| s.note_asked(1, 1, false)), "a request");
+        assert!(!refuses(|_, _| {}));
+        assert!(refuses(|_, rate| *rate = MANY_PPM - 1));
+        assert!(refuses(|s, _| s.cfg.latency_us = 60_000), "no time");
+        assert!(refuses(|s, _| s.seed_rtt_us(20_000)), "no queue");
         // A receiver that asks for nothing at all: it may be the repairs that
-        // rebuild what is lost. Only a long queue that has gone says otherwise.
-        assert!(refuses(|s, _, _| s.snd_doubt.long = false));
-        for (peak_us, gone) in [(25_000, false), (29_999, false), (30_000, true)] {
-            let (mut s, meta) = told_of_loss();
+        // rebuild what is lost. Only a long queue that has gone, and with which
+        // the storm came, says otherwise.
+        assert!(refuses(|s, _| s.snd_doubt.long = 0));
+        for (peak_us, queued, gone) in [
+            (25_000, true, false),
+            (29_999, true, false),
+            (30_000, true, true),
+            (30_000, false, false),
+        ] {
+            let mut s = told_of_loss();
             s.seed_rtt_us(20_000);
-            (s.snd_doubt.told, s.snd_doubt.long) = (10_000, false);
-            s.snd_doubt.peak_us = peak_us;
-            assert_eq!(
-                s.doubt_repairs(LATER, meta, 900_000) == 0,
-                gone,
-                "{peak_us}"
-            );
+            let d = &mut s.snd_doubt;
+            (d.row.told, d.long) = (10_000, 0);
+            (d.peak_us, d.queued) = (peak_us, queued);
+            let rate = s.doubt_repairs(LATER, VIDEO, 900_000);
+            assert_eq!(rate == 0, gone, "{peak_us}, {queued}");
             assert_eq!(s.snd_doubt.peak_us == 0, gone, "good for one attempt");
         }
     }
 
-    /// One packet in a hundred asked for: the repairs come back, and the next
-    /// attempt waits twice as long.
+    /// Requests bring back the repairs that a loss like theirs calls for. Only
+    /// if that is half of what the reports state the attempt has failed, and
+    /// the next one waits twice as long.
     #[test]
-    fn requests_bring_the_repairs_back() {
-        let (mut s, meta) = told_of_loss();
+    fn requests_bring_repairs_back() {
+        let mut s = told_of_loss();
         let mut now = FIRST_WAIT_US;
         let mut wait = FIRST_WAIT_US;
         for _ in 0..10 {
-            (s.snd_doubt.told, s.snd_doubt.long) = (10_000, true);
-            assert_eq!(s.doubt_repairs(now, meta, 900_000), 0);
-            assert_eq!(s.doubt_scope(), (16, now), "of packets from now on");
-            assert_eq!(s.target_proactive_fec_ppm(Priority::Ref), 0);
-            // Six of 601 packets are too few, seven are not.
-            s.snd_doubt.told = 601;
-            s.note_asked(now, 6, false);
-            s.note_asked(now, 0, true);
-            assert!(s.snd_doubt.without);
-            s.note_asked(now, 1, false);
-            assert!(!s.snd_doubt.without);
-            assert_ne!(s.target_proactive_fec_ppm(Priority::Ref), 0);
+            (s.snd_doubt.row.told, s.snd_doubt.long) = (10_000, 1);
+            assert_eq!(s.doubt_repairs(now, VIDEO, 900_000), 0);
+            assert_eq!((s.snd_doubt.trying, s.snd_doubt.began_us), (true, now));
+            // One packet of 256: a loss of 0.6 %, for which there are 6 %.
+            s.snd_doubt.note_own_loss(1, 1);
+            assert_eq!(s.snd_doubt.own_ppm, 5_859);
+            let few = s.doubt_repairs(now, VIDEO, 900_000);
+            assert_eq!(few, s.proactive_fec_ppm(Priority::Ref, 5_859, 256));
+            assert!((60_000..70_000).contains(&few), "{few}");
+            // Now there are repairs, and requests count for more.
+            s.snd_doubt.note_own_loss(1, 1);
+            assert_eq!(s.snd_doubt.own_ppm, 15_624);
+            assert!(s.doubt_repairs(now, VIDEO, 900_000) > few);
+            // Many at once: more repairs than a loss of 20 % calls for.
+            s.snd_doubt.note_own_loss(9, 1);
+            assert!(s.snd_doubt.own_ppm > 200_000);
+            assert_eq!(s.doubt_repairs(now, VIDEO, 900_000), 900_000);
+            assert!(!s.snd_doubt.trying);
             wait = (2 * wait).min(MAX_WAIT_US);
-            s.snd_doubt.told = 10_000;
-            assert_eq!(s.doubt_repairs(now + wait - 1, meta, 900_000), 900_000);
+            (s.snd_doubt.row.told, s.snd_doubt.long) = (10_000, 1);
+            assert_eq!(s.doubt_repairs(now + wait - 1, VIDEO, 900_000), 900_000);
             now += wait;
         }
         assert_eq!(wait, MAX_WAIT_US);
+    }
+
+    /// Never more repairs than the reports call for, and a loss that has passed
+    /// is forgotten.
+    #[test]
+    fn an_attempt_forgets_a_loss_that_has_passed() {
+        let mut s = told_of_loss();
+        s.snd_doubt.row.told = 10_000;
+        assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, 900_000), 0);
+        // Eight packets in a row: a loss in bursts.
+        s.snd_doubt.note_own_loss(8, 8);
+        let own = s.snd_doubt.own_ppm;
+        assert!((100_000..200_000).contains(&own), "{own}");
+        let rate = |s: &mut Session| s.doubt_repairs(FIRST_WAIT_US, VIDEO, 900_000);
+        let single = s.proactive_fec_ppm(Priority::Ref, own, 256);
+        assert!(rate(&mut s) > single && rate(&mut s) <= 900_000);
+        assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, 250_000), 250_000);
+        // Told of packets without a request, an eighth less for every 256.
+        let mut told = 0;
+        while rate(&mut s) != 0 {
+            let e = s.snd_doubt.echo.wrapping_add(64);
+            s.snd_doubt.note_report(e, 400_000, 400_000, &s.rtt.clone());
+            told += 64;
+            assert!(s.snd_doubt.row.told <= 2 * ROW, "counts are halved");
+            assert!(s.snd_doubt.short_row.told <= 2 * SHORT_ROW);
+        }
+        assert!((5_000..15_000).contains(&told), "{told}");
+        assert_eq!((s.snd_doubt.own_ppm, s.snd_doubt.own_burst_fp8), (0, 0));
+        assert!(s.snd_doubt.trying);
+    }
+
+    /// An attempt ends when a repeat would come too late, or when the reported
+    /// loss calls for few repairs, and the next one need not wait longer.
+    #[test]
+    fn an_attempt_ends_with_its_reasons() {
+        let ends: [fn(&mut Session, &mut u32); 2] =
+            [|s, _| s.seed_rtt_us(41_000), |_, rate| *rate = FEW_PPM - 1];
+        for end in ends {
+            let mut s = told_of_loss();
+            s.snd_doubt.row.told = 10_000;
+            let mut rate = 900_000;
+            assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, rate), 0);
+            assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, FEW_PPM), 0);
+            end(&mut s, &mut rate);
+            assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, rate), rate);
+            assert_eq!(s.snd_doubt.wait_us, FIRST_WAIT_US);
+            assert_eq!(s.snd_doubt.next_us, 2 * FIRST_WAIT_US);
+        }
+    }
+
+    /// Sends a frame of `len` bytes, and returns how many repairs left within
+    /// 10 ms.
+    fn sent_repairs(s: &mut Session, now_us: u64, prio: Priority, len: usize) -> usize {
+        s.send_frame(now_us, 0, prio, &vec![1; len]).unwrap();
+        let mut buf = [0; MAX_DATAGRAM_LEN];
+        let mut repairs = 0;
+        for t in 0..10 {
+            while let Some((_, n)) = s.poll_transmit(now_us + t * 1_000, &mut buf) {
+                let h = CommonHeader::decode(&buf[..n]).unwrap();
+                repairs += usize::from(h.pkt_type == PacketType::CodedRepair);
+            }
+        }
+        repairs
+    }
+
+    /// Audio beside the video keeps its repairs, and does not change what is a
+    /// long frame. A fixed rate of repairs is not doubted.
+    #[test]
+    fn audio_and_fixed_rates_keep_their_repairs() {
+        let mut s = told_of_loss();
+        let mut now = 1_000;
+        let mut send = |s: &mut Session, prio, len, times| {
+            let mut repairs = 0;
+            for _ in 0..times {
+                now += 10_000;
+                repairs += sent_repairs(s, now, prio, len);
+            }
+            repairs
+        };
+        assert_ne!(send(&mut s, Priority::Ref, 9_000, 30), 0);
+        s.snd_doubt.row.told = 10_000;
+        assert_eq!(send(&mut s, Priority::Ref, 9_000, 10), 0);
+        assert!(s.snd_doubt.trying);
+        let ordinary = s.snd_doubt.ordinary();
+        assert!(send(&mut s, Priority::Audio, 100, 50) >= 25);
+        assert_eq!(s.snd_doubt.ordinary(), ordinary);
+        assert_eq!(send(&mut s, Priority::Ref, 9_000, 1), 0);
+        // Of the video the average follows.
+        assert_eq!(send(&mut s, Priority::Ref, 100, 40), 0);
+        assert!(s.snd_doubt.ordinary() <= 4);
+
+        let mut s = told_of_loss();
+        s.cfg.fec_mode = FecMode::FixedPpm(400_000);
+        s.snd_doubt.row.told = 10_000;
+        assert!(send(&mut s, Priority::Ref, 9_000, 50) >= 100);
+        assert!(!s.snd_doubt.trying);
+    }
+
+    /// First requests for video count, in an attempt for packets sent since it
+    /// began.
+    #[test]
+    fn what_requests_count() {
+        let mut s = told_of_loss();
+        // An ordinary frame, a long one, a packet of audio and a long frame:
+        // where each begins.
+        let mut at = Vec::new();
+        for (t, prio, len) in [
+            (10_000, Priority::Ref, 9_000),
+            (20_000, Priority::Idr, 27_000),
+            (30_000, Priority::Audio, 100),
+            (40_000, Priority::Idr, 27_000),
+        ] {
+            at.push(s.snd_next_seq);
+            sent_repairs(&mut s, t, prio, len);
+        }
+        let end = s.snd_next_seq;
+        assert_eq!(end, s.snd_next_new);
+        let ask = |s: &mut Session, seqs: std::ops::Range<u32>, repeat: bool| {
+            let slot = |q: u32| s.snd.get(q as usize & s.snd_mask).unwrap().priority();
+            let named: Vec<_> = seqs.map(|q| (q, slot(q), repeat, 0)).collect();
+            s.count_asked(&named);
+        };
+        s.snd_doubt.frame_fp4 = 8 * 16;
+        (s.snd_doubt.long, s.snd_doubt.long_us) = (0, 0);
+        s.snd_doubt.row.told = 100;
+        ask(&mut s, at[1] + 2..at[1] + 4, false);
+        ask(&mut s, at[1] + 4..at[1] + 6, false);
+        assert_eq!(s.snd_doubt.long, 1, "one long frame");
+        ask(&mut s, at[2]..at[3] + 2, false);
+        assert_eq!((s.snd_doubt.long, s.snd_doubt.row.told), (2, 100));
+        ask(&mut s, 0..at[1], true);
+        assert_eq!(s.snd_doubt.long, 2, "asked for before");
+        ask(&mut s, at[1] - 1..at[1], false);
+        assert_eq!((s.snd_doubt.long, s.snd_doubt.row.told), (0, 0));
+        (s.snd_doubt.trying, s.snd_doubt.began_us) = (true, 5_000);
+        ask(&mut s, at[1]..end, false);
+        assert_eq!(s.snd_doubt.own_ppm, 0);
+        ask(&mut s, 0..3, false);
+        assert_eq!(s.snd_doubt.own_burst_fp8, 3 * 256);
+        assert_ne!(s.snd_doubt.own_ppm, 0);
+        (s.snd_doubt.own_ppm, s.snd_doubt.began_us) = (0, 10_001);
+        ask(&mut s, 0..at[1], false);
+        assert_eq!(s.snd_doubt.own_ppm, 0, "sent before the attempt");
+    }
+
+    /// Any loss and any packet number in a report, whoever sends it.
+    #[test]
+    fn impossible_reports_do_no_harm() {
+        for loss_ppm in [u32::MAX, 1_000_001, 1_000_000, 400_000] {
+            let mut s = Session::new(SessionConfig::mesh_video(200_000));
+            s.seed_rtt_us(20_000);
+            for f in 0..400u64 {
+                let now = 1_000 + f * 5_000;
+                sent_repairs(&mut s, now, Priority::Ref, 9_000);
+                s.snd_doubt.long = 1;
+                let echo = (f as u32).wrapping_mul(0x4000_0001);
+                let fb = Feedback {
+                    ack_seq: s.snd_next_new,
+                    echo_ts_us: echo,
+                    echo_delay_us: 0,
+                    loss_ppm: if f % 7 == 0 { 400_000 } else { loss_ppm },
+                    burst_fp8: u16::MAX,
+                    ..NO_REPORT
+                };
+                assert!(report(&mut s, now + 4_000, f as u32, &fb));
+                s.snd_doubt
+                    .note_own_loss(u32::MAX * u32::from(f % 50 == 49), 64);
+            }
+        }
+    }
+
+    fn report(s: &mut Session, now_us: u64, seq: u32, f: &Feedback) -> bool {
+        let mut d = [0; MAX_DATAGRAM_LEN];
+        let n = f.encode(&mut d[COMMON_HDR_LEN..]).unwrap();
+        let h = CommonHeader {
+            pkt_type: PacketType::Feedback,
+            flags: 0,
+            path_id: 0,
+            payload_len: n as u16,
+            conn_id: s.cfg.local_conn_id,
+            seq,
+            timestamp_us: 0,
+        };
+        h.encode(&mut d[..COMMON_HDR_LEN]).unwrap();
+        s.on_datagram(now_us, &mut d[..COMMON_HDR_LEN + n])
+    }
+
+    /// Of packets that probes have repeated the first transmission is known, of
+    /// eight at most, until they are acknowledged. One that was repeated on
+    /// request before has no such time.
+    #[test]
+    fn what_is_remembered_of_probes() {
+        let mut s = Session::new(SessionConfig::mesh_video(200_000));
+        for t in 1..=12 {
+            sent_repairs(&mut s, t * 1_000, Priority::Ref, 100);
+        }
+        let slot = |s: &Session, q: usize| *s.snd.get(q).unwrap();
+        let mut asked = slot(&s, 0);
+        asked.mark_rexmitted();
+        s.note_probe(asked);
+        assert!(s.snd_probed.is_empty());
+        for q in 1..12 {
+            let p = slot(&s, q);
+            s.note_probe(p);
+        }
+        for q in 1..12 {
+            let first = if q <= MAX_PROBED as u32 {
+                u64::from(q + 1) * 1_000
+            } else {
+                0
+            };
+            assert_eq!(s.probed_tx_us(q), first, "{q}");
+        }
+        let ack = |ack_seq| Feedback {
+            ack_seq,
+            echo_ts_us: 12,
+            ..NO_REPORT
+        };
+        assert!(report(&mut s, 20_000, 0, &ack(5)));
+        assert_eq!((s.probed_tx_us(4), s.probed_tx_us(5)), (0, 6_000));
+        assert!(report(&mut s, 21_000, 1, &ack(12)));
+        assert!(s.snd_probed.is_empty());
+    }
+
+    /// A request for one of many repeats that no report can have seen waits
+    /// for about a round trip. Not longer, not if the report has seen it, not
+    /// for one of a few, and not where there is no time to wait.
+    #[test]
+    fn requests_for_repeats_on_their_way() {
+        // How many were asked for, when again after the repeats, whether the
+        // report echoes a packet newer than these, the budget; whether they are
+        // answered.
+        for (n, again_us, seen, latency_us, answered) in [
+            (10, 18_000, false, 200_000, false),
+            (10, 20_400, false, 200_000, false),
+            (10, 23_000, false, 200_000, true),
+            (10, 18_000, true, 200_000, true),
+            (7, 18_000, false, 200_000, true),
+            (10, 18_000, false, 59_000, true),
+        ] {
+            let mut s = Session::new(SessionConfig {
+                fec_mode: FecMode::Off,
+                ..SessionConfig::mesh_video(latency_us)
+            });
+            s.seed_rtt_us(20_000);
+            // Forty packets at once, and one later that a report may echo.
+            sent_repairs(&mut s, 1_000, Priority::Ref, 40 * 1_100);
+            let last = s.snd_next_new - 1;
+            let mut fb = Feedback {
+                ack_seq: 0,
+                echo_ts_us: last,
+                naks: vec![(0, n - 1)],
+                ..NO_REPORT
+            };
+            assert!(report(&mut s, 21_000, 0, &fb));
+            let repeats = |s: &mut Session, now: u64| {
+                let before = s.stats().pkts_rexmit;
+                let mut buf = [0; MAX_DATAGRAM_LEN];
+                while s.poll_transmit(now, &mut buf).is_some() {}
+                s.stats().pkts_rexmit - before
+            };
+            assert_eq!(repeats(&mut s, 21_000), u64::from(n));
+            sent_repairs(&mut s, 22_000, Priority::Ref, 100);
+            if seen {
+                fb.echo_ts_us = last + 1;
+            }
+            // The second report does not change what the round trip is.
+            let now = 21_000 + again_us;
+            let left = if seen { 22_000 } else { 1_000 };
+            fb.echo_delay_us = u32::saturating_sub(now as u32 - left, 20_000);
+            assert!(report(&mut s, now, 1, &fb));
+            let id = format!("{n} again after {again_us}, seen {seen}, {latency_us}");
+            assert_eq!(repeats(&mut s, now) != 0, answered, "{id}");
+        }
     }
 
     #[test]

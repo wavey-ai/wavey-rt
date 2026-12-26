@@ -34,6 +34,8 @@ pub struct LinkCase {
     pub key_every: u32,
     pub key_bytes: usize,
     pub frames: u32,
+    /// Every so many µs a packet of audio in the same session (0 for none).
+    pub audio_us: u64,
     /// Datagrams lost in a row, on average (1: each on its own).
     pub burst: f64,
     /// Each datagram to the receiver waits up to so much longer, in order.
@@ -54,6 +56,7 @@ impl LinkCase {
             key_every: 0,
             key_bytes: 0,
             frames,
+            audio_us: 0,
             burst: 1.0,
             jitter_us: 0,
             seed: 1,
@@ -103,6 +106,8 @@ pub struct Run {
     /// When each frame was sent, and how much later all of it had been
     /// delivered.
     pub frames: Vec<(u64, Option<u64>)>,
+    /// The same of the audio.
+    pub audio: Vec<(u64, Option<u64>)>,
 }
 
 impl Run {
@@ -121,20 +126,22 @@ impl Run {
     /// Of the frames sent from `from_us` to `to_us`: the delays in order, and
     /// how many never were complete.
     pub fn delays(&self, from_us: u64, to_us: u64) -> (Vec<u64>, usize) {
-        let of = self
-            .frames
-            .iter()
-            .filter(|f| (from_us..to_us).contains(&f.0));
-        let (mut delays, mut lost) = (Vec::new(), 0);
-        for f in of {
-            match f.1 {
-                Some(d) => delays.push(d),
-                None => lost += 1,
-            }
-        }
-        delays.sort_unstable();
-        (delays, lost)
+        delays(&self.frames, from_us, to_us)
     }
+}
+
+/// See [`Run::delays`].
+pub fn delays(frames: &[(u64, Option<u64>)], from_us: u64, to_us: u64) -> (Vec<u64>, usize) {
+    let of = frames.iter().filter(|f| (from_us..to_us).contains(&f.0));
+    let (mut delays, mut lost) = (Vec::new(), 0);
+    for f in of {
+        match f.1 {
+            Some(d) => delays.push(d),
+            None => lost += 1,
+        }
+    }
+    delays.sort_unstable();
+    (delays, lost)
 }
 
 /// `p` of the values, which are in order, are no larger than this.
@@ -174,6 +181,9 @@ struct InFlight {
     data: Vec<u8>,
 }
 
+/// Frame ids of audio have this bit.
+const AUDIO: u32 = 1 << 31;
+
 pub fn run(c: &LinkCase) -> Run {
     const TICK_US: u64 = 50_000;
     let mut tx_cfg = c.cfg.clone();
@@ -191,6 +201,7 @@ pub fn run(c: &LinkCase) -> Run {
     let mut wire: BinaryHeap<InFlight> = BinaryHeap::new();
     let mut frames: Vec<(u64, Option<u64>)> = Vec::new();
     let mut left: Vec<usize> = Vec::new();
+    let mut audio: Vec<(u64, Option<u64>)> = Vec::new();
     let mut ticks = Vec::new();
     let (mut order, mut free_us, mut last_us) = (0u64, 0f64, 0u64);
     let mut wait = c.seed ^ 0x3333;
@@ -198,6 +209,7 @@ pub fn run(c: &LinkCase) -> Run {
     let mut buf = [0u8; MAX_DATAGRAM_LEN];
     let end = u64::from(c.frames) * c.interval_us + 1_000_000;
     let (mut now, mut tick_at) = (0u64, 0u64);
+    let mut audio_at = if c.audio_us > 0 { 0 } else { u64::MAX };
     while now <= end {
         if now >= tick_at {
             ticks.push(Tick {
@@ -225,6 +237,12 @@ pub fn run(c: &LinkCase) -> Run {
             let n = tx.send_frame(now, f, prio, &payload[..len]);
             frames.push((now, None));
             left.push(n.unwrap_or(0));
+        }
+        if now >= audio_at && now < u64::from(c.frames) * c.interval_us {
+            let id = AUDIO | audio.len() as u32;
+            let _ = tx.send_frame(now, id, Priority::Audio, &payload[..100]);
+            audio.push((now, None));
+            audio_at = audio.len() as u64 * c.audio_us;
         }
         let link = c.at(now);
         tx.on_timer(now);
@@ -258,6 +276,11 @@ pub fn run(c: &LinkCase) -> Run {
         }
         rx.on_timer(now);
         let mut deliver = |id: u32| {
+            if id & AUDIO != 0 {
+                let (sent, done) = &mut audio[(id - AUDIO) as usize];
+                *done = Some(now - *sent);
+                return;
+            }
             let (sent, done) = &mut frames[id as usize];
             left[id as usize] -= 1;
             if left[id as usize] == 0 {
@@ -280,7 +303,7 @@ pub fn run(c: &LinkCase) -> Run {
         }
         let mut next = tick_at;
         if (frames.len() as u32) < c.frames {
-            next = next.min(frames.len() as u64 * c.interval_us);
+            next = next.min(frames.len() as u64 * c.interval_us).min(audio_at);
         }
         if let Some(d) = wire.peek() {
             next = next.min(d.at.0 .0);
@@ -290,5 +313,9 @@ pub fn run(c: &LinkCase) -> Run {
         }
         now = next.max(now + 1);
     }
-    Run { ticks, frames }
+    Run {
+        ticks,
+        frames,
+        audio,
+    }
 }

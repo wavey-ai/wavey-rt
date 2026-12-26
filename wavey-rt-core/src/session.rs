@@ -11,8 +11,8 @@ use crate::fec::{
     encode_repair, seq_lt, FecDecoder, SourceMeta, MAX_PAYLOAD_LEN, MAX_SYMBOL_LEN, META_PREFIX_LEN,
 };
 use crate::pacer::{Pacer, DEFAULT_QUANTUM_US};
-use crate::payload::SharedPayload;
 use crate::path::{PathManager, PathPolicy};
+use crate::payload::SharedPayload;
 use crate::rtt::{PlayoutClock, RttEstimator};
 use crate::wire::{
     CommonHeader, Feedback, PacketType, Priority, RepairHeader, SourceHeader, COMMON_HDR_LEN,
@@ -540,7 +540,9 @@ impl EchoMemo {
         let front = self.runs.front()?.0;
         let off = seq.wrapping_sub(front);
         // The last run that starts at or before `seq`.
-        let after = self.runs.partition_point(|r| r.0.wrapping_sub(front) <= off);
+        let after = self
+            .runs
+            .partition_point(|r| r.0.wrapping_sub(front) <= off);
         let &(first, n, tx_us) = self.runs.get(after.checked_sub(1)?)?;
         (seq.wrapping_sub(first) < n).then_some(tx_us)
     }
@@ -664,8 +666,11 @@ impl SndRing {
     /// released span must not allocate either.
     fn prealloc(&mut self, max_chunks: usize) {
         let spans = self.chunks.len();
-        self.data_pool
-            .reserve(spans.min(SND_DATA_POOL_MAX).saturating_sub(self.data_pool.len()));
+        self.data_pool.reserve(
+            spans
+                .min(SND_DATA_POOL_MAX)
+                .saturating_sub(self.data_pool.len()),
+        );
         while self.data_pool.len() < max_chunks.min(spans) {
             self.data_pool.push(Self::new_data_chunk());
         }
@@ -972,8 +977,8 @@ struct PendingRepair {
 mod holes;
 use holes::{DueKeys, HoleTab};
 mod guard;
-use guard::{Budget, Kind, ReplayGuard};
 pub use guard::{Arrival, SessionLimits};
+use guard::{Budget, Kind, ReplayGuard};
 mod change;
 use change::{Doubt, Repeats};
 mod report;
@@ -1583,7 +1588,8 @@ impl Session {
     pub fn prealloc_rx(&mut self) {
         self.reserve_rcv_scratch();
         self.ensure_rcv_init();
-        self.rcv.prealloc(PREALLOC_RCV_PACKETS, self.cfg.max_payload);
+        self.rcv
+            .prealloc(PREALLOC_RCV_PACKETS, self.cfg.max_payload);
         self.fec_dec.warm_up();
         self.credits.reserve(PREALLOC_CREDITS, self.ring_slots);
         self.holes.reserve(PREALLOC_HOLES);
@@ -1848,7 +1854,11 @@ impl Session {
             return self.send_frame(now_us, frame_id, priority, &payload.as_slice()[range]);
         };
         for frag_idx in 0..frag_count {
-            let len = if frag_idx + 1 == frag_count { last_len } else { mtu };
+            let len = if frag_idx + 1 == frag_count {
+                last_len
+            } else {
+                mtu
+            };
             let seq = self.snd_next_seq;
             self.snd_next_seq = seq.wrapping_add(1);
             let mut slot = SndSlot::fresh(
@@ -2172,12 +2182,18 @@ impl Session {
     /// Computes target proactive FEC rate in parts-per-million (`0..=1_600_000`).
     #[inline]
     fn target_proactive_fec_ppm(&self, priority: Priority) -> u32 {
+        self.proactive_fec_ppm(priority, self.peer_loss_ppm, self.peer_burst_fp8)
+    }
+
+    /// The same for a loss of `loss_ppm` in bursts of `burst_fp8` / 256.
+    #[inline]
+    fn proactive_fec_ppm(&self, priority: Priority, loss_ppm: u32, burst_fp8: u16) -> u32 {
         match self.cfg.fec_mode {
             FecMode::Off => 0,
             FecMode::FixedPpm(ppm) => ppm.min(400_000),
             FecMode::Adaptive => {
-                let p = self.peer_loss_ppm.min(1_000_000);
-                if p < NO_LOSS_PPM || self.snd_doubt.without {
+                let p = loss_ppm.min(1_000_000);
+                if p < NO_LOSS_PPM {
                     return 0;
                 }
                 let srtt = self.rtt.srtt_us() as u64;
@@ -2191,14 +2207,14 @@ impl Session {
                     // >= 2x RTT, ARQ can heal drops in a few milliseconds; use
                     // light proactive FEC instead of paying the 15% WAN floor!
                     if !tight_latency && p < 80_000 {
-                        let burst = (self.peer_burst_fp8 as u32).max(256);
+                        let burst = (burst_fp8 as u32).max(256);
                         let burst_extra = (((burst - 256) as u64 * 25_000) / 256) as u32;
                         return ((p * 140) / 100 + 20_000 + burst_extra).min(180_000);
                     }
                     // Ultra-low-latency WAN audio (1 ms / 2.5 ms Opus, PCM):
                     // sliding-window RLNC heals single & burst-4 drops at 0 RTT
                     // with far less overhead than 100% K=1 duplication.
-                    let burst = (self.peer_burst_fp8 as u32).max(256);
+                    let burst = (burst_fp8 as u32).max(256);
                     let burst_extra = (((burst - 256) as u64 * 125_000) / 256) as u32;
                     if p <= 100_000 {
                         let base = (p * 260) / 100 + 125_000 + burst_extra;
@@ -2213,7 +2229,7 @@ impl Session {
                     // Immediate Zero-TSBPD Mesh mode: size sliding-window RLNC (W=64)
                     // so single drops & burst-4 drops heal in flight at 0 RTT without
                     // stalling for cross-ocean ARQ!
-                    let burst = (self.peer_burst_fp8 as u32).max(256);
+                    let burst = (burst_fp8 as u32).max(256);
                     let burst_extra = (((burst - 256) as u64 * p as u64) / 192) as u32;
                     if p <= 100_000 {
                         let base = (p * 240) / 100 + 48_000 + burst_extra;
@@ -2230,7 +2246,7 @@ impl Session {
                     // Ultra-tight budget (<= ~1.2x RTT): ARQ cannot physically
                     // return before playout, so RLNC must carry a 0-RTT safety
                     // floor covering 2-3 packet coincidences inside W=64.
-                    let burst = (self.peer_burst_fp8 as u32).max(256);
+                    let burst = (burst_fp8 as u32).max(256);
                     let burst_extra = (((burst - 256) as u64 * p as u64) / 384) as u32;
                     if p <= 100_000 {
                         let base = (p * 200) / 100 + 38_000 + burst_extra;
@@ -2248,7 +2264,7 @@ impl Session {
                     // For <=10% loss: exact p * 1.55 + 1.2% + burst guard.
                     // Above 10% loss: track true erasure-channel capacity p / (1 - p)
                     // so extreme-loss paths (15%–45% loss) stay decodable in flight.
-                    let burst = (self.peer_burst_fp8 as u32).max(256); // 256 = 1.0
+                    let burst = (burst_fp8 as u32).max(256); // 256 = 1.0
                     let burst_extra = (((burst - 256) as u64 * p as u64) / 512) as u32;
                     if p <= 100_000 {
                         let base = (p * 155) / 100 + 12_000 + burst_extra;
@@ -2308,7 +2324,10 @@ impl Session {
     fn maybe_schedule_proactive_fec(&mut self, now_us: u64, last_sent_seq: u32, meta: SourceMeta) {
         let (prio, _) = Priority::from_flags(meta.flags);
         let mut rate_ppm = self.target_proactive_fec_ppm(prio);
-        if self.cfg.fec_mode == FecMode::Adaptive && (rate_ppm != 0 || self.snd_doubt.without) {
+        if (rate_ppm != 0 || self.snd_doubt.trying)
+            && prio != Priority::Audio
+            && self.cfg.fec_mode == FecMode::Adaptive
+        {
             rate_ppm = self.doubt_repairs(now_us, meta, rate_ppm);
         }
         if rate_ppm == 0 {
@@ -3140,16 +3159,12 @@ impl Session {
             } else {
                 &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen]
             };
-            self.fec_dec.on_source_received(
-                seq,
-                meta,
-                plain_ref,
-                |rseq, rmeta, rpay| {
+            self.fec_dec
+                .on_source_received(seq, meta, plain_ref, |rseq, rmeta, rpay| {
                     let off = slab.len();
                     slab.extend_from_slice(rpay);
                     metas.push((rseq, rmeta, off, rpay.len()));
-                },
-            );
+                });
             self.charge_decoder(work);
             let metas = std::mem::take(&mut self.fec_recovered_meta);
             let slab = std::mem::take(&mut self.fec_recovered_slab);
@@ -3249,7 +3264,11 @@ impl Session {
         let rcv = &self.rcv;
         // Most repairs find nothing missing: see that from the slots alone.
         if (META_PREFIX_LEN..=MAX_SYMBOL_LEN).contains(&sym_len)
-            && rcv.holds_run(rh.win_base, u32::from(rh.win_len), sym_len - META_PREFIX_LEN)
+            && rcv.holds_run(
+                rh.win_base,
+                u32::from(rh.win_len),
+                sym_len - META_PREFIX_LEN,
+            )
         {
             self.fec_dec.note_redundant_repair();
             return true;
@@ -3432,7 +3451,8 @@ impl Session {
         if self.lossy {
             self.credits.remove(self.rcv_index(seq));
         }
-        self.rcv.store(seq, meta, payload, fec_recovered, retransmitted);
+        self.rcv
+            .store(seq, meta, payload, fec_recovered, retransmitted);
         true
     }
 
@@ -4066,9 +4086,9 @@ impl Session {
                 }
             }
         }
-        if self.snd_doubt.ordinary() != 0 {
+        if self.snd_doubt.watches() {
             self.snd_doubt
-                .note_report(echo_seq, self.peer_loss_ppm, fb.loss_ppm, self.rtt.srtt_us());
+                .note_report(echo_seq, self.peer_loss_ppm, fb.loss_ppm, &self.rtt);
         }
         self.peer_loss_ppm = fb.loss_ppm;
         self.peer_burst_fp8 = fb.burst_fp8;
@@ -4127,8 +4147,6 @@ impl Session {
         let mut all_eligible = std::mem::take(&mut self.eligible_scratch);
         all_eligible.clear();
         let in_window = self.snd_next_new.wrapping_sub(self.snd_first);
-        let (ordinary, from_us) = self.doubt_scope();
-        let (mut asked, mut long) = (0, false);
         for (lo, hi) in fb.naks() {
             let span = hi.wrapping_sub(lo).wrapping_add(1);
             if span == 0 || span > 2048 {
@@ -4156,27 +4174,27 @@ impl Session {
                 if s.seq != seq || s.rexmit_queued() {
                     continue;
                 }
-                let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
                 // First request always served; subsequent obey aligned holdoff.
                 if s.rexmitted() {
-                    let unseen = echo_tx_us != 0 && echo_tx_us < s.last_tx_us;
-                    let queued = unseen && repeats.queued(s.last_tx_us, on_way);
-                    let wait = queued && slack > on_way as i64;
-                    let hold = if wait { on_way } else { holdoff };
-                    if now_us.saturating_sub(s.last_tx_us) <= hold {
+                    let ago = now_us.saturating_sub(s.last_tx_us);
+                    if ago <= holdoff {
+                        continue;
+                    }
+                    if ago <= on_way
+                        && echo_tx_us != 0
+                        && echo_tx_us < s.last_tx_us
+                        && repeats.queued(s.last_tx_us, on_way)
+                        && s.origin_us + self.cfg.latency_us > now_us + on_way
+                    {
                         continue;
                     }
                 }
                 if now_us.saturating_sub(s.origin_us) > late_limit {
                     continue;
                 }
+                let slack = (s.origin_us + self.cfg.latency_us) as i64 - now_us as i64;
                 let prio = s.priority();
                 let repeat = s.rexmitted();
-                if !repeat && ordinary != 0 && s.origin_us >= from_us {
-                    let is_long = u32::from(s.frag_count) > ordinary;
-                    asked += u32::from(!is_long);
-                    long |= is_long;
-                }
                 // An honest Feedback can carry a NAK together with the copy
                 // of an earlier one, and gets the packet for each. More than
                 // that no receiver asks for.
@@ -4185,12 +4203,12 @@ impl Session {
             }
         }
 
-        if asked != 0 || long {
-            self.note_asked(now_us, asked, long);
-        }
         if !all_eligible.is_empty() {
             self.snd_repeats
                 .add(now_us, all_eligible.len() as u32, on_way);
+            if self.snd_doubt.watches() {
+                self.count_asked(&all_eligible);
+            }
         }
 
         // Partition eligible sequences into tight groups (contiguous or <= 2-pkt
@@ -4643,7 +4661,11 @@ impl Session {
             .rcv_highest
             .wrapping_add(1)
             .wrapping_sub(self.rcv_start) as usize;
-        let slots = if self.rcv.is_init() { self.ring_slots } else { 0 };
+        let slots = if self.rcv.is_init() {
+            self.ring_slots
+        } else {
+            0
+        };
         let avail = slots.saturating_sub(used).min(u16::MAX as usize) as u16;
 
         let tag_len = if self.cfg.crypto.is_some() {
@@ -5140,7 +5162,11 @@ mod tests {
             assert!(s.on_datagram(1_000, &mut d));
             (s.fec_dec.active_pivots(), s.stats().out_of_window)
         };
-        assert_eq!(feed(2 * RING - 255, 256), (0, 1), "the last packet is too far");
+        assert_eq!(
+            feed(2 * RING - 255, 256),
+            (0, 1),
+            "the last packet is too far"
+        );
         for far in [2 * RING, 100_000, 1 << 30, i32::MAX as u32 - 255] {
             assert_eq!(feed(far, 256).0, 0, "{far}");
         }
