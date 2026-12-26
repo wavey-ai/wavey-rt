@@ -1,12 +1,15 @@
-//! What a [`Runtime`], a [`Listener`] and a [`Sender`] leave behind when they
-//! have gone: nothing, on either backend. In a program of its own, because it
-//! looks at the memory of the whole process.
+//! What a [`Runtime`], a [`Listener`], a [`Sender`] and a [`MeshRelay`] leave
+//! behind when they have gone: nothing, on either backend. In a program of
+//! its own, because it looks at the memory of the whole process.
 #![cfg(target_os = "linux")]
 
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+use wavey_rt::mesh::MeshRelay;
 use wavey_rt::{ClientConfig, Listener, MediaLane, Runtime, RuntimeConfig, Sender, SessionConfig};
 use wavey_rt_mio::IoBackend;
 
@@ -73,10 +76,11 @@ fn a_runtime_leaves_no_memory_behind() {
     }
 }
 
-/// The same for the clients. They have the backend that `Auto` stands for,
-/// which only the environment can change, so each has a process of its own.
+/// The same for the clients and the relay. They have the backend that `Auto`
+/// stands for, which only the environment can change, so each has a process
+/// of its own.
 #[test]
-fn a_listener_and_a_sender_leave_no_memory_behind() {
+fn a_listener_a_sender_and_a_relay_leave_no_memory_behind() {
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for io in ["epoll", "uring"] {
         let status = Command::new(std::env::current_exe().unwrap())
@@ -96,6 +100,17 @@ fn clients_come_and_go() {
         let sender = Sender::connect(listener.local_addr(), cfg.clone())?;
         sender.close();
         listener.close();
+        Ok(())
+    });
+    // A relay is driven by its caller, who may drop it anywhere after this.
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let nobody = "127.0.0.1:9".parse().unwrap();
+    nothing_stays("relays", || {
+        let mut relay = MeshRelay::bind(any, &[nobody], MediaLane::AudioOpus1ms, 30)?;
+        relay.step(Duration::from_micros(100))?;
+        relay.shutdown()?;
+        assert!(relay.step(Duration::ZERO).is_err());
+        thread::spawn(move || drop(relay)).join().unwrap();
         Ok(())
     });
 }
