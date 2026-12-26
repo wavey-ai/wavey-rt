@@ -254,6 +254,11 @@ fn small_paths(io: IoBackend, me: IpAddr, host: impl Fn(bool, u8) -> IpAddr, mtu
             SocketAddr::V4(_) => f.icmp(v, 3, 4, mtu),
             SocketAddr::V6(_) => f.icmp(v, 2, 0, mtu),
         }
+        // (A busy kernel takes the message in a little later.)
+        let sent = Instant::now();
+        while path_mtu(v.addr) != mtu as i32 && sent.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(path_mtu(v.addr), mtu as i32);
         if [1, 8, 9, 10, 50, SMALL].contains(&told) {
             let what = format!("{io:?}, {told} small paths");
