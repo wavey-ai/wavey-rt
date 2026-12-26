@@ -614,6 +614,11 @@ struct SndRing {
     #[allow(clippy::vec_box)]
     block_pool: Vec<Box<SlotBlock>>,
     data_pool: Vec<Box<DataChunk>>,
+    /// The fewest of each parked at once since `release_send_memory` last
+    /// looked at that, and when it does next: so many were not needed.
+    block_least: u32,
+    data_least: u32,
+    trim_at_us: u64,
     /// Shared buffers referenced by live slots, in sequence order.
     runs: VecDeque<SharedRun>,
     /// Cyclic tag (`0..RUN_TAGS`) of `runs.front()`.
@@ -627,6 +632,9 @@ impl SndRing {
             chunks: Vec::new(),
             block_pool: Vec::new(),
             data_pool: Vec::new(),
+            block_least: 0,
+            data_least: 0,
+            trim_at_us: 0,
             runs: VecDeque::new(),
             run_front_tag: 0,
         }
@@ -727,22 +735,34 @@ impl SndRing {
         }
     }
 
+    /// A parked box of `pool`, or a new one.
+    #[inline]
+    fn take<T: ?Sized>(
+        pool: &mut Vec<Box<T>>,
+        least: &mut u32,
+        new: impl FnOnce() -> Box<T>,
+    ) -> Box<T> {
+        let parked = pool.pop();
+        *least = (*least).min(pool.len() as u32);
+        parked.unwrap_or_else(new)
+    }
+
     /// Stores `slot` at `idx` with its payload copied into the private chunk.
     #[inline]
     fn put_copy(&mut self, idx: usize, slot: SndSlot, payload: &[u8]) {
         let ci = idx >> CHUNK_SHIFT;
         let si = idx & CHUNK_MASK;
-        let block_pool = &mut self.block_pool;
-        let data_pool = &mut self.data_pool;
+        let (blocks, block_least) = (&mut self.block_pool, &mut self.block_least);
+        let (chunks, data_least) = (&mut self.data_pool, &mut self.data_least);
         let chunk = &mut self.chunks[ci];
         let data = chunk
             .data
-            .get_or_insert_with(|| data_pool.pop().unwrap_or_else(Self::new_data_chunk));
+            .get_or_insert_with(|| Self::take(chunks, data_least, Self::new_data_chunk));
         let off = si * SLOT_STRIDE;
         data[off..off + payload.len()].copy_from_slice(payload);
         let block = chunk
             .slots
-            .get_or_insert_with(|| block_pool.pop().unwrap_or_else(Self::new_block));
+            .get_or_insert_with(|| Self::take(blocks, block_least, Self::new_block));
         block[si] = slot;
         self.occ[ci] |= 1u64 << si;
     }
@@ -752,10 +772,10 @@ impl SndRing {
     fn put_shared(&mut self, idx: usize, slot: SndSlot) {
         let ci = idx >> CHUNK_SHIFT;
         let si = idx & CHUNK_MASK;
-        let block_pool = &mut self.block_pool;
+        let (blocks, block_least) = (&mut self.block_pool, &mut self.block_least);
         let block = self.chunks[ci]
             .slots
-            .get_or_insert_with(|| block_pool.pop().unwrap_or_else(Self::new_block));
+            .get_or_insert_with(|| Self::take(blocks, block_least, Self::new_block));
         block[si] = slot;
         self.occ[ci] |= 1u64 << si;
     }
@@ -983,6 +1003,7 @@ use change::{Doubt, Repeats};
 mod report;
 pub use report::FeedbackMode;
 use report::Reported;
+mod at_rest;
 mod frame_end;
 use frame_end::HEAVY_LOSS_PPM;
 pub use frame_end::RepairTiming;
@@ -1100,7 +1121,8 @@ pub struct Session {
     /// is false all of those are empty and nobody looks at them. Set where the
     /// first one appears, cleared by `on_timer` once the last one is gone.
     lossy: bool,
-    /// The send direction's tables exist; while false nothing was ever queued.
+    /// The send direction's tables exist; while false nothing is queued or
+    /// unacknowledged.
     tx_used: bool,
     /// Instant frame-tail detection state.
     tail_armed: bool,
@@ -1192,6 +1214,10 @@ pub struct Session {
     /// one since the stream stopped.
     pool_seen: u32,
     idle_trims: Option<u32>,
+    /// The memory of the send, of the receive direction was taken ahead of its
+    /// use, and stays.
+    tx_kept: bool,
+    rx_kept: bool,
 
     // ----- Loss recovery (receiver); all empty unless `lossy` -----
     /// Active missing sequence holes keyed by unwrapped monotonic seq.
@@ -1419,15 +1445,18 @@ impl Session {
             rcv_trim_at_us: u64::MAX,
             pool_seen: 0,
             idle_trims: None,
+            tx_kept: false,
+            rx_kept: false,
         }
     }
 
-    /// Pre-warms the few control-packet buffers both directions use.
+    /// Pre-warms the few control-packet buffers a receiver uses.
     ///
     /// `Session::new` allocates nothing for either direction and this call adds
-    /// about 2.5 KiB, so a session costs the same whether it will send, receive
-    /// or both. Everything direction-specific is created when that direction
-    /// is first used: the first send builds the slot tables and the
+    /// about 2.5 KiB. The first media datagram does it as well, so a session
+    /// that waits for one, or only sends, does without: its reports and probes
+    /// are held in the session itself. Everything else is created when its
+    /// direction is first used: the first send builds the slot tables and the
     /// retransmit and repair queues, and the first media datagram received
     /// builds the receive ring and the loss-recovery scratch (the FEC
     /// decoder's equation pool, NAK and recovery buffers), so neither a NAK
@@ -1476,6 +1505,7 @@ impl Session {
     #[cold]
     #[inline(never)]
     fn reserve_rcv_scratch(&mut self) {
+        self.warm_up();
         self.fec_dec.warm_up();
         // Room for 64 simultaneous holes, so the hole table does not grow
         // (five reallocations from empty) inside the first loss bursts.
@@ -1500,19 +1530,23 @@ impl Session {
 
     #[inline(always)]
     fn ensure_rcv_init(&mut self) {
-        if !self.rcv.is_init() {
+        if !self.rcv.ready {
             self.init_rcv();
         }
     }
 
     /// First media datagram (or `prealloc_rx`): the receive store's block
     /// table, and the loss-recovery scratch now rather than at the first loss.
+    /// The first after a long rest: only the latter, which had been given back.
     #[cold]
     #[inline(never)]
     fn init_rcv(&mut self) {
         self.reserve_rcv_scratch();
-        self.rcv.init(self.ring_slots);
-        self.rcv.start_at(self.rcv_floor());
+        self.rcv.ready = true;
+        if !self.rcv.is_init() {
+            self.rcv.init(self.ring_slots);
+            self.rcv.start_at(self.rcv_floor());
+        }
     }
 
     /// Packets below this sequence are out of use: neither buffered nor kept
@@ -1559,6 +1593,7 @@ impl Session {
     /// allocation from the first frame on; beyond four spans each further
     /// span takes one payload chunk (once: released spans are recycled).
     pub fn prealloc_tx(&mut self) {
+        self.tx_kept = true;
         self.ensure_snd_init();
         self.reserve_snd_queues(128);
         self.snd.prealloc(4);
@@ -1575,6 +1610,7 @@ impl Session {
     /// resident. A copying send still works: it takes its chunk when it
     /// needs one.
     pub fn prealloc_tx_shared(&mut self) {
+        self.tx_kept = true;
         self.ensure_snd_init();
         self.reserve_snd_queues(128);
         self.snd.prealloc(0);
@@ -1602,6 +1638,7 @@ impl Session {
     /// only), and the FEC decoder when a repair cannot be solved at once and
     /// is kept as an equation.
     pub fn prealloc_rx(&mut self) {
+        self.rx_kept = true;
         self.reserve_rcv_scratch();
         self.ensure_rcv_init();
         self.rcv.prealloc(PREALLOC_RCV_PACKETS, self.cfg.max_payload);
@@ -3085,7 +3122,8 @@ impl Session {
             }
         }
         // Only an authenticated packet creates the receive ring (the direct
-        // path above needs `rcv_init`, so it never runs before this).
+        // path above needs `rcv_init`, so it never runs before this; after a
+        // rest it may, since the ring stays).
         self.ensure_rcv_init();
 
         let is_rexmit = sh.is_retransmitted();
@@ -3383,6 +3421,7 @@ impl Session {
         if *self.idle_trims.get_or_insert(trims) != trims {
             self.idle_trims = None;
             self.rcv_trim_at_us = u64::MAX;
+            self.release_receive_scratch();
         }
     }
 

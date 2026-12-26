@@ -138,6 +138,12 @@ impl Pacer {
         }
     }
 
+    /// No timeline runs: the next packet begins one, as the first ever did.
+    #[inline]
+    pub fn is_idle(&self) -> bool {
+        self.ideal_ns.is_none()
+    }
+
     /// Next wake time (µs) for normal source traffic (waits until `ideal` so
     /// the next wake sends a full quantum batch).
     #[inline]

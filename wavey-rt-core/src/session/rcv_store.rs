@@ -343,6 +343,9 @@ pub(super) struct RcvStore {
     far: Vec<Option<Box<Block>>>,
     /// Blocks in the whole ring; 0 until `init`.
     ring_blocks: u32,
+    /// The store is set up, and the session has its room for loss recovery and
+    /// reports, which it gives back when the stream rests.
+    pub ready: bool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -385,6 +388,7 @@ impl RcvStore {
             own: None,
             far: Vec::new(),
             ring_blocks: 0,
+            ready: false,
         }
     }
 

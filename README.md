@@ -70,7 +70,7 @@ Blood showed that this transport needs only a language, its standard library and
 |---|---|---|
 | **No code from others** | None left: 57 outside crates on 23 December (x86-64 Linux), 0 now, on every system and for tests too. Only the programs under [`tools/`](tools/) that compare us with others still use some. No C and no assembly files. [A check](scripts/check_dependencies.sh) stops new ones. The cryptography is ours, in [`session-crypto`](https://github.com/wavey-ai/session-crypto). Since 26 December it has newer code for X25519, BLAKE3 and SHA-3: each of the three large steps of a handshake takes 16 to 37% less time than before, on a Zen 5 | An audit by somebody outside |
 | **Few calls into the kernel** | `Engine::turn` sends, sleeps and receives: usually one call for each with `epoll`; with `io_uring` one call to send and sleep, and one to receive. Our `io_uring` layer took 11 to 67% less CPU than `compio`, `monoio` and `tokio-uring` in every case we measured, and as much as the `io-uring` crate for relaying and for single packets. For a paced fan-out from one socket that crate needs 6 to 8% less if its user batches the sends. It can now receive packets that Linux has joined, too: in groups of 8 each took 42% less CPU than one at a time (a Zen 5, 26 December) | An engine on `io_uring` that lives in its caller's event loop takes joined packets only when told to (`UdpGro::On`). With 512 sessions served at the same instant by a sender on the same machine they cost the machine 12% more CPU, so it does not yet do so by itself |
-| **Memory only when used** | A new session allocates nothing on the heap; buffers come with the first packets | |
+| **Memory only when used** | A new session allocates nothing on the heap; buffers come with the first packets. A sender's are freed when the stream has stopped for some seconds | A receiver keeps the last hundred packets of a stream, up to 150 KB, for as long as it is connected |
 | **The right instructions at run time** | One build picks AVX2, AVX-512, GFNI or NEON code on the machine it runs on, written in Rust. x86-64 without AES instructions has code of its own since 26 December | The same for AArch64 without AES instructions |
 | **Nothing blocks the network thread** | Our code never makes it wait for a thread of the application; tests freeze those threads to check | The system's memory allocator still can, where threads share a heap, as on macOS |
 | **Nightly Rust** | Built with a pinned nightly. No unstable feature is used, so Rust 1.92 works too: we measured them, and [none was worth it](docs/build-flags.md). Linking the whole program as one and building it with a recorded profile are, and neither needs nightly | |
@@ -80,7 +80,7 @@ Blood showed that this transport needs only a language, its standard library and
 **From Blood**
 
 - **Packages were a habit, not a need.** Blood uses none from others: its standard library has AES-GCM, X25519 and BLAKE3, and three packages of our own have ML-KEM and the signatures. In Rust, our own system layer makes the same system calls as `mio` did, in code we can change.
-- **Ask for memory late.** Blood allocates a direction of a session when it is first used. Doing the same is a large part of the drop from 484 to 83 MB.
+- **Ask for memory late.** Blood allocates a direction of a session when it is first used. Doing the same is a large part of the drop from 484 to 83 MB. Giving it back is the other half: until 26 December a session that had once sent a frame of its own, however small, kept at least 92 KB for it as long as it was connected.
 - **Touch each packet once.** Blood encrypts and authenticates in one pass, and now Rust does too. We then went a step further: all viewers of a frame share one copy of it, where Blood and the old Rust copied it for each viewer.
 
 **About Rust**
@@ -552,6 +552,11 @@ rustup component add llvm-tools && scripts/pgo.sh --example fanout_bench
 
 # Run the 12-case 4K sans-I/O netsim parity benchmark
 RUSTFLAGS="-C target-cpu=native" cargo run --release -p wavey-rt-core --example netsim_bench
+
+# What a session takes in memory, at rest and after a stream; and memory, descriptors, timers and delay over a
+# long run with sessions that come and go (its roles are at the top of wavey-rt/examples/soak.rs)
+cargo test --release -p wavey-rt-mio --test idle_memory -- --nocapture
+cargo run --release -p wavey-rt --example soak -- serve listen=127.0.0.1:9001
 
 # Stream live 4K MPEG-TS over wavey-rt (receiver -> transmitter)
 cargo run --release --example live_ts -- rx --listen 0.0.0.0:9200 --latency-ms 105 --out recovered.ts
