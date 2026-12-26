@@ -218,7 +218,8 @@ With a `fec_window` of 64, as in `mesh_video`, `Spread` reaches further back too
 | 40 kB | 1.34% | 1.93% | 1.33% |
 | 64 kB | 1.43% | 1.58% | 1.47% |
 
-Of the keyframes alone it is 15, 80 and 74% with 32 kB. This is a trade, and not a matter of where the repairs go. For seconds after the squeeze `Spread` sends 209 extra packets per 100 with that queue and `FrameEnd` 137. These complete more keyframes, and they fill the queue: 98% of the frames of `Spread` are late, and 24%. If both send as many (`FecMode::FixedPpm`), `FrameEnd` loses no more for good than `Spread` with any of these queues, at 48 and at 64.
+Of the keyframes alone it is 15, 80 and 74% with 32 kB. On real sockets (Zen 5, network namespaces, the same stream, two seconds at 1 to 6 Mbit/s, 0 to 5% loss, 240 runs a side) it was 13, 59 and 50%, and with a `fec_window` of 48 (3 Mbit/s, 32 and 40 kB, 0 and 1% loss, 48 runs a side) 18, 78 and 16%.
+This is a trade, and not a matter of where the repairs go. For seconds after the squeeze `Spread` sends 209 extra packets per 100 with that queue and `FrameEnd` 137. These complete more keyframes, and they fill the queue: 98% of the frames of `Spread` are late, and 24%. If both send as many (`FecMode::FixedPpm`), `FrameEnd` loses no more for good than `Spread` with any of these queues, at 48 and at 64.
 
 And it has a price. A sender in an attempt has no repairs on the way when a loss begins, like one whose link never was too narrow. (Simulated, 26 December 2026, except where it says otherwise.)
 
