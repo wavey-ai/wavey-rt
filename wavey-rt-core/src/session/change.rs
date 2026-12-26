@@ -14,6 +14,13 @@
 //! missing is when that one left ([`Session::note_probe`]). The first report
 //! after the change then corrects the estimate.
 //!
+//! The second copies had a use that nobody meant: they stood in for lost first
+//! ones. Without them a link that loses packets is as slow as one that always
+//! had this round trip. With 24 frames a second of one packet each, 3 % loss
+//! and 20 ms that become 80, 95 % of the frames came within 40 ms and 99 %
+//! within 78; now it is 78 and 162 ms, on a link of 80 ms from the start too
+//! (simulated).
+//!
 //! **Repairs that cause the loss they are for.** The loss that a report states
 //! is an average over seconds. While a link is too narrow it rises to 50 % and
 //! more, and with bursts the sender adds 1.6 repairs to each packet. Once the
@@ -33,8 +40,8 @@
 //!
 //! That settles it, for now a receiver has to ask for whatever is lost. The
 //! requests for ordinary frames tell how much the link loses by itself, and
-//! from the first one on there are the repairs that such a loss calls for: 6 to
-//! 8 for 100 packets where one in 100 is lost, not 160. Where that comes to
+//! from the first one on there are the repairs that such a loss calls for: 11 to
+//! 13 for 100 packets where one in 100 is lost, not 160. Where that comes to
 //! half of what the reports state, they were right: all repairs are back, and
 //! the next attempt waits twice as long. An attempt also ends when a repeat
 //! would come too late, and when the reports themselves call for few repairs.
@@ -68,10 +75,10 @@ const FEW_PPM: u32 = 100_000;
 /// A round trip this much above the shortest one means a queue, and this much
 /// a long one, of which a quarter or less is left when it has gone (µs).
 const QUEUE_US: u32 = 2_000;
+const LONG_QUEUE_US: u32 = 10_000;
 /// So many long frames in a row that lost packets where no other did: where
 /// one packet in three is of a long frame, chance does that once in 27 times.
 const LONG_FRAMES: u32 = 3;
-const LONG_QUEUE_US: u32 = 10_000;
 /// A link too narrow for a stream with all its repairs loses more than this.
 const STORM_PPM: u32 = 400_000;
 /// The packets of an attempt are counted in rows of so many, and in short ones
@@ -646,13 +653,18 @@ mod tests {
     /// loss calls for few repairs, and the next one need not wait longer.
     #[test]
     fn an_attempt_ends_with_its_reasons() {
-        let ends: [fn(&mut Session, &mut u32); 2] =
-            [|s, _| s.seed_rtt_us(41_000), |_, rate| *rate = FEW_PPM - 1];
+        let ends: [fn(&mut Session, &mut u32); 3] = [
+            |s, _| s.seed_rtt_us(41_000),
+            // The first long sample, while the average is 30 ms.
+            |s, _| s.rtt.update(51_000),
+            |_, rate| *rate = FEW_PPM - 1,
+        ];
         for end in ends {
             let mut s = told_of_loss();
             s.snd_doubt.row.told = 10_000;
             let mut rate = 900_000;
             assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, rate), 0);
+            s.rtt.update(49_000);
             assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, FEW_PPM), 0);
             end(&mut s, &mut rate);
             assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, rate), rate);

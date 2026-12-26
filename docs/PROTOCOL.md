@@ -101,15 +101,30 @@ The ceiling is 160 repairs per 100 originals. See `Session::target_proactive_fec
 
 The loss estimate is an average over seconds, so after a link that was too narrow for a while it is still high.
 Repairs can then cause the loss they are for: a keyframe fits the queue of the link, a keyframe with its repairs does not.
-So the sender does without proactive repairs if they are 40 or more per 100 originals, the receiver has asked for no packet of an ordinary frame when some were due, and one of these holds:
+So the sender doubts them. It makes an attempt without them if they are 40 or more per 100 originals, the receiver has asked for no packet of an ordinary frame when some were due, and one of these holds:
 
-- the loss came with a round trip at least 10 ms above the shortest one, and three quarters of that have gone;
-- the round trip is 2 ms or more above the shortest one, and the receiver has asked for packets of frames more than twice as long as the average.
+- the reported loss rose to 40% while the round trip was at least 10 ms above the shortest one, and three quarters of that have gone since;
+- the round trip is 2 ms or more above the shortest one, and the receiver has asked only for packets of frames more than twice as long as the average.
 
 A receiver that asks for nothing is not enough: repairs may have rebuilt what was lost.
-The repairs come back when the receiver has asked for one packet in 100, and the next attempt waits twice as long, up to 32 s. Audio keeps its repairs.
+
+In an attempt the receiver has to ask for whatever is lost, so its requests tell what the link loses by itself.
+From the first request for an ordinary frame on, the sender sends the repairs which that loss calls for by the formulas above, and never more than the reports call for.
+An attempt ends when
+
+- the requests come to half of the loss that the reports state: all repairs are back, and the next attempt waits twice as long, 300 ms at first and up to 32 s;
+- a repeat may come too late, with a latency below twice the round trip, or below twice its average and 20 ms;
+- the reports call for fewer than 10 repairs per 100 originals.
+
+Audio takes no part in this, also in a session with video: it is too little to fill a queue and keeps its repairs. `FecMode::FixedPpm` stays as it is set.
+
+So a link that was too narrow for a while is treated like any other afterwards. With 1% random loss besides, a stream of 4 Mbit/s has 14 extra packets per 100 (20 with keyframes six times as long as the other frames), where it had 28 and 125. The formulas alone give 13 on a link that never was too narrow.
+
+What this does not cure: where the queue of the link holds 13 ms or less the round trip does not show it, and a stream with large keyframes keeps all its repairs. So it can be where the latency leaves little time after a keyframe has filled the queue, as with 220 ms at a round trip of 80 ms.
+And it has a price. Where heavy loss begins during an attempt, the first requests have to come before the repairs do: with 20% the 95th percentile of the delay is about 110 ms in the first half second instead of 33 ms, at a round trip of 20 ms.
 
 A report echoes the newest original packet, never a repeated copy (a datagram with the retransmit flag). A receiver has to keep to that: the sender measures the round trip by it, also when it has repeated the packet since.
+So it follows a round trip that has grown. Before, it repeated one packet of every frame for ever, and those copies also stood in for lost ones: a stream of small frames over a lossy link had a shorter delay than on a link that always had the longer round trip. Now both are the same.
 A repeated request is answered if the last copy left 0.85 round trips ago. If that copy was one of eight or more that left within a round trip, and the newest packet the report has seen left before it did, the sender waits for the next request, as long as there is time for one.
 These are rules for the sender alone. The Blood port's sender does not have them, and works with either end.
 

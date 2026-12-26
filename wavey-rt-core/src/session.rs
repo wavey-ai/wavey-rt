@@ -11,8 +11,8 @@ use crate::fec::{
     encode_repair, seq_lt, FecDecoder, SourceMeta, MAX_PAYLOAD_LEN, MAX_SYMBOL_LEN, META_PREFIX_LEN,
 };
 use crate::pacer::{Pacer, DEFAULT_QUANTUM_US};
-use crate::path::{PathManager, PathPolicy};
 use crate::payload::SharedPayload;
+use crate::path::{PathManager, PathPolicy};
 use crate::rtt::{PlayoutClock, RttEstimator};
 use crate::wire::{
     CommonHeader, Feedback, PacketType, Priority, RepairHeader, SourceHeader, COMMON_HDR_LEN,
@@ -540,9 +540,7 @@ impl EchoMemo {
         let front = self.runs.front()?.0;
         let off = seq.wrapping_sub(front);
         // The last run that starts at or before `seq`.
-        let after = self
-            .runs
-            .partition_point(|r| r.0.wrapping_sub(front) <= off);
+        let after = self.runs.partition_point(|r| r.0.wrapping_sub(front) <= off);
         let &(first, n, tx_us) = self.runs.get(after.checked_sub(1)?)?;
         (seq.wrapping_sub(first) < n).then_some(tx_us)
     }
@@ -666,11 +664,8 @@ impl SndRing {
     /// released span must not allocate either.
     fn prealloc(&mut self, max_chunks: usize) {
         let spans = self.chunks.len();
-        self.data_pool.reserve(
-            spans
-                .min(SND_DATA_POOL_MAX)
-                .saturating_sub(self.data_pool.len()),
-        );
+        self.data_pool
+            .reserve(spans.min(SND_DATA_POOL_MAX).saturating_sub(self.data_pool.len()));
         while self.data_pool.len() < max_chunks.min(spans) {
             self.data_pool.push(Self::new_data_chunk());
         }
@@ -977,8 +972,8 @@ struct PendingRepair {
 mod holes;
 use holes::{DueKeys, HoleTab};
 mod guard;
-pub use guard::{Arrival, SessionLimits};
 use guard::{Budget, Kind, ReplayGuard};
+pub use guard::{Arrival, SessionLimits};
 mod change;
 use change::{Doubt, Repeats};
 mod report;
@@ -1588,8 +1583,7 @@ impl Session {
     pub fn prealloc_rx(&mut self) {
         self.reserve_rcv_scratch();
         self.ensure_rcv_init();
-        self.rcv
-            .prealloc(PREALLOC_RCV_PACKETS, self.cfg.max_payload);
+        self.rcv.prealloc(PREALLOC_RCV_PACKETS, self.cfg.max_payload);
         self.fec_dec.warm_up();
         self.credits.reserve(PREALLOC_CREDITS, self.ring_slots);
         self.holes.reserve(PREALLOC_HOLES);
@@ -1854,11 +1848,7 @@ impl Session {
             return self.send_frame(now_us, frame_id, priority, &payload.as_slice()[range]);
         };
         for frag_idx in 0..frag_count {
-            let len = if frag_idx + 1 == frag_count {
-                last_len
-            } else {
-                mtu
-            };
+            let len = if frag_idx + 1 == frag_count { last_len } else { mtu };
             let seq = self.snd_next_seq;
             self.snd_next_seq = seq.wrapping_add(1);
             let mut slot = SndSlot::fresh(
@@ -3159,12 +3149,16 @@ impl Session {
             } else {
                 &dgram[MEDIA_HDR_LEN..MEDIA_HDR_LEN + plen]
             };
-            self.fec_dec
-                .on_source_received(seq, meta, plain_ref, |rseq, rmeta, rpay| {
+            self.fec_dec.on_source_received(
+                seq,
+                meta,
+                plain_ref,
+                |rseq, rmeta, rpay| {
                     let off = slab.len();
                     slab.extend_from_slice(rpay);
                     metas.push((rseq, rmeta, off, rpay.len()));
-                });
+                },
+            );
             self.charge_decoder(work);
             let metas = std::mem::take(&mut self.fec_recovered_meta);
             let slab = std::mem::take(&mut self.fec_recovered_slab);
@@ -3264,11 +3258,7 @@ impl Session {
         let rcv = &self.rcv;
         // Most repairs find nothing missing: see that from the slots alone.
         if (META_PREFIX_LEN..=MAX_SYMBOL_LEN).contains(&sym_len)
-            && rcv.holds_run(
-                rh.win_base,
-                u32::from(rh.win_len),
-                sym_len - META_PREFIX_LEN,
-            )
+            && rcv.holds_run(rh.win_base, u32::from(rh.win_len), sym_len - META_PREFIX_LEN)
         {
             self.fec_dec.note_redundant_repair();
             return true;
@@ -3451,8 +3441,7 @@ impl Session {
         if self.lossy {
             self.credits.remove(self.rcv_index(seq));
         }
-        self.rcv
-            .store(seq, meta, payload, fec_recovered, retransmitted);
+        self.rcv.store(seq, meta, payload, fec_recovered, retransmitted);
         true
     }
 
@@ -4661,11 +4650,7 @@ impl Session {
             .rcv_highest
             .wrapping_add(1)
             .wrapping_sub(self.rcv_start) as usize;
-        let slots = if self.rcv.is_init() {
-            self.ring_slots
-        } else {
-            0
-        };
+        let slots = if self.rcv.is_init() { self.ring_slots } else { 0 };
         let avail = slots.saturating_sub(used).min(u16::MAX as usize) as u16;
 
         let tag_len = if self.cfg.crypto.is_some() {
@@ -5162,11 +5147,7 @@ mod tests {
             assert!(s.on_datagram(1_000, &mut d));
             (s.fec_dec.active_pivots(), s.stats().out_of_window)
         };
-        assert_eq!(
-            feed(2 * RING - 255, 256),
-            (0, 1),
-            "the last packet is too far"
-        );
+        assert_eq!(feed(2 * RING - 255, 256), (0, 1), "the last packet is too far");
         for far in [2 * RING, 100_000, 1 << 30, i32::MAX as u32 - 255] {
             assert_eq!(feed(far, 256).0, 0, "{far}");
         }
