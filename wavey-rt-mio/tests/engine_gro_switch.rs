@@ -13,9 +13,10 @@ use wavey_rt_mio::os::thread::CpuSet;
 use wavey_rt_mio::{Engine, EngineConfig, Events, IoBackend, Poll, ShardGroup, Token, Waker};
 
 /// From here on `setsockopt(.., SOL_UDP, UDP_GRO, ..)` fails with `EPERM`
-/// on the calling thread, and on no other that exists already. (With a glibc
-/// on 32-bit x86, every `setsockopt`: it goes through `socketcall`, which has
-/// the arguments in memory, where a filter does not see them.)
+/// on the calling thread, and on no other that exists already. (On 32-bit
+/// x86 and s390x every `setsockopt` that glibc makes: there it goes through
+/// `socketcall`, whose arguments are in memory, where a filter does not see
+/// them.)
 fn forbid_udp_gro_on_this_thread() -> bool {
     let low = if cfg!(target_endian = "little") { 0 } else { 4 };
     let load = |offset| libc::sock_filter { code: 0x20, jt: 0, jf: 0, k: offset };
@@ -23,12 +24,12 @@ fn forbid_udp_gro_on_this_thread() -> bool {
     let answer = |value| libc::sock_filter { code: 0x06, jt: 0, jf: 0, k: value };
     // `struct seccomp_data`: the call's number, then its arguments from 16.
     let mut program = Vec::new();
-    if cfg!(target_arch = "x86") {
+    if cfg!(any(target_arch = "x86", target_arch = "s390x")) {
         let (socketcall, its_setsockopt) = (102, 14);
         program.extend([
             load(0),
             unless(socketcall, 3),
-            load(16),
+            load(16 + low),
             unless(its_setsockopt, 1),
             answer(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
         ]);
