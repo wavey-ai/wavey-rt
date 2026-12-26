@@ -121,12 +121,19 @@ Audio takes no part in this, also in a session with video: it is too little to f
 So a link that was too narrow for a while is treated like any other afterwards. With 1% random loss besides, a stream of 4 Mbit/s has 14 extra packets per 100 (20 with keyframes six times as long as the other frames), where it had 28 and 125. The formulas alone give 13 on a link that never was too narrow.
 
 What this does not cure: where the queue of the link holds 13 ms or less the round trip does not show it, and a stream with large keyframes keeps all its repairs. So it can be where the latency leaves little time after a keyframe has filled the queue, as with 220 ms at a round trip of 80 ms.
-And it has a price. Where heavy loss begins during an attempt, the first requests have to come before the repairs do: with 20% the 95th percentile of the delay is about 110 ms in the first half second instead of 33 ms, at a round trip of 20 ms.
+And it has a price, small beside what it saves. A sender in an attempt has no repairs on the way when a loss begins, like one whose link never was too narrow. (All figures simulated, 26 December 2026.)
+
+- Heavy loss begins during an attempt: the first requests have to come before the repairs do. With 20% at a round trip of 20 ms, 95% of the frames of the first half second come within 78 ms. On a link that never was too narrow it is 74 ms, and 33 ms with the 160 repairs per 100 that a squeeze used to leave behind.
+- The round trip jumps from 20 to 140 ms and 5% loss begins at the same moment, with a latency of 200 ms: the one frame that is on its way then cannot be repeated in time. In 113 of 200 runs it was lost. On a link that never was too narrow three times as many frames are lost in the same second and a half, and more where the loss is lower.
+- After such a jump the attempt is over and the repairs are those that the reports call for. Their average has sunk more slowly than with 160 repairs per 100, so for some seconds there can be more repairs than before, by up to 35 per 100. From the end of the squeeze on there are fewer in all: 71 to 74 per 100 in that case, not 101 to 106.
 
 A report echoes the newest original packet, never a repeated copy (a datagram with the retransmit flag). A receiver has to keep to that: the sender measures the round trip by it, also when it has repeated the packet since.
-So it follows a round trip that has grown. Before, it repeated one packet of every frame for ever, and those copies also stood in for lost ones: a stream of small frames over a lossy link had a shorter delay than on a link that always had the longer round trip. Now both are the same.
+So it follows a round trip that has grown, from the second report after the change on: of two such samples in a row the shorter one counts, for one packet that was held up is no longer round trip. Before, it repeated one packet of every frame for ever, and those copies also stood in for lost ones: a stream of small frames over a lossy link had a shorter delay than on a link that always had the longer round trip. Now both are the same.
 A repeated request is answered if the last copy left 0.85 round trips ago. If that copy was one of eight or more that left within a round trip, and the newest packet the report has seen left before it did, the sender waits for the next request, as long as there is time for one.
 These are rules for the sender alone. The Blood port's sender does not have them, and works with either end.
+
+The receiver holds the first request for a packet back where packets were overtaken lately, for as long as that made them late, and a little more.
+The last packets of a frame that come after the receiver has given them up, but in order, do not count for that. They only make it wait longer for the end of the next frame. On a link too narrow for the stream they come one by one, and for ten seconds afterwards each first request waited up to 20 ms.
 
 The receiver sends feedback after 64 packets or at 10 ms intervals during traffic.
 It keeps sending between video frames for up to 50 ms after the most recent insertion.

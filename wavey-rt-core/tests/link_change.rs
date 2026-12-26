@@ -27,7 +27,7 @@ fn step(feedback: FeedbackMode, interval_us: u64, bytes: usize, rtt_ms: u64) -> 
     })
 }
 
-/// The first report that comes after the repeat of its packet corrects the
+/// The second report that comes after the repeat of its packet corrects the
 /// estimate. (The estimate stayed at 20 ms, and one packet of every frame was
 /// sent twice or more often, for ever.)
 #[test]
