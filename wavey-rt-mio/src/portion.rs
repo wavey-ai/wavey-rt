@@ -59,10 +59,14 @@ impl Engine {
     /// processor; without effect on io_uring.
     ///
     /// Measured on two Zen 5 servers over loopback, both ends in one process
-    /// on epoll, medians of the paired differences with 95% intervals. 64
-    /// sessions whose packets are sent back, 12,800 packets/s: 5.0% more
-    /// thread time (3.5 to 7.3), p99 of the delay 7 µs earlier (1 to 18),
-    /// p99.9 45 µs earlier (24 to 92). 512 sessions of audio: no more thread
+    /// on epoll and with this setting, medians of the paired differences with
+    /// 95% intervals. 64 sessions whose packets are sent back, 12,800
+    /// packets/s: 5.0% more thread time (3.5 to 7.3), p99 of the delay 7 µs
+    /// earlier (1 to 18), p99.9 45 µs earlier (24 to 92). (In a later
+    /// comparison 3.8%, 41 µs and 102 µs, and with only the engine that sends
+    /// back set to it 3.9%, 29 µs and 84 µs.) At the same packet rate it does
+    /// nothing with 8 sessions, and with 256 the p99.9 of 1.05 ms is 0.34 ms
+    /// earlier (0.01 to 0.79). 512 sessions of audio: no more thread
     /// time (-3.5 to +6.4%), and the p99 stays below 0.8 ms (96 runs of 3 s).
     /// Without it that is so in little more than half of the runs; in 57 of
     /// 128 it was 1.2 to 3.1 ms. An engine that hands what it receives to an
