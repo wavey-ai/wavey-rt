@@ -2715,17 +2715,14 @@ impl Session {
         let plain = self.snd.payload_of(idx, run, seq, plen)?;
 
         if let Some(crypto) = &self.cfg.crypto {
-            let mut aad = [0u8; MEDIA_HDR_LEN];
-            aad.copy_from_slice(&out[..MEDIA_HDR_LEN]);
-            aad[0] &= !1;
+            let aad = hdr.aad(path_id);
             if let Some(dp) = dup_path {
                 self.duplicate.0 = dp;
                 let bytes = &mut self.duplicate.1;
                 bytes.resize(wire_len, 0);
-                bytes[..MEDIA_HDR_LEN].copy_from_slice(&out[..MEDIA_HDR_LEN]);
+                hdr.encode(bytes)?;
                 bytes[1] = dp;
-                let mut aad2 = aad;
-                aad2[1] = dp;
+                let aad2 = hdr.aad(dp);
                 let tag2 = crypto.encrypt_into(
                     hdr.common.conn_id,
                     hdr.common.seq,
@@ -2760,14 +2757,14 @@ impl Session {
         Some((path_id, wire_len))
     }
 
-    fn finish_media(&mut self, backup: Option<u8>, out: &mut [u8], common: CommonHeader) {
-        let seal = |packet: &mut [u8]| {
+    /// Seals the datagram `out`, whose header is `hdr`, and its copy for the path
+    /// `backup`.
+    fn finish_media(&mut self, backup: Option<u8>, out: &mut [u8], hdr: &RepairHeader) {
+        let common = hdr.common;
+        let seal = |path: u8, packet: &mut [u8]| {
             if let Some(crypto) = &self.cfg.crypto {
-                let mut aad = [0; MEDIA_HDR_LEN];
-                aad.copy_from_slice(&packet[..MEDIA_HDR_LEN]);
-                if common.pkt_type == PacketType::SourceData {
-                    aad[0] &= !1;
-                }
+                let aad = hdr.aad(path);
+                debug_assert_eq!(aad[..], packet[..MEDIA_HDR_LEN]);
                 let (body, tag) = packet[MEDIA_HDR_LEN..].split_at_mut(common.payload_len as usize);
                 tag.copy_from_slice(&crypto.encrypt_in_place(
                     common.conn_id,
@@ -2784,9 +2781,9 @@ impl Session {
             bytes.clear();
             bytes.extend_from_slice(out);
             bytes[1] = id;
-            seal(bytes);
+            seal(id, bytes);
         }
-        seal(out);
+        seal(common.path_id, out);
     }
 
     fn emit_repair(
@@ -2857,7 +2854,7 @@ impl Session {
             seed: r.seed,
         };
         hdr.encode(out)?;
-        self.finish_media(dup_path, &mut out[..wire_len], hdr.common);
+        self.finish_media(dup_path, &mut out[..wire_len], &hdr);
 
         if r.reactive {
             self.stats.repairs_coded_arq_sent += 1;

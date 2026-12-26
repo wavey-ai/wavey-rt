@@ -97,18 +97,66 @@ pub struct CommonHeader {
     pub timestamp_us: u32,
 }
 
+/// Bit 0 of the flags in the first word of a header ([`CommonHeader::words`]): in
+/// `SourceData` the retransmit bit, which is not authenticated.
+const FLAG_0: u64 = 1 << 56;
+/// The path in that word.
+const PATH_SHIFT: u32 = 48;
+
+/// Two 32-bit fields as one word of a header, `a` first on the wire.
+#[inline(always)]
+const fn word(a: u32, b: u32) -> u64 {
+    (a as u64) << 32 | b as u64
+}
+
+/// Two 16-bit fields as half a word, `a` first on the wire.
+#[inline(always)]
+const fn half(a: u16, b: u16) -> u32 {
+    (a as u32) << 16 | b as u32
+}
+
+/// Writes the words of a header, or of the associated data made of it, each with
+/// one store.
+///
+/// The cipher loads its associated data right after it was written, and in larger
+/// pieces than a header has fields. A processor passes what is still in its store
+/// buffer on to a load only if a single store wrote all of it; otherwise the load
+/// waits until the stores have left the core, 50 to 100 cycles on Zen 5. So a
+/// header is put together in registers, and the cipher's copy is made from those
+/// and not read back from the datagram.
+///
+/// This and what makes the words is `inline(always)`. Where the compiler left one
+/// of them a function of its own, the header lay in memory after all, field by
+/// field, was copied in larger pieces, and every datagram took 40 to 60 cycles more
+/// than before.
+#[inline(always)]
+fn put_words(out: &mut [u8], words: &[u64]) {
+    for (bytes, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *bytes = word.to_be_bytes();
+    }
+}
+
+/// The associated data made of a header's words, for a datagram that leaves on `path`.
+#[inline(always)]
+fn aad_on([first, second, third]: [u64; 3], path: u8) -> [u8; MEDIA_HDR_LEN] {
+    let first = first & !(0xff << PATH_SHIFT) | u64::from(path) << PATH_SHIFT;
+    let mut aad = [0; MEDIA_HDR_LEN];
+    put_words(&mut aad, &[first, second, third]);
+    aad
+}
+
 impl CommonHeader {
-    #[inline]
+    /// The header as big-endian words.
+    #[inline(always)]
+    fn words(&self) -> [u64; 2] {
+        let first = (VERSION << 6) | ((self.pkt_type as u8) << 3) | (self.flags & 0x07);
+        let start = half(u16::from_be_bytes([first, self.path_id]), self.payload_len);
+        [word(start, self.conn_id), word(self.seq, self.timestamp_us)]
+    }
+
+    #[inline(always)]
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        if out.len() < COMMON_HDR_LEN {
-            return None;
-        }
-        out[0] = (VERSION << 6) | ((self.pkt_type as u8) << 3) | (self.flags & 0x07);
-        out[1] = self.path_id;
-        out[2..4].copy_from_slice(&self.payload_len.to_be_bytes());
-        out[4..8].copy_from_slice(&self.conn_id.to_be_bytes());
-        out[8..12].copy_from_slice(&self.seq.to_be_bytes());
-        out[12..16].copy_from_slice(&self.timestamp_us.to_be_bytes());
+        put_words(out.get_mut(..COMMON_HDR_LEN)?, &self.words());
         Some(COMMON_HDR_LEN)
     }
 
@@ -153,16 +201,25 @@ pub struct SourceHeader {
 }
 
 impl SourceHeader {
-    #[inline]
+    /// The header as big-endian words.
+    #[inline(always)]
+    fn words(&self) -> [u64; 3] {
+        let [a, b] = self.common.words();
+        [a, b, word(self.frame_id, half(self.frag_idx, self.frag_count))]
+    }
+
+    #[inline(always)]
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        if out.len() < MEDIA_HDR_LEN {
-            return None;
-        }
-        self.common.encode(out)?;
-        out[16..20].copy_from_slice(&self.frame_id.to_be_bytes());
-        out[20..22].copy_from_slice(&self.frag_idx.to_be_bytes());
-        out[22..24].copy_from_slice(&self.frag_count.to_be_bytes());
+        put_words(out.get_mut(..MEDIA_HDR_LEN)?, &self.words());
         Some(MEDIA_HDR_LEN)
+    }
+
+    /// The associated data of the datagram with this header that leaves on `path`:
+    /// the retransmit bit is not authenticated.
+    #[inline(always)]
+    pub(crate) fn aad(&self, path: u8) -> [u8; MEDIA_HDR_LEN] {
+        let [first, second, third] = self.words();
+        aad_on([first & !FLAG_0, second, third], path)
     }
 
     #[inline]
@@ -211,16 +268,23 @@ pub struct RepairHeader {
 }
 
 impl RepairHeader {
-    #[inline]
+    /// The header as big-endian words.
+    #[inline(always)]
+    fn words(&self) -> [u64; 3] {
+        let [a, b] = self.common.words();
+        [a, b, word(self.win_base, half(self.win_len, self.seed))]
+    }
+
+    #[inline(always)]
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        if out.len() < MEDIA_HDR_LEN {
-            return None;
-        }
-        self.common.encode(out)?;
-        out[16..20].copy_from_slice(&self.win_base.to_be_bytes());
-        out[20..22].copy_from_slice(&self.win_len.to_be_bytes());
-        out[22..24].copy_from_slice(&self.seed.to_be_bytes());
+        put_words(out.get_mut(..MEDIA_HDR_LEN)?, &self.words());
         Some(MEDIA_HDR_LEN)
+    }
+
+    /// The associated data of the datagram with this header that leaves on `path`.
+    #[inline(always)]
+    pub(crate) fn aad(&self, path: u8) -> [u8; MEDIA_HDR_LEN] {
+        aad_on(self.words(), path)
     }
 
     #[inline]
@@ -548,6 +612,90 @@ impl PathProbePayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The headers are written in words. This is the same layout field by field, and
+    /// what of it is authenticated.
+    #[test]
+    fn headers_have_the_bytes_of_the_wire() {
+        let types = [
+            PacketType::SourceData,
+            PacketType::CodedRepair,
+            PacketType::Feedback,
+            PacketType::Handshake,
+            PacketType::PathProbe,
+            PacketType::Close,
+        ];
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..6000 {
+            let mut next = || {
+                x = (x ^ (x >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9).wrapping_add(i);
+                (x >> 32) as u32
+            };
+            let common = CommonHeader {
+                pkt_type: types[i as usize % types.len()],
+                flags: next() as u8,
+                path_id: next() as u8,
+                payload_len: next() as u16,
+                conn_id: next(),
+                seq: next(),
+                timestamp_us: next(),
+            };
+            let (frame, a, b) = (next(), next() as u16, next() as u16);
+            let mut want = [0u8; MEDIA_HDR_LEN];
+            want[0] = 1 << 6 | (common.pkt_type as u8) << 3 | common.flags & 7;
+            want[1] = common.path_id;
+            want[2..4].copy_from_slice(&common.payload_len.to_be_bytes());
+            want[4..8].copy_from_slice(&common.conn_id.to_be_bytes());
+            want[8..12].copy_from_slice(&common.seq.to_be_bytes());
+            want[12..16].copy_from_slice(&common.timestamp_us.to_be_bytes());
+            want[16..20].copy_from_slice(&frame.to_be_bytes());
+            want[20..22].copy_from_slice(&a.to_be_bytes());
+            want[22..24].copy_from_slice(&b.to_be_bytes());
+
+            // Nothing is written past the header, nor anything if there is no room.
+            let mut out = [0xAA; MEDIA_HDR_LEN + 8];
+            assert_eq!(common.encode(&mut out[..COMMON_HDR_LEN - 1]), None);
+            assert_eq!(out, [0xAA; MEDIA_HDR_LEN + 8]);
+            assert_eq!(common.encode(&mut out), Some(COMMON_HDR_LEN));
+            assert_eq!(out[..COMMON_HDR_LEN], want[..COMMON_HDR_LEN]);
+            assert_eq!(out[COMMON_HDR_LEN..], [0xAA; MEDIA_HDR_LEN + 8 - COMMON_HDR_LEN]);
+
+            let source = SourceHeader {
+                common,
+                frame_id: frame,
+                frag_idx: a,
+                frag_count: b,
+            };
+            let repair = RepairHeader {
+                common,
+                win_base: frame,
+                win_len: a,
+                seed: b,
+            };
+            for source_data in [true, false] {
+                let encode = |out: &mut [u8]| {
+                    if source_data {
+                        source.encode(out)
+                    } else {
+                        repair.encode(out)
+                    }
+                };
+                let mut out = [0xAA; MEDIA_HDR_LEN + 8];
+                assert_eq!(encode(&mut out[..MEDIA_HDR_LEN - 1]), None);
+                assert_eq!(out, [0xAA; MEDIA_HDR_LEN + 8]);
+                assert_eq!(encode(&mut out), Some(MEDIA_HDR_LEN));
+                assert_eq!(out[..MEDIA_HDR_LEN], want);
+                assert_eq!(out[MEDIA_HDR_LEN..], [0xAA; 8]);
+            }
+
+            let path = next() as u8;
+            let mut aad = want;
+            aad[1] = path;
+            assert_eq!(repair.aad(path), aad);
+            aad[0] &= !1;
+            assert_eq!(source.aad(path), aad);
+        }
+    }
 
     #[test]
     fn headers_round_trip() {
