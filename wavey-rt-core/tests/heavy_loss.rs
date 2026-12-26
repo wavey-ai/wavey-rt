@@ -10,7 +10,7 @@
 #[path = "support/wiresim.rs"]
 mod wiresim;
 
-use wavey_rt_core::{DeliveryMode, FecMode, SessionLimits};
+use wavey_rt_core::{DeliveryMode, FecMode, RepairTiming, SessionLimits};
 use wiresim::{no_limits, simulate, Pace, SimCase};
 
 fn bad_frames(c: &SimCase, seeds: std::ops::Range<u64>) -> u64 {
@@ -100,6 +100,7 @@ fn the_limits_on_hostile_work_change_no_honest_stream() {
 /// with the rate, and so does what the decoder has to do. (A limit by time
 /// alone made half to nearly all frames of these late.) A receiver that takes
 /// a turn every millisecond has the losses of a whole frame to recover in one.
+/// Nor does it matter where the repairs of a frame leave.
 #[test]
 fn nor_does_a_stream_that_is_faster() {
     let video = SimCase {
@@ -133,25 +134,72 @@ fn nor_does_a_stream_that_is_faster() {
                 ..video
             },
         ),
+        (
+            "mesh video, 100 Mbit/s",
+            SimCase {
+                rate_mbps: 100.0,
+                ..video
+            },
+        ),
     ];
     std::thread::scope(|s| {
-        for (name, case) in cases {
+        let timings = [RepairTiming::Spread, RepairTiming::FrameEnd];
+        for ((name, case), timing) in cases.iter().flat_map(|c| timings.map(|t| (c, t))) {
             s.spawn(move || {
                 let run = |limits| {
                     let case = SimCase {
                         secs: 1,
                         limits,
-                        ..case
+                        repair_timing: [timing; 2],
+                        ..*case
                     };
                     simulate(&case, 7)
                 };
                 let (with, without) = (run(SessionLimits::default()), run(no_limits()));
                 println!(
-                    "{name}: {} of {} late, {} without limits",
+                    "{name}, {timing:?}: {} of {} late, {} without limits",
                     with.frames_bad, with.frames_total, without.frames_bad
                 );
-                assert_eq!(with, without, "{name}");
+                assert_eq!(with, without, "{name}, {timing:?}");
             });
         }
     });
+}
+
+/// Packets that overtake each other by up to 20 ms: most of a frame still
+/// comes in behind its first repairs. Waiting for its end then costs more
+/// frames than it saves (107 late of 576, and 85 with `Spread`).
+#[test]
+fn frame_end_makes_no_more_frames_late_where_packets_overtake_each_other_widely() {
+    let late = |timing| {
+        let case = SimCase {
+            pace: Pace::MeshVideo,
+            mode: DeliveryMode::Immediate,
+            jitter_us: 20_000,
+            secs: 1,
+            repair_timing: [timing; 2],
+            ..SimCase::new(30, 60, 25.0, 200.0)
+        };
+        let next = std::sync::atomic::AtomicU64::new(100);
+        std::thread::scope(|s| {
+            let runs: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut late = 0;
+                        loop {
+                            let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if seed >= 124 {
+                                return late;
+                            }
+                            late += simulate(&case, seed).frames_bad;
+                        }
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).sum::<u64>()
+        })
+    };
+    let (spread, frame_end) = (late(RepairTiming::Spread), late(RepairTiming::FrameEnd));
+    println!("late: {spread} with Spread, {frame_end} with FrameEnd");
+    assert!(frame_end <= spread, "{frame_end} > {spread}");
 }
