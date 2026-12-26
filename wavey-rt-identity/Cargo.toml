@@ -34,6 +34,8 @@ test-support = { path = "../third_party/session-crypto/test-support" }
 opt-level = 2
 [profile.dev.package.aes-gcm-simd]
 opt-level = 3
+[profile.dev.package.blake3-simd]
+opt-level = 3
 [profile.dev.package.keccak-simd]
 opt-level = 3
 [profile.dev.package.ml-dsa-simd]

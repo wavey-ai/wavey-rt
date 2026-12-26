@@ -32,17 +32,6 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use wavey_rt_core::crypto::{aead_kernel, SessionCrypto};
 
-const KERNELS: &[&str] = &[
-    "vaes-vpclmulqdq-avx512",
-    "vaes-vpclmulqdq-avx2",
-    "vaes-avx2",
-    "aesni-avx",
-    "aesni",
-    "neon-aes",
-    "neon-aes-eor3",
-    "portable",
-];
-
 thread_local! {
     /// The largest block allocated by this thread since it was last reset.
     static LARGEST: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
@@ -133,7 +122,7 @@ fn nothing_of_a_key_is_left_on_the_stack() {
         return;
     }
     let (mut looked_at, mut failed) = (Vec::new(), Vec::new());
-    for name in KERNELS {
+    for name in aes_gcm_simd::Kernel::all().map(|k| k.name()) {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -151,10 +140,10 @@ fn nothing_of_a_key_is_left_on_the_stack() {
             text[from..].split("\ntest result").next().unwrap().trim()
         );
         if !text.contains("not on this CPU") {
-            looked_at.push(*name);
+            looked_at.push(name);
         }
         if !out.status.success() {
-            failed.push(*name);
+            failed.push(name);
         }
     }
     assert!(failed.is_empty(), "left something on the stack: {failed:?}");

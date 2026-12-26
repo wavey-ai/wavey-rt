@@ -1,8 +1,8 @@
 //! No branch and no address depends on the key or on the plaintext, says
-//! valgrind, for every kernel that it can run: `aesni`, `aesni-avx` and
-//! `portable` on x86-64 (valgrind 3.25 has no VAES, no VPCLMULQDQ on 256-bit
-//! vectors and no AVX-512, and tells the program so), `neon-aes` and `portable`
-//! on AArch64. Run it with `tools/memcheck.sh aes-gcm-simd`; in a normal build
+//! valgrind, for every kernel that it can run: `aesni`, `aesni-avx`, the four
+//! `bitsliced-*` and `portable` on x86-64 (valgrind 3.25 has no VAES, no
+//! VPCLMULQDQ on 256-bit vectors and no AVX-512, and tells the program so),
+//! `neon-aes` and `portable` on AArch64. Run it with `tools/memcheck.sh aes-gcm-simd`; in a normal build
 //! there is nothing here.
 //!
 //! The answer of `open`, whether the tag matched, is made public on purpose
@@ -71,4 +71,14 @@ fn nothing_depends_on_the_key_or_the_plaintext() {
     }
     println!("looked at {ran:?}");
     assert!(ran.contains(&"portable"));
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        if has!("ssse3") {
+            assert!(ran.contains(&"bitsliced-ssse3"));
+        }
+        if has!("avx2") && has!("pclmulqdq") {
+            assert!(ran.contains(&"bitsliced-avx2-pclmulqdq"));
+        }
+    }
 }

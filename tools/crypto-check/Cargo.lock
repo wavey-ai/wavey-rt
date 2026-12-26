@@ -104,6 +104,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3-simd"
+version = "0.0.0"
+dependencies = [
+ "secret-bytes",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -254,6 +261,7 @@ dependencies = [
  "aes-gcm",
  "aes-gcm-simd",
  "blake3",
+ "blake3-simd",
  "fips203",
  "fips204",
  "fips205",
@@ -1131,6 +1139,7 @@ name = "wavey-rt-core"
 version = "0.1.1"
 dependencies = [
  "aes-gcm-simd",
+ "blake3-simd",
  "gf256-simd",
  "ml-kem-simd",
  "secret-bytes",

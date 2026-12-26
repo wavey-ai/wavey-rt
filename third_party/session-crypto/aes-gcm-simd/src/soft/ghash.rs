@@ -56,6 +56,8 @@
     not(target_pointer_width = "64")
 ))]
 pub(crate) use narrow::{group, Powers};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use narrow::{halves, reduce_sums, Lanes, Sums};
 #[cfg(not(any(
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
@@ -73,7 +75,7 @@ pub(crate) use wide::{group, Powers};
 /// `Q` (from `y^128`) and the parts of `Q * (y^127 + y^126 + y^121)` above
 /// `y^128`: `Q >> 1`, `Q >> 2` and `Q >> 7`.
 #[inline(always)]
-fn reduce(hi: u128, lo: u128) -> u128 {
+pub(crate) fn reduce(hi: u128, lo: u128) -> u128 {
     let q = lo ^ (lo << 121) ^ (lo << 126) ^ (lo << 127);
     hi ^ q ^ (q >> 1) ^ (q >> 2) ^ (q >> 7)
 }
@@ -81,15 +83,62 @@ fn reduce(hi: u128, lo: u128) -> u128 {
 /// `phi(H) * y mod P` from `phi(H)`, the entry of `H` itself: a shift, and the bit
 /// shifted out reduced by `P`'s lower terms, selected by a mask and not by a
 /// branch.
-fn first_entry(h: u128) -> u128 {
+pub(crate) fn first_entry(h: u128) -> u128 {
     let carry = 0u128.wrapping_sub(h >> 127);
     (h << 1) ^ (carry & ((0xC2 << 120) | 1))
+}
+
+/// The table entry of `H^2p` from that of `H^p`: the reduced square of `a`.
+///
+/// A square needs no product: in a polynomial over GF(2) the two mixed products of
+/// each pair of bits cancel out, and what is left is each bit at twice its
+/// position.
+#[inline(always)]
+pub(crate) fn square(a: u128) -> u128 {
+    reduce(bits_apart((a >> 64) as u64), bits_apart(a as u64))
+}
+
+/// The bits of `x` with a zero after each.
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+)))]
+#[inline(always)]
+fn bits_apart(x: u64) -> u128 {
+    let half = |x: u64| {
+        let x = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
+        let x = (x | x << 8) & 0x00FF_00FF_00FF_00FF;
+        let x = (x | x << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+        let x = (x | x << 2) & 0x3333_3333_3333_3333;
+        (x | x << 1) & 0x5555_5555_5555_5555
+    };
+    u128::from(half(x >> 32)) << 64 | u128::from(half(x & 0xFFFF_FFFF))
+}
+
+/// The same with the carry-less product of each byte with itself.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[inline(always)]
+fn bits_apart(x: u64) -> u128 {
+    use core::arch::aarch64::*;
+    let mut bytes = [0u8; 16];
+    // SAFETY: NEON is enabled for the whole build; the store is of the 16 bytes of
+    // `bytes`.
+    unsafe {
+        let x = vcreate_p8(x);
+        vst1q_u8(bytes.as_mut_ptr(), vreinterpretq_u8_p16(vmull_p8(x, x)));
+    }
+    u128::from_le_bytes(bytes)
 }
 
 /// The reduced sum of the products of the halves of 128-bit operands: of the low
 /// halves, of the high ones, and of the sums of the two (Karatsuba).
 #[inline(always)]
-fn reduce_halves(lo: u128, mid: u128, hi: u128) -> u128 {
+pub(crate) fn reduce_halves(lo: u128, mid: u128, hi: u128) -> u128 {
     let mid = mid ^ lo ^ hi;
     reduce(hi ^ (mid >> 64), lo ^ (mid << 64))
 }
@@ -100,7 +149,7 @@ fn reduce_halves(lo: u128, mid: u128, hi: u128) -> u128 {
     allow(dead_code, reason = "one of the two sizes is not used")
 )]
 mod wide {
-    use super::{first_entry, reduce_halves};
+    use super::{first_entry, reduce_halves, square};
 
     #[cfg(all(
         target_arch = "aarch64",
@@ -321,9 +370,14 @@ mod wide {
             powers[0] = Power::new(first_entry(h));
             for p in 2..=8 {
                 // The product of two entries is the entry of the summed exponent.
-                let mut sums = Sums::<Native>::new();
-                sums.add(powers[p / 2 - 1].value(), &powers[p - p / 2 - 1]);
-                powers[p - 1] = Power::new(sums.reduce());
+                let half = powers[p / 2 - 1].value();
+                powers[p - 1] = Power::new(if p % 2 == 0 {
+                    square(half)
+                } else {
+                    let mut sums = Sums::<Native>::new();
+                    sums.add(half, &powers[p - p / 2 - 1]);
+                    sums.reduce()
+                });
             }
         }
     }
@@ -371,7 +425,7 @@ mod wide {
     allow(dead_code, reason = "one of the two sizes is not used")
 )]
 mod narrow {
-    use super::{first_entry, reduce_halves};
+    use super::{first_entry, reduce_halves, square};
     use core::ops::{BitAnd, BitOr, BitXor};
 
     #[cfg(not(all(
@@ -385,11 +439,12 @@ mod narrow {
     ))]
     use sse2::V as Native;
 
-    /// Two lanes of 64 bits.
-    pub(super) trait Lanes:
+    /// Lanes of 64 bits: two, or four with 256-bit vectors.
+    pub(crate) trait Lanes:
         Copy + BitXor<Output = Self> + BitAnd<Output = Self> + BitOr<Output = Self>
     {
-        fn new(a: u64, b: u64) -> Self;
+        /// `a` in every lane.
+        fn splat(a: u64) -> Self;
         /// The product of the low 32 bits of each lane.
         fn mul(self, other: Self) -> Self;
         /// Each lane shifted by 32 bits.
@@ -397,6 +452,13 @@ mod narrow {
         fn down(self) -> Self;
         /// XOR of the lanes.
         fn fold(self) -> u64;
+    }
+
+    /// Two lanes of 64 bits.
+    pub(crate) trait Pair: Lanes {
+        fn new(a: u64, b: u64) -> Self;
+        /// The two lanes.
+        fn lanes(self) -> [u64; 2];
         /// Two blocks as `phi`: the low halves, and the high ones.
         fn load(a: &[u8; 16], b: &[u8; 16]) -> [Self; 2];
     }
@@ -432,8 +494,8 @@ mod narrow {
 
     impl Lanes for Scalar {
         #[inline(always)]
-        fn new(a: u64, b: u64) -> Self {
-            Scalar([a, b])
+        fn splat(a: u64) -> Self {
+            Scalar([a, a])
         }
         #[inline(always)]
         fn mul(self, o: Self) -> Self {
@@ -452,6 +514,17 @@ mod narrow {
         fn fold(self) -> u64 {
             self.0[0] ^ self.0[1]
         }
+    }
+
+    impl Pair for Scalar {
+        #[inline(always)]
+        fn new(a: u64, b: u64) -> Self {
+            Scalar([a, b])
+        }
+        #[inline(always)]
+        fn lanes(self) -> [u64; 2] {
+            self.0
+        }
         #[inline(always)]
         fn load(a: &[u8; 16], b: &[u8; 16]) -> [Self; 2] {
             let [a, b] = [a, b].map(|x| u128::from_be_bytes(*x));
@@ -467,7 +540,7 @@ mod narrow {
         target_feature = "sse2"
     ))]
     mod sse2 {
-        use super::Lanes;
+        use super::{Lanes, Pair};
         #[cfg(target_arch = "x86")]
         use core::arch::x86::*;
         #[cfg(target_arch = "x86_64")]
@@ -507,9 +580,9 @@ mod narrow {
 
         impl Lanes for V {
             #[inline(always)]
-            fn new(a: u64, b: u64) -> Self {
+            fn splat(a: u64) -> Self {
                 // SAFETY: as above.
-                unsafe { V(_mm_set_epi64x(b as i64, a as i64)) }
+                unsafe { V(_mm_set1_epi64x(a as i64)) }
             }
             #[inline(always)]
             fn mul(self, o: Self) -> Self {
@@ -534,6 +607,21 @@ mod narrow {
                     let v = _mm_xor_si128(self.0, _mm_unpackhi_epi64(self.0, self.0));
                     _mm_storel_epi64((&raw mut x).cast(), v);
                 }
+                x
+            }
+        }
+
+        impl Pair for V {
+            #[inline(always)]
+            fn new(a: u64, b: u64) -> Self {
+                // SAFETY: as above.
+                unsafe { V(_mm_set_epi64x(b as i64, a as i64)) }
+            }
+            #[inline(always)]
+            fn lanes(self) -> [u64; 2] {
+                let mut x = [0u64; 2];
+                // SAFETY: as above; the store is of the 16 bytes of `x`.
+                unsafe { _mm_storeu_si128(x.as_mut_ptr().cast(), self.0) };
                 x
             }
             #[inline(always)]
@@ -561,7 +649,7 @@ mod narrow {
     /// The classes of `x`.
     #[inline(always)]
     fn classes<V: Lanes>(x: V) -> [V; 4] {
-        let class = |c| x & V::new(CLASS << c, CLASS << c);
+        let class = |c| x & V::splat(CLASS << c);
         [class(0), class(1), class(2), class(3)]
     }
 
@@ -572,17 +660,17 @@ mod narrow {
     /// A sum of *whole* products still has the right bits in the positions of its
     /// class: they are added with XOR, without a carry.
     #[derive(Clone, Copy)]
-    struct Sums<V>([[V; 4]; 3]);
+    pub(crate) struct Sums<V>([[V; 4]; 3]);
 
     impl<V: Lanes> Sums<V> {
         #[inline(always)]
-        fn new() -> Self {
-            Sums([[V::new(0, 0); 4]; 3])
+        pub(crate) fn new() -> Self {
+            Sums([[V::splat(0); 4]; 3])
         }
 
         /// Adds `x * y` in each lane.
         #[inline(always)]
-        fn add(&mut self, x: V, y: V) {
+        pub(crate) fn add(&mut self, x: V, y: V) {
             // (Not with `map`, of which the compiler makes calls on ARMv7.)
             let (x0, y0, sums) = (classes(x), classes(y), &mut self.0);
             let down = |v: &[V; 4]| [v[0].down(), v[1].down(), v[2].down(), v[3].down()];
@@ -594,19 +682,44 @@ mod narrow {
             add_products(&mut sums[2], &both(&x0, &x1), &both(&y0, &y1));
         }
 
-        /// The sum of the two lanes.
+        /// The sum of the lanes.
         #[inline(always)]
-        fn total(&self) -> u128 {
-            let (mut lo, mut hi) = (V::new(0, 0), V::new(0, 0));
-            let [low, high, both] = &self.0;
-            for (c, ((&low, &high), &both)) in low.iter().zip(high).zip(both).enumerate() {
-                let mid = both ^ low ^ high;
-                // A shift by 32 bits moves each class to itself.
-                let mask = V::new(CLASS << c, CLASS << c);
-                lo = lo | ((low ^ mid.up()) & mask);
-                hi = hi | ((high ^ mid.down()) & mask);
-            }
+        pub(crate) fn total(&self) -> u128 {
+            let (lo, hi) = self.halves();
             u128::from(hi.fold()) << 64 | u128::from(lo.fold())
+        }
+
+        /// The low and the high halves of the products in each lane.
+        #[inline(always)]
+        pub(crate) fn halves(&self) -> (V, V) {
+            // Written out: with full LTO for a processor with AVX-512 the compiler kept a
+            // loop here, and the sums in memory, in pieces of 64 bytes across two lines.
+            let [(lo0, hi0), (lo1, hi1)] = [self.class::<0>(), self.class::<1>()];
+            let [(lo2, hi2), (lo3, hi3)] = [self.class::<2>(), self.class::<3>()];
+            (lo0 | lo1 | lo2 | lo3, hi0 | hi1 | hi2 | hi3)
+        }
+
+        /// The bits of class `C` of [`Sums::halves`].
+        #[inline(always)]
+        fn class<const C: usize>(&self) -> (V, V) {
+            let [low, high, both] = [self.0[0][C], self.0[1][C], self.0[2][C]];
+            let mid = both ^ low ^ high;
+            // A shift by 32 bits moves each class to itself.
+            let mask = V::splat(CLASS << C);
+            ((low ^ mid.up()) & mask, (high ^ mid.down()) & mask)
+        }
+    }
+
+    impl<V: Pair> Sums<V> {
+        /// The product in each of the two lanes, by itself.
+        #[inline(always)]
+        fn totals(&self) -> [u128; 2] {
+            let (lo, hi) = self.halves();
+            let ([lo0, lo1], [hi0, hi1]) = (lo.lanes(), hi.lanes());
+            [
+                u128::from(hi0) << 64 | u128::from(lo0),
+                u128::from(hi1) << 64 | u128::from(lo1),
+            ]
         }
     }
 
@@ -625,7 +738,7 @@ mod narrow {
     /// sit in the same order in memory.
     #[derive(Clone, Copy)]
     #[repr(C)]
-    pub(crate) struct Powers([[u64; 8]; 3]);
+    pub(crate) struct Powers(pub(crate) [[u64; 8]; 3]);
 
     // SAFETY: numbers, of which all zeroes are a value, and which own nothing.
     unsafe impl secret_bytes::Plain for Powers {}
@@ -633,25 +746,64 @@ mod narrow {
     impl Powers {
         /// Fills the table from `h = phi(AES_K(0))`.
         pub(crate) fn fill(&mut self, h: u128) {
-            self.set(1, first_entry(h));
-            for p in 2..=8 {
-                // The product of two entries is the entry of the summed exponent.
-                let ([a, b], halves) = ([8 - p / 2, 8 - (p - p / 2)], &self.0);
-                let mut sums = [Sums::<Native>::new(); 3];
-                for (sums, half) in sums.iter_mut().zip(halves) {
-                    sums.add(Lanes::new(half[a], 0), Lanes::new(half[b], 0));
-                }
-                let (lo, hi, mid) = (sums[0].total(), sums[1].total(), sums[2].total());
-                self.set(p, reduce_halves(lo, mid, hi));
+            // The product of two entries is the entry of the summed exponent. Four
+            // of the powers are squares; the other three are made of nine products
+            // of 64 bits, two at a time, one in each lane.
+            let one = first_entry(h);
+            let two = square(one);
+            let four = square(two);
+            let product = |x: [u64; 2], y: [u64; 2]| {
+                let mut sums = Sums::<Native>::new();
+                sums.add(Pair::new(x[0], x[1]), Pair::new(y[0], y[1]));
+                sums.totals()
+            };
+            let (h1, h2, h4) = (halves(one), halves(two), halves(four));
+            // `H^3 = H * H^2` and `H^5 = H * H^4`.
+            let lo = product([h1[0]; 2], [h2[0], h4[0]]);
+            let hi = product([h1[1]; 2], [h2[1], h4[1]]);
+            let mid = product([h1[2]; 2], [h2[2], h4[2]]);
+            let three = reduce_halves(lo[0], mid[0], hi[0]);
+            let five = reduce_halves(lo[1], mid[1], hi[1]);
+            // `H^7 = H^3 * H^4`.
+            let h3 = halves(three);
+            let [lo, hi] = product([h3[0], h3[1]], [h4[0], h4[1]]);
+            let [mid, _] = product([h3[2], 0], [h4[2], 0]);
+            let seven = reduce_halves(lo, mid, hi);
+            self.set_all([
+                one,
+                two,
+                three,
+                four,
+                five,
+                square(three),
+                seven,
+                square(four),
+            ]);
+        }
+
+        /// Writes the entries of `H^1` to `H^8`.
+        #[inline(always)]
+        pub(crate) fn set_all(&mut self, entries: [u128; 8]) {
+            for (i, x) in entries.into_iter().enumerate() {
+                self.set(i + 1, x);
             }
         }
 
+        /// Writes the entry of `H^p`, `x = phi(H^p) * y`.
+        #[inline(always)]
         fn set(&mut self, p: usize, x: u128) {
-            let (hi, lo) = ((x >> 64) as u64, x as u64);
-            for (halves, x) in self.0.iter_mut().zip([lo, hi, lo ^ hi]) {
+            for (halves, x) in self.0.iter_mut().zip(halves(x)) {
                 halves[8 - p] = x;
             }
         }
+    }
+
+    /// The low half of `x`, the high one, and their sum: the operands of
+    /// Karatsuba's three products.
+    #[inline(always)]
+    pub(crate) fn halves(x: u128) -> [u64; 3] {
+        let (hi, lo) = ((x >> 64) as u64, x as u64);
+        [lo, hi, lo ^ hi]
     }
 
     /// Absorbs the first `count` blocks, `1 <= count <= 8`, into the GHASH state
@@ -662,7 +814,7 @@ mod narrow {
     }
 
     #[inline(always)]
-    pub(super) fn group_with<V: Lanes>(
+    pub(super) fn group_with<V: Pair>(
         powers: &Powers,
         y: u128,
         blocks: &[[u8; 16]; 8],
@@ -689,6 +841,13 @@ mod narrow {
             add_pair(&mut sums, lo, hi, powers, 8 - count + i);
             i += 2;
         }
+        reduce_sums(&sums)
+    }
+
+    /// The reduced product of the three sums of Karatsuba's: of the low halves,
+    /// of the high ones and of their sums.
+    #[inline(always)]
+    pub(crate) fn reduce_sums<V: Lanes>(sums: &[Sums<V>; 3]) -> u128 {
         let (lo, hi, mid) = (sums[0].total(), sums[1].total(), sums[2].total());
         reduce_halves(lo, mid, hi)
     }
@@ -696,14 +855,14 @@ mod narrow {
     /// Adds the products of two blocks, given as the low halves and the high ones,
     /// with entries `at` and `at + 1` of the table.
     #[inline(always)]
-    fn add_pair<V: Lanes>(sums: &mut [Sums<V>; 3], lo: V, hi: V, powers: &Powers, at: usize) {
+    fn add_pair<V: Pair>(sums: &mut [Sums<V>; 3], lo: V, hi: V, powers: &Powers, at: usize) {
         for ((sums, x), h) in sums.iter_mut().zip([lo, hi, lo ^ hi]).zip(&powers.0) {
             sums.add(x, V::new(h[at], h[at + 1]));
         }
     }
 
     #[cfg(test)]
-    pub(super) fn products<V: Lanes>(x: [u64; 2], y: [u64; 2]) -> u128 {
+    pub(super) fn products<V: Pair>(x: [u64; 2], y: [u64; 2]) -> u128 {
         let mut sums = Sums::<V>::new();
         sums.add(V::new(x[0], x[1]), V::new(y[0], y[1]));
         sums.total()
@@ -766,6 +925,20 @@ mod tests {
         }
         for _ in 0..if cfg!(miri) { 20 } else { 100_000 } {
             check(next(), next());
+        }
+    }
+
+    /// A square is the product of a number with itself, for every bit and for sums.
+    #[test]
+    fn squares_are_products() {
+        let mut next = random();
+        for n in 0..if cfg!(miri) { 20 } else { 10_000 } {
+            let mut number = || u128::from(next()) << 64 | u128::from(next());
+            let x = if n < 128 { 1 << n } else { number() };
+            let [lo, hi] = [x as u64, (x >> 64) as u64];
+            assert_eq!(bits_apart(lo), slow(lo, lo), "{lo:x}");
+            let product = reduce_halves(slow(lo, lo), slow(lo ^ hi, lo ^ hi), slow(hi, hi));
+            assert_eq!(square(x), product, "{x:x}");
         }
     }
 

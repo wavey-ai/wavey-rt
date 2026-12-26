@@ -6,7 +6,7 @@
 #![cfg(secret_bytes_memcheck)]
 
 use secret_bytes::memcheck::{findings, is_secret, mark_secret};
-use x25519_simd::kernel::{shared_secret, Kernel};
+use x25519_simd::kernel::{self, shared_secret, Kernel};
 use x25519_simd::public_key;
 
 #[test]
@@ -17,6 +17,11 @@ fn public_key_is_constant_time() {
         let mut public = [0; 32];
         assert_eq!(findings(|| public_key(&secret, &mut public)), 0);
         assert!(!is_secret(&public), "it is marked public");
+        for kernel in Kernel::available() {
+            let found = findings(|| kernel::public_key(kernel, &secret, &mut public));
+            assert_eq!(found, 0, "{kernel:?}");
+            assert!(!is_secret(&public), "{kernel:?}");
+        }
     }
 }
 

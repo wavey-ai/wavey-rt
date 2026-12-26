@@ -95,7 +95,9 @@
 //! those, but the ones that are in their lists. It does **not** hold at
 //! `opt-level` 1, `"s"` or `"z"`, nor with `lto = "off"` and more than one codegen
 //! unit. (`lto = false` is something else: the units of one crate still get thin
-//! LTO.) And built for
+//! LTO. All this is about the kernels of this module; those without AES
+//! instructions overwrite the stack that they used, and pass the test there too:
+//! `soft/mod.rs`.) And built for
 //! `znver3`, which cannot run it, the AVX-512 open moves 64 bytes of the
 //! received ciphertext over the stack: no secret, but they can lie across two
 //! pages. About any other build only the test can tell. Run both scripts when
@@ -115,7 +117,7 @@
 use crate::kernel::{bit_lengths, Nonce};
 
 /// AES-256: 14 rounds, 15 round keys.
-const ROUND_KEYS: usize = 15;
+pub(super) const ROUND_KEYS: usize = 15;
 
 /// Powers of `H` in a key's table: one per block of the widest chunk.
 pub(super) const POWERS: usize = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
@@ -218,16 +220,40 @@ pub(super) unsafe trait Backend {
 
     /// FIPS 197 `SubWord`: the AES S-box on each byte of `w`.
     unsafe fn sub_word(w: u32) -> u32;
+    /// The fifteen round keys of `key` (FIPS 197 §5.2).
+    #[inline(always)]
+    unsafe fn round_keys(key: &[u8; 32], rk: &mut [[u8; 16]; ROUND_KEYS]) {
+        // SAFETY: the caller's contract.
+        unsafe { round_keys_by_words::<Self>(key, rk) }
+    }
     /// Writes the table entry of `H^p` from `x = phi(H^p) * y`.
     unsafe fn x_store_power(k: &mut KeyData, p: usize, x: Self::X);
     /// Reads it back.
     unsafe fn x_power(k: &KeyData, p: usize) -> Self::X;
+    /// Fills the table of powers from `one`, the entry of `H` itself.
+    #[inline(always)]
+    unsafe fn powers(k: &mut KeyData, one: Self::X) {
+        // SAFETY: the caller's contract.
+        unsafe { powers_one_by_one::<Self>(k, one) }
+    }
 
     // --- one block ----------------------------------------------------------
 
     unsafe fn x_zero() -> Self::X;
     /// Loads 16 bytes from `p` (any alignment).
     unsafe fn x_load(p: *const u8) -> Self::X;
+    /// The same for associated data, as a rule a header that the caller has only
+    /// just written. A processor passes a store that is still on its way to the
+    /// cache on to a load if that one store covers all that is loaded; if not, the
+    /// load waits, on Zen 5 long enough to cost a small packet as much again. So
+    /// x86 loads two times eight bytes: a header written in words of eight bytes, or
+    /// copied in larger pieces, does not make it wait. (Not measured on AArch64,
+    /// where `STP` writes 16 bytes with one store.)
+    #[inline(always)]
+    unsafe fn x_load_header(p: *const u8) -> Self::X {
+        // SAFETY: the caller's contract.
+        unsafe { Self::x_load(p) }
+    }
     /// Stores 16 bytes to `p` (any alignment).
     unsafe fn x_store(p: *mut u8, x: Self::X);
     unsafe fn x_xor(a: Self::X, b: Self::X) -> Self::X;
@@ -326,20 +352,22 @@ pub(super) unsafe trait Backend {
 // Key setup
 // ---------------------------------------------------------------------------
 
-/// Expands `key` into the round keys and the GHASH key powers, in place: the
-/// tables are only ever written where they stay. A `KeyData` returned by value
-/// would be copied from one stack frame to the next, and nothing wipes those
-/// copies.
+/// FIPS 197 §5.2 key expansion for Nk = 8, a word at a time with the backend's
+/// `SubWord`: what [`Backend::round_keys`] does unless the backend has a way of
+/// its own.
 ///
 /// # Safety
 ///
 /// The CPU must support backend `B` (see [`Backend`]).
 #[inline(always)]
-pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
-    // FIPS 197 §5.2 key expansion for Nk = 8, on little-endian words: the
-    // first byte of a word is its low byte, so RotWord is a right rotation
-    // and Rcon lands in the low byte. `w` holds the last eight words, which
-    // is as far back as the recurrence `w[i] = w[i - 8] ^ f(w[i - 1])` looks.
+pub(super) unsafe fn round_keys_by_words<B: Backend + ?Sized>(
+    key: &[u8; 32],
+    rk: &mut [[u8; 16]; ROUND_KEYS],
+) {
+    // On little-endian words: the first byte of a word is its low byte, so
+    // RotWord is a right rotation and Rcon lands in the low byte. `w` holds the last
+    // eight words, which is as far back as the recurrence
+    // `w[i] = w[i - 8] ^ f(w[i - 1])` looks.
     let mut w = [0u32; 8];
     // Fixed-size chunks: `chunks_exact` has a division by its chunk size in
     // the copy that the compiler keeps out of line (`tools/no_division.sh`).
@@ -351,8 +379,8 @@ pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
             *dst = word.to_le_bytes();
         }
     };
-    store(&mut k.rk[0], &w[..4]);
-    store(&mut k.rk[1], &w[4..]);
+    store(&mut rk[0], &w[..4]);
+    store(&mut rk[1], &w[4..]);
     let mut rcon = 1u32;
     for r in 2..ROUND_KEYS {
         // Round keys come from the two halves in turn; the word before the
@@ -373,9 +401,63 @@ pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
         if new == 0 {
             rcon <<= 1;
         }
-        store(&mut k.rk[r], &w[new..new + 4]);
+        store(&mut rk[r], &w[new..new + 4]);
     }
     secret_bytes::wipe(&mut w);
+}
+
+/// What [`Backend::powers`] does unless the backend has a way of its own.
+///
+/// The product of two entries, reduced, is the entry of the summed exponent:
+/// `(phi(H^a) * y) * (phi(H^b) * y) * y^-128 = phi(H^a) * phi(H^b) * y^-127 * y
+/// = phi(H^(a+b)) * y`. Each power is made from two of half its exponent, so the
+/// longest chain of dependent multiplications is log2(POWERS_USED).
+///
+/// # Safety
+///
+/// The CPU must support backend `B` (see [`Backend`]).
+#[inline(always)]
+unsafe fn powers_one_by_one<B: Backend + ?Sized>(k: &mut KeyData, one: B::X) {
+    // SAFETY: the caller guarantees the backend's CPU features; every power read
+    // (`p / 2` and `p - p / 2`, both in `1..p` and at most 8) has been written
+    // before.
+    unsafe {
+        B::x_store_power(k, 1, one);
+        for p in 2..=B::POWERS_USED {
+            let mut acc = [B::x_zero(); 3];
+            B::x_mul_acc(&mut acc, B::x_power(k, p / 2), k, p - p / 2);
+            B::x_store_power(k, p, B::x_reduce(&acc));
+        }
+    }
+}
+
+/// Expands `key` into the round keys and the GHASH key powers, in place: the
+/// tables are only ever written where they stay. A `KeyData` returned by value
+/// would be copied from one stack frame to the next, and nothing wipes those
+/// copies.
+///
+/// # Safety
+///
+/// The CPU must support backend `B` (see [`Backend`]).
+#[inline(always)]
+pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
+    // SAFETY: forwarded contract.
+    unsafe {
+        let one = keys_and_first_power::<B>(k, key);
+        B::powers(k, one);
+    }
+}
+
+/// The first part of [`key_setup`]: writes the round keys, and returns the table's
+/// entry of `H` itself, `phi(H) * y`.
+///
+/// # Safety
+///
+/// The CPU must support backend `B` (see [`Backend`]).
+#[inline(always)]
+pub(super) unsafe fn keys_and_first_power<B: Backend>(k: &mut KeyData, key: &[u8; 32]) -> B::X {
+    // SAFETY: the caller guarantees the backend's CPU features.
+    unsafe { B::round_keys(key, &mut k.rk) };
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         k.poly = [POLY, 0];
@@ -396,25 +478,8 @@ pub(super) unsafe fn key_setup<B: Backend>(k: &mut KeyData, key: &[u8; 32]) {
     hi ^= carry & POLY;
     lo ^= carry & 1;
 
-    // `phi(H) * y` is the table's first power. The product of two entries,
-    // reduced, is the entry of the summed exponent:
-    // `(phi(H^a) * y) * (phi(H^b) * y) * y^-128 = phi(H^a) * phi(H^b) * y^-127 * y
-    // = phi(H^(a+b)) * y`. Each power is made from two of half its exponent, so
-    // the longest chain of dependent multiplications is log2(POWERS_USED).
-    //
-    // SAFETY: the caller guarantees the backend's CPU features; every power
-    // read (`p / 2` and `p - p / 2`, both in `1..p` and at most 8) has been
-    // written before.
-    unsafe {
-        B::x_store_power(k, 1, B::x_from_limbs(hi, lo));
-        for p in 2..=B::POWERS_USED {
-            let mut acc = [B::x_zero(); 3];
-            B::x_mul_acc(&mut acc, B::x_power(k, p / 2), k, p - p / 2);
-            B::x_store_power(k, p, B::x_reduce(&acc));
-        }
-    }
-    secret_bytes::wipe(&mut hi);
-    secret_bytes::wipe(&mut lo);
+    // SAFETY: as above.
+    unsafe { B::x_from_limbs(hi, lo) }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,8 +556,9 @@ unsafe fn store_partial<B: Backend>(p: *mut u8, x: B::X, n: usize) {
     }
 }
 
-/// One GHASH group: the `rem` bytes at `p` as `t` blocks, `1 <= t <= 8`, the
-/// last zero-padded if it is partial. Any bytes after `16 * t` are ignored.
+/// One GHASH group of associated data: the `rem` bytes at `p` as `t` blocks,
+/// `1 <= t <= 8`, the last zero-padded if it is partial. Any bytes after `16 * t`
+/// are ignored.
 ///
 /// # Safety
 ///
@@ -515,7 +581,7 @@ unsafe fn ghash_group<B: Backend>(
         for i in 0..t {
             let left = rem - 16 * i;
             let block = if left >= 16 {
-                B::x_load(p.add(16 * i))
+                B::x_load_header(p.add(16 * i))
             } else {
                 load_partial::<B>(p.add(16 * i), left)
             };

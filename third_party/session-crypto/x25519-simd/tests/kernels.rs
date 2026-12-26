@@ -1,7 +1,8 @@
-//! The ladders agree with each other, and the public key with X25519(k, 9), for
-//! random and for special inputs; and the interface does what it says.
+//! The ladders agree with each other, and the public key of every kernel with
+//! X25519(k, 9), for random and for special inputs; and the interface does what it
+//! says.
 
-use x25519_simd::kernel::{shared_secret, Kernel};
+use x25519_simd::kernel::{self, shared_secret, Kernel};
 use x25519_simd::{public_key, AllZero, SecretKey};
 
 /// splitmix64
@@ -33,6 +34,19 @@ fn agreed(k: &[u8; 32], u: &[u8; 32]) -> ([u8; 32], Result<(), AllZero>) {
         }
     }
     first.unwrap()
+}
+
+/// What every kernel gives for the public key, which must be the same; and what
+/// `public_key` gives is that too.
+fn public(k: &[u8; 32]) -> [u8; 32] {
+    let mut first = [0x55; 32];
+    public_key(k, &mut first);
+    for kernel in Kernel::available() {
+        let mut out = [0x55; 32];
+        kernel::public_key(kernel, k, &mut out);
+        assert_eq!(out, first, "{kernel:?}, k {k:02x?}");
+    }
+    first
 }
 
 /// u-coordinates where something may go wrong: 0, 1, -1, p - 1, p, p + 1, 2^255 - 1
@@ -95,15 +109,37 @@ fn ladders_agree_and_the_public_key_is_x25519_of_9() {
     nine[0] = 9;
     for i in 0..n {
         let (a, b) = (random(&mut state), random(&mut state));
-        let (mut public_a, mut public_b) = ([0; 32], [0; 32]);
-        public_key(&a, &mut public_a);
-        public_key(&b, &mut public_b);
+        let (public_a, public_b) = (public(&a), public(&b));
         assert_eq!(agreed(&a, &nine), (public_a, Ok(())), "{i}");
         // Both sides get the same.
         let (ab, ba) = (agreed(&a, &public_b), agreed(&b, &public_a));
         assert_eq!(ab, ba, "{i}");
         // A random u, on the curve or on its twist.
         let _ = agreed(&a, &random(&mut state));
+    }
+}
+
+/// Secret keys whose digits are all the same, all at their limits, or mostly zero:
+/// with every kernel the public key is X25519(k, 9).
+#[test]
+fn public_keys_of_special_secrets() {
+    let mut nine = [0; 32];
+    nine[0] = 9;
+    let mut all: Vec<[u8; 32]> = [0x00, 0x08, 0x77, 0x80, 0x88, 0xf8, 0xff]
+        .map(|b| [b; 32])
+        .to_vec();
+    for i in 0..32 {
+        for b in [0x01, 0x10, 0x80, 0xff] {
+            let mut k = [0; 32];
+            k[i] = b;
+            all.push(k);
+            let mut k = [0xff; 32];
+            k[i] = !b;
+            all.push(k);
+        }
+    }
+    for k in all {
+        assert_eq!((public(&k), Ok(())), agreed(&k, &nine), "k {k:02x?}");
     }
 }
 

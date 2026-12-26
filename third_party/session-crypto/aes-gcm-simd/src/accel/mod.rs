@@ -39,6 +39,18 @@ pub(crate) use gcm::KeyData;
 #[cfg(target_arch = "x86")]
 const CLEANED: usize = 2048;
 
+/// How many bytes of the stack key setup may have used, which `setup` overwrites
+/// before it returns: what the deepest of these kernels needs with room to spare
+/// (`tests/residue.rs` finds what a deeper one leaves behind), more in builds
+/// with debug assertions. With the overwriting taken out, they went 664 bytes down at
+/// most in 23 release builds for x86-64 and AArch64 (`opt-level` "z" without LTO, with
+/// Rust 1.92). It costs as much as a `memset` of this size, once per key.
+const SETUP_STACK: usize = if cfg!(debug_assertions) {
+    16 * 1024
+} else {
+    1024
+};
+
 /// Defines the `#[target_feature]` entry points of one kernel, into which the
 /// generic code of `gcm.rs` is inlined and compiled with those features, and its
 /// entry for the table of kernels. The features that are enabled and those that
@@ -59,6 +71,7 @@ macro_rules! kernel {
                 supported: || $(has!($feature))&&+ $(&& has!($extra))*,
                 ops: Ops {
                     setup,
+                    used: size_of::<KeyData>(),
                     #[cfg(not(target_arch = "x86"))]
                     seal,
                     #[cfg(target_arch = "x86")]
@@ -72,12 +85,24 @@ macro_rules! kernel {
                 },
             };
 
+            /// `setup_here`, and nothing of it left on the stack.
+            ///
+            /// # Safety
+            ///
+            /// As `setup_here`.
+            unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
+                secret_bytes::with_clean_stack::<{ crate::accel::SETUP_STACK }, _>(|| {
+                    // SAFETY: the caller's contract.
+                    unsafe { setup_here(store, key) }
+                });
+            }
+
             /// # Safety
             ///
             /// The CPU must support this kernel's features; `store` is valid for
             /// writes of a whole `Store` and holds zeroes.
             $(#[target_feature(enable = $feature)])+
-            unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
+            unsafe fn setup_here(store: *mut Store, key: &[u8; 32]) {
                 // SAFETY: `store` has room for the union's largest field, is
                 // aligned for all of them and is the caller's alone; all zeroes
                 // is a valid `KeyData`. The features are enabled here and present

@@ -50,8 +50,10 @@ pub(crate) mod spec {
 /// is loaded, stored and masked in one of several ways by its length, so the
 /// last blocks of the payloads (and of the AAD) are 1, 2, 3, 4 to 7 and 8 to 15
 /// bytes long as well as whole. The 512-bit kernel divides a message in its own
-/// way, by 64 bytes. The test suite checks the list for all of that.
-pub(crate) const CASES: [(usize, usize); 24] = [
+/// way, by 64 bytes. The kernels without AES instructions encrypt 8 or 16 blocks at
+/// a time and hash up to 8: the last batch and the last group are of every size that
+/// they can have. The test suite checks the list for all of that.
+pub(crate) const CASES: [(usize, usize); 26] = [
     (0, 24),
     (1, 0),
     (2, 3),
@@ -76,6 +78,8 @@ pub(crate) const CASES: [(usize, usize); 24] = [
     (636, 515),
     (1316, 24),
     (1448, 24),
+    (96, 24),
+    (112, 24),
 ];
 const MAX_LEN: usize = 1448;
 const MAX_AAD: usize = 515;
@@ -137,11 +141,12 @@ impl Checksum {
     }
 }
 
-/// [`Checksum`] of every ciphertext and tag of [`CASES`]: the AES-256 value of
-/// the crate 24ecc18, which checked it against RustCrypto `aes-gcm`. The test
-/// suite here checks it against a plain implementation of the standards
-/// (`tests/support/reference.rs`), which shares no code with any kernel.
-pub(crate) const CHECKSUM: u64 = 0xc754_1418_ba65_e037;
+/// [`Checksum`] of every ciphertext and tag of [`CASES`], as the plain
+/// implementation of the standards in `tests/support/reference.rs` computes them,
+/// which shares no code with any kernel; the test suite compares the two. (Before the
+/// last two cases it is 0xc754_1418_ba65_e037, the AES-256 value of the crate 24ecc18,
+/// which was also checked against RustCrypto `aes-gcm`.)
+pub(crate) const CHECKSUM: u64 = 0x560b_635d_09ed_75b8;
 
 /// Seals the cases, opens each result again and checks that forgeries are
 /// refused with the output taken back. Returns the checksum, or `None` if any

@@ -40,12 +40,16 @@ use crate::permutation::{PI, RHO, ROUND_CONSTANTS};
 /// lane `V`:
 ///
 /// * `xor5(a, b, c, d, e)`, the parity of a column, and `theta(c, d)`, which is
-///   `c ^ d.rotate_left(1)`: theta, 3.2.1;
+///   `c ^ d.rotate_left(1)`, or `rol1(d)`, which is `d.rotate_left(1)`, and
+///   `xor`: theta, 3.2.1;
 /// * `xor_rol::<R, L>(a, d)`, which is `(a ^ d).rotate_left(R)` with `L` equal to
 ///   `(64 - R) % 64`: the end of theta and rho, 3.2.2, with pi, 3.2.3, in which
 ///   lane is taken;
 /// * `chi(a, b, c)`, which is `a ^ (!b & c)`: chi, 3.2.4;
 /// * `xor(a, b)`: iota, 3.2.5.
+///
+/// Where the kernel's `REORDERED` says so, the parities are rotated first, and
+/// iota comes after the last plane of chi, not the first.
 ///
 /// The rotations and which lane goes where come from [`RHO`] and [`PI`], which
 /// are computed from the standard's definitions.
@@ -60,20 +64,36 @@ macro_rules! round {
             xor5(a[3], a[8], a[13], a[18], a[23]),
             xor5(a[4], a[9], a[14], a[19], a[24]),
         ];
-        let d = [
-            theta(c[4], c[1]),
-            theta(c[0], c[2]),
-            theta(c[1], c[3]),
-            theta(c[2], c[4]),
-            theta(c[3], c[0]),
-        ];
+        let d = if REORDERED {
+            let r = [rol1(c[0]), rol1(c[1]), rol1(c[2]), rol1(c[3]), rol1(c[4])];
+            [
+                xor(c[4], r[1]),
+                xor(c[0], r[2]),
+                xor(c[1], r[3]),
+                xor(c[2], r[4]),
+                xor(c[3], r[0]),
+            ]
+        } else {
+            [
+                theta(c[4], c[1]),
+                theta(c[0], c[2]),
+                theta(c[1], c[3]),
+                theta(c[2], c[4]),
+                theta(c[3], c[0]),
+            ]
+        };
         let e = &mut $e;
         plane!(a, d, e, 0, 1, 2, 3, 4);
-        e[0] = xor(e[0], $rc);
+        if !REORDERED {
+            e[0] = xor(e[0], $rc);
+        }
         plane!(a, d, e, 5, 6, 7, 8, 9);
         plane!(a, d, e, 10, 11, 12, 13, 14);
         plane!(a, d, e, 15, 16, 17, 18, 19);
         plane!(a, d, e, 20, 21, 22, 23, 24);
+        if REORDERED {
+            e[0] = xor(e[0], $rc);
+        }
     }};
 }
 
@@ -232,15 +252,37 @@ macro_rules! each_lane {
 
 /// A kernel's function: loads lanes `j..j + USED` of each word into a vector
 /// with `W` lanes, permutes, and writes them back.
+///
+/// `$forget`, if given, is [`forget_place`]: for a stride and a place that are
+/// known only when the kernel runs. Where they are constants, as for states stored
+/// by themselves, the compiler does well without.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! kernel {
-    ($w:literal, $splat:expr, $flat:ident, $stride:ident, $j:ident) => {{
-        let mut a: [V; 25] = each_lane!(|i| cast(lanes::<$w, USED>($flat, $stride, i, $j)));
+    ($w:literal, $used:expr, $splat:expr, $flat:expr, $stride:expr, $j:expr $(, $forget:path)?) => {{
+        let (flat, stride, j): (&mut [u64], usize, usize) = ($flat, $stride, $j);
+        let mut a: [V; 25] = each_lane!(|i| cast(lanes::<$w, { $used }>(flat, stride, i, j)));
         rounds!(a, $splat);
-        let _: [(); 25] =
-            each_lane!(|i: usize| set_lanes::<$w, USED>($flat, $stride, i, $j, cast(a[i])));
+        $(let (flat, stride, j) = $forget((flat, stride, j));)?
+        let _: [(); 25] = each_lane!(|i: usize| {
+            // SAFETY: `lanes` took the same lanes before the rounds, from the same
+            // `flat`, `stride` and `j`: `forget_place` returns what it is given.
+            unsafe { set_lanes::<$w, { $used }>(flat, stride, i, j, cast(a[i])) }
+        });
         clear_registers();
     }};
+}
+
+/// Where the states are, as the compiler cannot see through: for after the rounds of
+/// a kernel that is given a stride and a place at run time.
+///
+/// Without it, the compiler works out where each of the 25 lanes goes back before
+/// the rounds, and keeps that through them, in registers that the lanes need, or
+/// on the stack, from where it is loaded in every round. So the scalar kernel took
+/// 1,081 cycles on Zen 5, against 898 with this and 865 for a state stored by
+/// itself; a vector of two 882 cycles against 775 and 767 (see the README).
+#[inline(always)]
+fn forget_place<T>(place: T) -> T {
+    core::hint::black_box(place)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -291,9 +333,21 @@ fn lanes<const W: usize, const USED: usize>(
     core::array::from_fn(|k| if k < USED { some[k] } else { 0 })
 }
 
-/// Writes lanes `j..j + USED` of word `i` back.
+/// Writes lanes `j..j + USED` of word `i` back, without checking again that they
+/// are in `flat`.
+///
+/// After the rounds of a kernel that does not know `stride` and `j` (see
+/// [`forget_place`]), those checks were two branches a lane, and groups of 3, 5, 7
+/// and 9 states took 3 to 5% more instructions on Zen 3 than before
+/// `forget_place`; without them, as many. On Zen 5 the kernel of four with AVX-512
+/// at a stride took 803 cycles against 824, that with AVX2 1,399 against 1,490.
+///
+/// # Safety
+///
+/// [`lanes`] has taken the same lanes of the same word, from the same `flat` at the
+/// same `stride`, and so checked that they are there.
 #[inline(always)]
-fn set_lanes<const W: usize, const USED: usize>(
+unsafe fn set_lanes<const W: usize, const USED: usize>(
     flat: &mut [u64],
     stride: usize,
     i: usize,
@@ -301,7 +355,9 @@ fn set_lanes<const W: usize, const USED: usize>(
     v: [u64; W],
 ) {
     let at = i * stride + j;
-    flat[at..at + USED].copy_from_slice(&v[..USED]);
+    // SAFETY: `lanes` computed the same range in the same way, and checked it, as
+    // the caller vouches.
+    unsafe { flat.get_unchecked_mut(at..at + USED) }.copy_from_slice(&v[..USED]);
 }
 
 /// A kernel: what it does to states `j..j + width` of `flat`, as above, or to
@@ -421,6 +477,88 @@ impl Kernel {
     }
 }
 
+impl Kernel {
+    /// Permutes as many states as the kernel is wide, stored by themselves, word
+    /// `i` of state `j` at `i * width + j`, as in a `State` of that many.
+    ///
+    /// The same as [`run`](Self::run) with all states of `width`, but compiled for
+    /// that, as [`run_one`](Self::run_one) is. On Zen 5 the kernel of four states
+    /// with AVX-512 took 768 cycles so against 803 through `run` (893 before
+    /// [`forget_place`]); that with AVX2 on Zen 3, the shared machine, 1,338 to
+    /// 1,364 against 1,438 to 1,462 (1,516 to 1,542), before `REORDERED`.
+    ///
+    /// # Safety
+    ///
+    /// As for `run`.
+    ///
+    /// # Panics
+    ///
+    /// If `flat` is not of `25 * self.width()` words.
+    #[inline(always)]
+    unsafe fn run_whole(self, flat: &mut [u64]) {
+        /// The words as an array of their number, or a panic.
+        fn words<const L: usize>(flat: &mut [u64]) -> &mut [u64; L] {
+            flat.try_into()
+                .expect("as many states as the kernel is wide")
+        }
+        // SAFETY: the caller vouches for the instructions.
+        #[allow(unused_unsafe)]
+        unsafe {
+            match self {
+                Self::Scalar => scalar::x1_one(words(flat)),
+                #[cfg(target_arch = "x86_64")]
+                Self::ScalarBmi => scalar::x1_bmi_one(words(flat)),
+                #[cfg(target_arch = "x86_64")]
+                Self::Avx2x4 => x86::avx2::x4_whole(words(flat)),
+                #[cfg(target_arch = "x86_64")]
+                Self::Avx512x8 => x86::avx512_x8::whole(words(flat)),
+                #[cfg(target_arch = "x86_64")]
+                Self::Avx512x4 => x86::avx512_x4::whole(words(flat)),
+                #[cfg(target_arch = "x86_64")]
+                Self::Avx512x2 => x86::avx512_x2::whole(words(flat)),
+                // Not measured on Arm, where there are 32 vector registers: as it
+                // was.
+                #[cfg(target_arch = "aarch64")]
+                Self::NeonSha3x2 => self.run(2, flat, 2, 0),
+            }
+        }
+    }
+
+    /// Permutes a state that is stored by itself, lane `i` at `[i]`, as in a
+    /// `State<1>`.
+    ///
+    /// The same as [`run`](Self::run) with one state of one, but compiled for
+    /// that, without a stride and a place to look up. The scalar kernel took 865
+    /// cycles so on Zen 5 against 898 through `run` (1,081 before
+    /// [`forget_place`]).
+    ///
+    /// # Safety
+    ///
+    /// As for `run`.
+    ///
+    /// # Panics
+    ///
+    /// If the kernel does not take a state by itself: only those that may be the
+    /// first of a [`Set`] do.
+    #[inline(always)]
+    unsafe fn run_one(self, state: &mut [u64; 25]) {
+        // SAFETY: the caller vouches for the instructions. (Where there is only
+        // the scalar kernel, nothing is unsafe.)
+        #[allow(unused_unsafe)]
+        unsafe {
+            match self {
+                Self::Scalar => scalar::x1_one(state),
+                #[cfg(target_arch = "x86_64")]
+                Self::ScalarBmi => scalar::x1_bmi_one(state),
+                #[cfg(target_arch = "x86_64")]
+                Self::Avx512x2 => x86::avx512_x2::permute_one(state),
+                #[allow(unreachable_patterns)]
+                _ => unreachable!("{self:?} for a state by itself"),
+            }
+        }
+    }
+}
+
 /// The kernels of a processor: which one takes the next states when there are
 /// `n` left, at `[n.min(8) - 1]`. A kernel wider than what is left gets lanes of
 /// zeroes besides.
@@ -478,6 +616,14 @@ impl Set {
         sets
     }
 
+    /// Permutes one state that is stored by itself, as in a `State<1>`.
+    #[inline]
+    fn permute_one(self, state: &mut [u64; 25]) {
+        // SAFETY: the kernel is in a set, as `run_one` asks, and the first of a
+        // set is one that takes a state by itself.
+        unsafe { self.0[0].run_one(state) };
+    }
+
     /// Every kernel in the set, once.
     #[cfg(test)]
     pub(crate) fn kernels(self) -> Vec<Kernel> {
@@ -495,8 +641,14 @@ impl Set {
             let left = stride - j;
             let kernel = self.0[left.min(8) - 1];
             let used = kernel.width().min(left);
-            // SAFETY: the kernel is in a set, as `run` asks.
-            unsafe { kernel.run(used, flat, stride, j) };
+            if kernel.width() == stride {
+                // SAFETY: the kernel is in a set, as `run_whole` asks, and there are
+                // as many states as it is wide.
+                unsafe { kernel.run_whole(flat) };
+            } else {
+                // SAFETY: the kernel is in a set, as `run` asks.
+                unsafe { kernel.run(used, flat, stride, j) };
+            }
             j += used;
         }
     }
@@ -507,6 +659,13 @@ impl Set {
 #[inline]
 pub(crate) fn permute(flat: &mut [u64], stride: usize) {
     Set::detected().permute(flat, stride);
+}
+
+/// Permutes one state, stored by itself, with the best kernel this processor has for
+/// one.
+#[inline]
+pub(crate) fn permute_one(state: &mut [u64; 25]) {
+    Set::detected().permute_one(state);
 }
 
 /// The same with the kernels of `set`.
@@ -529,6 +688,32 @@ pub(crate) fn run(kernel: Kernel, used: usize, flat: &mut [u64], stride: usize, 
 #[cfg(test)]
 pub(crate) fn fills(kernel: Kernel) -> core::ops::RangeInclusive<usize> {
     kernel.fills()
+}
+
+/// How many states `kernel` permutes at once.
+#[cfg(test)]
+pub(crate) fn width(kernel: Kernel) -> usize {
+    kernel.width()
+}
+
+/// Permutes a state stored by itself with `kernel`, which must be of a set from
+/// [`Set::available`] and take one state.
+#[cfg(test)]
+pub(crate) fn run_one(kernel: Kernel, state: &mut [u64; 25]) {
+    assert!(Set::available().iter().any(|s| s.0.contains(&kernel)));
+    assert!(kernel.fills().contains(&1));
+    // SAFETY: as just checked.
+    unsafe { kernel.run_one(state) };
+}
+
+/// Permutes as many states as `kernel` is wide, stored by themselves, with
+/// `kernel`, which must be of a set from [`Set::available`].
+#[cfg(test)]
+pub(crate) fn run_whole(kernel: Kernel, flat: &mut [u64]) {
+    assert!(Set::available().iter().any(|s| s.0.contains(&kernel)));
+    assert_eq!(flat.len(), 25 * kernel.width());
+    // SAFETY: as just checked.
+    unsafe { kernel.run_whole(flat) };
 }
 
 #[cfg(test)]
@@ -584,6 +769,24 @@ mod tests {
                 mark_secret(&mut flat[..]);
                 let found = findings(|| set.permute(&mut flat, n));
                 assert_eq!(found, 0, "{set:?}, {n}");
+                assert!(is_secret(&flat[..]));
+            }
+            for kernel in set.kernels() {
+                if kernel.fills().contains(&1) {
+                    let mut one = [7u64; 25];
+                    mark_secret(&mut one[..]);
+                    // SAFETY: the kernel is in a set that this processor has, and
+                    // takes one state.
+                    let found = findings(|| unsafe { kernel.run_one(&mut one) });
+                    assert_eq!(found, 0, "{kernel:?} by itself");
+                    assert!(is_secret(&one[..]));
+                }
+                let mut flat = vec![7u64; 25 * kernel.width()];
+                mark_secret(&mut flat[..]);
+                // SAFETY: the kernel is in a set that this processor has, and there
+                // are as many states as it is wide.
+                let found = findings(|| unsafe { kernel.run_whole(&mut flat) });
+                assert_eq!(found, 0, "{kernel:?} on states by themselves");
                 assert!(is_secret(&flat[..]));
             }
             println!("{set:?}: nothing found");

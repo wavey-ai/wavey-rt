@@ -7,7 +7,7 @@
 #
 # Left out are the tests that read the large vector files, which the copy does not have
 # (third_party/session-crypto.files): those of SHA-3, ML-KEM, ML-DSA and SLH-DSA. They run
-# in the repository session-crypto. AES-GCM and X25519 have all of theirs here.
+# in the repository session-crypto. AES-GCM, X25519 and BLAKE3 have all of theirs here.
 #
 # The target directory is CARGO_TARGET_DIR/session-crypto, or else target/session-crypto:
 # nothing is written into the copy.
@@ -17,7 +17,7 @@ root=${CARGO_TARGET_DIR:-$PWD/target}
 export CARGO_TARGET_DIR="$root/session-crypto"
 cd third_party/session-crypto
 cargo test --release --locked --no-fail-fast \
-    -p secret-bytes -p test-support -p x25519-simd -p aes-gcm-simd "$@"
+    -p secret-bytes -p test-support -p x25519-simd -p aes-gcm-simd -p blake3-simd "$@"
 cargo test --release --locked --no-fail-fast \
     -p keccak-simd -p ml-kem-simd -p ml-dsa-simd -p slh-dsa-simd "$@" -- \
     --skip acvp --skip cavp --skip standard_tests:: --skip files_for_the_ \

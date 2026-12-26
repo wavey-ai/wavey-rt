@@ -22,17 +22,6 @@ mod linux {
     use wavey_rt_core::crypto::{aead_kernel, SessionCrypto};
     use wavey_rt_core::CookieKey;
 
-    const KERNELS: &[&str] = &[
-        "vaes-vpclmulqdq-avx512",
-        "vaes-vpclmulqdq-avx2",
-        "vaes-avx2",
-        "aesni-avx",
-        "aesni",
-        "neon-aes",
-        "neon-aes-eor3",
-        "portable",
-    ];
-
     unsafe extern "C" {
         fn syscall(number: c_long, ...) -> c_long;
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -237,7 +226,7 @@ mod linux {
             return;
         }
         // The kernel is chosen once per process.
-        for name in KERNELS {
+        for name in aes_gcm_simd::Kernel::all().map(|k| k.name()) {
             let ended = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(std::env::args_os().skip(1))
                 .env("WAVEY_RT_AEAD", name)

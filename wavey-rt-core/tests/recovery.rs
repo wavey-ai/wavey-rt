@@ -191,6 +191,57 @@ fn duplicate_paths_carry_valid_encrypted_copies() {
     assert_eq!(recv(&mut rx, 3000), None);
     assert_eq!(rx.stats().pkts_dup, 1);
 }
+/// The associated data of a repair is made of its header, once for each path, and
+/// not read back from the datagram: the receiver has to take both copies.
+#[test]
+fn duplicate_paths_carry_valid_encrypted_repairs() {
+    let mut tx = Session::new(SessionConfig {
+        max_bw_bps: 0,
+        path_policy: PathPolicy::FullDuplicate,
+        fec_mode: FecMode::FixedPpm(400_000),
+        crypto: Some(SessionCrypto::from_keys([1; 32], [2; 32])),
+        ..SessionConfig::mesh_audio(30_000)
+    });
+    // One receiver for each path, so that both need the repair.
+    let mut rx = [0, 1].map(|_| {
+        Session::new(SessionConfig {
+            crypto: Some(SessionCrypto::from_keys([2; 32], [1; 32])),
+            ..SessionConfig::mesh_audio(30_000)
+        })
+    });
+    for id in 0..2 {
+        tx.paths_mut()
+            .add_or_update(id, format!("127.0.0.1:900{id}").parse().unwrap(), 0);
+    }
+    let mut repairs = [0; 2];
+    for i in 0..3 {
+        let t = 1000 * (i as u64 + 1);
+        tx.send_unit(t, i, 0, 1, Priority::Audio, &[i as u8; 80])
+            .unwrap();
+        for k in 0..20 {
+            let mut buf = [0; MAX_DATAGRAM_LEN];
+            let Some((path, n)) = tx.poll_transmit(t + k, &mut buf) else {
+                continue;
+            };
+            assert_eq!(buf[1], path);
+            let common = CommonHeader::decode(&buf[..n]).unwrap();
+            // The first packet is lost on both paths.
+            if common.pkt_type == PacketType::SourceData && common.seq == 0 {
+                continue;
+            }
+            repairs[path as usize] += usize::from(common.pkt_type == PacketType::CodedRepair);
+            let taken = rx[path as usize].on_datagram(t + 1000, &mut buf[..n]);
+            assert!(taken, "{:?} on path {path}", common.pkt_type);
+        }
+    }
+    assert_eq!(repairs, [1, 1]);
+    for rx in &mut rx {
+        assert_eq!(
+            rx.recv_packet_with(4020, |m, p| (m.seq, m.recovered_by_fec, p.to_vec())),
+            Some((0, true, vec![0; 80]))
+        );
+    }
+}
 #[test]
 fn receiver_wraps_and_reports_the_right_gap() {
     let (mut tx, mut rx) = pair();

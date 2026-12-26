@@ -54,10 +54,19 @@ pub(super) mod avx2 {
         }
     }
 
+    /// The rotated parities first, and iota last: as for AVX-512 below.
+    const REORDERED: bool = true;
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn rol1(d: V) -> V {
+        rol::<1, 63>(d)
+    }
+
     #[target_feature(enable = "avx2")]
     #[inline]
     fn theta(c: V, d: V) -> V {
-        xor(c, rol::<1, 63>(d))
+        xor(c, rol1(d))
     }
 
     #[target_feature(enable = "avx2")]
@@ -82,7 +91,14 @@ pub(super) mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline(never)]
     pub(in super::super) fn x4<const USED: usize>(flat: &mut [u64], stride: usize, j: usize) {
-        kernel!(4, splat, flat, stride, j);
+        kernel!(4, USED, splat, flat, stride, j, super::super::forget_place);
+    }
+
+    /// Permutes four states that are stored by themselves, as in a `State<4>`.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    pub(in super::super) fn x4_whole(states: &mut [u64; 100]) {
+        kernel!(4, 4, splat, states, 4, 0);
     }
 }
 
@@ -91,7 +107,7 @@ pub(super) mod avx2 {
 /// chi for a lane.
 macro_rules! avx512 {
     ($name:ident, $features:literal, $v:ty, $w:literal,
-     $ternlog:ident, $rol:ident, $xor:ident, $splat:ident) => {
+     $ternlog:ident, $rol:ident, $xor:ident, $splat:ident $(, $one:ident)?) => {
         #[doc = concat!(stringify!($w), " states with AVX-512.")]
         pub(super) mod $name {
             use super::super::clear::after_avx512 as clear_registers;
@@ -111,16 +127,36 @@ macro_rules! avx512 {
                 $xor(a, b)
             }
 
+            /// The first two lanes by themselves: they are made first, and the
+            /// parity is then ready sooner. On Zen 5, in kernels written out in
+            /// full, one value after the other, that was 1.5 to 3% faster than two
+            /// `vpternlogq` (765 against 788 cycles for a lone state in 128-bit
+            /// registers, 782 against 794 in 512-bit ones), with as many
+            /// instructions.
             #[target_feature(enable = $features)]
             #[inline]
             fn xor5(a: V, b: V, c: V, d: V, e: V) -> V {
-                $ternlog::<XOR3>($ternlog::<XOR3>(a, b, c), d, e)
+                xor($ternlog::<XOR3>(xor(a, b), c, d), e)
+            }
+
+            /// The rotated parities first, and iota last: the same instructions,
+            /// in an order that a build for Zen 5 (`-C target-cpu=native`)
+            /// scheduled better. The kernel of a lone state took 791 cycles so
+            /// against 816, that of four 794 against 817, while in a build for any
+            /// x86-64 they stayed at 767 and 768. Found by comparison with kernels
+            /// written out in full, one value after the other.
+            const REORDERED: bool = true;
+
+            #[target_feature(enable = $features)]
+            #[inline]
+            fn rol1(d: V) -> V {
+                $rol::<1>(d)
             }
 
             #[target_feature(enable = $features)]
             #[inline]
             fn theta(c: V, d: V) -> V {
-                xor(c, $rol::<1>(d))
+                xor(c, rol1(d))
             }
 
             #[target_feature(enable = $features)]
@@ -153,8 +189,24 @@ macro_rules! avx512 {
                 stride: usize,
                 j: usize,
             ) {
-                kernel!($w, splat, flat, stride, j);
+                kernel!($w, USED, splat, flat, stride, j, super::super::forget_place);
             }
+
+            #[doc = concat!("Permutes ", stringify!($w), " states that are stored by themselves, as in a `State<", stringify!($w), ">`.")]
+            #[target_feature(enable = $features)]
+            #[inline(never)]
+            pub(in super::super) fn whole(states: &mut [u64; 25 * $w]) {
+                kernel!($w, $w, splat, states, $w, 0);
+            }
+
+            $(
+                /// Permutes a state that is stored by itself, in the first lanes.
+                #[target_feature(enable = $features)]
+                #[inline(never)]
+                pub(in super::super) fn $one(state: &mut [u64; 25]) {
+                    kernel!($w, 1, splat, state, 1, 0);
+                }
+            )?
         }
     };
 }
@@ -187,5 +239,6 @@ avx512!(
     _mm_ternarylogic_epi64,
     _mm_rol_epi64,
     _mm_xor_si128,
-    _mm_set1_epi64x
+    _mm_set1_epi64x,
+    permute_one
 );

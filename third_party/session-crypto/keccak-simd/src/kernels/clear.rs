@@ -82,12 +82,30 @@ pub(super) fn after_avx512() {
             "zmm24" "zmm25" "zmm26" "zmm27" "zmm28" "zmm29" "zmm30" "zmm31");
 }
 
-/// Without x18, which belongs to the system.
+/// Without x18 on the systems that keep it for themselves: there the compiler does not
+/// use it, and `asm!` does not take it. The list was compared with what rustc (nightly of
+/// 22 December 2026) says for each of its targets for AArch64. On all others, Linux and
+/// the BSDs, it is a register like any other, and the scalar kernel uses it: under
+/// qemu-user, `tests/residue.rs` found words of the states in the frame of a signal.
+///
+/// If a system is missing in the list, this does not compile there. Nor does it in a build
+/// with `-Zfixed-x18`, which no `cfg` tells of.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn general() {
     zeroes!(0u64, "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8"
             "x9" "x10" "x11" "x12" "x13" "x14" "x15" "x16" "x17");
+    #[cfg(not(any(
+        target_vendor = "apple",
+        windows,
+        target_os = "uefi",
+        target_os = "android",
+        target_env = "ohos",
+        target_os = "fuchsia",
+        target_os = "trusty",
+        target_os = "vxworks",
+    )))]
+    zeroes!(0u64, "x18");
 }
 
 /// Without v8 to v15, of which half is the caller's: the scalar kernel does not use them,

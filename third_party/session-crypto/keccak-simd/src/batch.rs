@@ -135,8 +135,24 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
 
     /// The same, for use inside [`permuting`], or inside [`copying`] if the output does
     /// not need another block. As for [`absorb_here`], the array stays outside.
+    ///
+    /// Word by word for two to eight states and more than 64 bytes a call, state by state
+    /// for the rest. Each is a function of its own: with both ways in one, the compiler
+    /// made slower code of the way that was not meant as well (32 states, 8 bytes a call:
+    /// 1.66 times the cycles).
     #[inline]
     fn squeeze_here<const M: usize>(&mut self, out: &mut [&mut [u8; M]; N]) {
+        if const { 1 < N && N <= 8 && M > 64 } {
+            self.squeeze_by::<true, M>(out);
+        } else {
+            self.squeeze_by::<false, M>(out);
+        }
+    }
+
+    /// [`squeeze_here`](Self::squeeze_here), with whole words copied `BY_WORD`, that
+    /// word of all states at a time as they lie next to each other, or state by state.
+    #[inline]
+    fn squeeze_by<const BY_WORD: bool, const M: usize>(&mut self, out: &mut [&mut [u8; M]; N]) {
         let mut done = 0;
         while done < M {
             if self.used == RATE {
@@ -145,14 +161,31 @@ impl<const RATE: usize, const N: usize> XofBatch<RATE, N> {
             }
             let len = (M - done).min(RATE - self.used);
             if self.used % 8 == 0 && len % 8 == 0 {
-                // Whole words, as they mostly are: word by word, without what
-                // `read` does for the bytes of a word.
+                // Whole words, as they mostly are: without what `read` does for the
+                // bytes of a word.
                 let first = self.used / 8;
                 let words = &self.state.words()[first..first + len / 8];
-                for (j, out) in out.iter_mut().enumerate() {
-                    let (out, _) = out[done..done + len].as_chunks_mut::<8>();
-                    for (out, word) in out.iter_mut().zip(words) {
-                        *out = word[j].to_le_bytes();
+                if BY_WORD {
+                    // State by state, a build for a processor with AVX-512 gathers the
+                    // words of a state. This way took 0.79 to 1.03 times the cycles of
+                    // the other on Zen 5, for calls of 72 bytes to 8 kB from two to
+                    // eight states; but up to 1.75 times for calls of 16, 32 and 64
+                    // bytes, waiting for loads (why is not known), 1.4 times for thirty
+                    // states, and the frame would grow with `N`.
+                    let mut outs = out
+                        .each_mut()
+                        .map(|out| out[done..done + len].as_chunks_mut::<8>().0);
+                    for (k, word) in words.iter().enumerate() {
+                        for (out, word) in outs.iter_mut().zip(word) {
+                            out[k] = word.to_le_bytes();
+                        }
+                    }
+                } else {
+                    for (j, out) in out.iter_mut().enumerate() {
+                        let (out, _) = out[done..done + len].as_chunks_mut::<8>();
+                        for (out, word) in out.iter_mut().zip(words) {
+                            *out = word[j].to_le_bytes();
+                        }
                     }
                 }
             } else {

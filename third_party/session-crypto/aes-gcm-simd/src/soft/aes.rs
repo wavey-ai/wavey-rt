@@ -37,8 +37,31 @@
 use core::ops::{BitAnd, BitXor};
 
 /// A plane of the state, as the module documentation describes it, on a type
-/// that holds 128 bits.
-pub(crate) trait Plane: Copy + BitXor<Output = Self> + BitAnd<Output = Self> {
+/// that holds 128 bits, or two such planes of 8 blocks each in 256 bits.
+///
+/// # Safety
+///
+/// A type may use instructions that not every processor of its architecture
+/// has. Its values are made only by [`Plane::pack`] and [`Plane::key`], whose
+/// callers vouch that this processor has them; every other method may then rely
+/// on it, as the operators do.
+pub(crate) unsafe trait Plane:
+    Copy + BitXor<Output = Self> + BitAnd<Output = Self>
+{
+    /// Blocks in a set of eight planes.
+    const BLOCKS: usize = 8;
+    /// Whether [`mix_columns`] turns all planes first and then adds them, or each by
+    /// itself: the order in which the compiler moves less of them about, by up to
+    /// 0.5 % of the instructions of a message.
+    const TURNED_AT_ONCE: bool = true;
+    /// A plane of a round key as the key keeps it.
+    type Key: Copy;
+    /// That plane as this type.
+    ///
+    /// # Safety
+    ///
+    /// This processor has the instructions of the type.
+    unsafe fn key(k: &Self::Key) -> Self;
     /// `[r][c] <- [r+1][c+K]`.
     fn rho<const K: u32>(self) -> Self;
     /// `[r][c] <- [r+2][c+2K]`.
@@ -52,15 +75,43 @@ pub(crate) trait Plane: Copy + BitXor<Output = Self> + BitAnd<Output = Self> {
     }
     /// [`mix_columns`] on the planes.
     #[inline(always)]
-    fn mix_columns<const K: u32>(s: &mut [Self; 8], key: &[Self; 8]) {
+    fn mix_columns<const K: u32>(s: &mut [Self; 8], key: &[Self::Key; 8]) {
         mix_columns::<Self, K>(s, key);
     }
-    /// The planes of eight blocks.
-    fn pack(blocks: &[[u8; 16]; 8]) -> [Self; 8];
-    /// The blocks of eight planes.
-    fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]; 8]);
+    /// The planes of `BLOCKS` blocks.
+    ///
+    /// # Safety
+    ///
+    /// As [`Plane::key`]; `blocks` holds `BLOCKS` blocks.
+    unsafe fn pack(blocks: &[[u8; 16]]) -> [Self; 8];
+    /// The `BLOCKS` blocks of eight planes.
+    fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]]);
+}
+
+/// A plane in which a key keeps its round keys: one that every processor of its
+/// architecture can work with.
+pub(crate) trait Stored: Plane<Key = Self> {
     /// The planes of eight copies of `block`: every bit spread to all blocks.
     fn broadcast(block: &[u8; 16]) -> [Self; 8];
+
+    /// Round key `rk` in the form `rep_j` (see "Fixslicing"), plus `constant` in
+    /// every byte, as [`Stored::broadcast`] gives it.
+    #[inline(always)]
+    fn round_key(rk: &[u8; 16], j: u32, constant: u8) -> [Self; 8] {
+        // Row `r` of the state, bytes `r + 4c`, turned by `j * r` columns:
+        // `rep[r][c] = rk[r][c - j * r]`, with column `c` in byte `c` of a word.
+        let mut rep = [0u8; 16];
+        for r in 0..4 {
+            let row = u32::from_le_bytes([rk[r], rk[r + 4], rk[r + 8], rk[r + 12]]);
+            let row = row.rotate_left(8 * ((j * r as u32) % 4)).to_le_bytes();
+            for c in 0..4 {
+                rep[r + 4 * c] = row[c] ^ constant;
+            }
+        }
+        let planes = Self::broadcast(&rep);
+        secret_bytes::wipe(&mut rep);
+        planes
+    }
 }
 
 /// The S-box without its constant, `A * x^-1` (FIPS 197 §5.1.1), on bit `i`
@@ -206,40 +257,59 @@ fn xtime<P: Plane>(t: &[P; 8]) -> [P; 8] {
 /// One round with MixColumns: `K` as in the module documentation, `i mod 4`
 /// for round `i`.
 #[inline(always)]
-fn round<P: Plane, const K: u32>(s: &mut [P; 8], key: &[P; 8]) {
+fn round<P: Plane, const K: u32>(s: &mut [P; 8], key: &[P::Key; 8]) {
     P::sub_bytes(s);
     P::mix_columns::<K>(s, key);
 }
 
 /// MixColumns, with what is left of ShiftRows, and AddRoundKey.
 #[inline(always)]
-fn mix_columns<P: Plane, const K: u32>(s: &mut [P; 8], key: &[P; 8]) {
-    let a = *s;
-    let ra = a.map(P::rho::<K>);
-    let mut t = a;
-    for (t, ra) in t.iter_mut().zip(&ra) {
-        *t = *t ^ *ra;
+fn mix_columns<P: Plane, const K: u32>(s: &mut [P; 8], key: &[P::Key; 8]) {
+    // Loops and not `map`, which the compiler may leave a function of its own,
+    // compiled without the instructions of `P`.
+    let (mut ra, mut t) = (*s, *s);
+    if P::TURNED_AT_ONCE {
+        for ra in &mut ra {
+            *ra = ra.rho::<K>();
+        }
+        for (t, ra) in t.iter_mut().zip(&ra) {
+            *t = *t ^ *ra;
+        }
+    } else {
+        for (t, ra) in t.iter_mut().zip(&mut ra) {
+            *ra = ra.rho::<K>();
+            *t = *t ^ *ra;
+        }
     }
     let t2 = xtime(&t);
     for i in 0..8 {
-        s[i] = ra[i] ^ t[i].rho2::<K>() ^ t2[i] ^ key[i];
+        // SAFETY: the planes exist, so this processor has their instructions.
+        s[i] = ra[i] ^ t[i].rho2::<K>() ^ t2[i] ^ unsafe { P::key(&key[i]) };
     }
 }
 
 #[inline(always)]
-fn add<P: Plane>(s: &mut [P; 8], key: &[P; 8]) {
+fn add<P: Plane>(s: &mut [P; 8], key: &[P::Key; 8]) {
     for (s, k) in s.iter_mut().zip(key) {
-        *s = *s ^ *k;
+        // SAFETY: the planes exist, so this processor has their instructions.
+        *s = *s ^ unsafe { P::key(k) };
     }
 }
 
 /// The round keys in plane form, as [`expand`] makes them.
 pub(crate) type RoundKeys<P> = [[P; 8]; 15];
 
-/// Encrypts eight blocks.
-#[inline]
-pub(crate) fn encrypt<P: Plane>(keys: &RoundKeys<P>, blocks: &mut [[u8; 16]; 8]) {
-    let mut s = P::pack(blocks);
+/// Encrypts `P::BLOCKS` blocks.
+///
+/// # Safety
+///
+/// This processor has the instructions of `P`; `blocks` holds `P::BLOCKS`
+/// blocks.
+#[inline(always)]
+pub(crate) unsafe fn encrypt<P: Plane>(keys: &RoundKeys<P::Key>, blocks: &mut [[u8; 16]]) {
+    debug_assert_eq!(blocks.len(), P::BLOCKS);
+    // SAFETY: the caller's contract.
+    let mut s = unsafe { P::pack(blocks) };
     add(&mut s, &keys[0]);
     for four in keys[1..13].as_chunks::<4>().0 {
         round::<P, 1>(&mut s, &four[0]);
@@ -250,74 +320,71 @@ pub(crate) fn encrypt<P: Plane>(keys: &RoundKeys<P>, blocks: &mut [[u8; 16]; 8])
     round::<P, 1>(&mut s, &keys[13]);
     P::sub_bytes(&mut s);
     add(&mut s, &keys[14]);
-    P::unpack(&s.map(P::last), blocks);
+    for s in &mut s {
+        *s = s.last();
+    }
+    P::unpack(&s, blocks);
 }
 
-/// SubWord (FIPS 197 §5.2) with the circuit, on four bytes at once.
-fn sub_word(w: [u8; 4]) -> [u8; 4] {
-    let mut planes = [0u32; 8];
-    for (i, plane) in planes.iter_mut().enumerate() {
-        for (j, byte) in w.iter().enumerate() {
-            *plane |= u32::from((byte >> i) & 1) << j;
-        }
-    }
+/// SubWord (FIPS 197 §5.2) with the circuit, on the four bytes of a
+/// little-endian word at once: bit `i` of every byte in `planes[i]`, at bits 0,
+/// 8, 16 and 24 of a word. The circuit has no negation, so the other bits stay
+/// zero.
+fn sub_word(x: u32) -> u32 {
+    let mut planes: [u32; 8] = core::array::from_fn(|i| (x >> i) & 0x0101_0101);
     sub_bytes(&mut planes);
-    let mut out = [0x63u8; 4];
+    let mut out = 0x6363_6363u32;
     for (i, plane) in planes.iter().enumerate() {
-        for (j, byte) in out.iter_mut().enumerate() {
-            *byte ^= (((plane >> j) & 1) as u8) << i;
-        }
+        out ^= plane << i;
     }
     out
 }
 
-/// The fifteen round keys of AES-256 (FIPS 197 §5.2), as 16 bytes each in the
-/// order of the standard.
+/// The fifteen round keys of AES-256 (FIPS 197 §5.2), in its byte order.
+///
+/// On little-endian words: the first byte of a word is its low byte, so RotWord
+/// is a right rotation and Rcon lands in the low byte. `w` holds the last eight
+/// words, which is as far back as `w[i] = w[i - 8] ^ f(w[i - 1])` looks. Which
+/// word gets which treatment depends on the index only.
 pub(crate) fn schedule(key: &[u8; 32], out: &mut [[u8; 16]; 15]) {
-    let mut w = [[0u8; 4]; 60];
+    let mut w = [0u32; 8];
     for (w, k) in w.iter_mut().zip(key.as_chunks::<4>().0) {
-        *w = *k;
+        *w = u32::from_le_bytes(*k);
     }
-    let mut rcon = 1u8;
-    for i in 8..60 {
-        let mut t = w[i - 1];
-        if i % 8 == 0 {
-            t = sub_word([t[1], t[2], t[3], t[0]]);
-            t[0] ^= rcon;
-            rcon <<= 1; // Seven times, from 1: no reduction needed.
-        } else if i % 8 == 4 {
-            t = sub_word(t);
+    let store = |rk: &mut [u8; 16], words: &[u32]| {
+        for (dst, word) in rk.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *dst = word.to_le_bytes();
         }
-        for b in 0..4 {
-            w[i][b] = w[i - 8][b] ^ t[b];
+    };
+    store(&mut out[0], &w[..4]);
+    store(&mut out[1], &w[4..]);
+    let mut rcon = 1u32;
+    for (r, rk) in out.iter_mut().enumerate().skip(2) {
+        // Round keys come from the two halves in turn; the word before the first
+        // of a half is the last of the other.
+        let (new, before) = if r % 2 == 0 { (0, 7) } else { (4, 3) };
+        let mut t = if new == 0 {
+            // Seven times, from 1: no reduction needed.
+            let t = sub_word(w[before].rotate_right(8)) ^ rcon;
+            rcon <<= 1;
+            t
+        } else {
+            sub_word(w[before])
+        };
+        for word in &mut w[new..new + 4] {
+            t ^= *word;
+            *word = t;
         }
-    }
-    for (i, rk) in out.iter_mut().enumerate() {
-        for c in 0..4 {
-            rk[4 * c..4 * c + 4].copy_from_slice(&w[4 * i + c]);
-        }
+        store(rk, &w[new..new + 4]);
     }
     secret_bytes::wipe(&mut w);
 }
 
 /// Round key `i` in the form `rep_(i mod 4)`, with the S-box constant for every
 /// round but the first.
-pub(crate) fn expand<P: Plane>(round_keys: &[[u8; 16]; 15], out: &mut RoundKeys<P>) {
+pub(crate) fn expand<P: Stored>(round_keys: &[[u8; 16]; 15], out: &mut RoundKeys<P>) {
     for (i, (rk, out)) in round_keys.iter().zip(out.iter_mut()).enumerate() {
-        let j = i % 4;
-        let mut rep = [0u8; 16];
-        for r in 0..4 {
-            for c in 0..4 {
-                rep[r + 4 * c] = rk[r + 4 * ((c + 4 * 4 - j * r) % 4)];
-            }
-        }
-        if i > 0 {
-            for b in &mut rep {
-                *b ^= 0x63;
-            }
-        }
-        *out = P::broadcast(&rep);
-        secret_bytes::wipe(&mut rep);
+        *out = P::round_key(rk, (i % 4) as u32, if i > 0 { 0x63 } else { 0 });
     }
 }
 
@@ -479,7 +546,15 @@ mod wide {
         one | (one << 32) | (one << 64) | (one << 96)
     }
 
-    impl Plane for Wide {
+    // SAFETY: integer operations, which every processor has.
+    unsafe impl Plane for Wide {
+        type Key = Self;
+
+        #[inline(always)]
+        unsafe fn key(k: &Self) -> Self {
+            *k
+        }
+
         #[inline(always)]
         fn rho<const K: u32>(self) -> Self {
             let x = self.0.rotate_right(32);
@@ -505,21 +580,25 @@ mod wide {
         }
 
         #[inline(always)]
-        fn pack(blocks: &[[u8; 16]; 8]) -> [Self; 8] {
+        unsafe fn pack(blocks: &[[u8; 16]]) -> [Self; 8] {
+            let blocks: &[[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
             let mut x = blocks.map(|b| transpose_bytes(u128::from_le_bytes(b)));
             transpose_bits(&mut x);
             x.map(Wide)
         }
 
         #[inline(always)]
-        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]; 8]) {
+        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]]) {
+            let blocks: &mut [[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
             let mut x = planes.map(|p| p.0);
             transpose_bits(&mut x);
             for (b, x) in blocks.iter_mut().zip(x) {
                 *b = transpose_bytes(x).to_le_bytes();
             }
         }
+    }
 
+    impl super::Stored for Wide {
         #[inline(always)]
         fn broadcast(block: &[u8; 16]) -> [Self; 8] {
             let x = transpose_bytes(u128::from_le_bytes(*block));
@@ -586,7 +665,15 @@ mod rows {
         }
     }
 
-    impl Plane for Rows {
+    // SAFETY: integer operations, which every processor has.
+    unsafe impl Plane for Rows {
+        type Key = Self;
+
+        #[inline(always)]
+        unsafe fn key(k: &Self) -> Self {
+            *k
+        }
+
         #[inline(always)]
         fn rho<const K: u32>(self) -> Self {
             Rows(from_fn(|r| self.0[(r + 1) % 4].rotate_right(8 * K)))
@@ -637,7 +724,8 @@ mod rows {
         }
 
         #[inline(always)]
-        fn pack(blocks: &[[u8; 16]; 8]) -> [Self; 8] {
+        unsafe fn pack(blocks: &[[u8; 16]]) -> [Self; 8] {
+            let blocks: &[[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
             let mut planes = [Rows([0; 4]); 8];
             for r in 0..4 {
                 let mut row = from_fn(|i| {
@@ -653,7 +741,8 @@ mod rows {
         }
 
         #[inline(always)]
-        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]; 8]) {
+        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]]) {
+            let blocks: &mut [[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
             for r in 0..4 {
                 let mut row = from_fn(|i| planes[i].0[r]);
                 transpose_bits(&mut row);
@@ -662,7 +751,9 @@ mod rows {
                 }
             }
         }
+    }
 
+    impl super::Stored for Rows {
         #[inline(always)]
         fn broadcast(block: &[u8; 16]) -> [Self; 8] {
             // Bit `i` of each byte to all of it: a byte of 0 or 1 times 0xff has no
@@ -694,7 +785,7 @@ mod sse2 {
 
     #[derive(Clone, Copy)]
     #[repr(transparent)]
-    pub(crate) struct V(__m128i);
+    pub(crate) struct V(pub(super) __m128i);
 
     // SAFETY: all zeroes is a valid vector, which owns nothing.
     unsafe impl secret_bytes::Plain for V {}
@@ -752,7 +843,7 @@ mod sse2 {
     }
 
     #[inline(always)]
-    fn swap_move<const N: i32>(a: &mut __m128i, b: &mut __m128i, m: __m128i) {
+    pub(super) fn swap_move<const N: i32>(a: &mut __m128i, b: &mut __m128i, m: __m128i) {
         // SAFETY: SSE2 is enabled for the whole build (the module is compiled
         // only then); pointers are to 16 bytes.
         unsafe {
@@ -764,7 +855,7 @@ mod sse2 {
 
     /// As `super::transpose_bits`.
     #[inline(always)]
-    fn transpose_bits(x: &mut [__m128i; 8]) {
+    pub(super) fn transpose_bits(x: &mut [__m128i; 8]) {
         // SAFETY: SSE2 is enabled for the whole build (the module is compiled
         // only then); pointers are to 16 bytes.
         unsafe {
@@ -787,7 +878,15 @@ mod sse2 {
         }
     }
 
-    impl Plane for V {
+    // SAFETY: SSE2, which the whole build has (the module is compiled only then).
+    unsafe impl Plane for V {
+        type Key = Self;
+
+        #[inline(always)]
+        unsafe fn key(k: &Self) -> Self {
+            *k
+        }
+
         #[inline(always)]
         fn rho<const K: u32>(self) -> Self {
             // SAFETY: SSE2 is enabled for the whole build (the module is compiled
@@ -829,7 +928,8 @@ mod sse2 {
         }
 
         #[inline(always)]
-        fn pack(blocks: &[[u8; 16]; 8]) -> [Self; 8] {
+        unsafe fn pack(blocks: &[[u8; 16]]) -> [Self; 8] {
+            let blocks: &[[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
             // SAFETY: SSE2 is enabled for the whole build (the module is compiled
             // only then); pointers are to 16 bytes.
             unsafe {
@@ -841,7 +941,8 @@ mod sse2 {
         }
 
         #[inline(always)]
-        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]; 8]) {
+        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]]) {
+            let blocks: &mut [[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
             // SAFETY: SSE2 is enabled for the whole build (the module is compiled
             // only then); pointers are to 16 bytes.
             unsafe {
@@ -852,7 +953,9 @@ mod sse2 {
                 }
             }
         }
+    }
 
+    impl super::Stored for V {
         #[inline(always)]
         fn broadcast(block: &[u8; 16]) -> [Self; 8] {
             // SAFETY: SSE2 is enabled for the whole build (the module is compiled
@@ -860,10 +963,353 @@ mod sse2 {
             unsafe {
                 // SAFETY: 16 readable bytes.
                 let x = transpose_bytes(_mm_loadu_si128(block.as_ptr().cast()));
-                core::array::from_fn(|i| {
-                    let bit = _mm_set1_epi8(1 << i);
-                    V(_mm_cmpeq_epi8(_mm_and_si128(x, bit), bit))
-                })
+                spread(x)
+            }
+        }
+
+        #[inline(always)]
+        fn round_key(rk: &[u8; 16], j: u32, constant: u8) -> [Self; 8] {
+            // SAFETY: as above.
+            unsafe {
+                // Lane `r` is row `r`, with column `c` in byte `c`: turning the row
+                // by `j * r` columns rotates the lane left by `8 * j * r` bits.
+                let x = transpose_bytes(_mm_loadu_si128(rk.as_ptr().cast()));
+                let left = |n: u32| match n % 4 {
+                    0 => x,
+                    1 => _mm_or_si128(_mm_slli_epi32::<8>(x), _mm_srli_epi32::<24>(x)),
+                    2 => _mm_or_si128(_mm_slli_epi32::<16>(x), _mm_srli_epi32::<16>(x)),
+                    _ => _mm_or_si128(_mm_slli_epi32::<24>(x), _mm_srli_epi32::<8>(x)),
+                };
+                let lane = |r: i32| {
+                    _mm_set_epi32(
+                        -i32::from(r == 3),
+                        -i32::from(r == 2),
+                        -i32::from(r == 1),
+                        -i32::from(r == 0),
+                    )
+                };
+                let mut turned = _mm_and_si128(x, lane(0));
+                for r in 1..4u32 {
+                    turned = _mm_or_si128(turned, _mm_and_si128(left(j * r), lane(r as i32)));
+                }
+                spread(_mm_xor_si128(turned, _mm_set1_epi8(constant as i8)))
+            }
+        }
+    }
+
+    /// Bit `i` of every byte of `x` to all of plane `i`.
+    #[inline(always)]
+    fn spread(x: __m128i) -> [V; 8] {
+        // SAFETY: as above.
+        unsafe {
+            core::array::from_fn(|i| {
+                let bit = _mm_set1_epi8(1 << i);
+                V(_mm_cmpeq_epi8(_mm_and_si128(x, bit), bit))
+            })
+        }
+    }
+}
+
+/// The byte permutation of `[r][c] <- [r + dr][c + dc + by_row * r]` on a plane
+/// whose byte `4r + c` is row `r`, column `c`: `out[i] = in[INDEX[i]]`, as
+/// `PSHUFB` and `TBL` take it.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+const fn moved(dr: usize, dc: usize, by_row: usize) -> [u8; 16] {
+    let mut index = [0u8; 16];
+    let mut p = 0;
+    while p < 16 {
+        let (r, c) = (p / 4, p % 4);
+        index[p] = (4 * ((r + dr) % 4) + (c + dc + by_row * r) % 4) as u8;
+        p += 1;
+    }
+    index
+}
+
+/// Byte `4r + c` from byte `r + 4c`, as an index for `PSHUFB` and `TBL`.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+const TRANSPOSE: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod ssse3 {
+    //! The planes in SSE registers with `PSHUFB` (SSSE3), which moves the bytes of
+    //! a row or a column in one instruction where SSE2 takes three or four. The
+    //! same layout as `sse2::V`, whose values are the round keys. With AVX
+    //! enabled the compiler writes the same in VEX form.
+
+    use super::{moved, sse2, Plane, TRANSPOSE};
+    use core::arch::x86_64::*;
+    use core::ops::{BitAnd, BitXor};
+
+    /// A plane of eight blocks. (No `Plain`: a value of it is the proof that
+    /// this processor has SSSE3, see [`Plane`].)
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub(crate) struct V(__m128i);
+
+    impl BitXor for V {
+        type Output = Self;
+        #[inline(always)]
+        fn bitxor(self, o: Self) -> Self {
+            // SAFETY: SSE2, which every x86-64 processor has.
+            unsafe { V(_mm_xor_si128(self.0, o.0)) }
+        }
+    }
+
+    impl BitAnd for V {
+        type Output = Self;
+        #[inline(always)]
+        fn bitand(self, o: Self) -> Self {
+            // SAFETY: SSE2, which every x86-64 processor has.
+            unsafe { V(_mm_and_si128(self.0, o.0)) }
+        }
+    }
+
+    /// `PSHUFB` with a constant index.
+    ///
+    /// # Safety
+    ///
+    /// SSSE3.
+    #[inline(always)]
+    pub(super) unsafe fn permute(x: __m128i, index: [u8; 16]) -> __m128i {
+        // SAFETY: the caller's SSSE3; the load is of the 16 bytes of `index`.
+        unsafe { _mm_shuffle_epi8(x, _mm_loadu_si128(index.as_ptr().cast())) }
+    }
+
+    // SAFETY: SSE2 and SSSE3; a value exists only where the processor has them
+    // (`key` and `pack` are the only ways to make one).
+    unsafe impl Plane for V {
+        const TURNED_AT_ONCE: bool = false;
+        type Key = sse2::V;
+
+        #[inline(always)]
+        unsafe fn key(k: &sse2::V) -> Self {
+            V(k.0)
+        }
+
+        #[inline(always)]
+        fn rho<const K: u32>(self) -> Self {
+            // SAFETY: a value exists, so the processor has SSSE3.
+            V(unsafe { permute(self.0, const { moved(1, K as usize, 0) }) })
+        }
+
+        #[inline(always)]
+        fn rho2<const K: u32>(self) -> Self {
+            // SAFETY: as in `rho`.
+            V(unsafe { permute(self.0, const { moved(2, 2 * K as usize, 0) }) })
+        }
+
+        #[inline(always)]
+        fn last(self) -> Self {
+            // SAFETY: as in `rho`.
+            V(unsafe { permute(self.0, const { moved(0, 0, 2) }) })
+        }
+
+        #[inline(always)]
+        unsafe fn pack(blocks: &[[u8; 16]]) -> [Self; 8] {
+            let blocks: &[[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
+            // SAFETY: the caller's SSSE3; each load is of one block. (Loops and
+            // not `map`, as in `mix_columns`.)
+            unsafe {
+                let mut x = [_mm_setzero_si128(); 8];
+                for (x, b) in x.iter_mut().zip(blocks) {
+                    *x = permute(_mm_loadu_si128(b.as_ptr().cast()), TRANSPOSE);
+                }
+                sse2::transpose_bits(&mut x);
+                let mut planes = [V(_mm_setzero_si128()); 8];
+                for (p, x) in planes.iter_mut().zip(x) {
+                    *p = V(x);
+                }
+                planes
+            }
+        }
+
+        #[inline(always)]
+        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]]) {
+            let blocks: &mut [[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
+            let mut x = [planes[0].0; 8];
+            for (x, p) in x.iter_mut().zip(planes) {
+                *x = p.0;
+            }
+            sse2::transpose_bits(&mut x);
+            for (b, x) in blocks.iter_mut().zip(x) {
+                // SAFETY: a value exists, so the processor has SSSE3; the store
+                // is of one block.
+                unsafe { _mm_storeu_si128(b.as_mut_ptr().cast(), permute(x, TRANSPOSE)) };
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx2 {
+    //! Sixteen blocks in 256-bit planes (AVX2): blocks 0 to 7 in the lower half of
+    //! each, as in `sse2::V`, and 8 to 15 in the upper half. Every operation of
+    //! the round keeps to its half (`VPSHUFB` shuffles each half by itself), and a
+    //! round key, kept in 128 bits, is broadcast to both.
+
+    use super::{moved, sse2, Plane, TRANSPOSE};
+    use core::arch::x86_64::*;
+    use core::ops::{BitAnd, BitXor};
+
+    /// Two planes of eight blocks. (No `Plain`, as `ssse3::V`.)
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub(crate) struct W(__m256i);
+
+    impl BitXor for W {
+        type Output = Self;
+        #[inline(always)]
+        fn bitxor(self, o: Self) -> Self {
+            // SAFETY: a value exists, so the processor has AVX2 (see `Plane`).
+            unsafe { W(_mm256_xor_si256(self.0, o.0)) }
+        }
+    }
+
+    impl BitAnd for W {
+        type Output = Self;
+        #[inline(always)]
+        fn bitand(self, o: Self) -> Self {
+            // SAFETY: as above.
+            unsafe { W(_mm256_and_si256(self.0, o.0)) }
+        }
+    }
+
+    /// `VPSHUFB` with a constant index, the same for both halves.
+    ///
+    /// # Safety
+    ///
+    /// AVX2.
+    #[inline(always)]
+    unsafe fn permute(x: __m256i, index: [u8; 16]) -> __m256i {
+        // SAFETY: the caller's AVX2; the load is of the 16 bytes of `index`.
+        unsafe {
+            let index = _mm256_broadcastsi128_si256(_mm_loadu_si128(index.as_ptr().cast()));
+            _mm256_shuffle_epi8(x, index)
+        }
+    }
+
+    /// Exchanges the bits of `b` at `m` with those of `a` at `m << N`.
+    ///
+    /// # Safety
+    ///
+    /// AVX2.
+    #[inline(always)]
+    unsafe fn swap_move<const N: i32>(a: &mut __m256i, b: &mut __m256i, m: __m256i) {
+        // SAFETY: the caller's AVX2.
+        unsafe {
+            let t = _mm256_and_si256(_mm256_xor_si256(_mm256_srli_epi64::<N>(*a), *b), m);
+            *b = _mm256_xor_si256(*b, t);
+            *a = _mm256_xor_si256(*a, _mm256_slli_epi64::<N>(t));
+        }
+    }
+
+    /// As `super::transpose_bits`, in each half.
+    ///
+    /// # Safety
+    ///
+    /// AVX2.
+    #[inline(always)]
+    unsafe fn transpose_bits(x: &mut [__m256i; 8]) {
+        // SAFETY: the caller's AVX2.
+        unsafe {
+            let m1 = _mm256_set1_epi8(0x55);
+            let m2 = _mm256_set1_epi8(0x33);
+            let m4 = _mm256_set1_epi8(0x0f);
+            let [x0, x1, x2, x3, x4, x5, x6, x7] = x;
+            swap_move::<1>(x0, x1, m1);
+            swap_move::<1>(x2, x3, m1);
+            swap_move::<1>(x4, x5, m1);
+            swap_move::<1>(x6, x7, m1);
+            swap_move::<2>(x0, x2, m2);
+            swap_move::<2>(x1, x3, m2);
+            swap_move::<2>(x4, x6, m2);
+            swap_move::<2>(x5, x7, m2);
+            swap_move::<4>(x0, x4, m4);
+            swap_move::<4>(x1, x5, m4);
+            swap_move::<4>(x2, x6, m4);
+            swap_move::<4>(x3, x7, m4);
+        }
+    }
+
+    // SAFETY: AVX2; a value exists only where the processor has it (`key` and
+    // `pack` are the only ways to make one).
+    unsafe impl Plane for W {
+        const BLOCKS: usize = 16;
+        const TURNED_AT_ONCE: bool = false;
+        type Key = sse2::V;
+
+        #[inline(always)]
+        unsafe fn key(k: &sse2::V) -> Self {
+            // SAFETY: the caller's AVX2. Written as a load from the key, so that
+            // the compiler makes one `VBROADCASTI128` of it.
+            unsafe {
+                W(_mm256_broadcastsi128_si256(_mm_loadu_si128(
+                    (&raw const k.0).cast(),
+                )))
+            }
+        }
+
+        #[inline(always)]
+        fn rho<const K: u32>(self) -> Self {
+            // SAFETY: a value exists, so the processor has AVX2.
+            W(unsafe { permute(self.0, const { moved(1, K as usize, 0) }) })
+        }
+
+        #[inline(always)]
+        fn rho2<const K: u32>(self) -> Self {
+            // SAFETY: as in `rho`.
+            W(unsafe { permute(self.0, const { moved(2, 2 * K as usize, 0) }) })
+        }
+
+        #[inline(always)]
+        fn last(self) -> Self {
+            // SAFETY: as in `rho`.
+            W(unsafe { permute(self.0, const { moved(0, 0, 2) }) })
+        }
+
+        #[inline(always)]
+        unsafe fn pack(blocks: &[[u8; 16]]) -> [Self; 8] {
+            let blocks: &[[u8; 16]; 16] = blocks.try_into().expect("sixteen blocks");
+            // SAFETY: the caller's AVX2; each load is of one block.
+            unsafe {
+                let mut x = [_mm256_setzero_si256(); 8];
+                for (i, x) in x.iter_mut().enumerate() {
+                    let low = _mm_loadu_si128(blocks[i].as_ptr().cast());
+                    let high = _mm_loadu_si128(blocks[i + 8].as_ptr().cast());
+                    *x = permute(_mm256_set_m128i(high, low), TRANSPOSE);
+                }
+                transpose_bits(&mut x);
+                let mut planes = [W(_mm256_setzero_si256()); 8];
+                for (p, x) in planes.iter_mut().zip(x) {
+                    *p = W(x);
+                }
+                planes
+            }
+        }
+
+        #[inline(always)]
+        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]]) {
+            let blocks: &mut [[u8; 16]; 16] = blocks.try_into().expect("sixteen blocks");
+            // SAFETY: a value exists, so the processor has AVX2; each store is of
+            // one block.
+            unsafe {
+                let mut x = [planes[0].0; 8];
+                for (x, p) in x.iter_mut().zip(planes) {
+                    *x = p.0;
+                }
+                transpose_bits(&mut x);
+                for (i, x) in x.into_iter().enumerate() {
+                    let x = permute(x, TRANSPOSE);
+                    _mm_storeu_si128(blocks[i].as_mut_ptr().cast(), _mm256_castsi256_si128(x));
+                    let high = _mm256_extracti128_si256::<1>(x);
+                    _mm_storeu_si128(blocks[i + 8].as_mut_ptr().cast(), high);
+                }
             }
         }
     }
@@ -878,7 +1324,7 @@ mod neon {
     //! The planes in NEON registers, which every AArch64 processor that this
     //! crate is for has.
 
-    use super::Plane;
+    use super::{moved, Plane, TRANSPOSE};
     use core::arch::aarch64::*;
     use core::ops::{BitAnd, BitXor};
 
@@ -920,21 +1366,6 @@ mod neon {
         }
     }
 
-    /// The index of `[r][c] <- [r + dr][c + dc]`, with byte `4r + c`.
-    const fn moved(dr: usize, dc: usize, by_row: usize) -> [u8; 16] {
-        let mut index = [0u8; 16];
-        let mut p = 0;
-        while p < 16 {
-            let (r, c) = (p / 4, p % 4);
-            index[p] = (4 * ((r + dr) % 4) + (c + dc + by_row * r) % 4) as u8;
-            p += 1;
-        }
-        index
-    }
-
-    /// Byte `4r + c` from byte `r + 4c`.
-    const TRANSPOSE: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
-
     #[inline(always)]
     fn swap_move<const N: i32>(a: &mut uint8x16_t, b: &mut uint8x16_t, m: uint8x16_t) {
         // SAFETY: NEON is enabled for the whole build (the module is compiled only
@@ -973,7 +1404,15 @@ mod neon {
         }
     }
 
-    impl Plane for V {
+    // SAFETY: NEON, which the whole build has (the module is compiled only then).
+    unsafe impl Plane for V {
+        type Key = Self;
+
+        #[inline(always)]
+        unsafe fn key(k: &Self) -> Self {
+            *k
+        }
+
         #[inline(always)]
         fn rho<const K: u32>(self) -> Self {
             V(permute(self.0, const { moved(1, K as usize, 0) }))
@@ -990,7 +1429,8 @@ mod neon {
         }
 
         #[inline(always)]
-        fn pack(blocks: &[[u8; 16]; 8]) -> [Self; 8] {
+        unsafe fn pack(blocks: &[[u8; 16]]) -> [Self; 8] {
+            let blocks: &[[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
             // SAFETY: NEON is enabled for the whole build (the module is compiled only
             // then); pointers are to 16 bytes.
             unsafe {
@@ -1002,7 +1442,8 @@ mod neon {
         }
 
         #[inline(always)]
-        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]; 8]) {
+        fn unpack(planes: &[Self; 8], blocks: &mut [[u8; 16]]) {
+            let blocks: &mut [[u8; 16]; 8] = blocks.try_into().expect("eight blocks");
             // SAFETY: NEON is enabled for the whole build (the module is compiled only
             // then); pointers are to 16 bytes.
             unsafe {
@@ -1013,7 +1454,9 @@ mod neon {
                 }
             }
         }
+    }
 
+    impl super::Stored for V {
         #[inline(always)]
         fn broadcast(block: &[u8; 16]) -> [Self; 8] {
             // SAFETY: NEON is enabled for the whole build (the module is compiled only

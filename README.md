@@ -54,10 +54,10 @@ Blood showed that this transport needs only a language, its standard library and
 
 | Aim | Today on `main` | Still to do |
 |---|---|---|
-| **No code from others** | None left: 57 outside crates on 23 December (x86-64 Linux), 0 now, on every system and for tests too. Only the programs under [`tools/`](tools/) that compare us with others still use some. No C and no assembly files. [A check](scripts/check_dependencies.sh) stops new ones. The cryptography is ours, in [`session-crypto`](https://github.com/wavey-ai/session-crypto) | An audit by somebody outside. Faster X25519, BLAKE3 and SHA-3 are being tested |
+| **No code from others** | None left: 57 outside crates on 23 December (x86-64 Linux), 0 now, on every system and for tests too. Only the programs under [`tools/`](tools/) that compare us with others still use some. No C and no assembly files. [A check](scripts/check_dependencies.sh) stops new ones. The cryptography is ours, in [`session-crypto`](https://github.com/wavey-ai/session-crypto). Since 26 December it has newer code for X25519, BLAKE3 and SHA-3: each of the three large steps of a handshake takes 16 to 37% less time than before, on a Zen 5 | An audit by somebody outside |
 | **Few calls into the kernel** | `Engine::turn` sends, sleeps and receives: usually one call for each with `epoll`; with `io_uring` one call to send and sleep, and one to receive. Our `io_uring` layer took 11 to 67% less CPU than `compio`, `monoio` and `tokio-uring` in every case we measured, and as much as the `io-uring` crate for relaying and for single packets. For a paced fan-out from one socket that crate needs 6 to 8% less if its user batches the sends. It can now receive packets that Linux has joined, too: in groups of 8 each took 42% less CPU than one at a time (a Zen 5, 26 December) | An engine on `io_uring` that lives in its caller's event loop takes joined packets only when told to (`UdpGro::On`). With 512 sessions served at the same instant by a sender on the same machine they cost the machine 12% more CPU, so it does not yet do so by itself |
 | **Memory only when used** | A new session allocates nothing on the heap; buffers come with the first packets | |
-| **The right instructions at run time** | One build picks AVX2, AVX-512, GFNI or NEON code on the machine it runs on, written in Rust | Faster code for processors without AES instructions |
+| **The right instructions at run time** | One build picks AVX2, AVX-512, GFNI or NEON code on the machine it runs on, written in Rust. x86-64 without AES instructions has code of its own since 26 December | The same for AArch64 without AES instructions |
 | **Nothing blocks the network thread** | Our code never makes it wait for a thread of the application; tests freeze those threads to check | The system's memory allocator still can, where threads share a heap, as on macOS |
 | **Nightly Rust** | Built with a pinned nightly. No unstable feature is used, so Rust 1.92 works too: we measured them, and [none was worth it](docs/build-flags.md). Linking the whole program as one and building it with a recorded profile are, and neither needs nightly | |
 
@@ -490,7 +490,7 @@ See the [full 81-case evidence report](docs/real-world-tests/evidence/2026-12-21
 |---|---|---|
 | [`wavey-rt-core/`](wavey-rt-core/) | **Rust** | Sans-I/O protocol core: 24-byte wire headers, NEON/AVX2/SSSE3 GF(256) SIMD, sliding-window RLNC encoder & Gaussian elimination decoder, coded ARQ, asymmetric RTT & crystal drift tracking, token-bucket pacer, X25519 + ML-KEM-768 + AES-GCM session crypto, packet buffers allocated on first use, and `netsim_bench`. |
 | [`third_party/gf256-simd/`](third_party/gf256-simd/) | **Rust** | The GF(256) SIMD kernels of `wavey-rt-core`: an exact copy of one commit of the `gf256-simd` repository. Change them there, then run `scripts/third_party_copy.sh`, which also checks the copy. |
-| [`third_party/session-crypto/`](third_party/session-crypto/) | **Rust** | Our own cryptography, **not audited**: AES-256-GCM, ML-KEM-768, X25519, SHA-3, ML-DSA-65, SLH-DSA-SHA2-128s, wiping and random bytes. An exact copy of one commit of the `session-crypto` repository, without its large vector files; the same script. |
+| [`third_party/session-crypto/`](third_party/session-crypto/) | **Rust** | Our own cryptography, **not audited**: AES-256-GCM, ML-KEM-768, X25519, SHA-3, ML-DSA-65, SLH-DSA-SHA2-128s, BLAKE3, wiping and random bytes. An exact copy of one commit of the `session-crypto` repository, without its large vector files; the same script. |
 | [`wavey-rt-mio/`](wavey-rt-mio/) | **Rust** | Non-blocking UDP `Engine` (`epoll` or `io_uring` on Linux, `kqueue` on macOS and the BSDs, `poll` elsewhere) with Feistel-masked O(1) connection slab, 1-RTT handshake, Linux `recvmmsg(64)`/`sendmmsg(64)`/`UDP_SEGMENT` GSO batching, and `wan_bench` multi-core WAN harness. Engines also live in the event loop of a `mio` application (`mio` 1.2 or later; not on Windows, illumos and Solaris). |
 | [`wavey-rt/`](wavey-rt/) | **Rust** | Multi-shard `Runtime`, broadcast & mesh presets (`broadcast_video`, `mesh_video`, `mesh_audio`), bounded `FrameReassembler`, single-upstream `MeshRelay`, and `live_ts` 4K MPEG-TS CLI. |
 | [`wavey-rt-identity/`](wavey-rt-identity/) | **Rust** | Long-term identities for the handshake: ML-DSA-65 signatures over its transcript, certified by an SLH-DSA-SHA2-128s root. None of the three crates uses it. Not a workspace member, not published. |
@@ -555,6 +555,8 @@ opt-level = 3
 [profile.dev.package.x25519-simd]
 opt-level = 3
 [profile.dev.package.aes-gcm-simd]
+opt-level = 3
+[profile.dev.package.blake3-simd]
 opt-level = 3
 ```
 

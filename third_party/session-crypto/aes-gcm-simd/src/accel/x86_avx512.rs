@@ -25,7 +25,8 @@
 //!   hundreds of cycles for each such load or store on Zen 5, and again on the
 //!   next call, because the masked access does not bring the page in. It takes
 //!   a buffer that ends less than 64 bytes before such a page: at the end of a
-//!   mapping, or in fresh memory of which the next page is still unused.
+//!   mapping, or in fresh memory of which the next page is still unused. An empty
+//!   slice, which may point to no memory, is not accessed at all.
 //!
 //!   A load also waits, some 30 cycles, if it covers several stores that are
 //!   still in flight: bytes copied into place just before the call. Loading 48
@@ -55,7 +56,7 @@
 //! GHASH-domain register layout: as in `x86.rs`, each 128-bit lane by itself.
 
 use super::gcm::{self, fresh, Backend, KeyData, POLY, POWERS};
-use super::x86::{pin_zmm, Vaes256};
+use super::x86::{load_halves, pin_zmm, square, Vaes256};
 use crate::kernel::{bit_lengths, Imp, Nonce, Ops, Store};
 use core::arch::x86_64::*;
 
@@ -179,6 +180,36 @@ unsafe fn first_bytes(n: usize) -> __mmask64 {
     // SAFETY: register-only. BZHI looks at the low 8 bits of the index and
     // leaves its operand as it is from 64 on.
     unsafe { _bzhi_u64(!0, n as u32) }
+}
+
+/// Loads the first `n` bytes at `p`, `n <= 64`, of associated data, followed by
+/// zeroes.
+///
+/// A header of 16 or 24 bytes, as wavey-rt has them, is loaded eight bytes at a
+/// time: the masked load would wait if the caller has only just written it, with
+/// more than one store ([`Backend::x_load_header`]). An empty slice need not point
+/// to memory, and a load of which the mask takes nothing would still look for the
+/// page: hundreds of cycles if there is none.
+///
+/// # Safety
+///
+/// AVX-512F, AVX-512BW, BMI2; `p` valid for reads of `n` bytes.
+#[inline(always)]
+unsafe fn load_header(p: *const u8, n: usize) -> __m512i {
+    debug_assert!(n <= BYTES);
+    // SAFETY: 24 or 16 bytes from `p` if `n` is that; the mask covers `n` bytes
+    // and nothing else.
+    unsafe {
+        match n {
+            24 => _mm512_zextsi256_si512(_mm256_inserti128_si256::<1>(
+                _mm256_zextsi128_si256(load_halves(p)),
+                _mm_loadl_epi64(p.add(16).cast()),
+            )),
+            16 => _mm512_zextsi128_si512(load_halves(p)),
+            0 => _mm512_setzero_si512(),
+            _ => _mm512_maskz_loadu_epi8(first_bytes(n), p.cast()),
+        }
+    }
 }
 
 /// Loads `V` vectors.
@@ -389,15 +420,15 @@ impl Sums {
 /// AVX-512F, AVX-512BW, BMI2, VPCLMULQDQ.
 #[inline(always)]
 unsafe fn ghash_aad(k: &KeyData, aad: &[u8]) -> __m512i {
-    // SAFETY: the mask covers the bytes that are left and nothing else. Lanes
-    // past the last block are zero.
+    // SAFETY: loads the bytes that are left and nothing else. Lanes past the last
+    // block are zero.
     unsafe {
         let (mut p, mut rem) = (aad.as_ptr(), aad.len());
         let mut y = _mm512_setzero_si512();
         // More than one vector is rare: the wire has 24 bytes.
         while rem > 0 {
             let n = rem.min(BYTES);
-            let x = reverse(_mm512_maskz_loadu_epi8(first_bytes(n), p.cast()));
+            let x = reverse(load_header(p, n));
             let mut sums = Sums::zero();
             sums.mul(xor(x, y), powers(k, n.div_ceil(16)));
             y = _mm512_zextsi128_si512(sums.total());
@@ -648,17 +679,22 @@ unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
     // out every byte from `rem` on, and masked loads and stores do not access
     // what is left out; the pointers are made with `wrapping_add` because the
     // last vector may start up to 15 bytes after `rem`. All loads come before
-    // the first store.
+    // the first store. Of an empty message, which need not point to memory, there
+    // is neither: the masks would keep them from a fault, but not from the
+    // hundreds of cycles it takes to find that there is no page.
     unsafe {
         let last_at = BYTES * (V - 1);
         let last_mask = first_bytes(rem.saturating_sub(last_at));
         // Not used if `V == 1`.
         let prev_mask = first_bytes(rem + BYTES - last_at);
+        let empty = V == 1 && rem == 0;
 
         let mut data = [_mm512_setzero_si512(); V];
         for (j, d) in data.iter_mut().enumerate() {
             let p = src.wrapping_add(BYTES * j);
-            *d = if j + 1 == V {
+            *d = if empty {
+                _mm512_setzero_si512()
+            } else if j + 1 == V {
                 _mm512_maskz_loadu_epi8(last_mask, p.cast())
             } else if j + 2 == V {
                 _mm512_maskz_loadu_epi8(prev_mask, p.cast())
@@ -689,7 +725,9 @@ unsafe fn last_vectors<const V: usize, const OPEN: bool, const WHOLE: bool>(
                 _mm512_storeu_si512(p.cast(), *v);
             } else {
                 let m = if j + 1 == V { last_mask } else { prev_mask };
-                _mm512_mask_storeu_epi8(p.cast(), m, *v);
+                if !empty {
+                    _mm512_mask_storeu_epi8(p.cast(), m, *v);
+                }
                 // GHASH pads the ciphertext with zeroes.
                 *v = _mm512_maskz_mov_epi8(m, *v);
             }
@@ -716,17 +754,16 @@ unsafe fn short<const V: usize, const OPEN: bool>(
     dst: *mut u8,
     len: usize,
 ) -> __m128i {
-    // SAFETY: the mask covers `aad` and nothing else. The first block of the
-    // associated data is `a + n + 1 <= 16` blocks from the end; the fourth
-    // lane is free for the lengths, with `H^1`.
+    // SAFETY: `aad` is at most 48 bytes. Its first block is `a + n + 1 <= 16` blocks
+    // from the end; the fourth lane is free for the lengths, with `H^1`.
     unsafe {
         let (aad_bits, bits) = bit_lengths(aad.len(), len);
         let lengths = Generic::x_from_limbs(aad_bits, bits);
         let blocks = aad.len().div_ceil(16) + len.div_ceil(16) + 1;
-        let x = reverse(_mm512_maskz_loadu_epi8(
-            first_bytes(aad.len()),
-            aad.as_ptr().cast(),
-        ));
+        // Without the pin the compiler puts what follows into each branch of
+        // `load_header` in some builds (full LTO for Zen 5), and a seal of 160 bytes
+        // takes 5 to 8 cycles more.
+        let x = pin_zmm(reverse(load_header(aad.as_ptr(), aad.len())));
         let mut sums = Sums::zero();
         sums.mul(
             _mm512_inserti32x4::<3>(x, lengths),
@@ -855,26 +892,60 @@ unsafe fn pass<const OPEN: bool>(
 // Key setup and entry points
 // ---------------------------------------------------------------------------
 
-/// Puts `KeyData::hx` of a key from the generic key setup into this kernel's
-/// layout (at the top of this file).
+/// The reduced product of the entries in each lane of `a` and of `b`.
+///
+/// # Safety
+///
+/// AVX-512F, VPCLMULQDQ.
+#[inline(always)]
+unsafe fn product(a: __m512i, b: __m512i) -> __m512i {
+    // SAFETY: register-only.
+    unsafe {
+        let mut sums = Sums::zero();
+        sums.mul(a, b);
+        sums.reduce()
+    }
+}
+
+/// The lowest lane of `v` in every lane.
+///
+/// # Safety
+///
+/// AVX-512F.
+#[inline(always)]
+unsafe fn first(v: __m512i) -> __m512i {
+    // SAFETY: register-only.
+    unsafe { _mm512_shuffle_i32x4::<0>(v, v) }
+}
+
+/// Fills the tables with the powers of `H` from `one`, the entry of `H` itself: two
+/// products of two lanes for `H^2` to `H^4`, three of four lanes for `H^5` to `H^16`
+/// and one for `H^20` to `H^32`.
 ///
 /// # Safety
 ///
 /// All of the kernel's features.
 #[inline(always)]
-unsafe fn lay_out(k: &mut KeyData) {
-    // SAFETY: reads entries of `h` (checked indices) and writes the 128 bytes
-    // of `hx`.
+unsafe fn powers_of_h(k: &mut KeyData, one: __m128i) {
+    // SAFETY: writes the 256 bytes of `h` and the 128 bytes of `hx`.
     unsafe {
-        let h = |p: usize| _mm_loadu_si128(k.h[POWERS - p].as_ptr().cast());
-        let near = _mm512_castsi128_si512(h(16));
-        let near = _mm512_inserti32x4::<1>(near, h(12));
-        let near = _mm512_inserti32x4::<2>(near, h(8));
-        let near = _mm512_inserti32x4::<3>(near, h(4));
         // The product of two entries is the entry of the summed exponent.
-        let mut sums = Sums::zero();
-        sums.mul(near, splat(h(16)));
-        let far = sums.reduce();
+        let two = square(one, _mm_set_epi64x(0, POLY as i64));
+        // The highest power in the lowest lane, as in the table.
+        let p2 = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(two), one);
+        let p4 = _mm512_shuffle_i64x2::<0b01_00_01_00>(product(p2, splat(two)), p2);
+        let four = first(p4);
+        let p8 = product(p4, four);
+        let eight = first(p8);
+        let p12 = product(p4, eight);
+        let p16 = product(p8, eight);
+        store(k.h.as_mut_ptr().cast(), &[p16, p12, p8, p4]);
+        // `[H^16, H^12, H^8, H^4]`.
+        let near = _mm512_shuffle_i64x2::<0b10_00_10_00>(
+            _mm512_shuffle_i64x2::<0>(p16, p12),
+            _mm512_shuffle_i64x2::<0>(p8, p4),
+        );
+        let far = product(near, first(p16));
         let limbs = _mm512_unpacklo_epi64(xor(far, swap(far)), xor(near, swap(near)));
         store(k.hx.as_mut_ptr().cast(), &[far, limbs]);
     }
@@ -930,6 +1001,7 @@ pub(crate) static KERNEL: Imp = Imp {
     },
     ops: Ops {
         setup,
+        used: size_of::<KeyData>(),
         seal,
         open,
         #[cfg(test)]
@@ -937,20 +1009,32 @@ pub(crate) static KERNEL: Imp = Imp {
     },
 };
 
+/// `setup_here`, and nothing of it left on the stack.
+///
+/// # Safety
+///
+/// As `setup_here`.
+unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
+    secret_bytes::with_clean_stack::<{ super::SETUP_STACK }, _>(|| {
+        // SAFETY: the caller's contract.
+        unsafe { setup_here(store, key) }
+    });
+}
+
 // The entry points, as the `kernel!` macro makes them for the other kernels.
 with_features! {
     /// # Safety
     ///
     /// The CPU must support this kernel's features; `store` is valid for writes
     /// of a whole `Store` and holds zeroes.
-    unsafe fn setup(store: *mut Store, key: &[u8; 32]) {
+    unsafe fn setup_here(store: *mut Store, key: &[u8; 32]) {
         // SAFETY: the features are enabled here and present per the caller's
         // contract; all zeroes is a valid `KeyData`, and the store is the
         // caller's alone.
         unsafe {
             let k = &mut *store.cast::<KeyData>();
-            gcm::key_setup::<Generic>(k, key);
-            lay_out(k);
+            let one = gcm::keys_and_first_power::<Generic>(k, key);
+            powers_of_h(k, one);
         }
     }
 

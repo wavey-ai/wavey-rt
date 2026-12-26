@@ -254,9 +254,9 @@ fn key_memory(made: &Made) -> &[u8] {
 
 /// What there is in the memory of the session's keys: the words among `secrets` must be
 /// there, and of a fast kernel's keys nothing else but two pointers in each, and the two
-/// keys of the hello messages. The portable kernel keeps its round keys in a bitsliced
-/// form that this test does not compute; the comparison of two keys in [`Twice`] finds
-/// those too.
+/// keys of the hello messages. The kernels without AES instructions keep their round keys
+/// in a bitsliced form that this test does not compute; the comparison of two keys in
+/// [`Twice`] finds those too.
 fn check_key_memory(made: &Made, secrets: &Secrets) {
     let words = key_memory(made).as_chunks::<8>().0;
     let long = words
@@ -265,16 +265,16 @@ fn check_key_memory(made: &Made, secrets: &Secrets) {
         .filter(|x| x.iter().filter(|b| **b != 0).count() > 4);
     let (known, other): (Vec<_>, Vec<_>) =
         long.partition(|x| secrets.contains_key(&u64::from_ne_bytes(*x)));
-    // For each direction 15 round keys and 8 powers at the least; the portable kernel has
+    // For each direction 15 round keys and 8 powers at the least; a bitsliced kernel has
     // for each power its two halves and their sum.
-    let portable = aead_kernel() == "portable";
-    let least = if portable { 8 * 3 } else { 2 * (15 + 8) };
+    let bitsliced = aead_kernel() == "portable" || aead_kernel().starts_with("bitsliced-");
+    let least = if bitsliced { 8 * 3 } else { 2 * (15 + 8) };
     assert!(
         known.len() >= 2 * least,
         "{} words of the key's tables",
         known.len()
     );
-    if !portable {
+    if !bitsliced {
         assert!(
             (2 * 4..=2 * (4 + 2)).contains(&other.len()),
             "{} words that this test does not know",

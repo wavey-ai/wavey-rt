@@ -96,7 +96,7 @@ pub fn left_behind<S: Copy>(secrets: [S; 2], mut call: impl FnMut(&S)) -> Vec<Le
 /// with zeroes at its end, in bytes: words that are not zero, whatever they are. `None` if
 /// there are not as many zeroes in a row. What the call does after that, to free memory
 /// say, writes over the upper ones again: for `wiped`, take a few kB less than what the
-/// function wipes.
+/// function wipes, or all of it if it does nothing after that.
 ///
 /// A few bytes, up to [`OF_THE_WIPE`], are of the function that does the wiping, and of one
 /// that wiped its own part of the stack before, further down. If it is more, something in
@@ -115,17 +115,53 @@ pub fn deeper_than_wiped(wiped: usize, mut call: impl FnMut()) -> Option<usize> 
     let mut deeper = 0;
     for position in 0..4 {
         let after = stack.after_on(PAINT, position, &mut call);
-        // Where the lowest run of zeroes begins that is long enough.
-        let mut zeroes = 0;
-        let end = after.iter().position(|b| {
+        // Where the highest run of zeroes begins that is long enough. There may be others
+        // further down, wiped by a function that was called before, or never written to
+        // but as the zeroes of an array: what is between them and this one was not wiped.
+        let (mut zeroes, mut begins) = (0, None);
+        for (i, b) in after.iter().enumerate() {
             zeroes = if *b == 0 { zeroes + 1 } else { 0 };
-            zeroes == wiped
-        })?;
-        let below = after[..end + 1 - wiped].chunks(8);
+            if zeroes == wiped {
+                begins = Some(i + 1 - wiped);
+            }
+        }
+        let below = after[..begins?].chunks(8);
         let left = below.filter(|word| word.iter().any(|b| ![0, PAINT].contains(b)));
         deeper = deeper.max(8 * left.count());
     }
     Some(deeper)
+}
+
+/// How much of the stack was wiped at the end of `call`, by itself and by what it has called:
+/// from the deepest byte that was written up to the highest `least` zeroes in a row. `None`
+/// if there are not as many.
+///
+/// This is for a function that wipes its own part of the stack after another, further down,
+/// has wiped what that needed. [`deeper_than_wiped`] finds the zeroes of the other, too, and
+/// says nothing about whether those of the function itself are enough. If they are, they
+/// reach down to the others, and it is more in all than what the other wipes: by the frames
+/// between the two, at least.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+pub fn wiped_in_all(least: usize, mut call: impl FnMut()) -> Option<usize> {
+    const PAINT: u8 = 0xA5;
+    // As in `deeper_than_wiped`.
+    call();
+    let mut stack = crate::stack::Stack::new();
+    let mut all = usize::MAX;
+    for position in 0..4 {
+        let after = stack.after_on(PAINT, position, &mut call);
+        let deepest = after.iter().position(|b| *b != PAINT)?;
+        let mut zeroes = 0;
+        let highest = after.iter().rposition(|b| {
+            zeroes = if *b == 0 { zeroes + 1 } else { 0 };
+            zeroes == least
+        })?;
+        all = all.min(highest + least - deepest);
+    }
+    Some(all)
 }
 
 /// What `secret_bytes::wipe_stack` itself uses below the bytes that it wipes, at the most:

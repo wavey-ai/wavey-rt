@@ -181,6 +181,23 @@ impl Four {
             }
         }))
     }
+    /// `vpermq`: lane `p >> 2·i & 3` in lane i.
+    fn permuted(self, p: i32) -> Self {
+        assert!((0..256).contains(&p));
+        self.lanes(core::array::from_fn(|i| (p >> (2 * i) & 3) as usize))
+    }
+    /// `vpblendd` on lanes of 64 bits: both bits of a lane set or both clear.
+    fn blended(self, other: Self, m: i32) -> Self {
+        assert!((0..256).contains(&m));
+        self.pick(
+            other,
+            core::array::from_fn(|i| {
+                let bits = m >> (2 * i) & 3;
+                assert!(bits == 0 || bits == 3, "half a lane of 64 bits");
+                bits == 3
+            }),
+        )
+    }
     /// A shift to the left by `bits` in each lane, in which the bits above 64 are
     /// lost, as with the instructions: if that can happen, any value can come out.
     fn up(self, bits: u32) -> Self {
@@ -240,11 +257,23 @@ mod lanes_of_ranges {
         fn alternate(self, other: Self) -> Self {
             self.pick(other, [false, true, false, true])
         }
+        fn permute<const P: i32>(self) -> Self {
+            self.permuted(P)
+        }
+        fn blend<const M: i32>(self, other: Self) -> Self {
+            self.blended(other, M)
+        }
         fn mask((): (), _: Mask) -> Self {
             Self([R::upto(u64::MAX); 4])
         }
         fn or_if(self, yes: Self, _: Self) -> Self {
             self.zip(yes, R::union)
+        }
+        fn wide(self) -> Self {
+            self
+        }
+        fn select_row((): (), _: &[[u64; 12]; 8], _: u64) -> [u64; 12] {
+            panic!("not for ranges")
         }
     }
 
@@ -350,11 +379,20 @@ mod lanes_of_ranges {
         fn alternate(self, other: Self) -> Self {
             self.pick(other, [false, true, false, true])
         }
+        fn permute<const P: i32>(self) -> Self {
+            self.permuted(P)
+        }
+        fn blend<const M: i32>(self, other: Self) -> Self {
+            self.blended(other, M)
+        }
         fn mask((): (), _: Mask) -> Self {
             Self([R::upto(u64::MAX); 4])
         }
         fn or_if(self, yes: Self, _: Self) -> Self {
             self.zip(yes, R::union)
+        }
+        fn select_row((): (), _: &[[u64; 12]; 8], _: u64) -> [u64; 12] {
+            panic!("not for ranges")
         }
     }
 }

@@ -12,6 +12,7 @@
 gf256-simd      core           *      the FEC kernels, third_party/gf256-simd
 
 aes-gcm-simd    core           *      AES-256-GCM, third_party/session-crypto/aes-gcm-simd
+blake3-simd     core           *      BLAKE3, third_party/session-crypto/blake3-simd
 ml-kem-simd     core           *      ML-KEM-768, third_party/session-crypto/ml-kem-simd
 x25519-simd     core           *      X25519, third_party/session-crypto/x25519-simd
 secret-bytes    core,identity  *      comparing, wiping, random bytes, third_party/session-crypto/secret-bytes

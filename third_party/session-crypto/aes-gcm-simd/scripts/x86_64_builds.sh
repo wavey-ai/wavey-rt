@@ -23,14 +23,15 @@ export AES_GCM_SIMD_RESIDUE_LONG=1
 # `lto = false` Cargo still does thin LTO among the units of one crate, so with
 # one unit there is none at all.
 #
-# Not here, because it does leave something: `opt-level` 1, "s" and "z", and
-# `lto = "off"` with more than one unit.
+# Not here, because the kernels with AES instructions do leave something:
+# `opt-level` 1, "s" and "z", and `lto = "off"` with more than one unit. The others
+# must not leave anything there either: `tools/check.sh` looks at "s" and "z".
 #
-# On a Zen 3 `native` fails in `stack_moves.sh`: the AVX-512 open, which that CPU
-# cannot run, then has one move of 64 bytes of received ciphertext. So it has with
-# the oldest compiler for x86-64-v3 at `opt-level` 2, which is not in the list
-# for that reason: it costs time where it crosses a page, and is no secret. The
-# residue test passes in both.
+# On a Zen 3 `native` (and `znver3` anywhere) fails in `stack_moves.sh`: the
+# AVX-512 open, which that CPU cannot run, then has one move of 64 bytes of received
+# ciphertext. So it has with the oldest compiler for x86-64-v3 in more than one
+# unit, which is not in the list for that reason: it costs time where it crosses a
+# page, and is no secret. The residue test passes in both.
 builds="
 thin                $here
 thin-1-unit         $here    -                           CODEGEN_UNITS=1

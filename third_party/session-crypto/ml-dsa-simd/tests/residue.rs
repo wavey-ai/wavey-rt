@@ -11,7 +11,30 @@ use ml_dsa_simd::{SigningKey, EXPANDED_KEY_LEN, SIGNATURE_LEN};
 use test_support::registers::left_in_registers;
 use test_support::residue::{assert_none, deeper_than_wiped, left_behind, Left, OF_THE_WIPE};
 
-const SEEDS: [[u8; 32]; 2] = [[0x5A; 32], [0xC3; 32]];
+/// Two seeds. The signatures that their keys make in this test begin with the same three
+/// bytes: the second seed was searched for that.
+///
+/// When signing has wiped the registers, the finished signature is still to be moved to
+/// where the caller wants it. For AArch64 the compiler moves the first three bytes by
+/// themselves, two of them and one, and the third stays in x9 (25 December 2026). It is
+/// public, but one byte does not say where it comes from: if [`is_public`] took pieces as
+/// short as that, it would take one in twenty secret bytes for a part of the signature.
+/// So it does not, and the two signatures do not differ in these bytes instead. Whatever
+/// does differ in a register is still found, be it a single bit.
+const SEEDS: [[u8; 32]; 2] = [[0x5A; 32], repeated(0xC3B2_E3C5)];
+
+/// Another `K` for the key of the first seed, with which its signature begins with the
+/// same three bytes, too.
+const OTHER_K: [u8; 32] = repeated(0xC37B_D3DB);
+
+const fn repeated(n: u32) -> [u8; 32] {
+    let (n, mut bytes, mut i) = (n.to_le_bytes(), [0; 32], 0);
+    while i < 32 {
+        bytes[i] = n[i % 4];
+        i += 1;
+    }
+    bytes
+}
 
 /// `STACK` in `src/sign.rs`.
 const WIPED: usize = 48 * 1024;
@@ -170,13 +193,15 @@ fn of_the_key() {
 /// that everything that differs is secret, but for the signature.
 fn of_the_mask() {
     let mut keys = [expanded(&SEEDS[0]); 2];
-    keys[1][32..64].copy_from_slice(&SEEDS[1]);
+    keys[1][32..64].copy_from_slice(&OTHER_K);
     signing("signing, with two masks", keys);
 }
 
 /// With the key made in the call, so that it is at the same address each time.
 fn signing(what: &str, keys: [[u8; EXPANDED_KEY_LEN]; 2]) {
     let public = keys.each_ref().map(public);
+    let [a, b] = public.each_ref().map(|p| &p[3]);
+    assert!(a[..3] == b[..3] && a != b, "see `SEEDS`");
     let mut signature = Box::new([0; SIGNATURE_LEN]);
     check(what, keys, &public, |bytes| {
         let key = SigningKey::from_expanded(bytes).expect("a key");
