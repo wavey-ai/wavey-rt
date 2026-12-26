@@ -800,6 +800,32 @@ fn repairs_that_are_the_last_help_leave_as_with_spread() {
     assert!(behind(&second(FrameEnd, 60_000, 16, false)));
 }
 
+/// Frames of one packet, as audio, have no end to wait for: every datagram of
+/// both ends is the same with either setting, and leaves at the same time.
+#[test]
+fn frames_of_one_packet_are_sent_and_asked_for_as_with_spread() {
+    for (rtt_ms, loss, burst_len) in [(13, 5.0, 1.0), (40, 10.0, 4.0), (90, 5.0, 1.0)] {
+        for seed in 0..8 {
+            let [spread, frame_end] = [Spread, FrameEnd].map(|timing| {
+                let c = SimCase {
+                    mode: DeliveryMode::Immediate,
+                    repair_timing: [timing; 2],
+                    burst_len,
+                    secs: 20,
+                    pace: wiresim::Pace::MeshVideo,
+                    ..SimCase::new(rtt_ms, 200, loss, 0.2)
+                };
+                simulate(&c, 0xA0D1 + seed)
+            });
+            assert!(spread.repairs_pro > 0 && spread.pkts_rexmit > 0);
+            // One packet each: 24 frames a second and nothing more.
+            assert!((400..=spread.frames_total).contains(&spread.delivered));
+            assert_eq!(spread.wire_hash, frame_end.wire_hash, "{rtt_ms} ms");
+            assert_eq!(spread.delay_mean_us, frame_end.delay_mean_us, "{rtt_ms} ms");
+        }
+    }
+}
+
 /// Every mix of ends works, and `FrameEnd` at the sender is what counts.
 #[test]
 fn frames_come_sooner_with_any_peer() {

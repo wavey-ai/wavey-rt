@@ -312,7 +312,7 @@ impl Session {
     /// 10 frames a second, 100 ms.
     #[inline]
     pub(super) fn expects_repairs(&self, now_us: u64) -> bool {
-        let recent_us = if self.asks_at_frame_end() {
+        let recent_us = if self.asks_at_frame_end() && self.newest_frame_has_end() {
             250_000
         } else {
             100_000
@@ -326,7 +326,7 @@ impl Session {
     /// (other) repairs are still to come: what is missing is asked for once
     /// they have stopped.
     pub(super) fn note_frame_end(&mut self, now_us: u64, end: u32) {
-        if !self.asks_at_frame_end() {
+        if !self.asks_at_frame_end() || !self.newest_frame_has_end() {
             return;
         }
         if self.frame_repair_end == end {
@@ -358,6 +358,13 @@ impl Session {
         if self.has_holes() && self.holes.first_naks_at(now_us + quiet, wait) {
             self.holes_due_dirty = true;
         }
+    }
+
+    /// Whether the newest frame has several packets. One of a single packet,
+    /// as audio, has no end to wait for, and its repairs come at any time.
+    #[inline]
+    fn newest_frame_has_end(&self) -> bool {
+        self.newest_frame_seq != self.expected_tail_seq
     }
 
     /// Whether packets overtake each other so widely that a frame still comes
@@ -398,10 +405,7 @@ impl Session {
     /// late. How old the frame is the receiver cannot know, only that it is
     /// newer than the last packet that arrived before it.
     fn is_too_late_to_wait(&self, now_us: u64, first: u32) -> bool {
-        // (Packets that are a frame each, as audio, do not wait for one.)
-        if self.newest_frame_seq == self.expected_tail_seq
-            || !seq_lt(first, self.newest_frame_seq)
-        {
+        if !self.newest_frame_has_end() || !seq_lt(first, self.newest_frame_seq) {
             return false;
         }
         let Some(last) = self.rcv.slot(self.rcv_highest) else {
