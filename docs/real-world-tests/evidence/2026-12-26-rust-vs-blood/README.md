@@ -60,6 +60,9 @@ The protocol alone, one thread and no network (`netsim`): 671 ms, against 769 fo
 
 ## Where Blood is better
 
+*This is about our default. Right after this run we ran the same cases with `RepairTiming::FrameEnd`, an option:
+[51% fewer late frames than with Blood's pool server](../2026-12-26-frame-end/README.md).*
+
 Late frames, when viewers lose packets. A frame counts as late here if its delay is more than half a frame interval
 longer than that of the viewer's quickest frame; `late_pct` in runs.csv is their share.
 
