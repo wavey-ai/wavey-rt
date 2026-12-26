@@ -75,7 +75,8 @@ pub struct AdmissionLimits {
     /// answered and its caller tries again
     /// ([`EngineStats::hello_no_room`]). Sessions of
     /// [`Engine::add_session`] and [`Engine::connect`] do not count. An idle
-    /// session takes 9 to 11 KB, 4.4 KB of it for its keys. Default 65,536.
+    /// session takes 8 KB, 4.4 KB of it for its keys, also when it has had a
+    /// stream that ended some ten seconds ago. Default 65,536.
     pub max_sessions: usize,
     /// Most new callers at once that have not been heard from at all
     /// (normally one round trip's worth of them). One that has been silent

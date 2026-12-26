@@ -1159,6 +1159,7 @@ impl Engine {
         self.run_pass(now_us)?;
         self.ring_send_now(now_us, &mut failed)?;
         self.trim_rx();
+        self.tidy(now_us);
         pass_result(failed, &mut self.send_error)
     }
 
@@ -1259,6 +1260,7 @@ impl Engine {
                 }
                 self.ring_send_now(now_us, &mut failed)?;
             }
+            self.tidy(now_us);
             if visible
                 || expired
                 || arrived

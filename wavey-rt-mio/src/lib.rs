@@ -99,6 +99,7 @@ mod punctual;
 pub mod queue;
 #[cfg(target_os = "linux")]
 mod ring_io;
+mod tidy;
 #[cfg(target_os = "linux")]
 pub mod uring;
 
@@ -527,6 +528,7 @@ pub struct Engine {
     shard_again: bool,
     /// See [`EngineConfig::feedback_wait_us`].
     quiet: feedback_wait::Quiet,
+    tidy: tidy::Tidy,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1899,6 +1901,12 @@ pub struct EngineStats {
     /// Sleeps of the engine's thread that arriving datagrams could not end
     /// ([`EngineConfig::feedback_wait_us`]).
     pub quiet_waits: u64,
+    /// Places in the table of sessions, 192 bytes each. A place whose session
+    /// is gone is given to a new one, so there are as many as the engine has
+    /// held sessions at once.
+    pub session_slots: u64,
+    /// Sessions that wait for a point in time: at most one timer each.
+    pub timers: u64,
 }
 
 const HELLO_LEN: usize = COMMON_HDR_LEN + HANDSHAKE_PAYLOAD_LEN;
@@ -2223,6 +2231,7 @@ impl Engine {
             tuning,
             shard,
             quiet: feedback_wait::Quiet::new(config.feedback_wait_us),
+            tidy: tidy::Tidy::new(),
         })
     }
 
@@ -2386,6 +2395,8 @@ impl Engine {
             shard_received: self.shard.as_ref().map_or(0, |l| l.received),
             shard_dropped: self.shard.as_ref().map_or(0, |l| l.dropped),
             quiet_waits: self.quiet.waits,
+            session_slots: self.slots.len() as u64,
+            timers: self.deadlines.len() as u64,
             ..EngineStats::default()
         }
     }
@@ -2492,7 +2503,6 @@ impl Engine {
         self.held.expect(cfg.delivery_mode);
         let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, peer, now_us);
-        sess.warm_up();
         let use_pqc = sess.config().crypto.is_none();
         let asked_us = sess.latency_us().min(u32::MAX.into());
         let entry = &mut self.slots[slot_idx];
@@ -2568,7 +2578,6 @@ impl Engine {
         self.held.expect(cfg.delivery_mode);
         let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, peer, now_us);
-        sess.warm_up();
         let entry = &mut self.slots[slot_idx];
         entry.local_id = conn_id;
         entry.peer_id = peer_id;
@@ -2748,6 +2757,7 @@ impl Engine {
     #[inline(always)]
     fn schedule_send(&mut self, idx: usize) {
         self.slots[idx].sends = true;
+        self.tidy.sent = true;
         self.set_due(idx, Some(0));
     }
 
@@ -3459,7 +3469,6 @@ impl Engine {
         self.held.expect(cfg.delivery_mode);
         let mut sess = Box::new(Session::new(cfg));
         sess.paths_mut().add_or_update(0, from, now_us);
-        sess.warm_up();
         let e = &mut self.slots[idx];
         e.local_id = id;
         e.peer_id = peer_conn_id;
@@ -4014,6 +4023,7 @@ impl Engine {
         self.run_pass(now_us)?;
         // Everything due has left.
         self.trim_rx();
+        self.tidy(now_us);
         pass_result(failed, &mut self.send_error)
     }
 
@@ -4344,7 +4354,7 @@ impl Engine {
         let staged = self.ring_deadline();
         #[cfg(not(target_os = "linux"))]
         let staged = None;
-        let wake_at = self.adm.wake_at;
+        let wake_at = self.adm.wake_at.min(self.tidy.at_us);
         due.into_iter()
             .chain(self.outbox.deadline())
             .chain(staged)
