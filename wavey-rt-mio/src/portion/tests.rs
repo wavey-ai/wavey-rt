@@ -227,6 +227,34 @@ fn by_itself_from_many_sessions_on() {
     assert_eq!(side.waiting(now), 0);
 }
 
+/// What counts is how many sessions there are: not the slots that have been in
+/// use, and not who has a deadline.
+#[test]
+fn sessions_that_come_and_go_are_counted() {
+    let mut side = Side::with(BY_ITSELF + 2, IoBackend::Epoll);
+    side.decides_itself();
+    let mut now = T0;
+    // Gone after the round before, there again, sessions that report.
+    for (gone, new, reporting) in [(2, 0, BY_ITSELF), (1, 0, BY_ITSELF - 1), (1, 2, BY_ITSELF - 2)] {
+        for _ in 0..gone {
+            let (_, id) = side.peers.pop().unwrap();
+            assert!(side.eng.remove_session(id));
+        }
+        // (Nothing has come for these yet: they have no deadline.)
+        side.add(new, DeliveryMode::Immediate, 40_000);
+        now += REPORT_US;
+        assert_eq!(side.waiting(now), reporting);
+        side.pass_and_arrival(now);
+        let on = reporting + new >= BY_ITSELF;
+        assert_eq!(side.waiting(now) != 0, on, "{} sessions", reporting + new);
+        // The rest of this round.
+        side.pass(now);
+        side.pass(now);
+        assert_eq!((side.take(now), side.waiting(now)), (1, 0));
+    }
+    assert_eq!(side.eng.slots.len(), BY_ITSELF + 2);
+}
+
 /// What the application asks for goes before the number of sessions, until it
 /// leaves the choice to the engine again.
 #[test]
