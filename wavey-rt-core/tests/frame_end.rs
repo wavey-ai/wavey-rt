@@ -316,15 +316,17 @@ fn windows(out: &[Vec<u8>]) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Behind a frame of up to 200 packets a repair also covers the frame before,
-/// up to 96 packets, unless the receiver has acknowledged that one. `fec_window` is 48.
+/// Behind a frame of 2 to 200 packets a repair also covers the frames before,
+/// up to 96 packets, unless the receiver has acknowledged them or they are too
+/// old to be of use. `fec_window` is 48.
 #[test]
-fn a_repair_behind_a_frame_covers_the_frame_before() {
+fn a_repair_behind_a_frame_covers_the_frames_before() {
     for (packets, most) in [
-        (10, 48),
-        (24, 48),
-        (30, 60),
-        (40, 80),
+        (1, 48),
+        (2, 96),
+        (10, 96),
+        (24, 96),
+        (30, 96),
         (48, 96),
         (60, 96),
         (200, 96),
@@ -336,7 +338,6 @@ fn a_repair_behind_a_frame_covers_the_frame_before() {
             report_loss(&mut tx, 100_000);
             let most = if timing == Spread { 48 } else { most };
             for id in 0..8 {
-                let first = id * packets;
                 let out = frame(
                     &mut tx,
                     41_667 * u64::from(id),
@@ -347,14 +348,105 @@ fn a_repair_behind_a_frame_covers_the_frame_before() {
                 let packets_sent = out.iter().filter(|d| !is_repair(d)).count();
                 assert_eq!(packets_sent, packets as usize);
                 assert!(widths.iter().all(|w| w.1 <= most), "{packets}: {widths:?}");
-                if timing == FrameEnd && first >= most {
-                    assert_eq!(widths.last().unwrap().1, most, "{packets}: {widths:?}");
+                // (Of 200 ms: this frame and the four before it.)
+                let sent = (id.min(4) + 1) * packets;
+                if timing == FrameEnd && packets > 1 && !widths.is_empty() {
+                    let widest = most.min(sent);
+                    assert_eq!(widths.last().unwrap().1, widest, "{packets}: {widths:?}");
                 }
             }
             // The receiver has it all: nothing before the next frame is covered.
             acknowledge(&mut tx, 8 * packets, 400_000);
             let out = frame(&mut tx, 400_000, 8, packets as usize * 1_316 / PAYLOAD);
             assert!(windows(&out).iter().all(|w| w.0 >= 8 * packets));
+        }
+    }
+}
+
+/// The datagrams of frame `id` in exactly `packets` packets.
+fn frame_of(tx: &mut Session, now: u64, id: u32, packets: usize) -> Vec<Vec<u8>> {
+    let out = frame(tx, now, id, packets * 1_316 / PAYLOAD);
+    assert_eq!(out.iter().filter(|d| !is_repair(d)).count(), packets);
+    out
+}
+
+/// The sequences a repair covers behind a frame of `packets` that follows a
+/// keyframe of `key`, of which the receiver has `acked`.
+fn covered_behind(key: usize, acked: u32, packets: usize) -> Vec<(u32, u32)> {
+    let mut tx = session(FrameEnd);
+    report_loss(&mut tx, 100_000);
+    frame_of(&mut tx, 0, 0, key);
+    if acked > 0 {
+        acknowledge(&mut tx, acked, 30_000);
+    }
+    let mut out = windows(&frame_of(&mut tx, 41_667, 1, packets));
+    out.dedup();
+    out
+}
+
+/// A repair that covers a small part of a keyframe has too many of its missing
+/// packets in it, and mends nothing of its own frame either.
+#[test]
+fn a_repair_stops_short_of_a_keyframe_it_covers_little_of() {
+    // 82 of 84 packets, and 56 of 110.
+    assert_eq!(covered_behind(84, 0, 14), [(2, 96)]);
+    assert_eq!(covered_behind(110, 0, 40), [(54, 96)]);
+    // 56 of 240 is less than half, but not if the receiver has 130 of them.
+    assert_eq!(covered_behind(240, 0, 40), [(240, 40)]);
+    assert_eq!(covered_behind(240, 130, 40), [(184, 96)]);
+    // A frame twice as long is no keyframe.
+    assert_eq!(covered_behind(120, 0, 60), [(84, 96)]);
+    assert_eq!(covered_behind(130, 0, 60), [(130, 60)]);
+    // Early in a long frame, before the ones that wait for its end.
+    let early = covered_behind(720, 0, 120);
+    assert!(early.iter().all(|w| w.0 >= 720), "{early:?}");
+    assert_eq!(early.last(), Some(&(744, 96)));
+
+    // The frame behind the next one covers both, and nothing of the keyframe.
+    let mut tx = session(FrameEnd);
+    report_loss(&mut tx, 100_000);
+    frame_of(&mut tx, 0, 0, 240);
+    frame_of(&mut tx, 41_667, 1, 40);
+    let out = windows(&frame_of(&mut tx, 83_333, 2, 40));
+    assert!(out.iter().all(|w| *w == (240, 80)), "{out:?}");
+}
+
+/// The end of a keyframe did not fit the queue of the link, nor did a repair
+/// behind it.
+#[test]
+fn the_frames_behind_a_cut_keyframe_mend_it_or_themselves() {
+    // `cut` packets of the keyframe do not come, and of the frame behind it
+    // the first `lost`. Then `whole` says how many frames later the keyframe
+    // is complete, if ever, and the next frame has to be complete at once.
+    for (key, packets, loss_ppm, cut, lost, whole) in [
+        (84, 14, 400_000, 40, 0, Some(3)),
+        (240, 40, 100_000, 100, 8, None),
+    ] {
+        let (mut tx, mut rx) = (session(FrameEnd), session(FrameEnd));
+        report_loss(&mut tx, loss_ppm);
+        let mut got = vec![0; 5];
+        for id in 0..5u32 {
+            let now = 50_000 + 41_667 * u64::from(id);
+            let count = if id == 0 { key } else { packets };
+            for (i, mut d) in frame_of(&mut tx, now - 45_000, id, count).into_iter().enumerate() {
+                let seq = CommonHeader::decode(&d).unwrap().seq as usize;
+                let comes = match id {
+                    0 => !is_repair(&d) && seq < key - cut,
+                    1 => i >= lost,
+                    _ => true,
+                };
+                if comes {
+                    rx.on_datagram(now, &mut d);
+                }
+            }
+            while let Some(f) = rx.recv_packet_with(now, |p, _| p.frame_id) {
+                got[f as usize] += 1;
+            }
+            if let Some(whole) = whole {
+                assert_eq!(got[0] == key, id >= whole, "{id}: {got:?}");
+            } else if id == 1 {
+                assert_eq!(rx.stats().pkts_fec_recovered, lost as u64, "{got:?}");
+            }
         }
     }
 }
