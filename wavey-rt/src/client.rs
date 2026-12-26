@@ -1645,9 +1645,14 @@ fn listener_loop(
 
         // Statistics: when a reader asked, and every 20 ms while readers
         // have been around lately. Nothing is published for nobody.
-        let stats_now = shared.now_us();
+        //
+        // The request first, the clock after it: figures have to be younger
+        // than every request they answer (`stats_now` waits for such). The
+        // other way round, a request made in between was taken off and
+        // answered with an older time, and nobody asked again.
         let asked = shared.stats_wanted.load(Ordering::Relaxed)
             && shared.stats_wanted.swap(false, Ordering::SeqCst);
+        let stats_now = shared.now_us();
         let due = stats_now.saturating_sub(shared.stats_at_us.load(Ordering::Relaxed))
             >= STATS_PERIOD.as_micros() as u64;
         let read_us = shared.stats_read_us.load(Ordering::Relaxed);
