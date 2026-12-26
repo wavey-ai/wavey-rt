@@ -4700,6 +4700,10 @@ pub(crate) mod tests {
                 let (enters, turns, mid) = (jnum(&out.server, "ring_enters"), jnum(&out.server, "turns"), jnum(&out.server, "mid_submits"));
                 let sweeps = ((lab.secs + 2) * 1_000_000 / SWEEP_US * lab.shards as u64) as f64;
                 assert!(mid <= sweeps, "{mid} submits within turns, {sweeps} sweeps: {}", out.server);
+                // Two or three datagrams a viewer and frame: each would leave
+                // by itself if only single ones were held.
+                let trains = lab.fps * lab.secs * lab.viewers as u64;
+                assert!(mid < trains as f64 / 2.0, "{mid} submits within turns, {trains} trains: {}", out.server);
                 assert!(enters <= turns + mid + 2.0 * lab.shards as f64, "{enters} enters in {turns} turns: {}", out.server);
                 // What a turn holds for its wait leaves in one call before it.
                 let calls = jnum(&out.server, "syscalls");

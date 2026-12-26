@@ -99,6 +99,12 @@ mod tests {
     #[test]
     fn every_number_of_shards_holds_video_and_options_win() {
         let hold = |s: &str, shards| parse_ring_hold(&s.split_whitespace().map(str::to_string).collect::<Vec<_>>(), shards);
+        // Frames of 4 Mbit/s (21 kB) for so many viewers wait for each other.
+        #[cfg(target_os = "linux")]
+        for (shards, viewers) in [(1, 6), (2, 12), (8, 12)] {
+            let h = hold("", shards);
+            assert!(h.trains > viewers && h.pkts >= 16 && h.bytes > viewers * 21_000, "{shards} shards: {h:?}");
+        }
         assert_eq!(hold("", 1), ONE_SHARD);
         assert_eq!(hold("", 2), SEVERAL_SHARDS);
         assert_eq!(hold("", 8), SEVERAL_SHARDS);
