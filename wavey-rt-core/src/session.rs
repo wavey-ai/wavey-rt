@@ -2314,7 +2314,7 @@ impl Session {
     fn maybe_schedule_proactive_fec(&mut self, now_us: u64, last_sent_seq: u32, meta: SourceMeta) {
         let (prio, _) = Priority::from_flags(meta.flags);
         let mut rate_ppm = self.target_proactive_fec_ppm(prio);
-        if (rate_ppm != 0 || self.snd_doubt.trying)
+        if self.snd_doubt.concerns(meta, rate_ppm)
             && prio != Priority::Audio
             && self.cfg.fec_mode == FecMode::Adaptive
         {

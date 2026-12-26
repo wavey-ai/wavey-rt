@@ -193,6 +193,13 @@ impl Doubt {
         self.frame_fp4 != 0
     }
 
+    /// Whether [`Session::doubt_repairs`] has to see a packet that calls for
+    /// `rate_ppm` repairs. Of a frame with few of them the first one will do.
+    #[inline]
+    pub(super) fn concerns(&self, meta: SourceMeta, rate_ppm: u32) -> bool {
+        self.trying || rate_ppm >= MANY_PPM || (rate_ppm != 0 && meta.frag_idx == 0)
+    }
+
     /// Frames of more packets than this say nothing about the link: what is
     /// lost of a keyframe may be what did not fit a queue.
     fn ordinary(&self) -> u32 {
@@ -670,6 +677,29 @@ mod tests {
             assert_eq!(s.doubt_repairs(FIRST_WAIT_US, VIDEO, rate), rate);
             assert_eq!(s.snd_doubt.wait_us, FIRST_WAIT_US);
             assert_eq!(s.snd_doubt.next_us, 2 * FIRST_WAIT_US);
+        }
+    }
+
+    /// While repairs are few the first packet of a frame is enough to know how
+    /// long frames are and when the loss began.
+    #[test]
+    fn which_packets_concern_a_doubt() {
+        let mut d = Doubt::default();
+        let later = SourceMeta {
+            frag_idx: 1,
+            ..VIDEO
+        };
+        for (rate, first, others) in [
+            (0, false, false),
+            (1, true, false),
+            (MANY_PPM - 1, true, false),
+            (MANY_PPM, true, true),
+        ] {
+            let concerns = |d: &Doubt| (d.concerns(VIDEO, rate), d.concerns(later, rate));
+            d.trying = false;
+            assert_eq!(concerns(&d), (first, others), "{rate}");
+            d.trying = true;
+            assert_eq!(concerns(&d), (true, true), "{rate}, in an attempt");
         }
     }
 
