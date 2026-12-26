@@ -953,3 +953,58 @@ fn a_repair_reaching_past_the_fec_window_behind_the_head_is_used() {
     let healed = got.iter().find(|g| g.0 == lost).expect("the lost packet");
     assert_eq!(healed.1, vec![0xA5; rx.cfg.max_payload]);
 }
+
+/// The last packets of a frame come one by one over a slow link, after the
+/// receiver has given them up: they are late, and the next tail is waited for
+/// longer. But nothing overtook them, so the first request for a packet that
+/// is missing does not wait. (It waited for up to 20 ms, for 10 s after a link
+/// had been too narrow.) Where a packet was overtaken it does.
+#[test]
+fn a_slow_tail_is_not_reordering() {
+    let cfg = SessionConfig {
+        fec_mode: FecMode::Off,
+        ..SessionConfig::mesh_video(200_000)
+    };
+    // The order in which the last three of six packets arrive, 5 ms apart, and
+    // whether one of them was overtaken.
+    for (order, overtaken) in [
+        ([3, 4, 5], false),
+        ([3, 5, 4], true),
+        ([4, 3, 5], true),
+        ([5, 4, 3], true),
+    ] {
+        let (mut tx, mut rx) = pair(cfg.clone(), false);
+        rx.seed_rtt_us(20_000);
+        let pkts = emit(&mut tx, 2, 6);
+        let mut now = 100_000;
+        let mut arrive = |rx: &mut Session, i: usize, after_us: u64| {
+            // Timers fire on the way.
+            for _ in 0..after_us / 100 {
+                now += 100;
+                rx.on_timer(now);
+                drain(rx, now);
+            }
+            assert!(rx.on_datagram(now, &mut pkts[i].2.clone()));
+            now
+        };
+        for i in 0..3 {
+            arrive(&mut rx, i, 100);
+        }
+        for i in order {
+            arrive(&mut rx, i, 5_000);
+        }
+        let id = format!("{order:?}");
+        assert!(rx.observed_reorder_us > 0, "{id}: waits longer for a tail");
+        assert_eq!(rx.overtaken_us > 0, overtaken, "{id}");
+        assert!(!rx.has_holes(), "{id}");
+        // Of the next frame the second packet is lost.
+        arrive(&mut rx, 6, 5_000);
+        let at = arrive(&mut rx, 8, 100);
+        rx.on_timer(at);
+        let mut buf = [0u8; MAX_DATAGRAM_LEN];
+        let asked = rx.poll_transmit(at, &mut buf).is_some_and(|(_, n)| {
+            Feedback::decode(&buf[COMMON_HDR_LEN..n]).is_some_and(|f| f.naks == [(7, 7)])
+        });
+        assert_eq!(asked, !overtaken, "{id}: asked for at once");
+    }
+}

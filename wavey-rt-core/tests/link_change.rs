@@ -382,6 +382,26 @@ fn loss_in_an_attempt_gets_its_repairs() {
     }
 }
 
+/// Nor do the first requests wait. (The receiver held each back for 20 ms, as
+/// on a link that reorders packets: during the squeeze the ends of frames had
+/// come one by one, after it had given them up. 95 % of the frames came within
+/// 61 and 105 ms, on a link that never was narrow within 43 and 74.)
+#[test]
+fn first_requests_after_a_squeeze_do_not_wait() {
+    for feedback in MODES {
+        for loss in [0.05, 0.2] {
+            let a = After { loss, ..AFTER };
+            let never = After {
+                squeezed: false,
+                ..a
+            };
+            let p95 = |a| late(&after(feedback, a, 6 * S, 24), false, 0.95, 6 * S, 6 * S + S / 2).0;
+            let (x, y) = (p95(a), p95(never));
+            assert!(x <= y + 10_000, "{feedback:?}, loss {loss}: {x} for {y}");
+        }
+    }
+}
+
 /// Bursts that the repairs rebuild, over a delay that rises and falls all the
 /// time, or a round trip that gets shorter: no queue came with this loss, so
 /// none has gone. (A third of the repairs were missing, and a third more frames
