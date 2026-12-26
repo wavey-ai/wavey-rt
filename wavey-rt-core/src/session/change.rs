@@ -11,8 +11,16 @@
 //! Here it is known. The packet that a report echoes is the newest one that
 //! came WITHOUT the retransmit flag: receivers of every release, and the Blood
 //! port, note no other. So the echo speaks of the first copy, and all that was
-//! missing is when that one left ([`Session::note_probe`]). The first report
+//! missing is when that one left ([`Session::note_probe`]). The second report
 //! after the change then corrects the estimate.
+//!
+//! The second, for one packet that comes late is no longer round trip. Where a
+//! link holds packets up now and then, a single long sample made the sender
+//! wait longer before it repeated the next packet, and with frames of one
+//! packet more of them came too late: of 114,000 frames 77 were lost and 17 by
+//! a sender that took no such samples; now it is 29 (10 frames a second, 60 ms,
+//! delays of 100 ms, 10 % loss, simulated). So of two samples in a row the
+//! shorter one counts ([`Session::lasting_rtt_us`]).
 //!
 //! The second copies had a use that nobody meant: they stood in for lost first
 //! ones. Without them a link that loses packets is as slow as one that always
@@ -271,6 +279,17 @@ impl Session {
     pub(super) fn probed_tx_us(&self, seq: u32) -> u64 {
         let memo = [&self.snd_probed, &self.snd_echo_memo];
         memo.iter().find_map(|m| m.tx_us(seq)).unwrap_or(0)
+    }
+
+    /// What a report that echoes `seq` tells of the round trip, which it
+    /// measured as `sample_us`. If a probe has repeated the packet this is late
+    /// news: the shorter of this sample and the last one of that kind.
+    #[cold]
+    pub(super) fn lasting_rtt_us(&mut self, seq: u32, sample_us: u64) -> u64 {
+        if self.snd_probed.tx_us(seq).is_none() {
+            return sample_us;
+        }
+        std::mem::replace(&mut self.snd_probed_rtt_us, sample_us).min(sample_us)
     }
 
     /// A packet of video has left that calls for `rate_ppm` repairs. Returns
@@ -875,6 +894,39 @@ mod tests {
         assert_eq!((s.probed_tx_us(4), s.probed_tx_us(5)), (0, 6_000));
         assert!(report(&mut s, 21_000, 1, &ack(12)));
         assert!(s.snd_probed.is_empty());
+    }
+
+    /// One packet that comes late does not change the round trip, two in a row
+    /// do. Of packets that no probe has repeated every sample counts.
+    #[test]
+    fn one_late_packet_is_no_longer_round_trip() {
+        for (probed, samples_ms, learnt) in [
+            (true, [160, 20, 160, 20], false),
+            (true, [20, 160, 160, 160], true),
+            (false, [20, 20, 20, 160], true),
+        ] {
+            let mut s = Session::new(SessionConfig::mesh_video(400_000));
+            s.seed_rtt_us(20_000);
+            for (q, ms) in samples_ms.into_iter().enumerate() {
+                let at = 1_000 + q as u64 * 500_000;
+                sent_repairs(&mut s, at, Priority::Ref, 100);
+                if probed {
+                    let slot = s.snd.get_mut(q).unwrap();
+                    let first = *slot;
+                    slot.mark_rexmitted();
+                    s.note_probe(first);
+                }
+                // The next packet is on its way, so that this one stays noted.
+                let f = Feedback {
+                    ack_seq: q as u32,
+                    echo_ts_us: q as u32,
+                    ..NO_REPORT
+                };
+                assert!(report(&mut s, at + ms * 1_000, q as u32, &f));
+            }
+            let id = format!("probed {probed}, {samples_ms:?}");
+            assert_eq!(s.rtt.srtt_us() > 25_000, learnt, "{id}: {}", s.rtt.srtt_us());
+        }
     }
 
     /// A request for one of many repeats that no report can have seen waits

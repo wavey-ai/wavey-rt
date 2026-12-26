@@ -1264,6 +1264,8 @@ pub struct Session {
     snd_echo_memo: EchoMemo,
     /// When packets first left that a tail-loss probe has repeated since.
     snd_probed: EchoMemo,
+    /// The last round trip measured on one of them (µs).
+    snd_probed_rtt_us: u64,
     /// Whether the proactive repairs are of use.
     snd_doubt: Doubt,
     /// Repeats that left close together.
@@ -1311,6 +1313,7 @@ impl Session {
             snd_aged: 0,
             snd_echo_memo: EchoMemo::new(),
             snd_probed: EchoMemo::new(),
+            snd_probed_rtt_us: 0,
             snd_doubt: Doubt::default(),
             snd_repeats: Repeats::default(),
             snd_rexmit: VecDeque::new(),
@@ -4062,7 +4065,10 @@ impl Session {
             let raw_rtt = now_us.saturating_sub(echo_tx_us);
             if raw_rtt < ECHO_MAX_RTT_US {
                 let sample = raw_rtt.saturating_sub(fb.echo_delay_us as u64);
-                let sample = self.rtt.nearest(sample.saturating_sub(waited_us), sample);
+                let mut sample = self.rtt.nearest(sample.saturating_sub(waited_us), sample);
+                if !self.snd_probed.is_empty() {
+                    sample = self.lasting_rtt_us(echo_seq, sample);
+                }
                 if sample >= 50 {
                     self.rtt.update(sample);
                     self.note_measured_rtt(sample, true);
