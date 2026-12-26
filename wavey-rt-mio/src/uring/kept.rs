@@ -505,10 +505,9 @@ mod tests {
         let Some((mut ring, waker)) = ring() else {
             return;
         };
-        let end = Instant::now() + 1_000 * MS;
-        if !set_for(&mut ring, &waker, end) {
+        let Some(end) = set_within(&mut ring, &waker, 1_000 * MS) else {
             return;
-        }
+        };
         let bind = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let (peer, sock) = (bind(), bind());
         let to = peer.local_addr().unwrap();
