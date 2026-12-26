@@ -88,13 +88,13 @@ pub enum RepairTiming {
     /// far as the receiver has not acknowledged them: up to twice
     /// [`fec_window`](super::SessionConfig::fec_window), and no more than 96
     /// packets if `fec_window` is smaller. It reaches back five frames at most,
-    /// unless `fec_window` is more than they are. And it stops short of a frame
-    /// more than twice as long, as a keyframe, if it would cover less than half
-    /// of what is not acknowledged of it. (The repairs of a frame of more than
-    /// 200 packets, or of a single one, cover `fec_window`.) Of a frame of more
-    /// than two thirds of what a repair covers, only the last quarter keeps its
-    /// repairs back, or the last half from 25 repairs per 100 packets on; up to
-    /// there they leave as with
+    /// unless `fec_window` is more than they are. And if it would cover less than
+    /// half of what is not acknowledged of a frame more than twice as long, as a
+    /// keyframe, it covers `fec_window` or twice the length of its own frame.
+    /// (The repairs of a frame of more than 200 packets, or of a single one,
+    /// cover `fec_window`.) Of a frame of more than two thirds of what a repair
+    /// covers, only the last quarter keeps its repairs back, or the last half
+    /// from 25 repairs per 100 packets on; up to there they leave as with
     /// `Spread`. With playout-time delivery frames of more than two thirds of
     /// `fec_window` are sent as with `Spread`.
     ///
@@ -135,10 +135,14 @@ impl Session {
     /// Behind a keyframe that did not fit the queue of the link its end is
     /// missing, and all repairs behind it too. The frames that follow are its
     /// last help, so their repairs reach back beyond the frame before. But a
-    /// repair that covers only a small part of so long a frame has more missing
-    /// packets in it than the others can make up for, and then it mends
-    /// nothing of its own frame either. So it stops short of a frame more than
-    /// twice as long of which it would cover less than half.
+    /// repair that covers only a small part of so long a frame may have more
+    /// missing packets in it than the others can make up for, and then it mends
+    /// nothing of its own frame either. So it does not reach further back for
+    /// less than half of a frame more than twice as long.
+    ///
+    /// `fec_window` and twice the length of its frame it covers in any case.
+    /// Where a link only loses packets that is the last help for the end of a
+    /// keyframe: with less, those of 180 and 240 packets were lost for good.
     fn covered(&self, last_sent_seq: u32, meta: SourceMeta, avail: u32) -> u32 {
         let window = u32::from(self.repair_window(meta.frag_count)).min(avail);
         if !self.asks_at_frame_end() || !(2..=LONG_FRAME).contains(&meta.frag_count) {
@@ -159,7 +163,7 @@ impl Session {
             if before.frag_count > 2 * meta.frag_count
                 && 2 * (window - own) < count.min(avail - own)
             {
-                return own;
+                break;
             }
             own += count;
         }
