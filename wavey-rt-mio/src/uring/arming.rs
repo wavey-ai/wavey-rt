@@ -30,14 +30,38 @@ fn there_is_uring() -> bool {
     probe().map_err(|e| eprintln!("SKIP: {e}")).is_ok()
 }
 
+/// Held by tests that open hundreds of sockets: side by side on a machine with
+/// many cores they would need more than the 1,024 files that a process may
+/// usually have, and take them from other tests, too.
+pub(super) fn many_sockets() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Waits for `min` completions without a timeout as a caller does it: again and
+/// again until they are there, or until a wait brings nothing new.
+pub(super) fn wait_for(ring: &mut Ring, min: u32) -> io::Result<usize> {
+    let mut had = None;
+    loop {
+        let ready = ring.submit_and_wait(min, None)?;
+        if ready >= min as usize || had == Some(ready) {
+            return Ok(ready);
+        }
+        had = Some(ready);
+    }
+}
+
 /// What always holds between two calls: the list has every receive that is to
-/// be armed, once, and nothing else; the ring knows that it has something to
-/// do; and a socket that is to receive is either armed or on the list.
+/// be armed, once, and nothing else but slots that were struck off, once as
+/// well; the ring knows that it has something to do; and a socket that is to
+/// receive is either armed or on the list.
 fn check(ring: &Ring) {
     let rx = &ring.rx;
     let mut listed: Vec<_> = rx.rearm.iter().map(|&i| i as usize).collect();
     listed.sort_unstable();
-    let due = |(i, s): (usize, &RxSock)| (s.arm == ARM_LISTED).then_some(i);
+    let on_it = |s: &RxSock| s.arm == ARM_LISTED || s.arm == ARM_STRUCK;
+    let due = |(i, s): (usize, &RxSock)| on_it(s).then_some(i);
     let want: Vec<_> = rx.socks.iter().enumerate().filter_map(due).collect();
     assert_eq!(listed, want, "the list");
     assert!(rx.left <= listed.len());
@@ -47,7 +71,8 @@ fn check(ring: &Ring) {
     );
     for (i, s) in rx.socks.iter().enumerate() {
         let receives = s.state == RX_ACTIVE && s.want != WANT_NONE;
-        assert!(!receives || s.arm != ARM_IDLE, "socket {i} is forgotten");
+        let comes = s.arm == ARM_LISTED || s.arm == ARM_ARMED;
+        assert!(!receives || comes, "socket {i} is forgotten");
         assert!(s.arm != ARM_LISTED || receives, "socket {i} is not wanted");
     }
 }
@@ -117,19 +142,28 @@ fn receives_are_armed_as_in_the_model() {
                     let (idx, want) = (id.index(), ring.rx.socks[id.index()].want);
                     ids.push((id, want));
                     let at = due.iter().filter(|d| d.left).count();
-                    let new = Due {
+                    let mut new = Due {
                         idx,
                         want,
                         left: true,
                         fed: false,
                     };
-                    due.insert(at, new);
+                    if let Some(old) = due.iter_mut().find(|d| d.idx == idx) {
+                        // It takes the place of the slot's last socket.
+                        assert_eq!(old.want, WANT_NONE);
+                        new.left = old.left;
+                        *old = new;
+                    } else {
+                        due.insert(at, new);
+                    }
                 }
                 // One leaves, armed or not.
                 2 if !ids.is_empty() => {
                     let (id, _) = ids.swap_remove(rnd(ids.len()));
                     ring.deregister_socket(id).unwrap();
-                    due.retain(|d| d.idx != id.index());
+                    if let Some(d) = due.iter_mut().find(|d| d.idx == id.index()) {
+                        d.want = WANT_NONE;
+                    }
                     if let Some(at) = armed.iter().position(|a| a.0 == id.index()) {
                         // (The kernel confirms.)
                         armed.remove(at);
@@ -170,6 +204,7 @@ fn receives_are_armed_as_in_the_model() {
                     let done = ring.queue_receives(at_once);
                     // The model: those that got nothing first, of these the
                     // ones that had been armed; then the ones left; and so on.
+                    due.retain(|d| d.want != WANT_NONE);
                     due.sort_by_key(|d| match (d.fed, d.left) {
                         (false, false) => 0,
                         (false, true) => 1,
@@ -350,6 +385,7 @@ fn no_receive_is_ever_forgotten() {
     }
     let seeds = std::env::var("WAVEY_RT_SEEDS").map_or(40, |s| s.parse().unwrap());
     let first = std::env::var("WAVEY_RT_FIRST_SEED").map_or(0, |s| s.parse().unwrap());
+    let _alone = many_sockets();
     for seed in first..first + seeds {
         let mut rnd = random(seed);
         let cfg = Config {
@@ -455,7 +491,8 @@ fn no_receive_is_ever_forgotten() {
             w.ring.submit().unwrap();
             w.take(usize::MAX, &what);
         }
-        assert!(w.ring.rx.socks.iter().all(|s| s.arm != ARM_LISTED));
+        assert!(w.ring.rx.rearm.is_empty());
+        assert!((w.ring.rx.socks.iter()).all(|s| s.arm == ARM_IDLE || s.arm == ARM_ARMED));
         for at in 0..w.peers.len() {
             w.ring.take_readable();
             let p = &mut w.peers[at];
@@ -484,8 +521,11 @@ fn no_receive_is_ever_forgotten() {
     }
 }
 
+/// So many busy sockets leave some to arm: more than go ahead at first.
+const LEAVES_SOME: usize = FIRST_ARMS + 8;
+
 /// `count` sockets with much to take, on a ring that has few buffers and is
-/// left with receives to arm.
+/// left with receives to arm if they are [`LEAVES_SOME`].
 fn starved(count: usize) -> Option<(Ring, Vec<UdpSocket>)> {
     if !there_is_uring() {
         return None;
@@ -539,7 +579,7 @@ fn few_sockets_that_run_dry_cost_no_call_more() {
 /// arm: what arrives for those would come after yet another wait.
 #[test]
 fn a_quiet_wait_does_not_sleep_over_receives_that_are_left() {
-    let Some((mut ring, _socks)) = starved(100) else {
+    let Some((mut ring, _socks)) = starved(LEAVES_SOME) else {
         return;
     };
     for turn in 0..20 {
@@ -552,16 +592,18 @@ fn a_quiet_wait_does_not_sleep_over_receives_that_are_left() {
     }
 }
 
-/// The caller has taken everything but the end of the only receive. A wait for
-/// two completions does not sleep over that: no other would come.
+/// The caller has taken everything but the end of the only receive, of any
+/// kind. A wait for two completions does not sleep over that: no other would
+/// come.
 #[test]
 fn a_wait_for_several_does_not_sleep_over_a_receive_that_has_ended() {
     let waits: [fn(&mut Ring) -> io::Result<usize>; 3] = [
-        |r| r.submit_and_wait(2, None),
+        |r| wait_for(r, 2),
         |r| r.submit_and_wait(2, Some(Duration::from_secs(20))),
         |r| r.submit_and_wait_until(2, Instant::now() + Duration::from_secs(20)),
     ];
-    for (k, wait) in waits.into_iter().enumerate() {
+    let each = [WANT_RECVMSG, WANT_RECV, WANT_TRAIN].map(|want| waits.map(|w| (want, w)));
+    for (k, (want, wait)) in each.into_iter().flatten().enumerate() {
         if !there_is_uring() {
             return;
         }
@@ -570,21 +612,46 @@ fn a_wait_for_several_does_not_sleep_over_a_receive_that_has_ended() {
             ..Config::default()
         })
         .unwrap();
+        ring.set_train_buffers(1, 0);
         let waker = ring.waker().unwrap();
         let (sock, from) = (udp(), udp());
+        from.connect(addr(&sock)).unwrap();
         let id = ring.register_socket(&sock, 0).unwrap();
-        ring.arm_recv_from(id).unwrap();
-        for _ in 0..10 {
-            from.send_to(&[1; 64], addr(&sock)).unwrap();
+        let (count, len) = match want {
+            WANT_RECV => {
+                sock.connect(addr(&from)).unwrap();
+                ring.arm_recv(id).unwrap();
+                (10, 64)
+            }
+            WANT_TRAIN => {
+                if !ring.arm_recv_trains(id, &sock).unwrap() {
+                    eprintln!("SKIP: no trains on this kernel");
+                    continue;
+                }
+                (80, 1400)
+            }
+            _ => {
+                ring.arm_recv_from(id).unwrap();
+                (10, 64)
+            }
+        };
+        for _ in 0..count {
+            from.send(&vec![1; len]).unwrap();
         }
-        assert_eq!(ring.submit().unwrap(), 5, "four, and no buffer");
-        for _ in 0..4 {
-            let ev = ring
-                .completions()
-                .next()
-                .map(|e| matches!(e, Event::Recv { .. }));
-            assert_eq!(ev, Some(true));
+        ring.submit().unwrap();
+        // All but the last one, which says that there is no buffer.
+        while ring.ready() != 1 || ring.rx.train_begun() {
+            let mut cq = ring.completions();
+            assert!(matches!(cq.next(), Some(Event::Recv { .. })), "{want}");
         }
+        // SAFETY: masked, and published: it is the one that is ready.
+        let last = unsafe {
+            *ring
+                .rx
+                .cqes
+                .add((ring.rx.cq_head & ring.rx.cq_mask) as usize)
+        };
+        assert_eq!(last.res, -libc::ENOBUFS, "{want}");
         // (Ends the test where the wait does not end.)
         let (done, end) = std::sync::mpsc::channel::<()>();
         let late = std::thread::spawn(move || {
@@ -599,6 +666,143 @@ fn a_wait_for_several_does_not_sleep_over_a_receive_that_has_ended() {
         done.send(()).unwrap();
         assert!(!late.join().unwrap(), "wait {k} slept");
     }
+}
+
+/// Which completions are the end of a receive: one of each kind that brings
+/// datagrams or readiness, and of those only the last of a request.
+#[test]
+fn the_end_of_every_kind_of_receive_is_known() {
+    if !there_is_uring() {
+        return;
+    }
+    let mut ring = Ring::new(&Config::default()).unwrap();
+    let rx = &mut ring.rx;
+    let receives = [K_RECV, K_RECVMSG, K_TRAIN, K_POLL];
+    for kind in receives
+        .into_iter()
+        .chain([K_WAKE, K_ALARM, K_SEND, K_SEND_GSO])
+    {
+        for flags in [0, sys::CQE_F_MORE] {
+            // SAFETY: the first two entries, of which the kernel, that has not
+            // seen a request, knows nothing.
+            unsafe {
+                *rx.cqes = Cqe {
+                    user_data: K_SEND << 56,
+                    res: 0,
+                    flags: 0,
+                };
+                *rx.cqes.add(1) = Cqe {
+                    user_data: kind << 56,
+                    res: 0,
+                    flags,
+                };
+            }
+            (rx.cq_head, rx.cq_tail) = (0, 2);
+            let ended = flags == 0 && receives.contains(&kind);
+            assert_eq!(rx.has_ended(2), ended, "{kind}, {flags}");
+            assert!(!rx.has_ended(1), "that is behind the first");
+        }
+    }
+    (ring.rx.cq_head, ring.rx.cq_tail) = (0, 0);
+}
+
+/// Datagrams that arrive one by one during waits for many without a timeout:
+/// each wait is one system call, so that a signal cannot fall between two of
+/// them and be missed, and each brings at least one more.
+#[test]
+fn a_wait_for_many_is_one_system_call() {
+    if !there_is_uring() {
+        return;
+    }
+    for defer_taskrun in [true, false] {
+        let mut ring = Ring::new(&Config {
+            defer_taskrun,
+            ..Config::default()
+        })
+        .unwrap();
+        let (sock, from) = (udp(), udp());
+        let id = ring.register_socket(&sock, 0).unwrap();
+        ring.arm_recv_from(id).unwrap();
+        ring.submit().unwrap();
+        let to = addr(&sock);
+        let sender = std::thread::spawn(move || {
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_micros(300));
+                from.send_to(&[1; 64], to).unwrap();
+            }
+        });
+        let mut ready = 0;
+        while ready < 40 {
+            let before = ring.stats().enters;
+            let now = ring.submit_and_wait(200, None).unwrap();
+            assert_eq!(ring.stats().enters - before, 1, "{defer_taskrun}");
+            assert!(now > ready, "{defer_taskrun}: {now} after {ready}");
+            ready = now;
+        }
+        sender.join().unwrap();
+    }
+}
+
+/// After the buffers ran out, the first few receives go ahead, then twice as
+/// many, and so on; and once all are armed, those that come later go at once.
+#[test]
+fn twice_as_many_receives_are_armed_each_time() {
+    if !there_is_uring() {
+        return;
+    }
+    let mut ring = Ring::new(&Config::default()).unwrap();
+    let sock = udp();
+    ring.submit().unwrap();
+    let arm = |ring: &mut Ring, count| {
+        for _ in 0..count {
+            let id = ring.register_socket(&sock, 0).unwrap();
+            ring.arm_recv_from(id).unwrap();
+        }
+        let before = ring.stats();
+        ring.submit().unwrap();
+        let after = ring.stats();
+        assert_eq!(after.arms - before.arms, count);
+        after.enters - before.enters
+    };
+    ring.rx.enobufs += 1;
+    assert_eq!(arm(&mut ring, 16 + 32 + 64), 3);
+    assert_eq!(arm(&mut ring, 40), 1);
+}
+
+/// Sockets that go while they are listed are only struck off, and the list has
+/// each slot once, however many come and go between two submits.
+#[test]
+fn a_list_has_a_place_for_each_slot() {
+    if !there_is_uring() {
+        return;
+    }
+    let mut ring = Ring::new(&Config {
+        max_sockets: 8,
+        ..Config::default()
+    })
+    .unwrap();
+    let sock = udp();
+    ring.submit().unwrap();
+    for round in 0..100 {
+        let ids = [(); 8].map(|()| ring.register_socket(&sock, 0).unwrap());
+        // (Every other time some are never armed.)
+        for id in &ids[round % 2 * 3..] {
+            ring.arm_recv_from(*id).unwrap();
+        }
+        check(&ring);
+        for id in ids {
+            ring.deregister_socket(id).unwrap();
+            check(&ring);
+        }
+        assert_eq!(ring.rx.rearm.len(), 8);
+    }
+    let id = ring.register_socket(&sock, 0).unwrap();
+    ring.submit().unwrap();
+    assert_eq!((ring.stats().arms, ring.rx.rearm.len()), (0, 0));
+    ring.arm_recv_from(id).unwrap();
+    ring.submit().unwrap();
+    assert_eq!((ring.stats().arms, ring.rx.rearm.len()), (1, 0));
+    check(&ring);
 }
 
 /// One socket takes all the buffers during a wait for more than they hold.
@@ -638,7 +842,7 @@ fn a_wait_for_several_ends_with_the_only_receive() {
             }
             slept
         });
-        let ready = ring.submit_and_wait(8, None).unwrap();
+        let ready = wait_for(&mut ring, 8).unwrap();
         done.send(()).unwrap();
         assert!(!sender.join().unwrap(), "slept, {defer_taskrun}");
         assert_eq!(ready, 5, "four, and no buffer");
@@ -649,7 +853,7 @@ fn a_wait_for_several_ends_with_the_only_receive() {
 /// without them, and the next one arms them.
 #[test]
 fn a_wait_does_not_sleep_over_receives_that_were_refused() {
-    let Some((mut ring, _socks)) = starved(100) else {
+    let Some((mut ring, _socks)) = starved(LEAVES_SOME) else {
         return;
     };
     for _ in 0..3 {
@@ -671,7 +875,7 @@ fn a_shutdown_forgets_receives_that_were_only_queued() {
     if !there_is_uring() {
         return;
     }
-    for kind in 0..5 {
+    for kind in 0..6 {
         let mut ring = Ring::new(&Config::default()).unwrap();
         ring.submit().unwrap();
         let sock = udp();
@@ -681,7 +885,8 @@ fn a_shutdown_forgets_receives_that_were_only_queued() {
             1 => ring.arm_recv_from(id).unwrap(),
             2 => drop(ring.arm_recv_trains(id, &sock).unwrap()),
             3 => ring.watch(id).unwrap(),
-            _ => drop(ring.waker().unwrap()),
+            4 => drop(ring.waker().unwrap()),
+            _ => ring.open_alarm(),
         }
         assert!(ring.queue_housekeeping(usize::MAX).unwrap());
         assert_eq!((ring.pending_sqes(), ring.rx.multishots), (1, 1), "{kind}");

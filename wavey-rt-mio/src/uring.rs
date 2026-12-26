@@ -308,6 +308,8 @@ const RX_CLOSING: u8 = 2;
 const ARM_IDLE: u8 = 0;
 const ARM_LISTED: u8 = 1;
 const ARM_ARMED: u8 = 2;
+/// Not to be armed any more, but its slot is still on the list.
+const ARM_STRUCK: u8 = 3;
 // RxSock.want
 const WANT_NONE: u8 = 0;
 const WANT_RECV: u8 = 1;
@@ -1427,6 +1429,8 @@ struct RxState {
     /// receive has ended since, in that order (see [`RxState::line_up`]).
     rearm: Vec<u16>,
     left: usize,
+    /// The list has changed since it was put in order.
+    unsorted: bool,
     /// Room to put them in order.
     lined_up: Vec<u16>,
     /// `enobufs` when all receives were last armed.
@@ -1530,25 +1534,31 @@ impl RxState {
     /// head, and those that got something behind them. Sockets that always
     /// have more then take turns, and none waits for more than a turn of each
     /// of the others.
+    ///
+    /// Those that have been struck off leave the list here.
     fn line_up(&mut self) {
+        if !std::mem::take(&mut self.unsorted) {
+            return;
+        }
         // (What has ended since was armed before those that are left, and so
         // stood ahead of them.)
         let (left, ended) = self.rearm.split_at(self.left);
         self.lined_up.clear();
         for (part, fed) in [(ended, false), (left, false), (left, true), (ended, true)] {
             let socks = &self.socks;
-            let part = part.iter().filter(|&&idx| socks[idx as usize].fed == fed);
+            let due = |s: &RxSock| s.arm == ARM_LISTED && s.fed == fed;
+            let part = part.iter().filter(|&&idx| due(&socks[idx as usize]));
             self.lined_up.extend(part);
         }
         std::mem::swap(&mut self.rearm, &mut self.lined_up);
-    }
-
-    /// Takes a socket off the list.
-    #[cold]
-    fn unlist(&mut self, idx: u16) {
-        if let Some(at) = self.rearm.iter().position(|&i| i == idx) {
-            self.rearm.remove(at);
-            self.left -= usize::from(at < self.left);
+        self.left = self.rearm.len();
+        if self.left != self.lined_up.len() {
+            for &idx in &self.lined_up {
+                let s = &mut self.socks[idx as usize];
+                if s.arm == ARM_STRUCK {
+                    s.arm = ARM_IDLE;
+                }
+            }
         }
     }
 
@@ -1613,6 +1623,7 @@ impl RxState {
         if rearm {
             s.arm = ARM_LISTED;
             self.rearm.push(idx as u16);
+            self.unsorted = true;
             self.hk = true;
         } else {
             s.want = WANT_NONE;
@@ -2512,6 +2523,7 @@ impl Ring {
             .into_boxed_slice(),
             rearm: Vec::with_capacity(max_socks),
             left: 0,
+            unsorted: false,
             lined_up: Vec::with_capacity(max_socks),
             enobufs_then: 0,
             dry: [false; 2],
@@ -2714,7 +2726,8 @@ impl Ring {
             gen,
             state: RX_ACTIVE,
             want: WANT_NONE,
-            arm: ARM_IDLE,
+            // (Idle, or still on the list for the slot's last socket.)
+            arm: self.rx.socks[idx].arm,
             fed: false,
         };
         Ok(SockId::new(idx, gen))
@@ -2779,10 +2792,11 @@ impl Ring {
         let s = &mut self.rx.socks[idx];
         match s.arm {
             ARM_ARMED => self.cancels.push(idx as u16),
-            // (Or the slot's next socket would be listed twice.)
+            // (To look for it on the list would take a pass over all of it for
+            // each socket that goes.)
             ARM_LISTED => {
-                s.arm = ARM_IDLE;
-                self.rx.unlist(idx as u16);
+                s.arm = ARM_STRUCK;
+                self.rx.unsorted = true;
             }
             _ => {}
         }
@@ -2857,7 +2871,7 @@ impl Ring {
                 gen,
                 state: RX_FREE,
                 want: WANT_NONE,
-                arm: ARM_IDLE,
+                arm: self.rx.socks[idx].arm,
                 fed: false,
             };
             self.tx.socks[idx] = TxSock::new(-1, gen, 0);
@@ -2904,11 +2918,15 @@ impl Ring {
             ));
         }
         s.want = want;
-        if s.arm == ARM_IDLE {
+        if s.arm == ARM_IDLE || s.arm == ARM_STRUCK {
+            // Behind all that wait already; or where the slot's last socket
+            // stood, so that a slot is on the list once.
+            if s.arm == ARM_IDLE {
+                self.rx.rearm.insert(self.rx.left, sock.index() as u16);
+                self.rx.left += 1;
+            }
             s.arm = ARM_LISTED;
-            // Behind all that wait already.
-            self.rx.rearm.insert(self.rx.left, sock.index() as u16);
-            self.rx.left += 1;
+            self.rx.unsorted = true;
             self.rx.hk = true;
         }
         Ok(())
@@ -3113,14 +3131,22 @@ impl Ring {
     /// for [`Ring::completions`]; `Ok(0)` on timeout.
     ///
     /// Successful sends produce no completion, so `min_complete == 1` means
-    /// "one received datagram, error or wake". Prefer 1. With a larger count
-    /// and a timeout, under `DEFER_TASKRUN`, the wait may last until the
-    /// timeout though as many have arrived: the kernel counts datagrams that
-    /// arrive for one socket during the sleep as one. (Without a timeout the
-    /// ring waits for each by itself, a system call for each.) And a count that
-    /// the receive buffers cannot hold is not reached. Whatever the count, there
-    /// is no sleep while something waits that must be taken first: the rest of
-    /// a train, or the end of a receive, which is armed again after that.
+    /// "one received datagram, error or wake". Prefer 1. A larger count is not
+    /// always reached:
+    ///
+    /// * With a timeout the wait may last until the timeout though as many
+    ///   have arrived: under `DEFER_TASKRUN` the kernel counts datagrams that
+    ///   arrive for one socket during the sleep as one.
+    /// * With a timeout it also lasts that long if a receive ends during the
+    ///   wait and the others would have had to come from it. (An empty
+    ///   datagram ends that of [`Ring::arm_recv`], and a lack of buffers ends
+    ///   any.) The next submit after that has been taken arms it again.
+    /// * Without a timeout either could last for ever. So the call returns
+    ///   as soon as one completion more is there than when it began, and
+    ///   whoever needs more calls it again.
+    ///
+    /// The end of a receive, or the rest of a train, that lies in the queue
+    /// when the call begins has to be taken first, and there is no sleep then.
     /// `min_complete == 0` or a zero timeout never blocks; with nothing to
     /// submit and nothing pending in the kernel it does not even make the
     /// syscall.
@@ -3128,12 +3154,17 @@ impl Ring {
     /// The timeout starts when the submission is done; to keep a deadline
     /// use [`Ring::submit_and_wait_until`].
     ///
-    /// A signal (`EINTR`) ends the wait early with `Ok`.
+    /// A signal (`EINTR`) ends the wait early with `Ok`. One that comes between
+    /// two calls does not end the second: what has to end a loop for certain is
+    /// a [`Waker`].
     pub fn submit_and_wait(
         &mut self,
         min_complete: u32,
         timeout: Option<Duration>,
     ) -> io::Result<usize> {
+        if min_complete > 1 && timeout.is_none() {
+            return self.wait_for_one_more(min_complete);
+        }
         if min_complete != 0 && self.rx.has_alarm {
             return self.wait_without_alarm(min_complete, timeout);
         }
@@ -3211,36 +3242,50 @@ impl Ring {
             let left = &self.rx.rearm;
             assert!(min == 0 || left.is_empty(), "a sleep over {left:?}");
         }
-        let rc = if min > 1 && timeout.is_none() {
-            self.enter_for_each(to_submit, min)?
-        } else {
-            self.enter_timed(to_submit, min, timeout, timer)
-        };
+        let rc = self.enter_timed(to_submit, min, timeout, timer);
         self.after_enter(rc)?;
         self.skip_alarm();
         self.rx.refresh_tail();
         Ok(self.ready())
     }
 
-    /// Waits for `min` completions, however long that takes, by waiting for
-    /// one more at a time. In one wait for all of them the kernel could sleep
-    /// for ever: over the end of the only receive, or, under `DEFER_TASKRUN`,
-    /// with all of them there. (It counts what wakes it, and datagrams that
-    /// arrive for one socket during a sleep wake it once.)
+    /// Waits without a timeout until `min` completions are there, or one more
+    /// than now.
+    ///
+    /// In one wait for all of them the kernel could sleep for ever: over the end
+    /// of the only receive, or, under `DEFER_TASKRUN`, with all of them there.
+    /// (It counts what wakes it, and datagrams that arrive for one socket during
+    /// a sleep wake it once.) To go on here, one system call after the other,
+    /// would lose signals: nobody would notice one that comes in between.
+    ///
+    /// So a caller that wants many makes a system call for each arrival where one
+    /// did for all, if they came from different sockets. For 64 datagrams, one
+    /// for each of 64 sockets, 20 us apart: 63 calls and 7,300 ns of CPU time for
+    /// a datagram instead of 1 and 1,150 ns; without `DEFER_TASKRUN` 60 calls and
+    /// 7,900 ns instead of 1 and 6,000 ns (Zen 5, Linux 7.3, 26 December 2026,
+    /// medians of 3 rounds of 40 waits). Whoever can name a time that he is
+    /// ready to wait for them has the one call: with a timeout.
     #[cold]
     #[inline(never)]
-    fn enter_for_each(&mut self, mut to_submit: u32, min: u32) -> io::Result<i32> {
-        loop {
-            let before = self.rx.refresh_tail();
-            let rc = self.enter(to_submit, (before + 1).min(min), None);
-            let now = self.rx.refresh_tail();
-            // (With nothing new it was a signal that ended the wait.)
-            if rc < 0 || now >= min || now == before || self.rx.has_ended(min) {
-                return Ok(rc);
-            }
-            self.after_enter(rc)?;
-            to_submit = self.tx.sq_pending();
+    fn wait_for_one_more(&mut self, min: u32) -> io::Result<usize> {
+        self.skip_alarm();
+        self.rx.refresh_tail();
+        // (The timer's completions are not for the caller.)
+        let there = |ring: &Self| {
+            let of_alarm = if ring.rx.has_alarm {
+                ring.rx.alarms_queued()
+            } else {
+                0
+            };
+            ring.ready() - of_alarm as usize
+        };
+        let more = u32::try_from(there(self) + 1).unwrap_or(u32::MAX);
+        if self.rx.has_alarm {
+            self.wait_without_alarm(min.min(more), None)?;
+        } else {
+            self.submit_wait_apart(min.min(more), None, 0)?;
         }
+        Ok(there(self))
     }
 
     #[inline(never)]
@@ -3789,16 +3834,14 @@ impl Ring {
     /// have run out. False if some are left; they stay listed in this order.
     fn queue_receives(&mut self, at_once: usize) -> bool {
         self.rx.line_up();
-        let (mut armed, mut left) = (0, 0);
-        for k in 0..self.rx.rearm.len() {
-            let idx = self.rx.rearm[k];
+        let (mut armed, mut left, mut next) = (0, 0, 0);
+        while next != self.rx.rearm.len() && armed != at_once && self.tx.sq_free() != 0 {
+            let idx = self.rx.rearm[next];
+            next += 1;
             let s = self.rx.socks[idx as usize];
-            if s.state != RX_ACTIVE || s.arm != ARM_LISTED || s.want == WANT_NONE {
-                continue;
-            }
+            debug_assert!(s.state == RX_ACTIVE && s.arm == ARM_LISTED && s.want != WANT_NONE);
             // (A watch, `WANT_POLL`, takes no buffer.)
-            let dry = s.want != WANT_POLL && self.rx.dry[usize::from(s.want == WANT_TRAIN)];
-            if dry || armed == at_once || self.tx.sq_free() == 0 {
+            if s.want != WANT_POLL && self.rx.dry[usize::from(s.want == WANT_TRAIN)] {
                 self.rx.rearm[left] = idx;
                 left += 1;
                 continue;
@@ -3810,9 +3853,9 @@ impl Ring {
             self.arms += 1;
             armed += 1;
         }
-        self.rx.rearm.truncate(left);
-        self.rx.left = left;
-        left == 0
+        self.rx.rearm.drain(left..next);
+        self.rx.left = self.rx.rearm.len();
+        self.rx.left == 0
     }
 
     /// Queues the receive (or watch) of socket `idx`; there is room.
@@ -4155,6 +4198,7 @@ impl Ring {
         self.closing.clear();
         self.rx.rearm.clear();
         self.rx.left = 0;
+        self.rx.unsorted = false;
         self.rx.legacy_pending.clear();
         self.rx.refused_addrs.clear();
         self.rx.hk = false;
@@ -4606,7 +4650,7 @@ mod tests {
         }
         // Left at the last submit: 0 to 3. Ended since: 4 to 6.
         ring.rx.rearm.extend(0..7);
-        ring.rx.left = 4;
+        (ring.rx.left, ring.rx.unsorted) = (4, true);
         ring.arm_recv_from(ids[7]).unwrap();
         ring.rx.line_up();
         assert_eq!(ring.rx.rearm, [5, 6, 0, 2, 7, 1, 3, 4]);
@@ -4640,6 +4684,7 @@ mod tests {
             max_sockets: 256,
             ..Config::default()
         };
+        let _alone = arming::many_sockets();
         for trains in [None, Some((2, 80 << 10)), Some((8, 0))] {
             let mut ring = Ring::new(&cfg).unwrap();
             let peer = UdpSocket::bind("127.0.0.1:0").unwrap();

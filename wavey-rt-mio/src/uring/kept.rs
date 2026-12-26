@@ -61,7 +61,7 @@ impl Ring {
     }
 
     #[cold]
-    fn open_alarm(&mut self) {
+    pub(super) fn open_alarm(&mut self) {
         self.kept.tried = true;
         self.other_syscalls += 1;
         if let Ok(alarm) = Alarm::new(RING, |_| Ok(())) {
@@ -332,7 +332,7 @@ impl RxState {
 
     /// The timer's completions in the queue, as far as it has been looked at.
     #[cold]
-    fn alarms_queued(&self) -> u32 {
+    pub(super) fn alarms_queued(&self) -> u32 {
         let ready = self.cq_tail.wrapping_sub(self.cq_head);
         let at = |k: u32| (self.cq_head.wrapping_add(k) & self.cq_mask) as usize;
         // SAFETY: the index is masked into the array, and the kernel has
@@ -396,6 +396,7 @@ mod none {
 
 #[cfg(all(test, target_pointer_width = "64", not(wavey_rt_scan)))]
 mod tests {
+    use super::super::arming::wait_for;
     use super::*;
     use std::net::UdpSocket;
     use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -824,7 +825,7 @@ mod tests {
     #[test]
     fn a_timer_at_the_head_of_the_queue_is_not_waited_for() {
         let waits: [fn(&mut Ring) -> io::Result<usize>; 3] = [
-            |r| r.submit_and_wait(2, None),
+            |r| wait_for(r, 2),
             |r| r.submit_and_wait(2, Some(20_000 * MS)),
             |r| r.submit_and_wait_until(2, Instant::now() + 20_000 * MS),
         ];
@@ -897,6 +898,12 @@ mod tests {
             }
             for (_, from) in &socks[..there] {
                 from.send(b"x").unwrap();
+            }
+            if timeout.is_none() {
+                // (What is not in the queue yet would end the wait: it is more
+                // than there was.)
+                assert!(ring.enter(0, 0, None) >= 0);
+                assert!(ring.rx.refresh_tail() >= there as u32);
             }
             // SAFETY: this thread waits below until the other one has ended.
             let me = unsafe { pthread_self() };
@@ -1062,7 +1069,7 @@ mod tests {
                 });
                 match kind {
                     0 => ring.submit_and_wait_until(min as u32, start + time),
-                    1 if enough => ring.submit_and_wait(min as u32, None),
+                    1 if enough => wait_for(&mut ring, min as u32),
                     _ => ring.submit_and_wait(min as u32, Some(time)),
                 }
                 .unwrap();
@@ -1129,10 +1136,11 @@ mod tests {
                     waker.wake();
                     slept
                 });
-                let ready = ring.submit_and_wait(min, None).unwrap();
+                let ready = wait_for(&mut ring, min).unwrap();
                 done.send(()).unwrap();
                 assert!(!late.join().unwrap(), "{min}, {cfg:?}: slept");
-                assert_eq!(ready, 128, "{min}, {cfg:?}");
+                assert_eq!(ready, 127, "{min}, {cfg:?}");
+                assert_eq!(ring.ready(), 128, "and the timer's: {min}, {cfg:?}");
                 drop(sock);
             }
         }
