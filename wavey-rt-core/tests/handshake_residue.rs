@@ -29,12 +29,12 @@ use wavey_rt_core::crypto::{aead_kernel, hybrid_encapsulate, EphemeralKeypair, S
 use wavey_rt_core::{CookieKey, HybridKeypair};
 
 /// A little less than the crates and `src/crypto.rs` overwrite of the stack after a call:
-/// `x25519-simd` 8 KB, `ml-kem-simd` 16 KB, `HANDSHAKE` 24 KB, `KEYS` 3 KB, which begin
+/// `x25519-simd` 8 KB, `ml-kem-simd` 16 KB, `HANDSHAKE` 24 KB, `KEYS` 4 KB, which begin
 /// further up.
 const X25519: usize = 6 * 1024;
 const ML_KEM: usize = 12 * 1024;
 const HANDSHAKE: usize = 20 * 1024;
-const KEYS: usize = 2560;
+const KEYS: usize = 3584;
 /// `HASHING`, 2 KB. `blake3-simd` has overwritten 1 KB before that, further down, after a
 /// message of one chunk, which is 1024 bytes, and 5 KB after one of two to four. Those zeroes
 /// are no longer in one piece: the wipe that comes later leaves an address among them. So

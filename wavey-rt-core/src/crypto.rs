@@ -223,8 +223,12 @@ const HANDSHAKE: usize = 24 * 1024;
 /// The same for [`SessionCrypto::from_keys`]. `aes-gcm-simd` and `blake3-simd` overwrite what
 /// they use themselves, 1 KB with the kernels that have AES instructions. This is for what
 /// lies between them, and for the allocator: glibc's went 1.4 KB down when it counted the
-/// processors, which it does once, whoever asks for a block just then.
-const KEYS: usize = 3 * 1024;
+/// processors, which it does once, whoever asks for a block just then. The test counts a little
+/// more than that for the allocator. With it, 6 of 32 builds for x86-64 went 3.1 to 3.2 KB down
+/// on 26 December 2026, and the others less than 3 KB: Rust 1.92 with `lto = "fat"`, one codegen
+/// unit and `-C target-cpu` for processors with AVX2 but without AVX-512 (`oldest-fat-1-v3` in
+/// `scripts/x86_64_builds.sh`).
+const KEYS: usize = 4 * 1024;
 /// The same for a tag or a cookie, and for comparing it with the one that was expected.
 ///
 /// `blake3-simd` overwrites what it takes to calculate it, but not in every build: Rust 1.92

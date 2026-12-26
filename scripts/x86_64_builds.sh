@@ -52,6 +52,7 @@ oldest-fat-1-unit   $oldest  -                           LTO=fat   CODEGEN_UNITS
 oldest-no-lto       $oldest  -                           LTO=false
 oldest-no-lto-1     $oldest  -                           LTO=false CODEGEN_UNITS=1
 oldest-no-lto-1-v3  $oldest  -Ctarget-cpu=x86-64-v3      LTO=false CODEGEN_UNITS=1
+oldest-fat-1-v3     $oldest  -Ctarget-cpu=x86-64-v3      LTO=fat   CODEGEN_UNITS=1
 oldest-native       $oldest  -Ctarget-cpu=native
 oldest-opt-2        $oldest  -                           OPT_LEVEL=2
 "
