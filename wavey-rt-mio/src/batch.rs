@@ -1056,6 +1056,8 @@ mod linux {
         /// Packets carried by each message of the last build.
         counts: [u8; BATCH],
         gso: bool,
+        /// Most bytes in a train.
+        train_bytes: usize,
         /// Hosts that refused a train.
         refusals: Refusals,
         /// The caller's clock at the last `submit` (microseconds).
@@ -1089,6 +1091,7 @@ mod linux {
                 cmsgs: unsafe { mem::zeroed() },
                 counts: [0; BATCH],
                 gso: false,
+                train_bytes: super::GSO_MAX_BYTES,
                 refusals: Refusals::new(),
                 now: 0,
                 stats: super::TxStats::default(),
@@ -1126,6 +1129,11 @@ mod linux {
             self.refusals.clear();
         }
 
+        /// No train is longer than this from now on (see [`super::longest_train`]).
+        pub fn set_train_bytes(&mut self, bytes: usize) {
+            self.train_bytes = bytes;
+        }
+
         /// True while trains are built (as of the last `submit`).
         pub fn gso(&self) -> bool {
             self.gso && !self.refusals.off(self.now)
@@ -1146,7 +1154,7 @@ mod linux {
                 let first = &packets[i];
                 let refuses = |host| skip == Some(host) || self.refusals.contains(host, now);
                 let (n, len) = if trains && !(picky && refuses(first.dst.ip())) {
-                    super::train_len(&packets[i..])
+                    super::train_len(&packets[i..], self.train_bytes)
                 } else {
                     (1, first.len)
                 };
@@ -1436,6 +1444,18 @@ pub const GSO_MAX_SEGMENTS: usize = 64;
 /// Largest UDP payload of one send over IPv4 (65,535 - 20 - 8).
 pub const GSO_MAX_BYTES: usize = 65_507;
 
+/// The longest train for [`EngineConfig::max_train_bytes`](crate::EngineConfig::max_train_bytes).
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", test)),
+    allow(dead_code)
+)]
+pub fn longest_train(asked: u32) -> usize {
+    match asked as usize {
+        0 => GSO_MAX_BYTES,
+        bytes => bytes.min(GSO_MAX_BYTES),
+    }
+}
+
 /// Send-side counters kept by the socket backend.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TxStats {
@@ -1482,7 +1502,7 @@ pub struct SubmitError {
 /// The GSO train that starts at `packets[0]`, in datagrams and in bytes: consecutive
 /// datagrams to one destination and one connection id, all the size of the
 /// first except an optional shorter last one, within the kernel's segment
-/// and byte limits.
+/// limit and `most` bytes.
 ///
 /// One connection id per train because a train that is never cut up on the
 /// way (loopback, veth between containers) reaches the receiving host as
@@ -1499,7 +1519,7 @@ pub struct SubmitError {
     allow(dead_code)
 )]
 #[inline]
-pub fn train_len(packets: &[Packet]) -> (usize, usize) {
+pub fn train_len(packets: &[Packet], most: usize) -> (usize, usize) {
     let first = &packets[0];
     let seg = first.len;
     if first.conn == [0; 4] {
@@ -1513,7 +1533,7 @@ pub fn train_len(packets: &[Packet]) -> (usize, usize) {
             || p.len > seg
             || p.dst != first.dst
             || p.conn != first.conn
-            || total + p.len > GSO_MAX_BYTES
+            || total + p.len > most
         {
             break;
         }
@@ -2377,7 +2397,12 @@ mod tests {
 
     /// Datagrams of the train at the head of `q`.
     fn train_of(q: &[Dgram]) -> usize {
-        let (n, bytes) = train_len(&laid_out(q).0);
+        train_within(q, GSO_MAX_BYTES)
+    }
+
+    /// The same for trains of at most `most` bytes.
+    fn train_within(q: &[Dgram], most: usize) -> usize {
+        let (n, bytes) = train_len(&laid_out(q).0, most);
         assert_eq!(bytes, q[..n].iter().map(|d| d.len).sum::<usize>());
         n
     }
@@ -2450,6 +2475,14 @@ mod tests {
         over.push(pkt(a, 1008, 0));
         assert_eq!(train_of(&over), 43);
         assert!(43 * 1500 + 1008 > GSO_MAX_BYTES);
+        // A limit of the caller's: to the byte, and a datagram that is longer
+        // than it goes alone.
+        assert_eq!(train_within(&many, 1_000), 10);
+        assert_eq!(train_within(&many, 999), 9);
+        assert_eq!(train_within(&many, 99), 1);
+        assert_eq!(train_within(&edge[42..], 1489 + 1480), 2);
+        assert_eq!(train_within(&edge[42..], 1489 + 1479), 1);
+        assert_eq!([0, 1, 18_000, u32::MAX].map(longest_train), [GSO_MAX_BYTES, 1, 18_000, GSO_MAX_BYTES]);
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

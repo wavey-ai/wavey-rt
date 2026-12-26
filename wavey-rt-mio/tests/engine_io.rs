@@ -1,5 +1,6 @@
 //! Engine datapath tests over real loopback UDP sockets.
 
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use wavey_rt_core::{FecMode, Priority, SessionConfig};
@@ -135,6 +136,51 @@ fn gso_opt_out_sends_plain_datagrams() {
         cfg!(target_os = "linux"),
         "set_gso(true) follows kernel support"
     );
+}
+
+/// `EngineConfig::max_train_bytes` holds on every back end, can be changed
+/// while the engine runs, and changes nothing about what arrives.
+#[test]
+fn no_train_is_longer_than_the_engine_may_make_it() {
+    // A frame of 30 full datagrams and a shorter one.
+    const FRAME: usize = 30 * 1316 + 200;
+    for io in [IoBackend::Epoll, IoBackend::Uring] {
+        let mut cfg = EngineConfig::default();
+        assert_eq!(cfg.max_train_bytes, 0, "off by default");
+        cfg.io = io;
+        // Three datagrams and their headers, not four.
+        cfg.max_train_bytes = 5_000;
+        let any: SocketAddr = ANY.parse().unwrap();
+        if let Err(e) = Engine::open(any, &cfg) {
+            assert_eq!((io, e.kind()), (IoBackend::Uring, ErrorKind::Unsupported));
+            eprintln!("SKIP: {e}");
+            continue;
+        }
+        let mut p = connected_pair(&cfg, &EngineConfig::default());
+        let trains = |p: &mut Pair| {
+            let before = p.tx.io_stats();
+            assert_eq!(pump_frames(p, 4, FRAME), 4 * FRAME);
+            let after = p.tx.io_stats();
+            let sent = after.send_packets - before.send_packets;
+            assert!(sent >= 4 * 31, "{sent} datagrams");
+            let trains = after.gso_trains - before.gso_trains;
+            (trains, after.gso_segments - before.gso_segments)
+        };
+        let (short, in_them) = trains(&mut p);
+        if !cfg!(target_os = "linux") {
+            assert_eq!(short, 0);
+            continue;
+        }
+        assert!(in_them <= 3 * short, "{io:?}: {in_them} in {short}");
+        assert!(in_them >= 4 * 30, "{io:?}: {in_them} in trains");
+        // As long as the kernel takes them, which is a whole frame here.
+        p.tx.set_max_train_bytes(0);
+        let (long, in_them) = trains(&mut p);
+        assert!(in_them > 10 * long, "{io:?}: {in_them} in {long}");
+        // Less than a full datagram and the last one: none at all.
+        p.tx.set_max_train_bytes(1_500);
+        assert_eq!(trains(&mut p), (0, 0), "{io:?}");
+    }
 }
 
 const RX_TOKEN: Token = Token(1);
