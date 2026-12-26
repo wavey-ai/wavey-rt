@@ -19,6 +19,7 @@
 #   uses: the runtime of the tool or the C library.
 # * `msghdr` or `Trains` leaked by a test that drops a ring on another thread
 #   than its own: given up on purpose (see `wavey_rt_mio::uring`, "Threads").
+#   (All of the 13 reports of AddressSanitizer on 26 December 2026.)
 #
 # What the tools cannot see: what the kernel does with a ring's buffers (the
 # tests `uring_*` compare what arrives), and a wake-up that is lost
