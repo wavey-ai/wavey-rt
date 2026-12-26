@@ -47,7 +47,7 @@ Mean change over the cases, 95% interval in brackets. Negative means that the fi
 |---|---:|---:|
 | Rust with `epoll` against Rust of 23 December | −12.2% (−20.1 to −3.6) | −38.9% (−44.1 to −33.3) |
 | Rust with `epoll` against Blood with `io_uring` | no difference shown (−2.6 to +6.7) | −55.5% (−59.5 to −51.1) |
-| Rust with `epoll` against Blood with its pool | **+9.8%** (+3.9 to +16.0) | not run |
+| Rust with `epoll` against Blood with its pool | **+9.8%** (+3.9 to +16.0), but see below | not run |
 
 Rust with `epoll` used less CPU than both of Blood's servers in each of the nine fan-out cases, and than Blood in
 ten of the twelve point-to-point cases. In the other two, `s1_clean` and `s1_loss5`, no difference is shown.
@@ -60,14 +60,21 @@ The protocol alone, one thread and no network (`netsim`): 671 ms, against 769 fo
 
 ## Where Blood is better
 
-- **Late frames under loss, against its pool.** The pool needs the most CPU, but fewer of its frames come
-  late when viewers lose packets. The slowest 5% with 2,048 viewers came after 3.8 ms, ours after 36.6 ms. The
-  slowest 1% with 256 and with 1,024 viewers after 48.5 and 49.3 ms, ours after 77.2 and 78.4. These frames have
-  waited for a packet to be sent again, and whether 5% or 1% of the frames do decides which figure one reads.
-  Blood with `io_uring` behaves as we do.
-- **15% loss (`F4`).** The slowest 1% came sooner from both of Blood's servers, in all six rounds: after 61.5 and
-  61.0 ms, ours after 71.8. The slowest 5% came sooner from ours (8.5 ms against 13.7 and 11.9), and the typical
-  frame too (1.5 against 5.0 and 3.5). Our server sent 2% fewer packets.
+Late frames, when viewers lose packets. A frame counts as late here if its delay is more than half a frame interval
+longer than that of the viewer's quickest frame; `late_pct` in runs.csv is their share.
+
+- **Against its pool:** 2.8% more of our frames were late (1.1 to 4.5) over the eight cases with loss. With 256
+  viewers that is 5.8 of 100 frames against 5.4, with 2,048 viewers 3.4 against 3.2. Against Blood with
+  `io_uring` no difference is shown (6.5% fewer to 0.4% more).
+- **With 15% loss (`F4`):** 2.1 of 100 frames against 1.8 with the pool, 17% more (12 to 23), and 1.9 with
+  `io_uring`. This is the one case where the difference is large enough to matter. Our server sent 2% fewer
+  packets there. The typical frame came sooner from ours (1.5 ms behind against 3.5 and 5.0).
+
+**Read the p95 and p99 of the lossy fan-out cases with care.** The delays come in steps: a frame is on time, or it
+waits for one more frame (42 ms at 24 a second), or for two. If 4.7 of 100 frames are late, the p95 is that of
+a frame on time; if 5.1 are, it is a step higher. That is what happened with 2,048 viewers, in the worse of the
+two regions: a p95 of 3.8 ms with the pool and 36.6 with ours. The p99 with 256 and 1,024 viewers (49 against
+77 and 78 ms) is of the same kind. The 9.8% above is an average over such jumps.
 
 ## Compared with 25 December
 
