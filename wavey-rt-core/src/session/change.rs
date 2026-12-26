@@ -27,7 +27,9 @@
 //! had this round trip. With 24 frames a second of one packet each, 3 % loss
 //! and 20 ms that become 80, 95 % of the frames came within 40 ms and 99 %
 //! within 78; now it is 78 and 162 ms, on a link of 80 ms from the start too
-//! (simulated).
+//! (simulated). Where the latency leaves no time for a repeat such a stream
+//! loses what the link loses, as on a link that always was so long: see the
+//! protocol notes, section 3.
 //!
 //! **Repairs that cause the loss they are for.** The loss that a report states
 //! is an average over seconds. While a link is too narrow it rises to 50 % and
