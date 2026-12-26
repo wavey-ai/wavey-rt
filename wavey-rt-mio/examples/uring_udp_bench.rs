@@ -685,7 +685,7 @@ mod linux {
 
     fn ring_syscalls(ring: &Ring) -> u64 {
         let st = ring.stats();
-        st.enters + st.other_syscalls
+        st.enters + st.other_syscalls + ring.send_batches()
     }
 
     fn stream_tx_uring(sock: UdpSocket, c: StreamCfg, m: &Mode, go: Arc<Barrier>) -> Res {

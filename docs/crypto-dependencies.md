@@ -118,7 +118,9 @@ million instructions, `hybrid_encapsulate` 18.0 to 13.5, `decapsulate` 17.1 to 1
 puts on the stack is a property of each build. Those that `scripts/x86_64_builds.sh` and
 `scripts/aarch64_linux.sh` name were found to leave nothing on the stack, in registers or in freed
 memory. `opt-level` 1, `"s"` and `"z"`, and `lto = "off"` with more than one codegen unit, are not among
-them: there something of AES-GCM's can be left.
+them: there something of AES-GCM's can be left. Nor is a build with a profile (`-Cprofile-use`), unless
+it is made as `scripts/pgo.sh` does, with `-Cllvm-args=-disable-preinline` and without a word about this
+code in the profile: [build-flags.md](build-flags.md).
 
 ## Systems
 

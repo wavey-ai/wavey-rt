@@ -104,8 +104,28 @@ fn unanswered(host: Ipv4Addr) -> bool {
     })
 }
 
+/// How often this thread has given its core away itself.
+fn sleeps() -> i64 {
+    // SAFETY: plain data, for which zeros are valid; the call fills it in.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &raw mut usage), 0);
+        usage.ru_nvcsw as i64
+    }
+}
+
 #[test]
 fn full_send_buffer_fails_at_submit_and_is_never_parked() {
+    full_send_buffer(true);
+}
+
+/// The same with a request for every send.
+#[test]
+fn full_send_buffer_fails_at_submit_without_batches_too() {
+    full_send_buffer(false);
+}
+
+fn full_send_buffer(batches: bool) {
     if let Err(e) = uring::probe() {
         eprintln!("SKIP: {e}");
         return;
@@ -144,6 +164,7 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     assert_eq!(rc, 0);
 
     let mut ring = Ring::new(&Config::default()).unwrap();
+    ring.set_send_batches(batches);
     let id = ring.register_socket(&sock, 1).unwrap();
     const N: u64 = 48;
     let payload = [0x5au8; 1400];
@@ -156,7 +177,9 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
         }
     }
     assert_eq!(held(&sock), 0);
+    let before = sleeps();
     let ready = ring.submit().unwrap();
+    let slept = sleeps() - before;
     let sent = held(&sock);
     number_sends(&sock);
 
@@ -177,6 +200,8 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
         }
     }
     assert!(other.is_empty(), "unexpected completions: {other:?}");
+    // (A send that waits for room gives the core away, however short it is.)
+    assert_eq!(slept, 0, "the submit waited for room");
     if eagain == 0 {
         // The buffer cannot hold them all. So either somebody answers there
         // and they were soon gone, or most are parked: neither made nor
@@ -201,6 +226,7 @@ fn full_send_buffer_fails_at_submit_and_is_never_parked() {
     let bytes = accepted as i32 * payload.len() as i32;
     assert!(sent >= bytes, "{sent} of {bytes} accepted bytes were sent now");
     assert_eq!(ring.stats().sqes, N);
+    assert_eq!(ring.send_batches() > 0, batches);
     assert_eq!(ring.pending_sqes(), 0);
 
     // Wait out neighbour resolution (about 3 s, then the kernel drops what

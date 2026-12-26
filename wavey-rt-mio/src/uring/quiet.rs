@@ -166,6 +166,7 @@ impl Ring {
             let min = u32::from(woken && self.rx.refresh_tail() == 0);
             let rc = self.enter(0, min, Some(WAKE_LAG));
             self.after_enter(rc)?;
+            self.skip_alarm();
         }
         Ok(self.rx.refresh_tail() as usize)
     }

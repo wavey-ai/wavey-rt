@@ -21,7 +21,8 @@ categories = ["network-programming", "multimedia::video", "multimedia::audio"]
 
 [profile.release]
 debug = 1
-lto = "thin"
+# An engine takes 1 to 12 % fewer cycles for a datagram than with "thin" (docs/build-flags.md).
+lto = "fat"
 
 # Unoptimised, the crypto and FEC tests of this crate take many times as long.
 # Debug assertions and overflow checks stay on.

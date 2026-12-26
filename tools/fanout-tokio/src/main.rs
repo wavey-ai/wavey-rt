@@ -62,7 +62,8 @@ mod tests {
     }
 
     fn release_profile(manifest: &str) -> Vec<&str> {
-        manifest.lines().skip_while(|l| *l != "[profile.release]").take_while(|l| !l.is_empty()).collect()
+        let section = manifest.lines().skip_while(|l| *l != "[profile.release]").take_while(|l| !l.is_empty());
+        section.filter(|l| !l.starts_with('#')).collect()
     }
 
     /// This program is compared with `fanout_bench`, which the workspace

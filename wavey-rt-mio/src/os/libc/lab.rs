@@ -181,7 +181,6 @@ mod linux {
     pub const IPPROTO_ICMP: c_int = 1;
     pub const IPPROTO_ICMPV6: c_int = 58;
     pub const SOL_IP: c_int = 0;
-    pub const IP_RECVERR: c_int = 11;
     pub const IP_MTU: c_int = 14;
     pub const IPV6_MTU: c_int = 24;
     pub const MSG_ERRQUEUE: c_int = 0x2000;
