@@ -3191,6 +3191,18 @@ impl Ring {
         self.submit_wait(min_complete, timeout, timer)
     }
 
+    /// Fails when an enabled ring is touched from a thread other than its issuer.
+    #[inline]
+    pub(crate) fn check_thread(&self) -> io::Result<()> {
+        if self.live && self.issuer != thread_mark() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uring: ring used from a thread other than its issuer",
+            ));
+        }
+        Ok(())
+    }
+
     /// [`Ring::submit_and_wait`]; with `ENTER_ABS_TIMER` as `timer`,
     /// `timeout` is a point on `CLOCK_MONOTONIC`.
     // (A thread that wakes up finds its code out of the nearest caches. So

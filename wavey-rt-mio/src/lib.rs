@@ -515,7 +515,17 @@ pub struct Engine {
     blocked: bool,
     /// [`Engine::shutdown`] was called.
     shut: bool,
+    /// [`Engine::service`] read new media or accepted a session on an engine
+    /// with its own wait (`Engine::open`). The next [`Engine::turn`] returns
+    /// immediately while that work is still uncollected instead of sleeping
+    /// over it.
+    service_unread: bool,
     read_again: bool,
+    /// Consecutive `drain_rx` calls that hit the read cap without draining
+    /// the socket. Under sustained loopback overload this lifts the local
+    /// read cap to `MAX_READ_PER_PASS` until the socket drains, matching the
+    /// epoll backend's overload batching without changing single-burst timing.
+    rx_backlog: u8,
     /// Datagrams one pass reads at most (or a batch more).
     read_most: usize,
     /// False once a receive found the socket queue empty; set again when
@@ -2276,7 +2286,9 @@ impl Engine {
             media_ticks: 0,
             blocked: false,
             shut: false,
+            service_unread: false,
             read_again: false,
+            rx_backlog: 0,
             rx_ready: true,
             turns: 0,
             rx_batch: Some(rx_batch),
@@ -3909,12 +3921,30 @@ impl Engine {
         }
         #[cfg(target_os = "linux")]
         if self.ring_mode {
-            return self.service_ring(now);
+            let read0 = self.ring_read();
+            let seen0 = self.seen();
+            let res = self.service_ring(now);
+            if self.registry.is_none()
+                && (self.ring_read() != read0 || self.seen() != seen0)
+                && (self.holds_media() || !self.accepted.is_empty())
+            {
+                self.service_unread = true;
+            }
+            return res;
         }
         if self.own.is_some() {
             // No wait has reported on the socket: read it.
+            let read0 = self.rx_batch.as_ref().map_or(0, |r| r.stats.packets);
+            let seen0 = self.seen();
             self.rx_ready = true;
-            return self.service_poll(now);
+            let res = self.service_poll(now);
+            let read1 = self.rx_batch.as_ref().map_or(0, |r| r.stats.packets);
+            if (read1 != read0 || self.seen() != seen0)
+                && (self.holds_media() || !self.accepted.is_empty())
+            {
+                self.service_unread = true;
+            }
+            return res;
         }
         let done = self.service_poll(now);
         self.note_look(now, self.rx_batch.as_ref().map_or(0, |r| r.stats.packets));
@@ -4010,6 +4040,17 @@ impl Engine {
         mut now: Instant,
         deadline: Option<Instant>,
     ) -> io::Result<Turn> {
+        if std::mem::take(&mut self.service_unread)
+            && (self.holds_media() || !self.accepted.is_empty())
+        {
+            return pass_result(None, &mut self.send_error).map(|()| Turn {
+                datagrams: 0,
+                woken: false,
+                ready: true,
+                timed_out: false,
+                expired: !self.adm.expired.is_empty(),
+            });
+        }
         let seen = self.seen();
         let read = |eng: &Self| eng.rx_batch.as_ref().map_or(0, |r| r.stats.packets);
         let read0 = read(self);
@@ -4281,7 +4322,13 @@ impl Engine {
         let mut drained = false;
         let mut res = Ok(());
         let in_trains = rx.stats.gro_segments;
-        while total < self.read_most {
+        rx.clear_drained();
+        let limit = if self.rx_backlog >= 6 {
+            MAX_READ_PER_PASS
+        } else {
+            self.read_most
+        };
+        while total < limit {
             match rx.fill(&self.sock) {
                 Ok(0) => {
                     drained = true;
@@ -4311,6 +4358,11 @@ impl Engine {
         // the socket stays marked readable until a read comes back short.
         self.rx_ready = !drained;
         self.read_again = !drained && res.is_ok();
+        if drained {
+            self.rx_backlog = 0;
+        } else if res.is_ok() {
+            self.rx_backlog = self.rx_backlog.saturating_add(1);
+        }
         if let Some(link) = self.shard.as_mut() {
             if link.dirty {
                 link.post_all();

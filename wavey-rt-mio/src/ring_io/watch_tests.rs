@@ -178,3 +178,154 @@ fn a_direct_call_leaves_out_what_has_expired() {
         assert_eq!(received(&sink), want, "late: {late}");
     }
 }
+
+/// A direct `sendmmsg` flush during a pass makes no `io_uring_enter`, even
+/// when a waiting datagram has set `SQ_TASKRUN` on the ring; and the next
+/// turn still receives that waiting datagram without sleeping.
+#[test]
+fn direct_flush_skips_empty_enter_even_with_pending_arrival() {
+    let Some(mut eng) = ring_engine(local(), 0) else {
+        return;
+    };
+    let now = Instant::now();
+    eng.turn(now, Some(now)).unwrap();
+    let peer = std::net::UdpSocket::bind(local()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let from = std::net::UdpSocket::bind(local()).unwrap();
+    // Put a datagram in the engine's socket so the kernel marks SQ_TASKRUN.
+    from.send_to(&[0x33; 40], eng.local_addr()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !eng.ring.as_ref().unwrap().ring.0.kernel_has_work() {
+        assert!(Instant::now() < end, "watch never marked SQ_TASKRUN");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let to = peer.local_addr().unwrap();
+    let tx = &mut eng.ring.as_mut().unwrap().tx;
+    for n in 0..20u8 {
+        stage(tx, n, to, 1_000_000);
+    }
+    let before = eng.io_stats();
+    eng.ring_flush(10).unwrap();
+    let after = eng.io_stats();
+    assert_eq!(after.send_syscalls - before.send_syscalls, 1);
+    assert_eq!(
+        after.uring_enters, before.uring_enters,
+        "direct flush must not make an empty io_uring_enter"
+    );
+    assert_eq!(received(&peer), (0..20).collect::<Vec<u8>>());
+    // The waiting datagram still wakes the next turn immediately.
+    let start = Instant::now();
+    let turn = eng.turn(start, Some(start + Duration::from_secs(5))).unwrap();
+    assert_eq!(turn.datagrams, 1);
+    assert!(start.elapsed() < Duration::from_secs(2), "slept over waiting datagram");
+}
+
+/// Repeated undrained reads on a loopback engine lift the read cap to
+/// `MAX_READ_PER_PASS` so sustained overload batches like epoll, and drop
+/// back to the local cap once the socket drains.
+#[test]
+fn sustained_backlog_lifts_read_cap_and_resets_when_drained() {
+    let Some(mut eng) = ring_engine(local(), 0) else {
+        return;
+    };
+    assert_eq!(eng.read_most, READ_MOST_LOCAL);
+    // Use a modest local cap so every test burst fits even in a 212 KiB buffer.
+    eng.read_most = 64;
+    let src = std::net::UdpSocket::bind(local()).unwrap();
+    let mut stray = [0u8; 32];
+    stray[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    let dst = eng.local_addr();
+    // Six consecutive undrained passes build rx_backlog to 6.
+    for round in 1..=6u8 {
+        for _ in 0..80 {
+            src.send_to(&stray, dst).unwrap();
+        }
+        let before = eng.io_stats().recv_packets;
+        eng.drain_rx(u64::from(round) * 1_000).unwrap();
+        let read = eng.io_stats().recv_packets - before;
+        assert_eq!(read, 64, "round {round} still capped at read_most");
+        assert!(!eng.rx_batch.as_ref().unwrap().drained());
+        assert_eq!(eng.rx_backlog, round);
+    }
+    // Seventh pass lifts to MAX_READ_PER_PASS and drains everything waiting.
+    for _ in 0..100 {
+        src.send_to(&stray, dst).unwrap();
+    }
+    let before = eng.io_stats().recv_packets;
+    eng.drain_rx(7_000).unwrap();
+    let read = eng.io_stats().recv_packets - before;
+    assert!(read > 64, "expected lifted cap to read > 64, got {read}");
+    assert_eq!(eng.rx_backlog, 0, "draining must restore normal local cap");
+    assert!(!eng.rx_ready);
+}
+
+/// When `service()` on an `Engine::open` engine reads newly arrived media into
+/// `ready` (as happens in echo/relay loops right before looping back to
+/// `turn()`), the following `turn()` must return immediately with `ready: true`
+/// instead of sleeping until its deadline.
+#[test]
+fn turn_does_not_sleep_over_media_read_by_service() {
+    use wavey_rt_core::DeliveryMode;
+    for io in [IoBackend::Epoll, IoBackend::Uring] {
+        if io == IoBackend::Uring && uring::probe().is_err() {
+            continue;
+        }
+        let cfg = EngineConfig {
+            io,
+            ..EngineConfig::default()
+        };
+        let mut rx = Engine::open(local(), &cfg).unwrap();
+        let mut tx = Engine::open(local(), &cfg).unwrap();
+        let scfg = SessionConfig {
+            delivery_mode: DeliveryMode::Immediate,
+            fec_mode: FecMode::Off,
+            latency_us: 50_000,
+            ..SessionConfig::default()
+        };
+        let rx_id = rx.add_session(
+            tx.local_addr(),
+            SessionConfig {
+                peer_conn_id: 20,
+                ..scfg.clone()
+            },
+            None,
+        );
+        let tx_id = tx.add_session(
+            rx.local_addr(),
+            SessionConfig {
+                peer_conn_id: rx_id,
+                ..scfg
+            },
+            None,
+        );
+        let now = Instant::now();
+        rx.turn(now, Some(now)).unwrap();
+        tx.send_unit(now, tx_id, 0, 0, 1, Priority::Ref, &[0xAB; 200])
+            .unwrap();
+        tx.service(now).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        // `service()` reads the incoming packet into `rx.ready`.
+        rx.service(Instant::now()).unwrap();
+        assert!(rx.holds_media(), "{io:?}: service() should have read media");
+        // The following `turn()` must return immediately, not sleep 500 ms.
+        let start = Instant::now();
+        let turn = rx.turn(start, Some(start + Duration::from_millis(500))).unwrap();
+        assert!(turn.ready, "{io:?}: {turn:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "{io:?}: slept {:?} over media read by service()",
+            start.elapsed()
+        );
+        let mut got = 0;
+        while rx.recv_any_with(Instant::now(), |id, _, _| {
+            assert_eq!(id, rx_id);
+            got += 1;
+        }).is_some() {}
+        assert_eq!(got, 1, "{io:?}");
+        // Once drained, a subsequent turn sleeps normally.
+        let start = Instant::now();
+        let turn = rx.turn(start, Some(start + Duration::from_millis(10))).unwrap();
+        assert!(turn.timed_out && !turn.ready, "{io:?}: {turn:?}");
+        assert!(start.elapsed() >= Duration::from_millis(10));
+    }
+}

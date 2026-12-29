@@ -774,6 +774,14 @@ mod linux {
             self.short && self.next == self.got
         }
 
+        /// Clears the stale `short` flag at the start of a new receive pass:
+        /// leftover datagrams from an earlier short GRO batch must not make
+        /// the new pass claim the socket is empty without calling `recvmmsg`
+        /// again after a fresh edge-triggered readiness notification.
+        pub fn clear_drained(&mut self) {
+            self.short = false;
+        }
+
         /// True when there was a train in what the last batch came from.
         pub fn has_trains(&self) -> bool {
             !self.by_message
@@ -1709,6 +1717,10 @@ impl RecvBatch {
     /// True when the last [`fill`](Self::fill) found the queue empty.
     pub fn drained(&self) -> bool {
         self.drained
+    }
+
+    pub fn clear_drained(&mut self) {
+        self.drained = false;
     }
 
     pub fn fill(&mut self, socket: &UdpSocket) -> io::Result<usize> {
@@ -3714,6 +3726,40 @@ mod tests {
             }
             check(got, want);
             assert!(resident(&rx) <= 1 << 20, "{}", resident(&rx));
+        }
+
+        /// Clearing the stale `short` flag at the start of a new receive pass
+        /// prevents leftover datagrams from an earlier short GRO batch from
+        /// falsely reporting the socket drained when new datagrams have arrived.
+        #[test]
+        fn clear_drained_prevents_stale_short_after_partial_gro_batch() {
+            let (s, a, mut rx) = gro_socket("127.0.0.1");
+            let (p, _) = socket("127.0.0.1");
+            // Two 48-segment trains = 96 datagrams (> BATCH=64), read in one
+            // short recvmmsg (got=2 < offer=64 => self.short == true).
+            let mut want = train(&p, a, 48, 1200, 1200, 1);
+            want.extend(train(&p, a, 48, 1200, 1200, 2));
+            settle(&s, bytes(&want));
+            let first = rx.fill(&s).unwrap();
+            assert_eq!(first, BATCH);
+            assert!(rx.holds_more());
+            assert!(!rx.drained());
+            // New datagrams arrive before the next receive pass.
+            let more = train(&p, a, 10, 1200, 1200, 3);
+            settle(&s, bytes(&more));
+            // Start of next receive pass clears stale `short`.
+            rx.clear_drained();
+            let leftover = rx.fill(&s).unwrap();
+            assert_eq!(leftover, 96 - BATCH);
+            assert!(!rx.holds_more());
+            assert!(
+                !rx.drained(),
+                "finishing leftover GRO datagrams must not report socket drained"
+            );
+            // The next fill must actually read the newly arrived datagrams.
+            let got_more = rx.fill(&s).unwrap();
+            assert_eq!(got_more, 10);
+            assert!(rx.drained());
         }
 
         /// The same through an engine that goes quiet after the burst.

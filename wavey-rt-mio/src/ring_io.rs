@@ -929,13 +929,29 @@ impl Engine {
     }
 
     /// Submits what is staged, without waiting, and takes the results.
+    ///
+    /// When `push` sent everything directly via `sendmmsg` (or marked a full
+    /// socket for retry) and queued no SQEs on the ring, we settle straight
+    /// away without an `io_uring_enter` or `ring_harvest`: under continuous
+    /// arrivals `SQ_TASKRUN` is set, so an empty enter would pay a full
+    /// syscall and task-work pass on every 64-datagram flush.
     fn ring_send_now(&mut self, now_us: u64, failed: &mut Option<io::Error>) -> io::Result<()> {
         self.ring_send_in_order(now_us, failed)?;
-        if !self.blocked && self.ring_unpushed() {
-            self.ring_enter(now_us, Some(Duration::ZERO))?;
-            self.ring_harvest(now_us, failed);
-            self.ring_settle(now_us)?;
+        if self.blocked || !self.ring_unpushed() {
+            return Ok(());
         }
+        let need_enter = {
+            let Some(io) = self.ring.as_mut() else {
+                return Ok(());
+            };
+            io.tx.push(&mut io.ring.0, io.sock, now_us, usize::MAX)?;
+            io.ring.0.pending_sqes() != 0
+        };
+        if need_enter {
+            self.ring_push_enter(now_us, 0, Some(Duration::ZERO))?;
+            self.ring_harvest(now_us, failed);
+        }
+        self.ring_settle(now_us)?;
         Ok(())
     }
 
@@ -1168,7 +1184,7 @@ impl Engine {
     }
 
     /// Datagrams read so far, by the ring and by the engine.
-    fn ring_read(&self) -> u64 {
+    pub(crate) fn ring_read(&self) -> u64 {
         self.ring.as_ref().map_or(0, |io| io.datagrams)
             + self.rx_batch.as_ref().map_or(0, |rx| rx.stats.packets)
     }
@@ -1213,6 +1229,20 @@ impl Engine {
         mut now: Instant,
         deadline: Option<Instant>,
     ) -> io::Result<Turn> {
+        if std::mem::take(&mut self.service_unread)
+            && (self.holds_media() || !self.accepted.is_empty())
+        {
+            if let Some(io) = self.ring.as_ref() {
+                io.ring.0.check_thread()?;
+            }
+            return pass_result(None, &mut self.send_error).map(|()| Turn {
+                datagrams: 0,
+                woken: false,
+                ready: true,
+                timed_out: false,
+                expired: !self.adm.expired.is_empty(),
+            });
+        }
         let seen = self.seen();
         let read0 = self.ring_read();
         let mut failed: Option<io::Error> = None;
