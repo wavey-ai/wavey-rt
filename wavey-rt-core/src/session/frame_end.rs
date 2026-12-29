@@ -141,9 +141,10 @@ impl Session {
         self.cfg.repair_timing == RepairTiming::FrameEnd
     }
 
-    /// Whether the link seems to drop what does not fit its queue: the reports
-    /// call for `MANY_PPM` repairs or more, and the round trip is longer than
-    /// the shortest one by `QUEUE_US`.
+    /// Whether the link seems to drop what does not fit its queue: the round
+    /// trip is longer than the shortest one by `QUEUE_US`, and either the
+    /// reports call for `MANY_PPM` repairs or more, or requests so far have
+    /// named long frames only.
     ///
     /// Then it is the long frames that are lost, and the keyframes among them.
     /// A queue passes what comes first. So with `FrameEnd` a long frame goes
@@ -164,7 +165,8 @@ impl Session {
         self.asks_at_frame_end()
             && self.cfg.fec_mode == FecMode::Adaptive
             && self.rtt.srtt_us() >= self.rtt.min_rtt_us().saturating_add(QUEUE_US)
-            && self.target_proactive_fec_ppm(Priority::Ref) >= MANY_PPM
+            && (self.target_proactive_fec_ppm(Priority::Ref) >= MANY_PPM
+                || self.snd_doubt.has_long_loss())
     }
 
     /// Whether one of the frames that repairs reach back to is more than twice
@@ -236,7 +238,15 @@ impl Session {
         if !self.asks_at_frame_end() || !(2..=LONG_FRAME).contains(&meta.frag_count) {
             return window;
         }
+        let base = self.cfg.fec_window;
+        let normal = TWO_FRAMES.min(base.saturating_mul(2)).max(base);
         let queue = self.shows_queue();
+        let for_long = queue && self.follows_long_frame(last_sent_seq, meta);
+        let window = if queue && !for_long && meta.frag_count <= normal {
+            window.min(u32::from(normal))
+        } else {
+            window
+        };
         // The packets of this frame and of those before it, frame by frame.
         let mut own = u32::from(meta.frag_idx) + 1;
         let mut frames = 0;
@@ -252,13 +262,13 @@ impl Session {
             let count = u32::from(before.frag_idx) + 1;
             if before.frag_count > 2 * meta.frag_count
                 && 2 * (window - own) < count.min(avail - own)
-                && !queue
+                && !for_long
             {
                 break;
             }
             own += count;
             // (Of one packet: see `follows_long_frame`.)
-            frames += u32::from(before.frag_count > 1 || !queue);
+            frames += u32::from(before.frag_count > 1 || !for_long);
         }
         let near = self.cfg.fec_window.max(2 * meta.frag_count);
         own.max(u32::from(near)).min(window)
@@ -841,10 +851,13 @@ mod tests {
                 assert_eq!(media, count);
                 if id > 0 {
                     assert_eq!(before_the_end > 0, id <= among, "{first}, {sounds}: {id}");
-                    // All since the first frame, or as many as a receiver keeps.
+                    // All since the first frame, or as many as a receiver keeps
+                    // (for a keyframe; a non-keyframe keeps the normal window).
                     let sent = first + id as u16 * 14 + (id as u16) * sounds;
-                    if id <= 5 {
+                    if id <= 5 && among > 0 {
                         assert_eq!(covered, sent.min(128), "{first}, {sounds}: {id}");
+                    } else if id <= 5 {
+                        assert!(covered <= 96, "{first}, {sounds}: {id}: {covered}");
                     }
                 }
                 for i in 0..u32::from(sounds) {
@@ -853,6 +866,71 @@ mod tests {
                 while s.poll_transmit(now, &mut buf).is_some() {}
             }
         }
+    }
+
+    /// Even when overall reported loss stays below `MANY_PPM` (a light squeeze
+    /// where ordinary frames fit the queue and only keyframes overflow), long-
+    /// frame-only loss reports engage queue handling while the queue stands.
+    #[test]
+    fn a_light_squeeze_with_long_frame_losses_widens_repairs() {
+        let mut s = behind_a_queue(64, 100_000, 2_000);
+        assert_eq!(s.repair_window(14), 96);
+        assert!(!s.holds_whole_frame(84));
+        // Simulate a long-frame-only NAK recorded by `Doubt`.
+        let mut buf = [0; crate::session::MAX_DATAGRAM_LEN];
+        for id in 0..4u32 {
+            let now = 10_000 * u64::from(id);
+            let count = if id == 3 { 84 } else { 14 };
+            for i in 0..count {
+                let _ = s.send_unit(now, id, i, count, Priority::Ref, &[7; 1_000]);
+            }
+            while s.poll_transmit(now, &mut buf).is_some() {}
+        }
+        let key_seq = s.snd_next_new - 1;
+        s.count_asked(&[(key_seq, Priority::Idr, false, 100_000)]);
+        assert!(s.snd_doubt.has_long_loss());
+        assert_eq!(s.repair_window(14), 128);
+        assert!(s.holds_whole_frame(84));
+        // Once the queue drains, queue widening turns off.
+        s.seed_rtt_us(90_000);
+        assert_eq!(s.repair_window(14), 96);
+    }
+
+    /// Behind a queue, only frames following a keyframe (or a frame longer than
+    /// the normal window) widen their repair coverage beyond the normal window;
+    /// later P-frames in the GOP keep normal coverage and count audio frames,
+    /// avoiding unnecessary GF(256) encode work.
+    #[test]
+    fn frames_past_a_keyframe_keep_the_normal_repair_window() {
+        let mut s = behind_a_queue(64, 300_000, 2_000);
+        let mut buf = [0; crate::session::MAX_DATAGRAM_LEN];
+        let mut widths = Vec::new();
+        for id in 0..8u32 {
+            let now = 40_000 * u64::from(id) / 3;
+            let count = if id == 0 { 84 } else { 14 };
+            for i in 0..count {
+                let _ = s.send_unit(now, 3 * id, i, count, Priority::Ref, &[7; 1_000]);
+            }
+            let mut last_w = 0;
+            while let Some((_, n)) = s.poll_transmit(now, &mut buf) {
+                let h = CommonHeader::decode(&buf[..n]).unwrap();
+                if h.pkt_type == PacketType::CodedRepair {
+                    last_w = RepairHeader::decode_with_common(h, &buf[..n]).unwrap().win_len;
+                }
+            }
+            widths.push(last_w);
+            for i in 0..2u32 {
+                let _ = s.send_unit(now, 3 * id + 1 + i, 0, 1, Priority::Audio, &[7; 100]);
+            }
+            while s.poll_transmit(now, &mut buf).is_some() {}
+        }
+        // Frames 1..=5 follow the keyframe and widen to cover it (up to 128).
+        assert_eq!(widths[1], 100);
+        assert_eq!(widths[5], 128);
+        // Frames 6 and 7 are past the keyframe: audio counts again and coverage
+        // drops back to fec_window (64) instead of staying at 128.
+        assert_eq!(widths[6], 64, "widths: {widths:?}");
+        assert_eq!(widths[7], 64, "widths: {widths:?}");
     }
 
     /// `Spread` keeps repairs back from a loss of 12% on, while the round trip
@@ -881,5 +959,88 @@ mod tests {
         assert_eq!(held(Spread, 120_000, 25_000), 0);
         assert_eq!(held(Spread, 119_999, 20_000), 0);
         assert_eq!(held(FrameEnd, 0, 25_000), 40);
+    }
+
+    /// With `FrameEnd` + `Immediate`, repairs behind a queue reach back up to
+    /// `fec_window + KEPT_BEHIND` (capped at `MAX_WINDOW`), so a keyframe tail
+    /// drop wider than `fec_window` is still healable and must count toward
+    /// reported loss; a blackout beyond that reach stays excluded as an outage.
+    /// `Spread` keeps the original `fec_window.max(48)` outage threshold.
+    #[test]
+    fn frame_end_counts_healable_keyframe_tail_drops_toward_loss() {
+        use RepairTiming::{FrameEnd, Spread};
+        let loss_after_gap = |timing: RepairTiming, gap: u16| -> u32 {
+            let cfg = SessionConfig {
+                fec_window: 48,
+                max_bw_bps: 0,
+                repair_timing: timing,
+                delivery_mode: DeliveryMode::Immediate,
+                ..SessionConfig::mesh_video(200_000)
+            };
+            let (mut tx, mut rx) = (Session::new(cfg.clone()), Session::new(cfg));
+            let mut buf = [0; crate::session::MAX_DATAGRAM_LEN];
+            let key_len = 84u16;
+            for i in 0..key_len {
+                let _ = tx.send_unit(0, 0, i, key_len, Priority::Idr, &[7; 200]);
+            }
+            for i in 0..14u16 {
+                let _ = tx.send_unit(40_000, 1, i, 14, Priority::Ref, &[7; 200]);
+            }
+            for i in 0..gap {
+                let _ = tx.send_unit(80_000, 2, i, gap, Priority::Ref, &[7; 200]);
+            }
+            for i in 0..14u16 {
+                let _ = tx.send_unit(120_000, 3, i, 14, Priority::Ref, &[7; 200]);
+            }
+            // Drop `gap` consecutive packets starting after the first 29 of the
+            // keyframe (for gap <= 55) or the whole middle frame (for gap > 55).
+            let drop_lo = if gap <= 55 { 29u32 } else { u32::from(key_len) + 14 };
+            let drop_hi = drop_lo + u32::from(gap);
+            let mut now = 0u64;
+            while let Some((_, n)) = tx.poll_transmit(now, &mut buf) {
+                let h = CommonHeader::decode(&buf[..n]).unwrap();
+                if !(drop_lo..drop_hi).contains(&h.seq) {
+                    rx.on_datagram(now + 10_000, &mut buf[..n]);
+                }
+                now += 1_000;
+            }
+            rx.on_timer(now + 50_000);
+            rx.stats().loss_ppm
+        };
+        // 55-packet drop at fec_window=48: counted under FrameEnd (<= 48+64),
+        // excluded as an outage under Spread (> 48).
+        assert!(loss_after_gap(FrameEnd, 55) > 0);
+        assert_eq!(loss_after_gap(Spread, 55), 0);
+        // 120-packet blackout (> 48+64 = 112): excluded as an outage under both.
+        assert_eq!(loss_after_gap(FrameEnd, 120), 0);
+        assert_eq!(loss_after_gap(Spread, 120), 0);
+        // Under observed packet reordering, FrameEnd falls back to the narrower
+        // outage threshold so out-of-order jumps do not inflate loss.
+        let cfg = SessionConfig {
+            fec_window: 48,
+            max_bw_bps: 0,
+            repair_timing: FrameEnd,
+            delivery_mode: DeliveryMode::Immediate,
+            ..SessionConfig::mesh_video(200_000)
+        };
+        let (mut tx, mut rx) = (Session::new(cfg.clone()), Session::new(cfg));
+        rx.observed_reorder_us = 2_000;
+        let mut buf = [0; crate::session::MAX_DATAGRAM_LEN];
+        for i in 0..84u16 {
+            let _ = tx.send_unit(0, 0, i, 84, Priority::Idr, &[7; 200]);
+        }
+        for i in 0..14u16 {
+            let _ = tx.send_unit(40_000, 1, i, 14, Priority::Ref, &[7; 200]);
+        }
+        let mut now = 0u64;
+        while let Some((_, n)) = tx.poll_transmit(now, &mut buf) {
+            let h = CommonHeader::decode(&buf[..n]).unwrap();
+            if !(29..84).contains(&h.seq) {
+                rx.on_datagram(now + 10_000, &mut buf[..n]);
+            }
+            now += 1_000;
+        }
+        rx.on_timer(now + 50_000);
+        assert_eq!(rx.stats().loss_ppm, 0);
     }
 }

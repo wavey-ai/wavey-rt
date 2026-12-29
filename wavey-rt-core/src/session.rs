@@ -3898,7 +3898,17 @@ impl Session {
         // healed by proactive RLNC (only ARQ can heal a multi-10ms blackout).
         // Excluding blackout gaps from the proactive-FEC loss estimator avoids
         // blasting 100%+ wasted FEC after brief outages on otherwise clean links.
-        let outage_thresh = (self.cfg.fec_window as u32).max(48);
+        // With `FrameEnd` + `Immediate` on an in-order link (no wide packet
+        // reordering), repairs behind a queue reach back up to
+        // `fec_keep_back() + RCV_KEEP_EXTRA` (capped at `MAX_WINDOW`), so a
+        // keyframe tail drop up to that width is still healable by the frames
+        // behind it and must count toward reported loss. Under reordering,
+        // keep the narrower threshold so out-of-order jumps are not miscounted.
+        let outage_thresh = if self.asks_at_frame_end() && self.observed_reorder_us < 1_000 {
+            ((self.fec_keep_back() + RCV_KEEP_EXTRA) as u32).min(crate::fec::MAX_WINDOW as u32)
+        } else {
+            (self.cfg.fec_window as u32).max(48)
+        };
         let is_outage = count > outage_thresh;
         if is_outage {
             self.record_loss_stats(now_us, 1, 0);

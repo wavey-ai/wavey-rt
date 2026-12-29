@@ -107,9 +107,11 @@ const AT_ONCE: u32 = 3;
 /// at most, after attempts that failed.
 const FIRST_WAIT_US: u64 = 300_000;
 const MAX_WAIT_US: u64 = 32_000_000;
-/// If more than two thirds of a frame are missing, a queue that passed the rest
-/// passes them in three rounds at best. The last one arrives this many halves
-/// of a round trip after the request, and a little later (µs).
+/// If more than half (or two thirds) of a frame are missing, a queue that
+/// passed the rest passes them in two (or three) rounds at best. The last one
+/// arrives this many halves of a round trip after the request, and a little
+/// later (µs).
+const TWO_ROUNDS: i64 = 3;
 const THREE_ROUNDS: i64 = 5;
 const ROUNDS_MARGIN_US: i64 = 5_000;
 
@@ -222,6 +224,12 @@ impl Doubt {
         self.frame_fp4 != 0
     }
 
+    /// Whether requests so far have named packets of longer frames only.
+    #[inline]
+    pub(super) fn has_long_loss(&self) -> bool {
+        self.long != 0
+    }
+
     /// Whether [`Session::doubt_repairs`] has to see a packet that calls for
     /// `rate_ppm` repairs. Of a frame with few of them the first one will do.
     #[inline]
@@ -265,14 +273,22 @@ impl Doubt {
     }
 
     /// In an attempt a packet of a longer frame of `count` is asked for, which
-    /// was sent at `sent_us`. Whether there is time for three rounds of
-    /// repeats: see `THREE_ROUNDS`.
-    fn note_long_frame(&mut self, sent_us: u64, count: u16, time_for_three: bool) {
+    /// was sent at `sent_us`. Whether there is time for two or three rounds of
+    /// repeats: see `TWO_ROUNDS` and `THREE_ROUNDS`.
+    fn note_long_frame(
+        &mut self,
+        sent_us: u64,
+        count: u16,
+        time_for_two: bool,
+        time_for_three: bool,
+    ) {
         if sent_us != self.torn_us {
             (self.torn_us, self.torn) = (sent_us, 0);
         }
         self.torn += 1;
-        self.in_vain |= !time_for_three && self.torn * 3 > u32::from(count) * 2;
+        let count = u32::from(count);
+        self.in_vain |= (!time_for_two && self.torn * 2 > count)
+            || (!time_for_three && self.torn * 3 > count * 2);
     }
 
     /// Of the frames that count, `n` packets were asked for, up to `in_a_row`
@@ -405,7 +421,9 @@ impl Session {
     /// requests of video, in an attempt for packets sent since it began.
     #[cold]
     pub(super) fn count_asked(&mut self, named: &[(u32, Priority, bool, i64)]) {
-        let three = i64::from(self.rtt.srtt_us()) * THREE_ROUNDS / 2 + ROUNDS_MARGIN_US;
+        let srtt = i64::from(self.rtt.srtt_us());
+        let two = srtt * TWO_ROUNDS / 2 + ROUNDS_MARGIN_US;
+        let three = srtt * THREE_ROUNDS / 2 + ROUNDS_MARGIN_US;
         // With `Spread` attempts are rare over such a queue, and it is not
         // clear that this is better there: see the protocol notes, section 3.
         let at_frame_end = self.repairs_at_frame_end();
@@ -424,7 +442,12 @@ impl Session {
                 (long, long_us) = (long + 1, s.origin_us);
             }
             if is_long && d.trying && at_frame_end {
-                d.note_long_frame(s.origin_us, s.frag_count, slack_us >= three);
+                d.note_long_frame(
+                    s.origin_us,
+                    s.frag_count,
+                    slack_us >= two,
+                    slack_us >= three,
+                );
             }
             if !is_long && prio != Priority::Audio {
                 n += 1;
@@ -893,6 +916,12 @@ mod tests {
         assert_eq!(asked(FrameEnd, len, &[0..10, 10..21], NO_TIME), ended);
         assert_eq!(asked(FrameEnd, len, &[0..21], NO_TIME + 1), goes_on, "time");
         assert_eq!(asked(Spread, len, &[0..30], NO_TIME), goes_on);
+        // Two rounds take 30 and 5 ms: more than half missing with no time for
+        // two rounds also ends the attempt.
+        const NO_TWO: i64 = 34_999;
+        assert_eq!(asked(FrameEnd, len, &[0..15], NO_TWO), goes_on, "half");
+        assert_eq!(asked(FrameEnd, len, &[0..16], NO_TWO), ended, "over half");
+        assert_eq!(asked(FrameEnd, len, &[0..16], NO_TWO + 1), goes_on, "time for two");
         // Of twice the average, 16 packets, a frame is an ordinary one.
         let len = 16 * SessionConfig::mesh_video(1).max_payload;
         assert_eq!(asked(FrameEnd, len, &[0..16], NO_TIME), goes_on, "all of it");
@@ -903,10 +932,10 @@ mod tests {
     fn what_is_missing_is_counted_for_each_long_frame() {
         let mut d = Doubt::default();
         for sent_us in [1, 2, 3] {
-            (0..20).for_each(|_| d.note_long_frame(sent_us, 30, false));
+            (0..20).for_each(|_| d.note_long_frame(sent_us, 30, true, false));
             assert!(!d.in_vain);
         }
-        d.note_long_frame(3, 30, false);
+        d.note_long_frame(3, 30, true, false);
         assert!(d.in_vain);
     }
 
