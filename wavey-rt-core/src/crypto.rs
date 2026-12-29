@@ -954,7 +954,7 @@ mod tests {
     }
 
     /// Byte for byte what fips203 0.4, libcrux-ml-kem 0.0.13 and the Blood port
-    /// (wavey-rt-blood/core_tests.blood and crypto-and-netsim-epyc7713.txt,
+    /// (experiments/blood/core_tests.blood and crypto-and-netsim-epyc7713.txt,
     /// lab-results/beat-rust-2026-12-23/BEAT-RUST-REPORT.md) make of the same d, z and m.
     #[test]
     fn deterministic_mlkem768_kat_matches_blood() {

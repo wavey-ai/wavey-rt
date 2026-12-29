@@ -348,7 +348,7 @@ The final fields carry latency, payload limit, capability bits and the sender's 
 
 Provision matching directional keys through `SessionConfig::crypto` before connecting, or
 establish them via the wire-compatible 3-layer NIST post-quantum helpers (shared identically
-across Rust and pure Blood `wavey-rt-blood`). The engine's own handshake is layer 1. Layers 2 and 3
+across Rust and pure Blood in [`experiments/blood/`](../experiments/blood/README.md)). The engine's own handshake is layer 1. Layers 2 and 3
 are for programs that carry the signature and the certificate themselves; in Rust they are in
 [`wavey-rt-identity`](../wavey-rt-identity/), a crate outside the workspace, so that the three
 crates do not depend on signature code. All of this cryptography is our own, and nobody outside

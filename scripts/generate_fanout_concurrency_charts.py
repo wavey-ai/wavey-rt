@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate publication-grade 4-Engine High-Concurrency Fanout & Work-Stealing SVG charts
 from 100% verbatim committed lab artifacts in:
-  wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/
+  experiments/blood/lab-results/fanout-concurrency-2026-12-23/
 
 Zero hardcoded/synthetic numbers: every metric is parsed directly from
 confirm-final-3rep.json (102 runs, 8 scenarios x 3 interleaved reps) and
@@ -16,7 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-LAB_DIR = REPO / "wavey-rt-blood" / "lab-results" / "fanout-concurrency-2026-12-23"
+LAB_DIR = REPO / "experiments" / "blood" / "lab-results" / "fanout-concurrency-2026-12-23"
 CHARTS = REPO / "docs" / "charts"
 
 # Cohesive dark-slate palette matching wavey-rt's existing README charts (crisp on Light & Dark)
@@ -471,7 +471,7 @@ def make_chart_work_stealing(data: dict) -> str:
              f'<tspan fill="{C_MIO_TXT}" font-weight="700">rust-mio</tspan></text>')
 
     s.append(f'<text x="30" y="{H - 14}" fill="{DIM}" font-size="10">'
-             f'Source: wavey-rt-blood/lab-results/fanout-concurrency-2026-12-23/confirm-final-3rep.json (AMD EPYC 7713, Linux 7.3.6).</text>')
+             f'Source: experiments/blood/lab-results/fanout-concurrency-2026-12-23/confirm-final-3rep.json (AMD EPYC 7713, Linux 7.3.6).</text>')
     s.append("</svg>")
     return "\n".join(s)
 

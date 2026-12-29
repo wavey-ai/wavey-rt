@@ -1,6 +1,6 @@
 # Repairs behind the frame, against Blood, 26 December 2026
 
-[`wavey-rt-blood`](../../../../wavey-rt-blood/README.md) is this transport written in the language Blood, with the same
+[`experiments/blood`](../../../../experiments/blood/README.md) is this transport written in the language Blood, with the same
 packets. The [lab run just before this one](../2026-12-26-rust-vs-blood/README.md#where-blood-is-better) left one thing
 that Blood does better: when viewers lose packets, slightly fewer frames come late from its pool server than from ours.
 We have a setting that is meant for this, `RepairTiming::FrameEnd`. By default (`Spread`) the repairs of a frame leave

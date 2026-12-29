@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate publication-grade Rust vs. Pure-Blood SVG charts for wavey-rt's README
 from 100% verbatim committed lab artifacts in:
-  wavey-rt-blood/lab-results/beat-rust-2026-12-23/
+  experiments/blood/lab-results/beat-rust-2026-12-23/
 
 Zero hardcoded/synthetic numbers: every metric is parsed directly from the raw JSON
 and text benchmark logs committed to the repository.
@@ -16,7 +16,7 @@ import statistics
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-LAB_DIR = REPO / "wavey-rt-blood" / "lab-results" / "beat-rust-2026-12-23"
+LAB_DIR = REPO / "experiments" / "blood" / "lab-results" / "beat-rust-2026-12-23"
 CHARTS = REPO / "docs" / "charts"
 
 # Cohesive dark-slate palette (matches existing wavey-rt charts; crisp on GitHub Light & Dark)
@@ -333,7 +333,7 @@ def make_hero_svg(data: dict) -> str:
     # Bottom Status / Honesty Strip
     s.append(f'<rect x="32" y="288" width="976" height="38" rx="8" fill="{CARD2}" stroke="{BORDER}" stroke-width="0.9"/>')
     s.append(f'<circle cx="50" cy="307" r="4.5" fill="{C_BLOOD_TXT}"/>')
-    s.append('<text x="62" y="311" fill="#e2e8f0" font-size="11" font-weight="600">Blood (wavey-rt-blood/)</text>')
+    s.append('<text x="62" y="311" fill="#e2e8f0" font-size="11" font-weight="600">Blood (experiments/blood/)</text>')
     s.append('<text x="208" y="311" fill="#94a3b8" font-size="10.8">Pre-alpha · unaudited crypto · beats Fair-Rust CPU &amp; RSS</text>')
     s.append(f'<circle cx="554" cy="307" r="4.5" fill="{C_RUST_TXT}"/>')
     s.append('<text x="566" y="311" fill="#e2e8f0" font-size="11" font-weight="600">Rust (wavey-rt-*)</text>')

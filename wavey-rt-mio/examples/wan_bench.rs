@@ -1,7 +1,7 @@
 //! Real-UDP WAN benchmark & cut-through relay CLI for Rust `wavey-rt`
 //! (`wan-tx`, `wan-rx`, `wan-relay`, `wan-swarm-tx`, `wan-swarm-rx`).
 //!
-//! 100% wire-compatible and AES-256-GCM-compatible with `wavey-rt-blood/wan_lab.blood`.
+//! 100% wire-compatible and AES-256-GCM-compatible with `experiments/blood/wan_lab.blood`.
 //!
 //! Every loop drives `wavey_rt_core::Session` directly and is written once,
 //! generic over its datapath ([`Io`]):

@@ -78,7 +78,7 @@ impl IdentityPublicKey {
 }
 
 /// Long-term NIST FIPS 204 ML-DSA-65 peer/server identity signing keypair.
-/// Wire-compatible with `wavey-rt-blood/crypto.blood::IdentityKeypair`.
+/// Wire-compatible with `experiments/blood/crypto.blood::IdentityKeypair`.
 pub struct IdentityKeypair {
     /// With the public key in it. On the heap, and wiped when dropped.
     sk: ml_dsa_simd::SigningKey,
@@ -249,7 +249,7 @@ impl RootCaPublicKey {
 }
 
 /// Offline NIST FIPS 205 SLH-DSA-SHA2-128s root CA signing keypair (`32` B pk, `64` B sk).
-/// Wire-compatible with `wavey-rt-blood/crypto.blood::RootCaKeypair`.
+/// Wire-compatible with `experiments/blood/crypto.blood::RootCaKeypair`.
 pub struct RootCaKeypair {
     /// With the public key in it. On the heap, and wiped when dropped.
     sk: slh_dsa_simd::SigningKey,

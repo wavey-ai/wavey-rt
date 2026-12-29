@@ -1,5 +1,5 @@
 //! Timed 12-case 4K netsim benchmark for Rust `wavey-rt-core` (mirroring
-//! `wavey-rt-core/tests/netsim.rs` and `wavey-rt-blood/netsim_lab.blood`
+//! `wavey-rt-core/tests/netsim.rs` and `experiments/blood/netsim_lab.blood`
 //! bit-for-bit so Rust vs Blood delivery, recovery, and CPU speed are strictly
 //! apples-to-apples).
 //!

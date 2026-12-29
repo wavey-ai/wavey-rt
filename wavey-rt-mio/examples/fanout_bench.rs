@@ -2,7 +2,7 @@
 //! (`contrib-tx`, `aud-rx`, `server-mio`, `server-uring`).
 //!
 //! 100% wire-compatible and AES-256-GCM / Hybrid X25519+ML-KEM-768 compatible with
-//! `wavey-rt-blood/fanout_lab.blood`.
+//! `experiments/blood/fanout_lab.blood`.
 //!
 //! The tokio comparison server (`server-tokio`) is a crate of its own outside
 //! this workspace, `tools/fanout-tokio`, so that nothing here depends on

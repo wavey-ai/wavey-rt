@@ -1,6 +1,6 @@
 # 4-Engine High-Concurrency Fanout & Work-Stealing Shootout (`256 → 2,048` Encrypted Viewers, 2026-12-23)
 
-> **Corrected on 25 December 2026: the loss was lower than this report says.** Where it names 3, 5, 10 or 15% packet loss, about 0.04, 0.2, 1.7 and 5% of the packets were lost. `netem` was given the rate with a correlation of 25%, and then it does not keep to the rate. That was the same for every engine. [Measurements](../../../docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/README.md#how-the-lab-lost-packets-and-what-that-did-to-the-figures).
+> **Corrected on 25 December 2026: the loss was lower than this report says.** Where it names 3, 5, 10 or 15% packet loss, about 0.04, 0.2, 1.7 and 5% of the packets were lost. `netem` was given the rate with a correlation of 25%, and then it does not keep to the rate. That was the same for every engine. [Measurements](../../../../docs/real-world-tests/evidence/2026-12-25-rust-vs-blood/README.md#how-the-lab-lost-packets-and-what-that-did-to-the-figures).
 
 ## Executive Verdict
 
@@ -42,10 +42,10 @@ Across **8 real-WAN multi-continent encrypted fanout workloads** (`256`, `512`, 
 
 | Engine | Concurrency & I/O Architecture | Source |
 |---|---|---|
-| **`blood-uring`** (`contiguous` / `striped`) | 8 thread-per-core Linux `io_uring` shards (`Uring.open_dgram`, `push_recvmsg_mshot`, `push_send_to_gso`, `UringWake` eventfd) + 1–2 `Poll` ingest threads + zero-copy `std.sync.Shared<FanoutBatch>` | [`wavey-rt-blood/fanout_lab.blood`](../../fanout_lab.blood) |
-| **`blood-pool`** | Unified dual-`Poll` reactor + `std.tasks.PoolTasks` dynamic atomic work-stealing (`par_for_chunks_mut`) over half-interleaved contiguous `[lo..hi)` `ViewerChunk`s with per-chunk `UdpBatch` `recvmmsg` & `send_to_gso` | [`wavey-rt-blood/fanout_lab.blood`](../../fanout_lab.blood) |
-| **`rust-mio`** (`contiguous` / `striped`) | 8 thread-per-core `mio` `epoll` shards + `min(contribs, 4)` ingest threads + `Arc<FanoutBatch>` + `sendmsg(UDP_SEGMENT)` GSO | [`wavey-rt-mio/examples/fanout_bench.rs`](../../../wavey-rt-mio/examples/fanout_bench.rs) |
-| **`rust-tokio`** | 8-worker Tokio multi-threaded work-stealing runtime: 1 independent async task per contributor + 1 independent async task per viewer (`256–2,048` live tasks) + `tokio::sync::broadcast` + exact `sleep_until` timers + `sendmsg(UDP_SEGMENT)` GSO | [`wavey-rt-mio/examples/fanout_bench.rs`](../../../wavey-rt-mio/examples/fanout_bench.rs) |
+| **`blood-uring`** (`contiguous` / `striped`) | 8 thread-per-core Linux `io_uring` shards (`Uring.open_dgram`, `push_recvmsg_mshot`, `push_send_to_gso`, `UringWake` eventfd) + 1–2 `Poll` ingest threads + zero-copy `std.sync.Shared<FanoutBatch>` | [`experiments/blood/fanout_lab.blood`](../../fanout_lab.blood) |
+| **`blood-pool`** | Unified dual-`Poll` reactor + `std.tasks.PoolTasks` dynamic atomic work-stealing (`par_for_chunks_mut`) over half-interleaved contiguous `[lo..hi)` `ViewerChunk`s with per-chunk `UdpBatch` `recvmmsg` & `send_to_gso` | [`experiments/blood/fanout_lab.blood`](../../fanout_lab.blood) |
+| **`rust-mio`** (`contiguous` / `striped`) | 8 thread-per-core `mio` `epoll` shards + `min(contribs, 4)` ingest threads + `Arc<FanoutBatch>` + `sendmsg(UDP_SEGMENT)` GSO | [`wavey-rt-mio/examples/fanout_bench.rs`](../../../../wavey-rt-mio/examples/fanout_bench.rs) |
+| **`rust-tokio`** | 8-worker Tokio multi-threaded work-stealing runtime: 1 independent async task per contributor + 1 independent async task per viewer (`256–2,048` live tasks) + `tokio::sync::broadcast` + exact `sleep_until` timers + `sendmsg(UDP_SEGMENT)` GSO | [`wavey-rt-mio/examples/fanout_bench.rs`](../../../../wavey-rt-mio/examples/fanout_bench.rs) |
 
 ---
 
@@ -109,7 +109,7 @@ Source: [`confirm-final-3rep.json`](confirm-final-3rep.json). Every scenario ran
 
 ## Per-Consumer Wait & Latency (`p50 / p95 / p99 / Peak`)
 
-Because `lon-tx`, `fra-srv`, and `new-aud` are independent WAN hosts without hardware PTP clock sync, each audience viewer `k` computes `(frame_done_k - send_ts) - min_k(frame_done_k - send_ts)` ([`fanout_bench.rs`](../../../wavey-rt-mio/examples/fanout_bench.rs#L942-L957)). That isolates **exact per-consumer added wait above the physical wire propagation floor** (server queuing, scheduling, `AES-256-GCM`, UDP pacing, and FEC/ARQ recovery). To get **total glass-to-glass latency**, add the physical one-way propagation floor: **`~13 ms`** regional (`lon → fra → lon`) or **`~50–52 ms`** transatlantic (`lon → fra → new`).
+Because `lon-tx`, `fra-srv`, and `new-aud` are independent WAN hosts without hardware PTP clock sync, each audience viewer `k` computes `(frame_done_k - send_ts) - min_k(frame_done_k - send_ts)` ([`fanout_bench.rs`](../../../../wavey-rt-mio/examples/fanout_bench.rs#L942-L957)). That isolates **exact per-consumer added wait above the physical wire propagation floor** (server queuing, scheduling, `AES-256-GCM`, UDP pacing, and FEC/ARQ recovery). To get **total glass-to-glass latency**, add the physical one-way propagation floor: **`~13 ms`** regional (`lon → fra → lon`) or **`~50–52 ms`** transatlantic (`lon → fra → new`).
 
 ### 8-Scenario Aggregate & Clean-WAN Floor (`confirm-final-3rep.json`, `smoke.json`, `smoke-iter4.json`)
 

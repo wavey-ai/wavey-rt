@@ -524,7 +524,7 @@ def sync_and_build(ips: dict[str, str]) -> None:
     for name, ip in ips.items():
         rprocs.append((name, subprocess.Popen([
             "rsync", "-az", "--delete",
-            "--exclude", "target", "--exclude", ".git", "--exclude", "wavey-rt-blood/.blood",
+            "--exclude", "target", "--exclude", ".git", "--exclude", "experiments/blood/.blood",
             "-e", rsync_ssh, wrt_src, f"root@{ip}:/root/wavey-rt/",
         ])))
     # Sync blood stdlib directly into /root/blood-repo/std (real dir, not symlink) and package.blood
@@ -550,7 +550,7 @@ def sync_and_build(ips: dict[str, str]) -> None:
         'if [ ! -f /tmp/fo_std_store/sysroot.k2 ] || [ -n "$(find /root/blood-repo/std -newer /tmp/fo_std_store/sysroot.k2 -print -quit 2>/dev/null)" ]; then '
         '  rm -rf /tmp/fo_std_store && (cd /root/blood-repo && blood build --std-store /tmp/fo_std_store); '
         'fi; '
-        '(cd /root/wavey-rt/wavey-rt-blood && BLOOD_STD_STORE=/tmp/fo_std_store blood build --release --opt 3 --lto thin -o /root/wavey-rt-blood-fanout)'
+        '(cd /root/wavey-rt/experiments/blood && BLOOD_STD_STORE=/tmp/fo_std_store blood build --release --opt 3 --lto thin -o /root/wavey-rt-blood-fanout)'
     )
     bprocs = {}
     for name, ip in ips.items():
