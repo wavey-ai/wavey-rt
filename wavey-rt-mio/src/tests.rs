@@ -451,3 +451,28 @@ fn held_packets_keep_a_peer_alive_for_a_limited_time() {
         }
     }
 }
+
+/// A socket that is full wakes the poller when it accepts packets again.
+#[test]
+fn the_poller_reports_only_the_readiness_that_the_engine_needs() {
+    const READ: Interest = Interest::READABLE;
+    const WRITE: Interest = Interest::WRITABLE;
+    let (_poll, mut e) = engine(false);
+    let interval = Some(Duration::from_millis(2));
+    assert_eq!(e.interest, Some(READ));
+    for (interval, blocked, interest) in [
+        (interval, false, None),
+        (interval, true, Some(WRITE)),
+        (None, true, Some(READ | WRITE)),
+        (interval, true, Some(WRITE)),
+        (interval, false, None),
+        (None, false, Some(READ)),
+        (None, true, Some(READ | WRITE)),
+        (None, false, Some(READ)),
+    ] {
+        e.set_read_interval(interval).unwrap();
+        e.watch(blocked).unwrap();
+        e.blocked = blocked;
+        assert_eq!(e.interest, interest);
+    }
+}

@@ -14,6 +14,7 @@
 //! limits and listener limits are options. See [`Engine::set_room`],
 //! [`Engine::set_lifecycle`] and [`Engine::set_listen_limits`].
 
+mod arrival;
 mod batch;
 mod event;
 mod room;
@@ -23,6 +24,7 @@ mod tests;
 pub use event::{ConnectError, Event, HelloError, HelloStats, Lifecycle, ListenLimits};
 pub use room::{Refusal, RoomKeys};
 
+use arrival::Arrivals;
 use event::{Events, Sources};
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
@@ -301,6 +303,7 @@ struct SlotEntry {
     send_errors: u32,
     last_send_error: io::ErrorKind,
     send_event_us: Option<u64>,
+    arrivals: Arrivals,
 }
 
 impl SlotEntry {
@@ -343,6 +346,7 @@ impl SlotEntry {
             send_errors: 0,
             last_send_error: io::ErrorKind::Other,
             send_event_us: None,
+            arrivals: Arrivals::default(),
         }
     }
 
@@ -434,6 +438,19 @@ pub struct Engine {
     registry: Registry,
     blocked: bool,
     read_again: bool,
+    /// Longest time between two reads of the socket. Datagrams then do not
+    /// wake the poller.
+    read_interval: Option<Duration>,
+    /// Time of the last read.
+    read_us: u64,
+    /// Readiness that the poller reports for the socket.
+    interest: Option<Interest>,
+    /// Arrival times come from the system.
+    has_arrival_times: bool,
+    /// Time from the system for the datagram that `drain_rx` handles.
+    arrival_us: Option<u64>,
+    #[cfg(target_vendor = "apple")]
+    clock: arrival::Clock,
     /// Time to read again after receive errors.
     rx_retry_us: Option<u64>,
     /// First error of this pass that `service` returns.
@@ -662,6 +679,13 @@ impl Engine {
             registry: registry.try_clone()?,
             blocked: false,
             read_again: false,
+            read_interval: None,
+            read_us: 0,
+            interest: Some(Interest::READABLE),
+            has_arrival_times: false,
+            arrival_us: None,
+            #[cfg(target_vendor = "apple")]
+            clock: arrival::Clock::new(),
             rx_retry_us: None,
             fault: None,
             room: None,
@@ -748,6 +772,53 @@ impl Engine {
     /// a room the engine always uses `true`.
     pub fn set_send_errors_as_events(&mut self, on: bool) {
         self.send_errors_as_events = on;
+    }
+
+    /// Reads the socket at an interval. This saves processor time when many
+    /// small datagrams arrive, because one wake of the thread reads several.
+    ///
+    /// With an interval, a datagram does not wake the poller. Each call of
+    /// [`service`](Self::service) reads the socket, and
+    /// [`next_timeout`](Self::next_timeout) is at most the time to the next
+    /// read. The interval adds to the delay of media, acknowledgments and
+    /// repair requests, so keep it small against `latency_us`. See also
+    /// [`set_arrival_times`](Self::set_arrival_times). With `None`, which is
+    /// the default, each datagram wakes the poller.
+    pub fn set_read_interval(&mut self, interval: Option<Duration>) -> io::Result<()> {
+        let old = std::mem::replace(&mut self.read_interval, interval);
+        let result = self.watch(self.blocked);
+        if result.is_err() {
+            self.read_interval = old;
+        }
+        result
+    }
+
+    /// Takes the arrival time of each datagram from the system, and
+    /// [`arrival`](Self::arrival) gives the time of a media packet. The
+    /// default is `false`: a datagram arrives when `service` reads it. macOS
+    /// and iOS have these times. Other systems give the error `Unsupported`.
+    ///
+    /// The peers then measure the round-trip time without the time that a
+    /// datagram waits for its read, when the timer sends the feedback. A
+    /// datagram that shows a loss, or the 64th media packet since the last
+    /// feedback, starts feedback at its read. The round-trip time of that
+    /// feedback contains the wait of the datagram. It is thus at most one
+    /// read interval too long.
+    pub fn set_arrival_times(&mut self, on: bool) -> io::Result<()> {
+        arrival::enable(&self.sock, on)?;
+        self.has_arrival_times = on;
+        Ok(())
+    }
+
+    /// Arrival time of a media packet, with the `seq` of its
+    /// [`DeliveredPacket`]. The engine keeps the times of the newest 1,024
+    /// packets of a session. A packet that the repair data restored has no
+    /// time. A packet that arrives while `service` runs has a later time than
+    /// the `now` of that call. See
+    /// [`set_arrival_times`](Self::set_arrival_times).
+    pub fn arrival(&self, conn_id: u32, seq: u32) -> Option<Instant> {
+        let at_us = self.slots[self.slot_of(conn_id)?].arrivals.get(seq)?;
+        self.epoch.checked_add(Duration::from_micros(at_us))
     }
 
     /// Lets the next pass calculate the deadline of each session again.
@@ -2058,6 +2129,11 @@ impl Engine {
                 return;
             }
             if s.on_datagram(now_us, data) {
+                if common.pkt_type == PacketType::SourceData {
+                    if let Some(at_us) = self.arrival_us {
+                        e.arrivals.add(common.seq, at_us);
+                    }
+                }
                 let (path, sent) = (common.path_id, common.timestamp_us);
                 if common.pkt_type == PacketType::PathProbe {
                     // Anybody can send a probe.
@@ -2114,6 +2190,7 @@ impl Engine {
 
         // 1. Drain readable UDP socket.
         let received = self.drain_rx(now_us);
+        self.read_us = now_us;
 
         // Retry the retained suffix first. Each session gets at most one
         // turn per pass even if its next deadline is already due.
@@ -2287,13 +2364,23 @@ impl Engine {
     fn drain_rx(&mut self, now_us: u64) -> io::Result<()> {
         self.read_again = false;
         self.rx_retry_us = None;
+        // A datagram arrived after the last read, and it can arrive during
+        // this pass. The time of the session does not go back, and it does not
+        // go past the time of the pass.
+        let mut newest_us = self.read_us.min(now_us);
+        #[cfg(target_vendor = "apple")]
+        if self.has_arrival_times {
+            self.clock.set(self.epoch);
+        }
         let mut buf = [0; MAX_DATAGRAM_LEN + 64];
         let mut errors = 0;
         let mut res = Ok(());
         for _ in 0..MAX_READ_PER_PASS {
-            match self.sock.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    self.handle_incoming_dgram(now_us, from, &mut buf[..n]);
+            match self.read_one(&mut buf) {
+                Ok((n, from, at_us)) => {
+                    newest_us = at_us.map_or(now_us, |t| t.clamp(newest_us, now_us));
+                    self.arrival_us = at_us;
+                    self.handle_incoming_dgram(newest_us, from, &mut buf[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return res,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
@@ -2313,6 +2400,16 @@ impl Engine {
         }
         self.read_again = true;
         res
+    }
+
+    /// One datagram, its source and its arrival time.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn read_one(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<u64>)> {
+        #[cfg(target_vendor = "apple")]
+        if self.has_arrival_times {
+            return arrival::recv_from(&self.sock, &self.clock, buf);
+        }
+        self.sock.recv_from(buf).map(|(n, from)| (n, from, None))
     }
 
     fn flush_pending(&mut self, now: u64) {
@@ -2345,21 +2442,33 @@ impl Engine {
         }
         let blocked = self.outbox.is_blocked();
         if self.blocked != blocked {
-            let interest = if blocked {
-                Interest::READABLE | Interest::WRITABLE
-            } else {
-                Interest::READABLE
-            };
-            match self
-                .registry
-                .reregister(&mut self.sock, self.token, interest)
-            {
+            match self.watch(blocked) {
                 Ok(()) => self.blocked = blocked,
                 Err(e) => {
                     self.fault.get_or_insert(e);
                 }
             }
         }
+    }
+
+    /// Selects the readiness that wakes the poller.
+    fn watch(&mut self, blocked: bool) -> io::Result<()> {
+        let readable = self.read_interval.is_none().then_some(Interest::READABLE);
+        let writable = blocked.then_some(Interest::WRITABLE);
+        let interest = match (readable, writable) {
+            (Some(readable), Some(writable)) => Some(readable | writable),
+            (readable, writable) => readable.or(writable),
+        };
+        if interest == self.interest {
+            return Ok(());
+        }
+        match (self.interest, interest) {
+            (Some(_), Some(new)) => self.registry.reregister(&mut self.sock, self.token, new)?,
+            (None, Some(new)) => self.registry.register(&mut self.sock, self.token, new)?,
+            (_, None) => self.registry.deregister(&mut self.sock)?,
+        }
+        self.interest = interest;
+        Ok(())
     }
 
     fn stage(&mut self, idx: usize, now: u64) {
@@ -2407,6 +2516,7 @@ impl Engine {
             .chain(self.outbox.deadline())
             .chain(self.outbox.has_held().then(|| t + HELD_RETRY_US))
             .chain(self.rx_retry_us)
+            .chain(self.read_interval.map(|t| self.read_us + us(t)))
             .min()
             .map(|d| Duration::from_micros(d.saturating_sub(t)))
     }
